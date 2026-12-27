@@ -17,7 +17,8 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2};
 use menrva_core::{
     BRUSH_HOLD_SLOP, BRUSH_MENU_HOLD, BrushDrop, BrushDropOver, BrushFileReading, BrushHoldMove, BrushInfo, BrushPlace,
-    BrushPlaceChange, BrushSetInfo, CanvasSession, LibraryScroll, ReadBrushes, brush_hold_move, read_brushes_from,
+    BrushPlaceChange, BrushSetInfo, CanvasSession, LibraryScroll, ReadBrushes, RecentBrush, brush_hold_move,
+    read_brushes_from,
 };
 
 use crate::alert::{Alert, Answer};
@@ -220,6 +221,47 @@ fn drop_over(
     })
 }
 
+/// The rows from this frame's already owned snapshots. Borrow them directly:
+/// even rows outside the visible clip need their positions, but no separate
+/// heap list of borrowed brush/pin pairs is needed just to walk them once.
+fn listed_brushes<'a>(
+    library: &'a [BrushSetInfo],
+    recents: &'a [RecentBrush],
+    shown: usize,
+    recent: bool,
+) -> impl Iterator<Item = (&'a BrushInfo, Option<bool>)> + 'a {
+    let recents = if recent { recents } else { &[] };
+    let set = if recent { None } else { library.get(shown) };
+    recents
+        .iter()
+        .filter_map(move |r| {
+            let b = library.get(r.set as usize)?.brushes.get(r.index as usize)?;
+            Some((b, Some(r.pinned)))
+        })
+        .chain(set.into_iter().flat_map(|set| set.brushes.iter().map(|b| (b, None))))
+}
+
+/// The exact previous row materialization for the same-artifact native tests.
+#[cfg(test)]
+fn former_listed_brushes<'a>(
+    library: &'a [BrushSetInfo],
+    recents: &'a [RecentBrush],
+    shown: usize,
+    recent: bool,
+) -> Vec<(&'a BrushInfo, Option<bool>)> {
+    if recent {
+        recents
+            .iter()
+            .filter_map(|r| {
+                let b = library.get(r.set as usize)?.brushes.get(r.index as usize)?;
+                Some((b, Some(r.pinned)))
+            })
+            .collect()
+    } else {
+        library.get(shown).map(|set| set.brushes.iter().map(|b| (b, None)).collect()).unwrap_or_default()
+    }
+}
+
 /// The number of the brush at `key` of `library`, as the core knows it by whatever joins or goes
 /// (0, no brush's, if there is none there).
 fn number_at(library: &[BrushSetInfo], (set, index): (u32, u32)) -> u64 {
@@ -384,6 +426,10 @@ pub struct Library {
     set_rects: Vec<(usize, Rect)>,
     brush_rects: Vec<((u32, u32), Rect)>,
     brush_list: Option<(u32, u32, Rect)>,
+    #[cfg(test)]
+    former_list_rows: bool,
+    #[cfg(test)]
+    list_row_snapshot_bytes: usize,
     /// Where the search's results were last drawn (none while it isn't in use).
     result_rects: Vec<((u32, u32), Rect)>,
     /// The brush shown highlighted last frame: the one in use, where it is listed.
@@ -744,6 +790,10 @@ impl Library {
             self.drawing = None;
         }
         self.wanted.clear();
+        #[cfg(test)]
+        {
+            self.list_row_snapshot_bytes = 0;
+        }
         let library = session.brush_library();
         let libraries = session.brush_libraries();
         let place = libraries.iter().position(|l| l.current).unwrap_or(0);
@@ -1001,19 +1051,20 @@ impl Library {
                     list.show(ui, |ui| {
                         ui.add_space(9.75);
                         // the Recent set's brushes (pinned there or not), or the shown set's
-                        let listed: Vec<(&BrushInfo, Option<bool>)> = if recent {
-                            recents
-                                .iter()
-                                .filter_map(|r| {
-                                    let b = library.get(r.set as usize)?.brushes.get(r.index as usize)?;
-                                    Some((b, Some(r.pinned)))
-                                })
-                                .collect()
-                        } else {
-                            library
-                                .get(shown)
-                                .map(|set| set.brushes.iter().map(|b| (b, None)).collect())
-                                .unwrap_or_default()
+                        let listed = listed_brushes(&library, &recents, shown, recent);
+                        #[cfg(test)]
+                        let listed = {
+                            let former =
+                                self.former_list_rows.then(|| former_listed_brushes(&library, &recents, shown, recent));
+                            self.list_row_snapshot_bytes = former
+                                .as_ref()
+                                .map_or(0, |rows| rows.capacity() * std::mem::size_of::<(&BrushInfo, Option<bool>)>());
+                            let mut old = former.map(Vec::into_iter);
+                            let mut streamed = listed;
+                            std::iter::from_fn(move || match &mut old {
+                                Some(rows) => rows.next(),
+                                None => streamed.next(),
+                            })
                         };
                         for (b, pinned) in listed {
                             // the brush in use, alone: a set opened brings back its own last
@@ -2475,6 +2526,289 @@ mod tests {
     use egui::{Event, PointerButton, RawInput, TouchDeviceId, TouchId, TouchPhase};
 
     use super::*;
+
+    #[test]
+    fn native_library_row_stream_preserves_borrowed_order_and_avoids_snapshot_payload() {
+        use std::{hint::black_box, mem::size_of};
+
+        // Bounded metadata-only long set. Both paths use the same live borrowed
+        // BrushInfo storage; neither is allowed to substitute a name or pointer.
+        const COUNT: usize = 4096;
+        let library = [
+            BrushSetInfo {
+                name: "Long set".into(),
+                brushes: (0..COUNT)
+                    .map(|i| BrushInfo { set: 0, index: i as u32, name: format!("Brush {i}"), id: i as u64 + 1 })
+                    .collect(),
+                icon: 0,
+                chosen: Some(0),
+                id: 1,
+            },
+            BrushSetInfo { name: "Empty set".into(), brushes: Vec::new(), icon: 1, chosen: None, id: 2 },
+        ];
+        // A Recent snapshot may contain positions no longer in the library:
+        // preserve the former filtering exactly, including order, duplicate
+        // positions, and the pinned flags. It still resolves the ordinary row
+        // name/ID from the same brush snapshot, not the Recent name/ID.
+        let recent = |set, index, pinned| RecentBrush { set, index, name: "Older label".into(), pinned, id: 99 };
+        let recents = [
+            recent(0, 6, true),
+            recent(1, 0, true),
+            recent(0, 3, false),
+            recent(u32::MAX, 0, false),
+            recent(0, COUNT as u32, false),
+            recent(0, 6, false),
+        ];
+        for shown in [0, 1, usize::MAX] {
+            for recent in [false, true] {
+                let former = former_listed_brushes(&library, &recents, shown, recent);
+                let mut streamed = listed_brushes(&library, &recents, shown, recent);
+                for (brush, pin) in former {
+                    let (actual, actual_pin) = streamed.next().expect("same admitted row");
+                    assert!(std::ptr::eq(brush, actual));
+                    assert_eq!(pin, actual_pin);
+                }
+                assert!(streamed.next().is_none());
+            }
+        }
+        let keys: Vec<_> = listed_brushes(&library, &recents, 0, true).map(|(b, pinned)| (b.id, pinned)).collect();
+        assert_eq!(keys, [(7, Some(true)), (4, Some(false)), (7, Some(false))]);
+        assert!(listed_brushes(&[], &recents, 0, true).next().is_none());
+
+        fn checksum<'a>(rows: impl Iterator<Item = (&'a BrushInfo, Option<bool>)>) -> (usize, u64) {
+            rows.fold((0, 0u64), |(n, hash), (b, pin)| {
+                (n + 1, hash.rotate_left(3) ^ b.id ^ u64::from(pin.is_some_and(|p| p)))
+            })
+        }
+        let old = former_listed_brushes(&library, &recents, 0, false);
+        let old_payload = old.capacity() * size_of::<(&BrushInfo, Option<bool>)>();
+        assert_eq!(old.len(), COUNT);
+        assert!(old_payload >= COUNT * size_of::<(&BrushInfo, Option<bool>)>());
+        let expected = checksum(old.into_iter());
+        assert_eq!(expected, checksum(listed_brushes(&library, &recents, 0, false)));
+
+        // Pair the old materialization with the very same streamed walk, 64
+        // bounded passes of 4,096 rows. Do not require a timing ratio on CI;
+        // the real Vec capacity above and lack of a list owner are the scoped
+        // source work witness. The source metadata stays allocated for both.
+        const PASSES: usize = 64;
+        let timed = |former| {
+            let started = Instant::now();
+            for _ in 0..PASSES {
+                let got = if former {
+                    checksum(former_listed_brushes(black_box(&library), &recents, 0, false).into_iter())
+                } else {
+                    checksum(listed_brushes(black_box(&library), &recents, 0, false))
+                };
+                assert_eq!(black_box(got), expected);
+            }
+            started.elapsed()
+        };
+        let former_time = timed(true);
+        let streamed_time = timed(false);
+        println!(
+            "NATIVE LIBRARY ROW STREAM: {COUNT} rows; former snapshot payload {old_payload} bytes, streamed 0; {PASSES} passes {former_time:?} / {streamed_time:?}"
+        );
+    }
+
+    /// Native render/readback of the actual Library::show, using the original
+    /// list materialization only when the fixture flag asks for it. Both paths
+    /// share all row, clip, input, preview, icon and text drawing code.
+    struct RowRaster {
+        ctx: egui::Context,
+        look: Look,
+        library: Library,
+        session: Arc<CanvasSession>,
+        gpu: menrva_gpu::Gpu,
+        renderer: egui_wgpu::Renderer,
+        target: menrva_gpu::wgpu::Texture,
+        time: f64,
+    }
+
+    impl RowRaster {
+        const SIZE: (u32, u32) = (1200, 700);
+
+        fn frame(&mut self, former: bool, capture: bool) -> Option<Vec<u8>> {
+            use menrva_gpu::wgpu;
+            self.library.former_list_rows = former;
+            self.time += 1.0 / 60.0;
+            let size = Self::SIZE;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(size.0 as f32, size.1 as f32))),
+                time: Some(self.time),
+                ..RawInput::default()
+            };
+            let Self { ctx, look, library, session, gpu, renderer, target, .. } = self;
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                let button = Rect::from_min_size(pos2(600.0, 10.0), vec2(40.0, 40.0));
+                library.show(ui.ctx(), look, session, crate::panel::Hang::Button(button), &mut Vec::new());
+            });
+            for (id, deltas) in std::mem::take(&mut output.textures_delta.set) {
+                for delta in &deltas {
+                    crate::interface_pass::upload(renderer, gpu, id, delta);
+                }
+            }
+            let screenshot = if capture {
+                let jobs = ctx.tessellate(output.shapes, 1.0);
+                let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: 1.0 };
+                let view = target.create_view(&Default::default());
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                let uploads = crate::interface_pass::record(
+                    renderer,
+                    gpu,
+                    &mut encoder,
+                    &view,
+                    wgpu::LoadOp::Clear(wgpu::Color { r: 0.13, g: 0.13, b: 0.13, a: 1.0 }),
+                    &jobs,
+                    &screen,
+                )
+                .expect("actual native brush library interface draw");
+                gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
+                Some(menrva_gpu::read_texture(gpu, target, size.0, size.1).expect("native brush library RGBA readback"))
+            } else {
+                None
+            };
+            for id in output.textures_delta.free {
+                renderer.free_texture(&id);
+            }
+            screenshot
+        }
+
+        fn compare(&mut self, expected: &[(u32, u32)], highlighted: Option<(u32, u32)>) -> Vec<u8> {
+            // Warm the actual chosen list and its font/icon atlas first. No
+            // background sample requests may perturb paired frames.
+            for _ in 0..3 {
+                self.frame(false, false);
+            }
+            assert!(self.library.wanted.is_empty() && self.library.drawing.is_none());
+            let old = self.frame(true, true).unwrap();
+            let old_rects = self.library.brush_rects.clone();
+            let old_sets = self.library.set_rects.clone();
+            let old_list = self.library.brush_list;
+            let old_scroll = self.library.list_at.to_bits();
+            let keys: Vec<_> = old_rects.iter().map(|r| r.0).collect();
+            assert_eq!(keys.as_slice(), expected);
+            assert_eq!(self.library.highlighted, highlighted);
+            let old_payload = self.library.list_row_snapshot_bytes;
+            assert!(old_payload >= expected.len() * std::mem::size_of::<(&BrushInfo, Option<bool>)>());
+            if expected.is_empty() {
+                assert_eq!(old_payload, 0);
+            }
+            let new = self.frame(false, true).unwrap();
+            assert_eq!(self.library.list_row_snapshot_bytes, 0);
+            assert_eq!(self.library.brush_rects, old_rects, "all row rectangles, including clipped rows");
+            assert_eq!(self.library.set_rects, old_sets);
+            assert_eq!(self.library.brush_list, old_list);
+            assert_eq!(self.library.list_at.to_bits(), old_scroll);
+            assert_eq!(self.library.highlighted, highlighted, "actual selected row");
+            assert!(self.library.wanted.is_empty() && self.library.drawing.is_none());
+            assert_eq!(old.len(), (Self::SIZE.0 * Self::SIZE.1 * 4) as usize);
+            assert!(old.chunks_exact(4).filter(|p| *p != &old[..4]).count() > 10_000, "nonblank actual panel");
+            assert!(
+                old == new,
+                "native interface pixels differ at byte {:?}",
+                old.iter().zip(&new).position(|(a, b)| a != b)
+            );
+            new
+        }
+    }
+
+    #[test]
+    fn native_library_row_stream_keeps_exact_ordinary_recent_and_empty_list_pixels() {
+        use menrva_gpu::{Gpu, wgpu};
+        let gpu = Gpu::headless().expect("actual native row rendering requires GPU");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        let empty = session.new_brush_set() as usize;
+        let empty_id = session.brush_library()[empty].id;
+        let main = session.new_brush_set() as usize;
+        let main_id = session.brush_library()[main].id;
+        assert!(session.rename_brush_set_by_id(main_id, "Warm rows".into()));
+        for i in 0..128 {
+            let id = session.new_brush_by_id(main_id).unwrap();
+            assert!(session.rename_brush_by_id(id, format!("Native brush {i}")));
+        }
+        let other = session.new_brush_set() as usize;
+        let other_id = session.brush_library()[other].id;
+        let other_brush = session.new_brush_by_id(other_id).unwrap();
+        assert!(session.rename_brush_by_id(other_brush, "Other native brush".into()));
+
+        let sets = session.brush_library();
+        let shown = sets.iter().position(|s| s.id == main_id).unwrap();
+        let empty = sets.iter().position(|s| s.id == empty_id).unwrap();
+        let rows = &sets[shown].brushes;
+        assert_eq!(rows.len(), 128);
+        let selected = rows[0].id;
+        assert!(session.select_brush_by_id(selected));
+        let chosen = (rows[0].set, rows[0].index);
+        session.clear_recent_brushes();
+        assert!(session.pin_recent_brush_by_id(selected, true));
+        assert!(session.pin_recent_brush_by_id(other_brush, true));
+        assert!(session.pin_recent_brush_by_id(rows[1].id, true));
+        assert!(session.pin_recent_brush_by_id(rows[1].id, false));
+        let recents = session.recent_brushes();
+        assert_eq!(
+            recents.iter().map(|b| (b.id, b.pinned)).collect::<Vec<_>>(),
+            [(selected, true), (other_brush, true), (rows[1].id, false)]
+        );
+
+        let ctx = egui::Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut library = Library { shown_set: Some(shown), ..Library::default() };
+        // Keep sample ownership fixed across the comparisons. This uses three
+        // actual native sample pixels, including the selected row and the
+        // cross-set Recent pin; rows without samples deliberately take the
+        // existing unavailable-picture route, not a synthetic preview texture.
+        for b in sets.iter().flat_map(|s| &s.brushes) {
+            library.previews.insert((b.set, b.index), None);
+        }
+        for b in [&rows[0], &rows[1], sets.iter().flat_map(|s| &s.brushes).find(|b| b.id == other_brush).unwrap()] {
+            let drawn = session.brush_preview(b.set, b.index, PREVIEW.0, PREVIEW.1).expect("actual native sample");
+            let shaded = under_name(&drawn.rgba, &b.name);
+            let rgba =
+                egui::ColorImage::from_rgba_premultiplied([drawn.width as usize, drawn.height as usize], &drawn.rgba);
+            assert!(rgba.pixels.iter().any(|p| p.a() != 0));
+            let texture = ctx.load_texture(format!("fixture native brush {}", b.id), rgba, TextureOptions::LINEAR);
+            library.previews.insert((b.set, b.index), Some(Preview { texture, shaded, seen: 0 }));
+        }
+        let size = RowRaster::SIZE;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native brush list row parity"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
+        let mut open = RowRaster { ctx, look: Look::default(), library, session, gpu, renderer, target, time: 0.0 };
+        let before = open.session.saved_brush_library();
+        let edits = open.session.edits();
+        let ordinary: Vec<_> = rows.iter().map(|b| (b.set, b.index)).collect();
+        let first = open.compare(&ordinary, Some(chosen));
+        assert_eq!(open.library.brush_rects.len(), 128);
+        assert!(open.library.brush_rects.last().unwrap().1.top() > size.1 as f32, "offscreen rows retained");
+        assert!(open.library.brush_rects[0].1.top() < size.1 as f32);
+
+        open.library.recent = true;
+        let recent_keys: Vec<_> = recents.iter().map(|b| (b.set, b.index)).collect();
+        let recent = open.compare(&recent_keys, Some(chosen));
+        assert!(first != recent, "actual different list and pin marks");
+        open.library.recent = false;
+        open.library.shown_set = Some(empty);
+        let none = open.compare(&[], None);
+        assert!(recent != none, "actual empty list differs from Recent");
+        assert_eq!(open.session.current_brush().id, selected);
+        assert_eq!(open.session.recent_brushes(), recents);
+        assert_eq!(open.session.saved_brush_library(), before);
+        assert_eq!(open.session.edits(), edits);
+        assert_eq!(open.gpu.errors(), 0);
+        println!("NATIVE LIBRARY ROW STREAM ORDINARY RECENT EMPTY EXACT PIXELS EXECUTED");
+    }
 
     /// The library open with a finger on it, as the window's touches reach the interface.
     struct Finger {
