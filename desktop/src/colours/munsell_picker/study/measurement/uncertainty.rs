@@ -2,7 +2,7 @@
 //! pair. Declarations are attached to this exact pair and one coordinate;
 //! nothing is written to either admitted sample or the drawing session.
 
-use super::{NumericRefusal, number, numeric_field};
+use super::{DraftError, NumericRefusal, number, numeric_field};
 use egui::Ui;
 use menrva_core::munsell::measurement::{
     Error as NumericError, Measurement,
@@ -61,7 +61,14 @@ impl UncertaintyState {
             return Err("Correct the rejected numeric entry; no scalar uncertainty is calculated.");
         }
         let optional = |s: &str, error| {
-            if s.trim().is_empty() { Ok(None) } else { number(s, NumericError::Input).map(Some).map_err(|_| error) }
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                number(s, NumericError::Input).map(Some).map_err(|e| match e {
+                    DraftError::Underflow => e.message(),
+                    DraftError::Invalid(_) => error,
+                })
+            }
         };
         let declaration = Declaration {
             u_a: optional(&self.values[0], "u(A) must be one finite number or blank (unknown).")?,
@@ -296,6 +303,47 @@ mod tests {
         let at = state.uncertainty.hits.fields[1].unwrap().center();
         entry(&mut state, at, "4", &mut frame);
         assert!((state.uncertainty.result(&a, &b).unwrap().unwrap().standard - 5.).abs() < 1e-12);
+        // All three declaration fields share the nonzero-to-zero parser
+        // refusal; the actual A/B report must never publish a guessed
+        // zero standard uncertainty or correlation from the token.
+        for (i, correction) in [(0, "3"), (1, "4"), (2, "0")] {
+            let at = state.uncertainty.hits.fields[i].unwrap().center();
+            entry(&mut state, at, "1e-400", &mut frame);
+            assert_eq!(state.uncertainty.values[i], "1e-400");
+            assert!(state.uncertainty.refusals[i].is_none());
+            assert_eq!(state.uncertainty.result(&a, &b), Err(DraftError::Underflow.message()));
+            let refused = copy(&mut state, &mut frame);
+            assert!(refused.starts_with(&normal));
+            assert!(refused.contains(DraftError::Underflow.message()));
+            assert!(!refused.contains("Combined u(B-A)"));
+            assert_eq!(state.slots[0].record.as_ref(), Some(&a));
+            assert_eq!(state.slots[1].record.as_ref(), Some(&b));
+            assert_eq!(state.report, Some(atlas));
+            let at = state.uncertainty.hits.fields[i].unwrap().center();
+            entry(&mut state, at, "-1e-400", &mut frame);
+            assert_eq!(state.uncertainty.result(&a, &b), Err(DraftError::Underflow.message()));
+            let at = state.uncertainty.hits.fields[i].unwrap().center();
+            entry(&mut state, at, correction, &mut frame);
+            assert!((state.uncertainty.result(&a, &b).unwrap().unwrap().standard - 5.).abs() < 1e-12);
+        }
+        let at = state.uncertainty.hits.fields[0].unwrap().center();
+        entry(&mut state, at, "-0.000E-999999", &mut frame);
+        let at = state.uncertainty.hits.fields[2].unwrap().center();
+        entry(&mut state, at, "0e999999", &mut frame);
+        let zero = state.uncertainty.result(&a, &b).unwrap().unwrap();
+        assert_eq!(zero.u_a.to_bits(), 1_u64 << 63);
+        assert_eq!(zero.rho, 0.);
+        assert_eq!(zero.standard, 4.);
+        let at = state.uncertainty.hits.fields[0].unwrap().center();
+        entry(&mut state, at, "5e-324", &mut frame);
+        let tiny = state.uncertainty.result(&a, &b).unwrap().unwrap();
+        assert_eq!(tiny.u_a.to_bits(), 1);
+        assert!(copy(&mut state, &mut frame).contains("Declared u(A) 5e-324"));
+        let at = state.uncertainty.hits.fields[0].unwrap().center();
+        entry(&mut state, at, "3", &mut frame);
+        assert!((state.uncertainty.result(&a, &b).unwrap().unwrap().standard - 5.).abs() < 1e-12);
+        eprintln!("NATIVE MEASUREMENT SCALAR DECIMAL UNDERFLOW REFUSAL EXECUTED");
+
         // Reuse the actual complete-token numeric editor. A refused paste
         // cannot cause the retained previous 4 to become a stale result.
         let at = state.uncertainty.hits.fields[1].unwrap().center();

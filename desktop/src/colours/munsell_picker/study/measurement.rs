@@ -84,28 +84,59 @@ fn numeric_refusal(s: &str) -> Option<NumericRefusal> {
         None
     }
 }
-fn number(s: &str, error: Error) -> Result<f64, Error> {
-    if numeric_refusal(s).is_some() {
-        return Err(error);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftError {
+    Invalid(Error),
+    Underflow,
+}
+impl From<Error> for DraftError {
+    fn from(error: Error) -> Self {
+        Self::Invalid(error)
     }
-    let v = s.trim().parse::<f64>().map_err(|_| error)?;
-    if v.is_finite() { Ok(v) } else { Err(error) }
+}
+impl DraftError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Invalid(error) => error.message(),
+            Self::Underflow => {
+                "A nonzero decimal entry rounds to zero at numerical precision. Enter a representable value or explicit zero; no numeric result admitted."
+            }
+        }
+    }
+}
+fn number(s: &str, error: Error) -> Result<f64, DraftError> {
+    if numeric_refusal(s).is_some() {
+        return Err(error.into());
+    }
+    let token = s.trim();
+    let v = token.parse::<f64>().map_err(|_| error)?;
+    if !v.is_finite() {
+        return Err(error.into());
+    }
+    // The complete token has already passed the standard float grammar.
+    // Exponent digits alone do not make a zero significand nonzero.
+    // Preserve signed/explicit zero and representable subnormals; only
+    // refuse a mathematically nonzero decimal whose parsed value is zero.
+    if v == 0. && token.bytes().take_while(|&b| b != b'e' && b != b'E').any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(DraftError::Underflow);
+    }
+    Ok(v)
 }
 impl Draft {
-    fn condition(&self) -> Result<Condition, Error> {
+    fn condition(&self) -> Result<Condition, DraftError> {
         match self.basis {
-            None => Err(Error::White),
+            None => Err(Error::White.into()),
             Some(Basis::AtlasC2) => Ok(Condition::atlas_c2()),
-            Some(Basis::DeclaredWhite) => Condition::declared(
+            Some(Basis::DeclaredWhite) => Ok(Condition::declared(
                 self.illuminant,
                 self.observer,
                 number(&self.white[0], Error::White)?,
                 number(&self.white[1], Error::White)?,
                 if self.illuminant == Illuminant::Other { &self.other } else { "" },
-            ),
+            )?),
         }
     }
-    fn record(&self) -> Result<Measurement, Error> {
+    fn record(&self) -> Result<Measurement, DraftError> {
         let [a, b, c] = [
             number(&self.values[0], Error::Input)?,
             number(&self.values[1], Error::Input)?,
@@ -115,14 +146,14 @@ impl Draft {
             Format::Xyz => Input::Xyz([a, b, c]),
             Format::Lab => Input::Lab([a, b, c]),
         };
-        Measurement::new(
+        Ok(Measurement::new(
             &self.name,
             self.condition()?,
             Method::new(self.geometry, self.backing, self.uv, &self.setup)?,
             input,
             self.origin,
             self.confirmed,
-        )
+        )?)
     }
     fn example(i: usize) -> Self {
         let vals = if i == 0 { ["51", "18", "-24"] } else { ["54", "20", "-23"] };
@@ -146,7 +177,7 @@ impl Draft {
 struct Slot {
     draft: Draft,
     record: Option<Measurement>,
-    error: Option<Error>,
+    error: Option<DraftError>,
     numeric_refusals: [Option<NumericRefusal>; 5],
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -591,6 +622,191 @@ mod tests {
         ]
     }
     #[test]
+    fn measurement_decimal_underflow_is_not_explicit_zero_or_subnormal() {
+        for token in ["1e-400", "-1e-400", "+.01E-399", "2e-324", "-2e-324", " 0.001e-400 "] {
+            assert_eq!(token.trim().parse::<f64>().unwrap(), 0.);
+            for error in [Error::Input, Error::White] {
+                assert_eq!(number(token, error), Err(DraftError::Underflow), "{token}");
+            }
+        }
+        for token in ["0", "+0.000", "-0", "-.000E-400", "0e999999", "-0.000E-999999", " 00.00e-9 "] {
+            let parsed = token.trim().parse::<f64>().unwrap();
+            assert_eq!(parsed, 0.);
+            assert_eq!(number(token, Error::Input).unwrap().to_bits(), parsed.to_bits(), "{token}");
+        }
+        // Even very large exponent digits do not describe a nonzero
+        // significand. Keep the standard parser's admission and sign.
+        for token in ["0e99999999999999999999999999999999", "-0e-99999999999999999999999999999999"] {
+            if let Ok(parsed) = token.parse::<f64>() {
+                if parsed.is_finite() {
+                    assert_eq!(parsed, 0.);
+                    assert_eq!(number(token, Error::Input).unwrap().to_bits(), parsed.to_bits());
+                }
+            }
+        }
+        for (token, bits) in [("3e-324", 1), ("5e-324", 1), ("-5e-324", (1_u64 << 63) | 1), ("1e-323", 2)] {
+            assert_eq!(number(token, Error::Input).unwrap().to_bits(), bits);
+        }
+        assert_eq!(number("5.2e1", Error::Input), Ok(52.));
+        assert_eq!(number("1.000e-12", Error::Input), Ok(1e-12));
+        for token in ["", "NaN", "inf", "1e999999", "1e", "0.0e+", "0x1", "1\n", "1_000"] {
+            assert_eq!(number(token, Error::Input), Err(Error::Input.into()), "{token}");
+        }
+        assert_eq!(number(&"0".repeat(65), Error::White), Err(Error::White.into()));
+    }
+
+    #[test]
+    fn native_measurement_nonzero_decimal_underflow_refusal_and_explicit_zero() {
+        use egui::{FullOutput, Key, OutputCommand, Shape};
+        fn text_at(shape: &Shape, text: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(t) if t.galley.text() == text => Some(t.pos + t.galley.size() / 2.),
+                Shape::Vec(children) => children.iter().find_map(|s| text_at(s, text)),
+                _ => None,
+            }
+        }
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut state = MeasurementState::default();
+        state.slots[0].draft =
+            Draft { format: Format::Xyz, values: ["1", "40", "20"].map(str::to_owned), ..Draft::example(0) };
+        state.slots[1].draft = Draft::example(1);
+        let b = state.slots[1].draft.record().unwrap();
+        state.slots[1].record = Some(b.clone());
+        let mut time = 0.;
+        let mut frame = |s: &mut MeasurementState, events| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 2250.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click = |s: &mut MeasurementState,
+                     p: Pos2,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            frame(s, pointer(p, true));
+            let out = frame(s, pointer(p, false));
+            frame(s, vec![]);
+            out
+        };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let enter = |s: &mut MeasurementState,
+                     at: Pos2,
+                     token: &str,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            click(s, at, frame);
+            frame(
+                s,
+                vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Paste(token.to_owned()),
+                ],
+            );
+            frame(s, vec![]);
+        };
+        let find = |out: &FullOutput, text| {
+            out.shapes.iter().find_map(|p| text_at(&p.shape, text).filter(|at| p.clip_rect.contains(*at)))
+        };
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![]);
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].record.as_ref().unwrap().input(), Input::Xyz([1., 40., 20.]));
+        let at = state.hits.atlas.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert!(state.report.is_some());
+
+        // Previously the raw nonzero X tokens admitted as zero; this is
+        // a real Record through the bounded ordinary object-colour model.
+        for token in ["1e-400", "-1e-400", "2e-324"] {
+            let at = state.hits.first_value.unwrap().center();
+            enter(&mut state, at, token, &mut frame);
+            assert_eq!(state.slots[0].draft.values[0], token);
+            assert!(state.slots[0].numeric_refusals[0].is_none());
+            assert!(state.slots[0].record.is_none() && state.report.is_none());
+            let at = state.hits.record.unwrap().center();
+            click(&mut state, at, &mut frame);
+            assert_eq!(state.slots[0].error, Some(DraftError::Underflow));
+            assert!(state.slots[0].record.is_none() && state.report.is_none());
+            let out = frame(&mut state, vec![]);
+            assert!(find(&out, DraftError::Underflow.message()).is_some());
+            assert!(find(&out, "Copy recorded coordinates").is_none());
+            assert_eq!(state.slots[1].record.as_ref(), Some(&b));
+        }
+
+        // Genuine zero, including its sign and exponent, is still valid.
+        // A representable subnormal also keeps its exact source bits;
+        // derived XYZ/Lab arithmetic still has the model's usual precision.
+        for (token, bits) in [("-0.000E-999999", 1_u64 << 63), ("0e999999", 0), ("5e-324", 1)] {
+            let at = state.hits.first_value.unwrap().center();
+            enter(&mut state, at, token, &mut frame);
+            let at = state.hits.record.unwrap().center();
+            click(&mut state, at, &mut frame);
+            assert!(state.slots[0].error.is_none());
+            let record = state.slots[0].record.as_ref().unwrap();
+            let Input::Xyz(xyz) = record.input() else { panic!("XYZ owner changed") };
+            assert_eq!(xyz[0].to_bits(), bits);
+            assert_eq!(&xyz[1..], &[40., 20.]);
+            let receipt = record.receipt();
+            if bits == 1 {
+                assert!(receipt.contains(&format!("Relative XYZ (Yw=100): {:.9e}", xyz[0])));
+            }
+            let out = frame(&mut state, vec![]);
+            let at = find(&out, "Copy recorded coordinates").unwrap();
+            let out = click(&mut state, at, &mut frame);
+            assert!(
+                out.platform_output.commands.iter().any(|cmd| matches!(cmd, OutputCommand::CopyText(t) if t==&receipt))
+            );
+            assert_eq!(state.slots[1].record.as_ref(), Some(&b));
+        }
+        // A declared white receives the same parser, then its stricter
+        // unchanged domain bounds. Zero is explicit but not a valid white.
+        let at = state.hits.declared.unwrap().center();
+        click(&mut state, at, &mut frame);
+        for (j, token) in ["96.42", "82.52"].into_iter().enumerate() {
+            let at = state.hits.white[j].unwrap().center();
+            enter(&mut state, at, token, &mut frame);
+        }
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].record.as_ref().unwrap().condition().white(), [96.42, 100., 82.52]);
+        let at = state.hits.white[0].unwrap().center();
+        enter(&mut state, at, "1e-400", &mut frame);
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].error, Some(DraftError::Underflow));
+        assert!(state.slots[0].record.is_none());
+        let at = state.hits.white[0].unwrap().center();
+        enter(&mut state, at, "0e-400", &mut frame);
+        let at = state.hits.record.unwrap().center();
+        click(&mut state, at, &mut frame);
+        assert_eq!(state.slots[0].error, Some(Error::White.into()));
+        assert!(state.slots[0].record.is_none());
+        assert_eq!(state.slots[1].record.as_ref(), Some(&b));
+        eprintln!("NATIVE MEASUREMENT DECIMAL UNDERFLOW REFUSAL EXECUTED");
+    }
+
+    #[test]
     fn native_measurement_copy_same_condition_receipt_preserves_raw_and_rounded_sign() {
         use egui::OutputCommand;
         let ctx = Context::default();
@@ -1003,7 +1219,7 @@ mod tests {
         assert!(s.slots[0].record.is_none() && s.slots[1].record.is_some() && s.report.is_none());
         let p = s.hits.record.unwrap().center();
         click(&mut s, p);
-        assert_eq!(s.slots[0].error, Some(Error::White));
+        assert_eq!(s.slots[0].error, Some(Error::White.into()));
         // Synthetic B remains independently preserved and reachable.
         let p = s.hits.b.unwrap().center();
         click(&mut s, p);
@@ -1048,6 +1264,6 @@ mod tests {
         assert!(s.slots[1].record.is_none() && s.report.is_none());
         let p = s.hits.record.unwrap().center();
         click(&mut s, p);
-        assert_eq!(s.slots[1].error, Some(Error::Input));
+        assert_eq!(s.slots[1].error, Some(Error::Input.into()));
     }
 }
