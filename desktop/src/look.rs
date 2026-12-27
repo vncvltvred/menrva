@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2};
@@ -233,8 +233,26 @@ impl Weight {
         }
     }
 
+    /// Egui owns each named family as an Arc<str>. Share just the four immutable
+    /// names rather than allocating and copying one for every measurement or text
+    /// run, including warmed layout-cache hits. Font definitions, not these names,
+    /// still own the faces and their locale-specific fallback order.
+    fn family(self) -> FontFamily {
+        static FAMILIES: LazyLock<[FontFamily; 4]> = LazyLock::new(|| {
+            [Weight::Regular, Weight::Medium, Weight::SemiBold, Weight::Bold]
+                .map(|weight| FontFamily::Name(weight.name().into()))
+        });
+        let index = match self {
+            Weight::Regular => 0,
+            Weight::Medium => 1,
+            Weight::SemiBold => 2,
+            Weight::Bold => 3,
+        };
+        FAMILIES[index].clone()
+    }
+
     pub fn font(self, size: f32) -> FontId {
-        FontId::new(size, FontFamily::Name(self.name().into()))
+        FontId::new(size, self.family())
     }
 }
 
@@ -287,7 +305,7 @@ fn fonts(system: Vec<(String, egui::FontData)>) -> egui::FontDefinitions {
         fonts.font_data.insert(name.clone(), Arc::new(egui::FontData::from_static(bytes)));
         let mut family = vec![name];
         family.extend(fallback.iter().cloned());
-        fonts.families.insert(FontFamily::Name(weight.name().into()), family);
+        fonts.families.insert(weight.family(), family);
     }
     fonts
         .families
@@ -1653,6 +1671,214 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The exact old per-call constructor, on this same artifact.
+    fn former_font(weight: super::Weight, size: f32) -> egui::FontId {
+        egui::FontId::new(size, egui::FontFamily::Name(weight.name().into()))
+    }
+
+    fn named_family(font: &egui::FontId) -> &std::sync::Arc<str> {
+        let egui::FontFamily::Name(name) = &font.family else { panic!("interface named family") };
+        name
+    }
+
+    const WEIGHTS: [super::Weight; 4] =
+        [super::Weight::Regular, super::Weight::Medium, super::Weight::SemiBold, super::Weight::Bold];
+
+    #[test]
+    fn native_interface_family_names_reuse_four_live_allocations() {
+        use std::{collections::HashSet, hint::black_box, sync::Arc, time::Instant};
+
+        // Warm all four names. Retain every old and new font ID simultaneously so
+        // allocator address reuse after drop cannot hide any distinct allocation.
+        let warm = WEIGHTS.map(|weight| weight.font(14.0));
+        let count = 4096;
+        let make = |i: usize, former| {
+            let w = WEIGHTS[i % WEIGHTS.len()];
+            let size = 10.0 + (i % 31) as f32 * 0.5;
+            if former { former_font(w, size) } else { w.font(size) }
+        };
+        let old: Vec<_> = (0..count).map(|i| make(i, true)).collect();
+        let new: Vec<_> = (0..count).map(|i| make(i, false)).collect();
+        let distinct =
+            |fonts: &[egui::FontId]| fonts.iter().map(|font| named_family(font).as_ptr()).collect::<HashSet<_>>().len();
+        assert_eq!(distinct(&old), count, "old ownership creates one allocation per call");
+        assert_eq!(distinct(&new), WEIGHTS.len(), "new ownership has exactly four fixed names");
+        for (i, (a, b)) in old.iter().zip(&new).enumerate() {
+            assert_eq!(a, b, "font ID content and size");
+            assert!(!Arc::ptr_eq(named_family(a), named_family(b)));
+            assert!(Arc::ptr_eq(named_family(b), named_family(&warm[i % 4])));
+        }
+        let old_payload = old.iter().map(|font| named_family(font).len()).sum::<usize>();
+        let retained_payload = warm.iter().map(|font| named_family(font).len()).sum::<usize>();
+        assert_eq!(old_payload, retained_payload * (count / WEIGHTS.len()));
+
+        // The actual installed definition keys use these same names; their
+        // fallback vectors are still independent owned font-library state.
+        let definitions = super::fonts(Vec::new());
+        for (weight, font) in WEIGHTS.into_iter().zip(&warm) {
+            let (key, chain) = definitions.families.get_key_value(&former_font(weight, 14.0).family).unwrap();
+            let egui::FontFamily::Name(key) = key else { panic!("installed interface key") };
+            assert!(Arc::ptr_eq(key, named_family(font)));
+            assert_eq!(chain.first().map(String::as_str), Some(weight.name()));
+        }
+
+        // Bounded same-artifact microbenchmark: equal warmed calls, varying sizes
+        // and weights, with black_box and no timing threshold on a shared machine.
+        // Count identity above is the deterministic work witness, not elapsed time.
+        let iterations = 16_384;
+        let timed = |former| {
+            let started = Instant::now();
+            for i in 0..iterations {
+                drop(black_box(make(black_box(i), former)));
+            }
+            started.elapsed()
+        };
+        let old_time = timed(true);
+        let new_time = timed(false);
+        println!(
+            "NATIVE INTERFACE FAMILY OWNERS: old {count}, shared {}; copied name bytes {old_payload}, retained {retained_payload}; {iterations} calls old {old_time:?}, new {new_time:?}",
+            WEIGHTS.len()
+        );
+    }
+
+    fn former_runs_job(
+        runs: &[(&str, super::Weight)],
+        size: f32,
+        colour: egui::Color32,
+        tracking: f32,
+    ) -> egui::text::LayoutJob {
+        let mut job = egui::text::LayoutJob::default();
+        for (words, weight) in runs {
+            let format = egui::text::TextFormat {
+                font_id: former_font(*weight, size),
+                color: colour,
+                extra_letter_spacing: tracking * size,
+                ..Default::default()
+            };
+            job.append(words, 0.0, format);
+        }
+        job
+    }
+
+    /// Exercise the actual galley and shaped native routes, including cache hits
+    /// and independently drawn cold shaped bytes. A new font-definition install
+    /// must still change real layout under the same interned family name.
+    #[test]
+    fn native_interface_family_reuse_preserves_glyphs_shaped_pixels_and_font_reinstall() {
+        use super::{TextLayout, Weight};
+        use egui::{Align, Color32, FontFamily, TextureHandle, TextureId};
+        use std::{
+            collections::HashMap,
+            hash::{Hash, Hasher},
+        };
+
+        let ctx = egui::Context::default();
+        // Read the real system fallback configuration once, then keep the bytes
+        // shared when changing the test's definitions. No global language change.
+        let definitions = super::fonts(super::system_fonts(menrva_core::app_language()));
+        let mut remapped = definitions.clone();
+        let mono = remapped.families[&FontFamily::Monospace].first().unwrap().clone();
+        remapped.families.get_mut(&Weight::Regular.family()).unwrap()[0] = mono;
+        let shaped_cache = egui::Id::unique("shaped_interface_text");
+        let clear_shaped = |ctx: &egui::Context| {
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<HashMap<u64, TextLayout>>(shaped_cache).clear());
+        };
+        let hash = |job: &egui::text::LayoutJob| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            job.hash(&mut h);
+            h.finish()
+        };
+
+        let mut regular_widths = Vec::new();
+        for (definitions, density) in [(definitions, 1.0), (remapped.clone(), 1.0), (remapped, 1.5)] {
+            ctx.set_fonts(definitions);
+            ctx.set_pixels_per_point(density);
+            // Admit a font install/density change before comparing actual layouts.
+            ctx.clone().run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            let mut pairs: Vec<(TextureHandle, TextureHandle)> = Vec::new();
+            let mut plain = 0usize;
+            let mut shaped = 0usize;
+            let mut width = 0.0;
+            let output = ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+                let painter = ui.painter();
+                assert_eq!(ui.ctx().pixels_per_point(), density);
+                let words = [
+                    ("iW iW iii W", "123", Weight::Regular, Weight::Regular),
+                    ("Gaußscher ", "Weichzeichner", Weight::Medium, Weight::Bold),
+                    ("ブラシ ", "工具 한글", Weight::SemiBold, Weight::Regular),
+                    ("طبقة ", "123.png", Weight::Regular, Weight::Bold),
+                    ("தூரிகை ", "क्षेत्र", Weight::Bold, Weight::Medium),
+                    ("การวาดภาพ ", "สี", Weight::SemiBold, Weight::Regular),
+                ];
+                for (i, (a, b, wa, wb)) in words.into_iter().enumerate() {
+                    let runs = [(a, wa), (b, wb)];
+                    let size = [15.5, 19.0, 21.0][i % 3];
+                    let paint = Color32::from_rgba_unmultiplied(155, 188, 205, 221);
+                    let mut old = former_runs_job(&runs, size, paint, super::TRACKING);
+                    let mut new = super::runs_job(&runs, size, paint, super::TRACKING);
+                    for job in [&mut old, &mut new] {
+                        job.wrap.max_width = if i == 0 { f32::INFINITY } else { 150.0 };
+                        job.wrap.max_rows = if i % 2 == 0 { 1 } else { 2 };
+                        job.halign = if i % 2 == 0 { Align::Min } else { Align::Center };
+                    }
+                    assert_eq!(old, new, "exact layout job, including all font names and metrics");
+                    assert_eq!(hash(&old), hash(&new), "exact warmed cache identity");
+                    clear_shaped(ui.ctx());
+                    let former = super::layout_job(painter, old);
+                    let warm = super::layout_job(painter, new.clone());
+                    assert_eq!(former.size(), warm.size());
+                    match (&former, &warm) {
+                        (TextLayout::Galley(a), TextLayout::Galley(b)) => {
+                            assert_eq!(a, b, "native egui glyphs, rows, meshes and elision");
+                            if i == 0 {
+                                width = a.size().x;
+                            }
+                            plain += 1;
+                        }
+                        (
+                            TextLayout::Shaped { texture: a, size, scale, centered },
+                            TextLayout::Shaped { texture: b, .. },
+                        ) => {
+                            assert_eq!(a.id(), b.id(), "same shaped cache owner");
+                            // Retain the actual old native texture, clear just the test
+                            // context cache, and independently draw the new job cold.
+                            clear_shaped(ui.ctx());
+                            let TextLayout::Shaped {
+                                texture: c,
+                                size: next_size,
+                                scale: next_scale,
+                                centered: next_centered,
+                            } = super::layout_job(painter, new)
+                            else {
+                                panic!("same native shaped route")
+                            };
+                            assert_eq!((*size, *scale, *centered), (next_size, next_scale, next_centered));
+                            assert_ne!(a.id(), c.id());
+                            pairs.push((a.clone(), c));
+                            shaped += 1;
+                        }
+                        _ => panic!("layout route changed with the same family contents"),
+                    }
+                }
+            });
+            assert!(plain >= 3 && shaped >= 3, "actual ordinary and complex-script owners");
+            let texels = |id: TextureId| {
+                let delta = output.textures_delta.set.get(&id).expect("actual independently drawn native text");
+                assert_eq!(delta.len(), 1);
+                assert!(delta[0].is_whole());
+                let egui::ImageData::Color(image) = &delta[0].image;
+                (image.size, image.pixels.clone())
+            };
+            for (a, b) in &pairs {
+                assert_eq!(texels(a.id()), texels(b.id()), "exact premultiplied native shaped pixels");
+            }
+            assert!(width > 0.0);
+            regular_widths.push(width);
+        }
+        assert_ne!(regular_widths[0], regular_widths[1], "same family name follows actual replaced face");
+        println!("NATIVE INTERFACE FAMILY GLYPH SHAPED PIXEL AND REINSTALL PARITY EXECUTED");
     }
 
     /// Text given room it fits in is drawn as [`super::text`] draws it, to the point: the same
