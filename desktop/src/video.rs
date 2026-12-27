@@ -1121,6 +1121,23 @@ mod ffmpeg {
         Ok((width, height, rate))
     }
 
+    /// Read one whole RGBA frame. An empty read is clean EOF only before any
+    /// byte of this frame; a truncated frame never becomes a shorter video.
+    fn read_raw_frame(input:&mut impl Read, rgba:&mut[u8])->Result<bool,String>{
+        if rgba.is_empty(){return Err("ffmpeg: empty raw frame size".into());}
+        let mut read=0usize;
+        while read<rgba.len(){
+            match input.read(&mut rgba[read..]){
+                Ok(0) if read==0=>return Ok(false),
+                Ok(0)=>return Err(format!("ffmpeg: incomplete raw frame ({read} of {} bytes)",rgba.len())),
+                Ok(n)=>read+=n,
+                Err(e) if e.kind()==ErrorKind::Interrupted=>continue,
+                Err(e)=>return Err(format!("ffmpeg: {e}")),
+            }
+        }
+        Ok(true)
+    }
+
     /// A video's frames read in order, from any of them on.
     pub struct Reader {
         path: PathBuf,
@@ -1129,6 +1146,9 @@ mod ffmpeg {
         rate: f64,
         /// ffmpeg giving the frames, and the number of the next.
         reading: Option<(Child, ChildStdout)>,
+        // None until the actual child reaches an end; only explicit seek
+        // can start a new decoder after EOF or a terminal failure.
+        terminal: Option<Result<(),String>>,
         next: u32,
     }
 
@@ -1141,7 +1161,7 @@ mod ffmpeg {
                 .output()
                 .map_err(|e| missing(&e))?;
             let (width, height, rate) = probe_dimensions(&probe)?;
-            Ok(Reader { path: path.to_owned(), width, height, rate, reading: None, next: 0 })
+            Ok(Reader { path: path.to_owned(), width, height, rate, reading: None, terminal:None, next: 0 })
         }
 
         /// Frames a second, as the video says.
@@ -1153,23 +1173,35 @@ mod ffmpeg {
         /// needs before it).
         pub fn seek(&mut self, i: u32) -> Result<(), String> {
             self.stop();
+            self.terminal=None;
             let mut c = run("ffmpeg");
+            // A decoder error must be a failed process, not an apparently
+            // complete shorter stream when ffmpeg can otherwise continue.
+            c.arg("-xerror");
             if i > 0 {
                 // (it gives the frames from this moment on: half a frame before, which rounding
                 // can't put after it)
                 c.args(["-ss", &format!("{:.6}", (f64::from(i) - 0.5) / self.rate)]);
             }
-            let mut child = c
-                .arg("-i")
+            let mut child = match c
+                // ffprobe gives coded-pixel width/height, not the display
+                // matrix's transposition. Keep the raw decoder's exact rows
+                // like the native readers; do not implicitly rotate those rows.
+                .args(["-noautorotate","-i"])
                 .arg(&self.path)
                 // Match the identical stream admitted by ffprobe -select_streams v:0.
                 .args(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| missing(&e))?;
-            let output = child.stdout.take().ok_or("ffmpeg gave no output")?;
+                .spawn(){
+                    Ok(child)=>child,
+                    Err(e)=>return self.failed(missing(&e)),
+                };
+            let Some(output)=child.stdout.take() else{
+                let _=child.kill();let _=child.wait();
+                return self.failed("ffmpeg gave no output".into());
+            };
             self.reading = Some((child, output));
             self.next = i;
             Ok(())
@@ -1181,10 +1213,13 @@ mod ffmpeg {
         /// When the next frame shows (seconds) and, if `wanted` says so of that, its picture; none
         /// after the last.
         pub fn frame(&mut self, wanted: impl FnOnce(f64) -> bool) -> Result<Option<super::Read>, String> {
+            if let Some(terminal)=&self.terminal{
+                return match terminal{Ok(())=>Ok(None),Err(e)=>Err(e.clone())};
+            }
             if self.reading.is_none() {
                 self.seek(0)?;
             }
-            let Some((_, output)) = &mut self.reading else { return Ok(None) };
+            let Some((_, output)) = &mut self.reading else { return Err("ffmpeg reader is unavailable".into()) };
             let len = (self.width as usize)
                 .checked_mul(self.height as usize)
                 .and_then(|n| n.checked_mul(4))
@@ -1192,15 +1227,41 @@ mod ffmpeg {
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(len).map_err(|_| menrva_core::tr("not enough memory for video frame").to_owned())?;
             rgba.resize(len, 0u8);
-            match output.read_exact(&mut rgba) {
-                Ok(()) => {
+            match read_raw_frame(output,&mut rgba) {
+                Ok(true) => {
                     let at = f64::from(self.next) / self.rate;
                     self.next += 1;
                     Ok(Some((at, wanted(at).then_some((rgba, self.width, self.height)))))
                 }
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(None),
-                Err(e) => Err(e.to_string()),
+                Ok(false)=>self.finish_eof(),
+                Err(e)=>self.failed(e),
             }
+        }
+
+        // EOF in stdout alone does not prove the decoder succeeded. Its
+        // ordinary child is reaped now, without killing it before status
+        // can be observed. Failed waits do not leave an owned child behind.
+        fn finish_eof(&mut self)->Result<Option<super::Read>,String>{
+            let Some((mut child,output))=self.reading.take()else{
+                return self.failed("ffmpeg reader is unavailable".into());
+            };
+            drop(output);
+            let done=match child.wait(){
+                Ok(status) if status.success()=>Ok(()),
+                Ok(status)=>Err(format!("ffmpeg: {status}")),
+                Err(e)=>{
+                    let _=child.kill();let _=child.wait();
+                    Err(format!("ffmpeg: {e}"))
+                }
+            };
+            self.terminal=Some(done.clone());
+            done.map(|()|None)
+        }
+
+        fn failed<T>(&mut self,error:String)->Result<T,String>{
+            self.stop();
+            self.terminal=Some(Err(error.clone()));
+            Err(error)
         }
 
         fn stop(&mut self) {
@@ -1278,6 +1339,176 @@ mod ffmpeg {
             }
             assert!(reader.frame(|_| true).unwrap().is_none());
             drop(reader);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+
+        // Real child stdout, with independently controlled byte boundaries
+        // and exit code. A successful early stop remains distinct from EOF.
+        #[cfg(unix)]
+        #[test]
+        fn native_ffmpeg_reader_distinguishes_exact_eof_partial_frame_and_failed_exit() {
+            let reader=|script:&str|{
+                let mut child=std::process::Command::new("sh").args(["-c",script])
+                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null()).spawn().unwrap();
+                let output=child.stdout.take().unwrap();
+                super::Reader { path:std::path::PathBuf::from("/not-a-video-reader-fixture"),
+                    width:2,height:1,rate:1.0,reading:Some((child,output)),terminal:None,next:0 }
+            };
+            let mut good=reader(r"printf '\001\002\003\004\005\006\007\010'; exit 0");
+            assert_eq!(good.frame(|_|true).unwrap(),Some((0.0,Some((vec![1,2,3,4,5,6,7,8],2,1)))));
+            assert!(good.frame(|_|true).unwrap().is_none());
+            assert!(good.reading.is_none(),"exit observed and child reaped");
+            assert!(good.frame(|_|panic!("EOF must not restart decoder")).unwrap().is_none());
+            let mut empty=reader("exit 0");
+            assert!(empty.frame(|_|true).unwrap().is_none());
+            assert!(empty.reading.is_none());
+            for (script,expected) in [
+                (r"printf '\001\002\003\004\005\006\007\010\011\012\013'; exit 0","3 of 8"),
+                (r"printf '\001\002\003\004\005\006\007\010'; exit 9","9"),
+            ] {
+                let mut r=reader(script);
+                // A deliberately unwanted frame still consumes one exact
+                // frame, but does not erase a subsequent decoder failure.
+                assert_eq!(r.frame(|_|false).unwrap(),Some((0.0,None)));
+                let err=r.frame(|_|panic!("no complete next frame")).unwrap_err();
+                assert!(err.contains(expected),"{err}");
+                assert!(r.reading.is_none());
+                assert_eq!(r.frame(|_|true).unwrap_err(),err,"terminal failure is sticky");
+            }
+            let mut failed=reader("exit 7");
+            assert!(failed.frame(|_|true).unwrap_err().contains("7"));
+            let mut partial=reader(r"printf '\001'; exit 0");
+            assert!(partial.frame(|_|true).unwrap_err().contains("1 of 8"));
+        }
+
+        #[test]
+        fn raw_frame_boundary_retries_interrupted_and_short_reads_without_padding() {
+            struct Chunks { bytes:std::io::Cursor<Vec<u8>>, interrupted:bool }
+            impl std::io::Read for Chunks {
+                fn read(&mut self, out:&mut[u8])->std::io::Result<usize>{
+                    if !self.interrupted {
+                        self.interrupted=true;
+                        return Err(std::io::ErrorKind::Interrupted.into());
+                    }
+                    let n=out.len().min(3);
+                    std::io::Read::read(&mut self.bytes,&mut out[..n])
+                }
+            }
+            let mut source=Chunks{bytes:std::io::Cursor::new((1u8..=9).collect()),interrupted:false};
+            let mut frame=[0;8];
+            assert!(super::read_raw_frame(&mut source,&mut frame).unwrap());
+            assert_eq!(frame,[1,2,3,4,5,6,7,8]);
+            assert!(super::read_raw_frame(&mut source,&mut frame).unwrap_err().contains("1 of 8"));
+            assert!(!super::read_raw_frame(&mut source,&mut frame).unwrap());
+            assert!(super::read_raw_frame(&mut source,&mut []).is_err());
+        }
+
+        #[cfg(not(any(windows,target_os="macos")))]
+        fn native_video_fixture_root(name:&str)->std::path::PathBuf{
+            let dir=std::env::temp_dir().join(format!("menrva-video-{name}-{}-{}",
+                std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            std::fs::create_dir(&dir).unwrap();dir
+        }
+
+        #[cfg(not(any(windows,target_os="macos")))]
+        #[test]
+        fn native_ffmpeg_rotation_metadata_never_changes_probed_coded_row_geometry() {
+            use std::process::Command;
+            let dir=native_video_fixture_root("rotation");
+            let plain=dir.join("original.mp4");let rotated=dir.join("display-90.mp4");
+            assert!(Command::new("ffmpeg").args(["-v","error","-y","-f","lavfi","-i",
+                "color=c=red:s=16x8:r=1:d=1,drawbox=x=8:y=0:w=8:h=8:color=blue:t=fill",
+                "-c:v","mpeg4","-q:v","2","-f","mp4"]).arg(&plain).status().unwrap().success());
+            let original=std::fs::read(&plain).unwrap();let mut bytes=original.clone();
+            // The actual generated MP4's tkhd display matrix is the
+            // fixture-only metadata edit. This works even on ffmpeg versions
+            // before the newer -display_rotation input option.
+            let typ=bytes.windows(4).position(|w|w==b"tkhd").unwrap();
+            let matrix=typ+4+match bytes[typ+4]{0=>40,1=>52,_=>panic!("unknown track header version")};
+            let values=|b:&[u8]|b[matrix..matrix+36].chunks_exact(4)
+                .map(|v|i32::from_be_bytes(v.try_into().unwrap())).collect::<Vec<_>>();
+            assert_eq!(values(&bytes),[65536,0,0,0,65536,0,0,0,1073741824]);
+            for (out,v) in bytes[matrix..matrix+36].chunks_exact_mut(4)
+                .zip([0i32,-65536,0,65536,0,0,0,0,1073741824]) {
+                out.copy_from_slice(&v.to_be_bytes());
+            }
+            std::fs::write(&rotated,&bytes).unwrap();
+            let probe=Command::new("ffprobe").args(["-v","error","-select_streams","v:0",
+                "-show_entries","stream_side_data=rotation","-of","csv=p=0"]).arg(&rotated).output().unwrap();
+            assert!(probe.status.success());
+            assert!(String::from_utf8_lossy(&probe.stdout).lines().any(|l|l.trim()=="90"));
+            let default_decode=|p:&std::path::Path|{
+                let out=Command::new("ffmpeg").args(["-v","error","-i"]).arg(p)
+                    .args(["-map","0:v:0","-f","rawvideo","-pix_fmt","rgba","-"]).output().unwrap();
+                assert!(out.status.success());out.stdout
+            };
+            let coded=default_decode(&plain);let auto=default_decode(&rotated);
+            assert_eq!(coded.len(),16*8*4);assert_eq!(auto.len(),coded.len());
+            assert_ne!(auto,coded,"auto-rotation changes row ordering even though byte count agrees");
+            let mut r=super::Reader::open(&rotated).unwrap();
+            let expected=Some((0.0,Some((coded,16,8))));
+            assert_eq!(r.frame(|_|true).unwrap(),expected);
+            assert!(r.frame(|_|true).unwrap().is_none());
+            assert!(r.frame(|_|true).unwrap().is_none());
+            r.seek(0).unwrap();assert_eq!(r.frame(|_|true).unwrap(),expected);
+            let rgba=&expected.as_ref().unwrap().1.as_ref().unwrap().0;
+            assert!(rgba[0]>245&&rgba[2]<10&&rgba[8*4]<10&&rgba[8*4+2]>245);
+            drop(r);assert_eq!(std::fs::read(&plain).unwrap(),original);
+            assert_eq!(std::fs::read(&rotated).unwrap(),bytes);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[cfg(not(any(windows,target_os="macos")))]
+        #[test]
+        fn native_ffmpeg_valid_probe_and_corrupt_packet_is_not_successful_eof() {
+            use std::process::Command;
+            let dir=native_video_fixture_root("failed-decode");
+            let good=dir.join("good.mp4");let broken=dir.join("broken.mp4");
+            assert!(Command::new("ffmpeg").args(["-v","error","-y","-f","lavfi","-i",
+                "testsrc=s=32x16:r=1:d=5","-c:v","mpeg4","-g","1","-pix_fmt","yuv420p","-f","mp4"])
+                .arg(&good).status().unwrap().success());
+            let actual=Command::new("ffprobe").args(["-v","error","-select_streams","v:0",
+                "-show_entries","packet=pos,size","-of","compact=p=0:nk=0"]).arg(&good).output().unwrap();
+            assert!(actual.status.success());
+            let packets=String::from_utf8(actual.stdout).unwrap();
+            let packet=packets.lines().nth(2).unwrap();
+            let field=|name:&str|packet.split('|').find_map(|v|v.strip_prefix(name)).unwrap().parse::<usize>().unwrap();
+            let(at,size)=(field("pos="),field("size="));assert!(size>12);
+            let original=std::fs::read(&good).unwrap();let mut damaged=original.clone();
+            assert!(damaged[at..at+12].iter().any(|&v|v!=0));
+            damaged[at..at+12].fill(0);std::fs::write(&broken,&damaged).unwrap();
+            // Actual positive source, early caller cancellation, then
+            // source with an unchanged stream table but invalid third packet.
+            let mut whole=Vec::new();
+            assert_eq!(super::super::read_frames(&good,|rgba,w,h,_|{
+                assert_eq!((w,h,rgba.len()),(32,16,32*16*4));whole.push(rgba);true
+            }).unwrap(),5);
+            assert_eq!(super::super::read_frames(&good,|_,_,_,_|false).unwrap(),1);
+            let mut r=super::Reader::open(&broken).expect("valid probe despite damaged third packet");
+            let mut prefix=Vec::new();
+            let failure=loop {
+                match r.frame(|_|true) {
+                    Ok(Some((_,Some((rgba,32,16)))))=>prefix.push(rgba),
+                    Ok(other)=>panic!("damaged decoder reported successful end: {other:?}"),
+                    Err(e)=>break e,
+                }
+            };
+            assert!(failure.contains("ffmpeg"),"{failure}");
+            // Error-task scheduling may withhold already decoded frames;
+            // a decoder can even emit a concealed frame before failing.
+            // Check only the actual preceding two undamaged packet pixels;
+            // the authoritative gate is the failed terminal status.
+            assert!(prefix.len()<=whole.len());
+            assert!(prefix.iter().take(2).zip(&whole).all(|(a,b)|a==b));
+            assert!(r.reading.is_none());assert_eq!(r.frame(|_|true).unwrap_err(),failure);
+            let mut count=0;
+            assert!(super::super::read_frames(&broken,|_,_,_,_|{count+=1;true}).is_err());
+            assert!(count<=5);
+            drop(r);
+            assert_eq!(std::fs::read(&good).unwrap(),original);
+            assert_eq!(std::fs::read(&broken).unwrap(),damaged);
             std::fs::remove_dir_all(dir).unwrap();
         }
 
