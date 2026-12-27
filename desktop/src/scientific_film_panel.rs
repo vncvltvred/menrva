@@ -9,6 +9,8 @@ mod curvature;
 use curvature::CurvaturePanel;
 mod directional_gloss;
 use directional_gloss::DirectionalGlossPanel;
+mod drying_skin;
+use drying_skin::DryingSkinPanel;
 mod marangoni;
 use marangoni::MarangoniPanel;
 mod sag;
@@ -40,9 +42,10 @@ enum Page {
     SpecimenBending,
     DirectionalGloss,
     Settling,
+    DryingSkin,
 }
 impl Page {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -56,6 +59,7 @@ impl Page {
         Self::SpecimenBending,
         Self::DirectionalGloss,
         Self::Settling,
+        Self::DryingSkin,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -72,6 +76,7 @@ impl Page {
             Self::SpecimenBending => tr("Specimen bending"),
             Self::DirectionalGloss => tr("Directional gloss"),
             Self::Settling => tr("Pigment settling"),
+            Self::DryingSkin => tr("Drying skin"),
         }
     }
 }
@@ -96,6 +101,7 @@ pub(crate) struct FilmPanel {
     specimen_bending: SpecimenBendingPanel,
     directional_gloss: DirectionalGlossPanel,
     settling: SettlingPanel,
+    drying_skin: DryingSkinPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -124,6 +130,7 @@ impl Default for FilmPanel {
             specimen_bending: SpecimenBendingPanel::default(),
             directional_gloss: DirectionalGlossPanel::default(),
             settling: SettlingPanel::default(),
+            drying_skin: DryingSkinPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -182,6 +189,7 @@ impl FilmPanel {
             Page::SpecimenBending => self.specimen_bending.show(ui),
             Page::DirectionalGloss => self.directional_gloss.show(ui),
             Page::Settling => self.settling.show(ui),
+            Page::DryingSkin => self.drying_skin.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -569,7 +577,15 @@ mod tests {
         let settled = panel.settling.evidence();
         assert_ne!(settled, initial_settling);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
+        let drying_before = panel.drying_skin.evidence();
+        page(&mut panel, Page::DryingSkin, &mut frame);
+        let at = panel.drying_skin.button_rect(1).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let drying_after = panel.drying_skin.evidence();
+        assert_ne!(drying_after, drying_before);
+        assert_eq!(panel.settling.evidence(), settled);
         page(&mut panel, Page::Hiding, &mut frame);
+        assert_eq!(panel.drying_skin.evidence(), drying_after);
         assert_eq!(panel.settling.evidence(), settled);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
         panel.film.coverage = 0.31;
@@ -583,6 +599,7 @@ mod tests {
             "virtual directional study resets with other virtual examples"
         );
         assert_eq!(panel.settling.evidence(), initial_settling, "virtual storage study resets with other examples");
+        assert_eq!(panel.drying_skin.evidence(), drying_before, "detached drying resets with other examples");
         assert_eq!(panel.specimen_bending.evidence(), calculated, "virtual-example reset is not specimen clear");
         page(&mut panel, Page::SpecimenBending, &mut frame);
         assert_eq!(panel.specimen_bending.evidence(), calculated);

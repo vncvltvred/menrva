@@ -8,6 +8,8 @@ use std::fmt;
 pub mod curvature;
 /// Detached directional brushstroke highlight and virtual energy envelope.
 pub mod directional_gloss;
+/// Detached evaporation-induced concentration and local mobility study.
+pub mod drying_skin;
 /// Detached area-weighted surface-tension-gradient and tracer study.
 pub mod marangoni;
 /// Independent explicit virtual gravity/yield material-flow study.
