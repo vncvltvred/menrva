@@ -566,17 +566,7 @@ impl MeasurementState {
 fn atlas_text(hit: AtlasMatch) -> String {
     let r = hit.reference;
     let name = chips().get(r.index).map(notation).unwrap_or_else(|| "unavailable".into());
-    let raw = r.raw_y_mgo.map_or("n/a (ideal neutral)".into(), |v| format!("{v:.7}"));
-    format!(
-        "{name} — historical C / 2°\nRaw MgO Y% {raw}; normalized relative XYZ {:.9} {:.9} {:.9}\nUnadapted Lab {:.9} {:.9} {:.9}\n{}",
-        r.xyz[0],
-        r.xyz[1],
-        r.xyz[2],
-        r.lab[0],
-        r.lab[1],
-        r.lab[2],
-        hit.difference.receipt()
-    )
+    format!("{name} — historical C / 2°\n{}\n{}", r.coordinate_receipt(), hit.difference.receipt())
 }
 
 #[cfg(test)]
@@ -643,7 +633,10 @@ mod tests {
             "individual 9-decimal coordinate retains a visible negative magnitude"
         );
         let expected = format!("A: {}\n\nB: {}\n\n{}", a.receipt(), single, d.receipt());
-        assert!(expected.contains("Δb* +0.000000") && expected.contains("Δh_ab angle +0.000°"));
+        assert!(expected.contains(&format!("Δb* {:+.6e}", d.db)));
+        assert!(expected.contains(&format!("Δh_ab angle {:+.3e}°", d.hue.unwrap())));
+        assert!(d.de00 > 0. && d.de00 < 0.0000005 && expected.contains(&format!("ΔE00 {:.6e}", d.de00)));
+        assert!(d.de76 > 0. && d.de76 < 0.0000005 && expected.contains(&format!("ΔE76 {:.6e}", d.de76)));
         let out = frame(&mut s, vec![]);
         let at = out
             .shapes
@@ -663,6 +656,71 @@ mod tests {
             out.platform_output.commands.iter().any(|cmd| matches!(cmd,OutputCommand::CopyText(t) if t==&expected))
         );
         assert_eq!(compare(s.slots[0].record.as_ref().unwrap(), s.slots[1].record.as_ref().unwrap()).unwrap(), d);
+        // Actual declared small XYZ coordinates, not a fabricated formatter
+        // receipt: re-record and use the real numerical clipboard action.
+        s.slots[1].draft =
+            Draft { format: Format::Xyz, values: ["1e-12", "2e-12", "3e-12"].map(str::to_owned), ..Draft::example(1) };
+        s.slots[1].record = None;
+        frame(&mut s, vec![]);
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at);
+        let tiny = s.slots[1].record.as_ref().unwrap();
+        assert_eq!(tiny.input(), Input::Xyz([1e-12, 2e-12, 3e-12]));
+        let tiny_receipt = tiny.receipt();
+        assert!(tiny_receipt.contains("Relative XYZ (Yw=100): 1.000000000e-12 2.000000000e-12 3.000000000e-12"));
+        let out = frame(&mut s, vec![]);
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, "Copy recorded coordinates").filter(|p| s.clip_rect.contains(*p)))
+            .unwrap();
+        let out = click(&mut s, at);
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(cmd,OutputCommand::CopyText(t) if t==&tiny_receipt))
+        );
+
+        // Nearly identical original-C source with a tiny but nonzero
+        // residual. Actual Compare atlas and Copy numerical report share
+        // exactly the same formatted source coordinates and differences.
+        let source = menrva_core::munsell::measurement::reference(candidate).unwrap();
+        let mut xyz = source.xyz;
+        xyz[0] += 1e-8;
+        s.slots[1].draft.values = xyz.map(|v| v.to_string());
+        s.slots[1].record = None;
+        frame(&mut s, vec![]);
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at);
+        let at = s.hits.atlas.unwrap().center();
+        click(&mut s, at);
+        let (selected, nearest) = s.report.unwrap().result.unwrap();
+        assert_eq!(selected.reference, source);
+        assert_eq!(nearest.reference, source);
+        assert!(selected.difference.de00 > 0. && selected.difference.de00 < 0.0000005);
+        let sample = s.slots[1].record.as_ref().unwrap();
+        let expected_atlas = format!(
+            "Sample: {}\n\nSelected numerical target: {}\n\nNearest discrete numerical target: {}\nNo color applied or palette changed.",
+            sample.receipt(),
+            atlas_text(selected),
+            atlas_text(nearest)
+        );
+        assert!(expected_atlas.contains(&source.coordinate_receipt()));
+        assert!(expected_atlas.contains(&format!("ΔE00 {:.6e}", selected.difference.de00)));
+        let out = frame(&mut s, vec![]);
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, "Copy numerical atlas report").filter(|p| s.clip_rect.contains(*p)))
+            .unwrap();
+        let out = click(&mut s, at);
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd,OutputCommand::CopyText(t) if t==&expected_atlas))
+        );
+        assert_eq!(s.slots[1].record.as_ref().unwrap().input(), Input::Xyz(xyz));
+        assert_eq!(s.report.unwrap().result.unwrap(), (selected, nearest));
+        eprintln!("NATIVE MEASUREMENT COPY SUBPRECISION NONZERO EXECUTED");
         eprintln!("NATIVE MEASUREMENT COPY EXACT CANONICAL ROUNDED ZERO RECEIPT EXECUTED");
     }
 

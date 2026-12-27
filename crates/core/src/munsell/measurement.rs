@@ -296,19 +296,18 @@ fn label(s: &str, most: usize, required: bool) -> Result<String, Error> {
     Ok(s.to_owned())
 }
 
-/// A negative quantity that rounds to zero has no visible negative
-/// magnitude at the stated receipt precision. Canonicalize only that
-/// already-formatted zero; keep declared inputs and all derived f64s.
+/// Keep the ordinary fixed display precision for legibility. If a
+/// genuinely nonzero numerical value would otherwise look exactly zero,
+/// switch only that value to scientific notation. Only actual signed
+/// zero is canonicalized; declared inputs and all derived f64s are kept.
 fn displayed_rounded(value: f64, precision: usize, signed: bool) -> String {
-    let mut text = if signed { format!("{value:+.precision$}") } else { format!("{value:.precision$}") };
-    if text.starts_with('-') && text[1..].bytes().all(|b| b == b'0' || b == b'.') {
-        if signed {
-            text.replace_range(..1, "+");
-        } else {
-            text.remove(0);
-        }
+    let value = if value == 0.0 { 0.0 } else { value };
+    let fixed = if signed { format!("{value:+.precision$}") } else { format!("{value:.precision$}") };
+    if value != 0.0 && fixed.trim_start_matches(['+', '-']).bytes().all(|b| b == b'0' || b == b'.') {
+        if signed { format!("{value:+.precision$e}") } else { format!("{value:.precision$e}") }
+    } else {
+        fixed
     }
-    text
 }
 
 /// A source-declared identity plus numerical coordinates under the supplied
@@ -421,7 +420,7 @@ impl Measurement {
         let xy =
             self.chromaticity().map_or("undefined (black)".into(), |v| format!("{} {}", number(v[0]), number(v[1])));
         format!(
-            "{}\n{}\n{}\n{}\nDeclared input: {}\nRelative XYZ (Yw=100): {} {} {}\nCIELAB (same white): {} {} {}\nxy: {}\nDerived numbers rounded for display, not instrument uncertainty. No RGB, spectrum, pigment, appearance/calibration or mixing inference.",
+            "{}\n{}\n{}\n{}\nDeclared input: {}\nRelative XYZ (Yw=100): {} {} {}\nCIELAB (same white): {} {} {}\nxy: {}\nDerived numbers rounded for display; nonzero values that would display as zero use scientific notation. Tiny residuals may reflect arithmetic roundoff. Instrument uncertainty is not assessed. No RGB, spectrum, pigment, appearance/calibration or mixing inference.",
             self.name,
             self.origin.label(),
             self.condition.description(),
@@ -455,9 +454,9 @@ impl Difference {
     pub fn receipt(self) -> String {
         let hue = self.hue.map_or("undefined achromatic hue".into(), |h| format!("{}°", displayed_rounded(h, 3, true)));
         let [dl, da, db, dc] = [self.dl, self.da, self.db, self.dc].map(|v| displayed_rounded(v, 6, true));
+        let [de00, de76] = [self.de00, self.de76].map(|v| displayed_rounded(v, 6, false));
         format!(
-            "ΔE00 {:.6}; ΔE76 {:.6}\nB-A: ΔL* {dl}, Δa* {da}, Δb* {db}, ΔC* {dc}; Δh_ab angle {hue}.\nRounded numerical differences, not instrument uncertainty. No universal visibility or pass/fail tolerance.",
-            self.de00, self.de76
+            "ΔE00 {de00}; ΔE76 {de76}\nB-A: ΔL* {dl}, Δa* {da}, Δb* {db}, ΔC* {dc}; Δh_ab angle {hue}.\nNumerical values rounded for display; nonzero values that would display as zero use scientific notation. Tiny residuals may reflect arithmetic roundoff. Instrument uncertainty is not assessed. No universal visibility or pass/fail tolerance."
         )
     }
 }
@@ -499,6 +498,16 @@ pub struct SourceReference {
     pub xyz: Triple,
     pub lab: Triple,
     pub raw_y_mgo: Option<f64>,
+}
+impl SourceReference {
+    /// Numerical source coordinates for the matching displayed/copied atlas
+    /// report. The same precision policy applies to derived model residuals.
+    pub fn coordinate_receipt(&self) -> String {
+        let raw = self.raw_y_mgo.map_or("n/a (ideal neutral)".to_owned(), |v| displayed_rounded(v, 7, false));
+        let [x, y, z] = self.xyz.map(|v| displayed_rounded(v, 9, false));
+        let [l, a, b] = self.lab.map(|v| displayed_rounded(v, 9, false));
+        format!("Raw MgO Y% {raw}; normalized relative XYZ {x} {y} {z}\nUnadapted Lab {l} {a} {b}")
+    }
 }
 fn source_c(index: usize) -> Option<SourceReference> {
     let m = source_metrics(index)?;
@@ -583,9 +592,16 @@ mod tests {
         assert!(d.db < 0. && d.hue.unwrap() < 0.);
         assert_eq!(format!("{:+.6}", d.db), "-0.000000");
         assert_eq!(format!("{:+.3}", d.hue.unwrap()), "-0.000");
-        assert!(d.receipt().contains("Δb* +0.000000"));
-        assert!(d.receipt().contains("Δh_ab angle +0.000°"));
-        assert!(!d.receipt().contains("-0.000000"));
+        assert!(d.de00 > 0. && d.de00 < 0.0000005 && d.de76 > 0. && d.de76 < 0.0000005);
+        let receipt = d.receipt();
+        assert!(receipt.contains(&format!("Δb* {:+.6e}", d.db)));
+        assert!(receipt.contains(&format!("Δh_ab angle {:+.3e}°", d.hue.unwrap())));
+        assert!(receipt.contains(&format!("ΔE00 {:.6e}; ΔE76 {:.6e}", d.de00, d.de76)));
+        assert!(receipt.contains("Instrument uncertainty is not assessed"));
+        let reversed = compare(&b, &a).unwrap();
+        assert!(reversed.db > 0. && reversed.hue.unwrap() > 0.);
+        assert!(reversed.receipt().contains(&format!("Δb* {:+.6e}", reversed.db)));
+        assert!(reversed.receipt().contains(&format!("Δh_ab angle {:+.3e}°", reversed.hue.unwrap())));
         assert_eq!(compare(&a, &b).unwrap(), d);
         assert_eq!(b.input(), Input::Lab([50., 20., -1e-7]));
 
@@ -594,8 +610,16 @@ mod tests {
         assert_eq!(format!("{:.9}", derived.lab()[2]), "-0.000000000");
         let receipt = derived.receipt();
         assert!(receipt.contains(&format!("Declared input: {}", derived.input().description())));
-        assert!(receipt.contains("CIELAB (same white): 50.000000000 0.000000000 0.000000000"));
+        assert!(receipt.contains(&format!(" {:.9e}\nxy:", derived.lab()[2])));
         assert_eq!(derived.input(), Input::Lab([50., 0., -1e-11]));
+        // Actual very small user-declared relative XYZ remains nonzero in
+        // both the raw input and the formatted, same-white numeric receipt.
+        let tiny_xyz = sample(Input::Xyz([1e-12, 2e-12, 3e-12]));
+        let receipt = tiny_xyz.receipt();
+        assert_eq!(tiny_xyz.xyz(), [1e-12, 2e-12, 3e-12]);
+        assert!(receipt.contains(&format!("Declared input: {}", tiny_xyz.input().description())));
+        assert!(receipt.contains("Relative XYZ (Yw=100): 1.000000000e-12 2.000000000e-12 3.000000000e-12"));
+        assert!(receipt.contains("xy: 0.166666667 0.333333333"));
         let exact_negative_zero = sample(Input::Lab([50., -0.0, 0.]));
         assert!(
             exact_negative_zero
@@ -603,13 +627,24 @@ mod tests {
                 .contains(&format!("Declared input: {}", exact_negative_zero.input().description()))
         );
 
+        assert_eq!(displayed_rounded(-0.0, 9, false), "0.000000000");
+        assert_eq!(displayed_rounded(-0.0, 6, true), "+0.000000");
+        assert_eq!(displayed_rounded(0.0, 3, true), "+0.000");
+        let identical = compare(&a, &a).unwrap();
+        assert_eq!(identical.de00, 0.);
+        assert_eq!(identical.de76, 0.);
+        assert_eq!(identical.hue, Some(0.));
+        assert!(identical.receipt().contains("ΔE00 0.000000; ΔE76 0.000000"));
+        assert!(identical.receipt().contains("Δb* +0.000000"));
+        assert!(identical.receipt().contains("Δh_ab angle +0.000°"));
         let nonzero = compare(&a, &sample(Input::Lab([50., 20., -0.000001]))).unwrap();
         assert!(nonzero.receipt().contains("Δb* -0.000001"));
         let hue = |h: f64| {
             let r = h.to_radians();
             sample(Input::Lab([50., 20. * r.cos(), 20. * r.sin()]))
         };
-        for (requested, shown) in [(-0.0004, "+0.000°"), (0.0004, "+0.000°"), (-0.0006, "-0.001°"), (0.0006, "+0.001°")]
+        for (requested, shown) in
+            [(-0.0004, "-4.000e-4°"), (0.0004, "+4.000e-4°"), (-0.0006, "-0.001°"), (0.0006, "+0.001°")]
         {
             let d = compare(&hue(0.), &hue(requested)).unwrap();
             assert!((d.hue.unwrap() - requested).abs() < 1e-9);
@@ -629,7 +664,30 @@ mod tests {
         assert_eq!(neutral.hue, None);
         assert!(neutral.receipt().contains("undefined achromatic hue"));
         assert!(sample(Input::Lab([0.; 3])).receipt().contains("xy: undefined (black)"));
+        let black = reference(lookup_notation("N0").unwrap()).unwrap();
+        assert!(
+            black.coordinate_receipt().contains(
+                "Raw MgO Y% n/a (ideal neutral); normalized relative XYZ 0.000000000 0.000000000 0.000000000"
+            )
+        );
+        let source = reference(lookup_notation("5R 4/6").unwrap()).unwrap();
+        assert!(source.coordinate_receipt().contains(&format!(
+            "normalized relative XYZ {:.9} {:.9} {:.9}",
+            source.xyz[0], source.xyz[1], source.xyz[2]
+        )));
+        // Actual nearly equal selected source target; the source values
+        // and nearest reference continue using the original f64s.
+        let mut xyz = source.xyz;
+        xyz[0] += 1e-8;
+        let near = sample(Input::Xyz(xyz));
+        let atlas = compare_reference(&near, source.index).unwrap();
+        assert!(atlas.difference.de00 > 0. && atlas.difference.de00 < 0.0000005);
+        assert!(atlas.difference.de76 > 0. && atlas.difference.de76 < 0.0000005);
+        assert!(atlas.difference.receipt().contains(&format!("ΔE00 {:.6e}", atlas.difference.de00)));
+        assert_eq!(atlas.reference, source);
+        assert_eq!(nearest_reference(&near).unwrap().reference, source);
         eprintln!("NATIVE MEASUREMENT SIGNED ZERO RECEIPT AND CIRCULAR HUE EXECUTED");
+        eprintln!("NATIVE MEASUREMENT SUBPRECISION NONZERO RECEIPT EXECUTED");
     }
 
     #[test]
