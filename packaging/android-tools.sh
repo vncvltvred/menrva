@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Resolve the Linux CI Android build-verification tools once, before assembly.
-# prepare may restore the already-pinned NDK; check never installs or reselects.
+# Resolve the Linux Android prerequisites once before Gradle or native compilation.
+# Release prepare/check require the APK verifiers; CI prepare-ci/check-ci require
+# only the pinned compiler, not release packaging or signing tools.
+# Preparation may restore the pinned NDK; checks never install or reselect.
 set -euo pipefail
 
 fail() { printf '::error::%s\n' "$*" >&2; exit 1; }
@@ -17,11 +19,18 @@ ndk="$sdk/ndk/$version"
 llvm="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 readelf="$llvm/llvm-readelf"
 
-ndk_ready() {
+ndk_compiler_ready() {
     regular_executable "$llvm/clang" &&
-        regular_executable "$readelf" &&
         [[ -f "$ndk/source.properties" ]] &&
         [[ "$(sed -n 's/^Pkg\.Revision[[:space:]]*=[[:space:]]*//p' "$ndk/source.properties" | tr -d '\r')" == "$version" ]]
+}
+ndk_ready() { ndk_compiler_ready && regular_executable "$readelf"; }
+
+restore_ndk() {
+    local manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+    require_executable "$manager"
+    # Preserve the sdkmanager exit status; yes may receive SIGPIPE.
+    (set +o pipefail; yes | "$manager" --install "ndk;$version" >/dev/null)
 }
 
 check_tools() {
@@ -51,10 +60,7 @@ case "${1:-}" in
         tools="$(printf '%s\n' "${candidates[@]%/}" | LC_ALL=C sort -V | tail -n 1)"
         check_tools "$tools"
         if ! ndk_ready; then
-            manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-            require_executable "$manager"
-            # Preserve the sdkmanager exit status; yes may receive SIGPIPE.
-            (set +o pipefail; yes | "$manager" --install "ndk;$version" >/dev/null)
+            restore_ndk
         fi
         require_executable "$llvm/clang"
         require_executable "$readelf"
@@ -73,5 +79,22 @@ case "${1:-}" in
         ndk_ready || fail "Pinned Android NDK is missing or incomplete: $ndk"
         check_tools "${MENRVA_ANDROID_BUILD_TOOLS:?Build-Tools must be prepared before assembly}"
         ;;
-    *) fail "Usage: android-tools.sh prepare|check" ;;
+    prepare-ci)
+        [[ $# == 1 ]] || fail "Usage: android-tools.sh prepare-ci"
+        if ! ndk_compiler_ready; then
+            restore_ndk
+        fi
+        require_executable "$llvm/clang"
+        ndk_compiler_ready || fail "Pinned Android compiler is missing or incomplete: $ndk"
+        printf 'ANDROID_NDK_HOME=%s\n' "$ndk" >>"${GITHUB_ENV:?GITHUB_ENV must be set}"
+        printf 'Android CI compiler prerequisite: NDK %s\n' "$version"
+        ;;
+    check-ci)
+        [[ $# == 1 ]] || fail "Usage: android-tools.sh check-ci"
+        [[ "${ANDROID_NDK_HOME:-}" == "$ndk" ]] ||
+            fail "Android CI compiler must be prepared before Gradle checks"
+        require_executable "$llvm/clang"
+        ndk_compiler_ready || fail "Pinned Android compiler is missing or incomplete: $ndk"
+        ;;
+    *) fail "Usage: android-tools.sh prepare|check|prepare-ci|check-ci" ;;
 esac

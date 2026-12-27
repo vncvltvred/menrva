@@ -55,8 +55,10 @@ jobs:
       - run: python3 -B packaging/linux/flatpak/test.py
       - run: python3 -B packaging/linux/snap/test.py
       - run: python3 packaging/android-release-verify.py --self-test
+      - run: python3 packaging/android-native-symbols.py --self-test
       - run: python3 packaging/android-elf-alignment.py --self-test
       - run: python3 -B packaging/android-tools-test.py
+      - run: python3 -B packaging/mobile-ci-split-test.py
       - run: python3 tools/stock-preview-cache.py selftest
       - run: bash packaging/native-reuse-test.sh
       - run: python3 packaging/linux/appimage-update.py --self-test
@@ -146,7 +148,7 @@ jobs:
       - run: cargo clippy --target aarch64-apple-ios -p menrva-core --lib -- -D warnings
 
   android:
-    name: Android (clippy, lint, unit tests, release APK)
+    name: Android (clippy, Full/Mini lint and unit tests)
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     steps:
@@ -163,25 +165,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo-ndk
         run: cargo install cargo-ndk --version "^4" --locked
-      - name: Prepare Android NDK and APK verification tools
-        run: bash packaging/android-tools.sh prepare
+      - name: Prepare the pinned Android compiler for CI
+        run: bash packaging/android-tools.sh prepare-ci
       # the code only Android builds (the surface and the render thread)
       - name: Clippy for Android
         run: cargo ndk -t arm64-v8a --platform 26 clippy -p menrva-core --lib -- -D warnings
       - uses: gradle/actions/setup-gradle@v4
-      - name: Release APK and lint
+      # Lint both release variants without assembling APKs. The host unit
+      # tests and lint share one x86_64 native/binding producer; ARM64 clippy
+      # above still checks the other architecture. Actual package, signing
+      # and per-ABI ELF/ZIP verification belong exclusively to Release.
+      - name: Full and Mini lint and local unit tests
         working-directory: android
         run: |
           set -euo pipefail
-          bash ../packaging/android-tools.sh check
-          ./gradlew --no-daemon :app:assembleFullRelease :app:lintFullRelease
-      - name: Unit tests
-        working-directory: android
-        run: ./gradlew --no-daemon :app:testFullDebugUnitTest -Pprocraft.abis=x86_64
-      - name: Verify actual 16 KiB native libraries and APK alignment
-        run: |
-          set -euo pipefail
-          apk=android/app/build/outputs/apk/full/release/app-full-release.apk
-          # The default Full CI APK contains both 64-bit ABIs. Read every
-          # packaged library, and reject missing, failed or incomplete evidence.
-          python3 packaging/android-elf-alignment.py --readelf "$MENRVA_ANDROID_READELF" --zipalign "$MENRVA_ANDROID_BUILD_TOOLS/zipalign" --apk arm64-v8a,x86_64 "$apk"
+          bash ../packaging/android-tools.sh check-ci
+          ./gradlew --no-daemon :app:lintFullRelease :app:lintMiniRelease \
+            :app:testFullDebugUnitTest :app:testMiniDebugUnitTest -Pprocraft.abis=x86_64

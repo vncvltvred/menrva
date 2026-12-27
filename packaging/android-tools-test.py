@@ -13,7 +13,7 @@ TOOLS = ("aapt2", "zipalign", "apksigner")
 
 
 def run_block(workflow, step):
-    """Exercise the actual assembly run block, with only a stub gradlew."""
+    """Exercise the actual Gradle run block, with only a stub gradlew."""
     text = (ROOT / ".github/workflows" / workflow).read_text()
     marker = f"      - name: {step}\n"
     assert text.count(marker) == 1, (workflow, marker)
@@ -30,7 +30,8 @@ def run_block(workflow, step):
     return "\n".join(lines) + "\n"
 
 
-BUILD = [run_block("release.yml", "Build"), run_block("ci.yml", "Release APK and lint")]
+RELEASE_BUILD = run_block("release.yml", "Build")
+CI_BUILD = run_block("ci.yml", "Full and Mini lint and local unit tests")
 
 
 def executable(path, script="#!/bin/sh\nexit 88\n"):
@@ -60,6 +61,9 @@ case "$REPAIR_NDK" in
     repair) mkdir -p "$(dirname "$MOCK_READELF")"
             printf '#!/bin/sh\nexit 88\n' >"$MOCK_READELF"
             chmod 755 "$MOCK_READELF" ;;
+    repair-compiler) mkdir -p "$(dirname "$MOCK_CLANG")"
+            printf '#!/bin/sh\nexit 88\n' >"$MOCK_CLANG"
+            chmod 755 "$MOCK_CLANG" ;;
     noop) ;;
     fail) exit 19 ;;
     *) exit 91 ;;
@@ -87,6 +91,7 @@ exit 99
             "GITHUB_OUTPUT": str(base / "output"),
             "SDKMANAGER_MARKER": str(self.sdkmanager_marker),
             "MOCK_READELF": str(self.readelf),
+            "MOCK_CLANG": str(self.clang),
             "REPAIR_NDK": "noop",
             "ASSEMBLY_MARKER": str(self.assembly_marker),
             "VERSION": "1.2.3-beta.2", "BUILD": "1020301",
@@ -99,40 +104,43 @@ exit 99
             executable(directory / tool)
         return directory
 
-    def prepare(self, want=True, repair="noop"):
-        result = subprocess.run(["bash", str(HELPER), "prepare"],
+    def prepare(self, want=True, repair="noop", *, ci=False):
+        mode = "prepare-ci" if ci else "prepare"
+        result = subprocess.run(["bash", str(HELPER), mode],
                                 env=dict(self.env, REPAIR_NDK=repair), capture_output=True, text=True)
         assert (result.returncode == 0) == want, (result.stdout, result.stderr)
         if want:
             receipt = dict(line.split("=", 1) for line in self.receipt.read_text().splitlines())
-            assert receipt == {
-                "EXISTING": "unchanged",
-                "ANDROID_NDK_HOME": str(self.ndk),
-                "MENRVA_ANDROID_BUILD_TOOLS": str(self.latest),
-                "MENRVA_ANDROID_READELF": str(self.readelf),
-            }, receipt
+            expected = {"EXISTING": "unchanged", "ANDROID_NDK_HOME": str(self.ndk)}
+            if not ci:
+                expected.update(MENRVA_ANDROID_BUILD_TOOLS=str(self.latest),
+                                MENRVA_ANDROID_READELF=str(self.readelf))
+            assert receipt == expected, receipt
             self.env.update(receipt)
         else:
             assert self.receipt.read_text() == "EXISTING=unchanged\n"
         return result
 
-    def check_assembly(self, want):
-        for index, block in enumerate(BUILD):
-            self.assembly_marker.unlink(missing_ok=True)
-            result = subprocess.run(["bash", "-e", "-c", block], cwd=self.workdir,
-                                    env=self.env, capture_output=True, text=True)
-            if want:
-                # Stop at the stub, before any packaging or verification.
-                assert result.returncode == 99 and self.assembly_marker.is_file(), result.stderr
-                args = self.assembly_marker.read_text().splitlines()
-                assert ":app:assembleFullRelease" in args
-                if index == 0:
-                    assert ":app:assembleMiniRelease" in args and "-Pprocraft.abis=arm64-v8a" in args
-                else:
-                    assert ":app:lintFullRelease" in args
+    def check_assembly(self, want, *, ci=False):
+        block = CI_BUILD if ci else RELEASE_BUILD
+        self.assembly_marker.unlink(missing_ok=True)
+        result = subprocess.run(["bash", "-e", "-c", block], cwd=self.workdir,
+                                env=self.env, capture_output=True, text=True)
+        if want:
+            # Stop at the stub, before any real Gradle work.
+            assert result.returncode == 99 and self.assembly_marker.is_file(), result.stderr
+            args = self.assembly_marker.read_text().splitlines()
+            if ci:
+                assert args == ["--no-daemon", ":app:lintFullRelease", ":app:lintMiniRelease",
+                                ":app:testFullDebugUnitTest", ":app:testMiniDebugUnitTest",
+                                "-Pprocraft.abis=x86_64"], args
+                assert not (self.workspace / "dist").exists(), "CI staged package output"
             else:
-                assert result.returncode != 0 and not self.assembly_marker.exists(), (result.stdout, result.stderr)
-                assert not (self.workspace / "dist").exists(), "release staged output before the gate"
+                assert ":app:assembleFullRelease" in args
+                assert ":app:assembleMiniRelease" in args and "-Pprocraft.abis=arm64-v8a" in args
+        else:
+            assert result.returncode != 0 and not self.assembly_marker.exists(), (result.stdout, result.stderr)
+            assert not (self.workspace / "dist").exists(), "staged output before the gate"
 
 
 def main():
@@ -217,18 +225,62 @@ def main():
         f.env["MENRVA_ANDROID_BUILD_TOOLS"] = str(f.llvm)
         f.check_assembly(want=False)
 
-    # All real consumers must use the selected paths, not select a different
-    # toolset or fall back to an unpinned executable after assembly.
+        # CI is a compile/test route: the release-only verifier executables
+        # are not prerequisites and it must not schedule either APK assembly.
+        f = fixture("ci-compiler-without-release-tools")
+        shutil.rmtree(f.sdk / "build-tools")
+        f.readelf.unlink()
+        f.prepare(ci=True)
+        assert not f.sdkmanager_marker.exists()
+        f.check_assembly(want=True, ci=True)
+        f.check_assembly(want=False)  # cannot reuse a CI receipt for release
+
+        for mode in ("missing", "nonexec", "directory"):
+            f = fixture("ci-compiler-" + mode)
+            if mode == "nonexec":
+                f.clang.chmod(0o644)
+            else:
+                f.clang.unlink()
+                if mode == "directory":
+                    f.clang.mkdir()
+            f.prepare(want=False, ci=True)
+            f.check_assembly(want=False, ci=True)
+        f = fixture("ci-repair-compiler")
+        f.clang.unlink()
+        f.prepare(repair="repair-compiler", ci=True)
+        assert f.sdkmanager_marker.read_text().splitlines() == ["--install", f"ndk;{NDK}"]
+        f.check_assembly(want=True, ci=True)
+        f = fixture("ci-wrong-revision")
+        f.properties.write_text("Pkg.Revision = 29.0.1\n")
+        f.prepare(want=False, ci=True)
+        f.check_assembly(want=False, ci=True)
+        f = fixture("ci-vanished-compiler")
+        f.prepare(ci=True)
+        f.clang.unlink()
+        f.check_assembly(want=False, ci=True)
+        f = fixture("ci-wrong-ndk-receipt")
+        f.prepare(ci=True)
+        f.env["ANDROID_NDK_HOME"] = str(f.sdk)
+        f.check_assembly(want=False, ci=True)
+        f = fixture("ci-no-receipt")
+        f.check_assembly(want=False, ci=True)
+
+    # Release still requires all exact native/package verifiers; CI now uses
+    # only the compiler receipt and keeps standalone verifier self-tests.
     release = (ROOT / ".github/workflows/release.yml").read_text()
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
-    for text in (release, ci):
-        assert "run: bash packaging/android-tools.sh prepare" in text
-        assert "--readelf \"$MENRVA_ANDROID_READELF\" --zipalign \"$MENRVA_ANDROID_BUILD_TOOLS/zipalign\"" in text
-        assert 'ls "$ANDROID_HOME/build-tools"' not in text
-        assert 'ls -d "$ANDROID_HOME"/build-tools' not in text
+    assert "run: bash packaging/android-tools.sh prepare\n" in release
+    assert "run: bash packaging/android-tools.sh prepare-ci\n" in ci
+    assert '--readelf "$MENRVA_ANDROID_READELF" --zipalign "$MENRVA_ANDROID_BUILD_TOOLS/zipalign"' in release
+    assert 'ls "$ANDROID_HOME/build-tools"' not in release
+    assert 'ls -d "$ANDROID_HOME"/build-tools' not in release
     assert 'android-native-symbols.py "$GITHUB_WORKSPACE/dist" --readelf "$MENRVA_ANDROID_READELF"' in release
     assert 'android-release-verify.py "$GITHUB_WORKSPACE/dist" "$MENRVA_ANDROID_BUILD_TOOLS/aapt2"' in release
     assert 'apksigner="$MENRVA_ANDROID_BUILD_TOOLS/apksigner"' in release
+    assert ":app:assemble" not in ci and "--apk " not in ci
+    assert "--readelf " not in ci and "app-full-release.apk" not in ci
+    for verifier in ("android-release-verify", "android-native-symbols", "android-elf-alignment"):
+        assert f"python3 packaging/{verifier}.py --self-test" in ci
     print(f"Android tool preflight: {cases} offline SDK/NDK cases and both real Gradle entry blocks passed (stub Gradle only).")
 
 
