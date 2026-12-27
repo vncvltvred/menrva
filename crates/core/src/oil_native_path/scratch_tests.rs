@@ -90,6 +90,7 @@ fn transport_scratch_native_exact_artifact_for_varied_dabs_paper_and_partial_hea
     let rates = Rates {
         mobility: ONE,
         viscosity: ONE / 8,
+        pigment_crowding: 0,
         drag: ONE / 2,
         leveling: ONE / 3,
         pickup: ONE / 5,

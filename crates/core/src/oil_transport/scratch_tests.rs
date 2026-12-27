@@ -336,6 +336,7 @@ fn transport_scratch_varying_masks_dimensions_phases_and_readonly_refusal_match_
             let mut r = Rates {
                 mobility: rate(),
                 viscosity: rate(),
+                pigment_crowding: 0,
                 drag: rate(),
                 leveling: rate(),
                 yield_threshold: rate() / 2,

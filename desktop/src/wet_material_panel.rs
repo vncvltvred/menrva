@@ -176,6 +176,9 @@ impl WetMaterialPanel {
             if active.relief_contact > 0 {
                 ui.small(format!("{}: {}", tr("Relief-skimming contact active"), active.relief_contact));
             }
+            if active.pigment_crowding > 0 {
+                ui.small(format!("{}: {}", tr("Pigment crowding (virtual)"), active.pigment_crowding));
+            }
             if active.pressure_squeeze > 0 {
                 ui.small(format!("{}: {}", tr("Pressure squeeze (virtual)"), active.pressure_squeeze));
             }
@@ -294,6 +297,8 @@ impl WetMaterialPanel {
         ui.small(tr("Optional 24-bundle analytic footprint: fixed ferrule orientation with causal tilt and drag, instead of the cached tip bank. Actual pressure and finite stock are applied once."));
         control(ui, &mut self.draft.mobility, tr("Mobility"));
         control(ui, &mut self.draft.viscosity, tr("Viscosity"));
+        control(ui, &mut self.draft.pigment_crowding, tr("Pigment crowding (virtual)"));
+        ui.small(tr("Optional local flow and pickup resistance from the actual stored mobile pigment-to-binder proportion. Stronger crowding retains pigment-rich material while binder-rich material responds more readily. Fixed paint, fresh deposition, and chemical age remain independent. Zero retains the original response. This is not a measured viscosity or pigment volume concentration."));
         control(ui, &mut self.draft.drag, tr("Directional drag"));
         control(ui, &mut self.draft.leveling, tr("Leveling"));
         ui.add_enabled_ui(self.draft.continuous_contact, |ui| {

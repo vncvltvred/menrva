@@ -21,6 +21,8 @@ use menrva_gpu::{STORE_OIL_MATERIAL, is_oil_kind};
 mod activation_tests;
 mod bound;
 #[cfg(test)]
+mod crowding_tests;
+#[cfg(test)]
 mod pressure_squeeze_tests;
 #[cfg(test)]
 mod relief_contact_tests;
@@ -117,6 +119,9 @@ pub struct WetSettings {
     pub binder_share: u16,
     pub mobility: u16,
     pub viscosity: u16,
+    /// Optional local virtual concentration-dependent mobility of stored mobile paint.
+    /// Does not change brush charge, binder share, optical identity or cure.
+    pub pigment_crowding: u16,
     pub drag: u16,
     pub leveling: u16,
     /// Opt-in outward face flow from actual settled continuous load.
@@ -142,6 +147,7 @@ impl Default for WetSettings {
             binder_share: 360,
             mobility: t::ONE,
             viscosity: 150,
+            pigment_crowding: 0,
             drag: 350,
             leveling: 120,
             pressure_squeeze: 0,
@@ -196,6 +202,7 @@ impl WetSettings {
                 self.binder_share,
                 self.mobility,
                 self.viscosity,
+                self.pigment_crowding,
                 self.drag,
                 self.leveling,
                 self.pressure_squeeze,
@@ -211,6 +218,7 @@ impl WetSettings {
         Rates {
             mobility: self.mobility,
             viscosity: self.viscosity,
+            pigment_crowding: self.pigment_crowding,
             drag: self.drag,
             leveling: self.leveling,
             pressure_squeeze: self.pressure_squeeze,

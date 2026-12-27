@@ -9,6 +9,8 @@ use super::*;
 use crate::oil_transport::{BRUSH_CAP, Motion, ONE, Rates, StockPortions, cumulative_quota_delta, pickup_partition};
 #[cfg(test)]
 mod binder_tests;
+#[cfg(test)]
+mod crowding_tests;
 mod flow;
 pub use flow::{CohortFlow, FlowPrepared, FlowPulse, FlowReceipt};
 use std::collections::BTreeMap;
@@ -179,6 +181,21 @@ impl Brush {
     }
 }
 
+/// Use the actual local mobile mixture, not reformulated age-lot offers.
+/// These at-most-four stored fragments share one response gate; their
+/// original per-cohort chemical workability remains a separate cap.
+fn crowding_gate(rates: Rates, parts: &[Fragment]) -> u16 {
+    if rates.pigment_crowding == 0 {
+        return ONE;
+    }
+    let (mut mobile, mut binder) = (0, 0);
+    for f in parts {
+        mobile += volume(f.mobile);
+        binder += u32::from(f.mobile[BINDER]);
+    }
+    rates.crowding_gate(mobile, binder)
+}
+
 #[derive(Clone, Copy)]
 struct CellOffer {
     cell: u32,
@@ -237,6 +254,10 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
     // Aggregate binder admission is O(cohorts) per pulse (not per
     // fragment); a local pickup may check each of its four real donors.
     let binder_cell = if rates.pickup > 0 { 80 } else { 0 };
+    // Each enabled phase scans at most four actual mobile fragments and
+    // evaluates one bounded integer composition response per donor.
+    let crowding_pickup = if rates.pigment_crowding > 0 && rates.pickup > 0 { 32 } else { 0 };
+    let crowding_flow = if rates.pigment_crowding > 0 && flow { 32 } else { 0 };
     let binder_pulse = if rates.pickup > 0 || rates.deposit > 0 {
         (pulses.len() as u64).saturating_mul((layer.cohorts.len() as u64 + 2) * 48)
     } else {
@@ -245,7 +266,8 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
     let per_cell = 64
         + (layer.cohorts.len() as u64 + 2) * 12
         + binder_cell
-        + if flow { 192 + yield_work + pressure_work } else { 0 };
+        + crowding_pickup
+        + if flow { 192 + yield_work + pressure_work + crowding_flow } else { 0 };
     if (cells as u64).saturating_mul(per_cell).saturating_add(binder_pulse) > MAX_STROKE_WORK {
         return Err(Error::Limit);
     }
@@ -508,8 +530,12 @@ fn pulse(
             height += f.height();
         }
         let space = CELL_CAP.checked_sub(height).ok_or(Error::Custody)?;
-        let pickup =
-            scale(scale(scale(scale(offer as u32, rates.mobility), ONE - rates.viscosity), rates.pickup), touch);
+        let pickup = if rates.pickup == 0 {
+            0
+        } else {
+            let crowd = crowding_gate(rates, part);
+            scale(scale(rates.wet_response_with_crowding(offer as u32, crowd), rates.pickup), touch)
+        };
         let weight = if space > 0 { u32::from(touch) } else { 0 };
         if weight > 0 {
             max_touch = max_touch.max(touch);

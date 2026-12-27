@@ -329,7 +329,8 @@ pub(super) fn advect_with_pressure(
         if !src.writable || src.eligible == 0 {
             continue;
         }
-        let cap = rates.wet_response(src.eligible);
+        let crowd = crowding_gate(rates, &src.parts);
+        let cap = rates.wet_response_with_crowding(src.eligible, crowd);
         if cap == 0 {
             continue;
         }
@@ -345,7 +346,7 @@ pub(super) fn advect_with_pressure(
                 continue;
             }
             let slope = src.height.saturating_sub(dest.height);
-            let level = scale(rates.wet_response(slope), rates.leveling) / 4;
+            let level = scale(rates.wet_response_with_crowding(slope, crowd), rates.leveling) / 4;
             let direction = directional(motion, d);
             let directed = scale(drag, direction);
             let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));

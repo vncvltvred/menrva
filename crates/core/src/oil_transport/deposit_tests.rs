@@ -19,6 +19,7 @@ const PLACED: [u32; CHANNELS] = [512, 0, 0, 0, 512];
 const DAB: Rates = Rates {
     mobility: ONE,
     viscosity: 0,
+    pigment_crowding: 0,
     drag: 0,
     leveling: 0,
     yield_threshold: 0,

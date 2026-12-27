@@ -11,6 +11,9 @@
 //! PRE-exchange brush; chosen setting transfers mobile material to fixed film.
 //! Brush exchange cannot deposit the material picked up on that pulse.
 
+#[cfg(test)]
+mod crowding_tests;
+
 pub const PIGMENTS: usize = 4;
 pub const CHANNELS: usize = PIGMENTS + 1;
 pub const BINDER: usize = PIGMENTS;
@@ -362,6 +365,9 @@ impl BrushLoad {
 pub struct Rates {
     pub mobility: u16,
     pub viscosity: u16,
+    /// Optional composition-dependent mobility of existing local mobile stock.
+    /// Zero preserves the previous transport and pickup; not measured PVC.
+    pub pigment_crowding: u16,
     pub drag: u16,
     pub leveling: u16,
     /// Optional outward flow from actual continuous-contact pressure differences.
@@ -379,6 +385,7 @@ impl Default for Rates {
         Self {
             mobility: ONE,
             viscosity: 0,
+            pigment_crowding: 0,
             drag: 0,
             leveling: 0,
             pressure_squeeze: 0,
@@ -394,6 +401,7 @@ impl Rates {
         [
             self.mobility,
             self.viscosity,
+            self.pigment_crowding,
             self.drag,
             self.leveling,
             self.pressure_squeeze,
@@ -429,6 +437,32 @@ impl Rates {
     /// legacy oil, chemistry-limited mobile in chronological oil.
     pub(crate) fn wet_response(self, volume: u32) -> u32 {
         scaled(scaled(volume, self.mobility), ONE - self.viscosity)
+    }
+
+    /// Donor-local virtual suspension resistance. The actual mobile binder
+    /// share b/v supplies the dilute-to-crowded contrast; fixed material,
+    /// RGB, fresh brush charge, and the chemical age offer do not enter it.
+    /// The bounded quadratic is an original artistic surrogate, not a
+    /// measured constitutive law or a calibrated pigment volume fraction.
+    #[inline]
+    pub(crate) fn crowding_gate(self, mobile: u32, binder: u32) -> u16 {
+        debug_assert!(binder <= mobile && mobile <= CELL_CAP);
+        if self.pigment_crowding == 0 || mobile == 0 || mobile == binder {
+            return ONE;
+        }
+        let v2 = u64::from(mobile).pow(2);
+        let b2 = u64::from(binder).pow(2);
+        let s = u64::from(self.pigment_crowding);
+        (((u64::from(ONE) - s) * v2 + s * b2) / v2) as u16
+    }
+
+    // Keep the original global response and integer ordering. The donor's
+    // one gate attenuates that response before any specific mechanism spends
+    // the existing stock budget; never apply the same gate again to a face.
+    #[inline]
+    pub(crate) fn wet_response_with_crowding(self, amount: u32, gate: u16) -> u32 {
+        let base = self.wet_response(amount);
+        if gate == ONE { base } else { scaled(base, gate) }
     }
 
     /// Shared local drive gate for both ordinary and chronological transport.
@@ -688,7 +722,8 @@ impl Film {
             }
             let source = self.cells[i];
             let wet = source.mobile.volume();
-            let cap = r.wet_response(wet);
+            let crowd = r.crowding_gate(wet, source.mobile.binder());
+            let cap = r.wet_response_with_crowding(wet, crowd);
             if cap == 0 {
                 continue;
             }
@@ -703,7 +738,7 @@ impl Film {
                 let slope = source.height().saturating_sub(dest.height());
                 // Bounded local leveling: at most a quarter of the chosen
                 // height difference per face, and never move fixed film.
-                let level = scaled(r.wet_response(slope), r.leveling) / 4;
+                let level = scaled(r.wet_response_with_crowding(slope, crowd), r.leveling) / 4;
                 let direction = c.motion.in_direction(d);
                 let directed = scaled(drag, direction);
                 let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));
@@ -782,7 +817,11 @@ impl Film {
                 continue;
             }
             let touch = c.touch[i];
-            wants[i] = scaled(scaled(r.wet_response(cell.mobile.volume()), r.pickup), touch);
+            if r.pickup != 0 {
+                let wet = cell.mobile.volume();
+                let crowd = r.crowding_gate(wet, cell.mobile.binder());
+                wants[i] = scaled(scaled(r.wet_response_with_crowding(wet, crowd), r.pickup), touch);
+            }
             if cell.space() > 0 {
                 weights[i] = u32::from(touch);
                 max_touch = max_touch.max(touch);
@@ -1327,6 +1366,7 @@ mod tests {
             let r = Rates {
                 mobility: rate(),
                 viscosity: rate(),
+                pigment_crowding: 0,
                 drag: rate(),
                 leveling: rate(),
                 pressure_squeeze: 0,
