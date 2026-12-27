@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real temporary XDG/GLib registration and launch test. No default handler set."""
-import os, pathlib, shutil, subprocess, tempfile, time, zipfile
+import os, pathlib, shutil, stat, struct, subprocess, tempfile, time, zipfile, zlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 TOOLS = ("gio", "desktop-file-validate", "update-mime-database", "update-desktop-database")
@@ -53,8 +53,10 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
     for file in (artwork, artwork2):
         with zipfile.ZipFile(file, "w") as archive:
             archive.writestr("association-fixture.txt", "not an artwork")
-    def run_app(path, *args):
-        subprocess.run(["bash", str(stage / "AppRun"), *args], env=dict(env, APPIMAGE=str(path)), check=True, timeout=20)
+    def run_app(path, *args, extra_env=None):
+        app_env = dict(env, APPIMAGE=str(path))
+        app_env.update(extra_env or {})
+        subprocess.run(["bash", str(stage / "AppRun"), *args], env=app_env, check=True, timeout=20)
     run_app(appimage, str(artwork))
     assert direct.read_bytes() == os.fsencode(artwork)
     assert flavour_receipt.read_text() == "portable"
@@ -86,6 +88,14 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
     assert launched.read_bytes() == b"\0".join(map(os.fsencode, [artwork, artwork2]))
     typ = subprocess.check_output(["gio", "info", "-a", "standard::content-type", str(artwork)], env=env, text=True)
     assert "standard::content-type: application/x-procraft" in typ, typ
+    # Previously installed exact MIME data still supports a cache retry.
+    # Removing this fixture's generated cache does not change its XML.
+    mime_cache = data / "mime/mime.cache"
+    mime_receipt = (mime.stat().st_ino, mime.stat().st_mtime_ns, mime.read_bytes())
+    mime_cache.unlink()
+    run_app(appimage, str(artwork))
+    assert mime_cache.is_file()
+    assert mime_receipt == (mime.stat().st_ino, mime.stat().st_mtime_ns, mime.read_bytes())
     before = (menu.stat().st_ino, menu.stat().st_mtime_ns, menu.read_bytes(), mime.stat().st_mtime_ns)
     run_app(appimage, str(artwork2))
     assert before == (menu.stat().st_ino, menu.stat().st_mtime_ns, menu.read_bytes(), mime.stat().st_mtime_ns)
@@ -113,6 +123,163 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
         time.sleep(.05)
     assert launched.read_bytes() == os.fsencode(artwork)
     assert existing.read_bytes() == chosen
+    # Each auxiliary asset has an independent ownership decision. All these
+    # fixtures use a new XDG root, actual AppRun and actual desktop cache tools.
+    bundled_mime = (HERE / "procraft.xml").read_bytes()
+    custom_mime = bundled_mime.replace(b"Menrva Artwork", b"My custom artwork")
+    assert custom_mime != bundled_mime
+
+    # Synthetic valid single-pixel PNG distinct from either bundled icon.
+    def png_chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    custom_icon = (b"\x89PNG\r\n\x1a\n" +
+                   png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)) +
+                   png_chunk(b"IDAT", zlib.compress(b"\0\xe1\x43\x22\xff")) + png_chunk(b"IEND", b""))
+    bundled_icon = icon.read_bytes()
+    assert custom_icon != bundled_icon
+
+    def receipt(path):
+        st = path.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            content = os.readlink(path)
+        elif stat.S_ISREG(st.st_mode):
+            content = path.read_bytes()
+        else:
+            assert stat.S_ISDIR(st.st_mode)
+            content = sorted(p.name for p in path.iterdir())
+        return (st.st_ino, st.st_mode, st.st_mtime_ns, content)
+
+    def asset_paths(label):
+        root = t / label
+        targets = (root / "mime/packages/procraft.xml",
+                   root / "icons/hicolor/32x32/apps/menrva.png",
+                   root / "icons/hicolor/32x32/apps/procraft.png")
+        for p in targets:
+            p.parent.mkdir(parents=True, exist_ok=True)
+        return root, targets
+
+    def launch_assets(root, path=plain, **extra):
+        direct.unlink(missing_ok=True)
+        run_app(path, str(artwork), str(artwork2), extra_env=dict(XDG_DATA_HOME=str(root), **extra))
+        assert direct.read_bytes() == b"\0".join(map(os.fsencode, [artwork, artwork2]))
+        assert flavour_receipt.read_text() == "portable"
+        registered = root / "applications/hex.vncvltvred.menrva-appimage.desktop"
+        assert "X-Menrva-Portable-Registration=true" in registered.read_text().splitlines()
+        assert not list(root.rglob("*.tmp.*"))
+        assert existing.read_bytes() == chosen
+        return registered
+
+    # All three foreign regular files are preserved, with exact inode,
+    # permissions, mtime and bytes. A pre-existing custom MIME cache must not
+    # be rebuilt just because an unknown XML occupies our intended name.
+    root, paths = asset_paths("custom-regular")
+    for p, content in zip(paths, (custom_mime, custom_icon, custom_icon)):
+        p.write_bytes(content); p.chmod(0o600)
+    cached = root / "mime/mime.cache"
+    cached.write_bytes(b"foreign cache receipt")
+    os.utime(cached, (1, 1))
+    before_assets = [receipt(p) for p in (*paths, cached)]
+    registered = launch_assets(root)
+    before_registration = registered.read_bytes()
+    launch_assets(root, appimage)  # owned portable entry may move as before
+    assert registered.read_bytes() != before_registration
+    assert [receipt(p) for p in (*paths, cached)] == before_assets
+
+    # Custom MIME and legacy icon do not prevent the missing Menrva icon from
+    # being installed. Conversely a custom Menrva icon does not own the XML
+    # or legacy icon path.
+    root, paths = asset_paths("mixed-legacy")
+    paths[0].write_bytes(custom_mime); paths[2].write_bytes(custom_icon)
+    before_assets = [receipt(paths[0]), receipt(paths[2])]
+    launch_assets(root)
+    assert [receipt(paths[0]), receipt(paths[2])] == before_assets
+    assert paths[1].read_bytes() == bundled_icon
+    assert not (root / "mime/mime.cache").exists()
+    root, paths = asset_paths("mixed-primary")
+    paths[1].write_bytes(custom_icon)
+    primary_before = receipt(paths[1])
+    launch_assets(root)
+    assert receipt(paths[1]) == primary_before and paths[2].read_bytes() == bundled_icon
+    assert paths[0].read_bytes() == bundled_mime and (root / "mime/mime.cache").is_file()
+
+    # Preserve live links, dangling links and links to directories without
+    # replacing their names, modifying targets, or writing inside directories.
+    root, paths = asset_paths("linked-assets")
+    target_mime = t / "linked-custom.xml"; target_mime.write_bytes(custom_mime)
+    absent_target = t / "dangling-custom.png"
+    target_dir = t / "custom-icon-directory"; target_dir.mkdir()
+    child = target_dir / "sentinel"; child.write_bytes(b"do not touch")
+    paths[0].symlink_to(target_mime)
+    paths[1].symlink_to(absent_target)
+    paths[2].symlink_to(target_dir, target_is_directory=True)
+    before_assets = [receipt(p) for p in (*paths, target_mime, target_dir, child)]
+    launch_assets(root)
+    assert before_assets == [receipt(p) for p in (*paths, target_mime, target_dir, child)]
+    assert not absent_target.exists() and not (root / "mime/mime.cache").exists()
+    root, paths = asset_paths("dangling-mime")
+    dangling_mime = t / "absent-mime-target.xml"
+    paths[0].symlink_to(dangling_mime)
+    before_link = receipt(paths[0])
+    launch_assets(root)
+    assert receipt(paths[0]) == before_link and not dangling_mime.exists()
+    assert all(p.read_bytes() == bundled_icon for p in paths[1:])
+
+    # A foreign directory at an exact file name is not a target directory.
+    root, paths = asset_paths("directory-assets")
+    for p in paths[:2]:
+        p.mkdir(); (p / "existing").write_bytes(b"foreign")
+    before_assets = [receipt(p) for p in paths[:2]]
+    launch_assets(root)
+    assert before_assets == [receipt(p) for p in paths[:2]]
+    assert all((p / "existing").read_bytes() == b"foreign" for p in paths[:2])
+    assert paths[2].read_bytes() == bundled_icon
+
+    # Simulate a different writer winning the absent-leaf publication race
+    # and a filesystem refusing hard links. Wrap ONLY ln in this isolated PATH,
+    # delegate all other calls including icon publication to the real command.
+    mock_bin = t / "mock-bin"; mock_bin.mkdir()
+    mock_ln = mock_bin / "ln"
+    real_ln = shutil.which("ln"); assert real_ln
+    mock_ln.write_text("""#!/usr/bin/env python3
+import os, pathlib, sys
+dest = pathlib.Path(sys.argv[-1])
+if dest == pathlib.Path(os.environ["R89_TARGET"]):
+    assert sys.argv[1:3] == ["-T", "--"]
+    pathlib.Path(os.environ["R89_MARKER"]).write_text("called")
+    if os.environ["R89_MODE"] == "late":
+        with dest.open("xb") as f:
+            f.write(pathlib.Path(os.environ["R89_FOREIGN"]).read_bytes())
+    else:
+        sys.exit(95)
+os.execv(os.environ["R89_LN"], [os.environ["R89_LN"], *sys.argv[1:]])
+""")
+    mock_ln.chmod(0o755)
+    competing = t / "competing.xml"; competing.write_bytes(custom_mime)
+    for mode in ("late", "refused"):
+        root, paths = asset_paths(f"publication-{mode}")
+        marker = t / f"ln-{mode}"
+        launch_assets(root, PATH=str(mock_bin) + os.pathsep + os.environ["PATH"],
+                      R89_LN=real_ln, R89_TARGET=str(paths[0]), R89_MARKER=str(marker),
+                      R89_FOREIGN=str(competing), R89_MODE=mode)
+        assert marker.read_text() == "called"
+        if mode == "late":
+            assert paths[0].read_bytes() == custom_mime
+        else:
+            assert not paths[0].exists() and not paths[0].is_symlink()
+        assert all(p.read_bytes() == bundled_icon for p in paths[1:])
+        assert not (root / "mime/mime.cache").exists()
+
+    # A foreign portable-menu path still prevents registration altogether;
+    # the direct application launch is not affected.
+    root, paths = asset_paths("foreign-menu-fresh")
+    foreign_menu = root / "applications/hex.vncvltvred.menrva-appimage.desktop"
+    foreign_menu.parent.mkdir()
+    foreign_menu.write_text("[Desktop Entry]\nType=Application\nExec=/bin/true\n")
+    foreign_before = receipt(foreign_menu)
+    run_app(plain, str(artwork), extra_env={"XDG_DATA_HOME": str(root)})
+    assert direct.read_bytes() == os.fsencode(artwork)
+    assert receipt(foreign_menu) == foreign_before and all(not p.exists() for p in paths)
+
     # Foreign content at the modern path, including symlinks, is not ours.
     target = t / "foreign-menu-target"; target.write_text("leave untouched")
     menu.unlink(); menu.symlink_to(target)
@@ -124,4 +291,4 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
     assert menu.read_bytes()==foreign_modern and old.read_bytes()==foreign
     assert not list(data.rglob("*.tmp.*")), "no temporary registration debris"
 
-print("Native GLib Exec quoting, actual file arguments, MIME lookup, atomic XDG update, default untouched")
+print("Native GLib Exec quoting, exact arguments, MIME lookup/cache retry, independent custom/linked assets, no-replace publication, direct launch and default untouched")

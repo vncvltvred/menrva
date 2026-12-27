@@ -21,6 +21,28 @@ atomic_entry() {
   fi
 }
 
+# The shared user MIME XML and icon names have no ownership marker. Unlike
+# the marked portable menu, even a previous AppImage's asset is not authority
+# to replace a file. Publish only a fully written, newly absent entry.
+missing_asset() {
+  local dest="$1" source="$2" temporary
+  [[ ! -e "$dest" && ! -L "$dest" ]] || return 3
+  mkdir -p -- "$(dirname "$dest")" || return 1
+  temporary="$(mktemp -- "$dest.tmp.XXXXXXXX")" || return 1
+  if ! cat -- "$source" >"$temporary" || ! chmod 644 "$temporary"; then
+    rm -f -- "$temporary"; return 1
+  fi
+  # No-replace publication even if another writer created a leaf after the
+  # absence check. -T also refuses an existing directory or directory link.
+  # If the filesystem cannot link it, leave registration best-effort.
+  if ln -T -- "$temporary" "$dest"; then
+    rm -f -- "$temporary"
+    return 0
+  fi
+  rm -f -- "$temporary"
+  return 1
+}
+
 # freedesktop Exec has two independent escaping passes: string value then
 # command quoting. Encode the command's literal %, not the intentional %F.
 # The executable name is prohibited from containing '=' in the specification.
@@ -60,7 +82,7 @@ menu_entry() {
   printf 'X-Menrva-Portable-Registration=true\n'
 }
 integrate() {
-  local DATA escaped icon size mime menu
+  local DATA escaped icon size mime menu mime_source mime_created=false
   [[ -n "${APPIMAGE:-}" && -n "${HOME:-}" ]] || return 0
   escaped="$(desktop_executable "$APPIMAGE")" || return 0
   DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
@@ -77,14 +99,19 @@ integrate() {
     grep -Fxq -- "X-Menrva-Portable-Registration=true" "$menu" || return 0
   fi
   atomic_entry "$menu" menu_entry "$escaped"
-  atomic_entry "$mime" cat -- "$HERE/usr/share/mime/packages/procraft.xml"
+  mime_source="$HERE/usr/share/mime/packages/procraft.xml"
+  if missing_asset "$mime" "$mime_source"; then mime_created=true; fi
   for icon in "$HERE"/usr/share/icons/hicolor/*/apps/menrva.png; do
     [[ -f "$icon" ]] || continue
     size="$(basename "$(dirname "$(dirname "$icon")")")"
-    atomic_entry "$DATA/icons/hicolor/$size/apps/menrva.png" cat -- "$icon"
-    atomic_entry "$DATA/icons/hicolor/$size/apps/procraft.png" cat -- "$icon"
+    missing_asset "$DATA/icons/hicolor/$size/apps/menrva.png" "$icon"
+    missing_asset "$DATA/icons/hicolor/$size/apps/procraft.png" "$icon"
   done
-  if [[ -f "$mime" && "$mime" -nt "$DATA/mime/mime.cache" ]] && command -v update-mime-database >/dev/null; then
+  # Refresh a newly admitted or byte-identical regular definition (including
+  # retries after a failed cache update), never assume a custom/link is ours.
+  if [[ -f "$mime" && ! -L "$mime" ]] && cmp -s -- "$mime_source" "$mime" &&
+     { [[ "$mime_created" == true ]] || [[ "$mime" -nt "$DATA/mime/mime.cache" ]]; } &&
+     command -v update-mime-database >/dev/null; then
     update-mime-database "$DATA/mime"
   fi
   if [[ -f "$menu" && "$menu" -nt "$DATA/applications/mimeinfo.cache" ]] && command -v update-desktop-database >/dev/null; then
