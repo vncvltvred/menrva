@@ -1,5 +1,17 @@
 # Native package validation in bounded memory. Still checks the same ordinal
 # ASCII dependency marker as package.ps1's previous whole-file scan.
+# Accept case variants of the supported inputs, but use only the exact
+# canonical release-inventory, DXC and WiX spellings in all later paths.
+function Get-WindowsPackageTarget([string] $Arch) {
+  if ([string]::IsNullOrEmpty($Arch) -or [string]::Equals($Arch, 'x64', [StringComparison]::OrdinalIgnoreCase)) {
+    return [PSCustomObject]@{ Arch = 'x64'; Target = 'x86_64-pc-windows-msvc'; Machine = 0x8664 }
+  }
+  if ([string]::Equals($Arch, 'arm64', [StringComparison]::OrdinalIgnoreCase)) {
+    return [PSCustomObject]@{ Arch = 'arm64'; Target = 'aarch64-pc-windows-msvc'; Machine = 0xAA64 }
+  }
+  throw "ARCH must be x64 or arm64, not $Arch"
+}
+
 function Get-PeFields([string] $Path) {
   $stream = [System.IO.File]::OpenRead($Path)
   try {

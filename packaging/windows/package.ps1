@@ -44,16 +44,10 @@ $env:PROCRAFT_APP_VERSION = $Version
 # the MSI's own version is numbers only: a beta's suffix is left out
 $MsiVersion = ($Version -split '-')[0]
 # the machine it is for: its Rust target and the PE header's machine number
-$Arch = if ($env:ARCH) { $env:ARCH } else { 'x64' }
-if ($Arch -eq 'x64') {
-  $Target = 'x86_64-pc-windows-msvc'
-  $PeMachine = 0x8664
-} elseif ($Arch -eq 'arm64') {
-  $Target = 'aarch64-pc-windows-msvc'
-  $PeMachine = 0xAA64
-} else {
-  throw "ARCH must be x64 or arm64, not $Arch"
-}
+$Architecture = Get-WindowsPackageTarget $env:ARCH
+$Arch = $Architecture.Arch
+$Target = $Architecture.Target
+$PeMachine = $Architecture.Machine
 $Dist = if ($env:DIST) { $env:DIST } else { Join-Path $Root 'dist' }
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root 'target' }
 $TargetDir = [System.IO.Path]::GetFullPath($TargetDir, $Root)

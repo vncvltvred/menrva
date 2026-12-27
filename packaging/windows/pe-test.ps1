@@ -4,6 +4,25 @@ $ErrorActionPreference = 'Stop'
 $Root = Join-Path ([System.IO.Path]::GetTempPath()) ('procraft-pe-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $Root | Out-Null
 try {
+  foreach ($inputArch in @($null, '', 'x64', 'X64')) {
+    $target = Get-WindowsPackageTarget $inputArch
+    if ($target.Arch -cne 'x64' -or $target.Target -cne 'x86_64-pc-windows-msvc' -or $target.Machine -ne 0x8664) {
+      throw "wrong canonical x64 package target for '$inputArch'"
+    }
+  }
+  foreach ($inputArch in 'arm64', 'Arm64', 'aRm64', 'arM64', 'ARm64', 'ArM64', 'aRM64', 'ARM64') {
+    $target = Get-WindowsPackageTarget $inputArch
+    if ($target.Arch -cne 'arm64' -or $target.Target -cne 'aarch64-pc-windows-msvc' -or $target.Machine -ne 0xAA64) {
+      throw "wrong canonical ARM64 package target for '$inputArch'"
+    }
+  }
+  foreach ($inputArch in ' ', 'x64 ', ' arm64', 'amd64', 'x86', 'arm', 'x64/other') {
+    $refused = $false
+    try { Get-WindowsPackageTarget $inputArch | Out-Null } catch { $refused = $true }
+    if (-not $refused) { throw "unsupported package architecture accepted: '$inputArch'" }
+  }
+  Write-Output 'Windows package targets: 12 default/case inputs normalized; 7 incompatible inputs refused'
+
   $Path = Join-Path $Root 'header.bin'
   $bytes = [byte[]]::new(512)
   function Put([int] $At, [byte[]] $Value) { [Buffer]::BlockCopy($Value, 0, $bytes, $At, $Value.Length) }
