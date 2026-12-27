@@ -228,6 +228,19 @@ impl AppearanceState {
     }
 }
 
+/// CAM16 hue is a circular angle in [0, 360). Keep the model's
+/// exact Option<f64> and the ordinary two-decimal rounding; only
+/// canonicalize a displayed 360.00 back to the equivalent 0.00.
+fn appearance_hue_label(h: Option<f64>) -> String {
+    h.map_or_else(
+        || "—".to_owned(),
+        |h| {
+            let shown = format!("{h:.2}");
+            if shown == "360.00" { "0.00".to_owned() } else { shown }
+        },
+    )
+}
+
 fn halves(r: Rect) -> [Rect; 2] {
     let w = (r.width() - 2.0) / 2.0;
     [
@@ -439,15 +452,15 @@ impl MunsellPicker {
         }
         let [a, b] = s.predictions(current, chip.rgb);
         if let (Some(a), Some(b)) = (a, b) {
+            let fmt = |n: f64| format!("{n:.2}");
             let fields = [
-                (tr("J · Lightness"), Some(a.j), Some(b.j)),
-                (tr("C · Chroma"), Some(a.c), Some(b.c)),
-                (tr("h · Hue angle (°)"), a.h, b.h),
-                (tr("Q · Brightness"), Some(a.q), Some(b.q)),
-                (tr("M · Colorfulness"), Some(a.m), Some(b.m)),
-                (tr("s · Saturation"), Some(a.s), Some(b.s)),
+                (tr("J · Lightness"), fmt(a.j), fmt(b.j)),
+                (tr("C · Chroma"), fmt(a.c), fmt(b.c)),
+                (tr("h · Hue angle (°)"), appearance_hue_label(a.h), appearance_hue_label(b.h)),
+                (tr("Q · Brightness"), fmt(a.q), fmt(b.q)),
+                (tr("M · Colorfulness"), fmt(a.m), fmt(b.m)),
+                (tr("s · Saturation"), fmt(a.s), fmt(b.s)),
             ];
-            let fmt = |v: Option<f64>| v.map_or_else(|| "—".to_owned(), |n| format!("{n:.2}"));
             let table_row = |ui: &mut Ui, title: &str, a: &str, b: &str| {
                 let r = row(ui, width, 19.0);
                 let split = r.left() + r.width() * 0.46;
@@ -458,7 +471,7 @@ impl MunsellPicker {
             };
             table_row(ui, "", tr("Current"), tr("Candidate"));
             for (name, av, bv) in fields {
-                table_row(ui, name, &fmt(av), &fmt(bv));
+                table_row(ui, name, &av, &bv);
             }
         } else {
             line(ui, width, 22.0, tr("Appearance prediction is unavailable."), 11.0, Weight::Medium);
@@ -502,6 +515,81 @@ mod tests {
         epaint::{ClippedShape, Shape},
     };
     use menrva_core::{CanvasSession, munsell::lookup_notation};
+
+    #[test]
+    fn native_appearance_table_wraps_only_rounded_hue_and_keeps_defined_near_neutral() {
+        fn row_values(shapes: &[ClippedShape], heading: &str) -> Vec<String> {
+            fn collect(s: &Shape, out: &mut Vec<(Pos2, String)>) {
+                match s {
+                    Shape::Text(t) => out.push((t.pos + t.galley.size() / 2.0, t.galley.text().to_owned())),
+                    Shape::Vec(children) => children.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            let mut words = Vec::new();
+            for shape in shapes {
+                collect(&shape.shape, &mut words);
+            }
+            let at = words.iter().find(|(_, s)| s == heading).expect("actual CAM16 table heading").0;
+            // Numeric cells and heading have different font sizes, but are
+            // vertically centered in one actual 19-point table row.
+            let mut values: Vec<_> =
+                words.into_iter().filter(|(p, s)| (p.y - at.y).abs() < 2.0 && p.x > at.x && s != heading).collect();
+            values.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+            values.into_iter().map(|(_, s)| s).collect()
+        }
+        let p = ViewingConditions {
+            adapting_luminance: 61.,
+            background_luminance: 20.,
+            surround: Surround::Average,
+            discount_illuminant: false,
+        };
+        let full = ViewingConditions { discount_illuminant: true, ..p };
+        let witness = appearance(0x0A0607, p).unwrap();
+        assert!((witness.h.unwrap() - 359.999288).abs() < 2e-6);
+        assert_eq!(format!("{:.2}", witness.h.unwrap()), "360.00"); // old UI defect
+        let neutral = appearance(0x010101, full).unwrap();
+        assert_eq!((neutral.c, neutral.h), (0.0, None));
+        let nearly_neutral = appearance(0x010102, full).unwrap();
+        assert!(nearly_neutral.c > 0.0 && nearly_neutral.h.is_some());
+        let partial_gray = appearance(0x010101, p).unwrap();
+        assert!(partial_gray.c > 0.0 && partial_gray.h.is_some());
+        assert_eq!(appearance_hue_label(None), "—");
+        assert_eq!(appearance_hue_label(Some(359.9949)), "359.99");
+        assert_eq!(appearance_hue_label(Some(359.999288)), "0.00");
+        assert_eq!(appearance_hue_label(Some(0.0)), "0.00");
+        assert_eq!(appearance_hue_label(Some(180.25)), "180.25");
+
+        let candidate = lookup_notation("N 0/").unwrap();
+        assert_eq!(chips()[candidate].rgb, 0);
+        let mut picker = MunsellPicker::default();
+        picker.candidate = Some(candidate);
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        for (rgb, conditions, expected, label) in [
+            (0x0A0607, p, witness, "0.00".to_owned()),
+            (0x010101, full, neutral, "—".to_owned()),
+            (0x010102, full, nearly_neutral, format!("{:.2}", nearly_neutral.h.unwrap())),
+            (0x010101, p, partial_gray, format!("{:.2}", partial_gray.h.unwrap())),
+        ] {
+            picker.study.appearance.conditions = conditions;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 1200.))),
+                    ..Default::default()
+                },
+                |ui| picker.appearance_lab(ui, 700., Id::new("R86 native hue display"), candidate, rgb),
+            );
+            out.textures_delta.clear();
+            assert_eq!(row_values(&out.shapes, tr("h · Hue angle (°)")), [label, "—".to_owned()]);
+            assert_eq!(row_values(&out.shapes, tr("C · Chroma")), [format!("{:.2}", expected.c), "0.00".to_owned()]);
+            let cache = picker.study.appearance.cache.unwrap();
+            assert_eq!((cache.0, cache.1, cache.2), (rgb, 0, conditions));
+            assert_eq!(cache.3, [Some(expected), appearance(0, conditions)]);
+            assert_eq!(picker.candidate, Some(candidate)); // no atlas selection or model mutation
+        }
+        eprintln!("NATIVE CAM16 CIRCULAR HUE DISPLAY AND ACHROMATIC UNDEFINED EXECUTED");
+    }
 
     #[test]
     fn munsell_context_exact_surround_coordinates_and_appearance_assumptions() {
