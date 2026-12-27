@@ -1,0 +1,481 @@
+//! Detached Ward-shape directional viewer study. No session, painting,
+//! pigment, brush, surface texture, file or measured-gloss owner.
+use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use menrva_core::{
+    paint_film_lab::directional_gloss::{
+        self as lab, Comparison, Direction, EnergyEstimate, Input, Profile, ProfileKey, Sample,
+    },
+    tr,
+};
+const CURRENT: Color32 = Color32::from_rgb(220, 165, 78);
+const QUARTER: Color32 = Color32::from_rgb(92, 175, 205);
+
+#[derive(Default)]
+pub(super) struct DirectionalGlossPanel {
+    input: Input,
+    // Profile has precisely the shape+light+viewer-polar dependencies;
+    // a viewer azimuth or budget adjustment changes scalar readouts only.
+    cache: Option<(ProfileKey, Result<Profile, lab::Error>)>,
+    #[cfg(test)]
+    rebuilds: u64,
+    #[cfg(test)]
+    buttons: [Option<Rect>; 5],
+}
+impl DirectionalGlossPanel {
+    fn refresh_profile(&mut self) {
+        let key = self.input.profile_key();
+        if self.cache.as_ref().is_none_or(|(old, _)| *old != key) {
+            self.cache = Some((key, lab::profile(key)));
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn evidence(&self) -> (Input, Result<Comparison, lab::Error>) {
+        (self.input, lab::compare(self.input))
+    }
+    #[cfg(test)]
+    pub(super) fn button_rect(&self, index: usize) -> Option<Rect> {
+        self.buttons.get(index).copied().flatten()
+    }
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        ui.strong(tr("Directional brushstroke highlight"));
+        ui.small(tr("Two independent virtual slope widths along/across a brushstroke, with an axial orientation and separate light/view geometry. Uses the elliptical Gaussian shape from Ward (1992), not a normalization or fitted gloss of any real paint."));
+        ui.small(tr("No pigment, surface texture, lighting of the actual painting, measured roughness, glossmeter units, chemical state or canvas change."));
+        ui.separator();
+        ui.strong(tr("Virtual material and stroke axis"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Along-stroke width α∥"));
+            ui.add(
+                egui::DragValue::new(&mut self.input.surface.longitudinal)
+                    .range(lab::MIN_ROUGHNESS..=lab::MAX_ROUGHNESS)
+                    .speed(0.005)
+                    .max_decimals(3),
+            );
+            ui.label(tr("Across-stroke width α⊥"));
+            ui.add(
+                egui::DragValue::new(&mut self.input.surface.transverse)
+                    .range(lab::MIN_ROUGHNESS..=lab::MAX_ROUGHNESS)
+                    .speed(0.005)
+                    .max_decimals(3),
+            );
+            angle(ui, tr("Stroke axis from +x"), &mut self.input.surface.orientation, lab::STROKE_PERIOD - 1);
+        });
+        ui.horizontal_wrapped(|ui| {
+            let rotate = ui.button(tr("Rotate stroke axis 90°"));
+            #[cfg(test)]
+            {
+                self.buttons[0] = Some(rotate.rect);
+            }
+            if rotate.clicked() {
+                self.input.surface = self.input.surface.rotated_90();
+            }
+            let equal = ui.button(tr("Equal widths"));
+            #[cfg(test)]
+            {
+                self.buttons[1] = Some(equal.rect);
+            }
+            if equal.clicked() {
+                self.input.surface.transverse = self.input.surface.longitudinal;
+            }
+        });
+        ui.small(tr("Axis widths are dimensionless model parameters, not measured roughness. Equal widths remove directional dependence on stroke orientation."));
+        ui.separator();
+        direction_controls(ui, tr("Light direction, away from surface"), &mut self.input.light);
+        direction_controls(ui, tr("Viewer direction, away from surface"), &mut self.input.viewer);
+        ui.horizontal_wrapped(|ui| {
+            let turn = ui.button(tr("Turn viewer azimuth 90°"));
+            #[cfg(test)]
+            {
+                self.buttons[2] = Some(turn.rect);
+            }
+            if turn.clicked() {
+                self.input.viewer.azimuth = (self.input.viewer.azimuth + lab::QUARTER_TURN) % lab::AZIMUTH_PERIOD;
+            }
+            let mirror = ui.button(tr("Mirror-aligned viewer"));
+            #[cfg(test)]
+            {
+                self.buttons[3] = Some(mirror.rect);
+            }
+            if mirror.clicked() {
+                self.input.viewer = Direction {
+                    polar: self.input.light.polar,
+                    azimuth: (self.input.light.azimuth + lab::STROKE_PERIOD) % lab::AZIMUTH_PERIOD,
+                };
+            }
+        });
+        ui.small(tr("Both polar angles are measured from the normal (0°–89.9°). Azimuth and stroke orientation share +x as reference, positive counterclockwise; the tangent plane and underside are excluded."));
+        ui.separator();
+        ui.add(
+            egui::Slider::new(&mut self.input.budget.reflectance_ceiling, 0.0..=1.)
+                .text(tr("Virtual reflectance ceiling R")),
+        );
+        ui.add(
+            egui::Slider::new(&mut self.input.budget.directional_share, 0.0..=1.)
+                .text(tr("Directional share g of ceiling")),
+        );
+        ui.small(tr("The displayed highlight H is a normalized shape: width changes spread the lobe, not its peak. This deliberately conservative envelope is R[(1−g)+gH]/π; its directional-hemispherical integral cannot exceed R. Width, peak shape, and budget are distinct."));
+        let reset = ui.button(tr("Reset directional highlight example"));
+        #[cfg(test)]
+        {
+            self.buttons[4] = Some(reset.rect);
+        }
+        if reset.clicked() {
+            self.input = Input::default();
+        }
+        ui.separator();
+
+        let comparison = match lab::compare(self.input) {
+            Ok(c) => c,
+            Err(e) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error_label(e));
+                return;
+            }
+        };
+        self.refresh_profile();
+        let Some((_, loaded)) = self.cache.as_ref() else {
+            return;
+        };
+        let profile = match loaded {
+            Ok(p) => p,
+            Err(e) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error_label(*e));
+                return;
+            }
+        };
+        let energy = match profile.energy(self.input.budget) {
+            Ok(e) => e,
+            Err(e) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error_label(e));
+                return;
+            }
+        };
+        let current_angle = f64::from(self.input.surface.orientation) / 10.;
+        let rotated_angle = f64::from(self.input.surface.rotated_90().orientation) / 10.;
+        ui.strong(tr("Same light, viewer and widths · two stroke axes"));
+        if ui.available_width() >= 530. {
+            ui.columns(2, |cols| {
+                sample_card(&mut cols[0], tr("Current stroke axis"), current_angle, comparison.current, CURRENT);
+                sample_card(
+                    &mut cols[1],
+                    tr("Quarter-turned stroke axis"),
+                    rotated_angle,
+                    comparison.quarter_turn,
+                    QUARTER,
+                );
+            });
+        } else {
+            sample_card(ui, tr("Current stroke axis"), current_angle, comparison.current, CURRENT);
+            sample_card(ui, tr("Quarter-turned stroke axis"), rotated_angle, comparison.quarter_turn, QUARTER);
+        }
+        ui.small(format!("{} {:.9}", tr("Incident cosine (separate)"), comparison.incident_cosine));
+        ui.separator();
+        ui.strong(tr("Viewer-azimuth sweep · fixed viewer polar angle"));
+        ui.small(tr("Both curves use the same absolute 0–1 highlight scale. The exact current viewing direction is marked, rather than rounded to the five-degree samples."));
+        sweep_chart(ui, profile, &comparison, self.input.viewer.azimuth);
+        ui.separator();
+        ui.strong(tr("Half-vector slope contour H = e⁻¹"));
+        ui.small(tr("Fixed surface x/y axes from −1 to +1. The contours depict the normalized angular model, not a measured height field or a rendered brush. The dot is the current shared half-vector slope, if in the plot."));
+        slope_chart(ui, profile, comparison.current.lobe.half_slope);
+        ui.separator();
+        energy_readout(ui, energy);
+        ui.small(tr("The analytical ceiling follows from H≤1 everywhere above the surface and the projected solid angle π. Quadrature is only a deterministic approximate integral of this virtual envelope; a narrow or grazing lobe may be underresolved. No measured gloss, reflectance, actual exposure, visibility or pigment prediction."));
+        ui.separator();
+        ui.small(tr("Measured painting topography motivates separating directional slope widths but does not assign these parameters. The chosen default is entirely illustrative."));
+        ui.hyperlink_to(
+            tr("Ward (1992) · LBL primary report"),
+            "https://eta-publications.lbl.gov/sites/default/files/lbl-31698.pdf",
+        );
+        ui.hyperlink_to(
+            tr("Surface roughness and brushstrokes (2020) · primary study"),
+            "https://doi.org/10.3390/s20216269",
+        );
+        ui.hyperlink_to(tr("Measured bristle relief (2022) · primary study"), "https://doi.org/10.3390/s22041442");
+        ui.hyperlink_to(
+            tr("Limits of original Ward energy normalization (2010)"),
+            "https://doi.org/10.1111/j.1467-8659.2010.01735.x",
+        );
+    }
+}
+fn error_label(e: lab::Error) -> &'static str {
+    match e {
+        lab::Error::Longitudinal => tr("Invalid longitudinal virtual roughness"),
+        lab::Error::Transverse => tr("Invalid transverse virtual roughness"),
+        lab::Error::Orientation => tr("Invalid axial stroke orientation"),
+        lab::Error::Light => tr("Invalid strictly upper hemisphere light direction"),
+        lab::Error::Viewer => tr("Invalid strictly upper hemisphere viewer direction"),
+        lab::Error::Budget => tr("Invalid virtual reflectance ceiling"),
+        lab::Error::Share => tr("Invalid virtual directional share"),
+        lab::Error::Numerical => tr("Directional highlight calculation outside its numerical bounds"),
+    }
+}
+fn angle(ui: &mut Ui, label: &str, value: &mut u16, max: u16) {
+    ui.label(label);
+    let mut degrees = f64::from(*value) / 10.;
+    let r = ui.add(
+        egui::DragValue::new(&mut degrees).range(0.0..=f64::from(max) / 10.).speed(0.25).max_decimals(1).suffix("°"),
+    );
+    if r.changed() && degrees.is_finite() {
+        *value = (degrees * 10.).round().clamp(0., f64::from(max)) as u16;
+    }
+}
+fn direction_controls(ui: &mut Ui, label: &str, d: &mut Direction) {
+    ui.strong(label);
+    ui.horizontal_wrapped(|ui| {
+        angle(ui, tr("Polar from normal"), &mut d.polar, lab::MAX_POLAR);
+        angle(ui, tr("Azimuth from +x"), &mut d.azimuth, lab::AZIMUTH_PERIOD - 1);
+    });
+}
+fn sample_card(ui: &mut Ui, label: &str, degrees: f64, value: Sample, key: Color32) {
+    ui.group(|ui| {
+        ui.colored_label(key, format!("{label} · {degrees:.1}°"));
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 300.), 14.), Sense::hover());
+        ui.painter().rect_filled(bar, 2., ui.visuals().extreme_bg_color);
+        ui.painter().rect_filled(
+            Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * value.lobe.highlight as f32, bar.bottom())),
+            2.,
+            key,
+        );
+        ui.strong(format!("{} {:.9}", tr("Normalized highlight H"), value.lobe.highlight));
+        ui.label(format!("{} {:.9}", tr("Virtual directional index"), value.directional_index));
+        ui.label(format!("{} {:.9} sr⁻¹", tr("Virtual reciprocal envelope"), value.envelope_per_sr));
+        ui.label(format!("{} {:.9}", tr("Incident-cosine-weighted index"), value.incident_weighted_index));
+        let [u, v] = value.lobe.stroke_slope;
+        ui.monospace(format!("{} {u:+.6} · {} {v:+.6}", tr("Along slope"), tr("Across slope")));
+        ui.small(format!("{} {:.9e}", tr("Elliptical exponent"), value.lobe.exponent));
+    });
+}
+fn sweep_chart(ui: &mut Ui, profile: &Profile, comparison: &Comparison, azimuth: u16) {
+    let width = ui.available_width().clamp(1., 640.);
+    if width < 80. {
+        ui.small(tr("Widen the study to show the angular chart."));
+        return;
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 160.), Sense::hover());
+    let p = ui.painter_at(rect);
+    let plot =
+        Rect::from_min_max(pos2(rect.left() + 25., rect.top() + 6.), pos2(rect.right() - 14., rect.bottom() - 21.));
+    p.rect_filled(plot, 2., ui.visuals().extreme_bg_color);
+    p.rect_stroke(plot, 2., Stroke::new(1., ui.visuals().weak_text_color()), StrokeKind::Inside);
+    let x = |u: f32| plot.left() + u * plot.width();
+    let y = |v: f64| plot.bottom() - v as f32 * plot.height();
+    let weak = ui.visuals().weak_text_color();
+    let font = FontId::proportional(10.);
+    for v in [0., 0.5, 1.] {
+        p.line_segment([pos2(plot.left(), y(v)), pos2(plot.right(), y(v))], Stroke::new(0.5, weak));
+        p.text(pos2(plot.left() - 3., y(v)), Align2::RIGHT_CENTER, format!("{v:.1}"), font.clone(), weak);
+    }
+    for j in 0..=4 {
+        let px = x(j as f32 / 4.);
+        p.line_segment([pos2(px, plot.top()), pos2(px, plot.bottom())], Stroke::new(0.5, weak));
+        if width >= 240. || j == 0 || j == 4 {
+            p.text(pos2(px, plot.bottom() + 4.), Align2::CENTER_TOP, format!("{}°", j * 90), font.clone(), weak);
+        }
+    }
+    for (index, key) in [(0, CURRENT), (1, QUARTER)] {
+        for j in 1..lab::SWEEP_POINTS {
+            let a = pos2(x((j - 1) as f32 / lab::SWEEP_STEPS as f32), y(profile.sweep[j - 1][index]));
+            let b = pos2(x(j as f32 / lab::SWEEP_STEPS as f32), y(profile.sweep[j][index]));
+            p.line_segment([a, b], Stroke::new(1.8, key));
+        }
+    }
+    // Viewer marker at real tenth-degree angle, with exact current scalar
+    // output rather than interpolating neighboring five-degree samples.
+    let marker_x = x(f32::from(azimuth) / f32::from(lab::AZIMUTH_PERIOD));
+    p.line_segment(
+        [pos2(marker_x, plot.top()), pos2(marker_x, plot.bottom())],
+        Stroke::new(1., ui.visuals().text_color()),
+    );
+    p.circle_filled(pos2(marker_x, y(comparison.current.lobe.highlight)), 3., CURRENT);
+    p.circle_stroke(pos2(marker_x, y(comparison.quarter_turn.lobe.highlight)), 3., Stroke::new(1.5, QUARTER));
+    if let Some(at) = response.hover_pos().filter(|at| plot.contains(*at)) {
+        let j = (((at.x - plot.left()) / plot.width()).clamp(0., 1.) * lab::SWEEP_STEPS as f32).round() as usize;
+        let [a, b] = profile.sweep[j.min(lab::SWEEP_STEPS)];
+        response.on_hover_text(format!(
+            "{} {}°\n{} {:.9e}\n{} {:.9e}",
+            tr("Nearest actual sweep sample"),
+            j * 5,
+            tr("Current axis H"),
+            a,
+            tr("Quarter-turned H"),
+            b
+        ));
+    }
+}
+fn slope_chart(ui: &mut Ui, profile: &Profile, half: [f64; 2]) {
+    let w = ui.available_width().clamp(1., 250.);
+    if w < 60. {
+        ui.small(tr("Widen the study to show the slope contour."));
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(w, w), Sense::hover());
+    let p = ui.painter_at(rect);
+    let area = rect.shrink(10.);
+    let weak = ui.visuals().weak_text_color();
+    p.rect_filled(area, 2., ui.visuals().extreme_bg_color);
+    p.rect_stroke(area, 2., Stroke::new(1., weak), StrokeKind::Inside);
+    let at = |[x, y]: [f64; 2]| {
+        pos2(area.center().x + x as f32 * area.width() / 2., area.center().y - y as f32 * area.height() / 2.)
+    };
+    p.line_segment([at([-1., 0.]), at([1., 0.])], Stroke::new(0.5, weak));
+    p.line_segment([at([0., -1.]), at([0., 1.])], Stroke::new(0.5, weak));
+    p.text(at([1., 0.]), Align2::RIGHT_BOTTOM, "+x", FontId::proportional(10.), weak);
+    p.text(at([0., 1.]), Align2::LEFT_TOP, "+y", FontId::proportional(10.), weak);
+    for (contour, key) in profile.contours.iter().zip([CURRENT, QUARTER]) {
+        for points in contour.windows(2) {
+            p.line_segment([at(points[0]), at(points[1])], Stroke::new(1.8, key));
+        }
+    }
+    if half.into_iter().all(|v| v.abs() <= 1.) {
+        p.circle_filled(at(half), 3.5, ui.visuals().text_color());
+    } else {
+        ui.small(tr("Current half-vector slope is outside the contour plot; no clamped marker shown."));
+    }
+    ui.monospace(format!("{} x {:+.6} · y {:+.6}", tr("Actual half-vector slope"), half[0], half[1]));
+}
+fn energy_readout(ui: &mut Ui, e: EnergyEstimate) {
+    ui.strong(tr("Bounded virtual energy"));
+    ui.label(format!("{} {:.9}", tr("Analytical reflected-fraction ceiling"), e.analytical_ceiling));
+    ui.label(format!("{} {:.9}", tr("Diffuse contribution"), e.diffuse_fraction));
+    for (i, key, name) in [(0, CURRENT, tr("Current stroke axis")), (1, QUARTER, tr("Quarter-turned stroke axis"))] {
+        ui.colored_label(
+            key,
+            format!(
+                "{name} · {} {:.9e} · {} {:.9e}",
+                tr("Estimated directional fraction"),
+                e.directional_estimates[i],
+                tr("Estimated total fraction"),
+                e.total_estimates[i]
+            ),
+        );
+    }
+    ui.small(format!(
+        "{} {} ({} × {})",
+        tr("Projected-disk quadrature samples per orientation"),
+        lab::ENERGY_SAMPLES,
+        lab::ENERGY_RINGS,
+        lab::ENERGY_AZIMUTHS
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+    #[test]
+    fn native_directional_axes_view_budget_and_exact_cached_shape_study() {
+        let mut p = DirectionalGlossPanel::default();
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000., 1800.));
+        let mut now = 0.;
+        let mut frame = |panel: &mut DirectionalGlossPanel, events: Vec<Event>| {
+            now += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+                    panel.show(ui)
+                });
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+            out
+        };
+        let click =
+            |panel: &mut DirectionalGlossPanel,
+             i: usize,
+             frame: &mut dyn FnMut(&mut DirectionalGlossPanel, Vec<Event>) -> egui::FullOutput| {
+                frame(panel, vec![]);
+                let at = panel.buttons[i].expect("actual directional-study control").center();
+                assert!(screen.contains(at));
+                let pointer = |pressed| {
+                    vec![
+                        Event::PointerMoved(at),
+                        Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                };
+                frame(panel, pointer(true));
+                frame(panel, pointer(false));
+                frame(panel, vec![])
+            };
+        let initial = frame(&mut p, vec![]);
+        fn lines(s: &egui::Shape) -> usize {
+            match s {
+                egui::Shape::LineSegment { .. } => 1,
+                egui::Shape::Vec(v) => v.iter().map(lines).sum(),
+                _ => 0,
+            }
+        }
+        assert!(
+            initial.shapes.iter().map(|s| lines(&s.shape)).sum::<usize>() >= 4 * lab::SWEEP_STEPS,
+            "both actual azimuth curves and both actual slope contours are drawn"
+        );
+        let original = p.evidence();
+        let comparison = original.1.unwrap();
+        assert!(comparison.current.lobe.highlight > comparison.quarter_turn.lobe.highlight);
+        assert_eq!(p.rebuilds, 1);
+        let key = p.input.profile_key();
+        assert_eq!(p.cache.as_ref().unwrap().0, key);
+        for _ in 0..3 {
+            frame(&mut p, vec![]);
+        }
+        assert_eq!(p.rebuilds, 1, "idle redraw cannot repeat projected quadrature");
+        assert_eq!(p.evidence(), original);
+
+        click(&mut p, 0, &mut frame);
+        assert_eq!(p.input.surface, original.0.surface.rotated_90());
+        let turned = p.evidence().1.unwrap();
+        assert_eq!(turned.current.lobe.highlight, comparison.quarter_turn.lobe.highlight);
+        assert_eq!(turned.quarter_turn.lobe.highlight, comparison.current.lobe.highlight);
+        assert_eq!(p.rebuilds, 2);
+        let key = p.input.profile_key();
+        let cached = p.cache.as_ref().unwrap().1.clone();
+        click(&mut p, 2, &mut frame);
+        let view = p.input.viewer;
+        assert_eq!(view.polar, original.0.viewer.polar);
+        assert_eq!(view.azimuth, (original.0.viewer.azimuth + lab::QUARTER_TURN) % lab::AZIMUTH_PERIOD);
+        assert_ne!(p.evidence().1.unwrap().current.lobe.highlight, turned.current.lobe.highlight);
+        assert_eq!(p.rebuilds, 2, "viewer azimuth affects exact scalar only");
+        assert_eq!(p.input.profile_key(), key);
+        assert_eq!(p.cache.as_ref().unwrap().1, cached);
+        let before_budget = p.evidence().1.unwrap();
+        p.input.budget = lab::Budget { reflectance_ceiling: 0.35, directional_share: 0.45 };
+        frame(&mut p, vec![]);
+        let after_budget = p.evidence().1.unwrap();
+        assert_eq!(after_budget.current.lobe, before_budget.current.lobe);
+        assert_ne!(after_budget.current.directional_index, before_budget.current.directional_index);
+        assert_eq!(p.rebuilds, 2, "new reflectance budget does not recompute the angular shape");
+        assert_eq!(p.cache.as_ref().unwrap().1, cached);
+        let budget = p.cache.as_ref().unwrap().1.as_ref().unwrap().energy(p.input.budget).unwrap();
+        assert_eq!(budget.analytical_ceiling, 0.35);
+        assert!(budget.total_estimates.into_iter().all(|m| m <= 0.35));
+
+        click(&mut p, 1, &mut frame); // Actual equal-width action
+        let same = p.evidence().1.unwrap();
+        assert_eq!(p.input.surface.longitudinal, p.input.surface.transverse);
+        assert_eq!(same.current.lobe.highlight, same.quarter_turn.lobe.highlight);
+        assert_eq!(p.rebuilds, 3);
+        let profile = p.cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert!(profile.sweep.iter().all(|v| v[0] == v[1]));
+        assert_eq!(profile.projected_means[0], profile.projected_means[1]);
+        let isotropic_cache = p.cache.as_ref().unwrap().1.clone();
+        click(&mut p, 0, &mut frame); // Rotate equal-width axes without needless integral rebuild
+        assert_eq!(p.evidence().1.unwrap().current.lobe.highlight, same.current.lobe.highlight);
+        assert_eq!(p.rebuilds, 3);
+        assert_eq!(p.cache.as_ref().unwrap().1, isotropic_cache);
+        click(&mut p, 3, &mut frame); // Actual mirrored viewer
+        let mirror = p.evidence().1.unwrap();
+        assert_eq!(p.input.viewer.polar, p.input.light.polar);
+        assert_eq!(mirror.current.lobe.highlight, 1.);
+        assert_eq!(mirror.current.directional_index, p.input.budget.reflectance_ceiling);
+        assert_eq!(mirror.quarter_turn.lobe.highlight, 1.);
+        assert_eq!(p.rebuilds, 4);
+        click(&mut p, 4, &mut frame);
+        assert_eq!(p.evidence(), original);
+        assert_eq!(p.rebuilds, 5);
+    }
+}

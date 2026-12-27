@@ -6,6 +6,8 @@ use std::fmt;
 
 /// Detached closed-grid curvature-energy relaxation experiment.
 pub mod curvature;
+/// Detached directional brushstroke highlight and virtual energy envelope.
+pub mod directional_gloss;
 /// Detached area-weighted surface-tension-gradient and tracer study.
 pub mod marangoni;
 /// Independent explicit virtual gravity/yield material-flow study.

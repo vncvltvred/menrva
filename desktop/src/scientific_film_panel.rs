@@ -7,6 +7,8 @@ use menrva_core::{
 };
 mod curvature;
 use curvature::CurvaturePanel;
+mod directional_gloss;
+use directional_gloss::DirectionalGlossPanel;
 mod marangoni;
 use marangoni::MarangoniPanel;
 mod sag;
@@ -34,9 +36,10 @@ enum Page {
     Marangoni,
     Shrinkage,
     SpecimenBending,
+    DirectionalGloss,
 }
 impl Page {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -48,6 +51,7 @@ impl Page {
         Self::Marangoni,
         Self::Shrinkage,
         Self::SpecimenBending,
+        Self::DirectionalGloss,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -62,6 +66,7 @@ impl Page {
             Self::Marangoni => tr("Marangoni"),
             Self::Shrinkage => tr("Shrinkage / restraint"),
             Self::SpecimenBending => tr("Specimen bending"),
+            Self::DirectionalGloss => tr("Directional gloss"),
         }
     }
 }
@@ -84,6 +89,7 @@ pub(crate) struct FilmPanel {
     marangoni: MarangoniPanel,
     shrinkage: ShrinkagePanel,
     specimen_bending: SpecimenBendingPanel,
+    directional_gloss: DirectionalGlossPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -110,6 +116,7 @@ impl Default for FilmPanel {
             marangoni: MarangoniPanel::default(),
             shrinkage: ShrinkagePanel::default(),
             specimen_bending: SpecimenBendingPanel::default(),
+            directional_gloss: DirectionalGlossPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -166,6 +173,7 @@ impl FilmPanel {
             Page::Marangoni => self.marangoni.show(ui),
             Page::Shrinkage => self.shrinkage.show(ui),
             Page::SpecimenBending => self.specimen_bending.show(ui),
+            Page::DirectionalGloss => self.directional_gloss.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -414,6 +422,7 @@ mod tests {
         let marangoni_before = panel.marangoni.evidence();
         let shrinkage_before = panel.shrinkage.evidence();
         let specimen_before = panel.specimen_bending.evidence();
+        let gloss_before = panel.directional_gloss.evidence();
         let _ = run(&mut panel, vec![]);
         let output = run(&mut panel, vec![]);
         assert!(!output.shapes.is_empty());
@@ -430,6 +439,7 @@ mod tests {
             Page::Marangoni,
             Page::Shrinkage,
             Page::SpecimenBending,
+            Page::DirectionalGloss,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -474,6 +484,11 @@ mod tests {
                 panel.specimen_bending.evidence(),
                 specimen_before,
                 "navigation does not fill or calculate a specimen"
+            );
+            assert_eq!(
+                panel.directional_gloss.evidence(),
+                gloss_before,
+                "navigation does not edit a directional gloss study"
             );
         }
         let s = lab::order_study(panel.a, panel.b, panel.ground, panel.mosaic).unwrap();
@@ -533,6 +548,12 @@ mod tests {
         let calculated = panel.specimen_bending.evidence();
         assert!(calculated.1.is_some());
         assert_ne!(calculated, blank);
+        let initial_gloss = panel.directional_gloss.evidence();
+        page(&mut panel, Page::DirectionalGloss, &mut frame);
+        let at = panel.directional_gloss.button_rect(0).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        assert_ne!(panel.directional_gloss.evidence(), initial_gloss);
+        assert_eq!(panel.specimen_bending.evidence(), calculated);
         page(&mut panel, Page::Hiding, &mut frame);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
         panel.film.coverage = 0.31;
@@ -540,6 +561,11 @@ mod tests {
         let at = panel.virtual_reset_rect.unwrap().center();
         click(&mut panel, at, &mut frame);
         assert_eq!(panel.film, FilmPanel::default().film);
+        assert_eq!(
+            panel.directional_gloss.evidence(),
+            initial_gloss,
+            "virtual directional study resets with other virtual examples"
+        );
         assert_eq!(panel.specimen_bending.evidence(), calculated, "virtual-example reset is not specimen clear");
         page(&mut panel, Page::SpecimenBending, &mut frame);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
