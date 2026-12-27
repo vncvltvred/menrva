@@ -141,8 +141,20 @@ enum Status {
     Unavailable,
 }
 
+/// Capture ownership is independent of the currently visible query message.
+/// An invalid dimension can never turn a terminal filesystem reply back into
+/// an in-flight capture (nor keep its repaint timer alive).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Capture {
+    Unavailable,
+    Pending,
+    Ready,
+    Failed(FinderError),
+}
+
 pub(super) struct FinderSearch {
     open: bool,
+    capture: Capture,
     indexer: Option<FinderWorker>,
     worker: Option<SearchWorker>,
     root: PathBuf,
@@ -175,6 +187,7 @@ impl Default for FinderSearch {
     fn default() -> Self {
         Self {
             open: false,
+            capture: Capture::Unavailable,
             indexer: None,
             worker: None,
             root: PathBuf::new(),
@@ -285,6 +298,7 @@ impl FinderSearch {
         self.clear_query();
         self.generation = None;
         self.index = None;
+        self.capture = Capture::Unavailable;
         self.status = Status::Unavailable;
     }
 
@@ -330,6 +344,7 @@ impl FinderSearch {
         self.generation = None;
         self.root = root;
         self.refresh = refresh;
+        self.capture = Capture::Unavailable;
         self.status = Status::Unavailable;
         if self.indexer.is_none() {
             self.indexer = FinderWorker::new().ok();
@@ -343,7 +358,12 @@ impl FinderSearch {
                 && let Some(generation) = indexer.request(self.root.clone())
             {
                 self.generation = Some(generation);
-                self.status = Status::Indexing;
+                self.capture = Capture::Pending;
+                self.status = if dimensions(&self.width, &self.height).is_ok() {
+                    Status::Indexing
+                } else {
+                    Status::InvalidDimensions
+                };
             }
         }
     }
@@ -354,7 +374,7 @@ impl FinderSearch {
         else {
             return false;
         };
-        if !index.is_current() {
+        if self.capture != Capture::Ready || !index.is_current() {
             return false;
         }
         self.ticket = ticket;
@@ -372,16 +392,27 @@ impl FinderSearch {
             return;
         };
         self.revision = revision;
+        // A root/capture failure is terminal until an explicit reindex. A
+        // query failure, by contrast, may be retried against the same index.
+        match self.capture {
+            Capture::Failed(error) => {
+                self.status = Status::Failed(error);
+                return;
+            }
+            Capture::Unavailable => {
+                self.status = Status::Unavailable;
+                return;
+            }
+            Capture::Pending | Capture::Ready => {}
+        }
         let Ok(size) = dimensions(&self.width, &self.height) else {
             self.status = Status::InvalidDimensions;
             return;
         };
-        if self.index.is_none() {
-            // Capture completion will submit the latest controls, not the ones
-            // that were present when the filesystem request began.
-            if self.generation.is_some() && !matches!(self.status, Status::Failed(_) | Status::Unavailable) {
-                self.status = Status::Indexing;
-            }
+        if self.capture == Capture::Pending {
+            // Capture completion submits these latest controls, not those
+            // present when the filesystem request began.
+            self.status = Status::Indexing;
             return;
         }
         self.status = if self.queue(Request::Query(self.query.clone(), size, self.sort)) {
@@ -392,25 +423,43 @@ impl FinderSearch {
     }
 
     fn poll(&mut self) {
-        if let Some(completion) = self.indexer.as_ref().and_then(FinderWorker::poll)
-            && self.generation == Some(completion.generation)
-        {
-            match completion.result {
-                Ok(index) if index.is_current() => {
-                    self.index = Some(index);
-                    self.query_changed();
-                }
-                Ok(_) => self.status = Status::Failed(FinderError::StaleSelection),
-                Err(error) => self.status = Status::Failed(error),
-            }
+        if let Some(completion) = self.indexer.as_ref().and_then(FinderWorker::poll) {
+            self.accept_capture(completion.generation, completion.result);
         }
         if let Some((owner, answer)) = self.worker.as_ref().and_then(SearchWorker::poll) {
             self.accept(owner, answer);
         }
     }
 
+    fn accept_capture(&mut self, generation: u64, result: Result<Arc<FinderIndex>, FinderError>) {
+        if !self.open || self.capture != Capture::Pending || self.generation != Some(generation) {
+            return;
+        }
+        match result {
+            Ok(index) if index.is_current() => {
+                self.capture = Capture::Ready;
+                self.index = Some(index);
+                self.query_changed();
+            }
+            Ok(_) => self.capture_failed(FinderError::StaleSelection),
+            Err(error) => self.capture_failed(error),
+        }
+    }
+
+    fn capture_failed(&mut self, error: FinderError) {
+        self.capture = Capture::Failed(error);
+        self.status = Status::Failed(error);
+        self.index = None;
+        self.clear_query();
+    }
+
+    fn waiting(&self) -> bool {
+        self.open && (self.capture == Capture::Pending || self.pending.is_some())
+    }
+
     fn accept(&mut self, owner: Owner, answer: Answer) {
         if !self.open
+            || self.capture != Capture::Ready
             || self.pending != Some(owner)
             || self.generation != Some(owner.generation)
             || self.revision != owner.revision
@@ -706,11 +755,7 @@ impl FinderSearch {
         } else if verify_pressed {
             self.verify();
         }
-        if self.open
-            && (self.status == Status::Indexing
-                || self.pending.is_some()
-                || (self.index.is_none() && self.status == Status::InvalidDimensions && self.generation.is_some()))
-        {
+        if self.waiting() {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
     }
@@ -780,6 +825,88 @@ mod tests {
             assert!(Instant::now() < deadline, "Finder did not finish: {:?}", search.status);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn native_finder_capture_failure_survives_dimension_edits_until_explicit_refresh() {
+        let original = Scratch::new("capture-failure");
+        let missing = original.0.join("missing");
+        let mut search = FinderSearch::default();
+        search.open(missing.to_str().unwrap().into(), 0);
+        let failed_generation = search.generation.unwrap();
+        assert_eq!(search.capture, Capture::Pending);
+        assert!(search.waiting());
+        wait(&mut search, |s| s.status == Status::Failed(FinderError::RootUnavailable));
+        assert_eq!(search.capture, Capture::Failed(FinderError::RootUnavailable));
+        assert!(!search.waiting());
+        // The old status-only implementation overwrites the failure here,
+        // then reports a capture that has already completed on the next edit.
+        search.width = "32".into();
+        search.query_changed();
+        assert_eq!(search.status, Status::Failed(FinderError::RootUnavailable));
+        assert!(!search.waiting());
+        search.height = "32".into();
+        search.query_changed();
+        assert_eq!(search.status, Status::Failed(FinderError::RootUnavailable));
+        assert!(!search.waiting());
+        assert!(search.index.is_none() && search.rows.is_empty() && search.selected.is_none());
+        assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+
+        // A real new configured location becomes available. Changing query
+        // controls while a capture really is pending still works; only its
+        // own completion can submit the latest dimensions/query.
+        original.artwork("missing/art", "Recovered", 32);
+        search.reindex(missing.clone(), 1);
+        assert_ne!(search.generation, Some(failed_generation));
+        search.accept_capture(failed_generation, Err(FinderError::RootUnavailable));
+        assert_eq!(search.capture, Capture::Pending);
+        search.width.clear();
+        search.query_changed();
+        assert_eq!(search.status, Status::InvalidDimensions);
+        assert!(search.waiting());
+        search.width = "32".into();
+        search.query_changed();
+        assert_eq!(search.status, Status::Indexing);
+        assert!(search.waiting());
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.capture, Capture::Ready);
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(search.index.as_ref().unwrap().rows()[search.rows[0]].title, "Recovered");
+        assert!(!search.waiting());
+
+        // Query failure is not a root failure, so correcting inputs restarts
+        // only the query on the already-current immutable index.
+        let current = search.index.as_ref().unwrap().clone();
+        let generation = search.generation;
+        search.query = "x".repeat(1025);
+        search.query_changed();
+        wait(&mut search, |s| s.status == Status::Failed(FinderError::QueryTooLong));
+        assert_eq!(search.capture, Capture::Ready);
+        assert!(!search.waiting());
+        search.width.clear();
+        search.query_changed();
+        assert_eq!(search.status, Status::InvalidDimensions);
+        assert!(!search.waiting());
+        search.width = "32".into();
+        search.query.clear();
+        search.query_changed();
+        assert!(search.waiting());
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.generation, generation);
+        assert!(Arc::ptr_eq(search.index.as_ref().unwrap(), &current));
+        search.choose(0, false);
+        search.request_preview();
+        let old_preview = search.pending.unwrap();
+        search.reindex(missing, 2);
+        search.accept(
+            old_preview,
+            Answer::Preview(Ok(FinderPublicPreview { width: 1, height: 1, rgba: vec![255, 0, 255, 255] })),
+        );
+        assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+        assert_eq!(search.capture, Capture::Pending);
+        search.close();
+        assert_eq!(search.capture, Capture::Unavailable);
+        assert!(!search.waiting());
     }
 
     #[test]
