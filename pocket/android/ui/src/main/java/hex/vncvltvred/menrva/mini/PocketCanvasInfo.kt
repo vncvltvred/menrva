@@ -69,6 +69,8 @@ import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.LayerStats
 import hex.vncvltvred.menrva.core.TimeLapseSettings
+import hex.vncvltvred.menrva.ui.CanvasInfoDiskRead
+import hex.vncvltvred.menrva.ui.CanvasInfoDiskState
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import hex.vncvltvred.menrva.ui.CanvasInfoTextDraft
 import hex.vncvltvred.menrva.ui.CanvasSignatureDraft
@@ -179,7 +181,7 @@ data class InfoFacts(
     val layers: LayerStats,
     val strokes: Long,
     val trackedMs: Long,
-    val fileBytes: Long,
+    val fileBytes: Long?,
     val videoSeconds: Long,
     /** The time-lapse's quality, resolution and codec, by name. */
     val video: List<String>,
@@ -212,7 +214,7 @@ fun infoGroups(page: InfoPage, f: InfoFacts): List<List<Pair<String, String>>> =
         ),
     )
     InfoPage.Statistics -> listOf(
-        listOf(tr("Total strokes made") to "${f.strokes}", tr("Tracked time") to trackedText(f.trackedMs), tr("Total file size") to megabytesText(f.fileBytes)),
+        listOf(tr("Total strokes made") to "${f.strokes}", tr("Tracked time") to trackedText(f.trackedMs), tr("Total file size") to (f.fileBytes?.let(::megabytesText) ?: "—")),
     )
     InfoPage.About, InfoPage.Profile -> emptyList()
 }
@@ -286,6 +288,13 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
     val dir = owner.folder
     val info = remember { session.artworkInfo() }
     var page by remember { mutableStateOf(InfoPage.About) }
+    val statistics = remember(session, owner.folder, owner.visit) { CanvasInfoDiskState(owner.folder) }
+    CanvasInfoDiskRead(statistics) { vm.ownsCanvasInfo(owner) }
+    fun choosePage(next: InfoPage) {
+        if (next == page) return
+        statistics.select(next == InfoPage.Statistics)
+        page = next
+    }
     val name = remember(session) { CanvasInfoTextDraft(session.displayName()) }
     val author = remember(session) { CanvasInfoTextDraft(info.author) }
     var profile by remember { mutableStateOf(session.profile()) }
@@ -318,7 +327,10 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
         }
     }
     fun close() {
-        if (vm.ownsCanvasInfo(owner)) vm.canvasInfoOpen = false
+        if (vm.ownsCanvasInfo(owner)) {
+            statistics.select(false)
+            vm.canvasInfoOpen = false
+        }
     }
     BackHandler { close() }
     BoxWithConstraints(Modifier.fillMaxSize().background(k.page).pointerInput(Unit) { detectTapGestures { } }) {
@@ -329,7 +341,7 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
             val chosen = p == page
             val (glyph, side) = INFO_GLYPHS[i]
             Box(
-                Modifier.offset(InfoSize.CellX, infoCellTop(i, safeTop)).size(InfoSize.CellWidth, InfoSize.CellHeight).clickable { page = p },
+                Modifier.offset(InfoSize.CellX, infoCellTop(i, safeTop)).size(InfoSize.CellWidth, InfoSize.CellHeight).clickable { choosePage(p) },
                 contentAlignment = Alignment.Center,
             ) {
                 if (chosen) Box(Modifier.size(InfoSize.Chosen).clip(CircleShape).background(c.accent))
@@ -385,8 +397,9 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
                     ProfileList(k, c, names, profile.takeIf { it != session.profile() }) { profile = it }
                 }
                 else -> {
-                    val facts = remember(page) { infoFacts(session, info, dir, vm.lapseFacts()) }
-                    infoGroups(page, facts).forEachIndexed { i, group ->
+                    val facts = remember(page) { infoFacts(session, info, if (page == InfoPage.Video) vm.lapseFacts() else null) }
+                    val shown = if (page == InfoPage.Statistics) facts.copy(fileBytes = statistics.bytes) else facts
+                    infoGroups(page, shown).forEachIndexed { i, group ->
                         if (i > 0) Spacer(Modifier.height(InfoSize.GroupGap))
                         InfoRows(k, group)
                     }
@@ -401,7 +414,7 @@ private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, own
 }
 
 /** What the pages of rows show, read off [session] and the artwork's folder [dir]. */
-private fun infoFacts(session: CanvasSession, info: hex.vncvltvred.menrva.core.ArtworkInfo, dir: String?, lapse: LapseFacts?): InfoFacts {
+private fun infoFacts(session: CanvasSession, info: hex.vncvltvred.menrva.core.ArtworkInfo, lapse: LapseFacts?): InfoFacts {
     val canvas = session.info()
     return InfoFacts(
         width = canvas.width.toInt(),
@@ -410,7 +423,7 @@ private fun infoFacts(session: CanvasSession, info: hex.vncvltvred.menrva.core.A
         layers = session.layerStats(),
         strokes = info.strokes.toLong(),
         trackedMs = info.trackedMs.toLong(),
-        fileBytes = dir?.let { File(it).walkTopDown().filter { f -> f.isFile }.sumOf { f -> f.length() } } ?: 0L,
+        fileBytes = null,
         videoSeconds = lapse?.seconds ?: 0L,
         video = lapse?.names ?: hex.vncvltvred.menrva.core.timeLapseSettingNames(TimeLapseSettings(0u, 1u, false)),
         videoBytes = lapse?.bytes ?: 0L,

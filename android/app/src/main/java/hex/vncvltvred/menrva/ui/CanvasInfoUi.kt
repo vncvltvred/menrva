@@ -149,6 +149,13 @@ private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: Fi
     val about = remember(dir) { dir?.let { File(it, "about") } }
     val info = remember { vm.artworkInfo() }
     var page by remember { mutableIntStateOf(0) }
+    val statistics = remember(session, owner.folder, owner.visit) { CanvasInfoDiskState(owner.folder) }
+    CanvasInfoDiskRead(statistics) { vm.ownsCanvasInfo(owner) }
+    fun choosePage(next: Int) {
+        if (next == page) return
+        statistics.select(next == InfoTabs.lastIndex)
+        page = next
+    }
     val name = remember(session) { CanvasInfoTextDraft(session.displayName()) }
     val author = remember(session) { CanvasInfoTextDraft(info?.author ?: "") }
     var photo by remember { mutableStateOf<ImageBitmap?>(about?.let { File(it, "photo.jpg") }?.takeIf { it.exists() }?.let { f -> uprightPicture { f.inputStream() }?.asImageBitmap() }) }
@@ -179,7 +186,10 @@ private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: Fi
         }
     }
     fun close() {
-        if (vm.ownsCanvasInfo(owner)) vm.canvasInfoOpen = false
+        if (vm.ownsCanvasInfo(owner)) {
+            statistics.select(false)
+            vm.canvasInfoOpen = false
+        }
     }
     fun done(asked: Boolean = false) {
         if (!vm.ownsCanvasInfo(owner)) return
@@ -199,14 +209,14 @@ private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: Fi
     val wide = screen.screenWidthDp > screen.screenHeightDp
     Box(Modifier.fillMaxSize().background(ScreenFill).pointerInput(Unit) { detectTapGestures { } }) {
         if (wide) {
-            InfoPagesCard(page) { page = it }
+            InfoPagesCard(page, ::choosePage)
         } else {
             // the rail of pages
             Column(Modifier.width(81.dp).fillMaxHeight().background(RailFill).padding(start = 8.dp, top = 46.dp)) {
                 InfoTabs.forEachIndexed { i, tab ->
                     val chosen = i == page
                     Box(
-                        Modifier.size(65.dp, 53.dp).clip(CircleShape).background(if (chosen) Pc.Accent else Color.Transparent).clickable { page = i },
+                        Modifier.size(65.dp, 53.dp).clip(CircleShape).background(if (chosen) Pc.Accent else Color.Transparent).clickable { choosePage(i) },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(tab.icon, contentDescription = tab.label, tint = if (chosen) Color.White else RailIdle, modifier = Modifier.requiredSize(tab.size))
@@ -305,7 +315,7 @@ private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: Fi
                         listOf(
                             tr("Total strokes made") to "${info?.strokes ?: 0u}",
                             tr("Tracked time") to "${minutes / 60}h ${minutes % 60}m",
-                            tr("Total file size") to megabytes(dir?.walkTopDown()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L),
+                            tr("Total file size") to (statistics.bytes?.let(::megabytes) ?: "—"),
                         ),
                     )
                 }

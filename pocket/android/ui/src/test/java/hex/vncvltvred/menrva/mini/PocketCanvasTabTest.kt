@@ -76,6 +76,7 @@ class PocketCanvasTabTest {
             infoGroups(InfoPage.Video, facts).flatten(),
         )
         assertEquals(listOf("Total strokes made" to "4", "Tracked time" to "4m", "Total file size" to "6.51 MB"), infoGroups(InfoPage.Statistics, facts).flatten())
+        assertEquals("Total file size" to "—", infoGroups(InfoPage.Statistics, facts.copy(fileBytes = null)).flatten().last())
         assertTrue(infoGroups(InfoPage.About, facts).isEmpty() && infoGroups(InfoPage.Profile, facts).isEmpty())
         // the readings' own forms
         assertEquals("132.5", dpiText(132.5f))
