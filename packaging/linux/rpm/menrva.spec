@@ -54,6 +54,7 @@ A restart is needed after installing it into an already running application.
 install -Dm755 bin/menrva %{buildroot}%{_bindir}/menrva
 install -Dm755 lib/procraft/libprocraft_web_view.so %{buildroot}%{_libdir}/menrva/libprocraft_web_view.so
 install -Dm644 share/applications/procraft.desktop %{buildroot}%{_datadir}/applications/hex.vncvltvred.menrva.desktop
+sed -i 's/^Exec=menrva /Exec=env MENRVA_WINDOW_FLAVOUR=modern menrva /;s/^StartupWMClass=.*/StartupWMClass=hex.vncvltvred.menrva/' %{buildroot}%{_datadir}/applications/hex.vncvltvred.menrva.desktop
 if [ -f share/doc/procraft/hex.vncvltvred.menrva.metainfo.xml ]; then
     install -Dm644 share/doc/procraft/hex.vncvltvred.menrva.metainfo.xml %{buildroot}%{_datadir}/metainfo/hex.vncvltvred.menrva.metainfo.xml
     printf "%s\n" "%{_datadir}/metainfo/hex.vncvltvred.menrva.metainfo.xml" > appstream-files

@@ -826,6 +826,28 @@ const TAP_HOLD: std::time::Duration = std::time::Duration::from_millis(300);
 /// How far it may drift meanwhile and still be held (points): farther, it is a scroll or a drag.
 const TAP_DRIFT: f64 = 24.0;
 
+/// Package launchers supply a bounded identity selector, never a free-form
+/// compositor application ID. The legacy desktop entry remains compatible.
+#[cfg(target_os = "linux")]
+fn linux_window_identity(flavour: Option<&str>) -> (&'static str, &'static str) {
+    match flavour {
+        Some("portable") => ("hex.vncvltvred.menrva-appimage", "hex.vncvltvred.menrva-appimage"),
+        Some("modern") => ("hex.vncvltvred.menrva", "hex.vncvltvred.menrva"),
+        Some("snap") => ("menrva_menrva", "menrva_menrva"),
+        _ => ("procraft", "ProCraft"),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn native_linux_window_identity_is_bounded_and_distinct_per_launcher() {
+    assert_eq!(linux_window_identity(None), ("procraft", "ProCraft"));
+    assert_eq!(linux_window_identity(Some("portable")).0, "hex.vncvltvred.menrva-appimage");
+    assert_eq!(linux_window_identity(Some("modern")).0, "hex.vncvltvred.menrva");
+    assert_eq!(linux_window_identity(Some("snap")).0, "menrva_menrva");
+    assert_eq!(linux_window_identity(Some("foreign.desktop")), linux_window_identity(None));
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.screen.is_some() {
@@ -847,8 +869,10 @@ impl ApplicationHandler for App {
         let attributes = {
             use winit::platform::wayland::WindowAttributesExtWayland;
             use winit::platform::x11::WindowAttributesExtX11;
-            let attributes = WindowAttributesExtWayland::with_name(attributes, "procraft", "procraft");
-            WindowAttributesExtX11::with_name(attributes, "procraft", "ProCraft")
+            let flavour = std::env::var("MENRVA_WINDOW_FLAVOUR").ok();
+            let (general, instance) = linux_window_identity(flavour.as_deref());
+            let attributes = WindowAttributesExtWayland::with_name(attributes, general, instance);
+            WindowAttributesExtX11::with_name(attributes, general, instance)
         };
         let window = match event_loop.create_window(attributes) {
             Ok(w) => Arc::new(w),

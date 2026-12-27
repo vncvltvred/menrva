@@ -19,6 +19,7 @@ package_menrva-bin() {
     cd "$srcdir/menrva-@VERSION@-linux-x86_64"
     install -Dm755 bin/menrva "$pkgdir/usr/bin/menrva"
     install -Dm644 share/applications/procraft.desktop "$pkgdir/usr/share/applications/hex.vncvltvred.menrva.desktop"
+    sed -i 's/^Exec=menrva /Exec=env MENRVA_WINDOW_FLAVOUR=modern menrva /;s/^StartupWMClass=.*/StartupWMClass=hex.vncvltvred.menrva/' "$pkgdir/usr/share/applications/hex.vncvltvred.menrva.desktop"
     if [[ -f share/doc/procraft/hex.vncvltvred.menrva.metainfo.xml ]]; then
         install -Dm644 share/doc/procraft/hex.vncvltvred.menrva.metainfo.xml "$pkgdir/usr/share/metainfo/hex.vncvltvred.menrva.metainfo.xml"
     fi

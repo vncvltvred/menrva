@@ -50,6 +50,8 @@ menu_entry() {
       # No shell interprets any user path or file arguments.
       printf 'Exec=/usr/bin/env -- "%s" %%F\n' "$escaped"
       count=$((count+1))
+    elif [[ "$line" == StartupWMClass=* ]]; then
+      printf 'StartupWMClass=hex.vncvltvred.menrva-appimage\n'
     else
       printf '%s\n' "$line"
     fi
@@ -90,4 +92,5 @@ integrate() {
   fi
 }
 integrate 2>/dev/null || true
+export MENRVA_WINDOW_FLAVOUR=portable
 exec "$HERE/usr/bin/menrva" "$@"

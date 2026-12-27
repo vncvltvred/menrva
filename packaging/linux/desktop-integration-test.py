@@ -31,12 +31,13 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
     (data / "applications/other-painter.desktop").write_text(
         "[Desktop Entry]\nType=Application\nName=Other Painter\nExec=/bin/true %F\nMimeType=application/x-procraft;\n")
     direct = t / "direct-receipt"
+    flavour_receipt = t / "flavour-receipt"
     launched = t / "launch-receipt"
     env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(data),
                XDG_CONFIG_HOME=str(config), LC_ALL="C.UTF-8", PROCRAFT_TEST_DIRECT=str(direct),
-               PROCRAFT_TEST_LAUNCH=str(launched))
+               PROCRAFT_TEST_LAUNCH=str(launched), MENRVA_TEST_FLAVOUR=str(flavour_receipt))
     stage_exe = stage / "usr/bin/menrva"
-    stage_exe.write_text("#!/usr/bin/env python3\nimport os,sys,pathlib\npathlib.Path(os.environ['PROCRAFT_TEST_DIRECT']).write_bytes(b'\\0'.join(os.fsencode(v) for v in sys.argv[1:]))\n")
+    stage_exe.write_text("#!/usr/bin/env python3\nimport os,sys,pathlib\npathlib.Path(os.environ['PROCRAFT_TEST_DIRECT']).write_bytes(b'\\0'.join(os.fsencode(v) for v in sys.argv[1:]))\npathlib.Path(os.environ['MENRVA_TEST_FLAVOUR']).write_text(os.environ.get('MENRVA_WINDOW_FLAVOUR',''))\n")
     stage_exe.chmod(0o755)
     compatibility = stage / "usr/bin/procraft"
     shutil.copyfile(HERE / "procraft-launch", compatibility); compatibility.chmod(0o755)
@@ -56,6 +57,7 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
         subprocess.run(["bash", str(stage / "AppRun"), *args], env=dict(env, APPIMAGE=str(path)), check=True, timeout=20)
     run_app(appimage, str(artwork))
     assert direct.read_bytes() == os.fsencode(artwork)
+    assert flavour_receipt.read_text() == "portable"
     # Historical executable name, including through an external symlink,
     # resolves the real package-owned sibling with exact quoting.
     legacy = t / "legacy command"; legacy.symlink_to(compatibility)
@@ -67,6 +69,7 @@ with tempfile.TemporaryDirectory(prefix="procraft-xdg-") as tmp:
     mime = data / "mime/packages/procraft.xml"
     assert mime.read_bytes() == (HERE / "procraft.xml").read_bytes()
     assert "Name=Menrva" in menu.read_text().splitlines(), "brand display, separate portable desktop identity"
+    assert "StartupWMClass=hex.vncvltvred.menrva-appimage" in menu.read_text().splitlines()
     for installed_icon in ("menrva.png", "procraft.png"):
         assert (data / "icons/hicolor/32x32/apps" / installed_icon).read_bytes() == icon.read_bytes()
     assert existing.read_bytes() == chosen

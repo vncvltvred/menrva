@@ -16,14 +16,14 @@ RUNTIME = "org.freedesktop.Platform"
 SDK = "org.freedesktop.Sdk"
 BRANCH = "25.08"
 ARGS = ["--share=ipc", "--socket=wayland", "--socket=fallback-x11", "--device=dri",
-        "--socket=pulseaudio", "--share=network"]
+        "--socket=pulseaudio", "--share=network", "--env=MENRVA_WINDOW_FLAVOUR=modern"]
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:beta|rc)(?:\.[0-9]+)?)?\Z")
 
 def recipe(archive, sha):
     commands = [
         "install -Dm755 bin/menrva /app/bin/menrva",
         f"install -Dm644 share/applications/procraft.desktop /app/share/applications/{ID}.desktop",
-        f"sed -i 's/^Icon=menrva$/Icon={ID}/' /app/share/applications/{ID}.desktop",
+        f"sed -i 's/^Icon=menrva$/Icon={ID}/;s/^StartupWMClass=.*/StartupWMClass={ID}/' /app/share/applications/{ID}.desktop",
         f"install -Dm644 share/mime/packages/procraft.xml /app/share/mime/packages/{ID}.xml",
         f"install -Dm644 {ID}.metainfo.xml /app/share/metainfo/{ID}.metainfo.xml",
     ]

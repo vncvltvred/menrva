@@ -26,6 +26,7 @@ def recipe(version, arch):
             "grade":"devel","confinement":"strict","platforms":{snap_arch:{"build-on":[snap_arch],"build-for":[snap_arch]}},
             "apps":{"menrva":{"command":"bin/menrva","desktop":"usr/share/applications/menrva.desktop",
                             "plugs":PLUGS,"environment":{
+                              "MENRVA_WINDOW_FLAVOUR":"snap",
                               "XDG_DATA_HOME":"$SNAP_USER_COMMON/.local/share",
                               "XDG_CONFIG_HOME":"$SNAP_USER_COMMON/.config",
                               "XDG_CACHE_HOME":"$SNAP_USER_COMMON/.cache",
@@ -60,7 +61,7 @@ def prepare(version, arch, archive, sums, out):
     desktop=payload/"usr/share/applications/menrva.desktop"
     s=desktop.read_text()
     if s.count("Exec=menrva %F")!=1 or s.count("Icon=menrva")!=1:raise ValueError("unexpected desktop source")
-    desktop.write_text(s.replace("Icon=menrva", "Icon=${SNAP}/usr/share/icons/hicolor/256x256/apps/menrva.png"))
+    desktop.write_text(s.replace("Icon=menrva", "Icon=${SNAP}/usr/share/icons/hicolor/256x256/apps/menrva.png").replace("StartupWMClass=ProCraft", "StartupWMClass=menrva_menrva"))
     # The unsigned private Snap intentionally uses snapd's own launcher ID mangling.
     # No desktop-file-ids assertion or store registration is made.
     metainfo=payload/"usr/share/metainfo"/(ID+".metainfo.xml")
