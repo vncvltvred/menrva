@@ -427,12 +427,12 @@ pub struct Gallery {
     restore_alert: crate::alert::Alert,
     earlier_copy_job: Option<EarlierCopyJob>,
     earlier_copy_offer: Option<EarlierCopyConfirmation>,
-    // A successful worker's exact destination, offered by the completion alert only.
-    earlier_copy_destination: Option<String>,
+    // A successful worker's exact publication, offered by the completion alert only.
+    earlier_copy_destination: Option<Arc<menrva_core::GalleryArtworkReceipt>>,
     // An explicit reveal scrolls once. Its marker is separate and expires without
     // interfering with subsequent user scrolling or selection.
-    earlier_copy_scroll: Option<String>,
-    earlier_copy_mark: Option<(String, Instant)>,
+    earlier_copy_scroll: Option<Arc<menrva_core::GalleryArtworkReceipt>>,
+    earlier_copy_mark: Option<(Arc<menrva_core::GalleryArtworkReceipt>, Instant)>,
     /// How far the drag on a cell has gone.
     dragged: egui::Vec2,
     /// Share's formats, open for these artworks, beside a swiped artwork's Share (or under
@@ -603,7 +603,7 @@ struct EarlierCopyConfirmation {
 
 enum EarlierCopyJob {
     Checking { dir: String, task: std::thread::JoinHandle<Option<menrva_core::EarlierCopyOffer>> },
-    Copying(std::thread::JoinHandle<Option<String>>),
+    Copying(std::thread::JoinHandle<Option<menrva_core::GalleryArtworkReceipt>>),
 }
 impl EarlierCopyJob {
     fn finished(&self) -> bool {
@@ -2132,12 +2132,13 @@ impl Gallery {
         }
         // Resolve from the current immutable listing, before visible-range
         // culling. This offset also stops the scroll wrapper's kinetic motion.
-        let reveal = self.earlier_copy_scroll.take().and_then(|destination| {
-            entries.iter().position(|e| {
-                matches!(e,
-                GalleryEntry::Artwork { artwork } if artwork.dir == destination)
-            })
-        });
+        let reveal =
+            self.earlier_copy_scroll.take().filter(|receipt| receipt.still_current(&self.store)).and_then(|receipt| {
+                entries.iter().position(|e| {
+                    matches!(e,
+                GalleryEntry::Artwork { artwork } if artwork.dir == receipt.path())
+                })
+            });
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
             let mut grid = ScrollArea::vertical()
                 .id_salt("gallery grid")
@@ -2217,7 +2218,9 @@ impl Gallery {
                     match entry {
                         GalleryEntry::Artwork { artwork } => {
                             self.artwork_cell(ui, cell, artwork, scale);
-                            if self.earlier_copy_mark.as_ref().is_some_and(|(dir, _)| dir == &artwork.dir) {
+                            if self.earlier_copy_mark.as_ref().is_some_and(|(receipt, _)| {
+                                receipt.path() == artwork.dir && receipt.still_current(&self.store)
+                            }) {
                                 ui.painter().rect_stroke(
                                     Self::thumb_box(cell).expand(4.0),
                                     8,
@@ -2733,7 +2736,7 @@ impl Gallery {
                 let store = self.store.clone();
                 match std::thread::Builder::new()
                     .name("earlier-copy".into())
-                    .spawn(move || store.copy_earlier_version(dir, offer))
+                    .spawn(move || store.copy_earlier_version_receipt(dir, offer))
                 {
                     Ok(task) => self.earlier_copy_job = Some(EarlierCopyJob::Copying(task)),
                     Err(_) => self.earlier_copy_notice(),
@@ -2801,61 +2804,39 @@ impl Gallery {
                 .any(|a| a.is_open())
     }
 
-    /// The worker returns a local folder, not a display label. Don't follow
-    /// substituted symlinks or treat a missing/foreign parent as a Gallery stack.
-    fn earlier_copy_local_destination(&self, destination: &str) -> bool {
-        use std::path::{Component, Path};
-        let root = self.store.root();
-        let root = Path::new(&root);
-        let dir = Path::new(destination);
-        let Some(parent) = dir.parent() else {
-            return false;
-        };
-        let directory = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
-        let file = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file());
-        let local = dir.strip_prefix(root).ok().is_some_and(|path| {
-            let mut parts = path.components();
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some(Component::Normal(_)), None, None) => parent == root,
-                (Some(Component::Normal(_)), Some(Component::Normal(_)), None) => {
-                    parent.parent() == Some(root) && directory(parent) && file(&parent.join("stack.json"))
-                }
-                _ => false,
-            }
-        });
-        local && directory(dir) && file(&dir.join("artwork.json"))
+    fn earlier_copy_destination_unavailable(&mut self) {
+        self.restore_alert.tell(
+            tr("Earlier copy unavailable"),
+            tr("The copied artwork is no longer at its saved location. Your Gallery view was not changed."),
+            None,
+        );
     }
 
-    fn earlier_copy_completed(&mut self, destination: String) {
-        // Preserve 0060's immediate copy beside its source, but only when we
-        // are still viewing that very container. In particular, a copy in A
-        // never scans root or changes B just because the worker returned.
+    fn earlier_copy_completed(&mut self, receipt: menrva_core::GalleryArtworkReceipt) {
+        // The published worker receipt must still own that exact directory and
+        // document, not a valid-looking row at its reusable pathname.
+        let Some(artwork) = receipt.artwork(&self.store) else {
+            self.earlier_copy_destination_unavailable();
+            return;
+        };
+        // Preserve the immediate copy beside its source, but only when we
+        // are still viewing that very container. No repair/pruning on this
+        // observational completion, and never scan or navigate another one.
         let container = self.folder().unwrap_or_else(|| self.store.root());
-        let mut title = None;
-        if std::path::Path::new(&destination).parent() == Some(std::path::Path::new(&container))
-            && self.earlier_copy_local_destination(&destination)
-        {
-            let entries = self.store.list(self.folder());
-            if let Some(artwork) = entries.iter().find_map(|e| match e {
-                GalleryEntry::Artwork { artwork } if artwork.dir == destination => Some(artwork),
-                _ => None,
-            }) && self.earlier_copy_local_destination(&destination)
-            {
-                title = Some(artwork.display_name());
+        if std::path::Path::new(receipt.path()).parent() == Some(std::path::Path::new(&container)) {
+            let entries = menrva_core::ArtworkStore::for_reading(self.store.root()).list(self.folder());
+            if !receipt.still_current(&self.store) {
+                self.earlier_copy_destination_unavailable();
+                return;
+            }
+            if entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork: row } if row == &artwork)) {
                 self.publish_entries(entries);
             }
         }
-        // A copy's retained version may have a different title from the
-        // source's latest rename. Read only that exact new member if it is
-        // outside the current visible list; do not visit or normalize its stack.
-        let title = title.or_else(|| self.store.published_artwork_at(&destination).map(|a| a.display_name()));
-        let message = match title {
-            Some(title) => {
-                trf("“{0}” is now a separate artwork in the Gallery. The original was not changed.", &[("0", &title)])
-            }
-            None => tr("A separate artwork is now in the Gallery. The original was not changed.").to_owned(),
-        };
-        self.earlier_copy_destination = Some(destination);
+        let title = artwork.display_name();
+        let message =
+            trf("“{0}” is now a separate artwork in the Gallery. The original was not changed.", &[("0", &title)]);
+        self.earlier_copy_destination = Some(Arc::new(receipt));
         self.restore_alert.ask(crate::alert::Asking {
             title: tr("Earlier copy made").to_owned(),
             message,
@@ -2868,7 +2849,7 @@ impl Gallery {
         });
     }
 
-    fn show_earlier_copy(&mut self, destination: &str) {
+    fn show_earlier_copy(&mut self, receipt: &Arc<menrva_core::GalleryArtworkReceipt>) {
         self.earlier_copy_scroll = None;
         self.earlier_copy_mark = None;
         if self.selecting || !self.picked.is_empty() {
@@ -2879,19 +2860,21 @@ impl Gallery {
             );
             return;
         }
-        // Only an explicit Show copy gets a fresh root listing, and only
-        // exact, unique identity in that listing can change the current view.
-        let view = self
-            .earlier_copy_local_destination(destination)
-            .then(|| earlier_copy_view(self.store.list(None), destination))
-            .flatten()
-            .filter(|_| self.earlier_copy_local_destination(destination));
+        // Only an explicit Show copy gets a fresh observational root listing.
+        // The admitted native owner and an exact unique visible row must both
+        // still match before navigation can change.
+        let Some(artwork) = receipt.artwork(&self.store) else {
+            self.earlier_copy_destination_unavailable();
+            return;
+        };
+        let view =
+            earlier_copy_view(menrva_core::ArtworkStore::for_reading(self.store.root()).list(None), receipt.path())
+                .filter(|v| {
+                    v.entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork: row } if row == &artwork))
+                })
+                .filter(|_| receipt.still_current(&self.store));
         let Some(view) = view else {
-            self.restore_alert.tell(
-                tr("Earlier copy unavailable"),
-                tr("The copied artwork is no longer at its saved location. Your Gallery view was not changed."),
-                None,
-            );
+            self.earlier_copy_destination_unavailable();
             return;
         };
         self.stack = view.stack;
@@ -2904,8 +2887,8 @@ impl Gallery {
         self.boxes.clear();
         self.stack_cells.clear();
         self.drawn_cells.clear();
-        self.earlier_copy_scroll = Some(destination.to_owned());
-        self.earlier_copy_mark = Some((destination.to_owned(), Instant::now() + Duration::from_secs(5)));
+        self.earlier_copy_scroll = Some(Arc::clone(receipt));
+        self.earlier_copy_mark = Some((Arc::clone(receipt), Instant::now() + Duration::from_secs(5)));
     }
 
     fn earlier_copy_poll(&mut self, ctx: &egui::Context) {
@@ -7191,8 +7174,9 @@ mod tests {
 
         let worker = store.clone();
         let original = source.clone();
-        shown.gallery.earlier_copy_job =
-            Some(EarlierCopyJob::Copying(std::thread::spawn(move || worker.copy_earlier_version(original, offer))));
+        shown.gallery.earlier_copy_job = Some(EarlierCopyJob::Copying(std::thread::spawn(move || {
+            worker.copy_earlier_version_receipt(original, offer)
+        })));
         let until = Instant::now() + Duration::from_secs(90);
         while !shown.gallery.earlier_copy_job.as_ref().unwrap().finished() {
             assert!(Instant::now() < until, "actual earlier-copy publication");
@@ -7241,12 +7225,12 @@ mod tests {
         shown.gallery.elsewhere_alert = Alert::default();
         shown.frame(Vec::new());
         shown.gallery.earlier_copy_poll(&shown.ctx.clone());
-        assert_eq!(shown.gallery.earlier_copy_destination.as_deref(), Some(copy.as_str()));
+        assert_eq!(shown.gallery.earlier_copy_destination.as_ref().map(|r| r.path()), Some(copy.as_str()));
         assert_eq!(shown.gallery.restore_alert.asking().unwrap().action, "Show copy");
         shown.gallery.restore_alert = Alert::default();
         shown.gallery.restore_answered(Answer::Action);
         assert_eq!(shown.gallery.folder(), Some(stack.clone()));
-        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir, _)| dir), Some(&copy));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(receipt, _)| receipt.path()), Some(copy.as_str()));
         assert!(shown.frame(Vec::new()).is_none());
 
         // Return to the refreshed root and explicitly select the same rows
@@ -7554,7 +7538,7 @@ mod tests {
             shown.gallery.entries.iter().position(|e| entry_dir(e) == dir).map(|i| i + 1)
         );
         assert_eq!(shown.gallery.entry_stamps.get(&destination), Some(&copy.modified_ms));
-        assert_eq!(shown.gallery.earlier_copy_destination.as_deref(), Some(destination.as_str()));
+        assert_eq!(shown.gallery.earlier_copy_destination.as_ref().map(|r| r.path()), Some(destination.as_str()));
         let asking = shown.gallery.restore_alert.asking().unwrap();
         assert_eq!(asking.action, "Show copy");
         assert_eq!(asking.first.as_deref(), Some("Done"));
@@ -7564,7 +7548,7 @@ mod tests {
         assert!(shown.frame(Vec::new()).is_none(), "reveal must not open or rename");
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == destination).unwrap().1;
         assert_eq!(shown.gallery.artwork_at(Gallery::thumb_box(*cell).center()), Some(destination.clone()));
-        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir, _)| dir), Some(&destination));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(r, _)| r.path()), Some(destination.as_str()));
         assert!(shown.gallery.renaming.is_none());
         assert!(shown.gallery.earlier_copy_scroll.is_none());
         drop(shown);
@@ -7700,14 +7684,14 @@ mod tests {
         poll(&mut shown);
         assert_eq!(shown.gallery.folder(), Some(stack.clone()));
         assert!(Arc::ptr_eq(&shown.gallery.entries, &before));
-        assert_eq!(shown.gallery.earlier_copy_destination.as_deref(), Some(destination.as_str()));
+        assert_eq!(shown.gallery.earlier_copy_destination.as_ref().map(|r| r.path()), Some(destination.as_str()));
         assert_eq!(
             shown.gallery.restore_alert.asking().unwrap().message,
             format!("“{kept_title}” is now a separate artwork in the Gallery. The original was not changed.")
         );
         answer(&mut shown, Answer::Action);
         assert_eq!(shown.gallery.folder(), None);
-        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(d, _)| d), Some(&destination));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(r, _)| r.path()), Some(destination.as_str()));
         let visible = shown
             .gallery
             .entries
@@ -7814,7 +7798,9 @@ mod tests {
         );
         let cells_before = shown.gallery.drawn_cells.clone();
         let completed = |shown: &mut Shown, target: String| {
-            let task = std::thread::spawn(move || Some(target));
+            let receipt =
+                shown.gallery.store.capture_published_artwork_receipt(&target).expect("actual published row receipt");
+            let task = std::thread::spawn(move || Some(receipt));
             let until = Instant::now() + Duration::from_secs(5);
             while !task.is_finished() {
                 assert!(Instant::now() < until);
@@ -7843,7 +7829,7 @@ mod tests {
         assert!(shown.gallery.earlier_copy_job.is_some());
         shown.gallery.alert = Alert::default();
         shown.gallery.earlier_copy_poll(&shown.ctx.clone());
-        assert_eq!(shown.gallery.earlier_copy_destination.as_deref(), Some(destination.as_str()));
+        assert_eq!(shown.gallery.earlier_copy_destination.as_ref().map(|r| r.path()), Some(destination.as_str()));
         assert_eq!(shown.gallery.folder(), Some(stack_b.clone()));
         assert!(Arc::ptr_eq(&shown.gallery.entries, &before));
         answer(&mut shown, Answer::First);
@@ -7855,13 +7841,32 @@ mod tests {
         }
         assert_eq!(shown.gallery.drawn_cells, cells_before, "Done preserves the scrolled B view");
 
+        // A real pinned document is substituted after the worker has returned,
+        // before the same-container completion can refresh or name it.
+        let target = artwork(Some(stack_b.clone()));
+        let retained_before = Path::new(&target).with_extension("retained");
+        let marker = Path::new(&target).join("artwork.json");
+        let same_bytes = std::fs::read(&marker).unwrap();
+        completed(&mut shown, target.clone());
+        std::fs::rename(&target, &retained_before).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(&marker, &same_bytes).unwrap();
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        assert_eq!(shown.gallery.restore_alert.asking().unwrap().title, "Earlier copy unavailable");
+        assert!(shown.gallery.earlier_copy_destination.is_none());
+        assert!(Arc::ptr_eq(&shown.gallery.entries, &before));
+        assert_eq!(shown.gallery.folder(), Some(stack_b.clone()));
+        assert_eq!(std::fs::read(&marker).unwrap(), same_bytes);
+        assert_eq!(std::fs::read(retained_before.join("artwork.json")).unwrap(), same_bytes);
+        shown.gallery.restore_alert = Alert::default();
+
         completed(&mut shown, destination.clone());
         shown.gallery.earlier_copy_poll(&shown.ctx.clone());
         // Fresh ordering and actual stack name must win, not cached names.
         store.rename_stack(stack_a.clone(), "Renamed target stack".into());
         answer(&mut shown, Answer::Action);
         assert_eq!(shown.gallery.stack, Some((stack_a.clone(), "Renamed target stack".into())));
-        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir, _)| dir), Some(&destination));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(r, _)| r.path()), Some(destination.as_str()));
         for _ in 0..3 {
             assert!(shown.frame(Vec::new()).is_none());
         }
@@ -7888,9 +7893,18 @@ mod tests {
         let before = Arc::clone(&shown.gallery.entries);
         completed(&mut shown, destination.clone());
         shown.gallery.earlier_copy_poll(&shown.ctx.clone());
-        std::fs::remove_dir_all(&destination).unwrap();
+        let retained_after = Path::new(&destination).with_extension("retained");
+        let marker = Path::new(&destination).join("artwork.json");
+        let same_bytes = std::fs::read(&marker).unwrap();
+        std::fs::rename(&destination, &retained_after).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(&marker, &same_bytes).unwrap();
+        // An ordinary path lookup would admit this identical looking new member.
+        assert!(store.published_artwork_at(&destination).is_some());
         answer(&mut shown, Answer::Action);
         assert_eq!(shown.gallery.restore_alert.asking().unwrap().title, "Earlier copy unavailable");
+        assert_eq!(std::fs::read(&marker).unwrap(), same_bytes);
+        assert_eq!(std::fs::read(retained_after.join("artwork.json")).unwrap(), same_bytes);
         assert_eq!(shown.gallery.folder(), Some(stack_b.clone()));
         assert!(Arc::ptr_eq(&shown.gallery.entries, &before));
         assert!(shown.gallery.earlier_copy_destination.is_none());
@@ -7907,7 +7921,7 @@ mod tests {
             assert!(shown.frame(Vec::new()).is_none());
         }
         assert!(shown.gallery.drawn_cells.iter().any(|(e, _)| entry_dir(e) == root_copy));
-        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(dir, _)| dir), Some(&root_copy));
+        assert_eq!(shown.gallery.earlier_copy_mark.as_ref().map(|(r, _)| r.path()), Some(root_copy.as_str()));
         assert!(shown.gallery.earlier_copy_scroll.is_none());
 
         // A moved copy is no longer the exact returned path, even if its
@@ -8282,7 +8296,7 @@ mod tests {
         assert!(shown.gallery.pictures.contains_key(&first));
         // Native grid scrolls far past the first artwork. Its cached picture
         // rectangle persists (fault witness: recycle that old coordinate).
-        shown.gallery.earlier_copy_scroll = Some(far.clone());
+        shown.gallery.earlier_copy_scroll = Some(Arc::new(store.capture_published_artwork_receipt(&far).unwrap()));
         for _ in 0..3 {
             shown.whole(Vec::new());
         }

@@ -1303,9 +1303,13 @@ impl DuplicateDir {
     }
 
     fn same_owner(&self, other: &Self) -> bool {
+        self.path == other.path && self.same_directory(other)
+    }
+
+    fn same_directory(&self, other: &Self) -> bool {
         #[cfg(any(unix, windows))]
         {
-            self.path == other.path && self.key == other.key
+            self.key == other.key
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -3892,6 +3896,107 @@ impl ArtworkStore {
     }
 }
 
+// A short-lived native observation of an exact published artwork, not just its reusable name.
+// Retain the regular document's open identity too: replacing artwork.json inside the same
+// directory is not authority to reveal another document. No delete-sharing denial is retained.
+struct GalleryArtworkMarker {
+    file: fs::File,
+    stamp: DuplicateStamp,
+    #[cfg(windows)]
+    identity: same_file::Handle,
+}
+
+impl GalleryArtworkMarker {
+    fn capture(dir: &DuplicateDir) -> std::io::Result<Self> {
+        dir.verify()?;
+        let path = dir.path.join(ARTWORK_FILE);
+        let stamp = DuplicateStamp::read(&path)?;
+        if stamp.directory {
+            return Err(duplicate_error("published artwork marker is not a regular file"));
+        }
+        let file: fs::File = {
+            #[cfg(unix)]
+            {
+                use rustix::fs::{Mode, OFlags, openat};
+                fs::File::from(openat(
+                    &dir._file,
+                    ARTWORK_FILE,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?)
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                fs::File::options().read(true).custom_flags(0x0020_0000).open(&path)?
+            }
+            #[cfg(not(any(unix, windows)))]
+            return Err(duplicate_error("published artwork marker identity unavailable"));
+        };
+        let marker = Self {
+            #[cfg(windows)]
+            identity: same_file::Handle::from_file(file.try_clone()?)?,
+            file,
+            stamp,
+        };
+        marker.verify_at(&path)?;
+        dir.verify()?;
+        Ok(marker)
+    }
+
+    fn verify_at(&self, path: &Path) -> std::io::Result<()> {
+        if DuplicateStamp::from(self.file.metadata()?)? != self.stamp || DuplicateStamp::read(path)? != self.stamp {
+            return Err(duplicate_error("published artwork marker changed"));
+        }
+        #[cfg(windows)]
+        if same_file::Handle::from_path(path)? != self.identity {
+            return Err(duplicate_error("published artwork marker changed"));
+        }
+        Ok(())
+    }
+}
+
+/// Native-only publication proof. Its pins are retained until the caller has
+/// completed or dismissed the reveal, not exposed as a mobile pathname token.
+pub struct GalleryArtworkReceipt {
+    root: DuplicateDir,
+    parent: DuplicateDir,
+    member: DuplicateDir,
+    marker: GalleryArtworkMarker,
+    path: String,
+}
+
+impl GalleryArtworkReceipt {
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Cheap named identity recheck, without recovery, ordering or a document read.
+    pub fn still_current(&self, store: &ArtworkStore) -> bool {
+        self.root.path == store.root
+            && self.member.path.parent() == Some(self.parent.path.as_path())
+            && self.root.verify().is_ok()
+            && self.parent.verify().is_ok()
+            && self.member.verify().is_ok()
+            && self.marker.verify_at(&self.member.path.join(ARTWORK_FILE)).is_ok()
+            && store.owns_listing(&self.parent.path)
+            && listing_controls(&self.member.path) == Some((true, false))
+            && !being_made(&self.member.path)
+            && !is_deleted(&self.member.path)
+            && !crate::previous::is_version_folder(&name_of(&self.member.path))
+    }
+
+    /// The actual unchanged document behind this receipt; no path-only title inference.
+    pub fn artwork(&self, store: &ArtworkStore) -> Option<GalleryArtwork> {
+        let _keeping = keeping();
+        if !self.still_current(store) {
+            return None;
+        }
+        let artwork = store.published_artwork_at(&self.path)?;
+        self.still_current(store).then_some(artwork)
+    }
+}
+
 // Earlier-copy staging is outside the Gallery sweep and the source artwork.
 // A reusable pathname alone is not authority to publish or recursively remove
 // an artwork. Keep the freshly reserved directory and its parent identity;
@@ -4110,11 +4215,42 @@ impl ArtworkStore {
         .ok_or_else(|| Error::Invalid("close the artwork before copying its earlier version".into()))?
     }
 
+    /// Capture the current exact published artwork for a native read-only action.
+    pub fn capture_published_artwork_receipt(&self, dir: &str) -> Option<GalleryArtworkReceipt> {
+        let _keeping = keeping();
+        let path = Path::new(dir);
+        let parent = path.parent()?;
+        use std::path::Component::Normal;
+        let mut parts = path.strip_prefix(parent).ok()?.components();
+        // Admission before opening any foreign target.
+        if !self.owns_listing(parent) || !matches!((parts.next(), parts.next()), (Some(Normal(_)), None)) {
+            return None;
+        }
+        let root = DuplicateDir::capture(&self.root).ok()?;
+        let parent = DuplicateDir::capture(parent).ok()?;
+        let member = DuplicateDir::capture(path).ok()?;
+        let marker = GalleryArtworkMarker::capture(&member).ok()?;
+        let receipt = GalleryArtworkReceipt { root, parent, member, marker, path: dir.to_owned() };
+        receipt.artwork(self)?;
+        Some(receipt)
+    }
+
+    /// The exact published member, retaining the worker's actual directory and document identity.
+    pub fn copy_earlier_version_receipt(
+        &self,
+        dir: String,
+        offer: crate::EarlierCopyOffer,
+    ) -> Option<GalleryArtworkReceipt> {
+        self.copy_earlier_version_inner(Path::new(&dir), &offer)
+            .inspect_err(|e| log::warn!("copying an earlier version: {e}"))
+            .ok()
+    }
+
     fn copy_earlier_version_inner(
         &self,
         dir: &Path,
         offer: &crate::EarlierCopyOffer,
-    ) -> Result<String, crate::NativeBackupError> {
+    ) -> Result<GalleryArtworkReceipt, crate::NativeBackupError> {
         use crate::NativeBackupError as Error;
         if offer.identity.len() != 64 || !offer.identity.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Changed);
@@ -4142,7 +4278,10 @@ impl ArtworkStore {
             Ok((root, source, into, capture))
         })?;
         crate::project::native_backup::verify_earlier_copy(&stage, &capture)?;
-        let dest = {
+        let marker = GalleryArtworkMarker::capture(&stage.member).inspect_err(|_| {
+            stage.retain_uncertain("earlier copy document marker could not be held");
+        })?;
+        let publication = {
             let _keeping = keeping();
             root.verify()?;
             source.verify()?;
@@ -4159,6 +4298,9 @@ impl ArtworkStore {
             // publication, not by a check followed by an ordinary rename.
             root.verify()?;
             source.verify()?;
+            marker.verify_at(&stage.path().join(ARTWORK_FILE)).inspect_err(|_| {
+                stage.retain_uncertain("earlier copy document marker changed before publication");
+            })?;
             let dest = stage
                 .publish(&into, std::ffi::OsStr::new(&name))
                 .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { Error::Exists } else { e.into() })?;
@@ -4169,14 +4311,32 @@ impl ArtworkStore {
                 );
                 return Err(e.into());
             }
+            let member = DuplicateDir::capture(&dest)?;
+            if !stage.member.same_directory(&member) {
+                return Err(Error::Changed);
+            }
+            marker.verify_at(&dest.join(ARTWORK_FILE))?;
             if let Some(snapshot) = self.order(&into.pin.path) {
+                // Do not position a substituted destination's row in the new order.
+                member.verify()?;
+                marker.verify_at(&dest.join(ARTWORK_FILE))?;
                 let order: Vec<String> = snapshot.names.iter().filter(|n| **n != name_of(&dest)).cloned().collect();
                 let place = order.iter().position(|n| *n == name_of(dir)).map_or(0, |i| i + 1);
                 snapshot.commit(&moved(&order, &name_of(&dest), place as i64), None);
             }
-            dest
+            let publication = GalleryArtworkReceipt {
+                root,
+                parent: into.pin,
+                member,
+                marker,
+                path: dest.to_string_lossy().into_owned(),
+            };
+            if publication.artwork(self).is_none() {
+                return Err(Error::Changed);
+            }
+            publication
         };
-        Ok(dest.to_string_lossy().into_owned())
+        Ok(publication)
     }
 }
 
@@ -4365,11 +4525,7 @@ impl ArtworkStore {
     /// offered to the user. No in-place version swap, no deletion or
     /// alteration of the original or its earlier folder.
     pub fn copy_earlier_version(&self, dir: String, offer: crate::EarlierCopyOffer) -> Option<String> {
-        self.copy_earlier_version_inner(Path::new(&dir), &offer)
-            .inspect_err(|e| {
-                log::warn!("copying an earlier version: {e}");
-            })
-            .ok()
+        self.copy_earlier_version_receipt(dir, offer).map(|published| published.path().to_owned())
     }
 
     /// When the version of the artwork in `dir` its folder held before was kept (milliseconds
@@ -5427,6 +5583,33 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn published_gallery_receipt_refuses_same_directory_replaced_document_marker() {
+        let base = std::env::temp_dir().join(format!("menrva-published-receipt-{}", fresh_name()));
+        let root = base.join("gallery");
+        let dir = root.join("artwork");
+        fs::create_dir_all(&dir).unwrap();
+        let bytes = br#"{"name":"Identical","document":{"width":32,"height":32}}"#;
+        let marker = dir.join(ARTWORK_FILE);
+        fs::write(&marker, bytes).unwrap();
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let path = dir.to_string_lossy();
+        let receipt = store.capture_published_artwork_receipt(&path).unwrap();
+        assert!(receipt.artwork(&store).is_some());
+        let retained = base.join("old-marker");
+        fs::rename(&marker, &retained).unwrap();
+        fs::write(&marker, bytes).unwrap();
+        assert!(store.published_artwork_at(&path).is_some());
+        assert!(!receipt.still_current(&store));
+        assert!(receipt.artwork(&store).is_none());
+        drop(receipt);
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+        assert_eq!(fs::read(&retained).unwrap(), bytes);
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn earlier_copy_source_is_only_normal_local_artwork_or_direct_stack_child() {
         let outside = std::env::temp_dir().join(format!("procraft-earlier-path-{}", fresh_name()));
@@ -5599,7 +5782,9 @@ mod tests {
         assert_eq!(fs::read(kept.join(ARTWORK_FILE)).unwrap(), earlier);
         assert_eq!(fs::read(kept.join("kept.txt")).unwrap(), note);
         assert_eq!(store.earlier_copy_offer(text(&source)), Some(offer.clone()));
-        let copy = PathBuf::from(store.copy_earlier_version(text(&source), offer).expect("exact native retry"));
+        let publication = store.copy_earlier_version_receipt(text(&source), offer).expect("exact native retry");
+        let copy = PathBuf::from(publication.path());
+        assert!(publication.artwork(&store).is_some(), "worker returned its actual pinned publication");
         assert_ne!(copy, source);
         assert_eq!(copy.parent(), Some(root.as_path()));
         assert_eq!(fs::read(copy.join(ARTWORK_FILE)).unwrap(), earlier);
@@ -5608,6 +5793,20 @@ mod tests {
         drop(recovered);
         assert_eq!(store.list(None).len(), 2);
         assert_eq!(gpu.errors(), 0);
+        // A valid replacement at the same pathname, even with precisely identical marker
+        // bytes, is not the artwork this worker published.
+        assert!(publication.still_current(&store));
+        let retained = base.join("retained-published-copy");
+        fs::rename(&copy, &retained).unwrap();
+        fs::create_dir(&copy).unwrap();
+        fs::write(copy.join(ARTWORK_FILE), &earlier).unwrap();
+        assert!(store.published_artwork_at(publication.path()).is_some());
+        assert!(publication.artwork(&store).is_none());
+        assert!(!publication.still_current(&store));
+        drop(publication);
+        assert_eq!(fs::read(copy.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(fs::read(retained.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(fs::read(source.join(ARTWORK_FILE)).unwrap(), original);
         drop(store);
         fs::remove_dir_all(base).unwrap();
     }
