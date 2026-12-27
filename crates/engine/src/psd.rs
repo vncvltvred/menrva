@@ -430,6 +430,7 @@ pub fn read(bytes: &[u8]) -> Result<Imported, PsdError> {
         document,
         pixels,
         name: "Untitled Artwork".to_owned(),
+        generated_untitled: true,
         author: String::new(),
         strokes: 0,
         tracked_seconds: 0.0,
