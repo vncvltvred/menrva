@@ -1253,7 +1253,7 @@ impl FineThumbnail {
         let fine = self.pending.pixels()?;
         let painted = self.cut_mask.and_then(|mask| if mask { ink_bounds(&fine) } else { alpha_bounds(&fine) });
         Ok(match painted {
-            Some(b) => crop(&fine, b),
+            Some(b) => crop_owned(fine, b),
             None => fine,
         })
     }
@@ -22030,6 +22030,51 @@ fn crop(t: &Thumbnail, [x0, y0, x1, y1]: [u32; 4]) -> Thumbnail {
     Thumbnail { width: x1 - x0, height: y1 - y0, rgba }
 }
 
+/// The same crop when the exact readback allocation belongs solely to the
+/// result. Reuse only complete, in-bounds images and near-full allocations:
+/// a tiny painted region must not retain an entire large readback.
+const FINE_CROP_SPARE_MOST: usize = 16 * 1024;
+
+fn crop_owned(mut thumbnail: Thumbnail, b: [u32; 4]) -> Thumbnail {
+    let [x0, y0, x1, y1] = b;
+    let wide = thumbnail.width as usize;
+    let high = thumbnail.height as usize;
+    // The production bounds come from the readback's actual pixels. Keep
+    // the old borrowed crop semantics for any incomplete/irregular value.
+    if x0 >= x1
+        || y0 >= y1
+        || x1 > thumbnail.width
+        || y1 > thumbnail.height
+        || wide.checked_mul(high).and_then(|pixels| pixels.checked_mul(4)) != Some(thumbnail.rgba.len())
+    {
+        return crop(&thumbnail, b);
+    }
+    let width = x1 - x0;
+    let height = y1 - y0;
+    let stride = wide * 4;
+    let row = width as usize * 4;
+    let bytes = row * height as usize;
+    let spare = thumbnail.rgba.capacity().saturating_sub(bytes);
+    if spare > FINE_CROP_SPARE_MOST.min(bytes / 8) {
+        return crop(&thumbnail, b);
+    }
+    if b != [0, 0, thumbnail.width, thumbnail.height] {
+        // Move each row towards the front, safely including overlapping
+        // ranges. The destination ends no later than the next source row.
+        for y in 0..height as usize {
+            let from = (y0 as usize + y) * stride + x0 as usize * 4;
+            let to = y * row;
+            if from != to {
+                thumbnail.rgba.copy_within(from..from + row, to);
+            }
+        }
+        thumbnail.rgba.truncate(bytes);
+        thumbnail.width = width;
+        thumbnail.height = height;
+    }
+    thumbnail
+}
+
 /// A pair of textures layers are composited onto, the result in one of them: the first, and
 /// the second that blend modes other than Normal draw into.
 struct Stack<'a> {
@@ -24402,6 +24447,123 @@ mod tests {
                 assert!(fast.rgba == slow.rgba && fast.width == slow.width, "{w}x{h} part");
             }
         }
+    }
+
+    #[test]
+    fn fine_thumbnail_owned_crop_matches_borrowed_pixels_and_exact_allocation_owner() {
+        use super::{FINE_CROP_SPARE_MOST, FineThumbnail, PendingThumbnail, Thumbnail, alpha_bounds, crop, ink_bounds};
+        // This is the actual final FineThumbnail::pixels owner, not an
+        // isolated reimplementation of the candidate. Compare the same
+        // owned readback to the prior borrowed crop before moving it.
+        let fixture = |width: u32, height: u32, region: Option<[u32; 4]>, mask: bool| {
+            let mut rgba = if mask {
+                vec![255; width as usize * height as usize * 4]
+            } else {
+                vec![0; width as usize * height as usize * 4]
+            };
+            if let Some([x0, y0, x1, y1]) = region {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let at = (y as usize * width as usize + x as usize) * 4;
+                        let a = if mask { 255 } else { 31 + ((x + 3 * y) % 225) as u8 };
+                        rgba[at..at + 4].copy_from_slice(&[(x as u8) % a, (y as u8) % a, a / 2, a]);
+                    }
+                }
+            }
+            Thumbnail { width, height, rgba }
+        };
+        for mask in [false, true] {
+            for (w, h, region, reused) in [
+                (192, 192, Some([0, 0, 192, 192]), true),
+                (192, 192, Some([1, 2, 191, 190]), true),
+                (191, 127, Some([2, 1, 191, 126]), true),
+                (192, 192, Some([95, 96, 96, 97]), false),
+                (192, 192, Some([25, 30, 155, 160]), false),
+                (192, 192, None, true),
+                (1, 1, Some([0, 0, 1, 1]), true),
+            ] {
+                let fine = fixture(w, h, region, mask);
+                let pointer = fine.rgba.as_ptr();
+                let capacity = fine.rgba.capacity();
+                let bounds = if mask { ink_bounds(&fine) } else { alpha_bounds(&fine) };
+                let expected = bounds.map_or_else(|| fine.clone(), |b| crop(&fine, b));
+                if bounds.is_some() {
+                    assert_ne!(expected.rgba.as_ptr(), pointer, "old borrowed crop allocated");
+                }
+                let actual =
+                    FineThumbnail { pending: PendingThumbnail::ready(fine), cut_mask: Some(mask) }.pixels().unwrap();
+                assert_eq!(actual, expected, "mask={mask}, {w}x{h}, {region:?}");
+                assert_eq!(actual.rgba.as_ptr() == pointer, reused, "mask={mask}, {region:?}");
+                if reused {
+                    assert_eq!(actual.rgba.capacity(), capacity);
+                    let spare = capacity.saturating_sub(actual.rgba.len());
+                    assert!(spare <= FINE_CROP_SPARE_MOST.min(actual.rgba.len() / 8));
+                }
+            }
+        }
+        let uncut = fixture(8, 8, Some([2, 2, 3, 3]), false);
+        let pointer = uncut.rgba.as_ptr();
+        let expected = uncut.clone();
+        let actual = FineThumbnail { pending: PendingThumbnail::ready(uncut), cut_mask: None }.pixels().unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.rgba.as_ptr(), pointer);
+        // An irregular readback with extra rows or a partial row preserves
+        // the exact old bounds/crop behaviour, not an in-place reinterpretation.
+        let mut irregular = fixture(4, 3, Some([0, 0, 4, 3]), false);
+        irregular.rgba.extend_from_slice(&[1, 2, 3, 4].repeat(4));
+        irregular.rgba.extend_from_slice(&[7, 8]);
+        let expected = crop(&irregular, alpha_bounds(&irregular).unwrap());
+        let actual =
+            FineThumbnail { pending: PendingThumbnail::ready(irregular), cut_mask: Some(false) }.pixels().unwrap();
+        assert_eq!(actual, expected);
+        let mut excess = fixture(8, 8, Some([0, 0, 8, 8]), false);
+        excess.rgba.reserve_exact(64 * 1024);
+        let pointer = excess.rgba.as_ptr();
+        let expected = crop(&excess, [0, 0, 8, 8]);
+        let actual =
+            FineThumbnail { pending: PendingThumbnail::ready(excess), cut_mask: Some(false) }.pixels().unwrap();
+        assert_eq!(actual, expected);
+        assert_ne!(actual.rgba.as_ptr(), pointer, "a full crop must not retain an oversized allocation");
+        println!("FINE_THUMBNAIL_OWNED_CROP_ALLOCATION_EXECUTED");
+    }
+
+    #[test]
+    fn fine_thumbnail_actual_gpu_receipt_matches_legacy_crop_for_paint_and_mask() {
+        use super::{Canvas, FineThumbnail, LayerThumbnailStep, PendingThumbnail, alpha_bounds, crop, ink_bounds};
+        use menrva_engine::document::Document;
+        let gpu = crate::Gpu::headless().expect("native GPU layer thumbnail");
+        let mut doc = Document::new(192, 160);
+        let layer = doc.current();
+        let mask = doc.add_mask(layer).unwrap();
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let mut paint_pixels = vec![0; 192 * 160 * 4];
+        let mut mask_pixels = vec![255; 192 * 160 * 4];
+        for y in 2..158usize {
+            for x in 2..190usize {
+                let at = (y * 192 + x) * 4;
+                paint_pixels[at..at + 4].copy_from_slice(&[(x % 127) as u8, (y % 127) as u8, 31, 128]);
+                mask_pixels[at..at + 4].copy_from_slice(&[(x % 255) as u8; 4]);
+                mask_pixels[at + 3] = 255;
+            }
+        }
+        canvas.upload_layer(&gpu, layer, &paint_pixels).unwrap();
+        canvas.upload_layer(&gpu, mask, &mask_pixels).unwrap();
+        for (id, mask_expected) in [(layer, false), (mask, true)] {
+            let first = canvas.start_layer_thumbnail(&gpu, &mut doc, id, 192).unwrap();
+            let LayerThumbnailStep::Coarse { pending, mask } = first else {
+                panic!("expected resident native coarse read");
+            };
+            assert_eq!(mask, mask_expected);
+            let coarse = pending.pixels().unwrap();
+            let fine = canvas.start_layer_thumbnail_fine(&gpu, id, &coarse, mask, 192).unwrap();
+            let cut = fine.cut_mask;
+            let read = fine.pending.pixels().unwrap();
+            let bounds = cut.and_then(|mask| if mask { ink_bounds(&read) } else { alpha_bounds(&read) });
+            let expected = bounds.map_or_else(|| read.clone(), |b| crop(&read, b));
+            let actual = FineThumbnail { pending: PendingThumbnail::ready(read), cut_mask: cut }.pixels().unwrap();
+            assert_eq!(actual, expected);
+        }
+        println!("FINE_THUMBNAIL_NATIVE_GPU_RECEIPT_EXECUTED");
     }
 
     /// A parked layer's whole picture reads only the rows it is painted on (with any alpha), and
