@@ -222,6 +222,21 @@ impl Selection {
         bar_top: f32,
         model: bool,
     ) -> Option<bool> {
+        self.show_with_path(ctx, look, session, bar_top, model, || session.freehand_path())
+    }
+
+    /// One owned physical-window snapshot for both drawing and toolbar
+    /// admission. The native path reader clones and transforms its points
+    /// (including the hovering rope); never do that twice in this frame.
+    fn show_with_path(
+        &mut self,
+        ctx: &egui::Context,
+        look: &mut Look,
+        session: &CanvasSession,
+        bar_top: f32,
+        model: bool,
+        read_path: impl FnOnce() -> Vec<f32>,
+    ) -> Option<bool> {
         if !self.on {
             self.taken.clear();
             self.taken_at = None;
@@ -234,8 +249,9 @@ impl Selection {
             self.taken_at = Some(at);
         }
         let mut x_ray_set = None;
-        self.overlay(ctx, session, bar_top);
-        let drawing = !session.freehand_path().is_empty();
+        let freehand = read_path();
+        self.overlay(ctx, session, bar_top, &freehand);
+        let drawing = !freehand.is_empty();
         let (has, joins) = (self.has, self.kind != SelectKind::Automatic);
         // only the other ways than by colour can remove, and only from a selection there is
         let removable = joins && has;
@@ -519,7 +535,7 @@ impl Selection {
         self.on && !self.taken.is_empty()
     }
 
-    fn overlay(&self, ctx: &egui::Context, session: &CanvasSession, bar_top: f32) {
+    fn overlay(&self, ctx: &egui::Context, session: &CanvasSession, bar_top: f32, freehand: &[f32]) {
         let ppp = ctx.pixels_per_point();
         let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("selection overlay")));
         let view = session.view_matrix();
@@ -566,8 +582,7 @@ impl Selection {
             };
             dashed(&painter, &outline);
         }
-        let path: Vec<Pos2> =
-            session.freehand_path().as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x, y) / ppp).collect();
+        let path: Vec<Pos2> = freehand.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x, y) / ppp).collect();
         if let Some(&first) = path.first() {
             dashed(&painter, &path);
             painter.circle_filled(first, 5.5, argb(START_DOT));
@@ -594,4 +609,197 @@ impl Selection {
 fn dashed(painter: &egui::Painter, points: &[Pos2]) {
     painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(0.75, argb(DASH_GAP)), &[5.0], &[5.0], 5.0));
     painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(0.75, argb(DASH)), &[5.0], &[5.0], 0.0));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use menrva_core::{PenSample, PointerKind};
+
+    fn sample(x: f32, y: f32, time_ms: f64) -> PenSample {
+        PenSample { x, y, time_ms, pressure: 1.0, tilt: 0.0, orientation: 0.0, roll: 0.0 }
+    }
+
+    fn tap(session: &CanvasSession, x: f32, y: f32, t: f64) {
+        let _ = session.touch_down(1, PointerKind::Stylus, vec![sample(x, y, t)]);
+        let _ = session.touch_up(1, vec![sample(x, y, t + 40.0)]);
+    }
+
+    fn dot(shape: &Shape) -> Option<Pos2> {
+        match shape {
+            Shape::Circle(c) if c.radius == 5.5 && c.fill == argb(START_DOT) => Some(c.center),
+            Shape::Vec(shapes) => shapes.iter().find_map(dot),
+            _ => None,
+        }
+    }
+
+    fn lines(shape: &Shape, found: &mut Vec<([Pos2; 2], Color32, f32)>) {
+        match shape {
+            Shape::LineSegment { points, stroke }
+                if stroke.width == 0.75 && [argb(DASH), argb(DASH_GAP)].contains(&stroke.color) =>
+            {
+                found.push((*points, stroke.color, stroke.width))
+            }
+            Shape::Vec(shapes) => {
+                for shape in shapes {
+                    lines(shape, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(
+        selection: &mut Selection,
+        look: &mut Look,
+        ctx: &egui::Context,
+        session: &CanvasSession,
+        events: Vec<egui::Event>,
+    ) -> (Vec<f32>, egui::FullOutput) {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            events,
+            ..Default::default()
+        };
+        let mut captured = Vec::new();
+        let mut calls = 0;
+        let output = ctx.clone().run_ui(raw, |ui| {
+            let before = calls;
+            let on = selection.on;
+            selection.show_with_path(ui.ctx(), look, session, 20.0, false, || {
+                calls += 1;
+                let exact = session.freehand_path();
+                captured = exact.clone(); // witness only, not the production path
+                exact
+            });
+            assert_eq!(
+                calls - before,
+                usize::from(on),
+                "one native snapshot per actual show invocation, none when closed"
+            );
+        });
+        (captured, output)
+    }
+
+    fn check_path(ctx: &egui::Context, captured: &[f32], output: &egui::FullOutput) {
+        let expected: Vec<_> =
+            captured.as_chunks::<2>().0.iter().map(|&[x, y]| pos2(x, y) / ctx.pixels_per_point()).collect();
+        assert_eq!(output.shapes.iter().find_map(|s| dot(&s.shape)), expected.first().copied());
+        if expected.is_empty() {
+            return;
+        }
+        let mut actual = Vec::new();
+        for shape in &output.shapes {
+            lines(&shape.shape, &mut actual);
+        }
+        let mut desired = Vec::new();
+        for (colour, offset) in [(argb(DASH_GAP), 5.0), (argb(DASH), 0.0)] {
+            for shape in Shape::dashed_line_with_offset(&expected, Stroke::new(0.75, colour), &[5.0], &[5.0], offset) {
+                lines(&shape, &mut desired);
+            }
+        }
+        for line in desired {
+            assert!(actual.contains(&line), "missing exact dashed point geometry {line:?}");
+        }
+    }
+
+    #[test]
+    fn native_selection_single_freehand_snapshot_keeps_rope_pinch_cancel_and_toolbar_admission() {
+        let gpu = menrva_gpu::Gpu::headless().expect("actual selection GPU");
+        let session = CanvasSession::new(300, 300);
+        session.use_gpu(gpu);
+        session.show_in(300, 300);
+        let ctx = egui::Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut selection = Selection::default();
+        let mut look = Look::default();
+        selection.open(&session);
+        for (k, (x, y)) in [(50.0, 50.0), (250.0, 60.0), (200.0, 240.0)].into_iter().enumerate() {
+            tap(&session, x, y, 100.0 + 300.0 * k as f64);
+        }
+        assert!(!session.has_selection());
+        assert!(session.set_select_hover(80.0, 230.0, true));
+        let rope = session.freehand_path();
+        assert_eq!(rope.len(), 8);
+        assert_eq!(&rope[6..], &[80.0, 230.0]);
+        let (captured, mut out) = frame(&mut selection, &mut look, &ctx, &session, vec![]);
+        assert_eq!(captured, rope);
+        check_path(&ctx, &captured, &out);
+        out.textures_delta.clear();
+        // Also exercise the public production entry with the same actual
+        // open native path, not only the counting seam used by the fixture.
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut public = ctx.clone().run_ui(raw, |ui| {
+            let _ = selection.show(ui.ctx(), &mut look, &session, 20.0, false);
+        });
+        check_path(&ctx, &rope, &public);
+        public.textures_delta.clear();
+
+        // Genuine pinch and cancel inputs still belong to core. The desktop
+        // renders precisely its one current physical-window path, not a
+        // cached pre-pinch transform or independently fetched rope.
+        session.set_select_hover(80.0, 230.0, false);
+        let _ = session.touch_down(7, PointerKind::Finger, vec![sample(90.0, 90.0, 1200.0)]);
+        let _ = session.touch_down(8, PointerKind::Finger, vec![sample(210.0, 210.0, 1220.0)]);
+        let _ = session.touch_move(7, vec![sample(75.0, 75.0, 1260.0)]);
+        let _ = session.touch_move(8, vec![sample(225.0, 225.0, 1270.0)]);
+        let _ = session.touch_up(7, vec![sample(75.0, 75.0, 1300.0)]);
+        let _ = session.touch_up(8, vec![sample(225.0, 225.0, 1310.0)]);
+        let after_pinch = session.freehand_path();
+        let (captured, mut out) = frame(&mut selection, &mut look, &ctx, &session, vec![]);
+        assert_eq!(captured, after_pinch);
+        check_path(&ctx, &captured, &out);
+        out.textures_delta.clear();
+        let _ = session.touch_down(1, PointerKind::Stylus, vec![sample(80.0, 80.0, 1700.0)]);
+        let _ = session.touch_move(1, vec![sample(100.0, 100.0, 1760.0)]);
+        let _ = session.touch_cancel();
+        let after_cancel = session.freehand_path();
+        let (captured, mut out) = frame(&mut selection, &mut look, &ctx, &session, vec![]);
+        assert_eq!(captured, after_cancel);
+        check_path(&ctx, &captured, &out);
+        out.textures_delta.clear();
+
+        // Clear native path/state, leave the toolbar open. With an empty
+        // snapshot Feather is disabled; once a fresh path exists it opens
+        // on one actual click and closes the open path as before.
+        session.set_touch_selecting(None);
+        session.select_none();
+        selection.touches(&session);
+        selection.changed(&session);
+        let (captured, mut out) = frame(&mut selection, &mut look, &ctx, &session, vec![]);
+        assert!(captured.is_empty());
+        check_path(&ctx, &captured, &out);
+        out.textures_delta.clear();
+        let (x, y) = button_tip(&ctx, BUTTON_ROOMY, 4, 8);
+        let at = pos2(x, y + 27.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [vec![egui::Event::PointerMoved(at), click(true)], vec![click(false)]] {
+            let (_, mut out) = frame(&mut selection, &mut look, &ctx, &session, events);
+            out.textures_delta.clear();
+        }
+        assert!(selection.popup == Popup::None);
+        for (k, (x, y)) in [(100.0, 100.0), (210.0, 100.0), (185.0, 210.0)].into_iter().enumerate() {
+            tap(&session, x, y, 2500.0 + 300.0 * k as f64);
+        }
+        assert!(!session.freehand_path().is_empty());
+        let (_, mut out) = frame(&mut selection, &mut look, &ctx, &session, vec![]);
+        out.textures_delta.clear();
+        for events in [vec![egui::Event::PointerMoved(at), click(true)], vec![click(false)]] {
+            let (_, mut out) = frame(&mut selection, &mut look, &ctx, &session, events);
+            out.textures_delta.clear();
+        }
+        assert!(selection.popup == Popup::Feather);
+        assert!(session.freehand_path().is_empty());
+        selection.close(&session);
+        let (_, mut out) = frame(&mut selection, &mut look, &ctx, &session, vec![]);
+        out.textures_delta.clear();
+    }
 }
