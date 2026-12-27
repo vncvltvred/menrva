@@ -55,7 +55,7 @@ internal class CameraTempCapture private constructor(
         fun reserve(cache: File): CameraTempCapture {
             val root = Files.createDirectories(File(cache, "camera-captures").toPath())
             val rootInfo = Files.readAttributes(root, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-            check(rootInfo.isDirectory && !rootInfo.isSymbolicLink) { "not the camera capture folder" }
+            check(rootInfo.isDirectory && !rootInfo.isSymbolicLink) { "not the camera capture folder" } // i18n: literal — internal filesystem assertion
             val directory = Files.createTempDirectory(root, "capture-")
             val info = try {
                 Files.readAttributes(directory, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
@@ -63,7 +63,7 @@ internal class CameraTempCapture private constructor(
                 runCatching { Files.deleteIfExists(directory) }
                 throw e
             }
-            check(info.isDirectory && !info.isSymbolicLink) { "not the reserved capture directory" }
+            check(info.isDirectory && !info.isSymbolicLink) { "not the reserved capture directory" } // i18n: literal — internal filesystem assertion
             val capture = CameraTempCapture(directory.toFile(), info.fileKey(), directory.resolve("photo.jpg").toFile())
             try {
                 Files.createFile(capture.file.toPath())
