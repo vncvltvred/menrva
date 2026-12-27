@@ -598,7 +598,18 @@ pub(crate) struct Saved {
     /// The same: the files it is in come into [`Saved::history`] once it is read.
     files_opened: Option<Arc<history_file::HistoryReading>>,
     /// The artwork apart from any tool open as last saved (see [`State::apart_from_tool`]).
-    apart: Option<(Document, u64)>,
+    apart: Option<ApartFromTool>,
+}
+
+/// Exact metadata independent of a tool's pending document/pixels. It can change without
+/// a completed stroke or document edit (e.g. Canvas Information naming or author changes).
+#[derive(PartialEq)]
+struct ApartFromTool {
+    document: Document,
+    steps: u64,
+    name: String,
+    generated_untitled: bool,
+    author: String,
 }
 
 impl Saved {
@@ -775,10 +786,16 @@ impl crate::State {
         Some(edited.or(self.pending_doc.as_ref()).unwrap_or(&self.doc).clone())
     }
 
-    /// What tells the artwork, apart from a tool still open, from what it was: its document and how
-    /// many steps were made.
-    fn apart_from_tool(&self) -> Option<(Document, u64)> {
-        Some((self.before_tool()?, self.edits().wrapping_sub(self.revision)))
+    /// What tells the artwork, apart from a tool still open, from what it was: the pre-tool
+    /// document, completed steps and exact independent title/author metadata.
+    fn apart_from_tool(&self) -> Option<ApartFromTool> {
+        Some(ApartFromTool {
+            document: self.before_tool()?,
+            steps: self.edits().wrapping_sub(self.revision),
+            name: self.name.clone(),
+            generated_untitled: self.generated_untitled,
+            author: self.info.author.clone(),
+        })
     }
 
     /// Nothing under way that saving would end or cut short: nothing long ([`State::settled`]) and
@@ -1281,11 +1298,14 @@ impl CanvasSession {
         // (its own handle on the changes: waiting on them keeps nothing else of the session alive)
         let nudge = Arc::clone(&self.shared.nudge);
         let mut seen = nudge.seen();
+        // A real edit between the caller's kept receipt and this observed nudge count must not
+        // sleep forever; any later change moves the count the worker waits past.
+        let initially_dirty = self.edits() != kept;
         let started = std::thread::Builder::new().name("autosave".into()).spawn(move || {
             let mut wait = every;
             // how long it waits for a change before it looks again anyway, while something it
             // couldn't save yet waits (a tool left open): longer each time, none once all is saved
-            let mut unsaved: Option<std::time::Duration> = None;
+            let mut unsaved = initially_dirty.then_some(std::time::Duration::ZERO);
             // since when there are changes no save has (see `AUTOSAVE_OVERDUE`)
             let mut due: Option<std::time::Instant> = None;
             // the last save had to make its moment, the strokes leaving none
@@ -1456,7 +1476,7 @@ impl CanvasSession {
             if st.settled() || st.apart_from_tool().as_ref() != Some(&now) {
                 return Ok(false);
             }
-            let before = Some(now.0.clone());
+            let before = Some(now.document.clone());
             (st.save_snapshot(dir, &known, Some(&mut ahead), true, before)?, st.edits())
         };
         let Some(snapshot) = snapshot else { return Ok(false) };
@@ -3151,7 +3171,16 @@ impl CanvasSession {
     }
 
     pub fn set_author(&self, name: String) {
-        self.shared.lock().info.author = name.trim().chars().take(256).collect();
+        let name: String = name.trim().chars().take(256).collect();
+        let mut st = self.shared.lock();
+        if st.info.author == name {
+            return;
+        }
+        st.info.author = name;
+        st.revision += 1;
+        drop(st);
+        // Metadata is a save-worthy edit, but needs no paint frame or forced tool settlement.
+        self.shared.nudge.nudge();
     }
 
     /// Adds time spent on the artwork (at most a day at once), milliseconds.
@@ -3173,6 +3202,9 @@ impl CanvasSession {
             // a change of it, including explicitly taking ownership of the same generated text:
             // saved, and counted as one (see `ArtworkFile::changes`)
             st.revision += 1;
+            drop(st);
+            // The autosave may be asleep with no drawing frames or retries waiting.
+            self.shared.nudge.nudge();
         }
         true
     }

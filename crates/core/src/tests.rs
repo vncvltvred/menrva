@@ -5515,6 +5515,141 @@ fn a_save_after_the_folder_moved_away_writes_the_whole_artwork_again() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn autosave_title_and_author_only_wake_and_refresh_a_held_pretool_snapshot() {
+    use std::time::{Duration, Instant};
+    // This native gate requires the actual engine/GPU path; no success on a skipped render.
+    let s = session(256, 256).expect("headless native session for title autosave");
+    let gpu = s.shared.lock().gpu.clone().expect("native GPU");
+    let view = window_view(&s, 256);
+    let frame = || {
+        let format = menrva_gpu::wgpu::TextureFormat::Rgba8Unorm;
+        s.draw(&view, format, (256, 256), menrva_engine::profile::Profile::Srgb, Instant::now());
+        gpu.flush();
+    };
+    let dir = std::env::temp_dir().join(format!("menrva-title-autosave-{}", crate::gallery::fresh_name()));
+    let path = dir.to_string_lossy().into_owned();
+    struct Cleanup<'a>(&'a CanvasSession, &'a std::path::Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.stop_autosave();
+            let _ = std::fs::remove_dir_all(self.1);
+        }
+    }
+    let _cleanup = Cleanup(&s, &dir);
+    let header = || {
+        std::fs::read(dir.join("artwork.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    };
+    let wait_for = |test: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !test() && Instant::now() < until {
+            // Deliberately no frame(), drawing, nudge, or explicit save here.
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(test(), "the actual autosave never published the requested metadata");
+    };
+
+    s.stroke_begin(PointerKind::Stylus, vec![sample(60.0, 60.0, 0.0)]);
+    s.stroke_add((1..20).map(|i| sample(60.0 + i as f32 * 5.0, 120.0, i as f64 * 8.0)).collect());
+    s.stroke_end(vec![]);
+    for _ in 0..5 { frame(); }
+    let layer = s.shared.lock().doc.current();
+    let pixels = || {
+        let mut st = s.shared.lock();
+        let st = &mut *st;
+        let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render_finished(gpu, &mut st.doc);
+        canvas.start_reading_layer(gpu, layer).unwrap().pixels().unwrap()
+    };
+    let before = pixels();
+    assert!(before.iter().any(|&v| v > 0));
+    s.save(path.clone()).unwrap();
+    let layer_file = crate::project::layer_path(&dir, layer);
+    let original_layer = std::fs::read(&layer_file).unwrap();
+    let original = header().unwrap();
+    let original_name = s.name();
+    assert_eq!(original["generated_untitled_name"], original_name);
+    std::sync::Arc::clone(&s).keep_saved(path.clone(), Duration::from_millis(20), Duration::from_millis(5));
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Same exact raw string, but explicit authorship changes persistent origin.
+    assert!(s.set_name(original_name.clone()));
+    wait_for(&|| header().is_some_and(|h| h["name"] == original_name
+        && h.get("generated_untitled_name").is_none())
+        && s.edits_saved() == Some(s.edits()));
+    assert_eq!(std::fs::read(&layer_file).unwrap(), original_layer);
+
+    let seen = s.shared.nudge.seen();
+    let unchanged = std::fs::read(dir.join("artwork.json")).unwrap();
+    assert!(s.set_name(original_name.clone()));
+    assert!(!s.set_name("  ".into()));
+    assert_eq!(s.shared.nudge.seen(), seen, "no-op title must not wake autosave");
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(std::fs::read(dir.join("artwork.json")).unwrap(), unchanged);
+
+    s.set_author("literal author {0}".into());
+    wait_for(&|| header().is_some_and(|h| h["info"]["author"] == "literal author {0}")
+        && s.edits_saved() == Some(s.edits()));
+    assert_eq!(std::fs::read(&layer_file).unwrap(), original_layer);
+
+    // Now hold a real transform. Its live pixels differ from the saved pretool layer.
+    assert!(s.transform_begin().is_some());
+    for _ in 0..20 { s.transform_arrow(1.0, 0.0); }
+    for _ in 0..3 { frame(); }
+    assert_ne!(pixels(), before);
+    assert!(!s.shared.lock().settled());
+    std::thread::sleep(Duration::from_millis(120));
+    let last_full = s.edits_saved();
+    assert_eq!(std::fs::read(&layer_file).unwrap(), original_layer);
+
+    assert!(s.set_name("模型: {0} / Held".into()));
+    wait_for(&|| header().is_some_and(|h| h["name"] == "模型: {0} / Held"));
+    assert!(!s.shared.lock().settled(), "metadata save must leave the tool open");
+    assert_eq!(std::fs::read(&layer_file).unwrap(), original_layer, "never save unfinished transform pixels");
+    assert_eq!(s.edits_saved(), last_full, "partial save must not acknowledge unsaved tool result");
+
+    // A second independent metadata edit makes the previously published pre-tool receipt stale.
+    s.set_author("later author".into());
+    wait_for(&|| header().is_some_and(|h| h["info"]["author"] == "later author"));
+    assert!(!s.shared.lock().settled());
+    assert_eq!(std::fs::read(&layer_file).unwrap(), original_layer);
+    assert_eq!(s.edits_saved(), last_full);
+
+    drop(s.transform_end(true));
+    frame();
+    let after = pixels();
+    assert_ne!(after, before);
+    wait_for(&|| s.edits_saved() == Some(s.edits()));
+    let written = std::fs::read(&layer_file).unwrap();
+    assert_eq!(crate::project::layer_png(&written, 256, 256).unwrap(), after);
+    assert_eq!(header().unwrap()["name"], "模型: {0} / Held");
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
+fn autosave_start_catches_metadata_edit_already_outside_its_kept_receipt() {
+    use std::time::{Duration, Instant};
+    let s = CanvasSession::new(8, 8);
+    let dir = std::env::temp_dir().join(format!("menrva-title-start-{}", crate::gallery::fresh_name()));
+    let path = dir.to_string_lossy().into_owned();
+    s.save(path.clone()).unwrap();
+    let kept = s.edits();
+    assert!(s.set_name("after receipt".into()));
+    // All change notifications preceded the new saver observing its nudge counter: the old
+    // mechanism would see equal nudge counts and wait forever, even though its kept edit differed.
+    std::sync::Arc::clone(&s).keep_saved_since(path, Duration::from_millis(20), Duration::from_millis(5), kept);
+    let until = Instant::now() + Duration::from_secs(20);
+    while s.edits_saved() != Some(s.edits()) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    s.stop_autosave();
+    let h: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("artwork.json")).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(h["name"], "after receipt");
+    assert_eq!(s.edits_saved(), Some(s.edits()));
+}
+
 /// A tool left open keeps no work from being saved: what was painted before a transform, an adjustment,
 /// liquify or a text began is saved with the tool open, as it was before it, and once; the tool stays
 /// open, and what it made is saved once it ends.
