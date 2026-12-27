@@ -1657,7 +1657,7 @@ impl Document {
     /// with the rest: one at the bottom is flattened into one layer first (see
     /// [`Document::flatten`]), named after its bottom layer, which the rest then merge into. None
     /// unless there is something to merge (a group alone: two layers in it), or if any of it, or
-    /// anything in a chosen group, is locked.
+    /// anything in a chosen group, is locked, or the consumed rasters mix public and private inputs.
     pub fn merge_chosen_plan(&self) -> Option<(LayerId, Vec<LayerId>)> {
         if self.chosen_locked() {
             return None;
@@ -1678,15 +1678,17 @@ impl Document {
             .copied()
             .filter(|id| self.layer(*id).is_some_and(|l| matches!(l.kind, LayerKind::Group | LayerKind::Paint)))
             .collect();
+        if self.raster_merge_privacy(std::iter::once(lower).chain(uppers.iter().copied())).is_none() {
+            return None;
+        }
         (!uppers.is_empty() || painted(lower) > 1).then_some((lower, uppers))
     }
 
     /// Removes `uppers` (each with everything in it) once they were drawn into `lower`, which
     /// becomes current; the picks are cleared.
     pub fn finish_merge_chosen(&mut self, lower: LayerId, uppers: &[LayerId]) -> bool {
-        if self.layer(lower).is_none() {
-            return false;
-        }
+        let Some(private) = self.raster_merge_privacy(std::iter::once(lower).chain(uppers.iter().copied()))
+        else { return false };
         // their masks go with them; the bottom one's was applied to it
         let mask = self.mask_of(lower);
         for id in uppers.iter().rev() {
@@ -1698,6 +1700,7 @@ impl Document {
         // merged, it shows at full: its opacity went into its pixels (a hidden one's were let go)
         if let Some(l) = self.layer_mut(lower) {
             (l.visible, l.opacity) = (true, 1.0);
+            l.private = private;
         }
         self.current = lower;
         self.picked.clear();
@@ -1996,10 +1999,11 @@ impl Document {
 
     /// Replaces group `id` and everything in it with one paint layer where it was, named after its
     /// bottom layer and with the group's opacity, blend and visibility, made current. The renderer
-    /// draws the group into it.
+    /// draws the group into it. Mixed public/private groups cannot flatten into one faithful raster.
     pub fn flatten(&mut self, id: LayerId) -> Option<LayerId> {
         if self.destructive_unit_locked(id){return None;}
         let group = self.layer(id).filter(|l| l.kind == LayerKind::Group)?.clone();
+        let private = self.raster_merge_privacy([id])?;
         let unit = self.unit(id)?;
         let name = self
             .layers
@@ -2011,6 +2015,7 @@ impl Document {
         layer.visible = group.visible;
         layer.opacity = group.opacity;
         layer.blend = group.blend;
+        layer.private = private;
         let new = layer.id;
         let start = unit.start;
         self.layers.drain(unit);
@@ -2152,7 +2157,9 @@ impl Document {
         // layer below
         let paint = |id: LayerId| self.layer(id).is_some_and(|l| l.kind == LayerKind::Paint && l.filter.is_none());
         match self.layer(id)?.kind {
-            LayerKind::Paint => self.below(id).filter(|b| paint(*b)),
+            LayerKind::Paint => self.below(id).filter(|b| {
+                paint(*b) && self.raster_merge_privacy([id, *b]).is_some()
+            }),
             LayerKind::Group => {
                 self.group_merge_pair(id).filter(|(top, into)| paint(*top) && paint(*into)).map(|(_, into)| into)
             }
@@ -2180,23 +2187,31 @@ impl Document {
         let start = self.unit(top)?.start;
         let under = self.layers.get(start.checked_sub(1)?)?;
         let under = if under.kind == LayerKind::Mask { self.layer(under.parent?)? } else { under };
-        (under.kind == LayerKind::Paint).then_some((top, under.id))
+        (under.kind == LayerKind::Paint && self.raster_merge_privacy([top, under.id]).is_some())
+            .then_some((top, under.id))
+    }
+
+    /// Exact pair consumed by Merge Down, including a group's top layer.
+    pub fn merge_down_pair(&self, id: LayerId) -> Option<(LayerId, LayerId)> {
+        if self.layer(id).is_some_and(|l| l.kind == LayerKind::Group) {
+            self.group_merge_pair(id)
+        } else {
+            self.merge_target(id).map(|lower| (id, lower))
+        }
     }
 
     /// Removes `id` after it was merged down; the layer below becomes current. For a group, its
     /// top layer was merged (see [`Document::group_merge_pair`]): that goes, and the group stays
     /// current.
     pub fn finish_merge_down(&mut self, id: LayerId) -> bool {
-        if self.layer(id).is_some_and(|l| l.kind == LayerKind::Group) {
-            let Some((top, into)) = self.group_merge_pair(id) else { return false };
-            return self.finish_merge_into(top, into, id);
-        }
-        let Some(below) = self.merge_target(id) else { return false };
-        self.finish_merge_into(id, below, below)
+        let Some((upper, lower)) = self.merge_down_pair(id) else { return false };
+        let current = if self.layer(id).is_some_and(|l| l.kind == LayerKind::Group) { id } else { lower };
+        self.finish_merge_into(upper, lower, current)
     }
 
     /// Removes paint layer `upper` merged into `lower`, then makes `current` current.
     fn finish_merge_into(&mut self, upper: LayerId, lower: LayerId, current: LayerId) -> bool {
+        let Some(private) = self.raster_merge_privacy([upper, lower]) else { return false };
         let Some(unit) = self.unit(upper) else { return false };
         // its mask goes with it; the one below's was applied to that layer
         let mask = self.mask_of(lower);
@@ -2205,6 +2220,7 @@ impl Document {
         // merged, it shows at full: its opacity went into its pixels (a hidden one's were let go)
         if let Some(l) = self.layer_mut(lower) {
             (l.visible, l.opacity) = (true, 1.0);
+            l.private = private;
         }
         self.current = current;
         // merged into, a text layer's pixels are no longer just its text
@@ -2287,6 +2303,71 @@ impl Document {
 
     pub fn set_private(&mut self, id: LayerId, private: bool) -> bool {
         self.layer_mut(id).map(|l| l.private = private).is_some()
+    }
+
+    /// Whether this row's pixels are excluded when the public compositor hides private rows.
+    /// A private group hides its contents, and a mask of a private paint layer cannot show
+    /// independently. A private mask of a public paint layer, however, is a distinct private
+    /// input: its effect must not be baked into a public raster.
+    fn effective_raster_private(&self, id: LayerId) -> Option<bool> {
+        let l = self.layer(id)?;
+        if l.private || self.mask_owner(id).is_some_and(|owner| self.layer(owner).is_some_and(|l| l.private)) {
+            return Some(true);
+        }
+        let mut at = self.group_of(id);
+        for _ in 0..self.layers.len() {
+            let Some(group) = at else { return Some(false) };
+            if self.layer(group)?.private {
+                return Some(true);
+            }
+            at = self.group_of(group);
+        }
+        None
+    }
+
+    /// Exact unit blended/rasterized by a destructive merge, with any applied masks.
+    /// Groups' structural rows do not themselves supply pixels: a public group of private
+    /// paint layers can flatten privately, and an already-private group is entirely private.
+    fn unit_raster_privacy(&self, id: LayerId) -> Option<bool> {
+        let private = self.effective_raster_private(id)?;
+        match self.layer(id)?.kind {
+            LayerKind::Paint => {
+                if let Some(mask) = self.mask_of(id)
+                    && self.effective_raster_private(mask)? != private
+                {
+                    return None;
+                }
+                Some(private)
+            }
+            LayerKind::Mask => Some(private),
+            LayerKind::Group if private => Some(true),
+            LayerKind::Group => {
+                let mut class = None;
+                for l in self.layers.iter().filter(|l| l.kind != LayerKind::Group && self.is_inside(l.id, id)) {
+                    let next = self.effective_raster_private(l.id)?;
+                    if class.is_some_and(|old| old != next) {
+                        return None;
+                    }
+                    class = Some(next);
+                }
+                Some(class.unwrap_or(false))
+            }
+        }
+    }
+
+    /// Privacy of a single raster result made from exactly these units. Mixed inputs have no
+    /// faithful single private marker: public would disclose the private pixels, private would
+    /// also hide public artwork. Refuse rather than silently choosing either.
+    pub fn raster_merge_privacy(&self, units: impl IntoIterator<Item = LayerId>) -> Option<bool> {
+        let mut class = None;
+        for id in units {
+            let next = self.unit_raster_privacy(id)?;
+            if class.is_some_and(|old| old != next) {
+                return None;
+            }
+            class = Some(next);
+        }
+        class
     }
 
     /// The layers the gallery's thumbnail and the time-lapse leave out (see [`Layer::private`]).
@@ -2890,6 +2971,105 @@ mod tests {
         assert!(d.finish_merge_down(g));
         assert_eq!(ids(&d), vec![a, g]);
         assert_eq!(d.merge_target(g), None);
+    }
+
+    #[test]
+    fn private_merge_down_refuses_both_mixed_orders_and_keeps_private_only_result() {
+        for (bottom_private, top_private) in [(false, true), (true, false), (true, true), (false, false)] {
+            let mut d = Document::new(16, 16);
+            let bottom = d.current();
+            let top = d.add_layer();
+            d.set_private(bottom, bottom_private);
+            d.set_private(top, top_private);
+            let before = d.clone();
+            if bottom_private != top_private {
+                assert_eq!(d.merge_target(top), None);
+                assert_eq!(d.merge_down_pair(top), None);
+                assert!(!d.finish_merge_down(top));
+                assert_eq!(d, before);
+            } else {
+                assert_eq!(d.merge_target(top), Some(bottom));
+                assert!(d.finish_merge_down(top));
+                assert_eq!(d.layer(bottom).unwrap().private, bottom_private);
+                assert_eq!(d.private_layers(), if bottom_private { vec![bottom] } else { vec![] });
+            }
+        }
+    }
+
+    #[test]
+    fn private_merge_units_account_for_ancestor_groups_and_masks() {
+        let mut d = Document::new(16, 16);
+        let outside = d.current();
+        let a = d.add_layer();
+        let b = d.add_layer();
+        let outer = d.combine_down(b).unwrap();
+        let inner = d.combine_down(b).unwrap();
+        let mask = d.add_mask(b).unwrap();
+        d.set_private(b, true);
+        let before = d.clone();
+        // A public mask is hidden with its private paint owner, not a separate public picture.
+        assert_eq!(d.raster_merge_privacy([b]), Some(true));
+        // A public group mixing public/private paint cannot be represented by one raster marker.
+        assert_eq!(d.raster_merge_privacy([inner]), None);
+        assert_eq!(d.raster_merge_privacy([outer]), None);
+        assert!(d.flatten(outer).is_none());
+        assert!(d.flatten(inner).is_none());
+        assert!(d.group_merge_pair(inner).is_none());
+        assert_eq!(d, before);
+        // Same issue in the other direction: private mask of public paint is an independent
+        // private input and must not be baked into that public row.
+        d.set_private(b, false);
+        d.set_private(mask, true);
+        assert_eq!(d.raster_merge_privacy([b]), None);
+        assert_eq!(d.raster_merge_privacy([inner]), None);
+        d.set_private(mask, false);
+        // A private ancestor hides both children before flatten, even if neither is labelled.
+        d.set_private(outer, true);
+        assert_eq!(d.raster_merge_privacy([inner]), Some(true));
+        assert_eq!(d.group_merge_pair(inner), Some((b, a)));
+        let flat = d.flatten(outer).unwrap();
+        assert!(d.layer(flat).unwrap().private);
+        assert_eq!(d.private_layers(), vec![flat]);
+        let before = d.clone();
+        assert_eq!(d.merge_target(flat), None);
+        assert!(!d.finish_merge_down(flat));
+        assert_eq!(d, before);
+        assert!(!d.layer(outside).unwrap().private);
+    }
+
+    #[test]
+    fn private_chosen_merge_only_checks_consumed_units_and_groups_flatten_privately() {
+        let mut d = Document::new(16, 16);
+        let bottom = d.current();
+        let private = d.add_layer();
+        let top = d.add_layer();
+        d.set_private(private, true);
+        d.toggle_pick(bottom);
+        // The unchosen private middle layer remains independent; public merge is still allowed.
+        assert_eq!(d.merge_chosen_plan(), Some((bottom, vec![top])));
+        assert!(d.finish_merge_chosen(bottom, &[top]));
+        assert_eq!(d.private_layers(), vec![private]);
+        let top = d.add_layer();
+        d.set_private(top, true);
+        d.set_current(top);
+        d.toggle_pick(bottom);
+        let before = d.clone();
+        assert!(d.merge_chosen_plan().is_none());
+        assert!(!d.finish_merge_chosen(bottom, &[top]));
+        assert_eq!(d, before);
+        // Two private rows grouped in a publicly named container remain private when flattened.
+        d.set_current(top);
+        d.clear_picks();
+        let other = d.add_layer();
+        d.set_private(other, true);
+        let group = d.combine_down(other).unwrap();
+        assert!(!d.layer(group).unwrap().private);
+        d.set_current(group);
+        assert_eq!(d.raster_merge_privacy([group]), Some(true));
+        assert_eq!(d.merge_chosen_plan(), Some((group, vec![])));
+        let flat = d.flatten(group).unwrap();
+        assert!(d.layer(flat).unwrap().private);
+        assert!(!d.layer(bottom).unwrap().private);
     }
 
     #[test]

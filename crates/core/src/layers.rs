@@ -7,6 +7,9 @@ mod locked_destructive_tests;
 #[cfg(test)]
 mod oil_custody_tests;
 
+#[cfg(test)]
+mod private_merge_tests;
+
 use menrva_engine::document::{BlendMode, Document, LayerId, LayerKind, Place, Unseen};
 
 use crate::CanvasSession;
@@ -576,11 +579,16 @@ impl CanvasSession {
         let layers = self.layers();
         let Some(l) = layers.iter().find(|l| l.id == id) else { return Vec::new() };
         let masked = layers.iter().any(|m| m.kind == LayerType::Mask && m.parent == Some(id));
-        let guided = {
-            let g = &self.shared.lock().doc.guide;
-            g.on || g.set_up
+        let (guided, homogeneous) = {
+            let st = self.shared.lock();
+            (st.doc.guide.on || st.doc.guide.set_up, st.doc.raster_merge_privacy([LayerId(id)]).is_some())
         };
         let mut options=layer_options(l, masked, guided);
+        if !homogeneous {
+            for row in &mut options {
+                if matches!(row.option, LayerOption::Flatten | LayerOption::MergeMask) { row.enabled = false; }
+            }
+        }
         if self.layer_destructive_locked(id){
             // The group itself may remain unlocked: only the destructive
             // whole-group operation is disabled, not its Ungroup action.
@@ -874,16 +882,24 @@ impl CanvasSession {
     /// Replaces an unlocked group with no locked descendants with one
     /// layer showing the same; returns the new layer's id.
     pub fn flatten_group(&self, id: u64) -> Option<u64> {
-        if self.layer_destructive_locked(id){return None;}
+        {
+            let st = self.shared.lock();
+            if st.doc.destructive_unit_locked(LayerId(id))
+                || st.doc.raster_merge_privacy([LayerId(id)]).is_none() { return None; }
+        }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if st.doc.destructive_unit_locked(LayerId(id)){return None;}
+        if st.doc.destructive_unit_locked(LayerId(id))
+            || st.doc.raster_merge_privacy([LayerId(id)]).is_none() { return None; }
         st.finish_stroke();
         st.settle();
         if st.pixels_waiting() {
             return None;
         }
+        // Queued undo/redo may change the document when rendered. Admit the actual latest
+        // document before a GPU flatten, not the metadata from before that work.
+        st.flush();
         let before = st.doc.clone();
         let affected = before.contents(LayerId(id));
         let prior_current = before.current();
@@ -1105,6 +1121,7 @@ impl CanvasSession {
 
     /// Blends layer or group `id` into the layer below and removes it.
     pub fn merge_down(&self, id: u64) -> bool {
+        if self.shared.lock().doc.merge_down_pair(LayerId(id)).is_none() { return false; }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
@@ -1113,24 +1130,22 @@ impl CanvasSession {
         if st.pixels_waiting() {
             return false;
         }
+        st.flush();
         let id = LayerId(id);
         // a group's takes its top layer into the one under that, in the group or not
-        let pair = if st.doc.layer(id).is_some_and(|l| l.kind == LayerKind::Group) {
-            st.doc.group_merge_pair(id)
-        } else {
-            st.doc.merge_target(id).map(|lower| (id, lower))
-        };
-        let Some((upper, lower)) = pair else { return false };
+        let Some((upper, lower)) = st.doc.merge_down_pair(id) else { return false };
         if [id, upper, lower].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l)) {
             return false;
         }
-        let before = st.doc.clone();
-        let prior_current = before.current();
         // a layer changes the one below only where it is painted: only that much is kept for undo
         // (none at all for an empty one), not a copy of the whole of it; a filter layer, painted
         // nowhere, changes it wherever it is, all of it kept
         let filter = st.doc.layer(upper).is_some_and(|l| l.filter.is_some());
         let within = (!filter).then(|| st.painted_box(upper).unwrap_or(menrva_engine::geom::IRect::new(0, 0, 0, 0)));
+        if st.doc.merge_down_pair(id) != Some((upper, lower))
+            || [id, upper, lower].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l)) { return false; }
+        let before = st.doc.clone();
+        let prior_current = before.current();
         if let Some(canvas) = st.canvas.as_mut() {
             // each mask applied to its layer first, as one step; a hidden layer below gives up
             // what it holds (the merge keeps what showed)
@@ -1592,21 +1607,39 @@ impl CanvasSession {
     fn merge_chosen(&self, between: Option<(LayerId, LayerId)>) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        let mask_pair = |doc: &Document, a: LayerId, b: LayerId| {
+            let is_mask = |m: LayerId, l: LayerId| doc.mask_of(l) == Some(m);
+            if is_mask(a, b) { Some((a, b)) } else { is_mask(b, a).then_some((b, a)) }
+        };
+        // Reject mixed rasters before settling unrelated provisional work or replacing the
+        // user's current/picked rows with a pinch's selection. Recheck after settling below.
+        let admitted = match between {
+            Some((a, b)) => {
+                if let Some((_, layer)) = mask_pair(&st.doc, a, b) {
+                    st.doc.raster_merge_privacy([layer]).is_some()
+                } else {
+                    let mut trial = st.doc.clone();
+                    trial.choose_between(a, b) && trial.merge_chosen_plan().is_some()
+                }
+            }
+            None => st.doc.merge_chosen_plan().is_some(),
+        };
+        if !admitted { return false; }
         st.finish_stroke();
         st.settle();
         if st.pixels_waiting() {
             return false;
         }
+        // Render already queued document transitions (undo/redo) before rechecking the
+        // chosen operation. Only this merge's own possible flatten is queued afterwards.
+        st.flush();
         // a mask pinched into its own layer is merged into it
         if let Some((a, b)) = between {
-            let mask_of = |m: LayerId, l: LayerId| {
-                st.doc.layer(m).is_some_and(|m| m.kind == LayerKind::Mask && m.parent == Some(l))
-            };
-            let mask = if mask_of(a, b) { Some((a, b)) } else { mask_of(b, a).then_some((b, a)) };
-            if let Some((mask, layer)) = mask {
+            if let Some((mask, layer)) = mask_pair(&st.doc, a, b) {
                 if [mask, layer].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l)) {
                     return false;
                 }
+                let Some(private) = st.doc.raster_merge_privacy([layer]) else { return false };
                 let before = st.doc.clone();
                 let prior_current = before.current();
                 if let Some(canvas) = st.canvas.as_mut() {
@@ -1616,6 +1649,7 @@ impl CanvasSession {
                 st.doc.delete_layer(mask);
                 st.doc.set_current(layer);
                 st.doc.rasterize(layer);
+                st.doc.set_private(layer, private);
                 st.finish_oil_layer_structure(&[layer], prior_current);
                 st.revision += 1;
                 self.shared.frame(st);
