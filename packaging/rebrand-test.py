@@ -116,8 +116,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='menrva-rebrand-') as tmp:
         t=Path(tmp); script=t/'update.sh'; receipt=t/'release.json'; sums=t/'sums'; mock=t/'curl'
         shutil.copyfile(P/'nix/update.sh',script)
-        mock.write_text('#!/bin/sh\n[ "$1" = -fsSL ] && [ "$2" = https://github.com/$EXPECTED_REPO/releases/download/v1.2.3/SHA256SUMS.txt ] || exit 8\ncat "$CHECKSUM_FIXTURE"\n');mock.chmod(0o755)
-        env={'PATH':str(t)+os.pathsep+os.defpath,'CHECKSUM_FIXTURE':str(sums),'EXPECTED_REPO':CANONICAL_REPO}
+        fetch_marker=t/'curl-called'
+        mock.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$CURL_MARKER"\n[ "$1" = -fsSL ] && [ "$2" = https://github.com/$EXPECTED_REPO/releases/download/v1.2.3/SHA256SUMS.txt ] || exit 8\ncat "$CHECKSUM_FIXTURE"\n');mock.chmod(0o755)
+        env={'PATH':str(t)+os.pathsep+os.defpath,'CHECKSUM_FIXTURE':str(sums),'EXPECTED_REPO':CANONICAL_REPO,'CURL_MARKER':str(fetch_marker)}
         def line(stem,arch,digit):return f'{digit*64}  {stem}-1.2.3-linux-{arch}.tar.gz\n'
         old=line('procraft','x86_64','a')+line('procraft','aarch64','b')
         new=line('menrva','x86_64','c')+line('menrva','aarch64','d')
@@ -152,10 +153,33 @@ def main():
                               env=dict(override,EXPECTED_REPO=CANONICAL_REPO),capture_output=True,text=True)
         assert result.returncode==0,result.stderr
         assert json.loads(receipt.read_text())['repository']==CANONICAL_REPO
+        # Positional precedence also holds when the *unused* env override is empty.
+        empty_env=dict(env,MENRVA_RELEASE_REPOSITORY='')
         receipt.write_bytes(b'unchanged receipt')
-        result=subprocess.run(['bash',str(script),'v1.2.3','../bad/repo'],env=env,capture_output=True,text=True)
-        assert result.returncode!=0 and receipt.read_bytes()==b'unchanged receipt'
+        result=subprocess.run(['bash',str(script),'v1.2.3',CANONICAL_REPO],env=empty_env,capture_output=True,text=True)
+        assert result.returncode==0,result.stderr
+        assert json.loads(receipt.read_text())['repository']==CANONICAL_REPO
 
-    print('Menrva packaging identity: 21 assets, preserved format/install/signing owners, 11 isolated Nix checksum/repository cases passed.')
+        def refuse_without_fetch(args, selected_env):
+            fetch_marker.unlink(missing_ok=True)
+            receipt.write_bytes(b'unchanged receipt')
+            before=receipt.stat()
+            result=subprocess.run(['bash',str(script),*args],env=selected_env,capture_output=True,text=True)
+            after=receipt.stat()
+            assert result.returncode==2 and not fetch_marker.exists(),(args,result.stdout,result.stderr)
+            assert receipt.read_bytes()==b'unchanged receipt'
+            assert (before.st_ino,before.st_mode,before.st_mtime_ns)==(after.st_ino,after.st_mode,after.st_mtime_ns)
+            assert not list(t.glob('.release.json.*'))
+        refuse_without_fetch(['v1.2.3','../bad/repo'],env)
+        refuse_without_fetch([],env)
+        refuse_without_fetch([''],env)
+        refuse_without_fetch(['v1.2.3',CANONICAL_REPO,'ignored'],env)
+        refuse_without_fetch(['v1.2.3',CANONICAL_REPO,''],env)
+        refuse_without_fetch(['v1.2.3',''],env)
+        refuse_without_fetch(['v1.2.3',''],override)
+        refuse_without_fetch(['v1.2.3'],empty_env)
+        refuse_without_fetch(['v1.2.3'],dict(env,MENRVA_RELEASE_REPOSITORY='../bad/repo'))
+
+    print('Menrva packaging identity: 21 assets, preserved format/install/signing owners, 20 isolated Nix checksum/repository/argument cases passed.')
 
 if __name__=='__main__':main()

@@ -8,10 +8,13 @@
 # MENRVA_RELEASE_REPOSITORY environment override) still supports historical releases.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TAG="${1:?usage: update.sh <tag of a release, such as v1.2.3-beta> [owner/repo]}"
+(( $# == 1 || $# == 2 )) || { echo 'usage: update.sh <tag of a release, such as v1.2.3-beta> [owner/repo]' >&2; exit 2; }
+TAG="$1"
 [[ "$TAG" =~ ^v[0-9A-Za-z][0-9A-Za-z.-]{0,127}$ ]] || { echo 'invalid release tag' >&2; exit 2; }
 VERSION="${TAG#v}"
-REPO="${2:-${MENRVA_RELEASE_REPOSITORY:-vncvltvred/menrva}}"
+# Only an omitted override uses the next default; an explicitly empty
+# selected repository is invalid, not permission to fetch a different feed.
+REPO="${2-${MENRVA_RELEASE_REPOSITORY-vncvltvred/menrva}}"
 [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$ ]] || { echo 'invalid release repository' >&2; exit 2; }
 SUMS="$(curl -fsSL "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt")"
 
