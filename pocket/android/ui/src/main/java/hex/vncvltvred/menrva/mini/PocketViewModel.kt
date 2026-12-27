@@ -2396,7 +2396,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      * graphics couldn't do (a smudge there was no memory for, the device lost), as the tablet tells them.
      */
     private fun keepSaved(s: CanvasSession, dir: String) {
-        if (!File(dir, "artwork.json").exists()) viewModelScope.launch { told(withContext(Dispatchers.IO) { runCatching { s.save(dir) }.exceptionOrNull() }) }
+        // One core keeper owns both the initial publication and subsequent retries.
         s.startAutosave(dir)
         s.setShown(inFront)
         viewModelScope.launch {

@@ -70,6 +70,10 @@ const AUTOSAVE_PAUSE_MOST: std::time::Duration = std::time::Duration::from_secs(
 /// one that works, for nothing), spaced by all the time it took; and between looks that find a tool
 /// left open.
 const AUTOSAVE_LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
+/// Retry a real failed publication even if nobody draws again. Tests exercise the same
+/// timeout route without a thirty-second wait; the production backoff is unchanged.
+const AUTOSAVE_FAILED_RETRY: std::time::Duration =
+    if cfg!(test) { std::time::Duration::from_millis(500) } else { AUTOSAVE_LONGEST };
 
 /// Changes the autosave has found no moment to save for this long (strokes drawn one after another
 /// on a GPU that trails them, its work never done between two): its next save has the next touch
@@ -590,6 +594,9 @@ pub(crate) struct Saved {
     /// The folder it was opened from or last saved into, the count of saves that changed it there
     /// ([`ArtworkFile::changes`]) and the session's edits as of then.
     changed: Option<(PathBuf, u64, u64)>,
+    /// An actual open (before applying app setup), or the last whole saved/opened edit receipt.
+    /// A partial pre-tool publication and a failed write are never a whole baseline.
+    autosave_baseline: Option<AutosaveBaseline>,
     /// How many layers had been laid again beside the canvas as of then: none of those edits.
     laid: u64,
     /// The undo history opened with it, being read: the edits in [`Saved::changed`] are without
@@ -599,6 +606,11 @@ pub(crate) struct Saved {
     files_opened: Option<Arc<history_file::HistoryReading>>,
     /// The artwork apart from any tool open as last saved (see [`State::apart_from_tool`]).
     apart: Option<ApartFromTool>,
+}
+
+enum AutosaveBaseline {
+    Opened(PathBuf),
+    Kept(PathBuf, u64),
 }
 
 /// Exact metadata independent of a tool's pending document/pixels. It can change without
@@ -613,6 +625,17 @@ struct ApartFromTool {
 }
 
 impl Saved {
+    fn kept_at(&self, dir: &Path) -> Option<u64> {
+        match &self.autosave_baseline {
+            Some(AutosaveBaseline::Kept(at, edits)) if at == dir => Some(*edits),
+            _ => None,
+        }
+    }
+
+    fn kept_whole(&mut self, dir: &Path, edits: u64) {
+        self.autosave_baseline = Some(AutosaveBaseline::Kept(dir.to_path_buf(), edits));
+    }
+
     /// The count of saves that changed it ([`ArtworkFile::changes`]) for a save into `dir` with the
     /// session's edits at `edits`: as it was if nothing changed since it was opened from there or
     /// last saved there, one more if anything did. A session saving into a folder it didn't open
@@ -644,6 +667,7 @@ impl Saved {
     /// hashes known as each is read ([`Saved::read`]).
     pub(crate) fn opened(&mut self, dir: &Path) {
         self.dir = dir.to_path_buf();
+        self.autosave_baseline = Some(AutosaveBaseline::Opened(dir.to_path_buf()));
         self.layers.clear();
         self.reference_picture = None;
         self.more_pictures.clear();
@@ -1317,6 +1341,7 @@ impl CanvasSession {
 impl CanvasSession {
     /// [`CanvasSession::start_autosave`], looking `every` so long, and `again` after that when
     /// something was under way.
+    #[cfg(test)]
     pub(crate) fn keep_saved(self: Arc<Self>, dir: String, every: std::time::Duration, again: std::time::Duration) {
         let kept = self.edits();
         self.keep_saved_since(dir, every, again, kept);
@@ -1329,14 +1354,29 @@ impl CanvasSession {
         dir: String,
         every: std::time::Duration,
         again: std::time::Duration,
+        kept: u64,
+    ) {
+        self.keep_saved_since_initial(dir, every, again, kept, false);
+    }
+
+    fn keep_saved_since_initial(
+        self: Arc<Self>,
+        dir: String,
+        every: std::time::Duration,
+        again: std::time::Duration,
         mut kept: u64,
+        first: bool,
     ) {
         let mine = {
             let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
             saved.autosave = saved.autosave.wrapping_add(1);
             self.shared.nudge.saver_generation(saved.autosave);
-            // nothing changed since what is there: nor is there anything to save as a tool opens
-            if saved.apart.is_none() && self.edits() == kept {
+            // Never seed a pre-tool durable receipt from an artwork that has no publication.
+            // The pre-tool copy, if made while the first complete save waits, remains separate.
+            let same_dir = saved.changed.as_ref().is_some_and(|(at, _, _)| at == Path::new(&dir));
+            if !same_dir {
+                saved.apart = None;
+            } else if saved.apart.is_none() && self.edits() == kept {
                 saved.apart = self.shared.lock().apart_from_tool();
             }
             saved.autosave
@@ -1349,9 +1389,12 @@ impl CanvasSession {
         let mut seen = nudge.seen();
         // A real edit between the caller's kept receipt and this observed nudge count must not
         // sleep forever; any later change moves the count the worker waits past.
-        let initially_dirty = self.edits() != kept;
+        let initially_dirty = first || self.edits() != kept;
         let started = std::thread::Builder::new().name("autosave".into()).spawn(move || {
             let mut wait = every;
+            // The first publication starts at the next idle opportunity, not after a stroke
+            // or the ordinary coalescing delay. Subsequent failures use the existing backoff.
+            let mut immediately = first;
             // how long it waits for a change before it looks again anyway, while something it
             // couldn't save yet waits (a tool left open): longer each time, none once all is saved
             let mut unsaved = initially_dirty.then_some(std::time::Duration::ZERO);
@@ -1378,10 +1421,11 @@ impl CanvasSession {
                 // changes come in runs (a stroke after another): saved a little after one, once
                 // (a look again after a wait for nothing is made at once); the changes made
                 // meanwhile are this look's, not a reason for another after it
-                if woken {
+                if woken && !immediately {
                     let Some(now) = nudge.saver_delay(mine, wait) else { return };
                     seen = now;
                 }
+                immediately = false;
                 wait = every;
                 let Some(session) = session.upgrade() else { return };
                 let overdue = |since: std::time::Instant| since.elapsed() >= AUTOSAVE_OVERDUE;
@@ -1409,6 +1453,14 @@ impl CanvasSession {
                 }
                 crate::activity::Counts::add(&session.shared.counts.autosave_looks);
                 let now = session.edits();
+                // A concurrent explicit/background save may already have published these exact
+                // edits into this destination. A partial publication is never that receipt.
+                if saved.kept_at(Path::new(&dir)) == Some(now) {
+                    kept = now;
+                    unsaved = None;
+                    due = None;
+                    continue;
+                }
                 if now == kept {
                     unsaved = None;
                     due = None;
@@ -1463,9 +1515,11 @@ impl CanvasSession {
                 }
                 match result {
                     Ok(Some(took)) => {
-                        kept = now;
+                        // Use the revision captured by the successful snapshot, never the
+                        // pre-read look. An edit during writing stays scheduled without a frame.
+                        kept = saved.kept_at(Path::new(&dir)).expect("a complete save receipt");
                         session.autosave_worked();
-                        unsaved = None;
+                        unsaved = (session.edits() != kept).then_some(again);
                         // one that slowed the painting, a longer wait before the next
                         wait = autosave_pause(every, took.reading + took.held);
                     }
@@ -1478,14 +1532,18 @@ impl CanvasSession {
                         // tried again with the next change, or before long; a failing save (the
                         // storage full) reads and encodes as much as one that works, so it is
                         // spaced as one is
-                        unsaved = Some(AUTOSAVE_LONGEST);
+                        unsaved = Some(if first && saved.kept_at(Path::new(&dir)).is_none() {
+                            AUTOSAVE_FAILED_RETRY
+                        } else {
+                            AUTOSAVE_LONGEST
+                        });
                         wait = autosave_wait(every, started.elapsed());
                     }
                 }
             }
         });
         if let Err(e) = started {
-            log::error!("keeping the artwork saved: {e}");
+            self.autosave_failed(", starting the worker", &file_error(crate::message!("saving"), e));
         }
     }
 
@@ -1503,6 +1561,11 @@ impl CanvasSession {
         let mut failure = self.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner());
         if !failure.1 {
             *failure = (Some(e.to_string()), true);
+            drop(failure);
+            // The desktop's notice is drawn at a frame. Request it only for the newly
+            // undelivered episode, without nudging the saver or needing a drawing event.
+            self.shared.lock().needs_frame = true;
+            self.shared.wake.notify_all();
         }
     }
 
@@ -1630,6 +1693,7 @@ impl CanvasSession {
                             let t = std::time::Instant::now();
                             write_or_keep_changed(self, saved, dir, snapshot, edits, SaveScope::Complete)?;
                             saved.apart = apart;
+                            saved.kept_whole(dir, edits);
                             self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
                             let took = SaveTook { all: began.elapsed(), reading, held, writing: t.elapsed() };
                             #[cfg(test)]
@@ -2625,25 +2689,36 @@ impl CanvasSession {
 
     /// Keeps the artwork saved into `dir` while it is open, from a thread of its own: a few
     /// seconds after it changes, as soon as nothing is under way that saving would cut short
-    /// (only the layers that changed are written). The thread waits for a change: while nothing
-    /// changes, or the app is away ([`CanvasSession::set_shown`]), it does nothing at all. Ends with [`CanvasSession::stop_autosave`],
+    /// (only the layers that changed are written). A new artwork is first kept at the next idle
+    /// opportunity; failure retries even without another edit. Once kept, the thread waits for a
+    /// change. While the app is away ([`CanvasSession::set_shown`]) it rests. Ends with [`CanvasSession::stop_autosave`],
     /// with another start, when the session is let go, or with the GPU's device: what that held
     /// can't be read, the last save stands, and [`CanvasSession::take_failure`] tells it.
     pub fn start_autosave(self: Arc<Self>, dir: String) {
         // what the app does to an artwork as it opens it, before it is shown (its settings, its
         // plugins), is no change of what it holds: counted from here, unless it was saved since
-        let edits = self.edits();
-        if self.edits_saved().is_none() {
+        let path = Path::new(&dir);
+        let kept = {
             let mut saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((at, _, then)) = saved.changed.as_mut()
-                && at.as_path() == Path::new(&dir)
-            {
-                *then = edits;
-                // (with the opened history's steps)
-                saved.plus_opened = None;
+            if matches!(&saved.autosave_baseline, Some(AutosaveBaseline::Opened(at)) if at == path) {
+                let edits = self.edits();
+                // The opened document really exists. App setup is part of its accepted initial
+                // baseline, unless a device recovery already supplied a whole edit receipt.
+                let opened = self.edits_saved().unwrap_or(edits);
+                if self.edits_saved().is_none()
+                    && let Some((at, _, then)) = saved.changed.as_mut()
+                    && at.as_path() == path
+                {
+                    *then = edits;
+                    saved.plus_opened = None;
+                }
+                saved.kept_whole(path, opened);
             }
-        }
-        self.keep_saved(dir, AUTOSAVE_EVERY, AUTOSAVE_AGAIN);
+            // A new session, a failed first save, a partial save alone, or an unkept
+            // destination is not clean simply because its revision has never changed.
+            saved.kept_at(path)
+        };
+        self.keep_saved_since_initial(dir, AUTOSAVE_EVERY, AUTOSAVE_AGAIN, kept.unwrap_or(NOT_SAVED), kept.is_none());
     }
 
     /// Saves the artwork into `dir` to leave it: [`Leaving::Left`] once all of it is saved (what is
@@ -2688,7 +2763,8 @@ impl CanvasSession {
         // Every successful attempt may have written a stale snapshot. Until
         // the revision receipt matches, leaving would lose newer work. The
         // exhaustion path is a refusal too, not a successful document close.
-        let saved = self.shared.edits_saved.load(std::sync::atomic::Ordering::Relaxed);
+        let saved = self.shared.saving.lock().unwrap_or_else(|e| e.into_inner())
+            .kept_at(Path::new(&dir)).unwrap_or(NOT_SAVED);
         let ever_saved = Path::new(&dir).join("artwork.json").is_file();
         let (title, message) = if let Some(reason) = failed {
             crate::storage::leave_unsaved_said(&reason, ever_saved)
@@ -2919,6 +2995,7 @@ impl CanvasSession {
         leave_save_tests::after_snapshot(self, dir, edits);
         write_or_keep_changed(self, &mut saved, dir, snapshot, edits, SaveScope::Complete)?;
         saved.apart = apart;
+        saved.kept_whole(dir, edits);
         self.shared.edits_saved.store(edits, std::sync::atomic::Ordering::Relaxed);
         // saves work again: the autosave's next failure is told
         self.shared.save_failure.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
@@ -5943,6 +6020,280 @@ mod committed_notice_tests {
         drop(s);
         drop(store);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod first_save_retry_tests {
+    use super::*;
+    use crate::gallery::{ArtworkStore, GalleryEntry};
+    use std::sync::PoisonError;
+    use std::time::{Duration, Instant};
+
+    struct Artwork {
+        root: PathBuf,
+        dir: PathBuf,
+        store: Arc<ArtworkStore>,
+        session: Arc<CanvasSession>,
+    }
+    impl Artwork {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("menrva-first-save-{}", crate::gallery::fresh_name()));
+            let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+            let dir = PathBuf::from(store.new_folder(None));
+            let session = CanvasSession::from_image(crate::layers::ThumbnailImage {
+                width: 8, height: 8, rgba: [80u8, 40, 160, 255].repeat(64),
+            }, "Unchanged initial picture".into());
+            Self { root, dir, store, session }
+        }
+        fn path(&self) -> String { self.dir.to_string_lossy().into_owned() }
+        fn start(&self) { Arc::clone(&self.session).start_autosave(self.path()); }
+        fn document(&self) -> PathBuf { self.dir.join("artwork.json") }
+        fn shown(&self) -> Vec<String> {
+            ArtworkStore::for_reading(self.store.root()).list(None).into_iter().filter_map(|entry| match entry {
+                GalleryEntry::Artwork { artwork } => Some(artwork.dir),
+                GalleryEntry::Stack { .. } => None,
+            }).collect()
+        }
+        fn wait_saved(&self) {
+            wait("initial artwork publication", || {
+                self.session.edits_saved() == Some(self.session.edits()) && self.document().is_file()
+            });
+        }
+    }
+    impl Drop for Artwork {
+        fn drop(&mut self) {
+            self.session.stop_autosave();
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn wait(what: &str, mut ready: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < until {
+            if ready() { return; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready(), "timed out waiting for {what}");
+    }
+
+    #[test]
+    fn first_save_full_disk_recovers_unchanged_without_drawing_or_another_start() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let f = Artwork::new();
+        let disk = crate::storage::FullDisk::at(&f.root, 0);
+        let edits = f.session.edits();
+        let frames = f.session.activity().frames;
+        let nudge = f.session.shared.nudge.seen();
+        assert!(f.shown().is_empty());
+        f.start();
+        // Actual writer refusal and the native failure latch, not a synthetic receipt.
+        let mut reason = None;
+        wait("first real storage refusal", || {
+            reason = reason.take().or_else(|| f.session.take_save_failure());
+            reason.is_some()
+        });
+        assert!(crate::storage::says_full(&reason.unwrap()));
+        assert!(disk.refused() > 0);
+        assert_eq!(f.session.edits_saved(), None);
+        assert_eq!(f.session.edits(), edits);
+        assert!(!f.document().exists());
+        assert!(f.shown().is_empty(), "failed publication is never a Gallery item");
+        let refused = disk.refused();
+        // Wait for a timed retry, without issuing an edit, frame, user command or nudge.
+        wait("second real refused write, by the timed retry", || disk.refused() > refused);
+        {
+            let saved = f.session.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(saved.kept_at(&f.dir).is_none());
+            assert!(saved.apart.is_none(), "an attempted first save cannot seed a pre-tool receipt");
+            assert_eq!(f.session.take_save_failure(), None, "one warning per failure episode");
+        }
+        disk.make_room(2 * 1024 * 1024);
+        f.wait_saved();
+        assert_eq!(f.session.edits(), edits);
+        assert_eq!(f.session.activity().frames, frames);
+        assert_eq!(f.session.shared.nudge.seen(), nudge, "recovery was not an edit/frame wake");
+        assert_eq!(f.shown(), vec![f.path()]);
+        assert_eq!(changes_in(&f.dir), Some(0));
+        let layer = f.session.shared.lock().doc.current();
+        let file = fs::read(layer_path(&f.dir, layer)).unwrap();
+        assert_eq!(layer_png(&file, 8, 8).unwrap(), [80u8, 40, 160, 255].repeat(64));
+        assert!(!f.session.shared.save_failure.lock().unwrap_or_else(PoisonError::into_inner).1);
+        assert!(!crate::storage::full(), "a durable retry ends the storage-full episode");
+
+        // A kept first save goes idle: no further rewrites, no second Gallery item.
+        std::thread::sleep(Duration::from_millis(100));
+        let looks = f.session.activity().autosave_looks;
+        let bytes = disk.taken();
+        std::thread::sleep(AUTOSAVE_FAILED_RETRY * 2);
+        assert_eq!(f.session.activity().autosave_looks, looks);
+        assert_eq!(disk.taken(), bytes);
+        assert_eq!(f.shown(), vec![f.path()]);
+        f.session.stop_autosave();
+        drop(disk);
+        crate::storage::simulated::fresh();
+    }
+
+    #[test]
+    fn existing_open_and_already_kept_artwork_do_not_republish_an_initial_document() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let f = Artwork::new();
+        f.session.save(f.path()).unwrap();
+        let prior = fs::read(f.document()).unwrap();
+        let opened = CanvasSession::open(f.path()).unwrap();
+        assert_eq!(opened.edits_saved(), None, "open is a baseline, not a new save notification");
+        let disk = crate::storage::FullDisk::at(&f.root, 0);
+        let bytes = disk.taken();
+        Arc::clone(&opened).start_autosave(f.path());
+        std::thread::sleep(AUTOSAVE_FAILED_RETRY);
+        assert_eq!(opened.take_save_failure(), None);
+        opened.stop_autosave();
+        drop(opened);
+        f.start();
+        std::thread::sleep(AUTOSAVE_FAILED_RETRY);
+        assert_eq!(f.session.take_save_failure(), None);
+        assert_eq!(disk.refused(), 0, "neither opening nor already committed startup writes");
+        assert_eq!(disk.taken(), bytes);
+        assert_eq!(fs::read(f.document()).unwrap(), prior);
+        f.session.stop_autosave();
+        drop(disk);
+        crate::storage::simulated::fresh();
+    }
+
+    #[test]
+    fn a_whole_save_to_another_destination_cannot_acknowledge_the_new_one() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let f = Artwork::new();
+        let old = f.root.join("old");
+        f.session.save(old.to_string_lossy().into_owned()).unwrap();
+        let old_bytes = fs::read(old.join("artwork.json")).unwrap();
+        let edits = f.session.edits();
+        let disk = crate::storage::FullDisk::at(&f.dir, 0);
+        f.start();
+        let mut failure = None;
+        wait("new destination refused despite another path's committed revision", || {
+            failure = failure.take().or_else(|| f.session.take_save_failure());
+            failure.is_some()
+        });
+        assert!(disk.refused() > 0);
+        assert!(!f.document().exists());
+        assert_eq!(f.session.edits_saved(), Some(edits), "old path's receipt was not erased");
+        disk.make_room(2 * 1024 * 1024);
+        f.wait_saved();
+        assert_eq!(f.session.edits(), edits);
+        assert_eq!(fs::read(old.join("artwork.json")).unwrap(), old_bytes);
+        {
+            let saved = f.session.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(saved.kept_at(&f.dir), Some(edits));
+            assert!(saved.kept_at(&old).is_none());
+        }
+        f.session.stop_autosave();
+        drop(disk);
+        crate::storage::simulated::fresh();
+    }
+
+    #[test]
+    fn explicit_background_first_save_is_the_receipt_the_idle_keeper_accepts() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let f = Artwork::new();
+        f.session.set_shown(false);
+        f.start();
+        f.session.save(f.path()).expect("actual explicit/background first publication");
+        let original = fs::read(f.document()).unwrap();
+        let disk = crate::storage::FullDisk::at(&f.root, 0);
+        f.session.set_shown(true);
+        std::thread::sleep(AUTOSAVE_FAILED_RETRY * 2);
+        assert_eq!(disk.refused(), 0, "the resumed worker did not attempt a second publication");
+        assert_eq!(f.session.take_save_failure(), None);
+        assert_eq!(fs::read(f.document()).unwrap(), original);
+        assert_eq!(f.shown(), vec![f.path()]);
+        f.session.stop_autosave();
+        drop(disk);
+        crate::storage::simulated::fresh();
+    }
+
+    #[test]
+    fn refusing_to_leave_unsaved_first_art_and_then_stopping_ends_its_pending_retry() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let f = Artwork::new();
+        let disk = crate::storage::FullDisk::at(&f.root, 0);
+        f.start();
+        wait("original first save refusal", || disk.refused() > 0);
+        let left = Arc::clone(&f.session).save_to_leave(f.path());
+        let Leaving::Stays { title, message } = left else {
+            panic!("an unsaved first artwork must stay on failed close");
+        };
+        let (expected_title, expected_message) = crate::storage::leave_unsaved_said(
+            "No space left on device (os error 28)", false);
+        assert_eq!((title, message), (expected_title, expected_message));
+        assert_eq!(f.session.edits_saved(), None);
+        assert!(f.shown().is_empty());
+        // Explicit leave-without-saving calls stop. Making room later must not resurrect
+        // this abandoned Gallery item or allow a stale worker to publish it.
+        f.session.stop_autosave();
+        let looks = f.session.activity().autosave_looks;
+        disk.make_room(2 * 1024 * 1024);
+        std::thread::sleep(AUTOSAVE_FAILED_RETRY * 2);
+        assert_eq!(f.session.activity().autosave_looks, looks);
+        assert!(!f.document().exists());
+        assert!(f.shown().is_empty());
+        drop(disk);
+        crate::storage::simulated::fresh();
+    }
+
+    #[test]
+    fn a_first_pretool_publication_is_not_a_complete_startup_receipt() {
+        let s = crate::tests::session(128, 128).expect("native GPU for the actual held tool");
+        let root = std::env::temp_dir().join(format!("menrva-first-partial-{}", crate::gallery::fresh_name()));
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = PathBuf::from(store.new_folder(None));
+        let path = dir.to_string_lossy().into_owned();
+        struct Cleanup(Arc<CanvasSession>, PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.stop_autosave();
+                self.0.release_canvas();
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(Arc::clone(&s), root);
+        let gpu = s.shared.lock().gpu.clone().expect("native GPU");
+        let view = crate::tests::window_view(&s, 128);
+        let frame = || {
+            s.draw(&view, menrva_gpu::wgpu::TextureFormat::Rgba8Unorm, (128, 128),
+                menrva_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        };
+        s.stroke_begin(crate::PointerKind::Stylus, vec![crate::tests::sample(32., 40., 0.)]);
+        s.stroke_add(vec![crate::tests::sample(80., 40., 8.)]);
+        s.stroke_end(vec![]);
+        for _ in 0..5 { frame(); }
+        assert!(s.transform_begin().is_some());
+        for _ in 0..10 { s.transform_arrow(1., 0.); }
+        for _ in 0..3 { frame(); }
+        {
+            let mut saved = s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.save_before_tool(&mut saved, &path).expect("first partial save"));
+            assert!(saved.kept_at(&dir).is_none());
+        }
+        assert!(dir.join("artwork.json").is_file());
+        assert_eq!(s.edits_saved(), None);
+        Arc::clone(&s).start_autosave(path);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!s.shared.lock().settled());
+        assert_eq!(s.edits_saved(), None, "the partial document is not the tool's final edit receipt");
+        drop(s.transform_end(false));
+        frame();
+        wait("whole publication after the tool ends", || s.edits_saved() == Some(s.edits()));
+        s.stop_autosave();
+        assert_eq!(s.shared.saving.lock().unwrap_or_else(PoisonError::into_inner).kept_at(&dir), Some(s.edits()));
+        assert!(dir.join("thumbnail.png").is_file());
+        assert_eq!(gpu.errors(), 0);
     }
 }
 

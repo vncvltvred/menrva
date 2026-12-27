@@ -620,21 +620,17 @@ pub fn keep_preset_time_lapse(preset: &CanvasPreset, dir: &str) {
     });
 }
 
-/// A new artwork saved into its gallery folder `dir` at once, on a thread of its own, as the
-/// tablets save one: it is in the gallery from the moment it is made, not only from its first
-/// change (the app may be ended before that is kept). One opened from the gallery is there
-/// already: nothing is done. The thread, if one was started.
-pub fn keep_new_artwork(session: &Arc<CanvasSession>, dir: &str) -> Option<std::thread::JoinHandle<()>> {
-    if Path::new(dir).join("artwork.json").exists() {
-        return None;
+/// Test the same first-publication owner used by the desktop window and the tablets.
+#[cfg(test)]
+pub(crate) fn await_initial_artwork(session: &Arc<CanvasSession>, dir: &str) {
+    Arc::clone(session).start_autosave(dir.to_owned());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while session.edits_saved() != Some(session.edits()) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let (session, dir) = (Arc::clone(session), dir.to_owned());
-    let started = std::thread::Builder::new().name("first save".into()).spawn(move || {
-        if let Err(e) = session.save(dir) {
-            log::error!("saving a new artwork: {e}");
-        }
-    });
-    started.inspect_err(|e| log::error!("saving a new artwork: {e}")).ok()
+    session.stop_autosave();
+    assert_eq!(session.edits_saved(), Some(session.edits()), "first artwork publication");
+    assert!(Path::new(dir).join("artwork.json").is_file());
 }
 
 /// A colour profile the user picks (an .icc file), added to those a canvas can be in; its name, or
@@ -2389,8 +2385,16 @@ mod tests {
         for n in 0..5 {
             let session = CanvasSession::new(64 + n, 48);
             let dir = store.new_folder(None);
-            keep_new_artwork(&session, &dir).expect("saved on a thread").join().unwrap();
-            assert!(keep_new_artwork(&session, &dir).is_none(), "saved once");
+            await_initial_artwork(&session, &dir);
+            let doc = Path::new(&dir).join("artwork.json");
+            let bytes = std::fs::read(&doc).unwrap();
+            // Starting the real keeper again, with an exact whole receipt, remains idle.
+            let before = session.activity().autosave_looks;
+            Arc::clone(&session).start_autosave(dir.clone());
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            session.stop_autosave();
+            assert_eq!(session.activity().autosave_looks, before, "saved once");
+            assert_eq!(std::fs::read(doc).unwrap(), bytes);
             made.push(dir);
         }
         let shown: Vec<String> = store

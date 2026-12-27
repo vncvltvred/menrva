@@ -861,9 +861,9 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         super.viewDidLoad()
         let session = model.session
         let dir = model.dir
-        // a new artwork exists in the gallery from the start (an opened one is there already)
+        // New-art choices remain separate from the core keeper, which owns the first
+        // publication and its retries as well as later saves.
         if !FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent("artwork.json")) {
-            DispatchQueue.global(qos: .utility).async { try? session.save(dir: dir) }
             model.startedNew()
         }
         canvas.addInteraction(UIDropInteraction(delegate: dropper))

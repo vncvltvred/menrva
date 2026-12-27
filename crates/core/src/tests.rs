@@ -5392,8 +5392,9 @@ fn an_open_artwork_is_kept_saved_until_that_stops() {
     let Some(s) = session(64, 64) else { return };
     let dir = std::env::temp_dir().join(format!("procraft-autosave-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::sync::Arc::clone(&s).start_autosave(dir.to_string_lossy().into_owned());
+    // Before startup there is no save. Startup now owns the first idle publication too.
     assert_eq!(s.edits_saved(), None);
+    std::sync::Arc::clone(&s).start_autosave(dir.to_string_lossy().into_owned());
     s.stroke_begin(PointerKind::Finger, vec![sample(30.0, 30.0, 0.0)]);
     s.stroke_end(vec![]);
     let _ = pixel(&s, 0, 0);

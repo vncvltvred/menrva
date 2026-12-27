@@ -5140,10 +5140,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // with the canvas shown (before, the sound had no canvas to follow and stayed off until
         // the plugins next changed)
         followStrokeSound()
-        // a new artwork exists in the gallery from the start (an opened one is there already)
-        if (!File(dir, "artwork.json").exists()) viewModelScope.launch(Dispatchers.IO) { runCatching { s.save(dir.path) } }
-        // kept saved by the core, a few seconds after it changes, once nothing is under way that
-        // saving would cut short (only the layers that changed are written); a failure told
+        // The core owns the first Gallery publication and retries a failed write even
+        // without another edit; later changes are kept at idle, with the same save-failure watch.
         s.startAutosave(dir.path)
         s.setShown(inFront)
         activityLogged = null

@@ -1823,15 +1823,17 @@ impl App {
             log::warn!("an artwork of a plugin's that isn't on opened as what it last drew");
         }
         self.ui.artwork_dir = Some(dir.clone());
-        // a new artwork is in the gallery from the start (an opened one is there already)
-        files::keep_new_artwork(&session, &dir);
-        // kept saved as it changes, as the tablet's
+        let published = std::path::Path::new(&dir).join("artwork.json").is_file();
+        // The core owns the first publication and later idle saves. A failed first
+        // publication stays pending and retries even if this window has no further edits.
         Arc::clone(&session).start_autosave(dir.clone());
         // (one just made is no other run's; one read is held already)
         self.held.take(&dir, &held_artwork::locks());
         self.artwork = Some(dir);
         self.ui.path = None;
-        self.ui.saved_edits = session.edits();
+        // A new art is not saved just because it has no edits yet. The core's receipt
+        // removes the title's unsaved mark as soon as its first publication succeeds.
+        self.ui.saved_edits = if published { session.edits() } else { u64::MAX };
         self.show(session);
     }
 
@@ -2519,7 +2521,7 @@ mod tests {
             let target = store.new_folder(folder.clone());
             let parent = folder.as_deref().map(Path::new).unwrap_or(root.as_path());
             assert_eq!(Path::new(&target).parent(), Some(parent));
-            files::keep_new_artwork(&session, &target).unwrap().join().unwrap();
+            files::await_initial_artwork(&session, &target);
             assert!(store.list(folder).iter().any(|e| matches!(e,
                 menrva_core::GalleryEntry::Artwork{artwork} if artwork.dir==target&&artwork.width==width)));
             importing = Importing::next(rest);
