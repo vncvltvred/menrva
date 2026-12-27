@@ -407,7 +407,7 @@ impl Study {
                     loaded.conditioning
                 ))
                 .on_hover_text(format!(
-                    "{} {:.17e}\n{} {:.17e}",
+                    "{} {:.17e}\n{} {:.17e}", // i18n: literal
                     tr("Loaded starting oxygen activity"),
                     loaded.oxygen,
                     tr("Loaded starting conditioning proxy"),
@@ -810,7 +810,7 @@ fn depth_plot(ui: &mut Ui, film: &Film) {
         let i = ((at.y - inner.top()) / height).floor().clamp(0.0, (DEPTH_CELLS - 1) as f32) as usize;
         if let (Some(c), Some(r)) = (film.cells().get(i), film.rheology_at(i)) {
             let _ = response.on_hover_text(format!(
-                "{} {} / {}\nU {:.6}  P {:.6}  N {:.6}  X {:.6}\n{} {:.6}  {} {:.6}  {} {:.6}",
+                "{} {} / {}\nU {:.6}  P {:.6}  N {:.6}  X {:.6}\n{} {:.6}  {} {:.6}  {} {:.6}", // i18n: literal
                 tr("Depth bin"),
                 i + 1,
                 DEPTH_CELLS,

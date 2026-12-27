@@ -265,7 +265,7 @@ fn sweep_chart(ui: &mut Ui, profile: &Profile, comparison: &Comparison, azimuth:
     let font = FontId::proportional(10.);
     for v in [0., 0.5, 1.] {
         p.line_segment([pos2(plot.left(), y(v)), pos2(plot.right(), y(v))], Stroke::new(0.5, weak));
-        p.text(pos2(plot.left() - 3., y(v)), Align2::RIGHT_CENTER, format!("{v:.1}"), font.clone(), weak);
+        p.text(pos2(plot.left() - 3., y(v)), Align2::RIGHT_CENTER, format!("{v:.1}"), font.clone(), weak); // i18n: literal
     }
     for j in 0..=4 {
         let px = x(j as f32 / 4.);
@@ -294,7 +294,7 @@ fn sweep_chart(ui: &mut Ui, profile: &Profile, comparison: &Comparison, azimuth:
         let j = (((at.x - plot.left()) / plot.width()).clamp(0., 1.) * lab::SWEEP_STEPS as f32).round() as usize;
         let [a, b] = profile.sweep[j.min(lab::SWEEP_STEPS)];
         response.on_hover_text(format!(
-            "{} {}°\n{} {:.9e}\n{} {:.9e}",
+            "{} {}°\n{} {:.9e}\n{} {:.9e}", // i18n: literal
             tr("Nearest actual sweep sample"),
             j * 5,
             tr("Current axis H"),
@@ -321,8 +321,8 @@ fn slope_chart(ui: &mut Ui, profile: &Profile, half: [f64; 2]) {
     };
     p.line_segment([at([-1., 0.]), at([1., 0.])], Stroke::new(0.5, weak));
     p.line_segment([at([0., -1.]), at([0., 1.])], Stroke::new(0.5, weak));
-    p.text(at([1., 0.]), Align2::RIGHT_BOTTOM, "+x", FontId::proportional(10.), weak);
-    p.text(at([0., 1.]), Align2::LEFT_TOP, "+y", FontId::proportional(10.), weak);
+    p.text(at([1., 0.]), Align2::RIGHT_BOTTOM, "+x", FontId::proportional(10.), weak); // i18n: literal
+    p.text(at([0., 1.]), Align2::LEFT_TOP, "+y", FontId::proportional(10.), weak); // i18n: literal
     for (contour, key) in profile.contours.iter().zip([CURRENT, QUARTER]) {
         for points in contour.windows(2) {
             p.line_segment([at(points[0]), at(points[1])], Stroke::new(1.8, key));

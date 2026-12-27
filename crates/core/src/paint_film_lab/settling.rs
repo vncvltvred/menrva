@@ -23,13 +23,13 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Extent => "Virtual column must contain 2–64 equal-volume cells",
-            Self::Pattern => "Virtual band must be at least one cell and shorter than the column",
-            Self::Packing => "Virtual pigment packing cap must be in 0–1024",
-            Self::Stock => "Cell must have 1024 total stock units and pigment within its packing cap",
-            Self::Rates => "Virtual response rates outside their bounded ranges",
-            Self::Pulses => "Virtual replay exceeds 256 pulses",
-            Self::Custody => "Virtual pigment or carrier conservation failed",
+            Self::Extent => "Virtual column must contain 2–64 equal-volume cells", // i18n: literal
+            Self::Pattern => "Virtual band must be at least one cell and shorter than the column", // i18n: literal
+            Self::Packing => "Virtual pigment packing cap must be in 0–1024",      // i18n: literal
+            Self::Stock => "Cell must have 1024 total stock units and pigment within its packing cap", // i18n: literal
+            Self::Rates => "Virtual response rates outside their bounded ranges",  // i18n: literal
+            Self::Pulses => "Virtual replay exceeds 256 pulses",                   // i18n: literal
+            Self::Custody => "Virtual pigment or carrier conservation failed",     // i18n: literal
         })
     }
 }

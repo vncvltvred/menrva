@@ -85,16 +85,16 @@ pub(super) struct SettlingPanel {
     current: Study,
     without_diffusion: Study,
     requested: u16,
-    notice: Option<String>,
+    notice: Option<lab::Error>,
     #[cfg(test)]
     buttons: [Option<Rect>; 5],
 }
 impl Default for SettlingPanel {
     fn default() -> Self {
         let draft = Draft::default();
-        let initial = draft.seed().expect("bounded default virtual column");
-        let current = initial.replay(draft.rates, 0).expect("bounded replay");
-        let without_diffusion = initial.replay(draft.rates.without_diffusion(), 0).expect("bounded comparison");
+        let initial = draft.seed().expect("bounded default virtual column"); // i18n: literal
+        let current = initial.replay(draft.rates, 0).expect("bounded replay"); // i18n: literal
+        let without_diffusion = initial.replay(draft.rates.without_diffusion(), 0).expect("bounded comparison"); // i18n: literal
         Self {
             draft,
             loaded: draft,
@@ -126,7 +126,7 @@ impl SettlingPanel {
                 self.loaded = self.draft;
                 self.notice = None;
             }
-            Err(e) => self.notice = Some(format!("{}: {e}", tr("No virtual column changed"))),
+            Err(e) => self.notice = Some(e),
         }
     }
     fn replay_loaded(&mut self, pulses: u16) {
@@ -137,7 +137,7 @@ impl SettlingPanel {
                 self.requested = pulses;
                 self.notice = None;
             }
-            Err(e) => self.notice = Some(format!("{}: {e}", tr("No virtual column changed"))),
+            Err(e) => self.notice = Some(e),
         }
     }
     #[cfg(test)]
@@ -240,8 +240,11 @@ impl SettlingPanel {
                 self.replay_loaded(0);
             }
         });
-        if let Some(message) = &self.notice {
-            ui.label(message);
+        if let Some(error) = self.notice {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{}: {}", tr("No virtual column changed"), error_label(error)),
+            );
         }
         let n = self.current.receipts.len();
         let rates = self.loaded.rates;
@@ -328,6 +331,17 @@ impl SettlingPanel {
             ui.hyperlink_to(tr("Pigment concentration experiment"), "https://doi.org/10.1016/j.jpba.2007.04.003");
             ui.hyperlink_to(tr("Concentration-front experiment"), "https://doi.org/10.1016/j.powtec.2014.03.037");
         });
+    }
+}
+fn error_label(error: lab::Error) -> &'static str {
+    match error {
+        lab::Error::Extent => tr("Virtual column must contain 2–64 equal-volume cells"),
+        lab::Error::Pattern => tr("Virtual band must be at least one cell and shorter than the column"),
+        lab::Error::Packing => tr("Virtual pigment packing cap must be in 0–1024"),
+        lab::Error::Stock => tr("Cell must have 1024 total stock units and pigment within its packing cap"),
+        lab::Error::Rates => tr("Virtual response rates outside their bounded ranges"),
+        lab::Error::Pulses => tr("Virtual replay exceeds 256 pulses"),
+        lab::Error::Custody => tr("Virtual pigment or carrier conservation failed"),
     }
 }
 fn profiles(ui: &mut Ui, p: &SettlingPanel) {
@@ -446,7 +460,7 @@ mod tests {
         panel.draft.packing = 100; // separately valid input, invalid loaded seed
         frame(&mut panel, vec![]);
         click(&mut panel, 0, &mut frame);
-        assert!(panel.notice.as_deref().unwrap().contains("No virtual column changed"));
+        assert_eq!(panel.notice, Some(lab::Error::Stock));
         assert_eq!(panel.evidence(), one);
         click(&mut panel, 4, &mut frame);
         assert_eq!(panel.evidence(), original);

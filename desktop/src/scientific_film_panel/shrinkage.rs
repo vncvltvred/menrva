@@ -199,7 +199,7 @@ fn length_diagram(ui: &mut Ui, r: Receipt) {
     }
     painter.rect_filled(at(r.strain, 2), 1., ACTUAL_KEY);
     response.on_hover_text(format!(
-        "{} {:+.12e}\n{} {}\n{} {:+.12e}",
+        "{} {:+.12e}\n{} {}\n{} {:+.12e}", // i18n: literal
         tr("Film preferred strain"),
         r.film.material.free_strain,
         tr("Backing preferred strain"),
@@ -221,7 +221,7 @@ fn layer_response(ui: &mut Ui, label: &str, r: LayerResponse) {
         signed(r.force)
     ));
     facts.on_hover_text(format!(
-        "{} {:.12e}\n{} {:.12e}\n{} {:+.12e}\n{} {:+.12e}\n{} {:+.12e}\n{} {:.12e}",
+        "{} {:.12e}\n{} {:.12e}\n{} {:+.12e}\n{} {:+.12e}\n{} {:+.12e}\n{} {:.12e}", // i18n: literal
         tr("Virtual stiffness"),
         r.material.stiffness,
         tr("Virtual thickness"),
@@ -263,7 +263,7 @@ fn comparison_row(ui: &mut Ui, label: &str, r: Receipt) {
                     stored_energy
                 ))
                 .on_hover_text(format!(
-                    "{} {:.12e}\n{} {:+.12e}\n{} {:+.12e}\n{} {:.12e}",
+                    "{} {:.12e}\n{} {:+.12e}\n{} {:+.12e}\n{} {:.12e}", // i18n: literal
                     tr("Virtual frame spring stiffness"),
                     stiffness,
                     tr("Frame elastic mismatch"),
@@ -283,7 +283,7 @@ fn comparison_row(ui: &mut Ui, label: &str, r: Receipt) {
                     signed(reaction)
                 ))
                 .on_hover_text(format!(
-                    "{} {:+.12e}\\n{} {:+.12e}",
+                    "{} {:+.12e}\\n{} {:+.12e}", // i18n: literal
                     tr("Fixed reference"),
                     reference_strain,
                     tr("Frame balancing force"),
@@ -300,7 +300,7 @@ fn comparison_row(ui: &mut Ui, label: &str, r: Receipt) {
             r.force_residual
         ))
         .on_hover_text(format!(
-            "{} {:.16e}\n{} {:+.16e}",
+            "{} {:.16e}\n{} {:+.16e}", // i18n: literal
             tr("Stored virtual energy"),
             r.stored_energy,
             tr("Force balance residual"),

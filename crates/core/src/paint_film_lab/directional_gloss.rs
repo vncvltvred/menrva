@@ -152,14 +152,14 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Longitudinal => "Invalid longitudinal virtual roughness",
-            Self::Transverse => "Invalid transverse virtual roughness",
-            Self::Orientation => "Invalid axial stroke orientation",
-            Self::Light => "Invalid strictly upper hemisphere light direction",
-            Self::Viewer => "Invalid strictly upper hemisphere viewer direction",
-            Self::Budget => "Invalid virtual reflectance ceiling",
-            Self::Share => "Invalid virtual directional share",
-            Self::Numerical => "Directional highlight calculation outside its numerical bounds",
+            Self::Longitudinal => "Invalid longitudinal virtual roughness", // i18n: literal
+            Self::Transverse => "Invalid transverse virtual roughness",     // i18n: literal
+            Self::Orientation => "Invalid axial stroke orientation",        // i18n: literal
+            Self::Light => "Invalid strictly upper hemisphere light direction", // i18n: literal
+            Self::Viewer => "Invalid strictly upper hemisphere viewer direction", // i18n: literal
+            Self::Budget => "Invalid virtual reflectance ceiling",          // i18n: literal
+            Self::Share => "Invalid virtual directional share",             // i18n: literal
+            Self::Numerical => "Directional highlight calculation outside its numerical bounds", // i18n: literal
         })
     }
 }

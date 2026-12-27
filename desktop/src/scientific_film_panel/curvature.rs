@@ -332,7 +332,7 @@ fn map(ui: &mut Ui, label: &str, g: &Grid, scale: u32) {
                 let i = y * w + x;
                 let c = g.cells()[i];
                 response.on_hover_text(format!(
-                    "({}, {}) · {} {} · {} {}\n{} {:?}\n{} {:?}\n{}",
+                    "({}, {}) · {} {} · {} {}\n{} {:?}\n{} {:?}\n{}", // i18n: literal
                     x + 1,
                     y + 1,
                     tr("Mobile"),
