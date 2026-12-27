@@ -723,7 +723,8 @@ fn add_item(
                 parent,
                 collapsed: item.bool("isCollapsed").unwrap_or(false),
                 text: None,
-                private: false,
+                // A group owns its exclusion independently of each child's own marker.
+                private: item.bool("isPrivate").unwrap_or(false),
                 assisted: false,
                 plugin: None,
                 filter: None,
@@ -785,7 +786,7 @@ fn add_item(
                     parent: Some(lid),
                     collapsed: false,
                     text: None,
-                    private: false,
+                    private: mask.bool("private").unwrap_or(false),
                     assisted: false,
                     plugin: None,
                     filter: None,
@@ -1214,7 +1215,7 @@ fn write_item<W: std::io::Write>(
                 ("isCollapsed", Value::Bool(l.collapsed)),
                 ("isHidden", Value::Bool(!l.visible)),
                 ("isLocked", Value::Bool(l.locked)),
-                ("isPrivate", Value::Bool(false)),
+                ("isPrivate", Value::Bool(l.private)),
                 ("name", name),
                 ("opacity", Value::Real(f64::from(l.opacity))),
             ],
@@ -1251,7 +1252,7 @@ fn write_item<W: std::io::Write>(
             locked: ml.locked,
             clipped: false,
             alpha_lock: false,
-            private: false,
+            private: ml.private,
             held: 0,
             assisted: false,
             text: None,
@@ -1964,6 +1965,128 @@ mod tests {
             d.layers().iter().map(|l| (l.kind, l.parent.and_then(|p| d.index_of(p)))).collect::<Vec<_>>()
         };
         assert_eq!(shape(d), shape(&doc));
+    }
+
+    #[test]
+    fn native_group_and_mask_markers_keep_their_own_identity_and_raw_tiles() {
+        let (w, h) = (23, 19);
+        let mut doc = Document::new(w, h);
+        let public = doc.current();
+        doc.rename(public, "Public base");
+        let a = doc.add_layer();
+        doc.rename(a, "First public child");
+        let b = doc.add_layer();
+        doc.rename(b, "Second public child");
+        let outer = doc.combine_down(b).unwrap();
+        let inner = doc.combine_down(b).unwrap();
+        assert_ne!(outer, inner);
+        doc.rename(outer, "Private outer");
+        doc.rename(inner, "Public inner");
+        assert!(doc.set_private(outer, true));
+        assert!(doc.set_collapsed(outer, true));
+        let mask = doc.add_mask(b).unwrap();
+        assert!(doc.set_private(mask, true));
+
+        let mut pixels = HashMap::new();
+        pixels.insert(public, painted(w, h, |_, _| [0, 0, 255, 255]));
+        pixels.insert(a, painted(w, h, |x, y| [x as u8, y as u8, 50, 255]));
+        pixels.insert(b, painted(w, h, |x, y| [0, x as u8, y as u8, 128]));
+        pixels.insert(mask, painted(w, h, |x, y| {
+            let g = ((x * 13 + y * 17) % 256) as u8;
+            [g, g, g, 255]
+        }));
+        let composite = [0u8, 0, 255, 255].repeat((w * h) as usize);
+        let bytes = write(&Export {
+            document: &doc,
+            pixels: &pixels,
+            composite: &composite,
+            thumbnail_png: &[],
+            name: "Private ancestry",
+            author: "",
+            strokes: 0,
+            tracked_seconds: 0.0,
+            seed: 67,
+            time_lapse: None,
+            reference: None,
+            reference_picture: None,
+            turns: 0,
+        });
+
+        // Inspect the actual archive independently of the reader: the group is private,
+        // not every child. An attached mask's LayerRecord retains its own Boolean too.
+        let zip = ZipReader::new(&bytes).unwrap();
+        let archive = Archive::read(&zip.read("Document.archive").unwrap()).unwrap();
+        let root = archive.root().unwrap();
+        let items = root.array("unwrappedLayers");
+        let outer_item = items.iter().find(|l| l.string("name").as_deref() == Some("Private outer")).unwrap();
+        assert_eq!(outer_item.bool("isPrivate"), Some(true));
+        let children = outer_item.array("children");
+        let inner_item = children.iter().find(|l| l.string("name").as_deref() == Some("Public inner")).unwrap();
+        assert_eq!(inner_item.bool("isPrivate"), Some(false));
+        let leaves = inner_item.array("children");
+        let leaf = leaves.iter().find(|l| l.string("name").as_deref() == Some("Second public child")).unwrap();
+        assert_eq!(leaf.bool("private"), Some(false));
+        assert_eq!(leaf.object("mask").unwrap().bool("private"), Some(true));
+        let base = items.iter().find(|l| l.string("name").as_deref() == Some("Public base")).unwrap();
+        assert_eq!(base.bool("private"), Some(false));
+
+        let back = read(&bytes).unwrap();
+        // IDs may be reallocated; compare every ordered structural row, exact parent name,
+        // explicit marker, and all editable raw pixels by their actual stable names.
+        let shape = |d: &Document| {
+            d.layers().iter().map(|l| (
+                l.name.clone(), l.kind, l.parent.and_then(|p| d.layer(p)).map(|p| p.name.clone()),
+                l.private, l.collapsed, l.visible,
+            )).collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&back.document), shape(&doc));
+        let expected: HashMap<_, _> = pixels.into_iter().map(|(id, px)| (doc.layer(id).unwrap().name.clone(), px)).collect();
+        let actual: HashMap<_, _> = back.pixels.into_iter().map(|(id, px)| (back.document.layer(id).unwrap().name.clone(), px)).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(back.document.private_layers().len(), 2);
+    }
+
+    #[test]
+    fn legacy_native_group_mask_flags_absent_false_and_explicit_true_read_independently() {
+        // Construct keyed archives directly rather than using the production writer to
+        // prove optional historical fields and both existing group classes at import.
+        for (group_class, marker, want) in [
+            ("SilicaGroup", None, false),
+            ("SilicaGroup", Some(Value::Bool(false)), false),
+            ("SilicaGroup", Some(Value::Bool(true)), true),
+            ("ValkyrieGroup", Some(Value::Int(1)), true),
+        ] {
+            let mut b = Builder::new();
+            let mut mask_fields = Vec::new();
+            if let Some(value) = marker.clone() {
+                mask_fields.push(("private", value));
+            }
+            let mask = b.object(&["SilicaLayer", "NSObject"], mask_fields);
+            let name = b.string("Legacy public child");
+            let paint = b.object(&["SilicaLayer", "NSObject"], vec![("name", name), ("mask", mask)]);
+            let children = b.array(vec![paint], true);
+            let name = b.string("Legacy group");
+            let mut fields = vec![("name", name), ("children", children)];
+            if let Some(value) = marker {
+                fields.push(("isPrivate", value));
+            }
+            let group = b.object(&[group_class, "NSObject"], fields);
+            let items = b.array(vec![group], true);
+            let size = b.string("{8, 8}");
+            let root = b.object(&["SilicaDocument", "NSObject"], vec![("size", size), ("unwrappedLayers", items)]);
+            let mut zip = ZipWriter::new();
+            zip.add("Document.archive", &b.finish(root));
+            let back = read(&zip.finish()).unwrap();
+            let d = &back.document;
+            let group = d.layers().iter().find(|l| l.kind == LayerKind::Group).unwrap();
+            let child = d.layers().iter().find(|l| l.kind == LayerKind::Paint).unwrap();
+            let mask = d.layers().iter().find(|l| l.kind == LayerKind::Mask).unwrap();
+            assert_eq!(group.private, want);
+            assert!(!child.private, "inherited privacy is not rewritten to an explicit marker");
+            assert_eq!(mask.private, want);
+            assert_eq!(child.parent, Some(group.id));
+            assert_eq!(mask.parent, Some(child.id));
+        }
     }
 
     #[test]

@@ -296,3 +296,170 @@ fn private_group_refuses_cross_domain_public_reparent_but_detached_private_copy_
     assert_eq!(other.time_lapse_frame(32).unwrap(), original);
     assert_eq!(snapshot(&s), source);
 }
+
+// Native editable packages retain explicit private ownership at every structural row.
+// This is not a redacted package: the user's editor gets every raw layer and mask, while
+// the Gallery/Quick Look/public time-lapse composite continues to omit the marked inputs.
+fn named_shape(doc: &Document) -> Vec<(String, LayerKind, Option<String>, bool, bool)> {
+    doc.layers().iter().map(|l| (
+        l.name.clone(), l.kind, l.parent.and_then(|id| doc.layer(id)).map(|p| p.name.clone()),
+        l.private, l.collapsed,
+    )).collect()
+}
+
+fn named_pixels(doc: &Document, pixels: &[(LayerId, Vec<u8>)]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    pixels.iter().map(|(id, px)| (doc.layer(*id).unwrap().name.clone(), px.clone())).collect()
+}
+
+fn check_public_blue_png(png: &[u8]) {
+    let (w, h, rgba) = crate::brush_files::thumbnail_pixels(png).unwrap();
+    assert!(w > 0 && h > 0);
+    assert!(rgba.chunks_exact(4).all(|px| px == [0, 0, 255, 255]),
+        "the real public thumbnail must contain only the public blue fallback");
+}
+
+fn black_top_of_mask(s: &CanvasSession, mask: u64) {
+    s.set_color(0.0, 0.0, 0.0);
+    s.select_shape(false, 0.0, 0.0, 32.0, 8.0, crate::SelectionJoin::Add);
+    assert!(s.fill_layer(mask));
+    s.select_none();
+}
+
+struct PackagePrivacyFolder(std::path::PathBuf);
+impl PackagePrivacyFolder {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("menrva-native-privacy-{}", crate::gallery::fresh_name()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+impl Drop for PackagePrivacyFolder {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+#[test]
+fn native_private_group_package_reopen_and_history_keep_filtered_and_editable_pictures() {
+    use crate::history_size_tests::{show, text};
+    let gpu = Gpu::headless().expect("actual native GPU required");
+    let folder = PackagePrivacyFolder::new();
+    let s = new_canvas(&gpu, 32, 32);
+    let public = picture(&s, [0, 0, 255, 255], false);
+    let a = s.insert_image(ThumbnailImage { width: 32, height: 32,
+        rgba: (0..32 * 32).flat_map(|i| [160 + (i % 32) as u8, (i / 32) as u8, 0, 255]).collect(),
+    }, false).unwrap();
+    let b = s.insert_image(ThumbnailImage { width: 32, height: 32,
+        rgba: (0..32 * 32).flat_map(|i| [0, 230 + (i % 16) as u8, (i / 32) as u8, 255]).collect(),
+    }, false).unwrap();
+    let outer = s.combine_down(b).unwrap();
+    let inner = s.combine_down(b).unwrap();
+    assert_ne!(outer, inner);
+    let mask = s.add_mask(b).unwrap();
+    black_top_of_mask(&s, mask);
+    for (id, name) in [(public, "Public fallback"), (a, "Editable first"), (b, "Editable second"),
+        (outer, "Private outer"), (inner, "Ordinary inner")] {
+        assert!(s.rename_layer(id, name.into()));
+    }
+    assert!(s.set_group_collapsed(outer, true));
+    // These are valid retained/legacy explicit markers, not a blanket conversion of
+    // every descendant to private. The unused public child markers remain false.
+    {
+        let mut st = s.shared.lock();
+        assert!(st.doc.set_private(LayerId(outer), true));
+        assert!(st.doc.set_private(LayerId(mask), true));
+    }
+    let baseline = snapshot(&s);
+    let shape = named_shape(&baseline.doc);
+    let pixels = named_pixels(&baseline.doc, &baseline.pixels);
+    let mask_pixels = &pixels["Layer Mask"];
+    assert!(mask_pixels.chunks_exact(4).any(|p| p == [0, 0, 0, 255]));
+    assert!(mask_pixels.chunks_exact(4).any(|p| p == [255, 255, 255, 255]));
+    let hidden = s.time_lapse_frame(32).unwrap();
+    let visible = s.canvas_thumbnail(32).unwrap();
+    assert_eq!(middle(&hidden), [0, 0, 255, 255]);
+    assert_ne!(visible.rgba, hidden.rgba);
+    assert!(!marker(&s, a) && !marker(&s, b) && !marker(&s, inner));
+
+    let package = folder.0.join("editable.procreate");
+    s.export_package(text(&package), 71, None).unwrap();
+    let bytes = std::fs::read(&package).unwrap();
+    let zip = menrva_engine::zip::ZipReader::new(&bytes).unwrap();
+    check_public_blue_png(&zip.read("QuickLook/Thumbnail.png").unwrap());
+    let raw = menrva_engine::native::read(&bytes).unwrap();
+    assert_eq!(named_shape(&raw.document), shape);
+    assert_eq!(named_pixels(&raw.document, &raw.pixels), pixels);
+    drop(raw);
+    drop(zip);
+    drop(bytes);
+
+    let imported = CanvasSession::open_package(text(&package)).unwrap();
+    show(&imported, &gpu);
+    assert!(imported.undo().is_none(), "the editable interchange package deliberately has no local undo history");
+    let check = |session: &CanvasSession| {
+        let actual = snapshot(session);
+        assert_eq!(named_shape(&actual.doc), shape);
+        assert_eq!(named_pixels(&actual.doc, &actual.pixels), pixels);
+        assert_eq!(session.time_lapse_frame(32).unwrap(), hidden);
+    };
+    check(&imported);
+    assert_eq!(imported.canvas_thumbnail(32).unwrap(), visible);
+    let leaf = imported.layers().iter().find(|l| l.name == "Editable second").unwrap().id;
+    assert!(imported.set_layer_visible(leaf, false));
+    check(&imported);
+    let editor_without_leaf = imported.canvas_thumbnail(32).unwrap();
+    assert_ne!(editor_without_leaf, visible, "ordinary child visibility must still be editable");
+
+    // Local Gallery save/reopen *does* preserve new local undo/redo. Hide then restore
+    // the raw child without ever exposing the marked group's pixels in public output.
+    let kept = folder.0.join("gallery");
+    imported.save(text(&kept)).unwrap();
+    check_public_blue_png(&std::fs::read(kept.join("thumbnail.png")).unwrap());
+    drop(imported);
+    let restored = opened(&kept, &gpu);
+    check(&restored);
+    assert_eq!(restored.canvas_thumbnail(32).unwrap(), editor_without_leaf);
+    assert!(restored.undo().is_some(), "new local visibility history survives the actual save");
+    check(&restored);
+    assert_eq!(restored.canvas_thumbnail(32).unwrap(), visible);
+    assert!(restored.redo().is_some());
+    check(&restored);
+    assert_eq!(restored.canvas_thumbnail(32).unwrap(), editor_without_leaf);
+    restored.save(text(&kept)).unwrap();
+    check_public_blue_png(&std::fs::read(kept.join("thumbnail.png")).unwrap());
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
+fn native_private_mask_on_public_paint_keeps_distinct_filtered_and_raw_mask_semantics() {
+    use crate::history_size_tests::{show, text};
+    let gpu = Gpu::headless().expect("actual native GPU required");
+    let folder = PackagePrivacyFolder::new();
+    let s = new_canvas(&gpu, 32, 32);
+    let base = picture(&s, [0, 0, 255, 255], false);
+    let owner = picture(&s, [255, 0, 0, 255], false);
+    assert!(s.rename_layer(base, "Public base".into()));
+    assert!(s.rename_layer(owner, "Public paint".into()));
+    let mask = s.add_mask(owner).unwrap();
+    black_top_of_mask(&s, mask);
+    assert!(s.shared.lock().doc.set_private(LayerId(mask), true));
+    let raw = snapshot(&s);
+    let shape = named_shape(&raw.doc);
+    let pixels = named_pixels(&raw.doc, &raw.pixels);
+    let editor = s.canvas_thumbnail(32).unwrap();
+    let public = s.time_lapse_frame(32).unwrap();
+    let at = ((4 * 32 + 16) * 4) as usize;
+    assert_eq!(&editor.rgba[at..at + 4], &[0, 0, 255, 255]);
+    assert_eq!(&public.rgba[at..at + 4], &[255, 0, 0, 255], "public preview omits the mask's effect");
+    let path = folder.0.join("mask.procreate");
+    s.export_package(text(&path), 73, None).unwrap();
+    let imported = CanvasSession::open_package(text(&path)).unwrap();
+    show(&imported, &gpu);
+    let raw = snapshot(&imported);
+    assert_eq!(named_shape(&raw.doc), shape);
+    assert_eq!(named_pixels(&raw.doc, &raw.pixels), pixels);
+    assert_eq!(imported.time_lapse_frame(32).unwrap(), public);
+    assert_eq!(imported.canvas_thumbnail(32).unwrap(), editor);
+    let owner = imported.layers().iter().find(|l| l.name == "Public paint").unwrap().id;
+    assert!(!marker(&imported, owner));
+    assert!(!imported.merge_mask(owner), "native round trip cannot bypass the mixed-private destructive guard");
+    assert_eq!(gpu.errors(), 0);
+}
