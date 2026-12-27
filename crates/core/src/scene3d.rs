@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use menrva_engine::document::{Document, LayerId, LayerKind};
+use menrva_engine::document::{Document, LayerId, LayerKind, LayerPanelChoices};
 use menrva_engine::geom::{IRect, Vec2};
 use menrva_engine::input::Sample;
 use menrva_engine::mesh::{MAX_TRIANGLES, Mesh, MeshError, PartImages, SurfaceHit, read_obj};
@@ -2957,6 +2957,13 @@ impl State {
     /// Paints on `channel` of the current part from now on: its document and canvas become the
     /// session's, with the layers of the document painted on until now.
     pub(crate) fn choose_channel(&mut self, channel: usize) {
+        self.choose_channel_with_panel_choices(channel, None);
+    }
+
+    /// The same actual channel switch, optionally carrying the layer panel's exact saved owners
+    /// for a temporary save snapshot. Ordinary interactive channel changes retain their existing
+    /// Paint fallback/selection rules.
+    fn choose_channel_with_panel_choices(&mut self, channel: usize, choices: Option<&LayerPanelChoices>) {
         if channel > 2 || self.scene.as_ref().is_none_or(|s| s.channel == channel) {
             return;
         }
@@ -2988,7 +2995,18 @@ impl State {
             .slot(part, channel)
             .and_then(Option::take)
             .unwrap_or_else(|| TextureSet::filled(side, &structure, opaque([value; 3])));
+        let previous_solo = new.doc.solo;
         follow_layers(&mut new, &structure);
+        if let Some(choices) = choices {
+            new.doc.restore_layer_panel_choices(choices);
+            // Layer bytes have not changed, but a different solo owner needs a fresh composite
+            // even when the waiting channel's layer structure did not change.
+            if previous_solo != new.doc.solo
+                && let Some(canvas) = new.canvas.as_mut()
+            {
+                canvas.invalidate();
+            }
+        }
         self.pending_pixels = new.take_pending();
         self.doc = new.doc;
         self.canvas = new.canvas;
@@ -3299,12 +3317,18 @@ impl State {
     }
 
     /// Runs `f` with the colour of the current part as the session's document (as saves need),
-    /// the channel painted on put back after.
+    /// the channel painted on and its valid layer-panel owners put back after. Both temporary
+    /// switches carry the original choices: the snapshot can return an error or no snapshot,
+    /// and neither is an interactive channel change.
     pub(crate) fn with_colour<T>(&mut self, f: impl FnOnce(&mut State) -> T) -> T {
         let channel = self.scene.as_ref().map_or(0, |s| s.channel);
-        self.choose_channel(0);
+        if channel == 0 {
+            return f(self);
+        }
+        let choices = self.doc.layer_panel_choices();
+        self.choose_channel_with_panel_choices(0, Some(&choices));
         let out = f(self);
-        self.choose_channel(channel);
+        self.choose_channel_with_panel_choices(channel, Some(&choices));
         out
     }
 
@@ -6279,6 +6303,212 @@ f 1/1 2/2",
         again.choose_texture_set(1);
         assert!(base(&again) == side, "and the other");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save temporarily switches a material channel to Color, but is not an interactive
+    /// layer-panel choice. Verify the real document, raw texture layers, history and saved
+    /// owner IDs on both save paths, including a genuinely open-to-read session's refusal.
+    #[test]
+    fn actual_model_save_and_autosave_keep_material_layer_panel_owners() {
+        use menrva_engine::document::{Document, Layer, LayerId, LayerKind, LayerPanelChoices};
+        use menrva_gpu::Canvas;
+        use std::path::{Path, PathBuf};
+        type Raw = Vec<(LayerId, Vec<u8>)>;
+        type History = (u64, u64, (usize, usize), Option<u64>, Option<u64>);
+        fn read(c: &mut Canvas, doc: &mut Document, gpu: &Gpu) -> (Raw, History) {
+            c.render_finished(gpu, doc);
+            let raw = doc.pixel_layer_ids().map(|id| (id, c.read_layer(gpu, id).unwrap())).collect();
+            (raw, (c.steps_made(), c.strokes_ended(), c.steps_ahead(), c.undo_step(), c.redo_step()))
+        }
+        #[derive(PartialEq)]
+        struct Snapshot {
+            channel: usize,
+            tile: bool,
+            choices: LayerPanelChoices,
+            layers: Vec<Layer>,
+            all: Vec<(Raw, History)>,
+            composite: Vec<u8>,
+            revision: u64,
+            edits: u64,
+        }
+        fn snapshot(s: &CanvasSession) -> Snapshot {
+            let mut locked = s.shared.lock();
+            let st = &mut *locked;
+            let gpu = st.gpu.as_ref().unwrap().clone();
+            let scene = st.scene.as_ref().unwrap();
+            let (channel, part, tile) = (scene.channel, scene.current, scene.tile_chosen);
+            let canvas = st.canvas.as_mut().unwrap();
+            let mut active = Some(read(canvas, &mut st.doc, &gpu));
+            let composite = canvas.read_composite(&gpu).unwrap();
+            let mut all = Vec::new();
+            for i in 0..3 {
+                if i == channel {
+                    all.push(active.take().unwrap());
+                } else {
+                    let set = st.scene.as_mut().unwrap().slot(part, i).unwrap().as_mut().unwrap();
+                    let c = set.canvas.as_mut().expect("real canvas for every model material channel");
+                    all.push(read(c, &mut set.doc, &gpu));
+                }
+            }
+            assert_eq!(gpu.errors(), 0);
+            Snapshot {
+                channel,
+                tile,
+                choices: st.doc.layer_panel_choices(),
+                layers: st.doc.layers().to_vec(),
+                all,
+                composite,
+                revision: st.revision,
+                edits: st.edits(),
+            }
+        }
+        fn persisted(dir: &Path, channel: usize, current: u64, solo: u64) {
+            let bytes = std::fs::read(dir.join("artwork.json")).unwrap();
+            let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let color = &file["document"];
+            let material = &file["model"]["channels"][0][channel - 1];
+            for d in [color, material] {
+                assert_eq!(d["current"].as_u64(), Some(current), "exact document current group/mask");
+                assert_eq!(d["solo"].as_u64(), Some(solo), "exact saved solo owner");
+                assert!(d.get("picked").is_none(), "picked is deliberately session-only, no format change");
+            }
+        }
+        fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+            fn visit(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let p = entry.unwrap().path();
+                    if p.is_dir() {
+                        visit(root, &p, out);
+                    } else {
+                        out.push((p.strip_prefix(root).unwrap().to_path_buf(), std::fs::read(p).unwrap()));
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            visit(dir, dir, &mut out);
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        }
+        let s =
+            CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Panel owners".into(), 64).unwrap();
+        if !shown(&s) {
+            return eprintln!("SKIPPED MODEL SAVE PANEL OWNERS NATIVE");
+        }
+        frame(&s, 200);
+        let base = s.shared.lock().doc.current().0;
+        let a = s.add_layer();
+        let b = s.add_layer();
+        assert!(a != 0 && b != 0 && a != b);
+        assert!(s.select_layer(a));
+        dab(&s);
+        assert!(s.pick_layer(b));
+        let group = s.group_picked();
+        assert_ne!(group, 0);
+        let mask = s.add_mask(a).unwrap();
+        // Construct genuine grids/layer history in both material channels.
+        // All channel structures are synchronized before taking a comparison.
+        for channel in [1, 2] {
+            s.set_model_channel(channel);
+            assert!(s.select_layer(a));
+            dab(&s);
+        }
+        s.choose_channel_tile(1);
+        let choose = |s: &CanvasSession, current, solo| {
+            assert!(s.select_layer(current));
+            // Deliberately pick the upper child before the lower base.
+            assert!(s.pick_layer(b));
+            assert!(s.pick_layer(base));
+            assert!(s.set_solo(Some(solo)));
+            frame(s, 200);
+            let st = s.shared.lock();
+            assert_eq!(st.doc.current(), LayerId(current));
+            assert_eq!(st.doc.picked(), [LayerId(base), LayerId(b)]);
+            assert_eq!(st.doc.solo, Some(LayerId(solo)));
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-save-panel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        choose(&s, group, mask);
+        let before = snapshot(&s);
+        assert_eq!((before.channel, before.tile), (1, true));
+        assert!(before.all[0].0.iter().any(|(id, p)| id.0 == a && p.iter().any(|&v| v != 0)));
+        assert!(before.all[1].0.iter().any(|(id, p)| id.0 == a && p.iter().any(|&v| v != 0)));
+        assert!(before.all[2].0.iter().any(|(id, p)| id.0 == a && p.iter().any(|&v| v != 0)));
+        // The real temporary channel owner must see the picks too (they are not
+        // serialized), and a no-snapshot result must restore the original channel.
+        {
+            let mut st = s.shared.lock();
+            let none = st.with_colour(|color| {
+                assert_eq!(color.scene.as_ref().unwrap().channel, 0);
+                assert_eq!(color.doc.layer_panel_choices(), before.choices);
+                None::<()>
+            });
+            assert!(none.is_none());
+        }
+        assert!(snapshot(&s) == before, "no-snapshot path changed owner, raw bytes, composite, or history");
+        s.save(path.clone()).unwrap();
+        assert!(snapshot(&s) == before, "explicit save changed owner, raw bytes, composite, or history");
+        assert_eq!(s.cursor_radius(), None);
+        persisted(&dir, 1, group, mask);
+
+        // The real interactive switch still behaves as it did: chooses a Paint layer
+        // instead of the former group, and resets the picks/solo.
+        s.set_model_channel(2);
+        {
+            let st = s.shared.lock();
+            assert_eq!(st.scene.as_ref().unwrap().channel, 2);
+            assert_eq!(st.doc.layer(st.doc.current()).unwrap().kind, LayerKind::Paint);
+            assert!(st.doc.picked().is_empty() && st.doc.solo.is_none());
+        }
+        choose(&s, mask, group);
+        let before = snapshot(&s);
+        assert!(s.save_if_idle(path.clone()).unwrap());
+        assert!(snapshot(&s) == before, "idle save changed owner, raw bytes, composite, or history");
+        assert_eq!(s.cursor_radius(), None);
+        persisted(&dir, 2, mask, group);
+        let on_disk = tree(&dir);
+
+        // An actual session opened only to read (not an injected return value).
+        // Its snapshot refuses before the model is saved, but still must restore
+        // the material channel and live owner choices.
+        let read_only = CanvasSession::open_to_read(path.clone()).unwrap();
+        {
+            let gpu = s.shared.lock().gpu.as_ref().unwrap().clone();
+            let mut st = read_only.shared.lock();
+            assert!(st.opened_to_read);
+            assert_eq!(st.doc.current(), LayerId(mask));
+            assert_eq!(st.doc.solo, Some(LayerId(group)));
+            assert!(st.doc.picked().is_empty());
+            st.window_size = (200, 200);
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        frame(&read_only, 200);
+        read_only.choose_channel_tile(1);
+        choose(&read_only, group, mask);
+        let before = snapshot(&read_only);
+        let reason = crate::tr("the artwork was opened only to be read");
+        let err = read_only.save(path.clone()).unwrap_err();
+        assert!(matches!(err, crate::MobileError::File { reason: ref r } if r.contains(reason)));
+        assert!(snapshot(&read_only) == before, "refused save changed live owner/bytes/history");
+        let err = read_only.save_if_idle(path).unwrap_err();
+        assert!(matches!(err, crate::MobileError::File { reason: ref r } if r.contains(reason)));
+        assert!(snapshot(&read_only) == before, "refused idle save changed live owner/bytes/history");
+        assert_eq!(read_only.cursor_radius(), None);
+        assert!(tree(&dir) == on_disk, "refused snapshots changed the saved artwork files");
+        eprintln!(
+            "ACTUAL MODEL SAVE PANEL OWNERS NATIVE: group/mask, picked/solo, channels, raw pixels, history, no-snapshot/save/idle and open-to-read refusal"
+        );
     }
 
     #[test]

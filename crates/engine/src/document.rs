@@ -768,6 +768,16 @@ pub enum Place {
     Onto(LayerId),
 }
 
+/// The layer panel's current, picked and solo owners. A temporary view of another channel can
+/// keep these exact choices without copying the document, selecting pixels, or recording edits.
+/// This is not a new saved field: picked layers are still session-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerPanelChoices {
+    current: LayerId,
+    picked: Vec<LayerId>,
+    solo: Option<LayerId>,
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Document {
     width: u32,
@@ -1220,6 +1230,22 @@ impl Document {
             self.current = id;
         }
         found
+    }
+
+    /// Captures the layer panel's choices, in their original stored order, without any pixels
+    /// or document metadata.
+    pub fn layer_panel_choices(&self) -> LayerPanelChoices {
+        LayerPanelChoices { current: self.current, picked: self.picked.clone(), solo: self.solo }
+    }
+
+    /// Restores panel ownership in this document (including a group or mask as current).
+    /// Absent IDs cannot become choices in the destination; its valid current remains the
+    /// fallback. Unlike the public bottom-first picked list, the stored order is retained,
+    /// including a valid current ID previously picked (which the panel itself hides).
+    pub fn restore_layer_panel_choices(&mut self, choices: &LayerPanelChoices) {
+        self.set_current(choices.current);
+        self.picked = choices.picked.iter().copied().filter(|id| self.layer(*id).is_some()).collect();
+        self.solo = choices.solo.filter(|id| self.layer(*id).is_some());
     }
 
     /// The layers picked besides the current one, bottom first.
@@ -3792,6 +3818,55 @@ mod tests {
         d.set_current(b);
         assert_eq!(d.picked(), [a, c]);
         assert!(d.clear_picks() && !d.clear_picks());
+    }
+
+    #[test]
+    fn temporary_channel_panel_choices_keep_valid_group_mask_picks_and_solo() {
+        let mut source = Document::new(32, 32);
+        let base = source.current();
+        let a = source.add_layer();
+        let b = source.add_layer();
+        assert!(source.set_current(a) && source.toggle_pick(b));
+        let group = source.group_chosen().unwrap();
+        let mask = source.add_mask(a).unwrap();
+        assert_eq!(source.group_of(mask), Some(group));
+        for (current, solo) in [(group, mask), (mask, group)] {
+            source.clear_picks();
+            assert!(source.set_current(current));
+            // Deliberately opposite to bottom-first panel display order.
+            assert!(source.toggle_pick(b) && source.toggle_pick(base));
+            source.solo = Some(solo);
+            let choices = source.layer_panel_choices();
+            assert_eq!(choices.picked, [b, base]);
+            let mut another = Document::from_layers(32, 32, source.layers().to_vec(), current);
+            // The regular constructor still chooses its Paint fallback, not a group or mask.
+            assert_ne!(another.current(), current);
+            assert_eq!(another.layer(another.current()).unwrap().kind, LayerKind::Paint);
+            assert!(another.picked().is_empty() && another.solo.is_none());
+            another.restore_layer_panel_choices(&choices);
+            assert_eq!(another.layer_panel_choices(), choices);
+            assert_eq!(another.layers(), source.layers());
+            assert_eq!(another.picked(), source.picked());
+        }
+        // A genuinely missing target owner never becomes the current, picked, or solo ID.
+        let mut destination = Document::new(32, 32);
+        let existing = destination.current();
+        let other = destination.add_layer();
+        let missing = LayerId(9_999);
+        let saved = LayerPanelChoices { current: missing, picked: vec![missing, existing], solo: Some(missing) };
+        destination.restore_layer_panel_choices(&saved);
+        assert_eq!(destination.current(), other);
+        assert_eq!(destination.picked(), [existing]);
+        assert_eq!(destination.solo, None);
+        // A current that was already picked is a valid stored owner, but not a second row
+        // in the panel. This is the pre-existing set_current behavior, not a duplicate.
+        assert!(!destination.toggle_pick(other));
+        assert!(destination.set_current(existing));
+        let stored = destination.layer_panel_choices();
+        let mut copy = Document::from_layers(32, 32, destination.layers().to_vec(), other);
+        copy.restore_layer_panel_choices(&stored);
+        assert_eq!(copy.layer_panel_choices(), stored);
+        assert!(copy.picked().is_empty());
     }
 
     #[test]
