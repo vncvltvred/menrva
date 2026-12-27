@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
       - name: Admit pinned release payload
         env:
@@ -38,7 +38,12 @@ jobs:
           GITHUB_REF_TYPE=tag GITHUB_EVENT_NAME=push GITHUB_REF_NAME="$TAG" bash packaging/release-name.sh "$receipt"
           version="$(sed -n 's/^version=//p' "$receipt")"
           test "$TAG" = "v$version"
-          test "$(git describe --tags --exact-match HEAD)" = "$TAG"
+          # Another tag may legitimately name the same commit. Verify the
+          # requested ref itself, peeling annotated tags to their commit.
+          checked="$(git rev-parse --verify --end-of-options 'HEAD^{commit}')"
+          tag_object="$(git show-ref --verify --hash -- "refs/tags/$TAG")"
+          tagged="$(git rev-parse --verify --end-of-options "$tag_object^{commit}")"
+          test "$checked" = "$tagged"
           mkdir -p input artifacts
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir input --pattern "menrva-$version-linux-$ARCH.tar.gz" --pattern SHA256SUMS.txt
           python3 -B packaging/linux/snap/prepare.py --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --out recipe

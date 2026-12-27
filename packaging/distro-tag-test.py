@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Exercise actual distro admission run blocks with real temporary Git refs and stub gh."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+STEPS = {
+    "linux-arch": "Validate release and exact archive",
+    "linux-rpm": "Validate release identity and download exact payload",
+    "linux-flatpak": "Admit pinned release payload",
+    "linux-snap": "Admit pinned release payload",
+}
+
+
+def admission(name, step):
+    text = (ROOT / f".github/workflows/{name}.yml").read_text()
+    assert '          ref: refs/tags/${{ inputs.tag }}\n' in text
+    marker = f"      - name: {step}\n"
+    assert text.count(marker) == 1, name
+    start = text.index("        run: |\n", text.index(marker)) + len("        run: |\n")
+    lines = []
+    for line in text[start:].splitlines():
+        if not line.strip():
+            lines.append("")
+        elif line.startswith("          "):
+            lines.append(line[10:])
+        else:
+            break
+    assert any(line.startswith("gh release download ") for line in lines), name
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    blocks = {name: admission(name, step) for name, step in STEPS.items()}
+    host_arch = os.uname().machine
+    arch = "aarch64" if host_arch in ("aarch64", "arm64") else "x86_64"
+    with tempfile.TemporaryDirectory(prefix="menrva-distro-refs-") as temporary:
+        root = Path(temporary)
+        home = root / "home"; home.mkdir()
+        scratch = root / "tmp"; scratch.mkdir()
+        bin_dir = root / "bin"; bin_dir.mkdir()
+        marker = root / "download-arguments"
+        mock = bin_dir / "gh"
+        mock.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >"$MOCK_GH_MARKER"\nexit 97\n')
+        mock.chmod(0o755)
+        if host_arch != arch:
+            # The workflow models a Linux runner even when this offline test
+            # is invoked from a developer machine with another uname spelling.
+            uname = bin_dir / "uname"
+            uname.write_text(f'#!/bin/sh\n[ "$1" = -m ] || exit 96\nprintf "%s\\n" "{arch}"\n')
+            uname.chmod(0o755)
+        env = {
+            "HOME": str(home), "TMPDIR": str(scratch), "PATH": str(bin_dir) + os.pathsep + os.defpath,
+            "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+            "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+            "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+00:00",
+            "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+00:00",
+            "GIT_TERMINAL_PROMPT": "0", "MOCK_GH_MARKER": str(marker),
+            "GITHUB_REPOSITORY": "fixture/repo", "GITHUB_ENV": str(root / "workflow-env"),
+            "ARCH": arch,
+        }
+        def git(repo, *args):
+            return subprocess.check_output(["git", "-C", str(repo), *args], env=env, text=True).strip()
+        def init(repo, with_files=False):
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            if with_files:
+                for file in ("packaging/release-name.sh", "desktop/src/web_view/loader.rs"):
+                    p = repo / file; p.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(ROOT / file, p)
+
+        source = root / "source"
+        init(source, with_files=True)
+        git(source, "add", ".")
+        git(source, "commit", "-q", "-m", "first")
+        first = git(source, "rev-parse", "HEAD")
+        stable, annotated = "v1.2.3", "v1.2.3-beta"
+        git(source, "tag", stable)
+        git(source, "tag", "-a", annotated, "-m", "annotated alias")
+        # Concrete witness of the old exact-match bug: describe prefers an
+        # annotated alias even though the requested lightweight tag is valid.
+        assert git(source, "describe", "--tags", "--exact-match", "HEAD") == annotated
+        git(source, "commit", "-q", "--allow-empty", "-m", "other")
+        second = git(source, "rev-parse", "HEAD")
+        git(source, "branch", stable, second)  # same-named branch, different commit
+        git(source, "branch", "v3.0.0", second)  # no such tag
+        git(source, "branch", "refs/tags/v3.0.1", second)  # DWIM spelling, not a tag
+        blob = git(source, "rev-parse", "HEAD:desktop/src/web_view/loader.rs")
+        git(source, "tag", "v4.0.0", blob)  # ref exists but does not peel to commit
+
+        # Model checkout v4's explicit, shallow, tag-only refspec with an
+        # actual *local* fetch (no network or GitHub action invocation).
+        def shallow(tag):
+            checkout = root / ("shallow-" + tag)
+            init(checkout)
+            ref = "refs/tags/" + tag
+            git(checkout, "fetch", "-q", "--depth=1", "--no-tags", str(source), f"+{ref}:{ref}")
+            git(checkout, "checkout", "-q", "--detach", ref)
+            assert git(checkout, "rev-parse", "--is-shallow-repository") == "true"
+            assert git(checkout, "rev-parse", "--verify", "HEAD^{commit}") == first
+            return checkout
+        shallow_stable, shallow_annotated = shallow(stable), shallow(annotated)
+        unborn = root / "unborn"
+        init(unborn, with_files=True)
+
+        count = 0
+        def attempt(repo, tag, allowed):
+            nonlocal count
+            for name, block in blocks.items():
+                marker.unlink(missing_ok=True)
+                for folder in ("input", "artifacts"):
+                    assert not (repo / folder).exists()
+                result = subprocess.run(["bash", "-c", block], cwd=repo, env=dict(env, TAG=tag),
+                                        capture_output=True, text=True, timeout=15)
+                if allowed:
+                    # Our stub exits before any archive admission, container
+                    # creation, native build or publishing. Verify actual args.
+                    assert result.returncode == 97 and marker.is_file(), (name, tag, result.stderr)
+                    wanted_arch = "x86_64" if name == "linux-arch" else arch
+                    assert marker.read_text().splitlines() == [
+                        "release", "download", tag, "--repo", "fixture/repo", "--dir", "input",
+                        "--pattern", f"menrva-{tag[1:]}-linux-{wanted_arch}.tar.gz",
+                        "--pattern", "SHA256SUMS.txt",
+                    ]
+                    for folder in ("input", "artifacts"):
+                        shutil.rmtree(repo / folder)
+                else:
+                    assert result.returncode != 0 and not marker.exists(), (name, tag, result.stdout, result.stderr)
+                    assert not (repo / "input").exists() and not (repo / "artifacts").exists()
+                assert not Path(env["GITHUB_ENV"]).exists()
+                count += 1
+
+        git(source, "checkout", "-q", "--detach", "refs/tags/" + stable)
+        assert git(source, "rev-parse", "HEAD") == first
+        attempt(source, stable, True)
+        attempt(source, annotated, True)
+        attempt(shallow_stable, stable, True)
+        attempt(shallow_annotated, annotated, True)
+
+        git(source, "checkout", "-q", "--detach", second)
+        for tag in (stable, "v3.0.0", "v3.0.1", "v4.0.0", "v1.2"):
+            attempt(source, tag, False)
+        attempt(unborn, stable, False)
+        print(f"Explicit distro release refs: {count} actual admission-block cases; qualified local shallow fetch, aliases, branch conflicts and refusal controls passed (stub gh only).")
+
+
+if __name__ == "__main__":
+    main()

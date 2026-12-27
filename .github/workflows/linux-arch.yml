@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
       - name: Validate release and exact archive
         env:
@@ -28,7 +28,12 @@ jobs:
           GITHUB_REF_TYPE=tag GITHUB_EVENT_NAME=push GITHUB_REF_NAME="$TAG" bash packaging/release-name.sh "$receipt"
           version="$(sed -n 's/^version=//p' "$receipt")"
           test "$TAG" = "v$version"
-          test "$(git describe --tags --exact-match HEAD)" = "$TAG"
+          # Another tag may legitimately name the same commit. Verify the
+          # requested ref itself, peeling annotated tags to their commit.
+          checked="$(git rev-parse --verify --end-of-options 'HEAD^{commit}')"
+          tag_object="$(git show-ref --verify --hash -- "refs/tags/$TAG")"
+          tagged="$(git rev-parse --verify --end-of-options "$tag_object^{commit}")"
+          test "$checked" = "$tagged"
           grep -F '../lib/menrva' desktop/src/web_view/loader.rs >/dev/null
           mkdir -p input artifacts
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir input --pattern "menrva-$version-linux-x86_64.tar.gz" --pattern SHA256SUMS.txt

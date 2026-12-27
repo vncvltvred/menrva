@@ -124,5 +124,6 @@ GITHUB_SERVER_URL=https://example.com notes v1.0.0-nightly.20261205.1
 grep -qF "(https://example.com/owner/repo/compare/v1.0.0...v1.0.0-nightly.20261205.1)." "$out" ||
   { echo "FAIL notes on another server: $(cat "$out")"; failed=1; }
 
+if ! python3 -B "$HERE/distro-tag-test.py"; then failed=1; fi
 if [ "$failed" = 0 ]; then echo "release-name.sh: canonical tag versions/codes and dry-run defaults right, every bad tag refused; nightly-notes.sh: notes right"; fi
 exit "$failed"
