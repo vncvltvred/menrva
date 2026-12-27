@@ -226,7 +226,7 @@ struct CanvasInfoPage: View {
     @State private var signature: CanvasSignatureDraft
     private let info: ArtworkInfo
     private let owner: CanvasInfoOwner
-    private static let aboutWrites = DispatchQueue(label: "menrva.canvas-info.about", qos: .utility)
+    private static let aboutWrites = DispatchQueue(label: "menrva.canvas-info.about", qos: .utility) // i18n: literal (internal dispatch queue identifier)
 
     init(model: CanvasModel, screen: CGSize) {
         self.model = model
