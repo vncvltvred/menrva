@@ -91,6 +91,54 @@ def regular(path):
     return meta.st_size
 
 
+def verify_image_layout(image, arch):
+    """Non-executing Type 2 ELF/SquashFS envelope check, not member decoding."""
+    length = regular(image)
+    with image.open("rb") as stream:
+        head = stream.read(64)
+        require(arch in ARCHES and len(head) == 64
+                and head[:7] == b"\x7fELF\x02\x01\x01" and head[8:11] == b"AI\x02"
+                and struct.unpack_from("<HHI", head, 16)
+                in ((2, ARCHES[arch], 1), (3, ARCHES[arch], 1)),
+                "output is not a native little-endian 64-bit Type 2 AppImage of the expected architecture")
+        phoff, shoff = struct.unpack_from("<QQ", head, 32)
+        ehsize, phentsize, phnum, shentsize, shnum = struct.unpack_from("<5H", head, 52)
+        table_end = shoff + shentsize * shnum
+        require(ehsize == 64 and shoff >= ehsize and shentsize == 64 and shnum > 0
+                and table_end <= length, "invalid AppImage ELF section table")
+        stream.seek(table_end - shentsize)
+        last = stream.read(shentsize)
+        require(len(last) == shentsize, "truncated AppImage ELF section table")
+        section_offset, section_size = struct.unpack_from("<QQ", last, 24)
+        # Type 2 runtime read_elf64() locates the filesystem at the greater
+        # of the end of its section table and end of its last ELF section.
+        offset = max(table_end, section_offset + section_size)
+        require(phoff >= ehsize and phentsize == 56 and phnum > 0
+                and phoff + phentsize * phnum <= offset
+                and offset <= length - 96, "missing or truncated AppImage filesystem extent")
+        stream.seek(offset)
+        superblock = stream.read(96)
+        require(len(superblock) == 96 and superblock[:4] == b"hsqs"
+                and struct.unpack_from("<HH", superblock, 28) == (4, 0),
+                "AppImage has no SquashFS 4.0 superblock at the runtime offset")
+        inodes = struct.unpack_from("<I", superblock, 4)[0]
+        block_size = struct.unpack_from("<I", superblock, 12)[0]
+        block_log = struct.unpack_from("<H", superblock, 22)[0]
+        ids = struct.unpack_from("<H", superblock, 26)[0]
+        used = struct.unpack_from("<Q", superblock, 40)[0]
+        id_table = struct.unpack_from("<Q", superblock, 48)[0]
+        inode_table, directory_table = struct.unpack_from("<QQ", superblock, 64)
+        # mksquashfs may pad the image, so enforce the declared filesystem
+        # extent within the file rather than assuming it reaches exact EOF.
+        require(96 < used <= length - offset,
+                "AppImage SquashFS filesystem extent exceeds output or is empty")
+        require(inodes > 0 and ids > 0 and 12 <= block_log <= 20
+                and block_size == 1 << block_log
+                and all(96 <= table < used for table in (id_table, inode_table, directory_table)),
+                "invalid AppImage SquashFS superblock geometry")
+    return length
+
+
 def read_digest(path):
     # zsync 0.6's SHA-1 is the whole-file consistency field, not authentication.
     # The release's separate SHA256SUMS.txt continues to be generated as before.
@@ -158,12 +206,8 @@ def verify(dist, version, arch, environment):
     expected = locator(version, arch, environment)
     image = dist / artifact(version, arch)
     sidecar = image.with_name(image.name + ".zsync")
-    length = regular(image)
-    with image.open("rb") as stream:
-        head = stream.read(20)
-    require(len(head) == 20 and head[:6] == b"\x7fELF\x02\x01" and head[8:11] == b"AI\x02"
-            and struct.unpack_from("<H", head, 18)[0] == ARCHES[arch],
-            "output is not a native little-endian 64-bit Type 2 AppImage of the expected architecture")
+    length = verify_image_layout(image, arch)
+    print(f"Verified {image.name}: {arch} Type 2 ELF and bounded SquashFS extent")
     # Never allow the calling shell to substitute another image or launch the
     # payload through a pre-existing extraction/run override. This command
     # is handled by the embedded runtime before mounting/executing AppRun.
@@ -183,7 +227,89 @@ def verify(dist, version, arch, environment):
         print("Verified no embedded updater locator or .zsync for this build")
 
 
+
+def image_layout_test():
+    from unittest.mock import patch
+
+    def fixture(arch, section_after_table, padding):
+        # Synthetic structural carrier only; it is not a mountable SquashFS
+        # or executable ELF. Both runtime-offset branches are independent.
+        offset = 320 if section_after_table else 256
+        raw = bytearray(offset + 256 + padding)
+        raw[:16] = b"\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00"
+        struct.pack_into("<HHI", raw, 16, 2, 62 if arch == "x86_64" else 183, 1)
+        struct.pack_into("<QQ", raw, 32, 64, 128)
+        struct.pack_into("<6H", raw, 52, 64, 56, 1, 64, 2, 0)
+        struct.pack_into("<QQ", raw, 192 + 24, 288 if section_after_table else 96, 32)
+        struct.pack_into("<5I6H8Q", raw, offset,
+                         0x73717368, 3, 0, 131072, 0, 1, 17, 0, 1, 4, 0,
+                         0, 256, 224, (1 << 64) - 1, 96, 160, 192, (1 << 64) - 1)
+        return bytes(raw), offset
+
+    def change(raw, format, offset, value):
+        result = bytearray(raw)
+        struct.pack_into(format, result, offset, value)
+        return bytes(result)
+
+    with tempfile.TemporaryDirectory(prefix="menrva-appimage-layout-") as temp:
+        dist = Path(temp)
+        cases = 0
+        for arch in ARCHES:
+            image = dist / artifact("1.2.3", arch)
+            for later in (False, True):
+                for padding in (0, 32):
+                    raw, _ = fixture(arch, later, padding)
+                    image.write_bytes(raw)
+                    assert verify_image_layout(image, arch) == len(raw)
+                    cases += 1
+            raw, offset = fixture(arch, False, 0)
+            image.write_bytes(raw)
+            # The actual native verifier must still consume its metadata
+            # command after a structurally valid file, but not execute a
+            # malformed carrier. The runtime call alone is mocked here.
+            response = subprocess.CompletedProcess([], 0, stdout=b"\n")
+            with patch.object(subprocess, "run", return_value=response) as runtime:
+                verify(dist, "1.2.3", arch, {})
+                runtime.assert_called_once()
+                assert runtime.call_args.args[0] == [str(image.resolve()), "--appimage-updateinformation"]
+            cases += 1
+            negatives = (
+                (raw[:20], "native little-endian"),
+                (change(raw, "<H", 18, 183 if arch == "x86_64" else 62), "architecture"),
+                (change(raw, "3s", 8, b"AI\x01"), "Type 2"),
+                (change(raw, "B", 5, 2), "little-endian"),
+                (change(raw, "<H", 16, 1), "native little-endian"),
+                (change(raw, "<Q", 40, len(raw)), "section table"),
+                (change(raw, "<H", 58, 32), "section table"),
+                (change(raw, "<H", 60, 0), "section table"),
+                (change(raw, "<H", 56, 0), "filesystem extent"),
+                (change(raw, "<Q", 192 + 32, len(raw)), "filesystem extent"),
+                (raw[:offset + 95], "filesystem extent"),
+                (change(raw, "4s", offset, b"abcd"), "SquashFS 4.0"),
+                (change(raw, "<H", offset + 28, 3), "SquashFS 4.0"),
+                (change(raw, "<Q", offset + 40, 96), "SquashFS filesystem extent"),
+                (raw[:-1], "SquashFS filesystem extent"),
+                (change(raw, "<H", offset + 22, 16), "superblock geometry"),
+                (change(raw, "<I", offset + 4, 0), "superblock geometry"),
+                (change(raw, "<Q", offset + 64, 256), "superblock geometry"),
+            )
+            for broken, reason in negatives:
+                image.write_bytes(broken)
+                with patch.object(subprocess, "run") as runtime:
+                    try:
+                        verify(dist, "1.2.3", arch, {})
+                    except ValueError as error:
+                        assert reason in str(error), error
+                    else:
+                        raise AssertionError("invalid AppImage layout accepted")
+                    runtime.assert_not_called()
+                cases += 1
+    print(f"AppImage layout: {cases} synthetic file/native-verifier input cases "
+          "(no application or filesystem executed).")
+
+
 def self_test():
+    image_layout_test()
     environment = {"GITHUB_ACTIONS": "true", PUBLIC: "true", "GITHUB_EVENT_NAME": "push",
                    "GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v1.2.3",
                    "GITHUB_REF": "refs/tags/v1.2.3", "GITHUB_SERVER_URL": "https://github.com",

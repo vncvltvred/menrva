@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Stage the exact release asset inventory from separately downloaded producers.
 
-This is a custody/name/type and AppImage companion consistency check, not
-package signing or native verification. Those remain with the existing
-packaging steps. No artifact is executed here.
+This is a custody/name/type, AppImage envelope and companion consistency
+check, not package signing or native payload verification. Those remain
+with the existing packaging steps. No artifact is executed here.
 """
 import hashlib
 import os
@@ -12,6 +12,7 @@ import re
 import runpy
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 
@@ -103,9 +104,22 @@ def plan(root, expected):
 def stage(root, dist, expected, appimage):
     require(not os.path.lexists(dist), "release staging directory already exists")
     files, found = plan(root, expected)
-    # The Linux producer verified this pair before upload; independently
-    # repeat the non-executing companion check on the actual downloaded bytes.
-    # Name/type/inventory admission is necessary but does not bind the pair.
+    # Check the actual downloaded Type 2 envelope for every AppImage,
+    # including private and nightly builds without a zsync companion. The
+    # native producer's metadata command does not prove the filesystem
+    # extent, and two consistently renamed files need not have the right
+    # architecture. No downloaded image is executed.
+    lengths = {}
+    for name, image in sorted(files.items()):
+        if not name.endswith(".AppImage"):
+            continue
+        arch = name.removesuffix(".AppImage").rsplit("-", 1)[1]
+        try:
+            lengths[name] = appimage["verify_image_layout"](image, arch)
+        except (OSError, ValueError) as error:
+            raise ValueError(f"{name}: {error}") from error
+        print(f"Verified {name}: {arch} Type 2 ELF and bounded SquashFS extent")
+    # Independently repeat the companion check on the downloaded pair.
     for name, sidecar in sorted(files.items()):
         if not name.endswith(".AppImage.zsync"):
             continue
@@ -113,7 +127,7 @@ def stage(root, dist, expected, appimage):
         require(image is not None and image.parent == sidecar.parent,
                 f"{name}: missing same-producer AppImage")
         try:
-            appimage["verify_companion"](sidecar, image, appimage["regular"](image))
+            appimage["verify_companion"](sidecar, image, lengths[image.name])
         except (OSError, ValueError) as error:
             raise ValueError(f"{name}: {error}") from error
     # No merged output before every bundle passes. Move exact bytes instead
@@ -131,18 +145,30 @@ def self_test(appimage):
     stable = "0.0.10-beta"
     nightly = stable + "-nightly.20261225.1"
     mini = "0.0.1-alpha"
-    # Independently constructed plain-file legacy zsync controls (not actual
-    # executable AppImages). Two exact 2048-byte blocks per architecture.
-    # These full-width rolling A/B checksums and MD4 digests are frozen
-    # reference values for the blocks below, not computed by the verifier.
-    blocks = {
-        "x86_64": (bytes(range(256)) * 8, b"x" * 2048),
-        "aarch64": (bytes(reversed(range(256))) * 8, b"y" * 2048),
-    }
+    # Synthetic ELF/SquashFS envelope and legacy zsync controls, not
+    # executable or mountable files. Two exact 2048-byte blocks per arch.
+    # Freeze independently computed full-width rolling A/B and MD4 values.
+    def carrier(arch):
+        data = bytearray((bytes(range(256)) if arch == "x86_64"
+                          else bytes(reversed(range(256)))) * 8
+                         + (b"x" if arch == "x86_64" else b"y") * 2048)
+        data[:256] = b"\0" * 256
+        data[:16] = b"\x7fELF\x02\x01\x01\x00AI\x02\x00\x00\x00\x00\x00"
+        struct.pack_into("<HHI", data, 16, 2 if arch == "x86_64" else 3,
+                         62 if arch == "x86_64" else 183, 1)
+        struct.pack_into("<QQ", data, 32, 64, 128)
+        struct.pack_into("<6H", data, 52, 64, 56, 1, 64, 2, 0)
+        struct.pack_into("<QQ", data, 216, 160, 16)
+        struct.pack_into("<5I6H8Q", data, 256,
+                         0x73717368, 8, 0, 131072, 0, 1, 17, 0, 1, 4, 0,
+                         0, 3584, 3500, (1 << 64) - 1, 3100, 3300, 3400, (1 << 64) - 1)
+        return bytes(data[:2048]), bytes(data[2048:])
+
+    blocks = {arch: carrier(arch) for arch in LINUX_ARCHES}
     tables = {
-        "x86_64": bytes.fromhex("fc0054008e2a58bff2f5262379d292361b23e381"
+        "x86_64": bytes.fromhex("83066a1b823c817580c653ccc455d82ee8f6c0d5"
                                 "c000e000f3b20ba5cf00653e13fcf03f85bd0224"),
-        "aarch64": bytes.fromhex("fc00a800d0318a4e63596daea45e2c13f65c181f"
+        "aarch64": bytes.fromhex("4780bd19cb64d3ed6e05f3e6f40b6bb03869819e"
                                  "c800e400883abf559f782baddd07ca92a9f45f6f"),
     }
 
@@ -318,6 +344,40 @@ def self_test(appimage):
             else:
                 raise AssertionError("accepted " + label)
 
+        # The old release gate admitted arbitrary nonempty private images,
+        # and even a correctly recomputed companion for a swapped whole
+        # architecture pair. The structural check runs before any move.
+        def wrong_pair(root):
+            data = b"".join(blocks["aarch64"])
+            (root / lin / image_name).write_bytes(data)
+            (root / lin / side).write_bytes(control(image_name, data, "aarch64"))
+
+        layout_mismatch = (
+            ("swapped whole matching pair", True, True, wrong_pair, "architecture"),
+            ("private wrong architecture", False, False,
+             lambda r: (r / lin / image_name).write_bytes(b"".join(blocks["aarch64"])), "architecture"),
+            ("private non-image bytes", False, False,
+             lambda r: (r / lin / image_name).write_bytes(b"foreign"), "Type 2"),
+            ("private runtime only", False, False,
+             lambda r: (r / lin / image_name).write_bytes(b"".join(blocks["x86_64"])[:256]),
+             "filesystem extent"),
+            ("private truncated filesystem", False, False,
+             lambda r: (r / lin / image_name).write_bytes(b"".join(blocks["x86_64"])[:512]),
+             "SquashFS filesystem extent"),
+        )
+        for i, (label, public, optional, corrupt, reason) in enumerate(layout_mismatch):
+            root, dist = base / f"layout-bad-{i}", base / f"layout-dist-{i}"
+            fixture(root, stable, mini, public, optional)
+            corrupt(root)
+            before = snapshot(root)
+            try:
+                stage(root, dist, spec(stable, mini, public, optional), appimage)
+            except ValueError as error:
+                assert reason in str(error), (label, error)
+                assert not os.path.lexists(dist) and snapshot(root) == before, label
+            else:
+                raise AssertionError("accepted " + label)
+
         for i, (v, p, public, enabled, corrupt, reason) in enumerate((
             (nightly, mini + "-nightly.20261225.1", True, True,
              lambda r: (r / lin / f"menrva-{nightly}-linux-x86_64.AppImage.zsync").write_bytes(b"foreign"), "inventory mismatch"),
@@ -364,7 +424,9 @@ def self_test(appimage):
             assert {f.name: f.read_bytes() for f in dist.iterdir()} == {"keep": b"old"}
         else:
             raise AssertionError("accepted existing destination")
-    print("Release inventory: six valid and 36 refusal fixtures passed, including downloaded AppImage companion consistency (synthetic files only).")
+    print("Release inventory: six valid and 37 existing refusal fixtures plus "
+          f"{len(layout_mismatch)} AppImage envelope refusals passed "
+          "(synthetic files only).")
 
 
 def main():
