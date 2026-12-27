@@ -26,9 +26,10 @@
     <!-- an advertised shortcut to an .exe takes an icon whose id ends in .exe (ICE50) -->
     <Icon Id="ProCraftIcon.exe" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="ProCraftIcon.exe" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/bearcraft-studios/procraft" />
-    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/bearcraft-studios/procraft/releases" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/bearcraft-studios/procraft/issues" />
+    <!-- Links for this installed product, not the historical upstream project. -->
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vncvltvred/menrva" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/vncvltvred/menrva/releases" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/vncvltvred/menrva/issues" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="ProCraft" />

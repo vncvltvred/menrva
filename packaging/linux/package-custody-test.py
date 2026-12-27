@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import importlib.util
 import shutil
+import xml.etree.ElementTree as ET
 
 P = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("nfpm_config", P/"nfpm-config.py")
@@ -15,6 +16,17 @@ spec.loader.exec_module(config)
 
 def main():
     template = (P/"nfpm.yaml").read_text()
+    # nFPM writes homepage to the binary DEB control record; WiX writes these
+    # three product links to Windows' installed-program metadata. The legacy
+    # package/upgrade identity and upstream attribution are separate contracts.
+    repo = "https://github.com/vncvltvred/menrva"
+    assert [line for line in template.splitlines() if line.startswith("homepage:")] == [f"homepage: {repo}"]
+    wix = ET.parse(P.parent/"windows/procraft.wxs").getroot()
+    ns = {"w": "http://wixtoolset.org/schemas/v4/wxs"}
+    package = wix.find("w:Package", ns)
+    for key, value in {"ARPURLINFOABOUT": repo, "ARPURLUPDATEINFO": repo+"/releases",
+                       "ARPHELPLINK": repo+"/issues"}.items():
+        assert [p.get("Value") for p in package.findall(f'w:Property[@Id="{key}"]', ns)] == [value]
     for stage in ("/tmp/photo & ink", "/tmp/a|b", '/tmp/"quote" \\ slash', "/tmp/彩墨🎨"):
         output = config.render(template, stage)
         paths = [json.loads(x.split("src: ",1)[1]) for x in output.splitlines() if "- src: " in x]
@@ -60,6 +72,6 @@ def main():
         target=t/"foreign"; target.write_bytes(b"foreign bytes")
         receipt.unlink();receipt.symlink_to(target)
         assert run().returncode and receipt.is_symlink() and target.read_bytes()==b"foreign bytes"
-    print("Passed four path cases, three unsafe paths, seven invalid selections, and ten isolated Nix custody cases.")
+    print("Passed DEB/MSI product-link checks, four path cases, three unsafe paths, seven invalid selections, and ten isolated Nix custody cases.")
 
 if __name__=="__main__": main()
