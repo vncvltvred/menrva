@@ -122,12 +122,13 @@ def verify_image_layout(image, arch):
                 and struct.unpack_from("<HH", superblock, 28) == (4, 0),
                 "AppImage has no SquashFS 4.0 superblock at the runtime offset")
         inodes = struct.unpack_from("<I", superblock, 4)[0]
-        block_size = struct.unpack_from("<I", superblock, 12)[0]
+        block_size, fragments = struct.unpack_from("<II", superblock, 12)
         block_log = struct.unpack_from("<H", superblock, 22)[0]
         ids = struct.unpack_from("<H", superblock, 26)[0]
         used = struct.unpack_from("<Q", superblock, 40)[0]
-        id_table = struct.unpack_from("<Q", superblock, 48)[0]
-        inode_table, directory_table = struct.unpack_from("<QQ", superblock, 64)
+        id_table, xattr_id_table, inode_table, directory_table, fragment_table, lookup_table = (
+            struct.unpack_from("<6Q", superblock, 48)
+        )
         # mksquashfs may pad the image, so enforce the declared filesystem
         # extent within the file rather than assuming it reaches exact EOF.
         require(96 < used <= length - offset,
@@ -143,6 +144,34 @@ def verify_image_layout(image, arch):
         id_index_bytes = 8 * ((ids + 2047) // 2048)
         require(id_table + id_index_bytes <= used,
                 "AppImage SquashFS ID index table exceeds filesystem extent")
+
+        # The optional uncompressed index tables use the same 8192-byte
+        # metadata blocks and 64-bit offsets. Fragment entries are 16 bytes,
+        # export inode references are 8 bytes. Zero fragments consume no
+        # index; the absent export/xattr table sentinel is all ones.
+        absent = (1 << 64) - 1
+        if fragments:
+            fragment_index_bytes = 8 * ((fragments + 511) // 512)
+            require(96 <= fragment_table and fragment_table + fragment_index_bytes <= used,
+                    "AppImage SquashFS fragment index table exceeds filesystem extent")
+        if lookup_table != absent:
+            lookup_index_bytes = 8 * ((inodes + 1023) // 1024)
+            require(96 <= lookup_table and lookup_table + lookup_index_bytes <= used,
+                    "AppImage SquashFS export index table exceeds filesystem extent")
+        if xattr_id_table != absent:
+            # A distinct 16-byte header contains the xattr data offset and
+            # the number of 16-byte xattr IDs. Read only that bounded header.
+            require(96 <= xattr_id_table and xattr_id_table + 16 <= used,
+                    "AppImage SquashFS xattr ID header exceeds filesystem extent")
+            stream.seek(offset + xattr_id_table)
+            xattr_header = stream.read(16)
+            require(len(xattr_header) == 16, "truncated AppImage SquashFS xattr ID header")
+            xattr_table, xattr_ids = struct.unpack_from("<QI", xattr_header)
+            require(96 <= xattr_table < xattr_id_table and xattr_ids > 0,
+                    "invalid AppImage SquashFS xattr ID header")
+            xattr_index_bytes = 8 * ((xattr_ids + 511) // 512)
+            require(xattr_id_table + 16 + xattr_index_bytes <= used,
+                    "AppImage SquashFS xattr ID index table exceeds filesystem extent")
     return length
 
 
@@ -341,6 +370,77 @@ def image_layout_test():
                     else:
                         raise AssertionError("overrunning SquashFS ID index accepted")
                     runtime.assert_not_called()
+                cases += 1
+
+            def refuse_optional(broken, reason):
+                image.write_bytes(broken)
+                with patch.object(subprocess, "run") as runtime:
+                    try:
+                        verify(dist, "1.2.3", arch, {})
+                    except ValueError as error:
+                        assert reason in str(error), error
+                    else:
+                        raise AssertionError("invalid optional SquashFS index accepted")
+                    runtime.assert_not_called()
+
+            # These table-size controls are independent of the filesystem
+            # data block size and ID count. Only table envelopes are tested,
+            # not the pointed-to compressed metadata.
+            padded, offset = fixture(arch, True, 512)
+            used = 512
+            padded = change(padded, "<Q", offset + 40, used)
+            absent = (1 << 64) - 1
+            image.write_bytes(change(padded, "<Q", offset + 80, absent))
+            assert verify_image_layout(image, arch) == len(padded)  # no fragments
+            cases += 1
+            for name, count_field, table_field, counts in (
+                ("fragment", 16, 80, ((1, 8), (512, 8), (513, 16), (1024, 16), (1025, 24))),
+                ("export", 4, 88, ((1, 8), (1024, 8), (1025, 16), (2048, 16), (2049, 24))),
+            ):
+                reason = name + " index table"
+                for count, index_bytes in counts:
+                    present = change(padded, "<I", offset + count_field, count)
+                    exact = change(present, "<Q", offset + table_field, used - index_bytes)
+                    image.write_bytes(exact)
+                    assert verify_image_layout(image, arch) == len(exact)
+                    # One byte short even with real physical padding.
+                    refuse_optional(change(exact, "<Q", offset + table_field,
+                                           used - index_bytes + 1), reason)
+                    cases += 2
+                for invalid in (0, 95, used, absent - 1):
+                    refuse_optional(change(present, "<Q", offset + table_field, invalid), reason)
+                    cases += 1
+                huge = change(present, "<I", offset + count_field, 0xffffffff)
+                refuse_optional(change(huge, "<Q", offset + table_field, 256), reason)
+                cases += 1
+            # Nonzero fragments cannot use the absent-table sentinel.
+            refuse_optional(change(change(padded, "<I", offset + 16, 1),
+                                   "<Q", offset + 80, absent), "fragment index table")
+            cases += 1
+
+            def xattrs(start, count, data_start=240):
+                present = bytearray(change(padded, "<Q", offset + 56, start))
+                struct.pack_into("<QII", present, offset + start, data_start, count, 0)
+                return bytes(present)
+
+            for count, index_bytes in ((1, 8), (512, 8), (513, 16), (1024, 16), (1025, 24)):
+                start = used - 16 - index_bytes
+                exact = xattrs(start, count)
+                image.write_bytes(exact)
+                assert verify_image_layout(image, arch) == len(exact)
+                refuse_optional(xattrs(start + 1, count), "xattr ID index table")
+                cases += 2
+            for invalid in (0, 95, used - 15, used, absent - 1):
+                refuse_optional(change(padded, "<Q", offset + 56, invalid), "xattr ID header")
+                cases += 1
+            for malformed, reason in (
+                (xattrs(400, 0), "invalid AppImage SquashFS xattr ID header"),
+                (xattrs(400, 1, 95), "invalid AppImage SquashFS xattr ID header"),
+                (xattrs(400, 1, 400), "invalid AppImage SquashFS xattr ID header"),
+                (xattrs(400, 1, used), "invalid AppImage SquashFS xattr ID header"),
+                (xattrs(400, 0xffffffff), "xattr ID index table"),
+            ):
+                refuse_optional(malformed, reason)
                 cases += 1
     print(f"AppImage layout: {cases} synthetic file/native-verifier input cases "
           "(no application or filesystem executed).")

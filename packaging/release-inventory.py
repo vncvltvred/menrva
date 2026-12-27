@@ -361,6 +361,22 @@ def self_test(appimage):
             struct.pack_into("<Q", data, 256 + 48, 3583)
             image.write_bytes(data)
 
+        def short_optional_index(root, name):
+            image = root / lin / image_name
+            data = bytearray(image.read_bytes())
+            used = 3584
+            if name == "fragment":
+                struct.pack_into("<I", data, 256 + 16, 1)
+                struct.pack_into("<Q", data, 256 + 80, used - 7)
+            elif name == "export":
+                struct.pack_into("<Q", data, 256 + 88, used - 7)
+            else:
+                assert name == "xattr ID"
+                start = used - 23  # header fits; its required index does not
+                struct.pack_into("<Q", data, 256 + 56, start)
+                struct.pack_into("<QII", data, 256 + start, 3520, 1, 0)
+            image.write_bytes(data)
+
         layout_mismatch = (
             ("swapped whole matching pair", True, True, wrong_pair, "architecture"),
             ("private wrong architecture", False, False,
@@ -375,6 +391,9 @@ def self_test(appimage):
              "SquashFS filesystem extent"),
             ("private short ID index", False, False, short_id_index, "ID index table"),
             ("public short ID index", True, False, short_id_index, "ID index table"),
+            *(("short " + name + " index", public, False,
+               lambda r, name=name: short_optional_index(r, name), name + " index table")
+              for name in ("fragment", "export", "xattr ID") for public in (False, True)),
         )
         for i, (label, public, optional, corrupt, reason) in enumerate(layout_mismatch):
             root, dist = base / f"layout-bad-{i}", base / f"layout-dist-{i}"
