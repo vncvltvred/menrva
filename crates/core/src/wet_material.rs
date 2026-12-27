@@ -23,6 +23,8 @@ mod bound;
 #[cfg(test)]
 mod pressure_squeeze_tests;
 #[cfg(test)]
+mod relief_contact_tests;
+#[cfg(test)]
 mod settled_stamp_tests;
 pub use bound::{BoundWetInfo, CureSettings, WetCohortReceipt};
 pub(crate) use bound::{InfoCache, Preparation};
@@ -106,6 +108,9 @@ pub struct WetSettings {
     /// Optional normalized load-dependent contact with the original native paper.
     /// Requires the actual continuous bristle footprint; not the stroke opacity.
     pub pressure_paper_reach: bool,
+    /// Opt-in virtual skimming of exact pre-stroke material relief.
+    /// Requires continuous contact; not an extra paint stock or opacity.
+    pub relief_contact: u16,
     /// Finite amount introduced when one stroke begins; zero picks/smears only.
     /// Returned paint leaves the brush on lift, not a persistent hidden supply.
     pub stroke_load: u32,
@@ -132,6 +137,7 @@ impl Default for WetSettings {
             ribbon_strain: 0,
             native_paper_contact: false,
             pressure_paper_reach: false,
+            relief_contact: 0,
             stroke_load: 350_000,
             binder_share: 360,
             mobility: t::ONE,
@@ -182,6 +188,7 @@ impl WetSettings {
     fn valid(self) -> bool {
         (self.ribbon_strain == 0 || self.continuous_contact)
             && (self.pressure_squeeze == 0 || self.continuous_contact)
+            && (self.relief_contact == 0 || self.continuous_contact)
             && self.ribbon_strain <= continuous::MAX_RIBBON_STRAIN
             && (!self.pressure_paper_reach || (self.native_paper_contact && self.continuous_contact))
             && self.stroke_load <= t::BRUSH_CAP / 2
@@ -192,6 +199,7 @@ impl WetSettings {
                 self.drag,
                 self.leveling,
                 self.pressure_squeeze,
+                self.relief_contact,
                 self.yield_threshold,
                 self.pickup,
                 self.deposit,
@@ -911,7 +919,19 @@ impl State {
         let (captured, source) = capture(canvas, gpu, p.layer, bounds.captured)?;
         let brush = p.settings.brush().map_err(|e| format!("{e:?}"))?;
         let renderer = select_native_renderer(&mut self.wet_renderer, canvas, p.layer, None)?;
-        let staged = if p.paper.is_some() {
+        let staged = if p.settings.relief_contact != 0 {
+            path::stroke_with_relief(
+                extent,
+                bounds,
+                captured,
+                &dabs,
+                brush,
+                p.settings.rates(),
+                renderer,
+                p.paper.as_ref(),
+                p.settings.relief_contact,
+            )
+        } else if p.paper.is_some() {
             path::stroke_with_paper(
                 extent,
                 bounds,

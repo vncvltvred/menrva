@@ -93,6 +93,36 @@ pub(crate) fn cohort_stroke_with_paper(
         stroke::stage_with_flow_pressures,
     )
 }
+pub(crate) fn cohort_stroke_with_relief(
+    extent: Extent,
+    expected: Bounds,
+    capture: &Region,
+    layer: &Layer,
+    owner: Owner,
+    source: Option<&FreshSupply>,
+    capacity: u32,
+    dabs: &[ContactDab<'_>],
+    rates: Rates,
+    renderer: &mut Renderer,
+    paper: Option<&super::paper::PaperContact>,
+    relief_strength: u16,
+) -> Result<Option<CohortMaterialEdit>, Error> {
+    cohort_stroke_with_support_using(
+        extent,
+        expected,
+        capture,
+        layer,
+        owner,
+        source,
+        capacity,
+        dabs,
+        rates,
+        renderer,
+        paper,
+        relief_strength,
+        stroke::stage_with_flow_pressures,
+    )
+}
 // One exact native capture/contact/projection route. The alternate flow
 // stage exists only in tests and runs the immutable earlier kernel.
 fn cohort_stroke_with_paper_using<F>(
@@ -120,6 +150,36 @@ where
         Rates,
     ) -> Result<Option<stroke::FlowPrepared>, age::Error>,
 {
+    cohort_stroke_with_support_using(
+        extent, expected, capture, layer, owner, source, capacity, dabs, rates, renderer, paper, 0, stage_flow,
+    )
+}
+fn cohort_stroke_with_support_using<F>(
+    extent: Extent,
+    expected: Bounds,
+    capture: &Region,
+    layer: &Layer,
+    owner: Owner,
+    source: Option<&FreshSupply>,
+    capacity: u32,
+    dabs: &[ContactDab<'_>],
+    rates: Rates,
+    renderer: &mut Renderer,
+    paper: Option<&super::paper::PaperContact>,
+    relief_strength: u16,
+    stage_flow: F,
+) -> Result<Option<CohortMaterialEdit>, Error>
+where
+    F: for<'a> FnOnce(
+        &Layer,
+        Owner,
+        Option<&FreshSupply>,
+        u32,
+        &[stroke::FlowPulse<'a>],
+        Option<&[&'a [u16]]>,
+        Rates,
+    ) -> Result<Option<stroke::FlowPrepared>, age::Error>,
+{
     if layer.owner() != owner
         || owner.extent() != extent
         || bounds(extent, dabs)? != Some(expected)
@@ -133,6 +193,10 @@ where
     // may supply an admitted mask; never substitute this all-true assumption
     // when a native selection, alpha lock, or other restriction exists.
     let flow_enabled = rates.flow_enabled();
+    // The age path pre-rasterizes all settled contacts before staging stock.
+    // Use the identical PRE-STROKE raw relief as ordinary material rather than
+    // pretending that subsequent dabs have a newly solved topographic surface.
+    let relief = super::relief::Surface::from_region(capture, relief_strength)?;
     let mut contact = Vec::with_capacity(dabs.len());
     let mut previous: Option<[f32; 2]> = None;
     for d in dabs {
@@ -160,6 +224,9 @@ where
         )?;
         if let Some(p) = paper {
             p.apply_for_tip(r, &mut raster, d.tip)?;
+        }
+        if let Some(surface) = &relief {
+            surface.apply(r, &mut raster, d.tip)?;
         }
         // A completely inhibited actual dab is not a time/leveling pulse.
         // Preserve the original tangent and bounding/work validation.

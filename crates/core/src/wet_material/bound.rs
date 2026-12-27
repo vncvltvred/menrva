@@ -340,7 +340,22 @@ pub(super) fn commit_stroke(
                     .map_err(|e| format!("Fresh material refused: {e:?}"))?,
             )
         };
-        let staged = if p.paper.is_some() {
+        let staged = if p.settings.relief_contact != 0 {
+            path::cohort_path::cohort_stroke_with_relief(
+                extent,
+                bounds,
+                &capture,
+                &book,
+                book.owner(),
+                fresh.as_ref(),
+                brush.capacity(),
+                dabs,
+                p.settings.rates(),
+                renderer,
+                p.paper.as_ref(),
+                p.settings.relief_contact,
+            )
+        } else if p.paper.is_some() {
             path::cohort_path::cohort_stroke_with_paper(
                 extent,
                 bounds,
@@ -441,7 +456,19 @@ pub(super) fn commit_stroke(
             return Err("Age history requires age-tracked stroke owner.".into());
         }
         let (raw, source) = capture(canvas, gpu, p.layer, bounds.captured)?;
-        let staged = if p.paper.is_some() {
+        let staged = if p.settings.relief_contact != 0 {
+            path::stroke_with_relief(
+                extent,
+                bounds,
+                raw,
+                dabs,
+                brush,
+                p.settings.rates(),
+                renderer,
+                p.paper.as_ref(),
+                p.settings.relief_contact,
+            )
+        } else if p.paper.is_some() {
             path::stroke_with_paper(extent, bounds, raw, dabs, brush, p.settings.rates(), renderer, p.paper.as_ref())
         } else {
             path::stroke(extent, bounds, raw, dabs, brush, p.settings.rates(), renderer)

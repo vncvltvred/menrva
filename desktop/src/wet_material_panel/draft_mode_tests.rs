@@ -13,6 +13,7 @@ fn chosen() -> WetSettings {
         bristle: WetBristle::Fan,
         continuous_contact: true,
         ribbon_strain: 300,
+        relief_contact: 456,
         stroke_load: 190_000,
         binder_share: 512,
         drag: 615,
@@ -230,6 +231,16 @@ fn native_hidden_chronological_reentry_after_catalogue_and_independent_rgb_curin
     assert_eq!(panel.draft, no_flow(aged));
     frame(&mut panel, &curing, vec![]);
     assert_eq!(panel.draft, no_flow(aged));
+
+    assert_eq!(panel.draft.relief_contact, aged.relief_contact);
+    let out = frame(&mut panel, &curing, vec![]);
+    assert!(visible(&out, tr("Relief-skimming contact (virtual)")).is_some());
+    click(&mut panel, &curing, tr("Continuous bristle contact"), &mut frame);
+    assert!(!panel.draft.continuous_contact);
+    assert_eq!(panel.draft.relief_contact, 0);
+    click(&mut panel, &curing, tr("Continuous bristle contact"), &mut frame);
+    assert!(panel.draft.continuous_contact);
+    assert_eq!(panel.draft.relief_contact, 0, "disabled explicit contact is not silently restored");
 
     let after = session.info();
     assert_eq!((after.revision, after.can_undo, after.can_redo), (before.revision, before.can_undo, before.can_redo));

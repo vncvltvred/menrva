@@ -11,6 +11,9 @@ pub(crate) mod cohort_path;
 #[cfg(test)]
 mod no_contact_tests;
 pub(crate) mod paper;
+mod relief;
+#[cfg(test)]
+mod relief_tests;
 #[cfg(test)]
 mod scratch_tests;
 #[cfg(test)]
@@ -127,6 +130,35 @@ pub(crate) fn stroke_with_paper(
         },
     )
 }
+/// Opt-in frozen native relief contact, independent of the static paper gate.
+/// Existing public(crate) path wrappers retain their original neutral setting.
+pub(crate) fn stroke_with_relief(
+    extent: Extent,
+    expected: Bounds,
+    capture: Region,
+    dabs: &[ContactDab<'_>],
+    brush: BrushLoad,
+    rates: Rates,
+    renderer: &mut Renderer,
+    paper: Option<&paper::PaperContact>,
+    relief_strength: u16,
+) -> Result<Option<MaterialEdit>, Error> {
+    let mut scratch = t::PulseScratch::default();
+    stroke_with_support_using(
+        extent,
+        expected,
+        capture,
+        dabs,
+        brush,
+        rates,
+        renderer,
+        paper,
+        relief_strength,
+        |field, brush, contact, pressure, rates| {
+            field.step_with_pressure(brush, contact, pressure, rates, &mut scratch)
+        },
+    )
+}
 // One native capture/contact/projection path. The immutable fresh-allocation
 // kernel can drive this exact path in tests; production uses stroke-local
 // scratch only. Neither strategy can change admitted dabs or the halo.
@@ -135,10 +167,27 @@ fn stroke_with_paper_using<F>(
     expected: Bounds,
     capture: Region,
     dabs: &[ContactDab<'_>],
+    brush: BrushLoad,
+    rates: Rates,
+    renderer: &mut Renderer,
+    paper: Option<&paper::PaperContact>,
+    pulse: F,
+) -> Result<Option<MaterialEdit>, Error>
+where
+    F: for<'a> FnMut(&mut Film, &mut BrushLoad, t::Contact<'a>, Option<&'a [u16]>, Rates) -> Result<Report, t::Error>,
+{
+    stroke_with_support_using(extent, expected, capture, dabs, brush, rates, renderer, paper, 0, pulse)
+}
+fn stroke_with_support_using<F>(
+    extent: Extent,
+    expected: Bounds,
+    capture: Region,
+    dabs: &[ContactDab<'_>],
     mut brush: BrushLoad,
     rates: Rates,
     renderer: &mut Renderer,
     paper: Option<&paper::PaperContact>,
+    relief_strength: u16,
     mut pulse: F,
 ) -> Result<Option<MaterialEdit>, Error>
 where
@@ -152,6 +201,7 @@ where
     }
     let (bx, by, bw, bh) = capture.rect().xywh();
     let source = capture.film().map_err(|_| Error::Capture)?;
+    let relief = relief::Surface::from_film(capture.rect(), &source, relief_strength).map_err(|_| Error::Transport)?;
     let conserved = source.totals(&brush);
     let mut cells = source.cells().to_vec();
     let mut previous: Option<[f32; 2]> = None;
@@ -175,6 +225,9 @@ where
         .map_err(|_| Error::Transport)?;
         if let Some(p) = paper {
             p.apply_for_tip(roi, &mut contact, item.tip).map_err(|_| Error::Transport)?;
+        }
+        if let Some(surface) = &relief {
+            surface.apply(roi, &mut contact, item.tip).map_err(|_| Error::Transport)?;
         }
         // No actual brush contact: do not turn a wholly inhibited dab into
         // an unsolicited passive leveling event. The original trajectory

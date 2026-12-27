@@ -173,6 +173,9 @@ impl WetMaterialPanel {
             if active.pressure_paper_reach {
                 ui.small(tr("Pressure-sensitive paper reach active"));
             }
+            if active.relief_contact > 0 {
+                ui.small(format!("{}: {}", tr("Relief-skimming contact active"), active.relief_contact));
+            }
             if active.pressure_squeeze > 0 {
                 ui.small(format!("{}: {}", tr("Pressure squeeze (virtual)"), active.pressure_squeeze));
             }
@@ -253,6 +256,7 @@ impl WetMaterialPanel {
         if !self.draft.continuous_contact {
             self.draft.ribbon_strain = 0;
             self.draft.pressure_squeeze = 0;
+            self.draft.relief_contact = 0;
         }
         ui.add_enabled_ui(self.draft.continuous_contact, |ui| {
             control(ui, &mut self.draft.ribbon_strain, tr("Compliant ribbon strain"));
@@ -283,6 +287,10 @@ impl WetMaterialPanel {
                 tr("Choose a valid native Paper plugin source before applying this draft."),
             );
         }
+        ui.add_enabled_ui(self.draft.continuous_contact, |ui| {
+            control(ui, &mut self.draft.relief_contact, tr("Relief-skimming contact (virtual)"));
+        });
+        ui.small(tr("At low settled load, stronger skimming preferentially contacts higher existing material in the actual pre-stroke relief. It requires continuous bristles, includes mobile and fixed height, and is independent of paper tooth. Full load or zero strength retains prior contact; the relief is frozen within a stroke. No measured penetration or extra paint is inferred."));
         ui.small(tr("Optional 24-bundle analytic footprint: fixed ferrule orientation with causal tilt and drag, instead of the cached tip bank. Actual pressure and finite stock are applied once."));
         control(ui, &mut self.draft.mobility, tr("Mobility"));
         control(ui, &mut self.draft.viscosity, tr("Viscosity"));
