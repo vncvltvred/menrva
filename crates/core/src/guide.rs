@@ -41,6 +41,15 @@ pub enum GuideType {
     Symmetry,
 }
 
+/// A single look field of the currently open drawing guide editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum GuideSliderField {
+    Color,
+    Opacity,
+    Thickness,
+    GridSize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum SymmetryType {
     Vertical,
@@ -468,6 +477,55 @@ impl CanvasSession {
                 }
             }
         })
+    }
+
+    /// A single admitted slider of the open editor. The expected kind and field are checked under
+    /// the same lock as the write; other look fields and the displayed unit are never copied back
+    /// from the host's possibly older snapshot. A refused or equivalent value is a no-op.
+    pub fn set_guide_editor_slider(&self, expected: GuideType, field: GuideSliderField, at: f32) -> GuideInfo {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let kind = st.doc.guide.kind;
+        if st.guide_before.is_none()
+            || st.guide_steps.is_none()
+            || kind != kind_of(expected)
+            || !at.is_finite()
+            || (field == GuideSliderField::GridSize && !matches!(kind, GuideKind::Grid | GuideKind::Isometric))
+        {
+            return st.guide_info();
+        }
+        let at = at.clamp(0.0, 1.0);
+        let old = st.doc.guide.look();
+        let mut next = old;
+        let name = match field {
+            GuideSliderField::Color => {
+                next.color = at;
+                COLOUR_STEP
+            }
+            GuideSliderField::Opacity => {
+                next.opacity = at;
+                OPACITY_STEP
+            }
+            GuideSliderField::Thickness => {
+                next.thickness = at;
+                THICKNESS_STEP
+            }
+            GuideSliderField::GridSize => {
+                let span = st.size_span();
+                next.size = kept_size(at.powi(3) * span, span);
+                SIZE_STEP
+            }
+        };
+        if next == old {
+            return st.guide_info();
+        }
+        let before = st.guide_step();
+        st.doc.guide.looks[kind as usize] = next;
+        st.doc.guide.set_up |= st.doc.guide.on;
+        st.guide_changed(before, going(name));
+        st.revision += 1;
+        self.shared.frame(st);
+        st.guide_info()
     }
 
     /// The shown grid's size typed on its keypad: `typed` (what is typed so far) in `unit`, made

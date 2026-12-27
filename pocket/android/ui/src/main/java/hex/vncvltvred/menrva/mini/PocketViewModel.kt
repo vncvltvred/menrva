@@ -1206,12 +1206,43 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     /** The Drawing Guide editor is open; its card pulled up; Type of Symmetry over it. */
     var guideEditing by mutableStateOf(false)
         private set
-    var guideTall by mutableStateOf(false)
-    var symmetryTypeOpen by mutableStateOf(false)
+    internal val guideSliderContacts = GuideSliderContacts()
+    private var guideTallShown by mutableStateOf(false)
+    var guideTall: Boolean
+        get() = guideTallShown
+        set(value) {
+            if (guideTallShown == value) return
+            retireGuideSliders()
+            guideTallShown = value
+        }
+    private var symmetryTypeShown by mutableStateOf(false)
+    var symmetryTypeOpen: Boolean
+        get() = symmetryTypeShown
+        set(value) {
+            if (symmetryTypeShown == value) return
+            retireGuideSliders()
+            symmetryTypeShown = value
+        }
+
+    private fun retireGuideSliders() {
+        if (guideSliderContacts.revoke() && guideEditing) session?.editorLetGo()
+    }
+
+    internal fun guideViewAttached(origin: CanvasSession): Any {
+        if (session !== origin || !guideEditing) return Any()
+        val (token, retired) = guideSliderContacts.attachView()
+        if (retired) origin.editorLetGo()
+        return token
+    }
+
+    internal fun guideViewDisposed(origin: CanvasSession, token: Any) {
+        if (session === origin && guideSliderContacts.detachView(token) && guideEditing) origin.editorLetGo()
+    }
 
     /** Actions › Canvas › Drawing Guide. */
     fun setGuideOn(on: Boolean) {
         val s = session ?: return
+        if (guide?.on != on) retireGuideSliders()
         guide = s.setGuideOn(on)
         changed()
     }
@@ -1220,6 +1251,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     fun openGuideEditor() {
         val s = session ?: return
         open(null)
+        retireGuideSliders()
         if (!s.guide().on) s.setGuideOn(true)
         guide = s.guideEditBegin()
         s.setTouchGuideEditing(true)
@@ -1233,6 +1265,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     fun closeGuideEditor(keep: Boolean) {
         val s = session ?: return
         if (!guideEditing) return
+        retireGuideSliders()
         s.setTouchGuideEditing(false)
         guide = s.guideEditEnd(keep)
         guideNode = null
@@ -1244,7 +1277,21 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         changed()
     }
 
-    fun chooseGuideKind(kind: GuideType) = changeGuide { it.setGuideKind(kind) }
+    fun chooseGuideKind(kind: GuideType) {
+        if (guide?.kind != kind) retireGuideSliders()
+        changeGuide { it.setGuideKind(kind) }
+    }
+
+    /** The slider's initiating editor, kind and field are rechecked at the native write. */
+    internal fun moveGuideSlider(origin: CanvasSession, contact: GuideSliderContact, value: Float) {
+        if (!guideEditing || session !== origin || !guideSliderContacts.admits(contact, guide?.kind, value)) return
+        guide = origin.setGuideEditorSlider(contact.kind, contact.field, value)
+    }
+
+    internal fun finishGuideSlider(origin: CanvasSession, contact: GuideSliderContact) {
+        if (!guideEditing || session !== origin || guide?.kind != contact.kind || !guideSliderContacts.owns(contact.receipt)) return
+        origin.editorLetGo()
+    }
 
     /** A change on the editor's card: the guide as it now is. */
     fun changeGuide(change: (CanvasSession) -> GuideInfo) {
@@ -1267,8 +1314,14 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The grid size's keypad is up; its pill still "selected" (the first key replaces the value); something typed since it opened. */
-    var guideKeypad by mutableStateOf(false)
-        private set
+    private var guideKeypadShown by mutableStateOf(false)
+    var guideKeypad: Boolean
+        get() = guideKeypadShown
+        private set(value) {
+            if (guideKeypadShown == value) return
+            retireGuideSliders()
+            guideKeypadShown = value
+        }
     var guideKeypadFresh by mutableStateOf(true)
         private set
     private var guideTyped = ""
@@ -1999,6 +2052,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     /** An undo or redo the touches or a button did: its message, as the phone shows it (unless a plugin hides it). */
     fun step(name: String?, verb: String) {
+        if (guideEditing) retireGuideSliders()
         changed()
         // the guide editor's or Crop & Resize's own step: what is over the canvas read again
         if (guideEditing || crop != null) {
@@ -2597,6 +2651,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      * saved there or left without saving: its brushes kept, its memory let go.
      */
     private fun leaveCanvas(canvas: PocketScreen.Canvas, s: CanvasSession?, after: (() -> Unit)? = null) {
+        retireGuideSliders()
         // A session leaving underneath the studio has not approved its typed draft.
         studioVisits.current(s)?.let { finishStudioVisit(it, StudioExit.Teardown) }
         if (panel == Panel.Studio) panel = null
@@ -2688,6 +2743,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var canvasTouching: () -> Boolean = { false }
 
     override fun onCleared() {
+        retireGuideSliders()
         strokeSound.follow(null, false)
         val s = session ?: return
         studioVisits.current(s)?.let { finishStudioVisit(it, StudioExit.Teardown) }

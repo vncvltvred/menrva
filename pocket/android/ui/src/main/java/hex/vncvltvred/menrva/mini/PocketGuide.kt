@@ -25,8 +25,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,7 +48,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.GuideInfo
+import hex.vncvltvred.menrva.core.GuideSliderField
 import hex.vncvltvred.menrva.core.GuideType
 import hex.vncvltvred.menrva.core.GuideUnit
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -224,6 +230,63 @@ sealed class GuideRow {
     object TypeOfSymmetry : GuideRow()
 }
 
+/** A single finger or pen's admission to one slider of one guide editor epoch. */
+internal class GuideSliderContact(val receipt: Any, val kind: GuideType, val field: GuideSliderField)
+
+/** UI-thread owner: changing kind or leaving the card retires every older contact immediately. */
+internal class GuideSliderContacts {
+    var receipt by mutableStateOf(Any())
+        private set
+    private val active = mutableSetOf<GuideSliderContact>()
+    private var view: Any? = null
+
+    /** A replacement view invalidates contacts before the old view's disposal can arrive. */
+    fun attachView(): Pair<Any, Boolean> {
+        val retired = view != null && revoke()
+        val token = Any()
+        view = token
+        return token to retired
+    }
+
+    fun detachView(token: Any): Boolean {
+        if (view !== token) return false
+        view = null
+        return revoke()
+    }
+
+    fun owns(held: Any): Boolean = receipt === held
+
+    fun begin(held: Any, kind: GuideType, field: GuideSliderField): GuideSliderContact? {
+        if (!owns(held)) return null
+        if (field == GuideSliderField.GRID_SIZE && kind != GuideType.GRID && kind != GuideType.ISOMETRIC) return null
+        return GuideSliderContact(held, kind, field).also { active.add(it) }
+    }
+
+    fun current(contact: GuideSliderContact): Boolean = owns(contact.receipt) && contact in active
+
+    fun admits(contact: GuideSliderContact, kind: GuideType?, value: Float): Boolean =
+        current(contact) && contact.kind == kind && value.isFinite()
+
+    /** Only the last admitted current slider lift ends the shared undo group. */
+    fun finish(contact: GuideSliderContact): Boolean = current(contact) && active.remove(contact) && active.isEmpty()
+
+    /** Whether an old group needs ending synchronously before its native owner changes. */
+    fun revoke(): Boolean {
+        val had = active.isNotEmpty()
+        active.clear()
+        receipt = Any()
+        return had
+    }
+}
+
+/** The actual guide card's current callbacks; each write still carries its original contact. */
+internal class GuideSliderInput(
+    val owner: GuideSliderContacts,
+    val kind: GuideType,
+    val move: (GuideSliderContact, Float) -> Unit,
+    val finish: (GuideSliderContact) -> Unit,
+)
+
 /** The rows a [kind] of guide has, top to bottom. */
 fun guideRows(kind: GuideType): List<GuideRow> = when (kind) {
     GuideType.GRID, GuideType.ISOMETRIC -> listOf(GuideRow.Colour, GuideRow.Opacity, GuideRow.Thickness, GuideRow.GridSize, GuideRow.Assisted)
@@ -285,7 +348,12 @@ fun guideLineWidth(thickness: Float): Float = 0.25f + 1.5f * thickness.coerceIn(
 @Composable
 fun BoxWithConstraintsScope.GuideEditor(vm: PocketViewModel) {
     if (!vm.guideEditing) return
+    val session = vm.session ?: return
     val g = vm.guide ?: return
+    DisposableEffect(vm, session) {
+        val view = vm.guideViewAttached(session)
+        onDispose { vm.guideViewDisposed(session, view) }
+    }
     val k = guideCardColors(cardColors(), LocalPocketColors.current.light)
     when {
         vm.symmetryTypeOpen -> {
@@ -299,9 +367,9 @@ fun BoxWithConstraintsScope.GuideEditor(vm: PocketViewModel) {
             val safeTop = androidx.compose.foundation.layout.WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
             val tall = if (vm.guideKeypad) maxHeight - footButtons() - CardSize.Bottom - safeTop - GuideKeypadSize.CardTop else CardSize.GuideHeight
             val f = cardFrame(maxWidth, maxHeight - footButtons(), tall)
-            ToolCard(k, f, { vm.guideTall = it }, { CardHeader(tr("Drawing Guide"), k, f) { vm.closeGuideEditor(it) } }, vm::editorLetGo) {
+            ToolCard(k, f, { vm.guideTall = it }, { CardHeader(tr("Drawing Guide"), k, f) { vm.closeGuideEditor(it) } }) {
                 GuideKinds(vm, g, k, f)
-                GuideRows(vm, g, k, f)
+                GuideRows(vm, session, g, k, f)
             }
         }
         else -> CardBar(tr("Drawing Guide"), k, cardBarFrame(maxWidth, maxHeight - footButtons()), { vm.guideTall = it }) { vm.closeGuideEditor(it) }
@@ -451,53 +519,77 @@ fun kindName(kind: GuideType): String = when (kind) {
 
 /** The kind's rows in their card, scrolling when they don't fit. */
 @Composable
-private fun GuideRows(vm: PocketViewModel, g: GuideInfo, k: CardColors, f: CardFrame) {
+private fun GuideRows(vm: PocketViewModel, session: CanvasSession, g: GuideInfo, k: CardColors, f: CardFrame) {
     val rows = guideRows(g.kind)
+    val input = GuideSliderInput(
+        vm.guideSliderContacts, g.kind,
+        { contact, value -> vm.moveGuideSlider(session, contact, value) },
+        { vm.finishGuideSlider(session, it) },
+    )
     val width = f.width - GuideSize.RowsInset * 2
     Column(
         Modifier.offset(GuideSize.RowsInset, GuideSize.RowsTop).width(width).height(guideRowsHeight(f))
             .clip(SmoothCornerShape(GuideSize.RowsCorner)).background(k.guideGroup).verticalScroll(rememberScrollState()),
     ) {
         rows.forEachIndexed { i, row ->
-            Box(Modifier.fillMaxWidth().height(GuideSize.RowPitch)) {
-                if (i > 0) Box(Modifier.padding(horizontal = GuideSize.LineInset).fillMaxWidth().height(GuideSize.Line).background(k.line))
-                when (row) {
-                    GuideRow.Colour -> HueBar(g) { vm.changeGuide { s -> s.setGuideLook(g.opacity, g.thickness, g.size, it) } }
-                    GuideRow.Opacity -> GuideSlider(tr("Opacity"), g.opacity, percentText(g.opacity), k) { vm.changeGuide { s -> s.setGuideLook(it, g.thickness, g.size, g.hue) } }
-                    GuideRow.Thickness -> GuideSlider(tr("Thickness"), g.thickness, percentText(g.thickness), k) { vm.changeGuide { s -> s.setGuideLook(g.opacity, it, g.size, g.hue) } }
-                    GuideRow.GridSize -> GuideSlider(tr("Grid size"), g.sizeSlider, g.sizeLabel, k, pill = true, picked = vm.guideKeypad && vm.guideKeypadFresh, onPill = { vm.openGuideKeypad() }) { vm.changeGuide { s -> s.setGuideSizeSlider(it) } }
-                    GuideRow.Rotational -> GuideSwitch(tr("Rotational Symmetry"), g.rotational, k) { vm.changeGuide { s -> s.setGuideSymmetry(g.symmetry, it) } }
-                    GuideRow.Assisted -> GuideSwitch(tr("Assisted Drawing"), g.assisted, k) { vm.changeGuide { s -> s.setGuideAssisted(it) } }
-                    GuideRow.TypeOfSymmetry -> SymmetryTypeRow(g.symmetry, k) { vm.symmetryTypeOpen = true }
+            key(row) {
+                Box(Modifier.fillMaxWidth().height(GuideSize.RowPitch)) {
+                    if (i > 0) Box(Modifier.padding(horizontal = GuideSize.LineInset).fillMaxWidth().height(GuideSize.Line).background(k.line))
+                    when (row) {
+                        GuideRow.Colour -> HueBar(g, input)
+                        GuideRow.Opacity -> GuideSlider(tr("Opacity"), g.opacity, percentText(g.opacity), k, input, GuideSliderField.OPACITY)
+                        GuideRow.Thickness -> GuideSlider(tr("Thickness"), g.thickness, percentText(g.thickness), k, input, GuideSliderField.THICKNESS)
+                        GuideRow.GridSize -> GuideSlider(
+                            tr("Grid size"), g.sizeSlider, g.sizeLabel, k, input, GuideSliderField.GRID_SIZE,
+                            pill = true, picked = vm.guideKeypad && vm.guideKeypadFresh, onPill = { vm.openGuideKeypad() },
+                        )
+                        GuideRow.Rotational -> GuideSwitch(tr("Rotational Symmetry"), g.rotational, k) { vm.changeGuide { s -> s.setGuideSymmetry(g.symmetry, it) } }
+                        GuideRow.Assisted -> GuideSwitch(tr("Assisted Drawing"), g.assisted, k) { vm.changeGuide { s -> s.setGuideAssisted(it) } }
+                        GuideRow.TypeOfSymmetry -> SymmetryTypeRow(g.symmetry, k) { vm.symmetryTypeOpen = true }
+                    }
                 }
             }
         }
     }
 }
 
-/** A drag along a slider's box: [change] gets where, 0..1 between [start] and [end] in from its ends. */
-private fun Modifier.slide(start: Dp, end: Dp, change: (Float) -> Unit): Modifier = pointerInput(Unit) {
-    awaitEachGesture {
-        val down = awaitFirstDown()
-        val from = start.toPx()
-        val span = (size.width - from - end.toPx()).coerceAtLeast(1f)
-        change(((down.position.x - from) / span).coerceIn(0f, 1f))
-        while (true) {
-            val ch = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-            if (!ch.pressed) break
-            change(((ch.position.x - from) / span).coerceIn(0f, 1f))
-            ch.consume()
+/** A drag along a slider's box: its exact contact owns the field until lift or cancellation. */
+@Composable
+internal fun Modifier.guideSlide(start: Dp, end: Dp, input: GuideSliderInput, field: GuideSliderField): Modifier {
+    val owner = input.owner
+    val receipt = owner.receipt
+    val kind = input.kind
+    val move by rememberUpdatedState(input.move)
+    val finish by rememberUpdatedState(input.finish)
+    return pointerInput(owner, receipt, kind, field, start, end) {
+        awaitEachGesture {
+            val down = awaitFirstDown()
+            val contact = owner.begin(receipt, kind, field) ?: return@awaitEachGesture
+            try {
+                val from = start.toPx()
+                val span = (size.width - from - end.toPx()).coerceAtLeast(1f)
+                move(contact, ((down.position.x - from) / span).coerceIn(0f, 1f))
+                while (true) {
+                    val ch = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (!ch.pressed || ch.isConsumed || !owner.current(contact)) break
+                    move(contact, ((ch.position.x - from) / span).coerceIn(0f, 1f))
+                    ch.consume()
+                }
+            } finally {
+                // Cancellation still ends a real current slider's group; an old
+                // contact can never end a newer guide or crop editor's group.
+                if (owner.finish(contact)) finish(contact)
+            }
         }
     }
 }
 
 /** The colour bar: dark through the hues to white, a capsule of the guide's colour on it. */
 @Composable
-private fun BoxScope.HueBar(g: GuideInfo, onChange: (Float) -> Unit) {
-    val change by rememberUpdatedState(onChange)
+private fun BoxScope.HueBar(g: GuideInfo, input: GuideSliderInput) {
     val colour = Color(g.color.getOrElse(0) { 0f }, g.color.getOrElse(1) { 0f }, g.color.getOrElse(2) { 0f })
     Box(
-        Modifier.matchParentSize().slide(GuideSize.HueStart, GuideSize.HueEnd) { change(it) }.drawBehind {
+        Modifier.matchParentSize().guideSlide(GuideSize.HueStart, GuideSize.HueEnd, input, GuideSliderField.COLOR).drawBehind {
             val y = GuideSize.HueMid.toPx()
             val from = GuideSize.HueStart.toPx()
             val to = size.width - GuideSize.HueEnd.toPx()
@@ -513,11 +605,13 @@ private fun BoxScope.HueBar(g: GuideInfo, onChange: (Float) -> Unit) {
 
 /** A slider row: its name at the left, its value (in a pill for the grid's size) at the right, the track under them. */
 @Composable
-private fun BoxScope.GuideSlider(name: String, value: Float, text: String, k: CardColors, pill: Boolean = false, picked: Boolean = false, onPill: () -> Unit = {}, onChange: (Float) -> Unit) {
+private fun BoxScope.GuideSlider(
+    name: String, value: Float, text: String, k: CardColors, input: GuideSliderInput, field: GuideSliderField,
+    pill: Boolean = false, picked: Boolean = false, onPill: () -> Unit = {},
+) {
     val accent = LocalPocketColors.current.accent
     val light = LocalPocketColors.current.light
-    val change by rememberUpdatedState(onChange)
-    Box(Modifier.matchParentSize().slide(GuideSize.TrackStart, GuideSize.TrackEnd) { change(it) })
+    Box(Modifier.matchParentSize().guideSlide(GuideSize.TrackStart, GuideSize.TrackEnd, input, field))
     Text(name, Modifier.offset(GuideSize.LabelX, GuideSize.LabelMid - 12.dp), color = k.label, fontSize = 17.sp, maxLines = 1)
     if (pill) {
         Box(

@@ -272,6 +272,81 @@ fn undo_under_a_held_drag_in_crop_takes_the_drag_back() {
 }
 
 #[test]
+fn guide_editor_slider_admits_only_its_current_field_and_kind() {
+    use crate::GuideSliderField::{Color, GridSize, Opacity, Thickness};
+
+    let Some(s) = session(400, 400) else { return };
+    let snapshot = || {
+        let st = s.shared.lock();
+        (st.doc.guide.clone(), st.revision)
+    };
+    let look = || s.shared.lock().doc.guide.look();
+    let grid = GuideType::Grid;
+    let closed = snapshot();
+    s.set_guide_editor_slider(grid, Opacity, 0.2);
+    assert_eq!(snapshot(), closed);
+
+    s.set_guide_on(true);
+    let before_editor = snapshot().0;
+    open(&s, Editor::Guide);
+    let initial = look();
+    s.set_guide_editor_slider(grid, Opacity, 0.2);
+    s.set_guide_editor_slider(grid, Opacity, 0.4);
+    let opacity = look();
+    assert_eq!(opacity.opacity, 0.4);
+    assert_eq!(
+        (opacity.thickness, opacity.color, opacity.size, opacity.unit),
+        (initial.thickness, initial.color, initial.size, initial.unit)
+    );
+    s.editor_let_go();
+    s.set_guide_editor_slider(grid, Thickness, 0.3);
+    let thickness = look();
+    assert_eq!(thickness.thickness, 0.3);
+    assert_eq!(thickness.opacity, opacity.opacity);
+    s.set_guide_editor_slider(grid, Color, 0.7);
+    let color = look();
+    assert_eq!(color.color, 0.7);
+    assert_eq!((color.opacity, color.thickness), (opacity.opacity, thickness.thickness));
+    s.set_guide_editor_slider(grid, GridSize, 0.5);
+    let size = look();
+    assert_eq!(size.size, 50.0);
+    assert_eq!(
+        (size.opacity, size.thickness, size.color, size.unit),
+        (color.opacity, color.thickness, color.color, initial.unit)
+    );
+
+    let equivalent = snapshot();
+    s.set_guide_editor_slider(grid, GridSize, 0.5);
+    s.set_guide_editor_slider(grid, Opacity, f32::NAN);
+    assert_eq!(snapshot(), equivalent);
+    s.editor_let_go();
+    for (name, expected) in [("Grid size", color), ("Color", thickness), ("Thickness", opacity), ("Opacity", initial)] {
+        assert_eq!(s.undo().as_deref(), Some(name));
+        assert_eq!(look(), expected);
+    }
+    assert_eq!(s.undo(), None);
+    for (name, expected) in [("Opacity", opacity), ("Thickness", thickness), ("Color", color), ("Grid size", size)] {
+        assert_eq!(s.redo().as_deref(), Some(name));
+        assert_eq!(look(), expected);
+    }
+
+    s.set_guide_kind(GuideType::Symmetry);
+    let symmetry = snapshot();
+    s.set_guide_editor_slider(grid, Opacity, 0.9);
+    s.set_guide_editor_slider(GuideType::Symmetry, GridSize, 0.8);
+    assert_eq!(snapshot(), symmetry);
+    s.set_guide_editor_slider(GuideType::Symmetry, Color, 2.0);
+    assert_eq!(look().color, 1.0);
+    s.set_guide_kind(grid);
+    assert_eq!(look(), size);
+    close(&s, Editor::Guide, false);
+    assert_eq!(snapshot().0, before_editor);
+    let closed = snapshot();
+    s.set_guide_editor_slider(grid, Color, 0.9);
+    assert_eq!(snapshot(), closed);
+}
+
+#[test]
 fn undo_in_the_guide_editor_goes_back_a_change_at_a_time_and_done_is_one_step() {
     let Some(s) = session(400, 400) else { return };
     let layer = s.layers()[0].id;
