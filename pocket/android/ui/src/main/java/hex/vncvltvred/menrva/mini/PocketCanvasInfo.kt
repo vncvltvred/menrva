@@ -11,8 +11,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,7 +38,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,7 +69,10 @@ import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.LayerStats
 import hex.vncvltvred.menrva.core.TimeLapseSettings
+import hex.vncvltvred.menrva.ui.CanvasInfoOwner
+import hex.vncvltvred.menrva.ui.CanvasSignatureDraft
 import hex.vncvltvred.menrva.ui.PcIcons
+import hex.vncvltvred.menrva.ui.signing
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -271,9 +272,17 @@ val InfoDark = InfoColors(
  */
 @Composable
 fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
+    val owner = vm.canvasInfoOwner(session) ?: return
+    key(session, owner.folder, owner.visit) {
+        CanvasInfoPageOwned(vm, session, owner)
+    }
+}
+
+@Composable
+private fun CanvasInfoPageOwned(vm: PocketViewModel, session: CanvasSession, owner: CanvasInfoOwner) {
     val c = LocalPocketColors.current
     val k = if (c.light) InfoLight else InfoDark
-    val dir = (vm.screen as? PocketScreen.Canvas)?.dir
+    val dir = owner.folder
     val info = remember { session.artworkInfo() }
     var page by remember { mutableStateOf(InfoPage.About) }
     val initialDisplayName = remember(session) { session.displayName() }
@@ -282,7 +291,7 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
     var profile by remember { mutableStateOf(session.profile()) }
     var photo by remember { mutableStateOf(dir?.let { File(it, "about/photo.jpg") }?.takeIf { it.exists() }?.let { f -> uprightPicture { f.inputStream() }?.asImageBitmap() }) }
     var newPhoto by remember { mutableStateOf<ByteArray?>(null) }
-    val signature = remember { mutableStateListOf<List<Offset>>().apply { addAll(readSignature(dir)) } }
+    val signature = remember { CanvasSignatureDraft(readSignature(dir)) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
@@ -291,7 +300,7 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
                 val bytes = withContext(Dispatchers.IO) { runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() }
                 // only a picture that reads takes the old one's place
                 val shown = bytes?.let { uprightPicture(it)?.asImageBitmap() }
-                if (bytes != null && shown != null) {
+                if (bytes != null && shown != null && vm.ownsCanvasInfo(owner)) {
                     newPhoto = bytes
                     photo = shown
                 }
@@ -304,12 +313,12 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
                 val bytes = withContext(Dispatchers.IO) { runCatching { context.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull() }
                 // a profile of the canvas's kind (RGB or CMYK) is picked to change to
                 val named = bytes?.let { hex.vncvltvred.menrva.core.importProfile(it) }
-                if (named != null && hex.vncvltvred.menrva.core.isCmykProfile(named) == session.isCmyk()) profile = named
+                if (named != null && vm.ownsCanvasInfo(owner) && hex.vncvltvred.menrva.core.isCmykProfile(named) == session.isCmyk()) profile = named
             }
         }
     }
     fun close() {
-        vm.canvasInfoOpen = false
+        if (vm.ownsCanvasInfo(owner)) vm.canvasInfoOpen = false
     }
     BackHandler { close() }
     BoxWithConstraints(Modifier.fillMaxSize().background(k.page).pointerInput(Unit) { detectTapGestures { } }) {
@@ -353,8 +362,11 @@ fun CanvasInfoPage(vm: PocketViewModel, session: CanvasSession) {
         }
         Box(Modifier.offset(doneX, safeTop)) {
             RoundButton(PcIcons.Tick, tr("Done"), size = InfoSize.DoneSize, fill = c.accent, tint = c.onAccent) {
-                vm.keepCanvasInfo(name.takeUnless { it == initialDisplayName }.orEmpty(), author, newPhoto, signature.map { s -> s.flatMap { listOf(it.x, it.y) } }, profile.takeIf { it != session.profile() })
-                close()
+                if (vm.ownsCanvasInfo(owner)) {
+                    val chosen = profile.takeIf { it != session.profile() }
+                    val renamed = name.takeUnless { it == initialDisplayName }.orEmpty()
+                    if (vm.keepCanvasInfo(owner, renamed, author, newPhoto, signature.edit(), chosen)) close()
+                }
             }
         }
         // the page
@@ -448,7 +460,7 @@ private fun AboutPage(
     author: String,
     onAuthor: (String) -> Unit,
     onPhoto: () -> Unit,
-    signature: MutableList<List<Offset>>,
+    signature: CanvasSignatureDraft,
 ) {
     val top = InfoSize.RowsTop
     Box(Modifier.fillMaxWidth().height(InfoSize.DatesTop - top)) {
@@ -481,21 +493,7 @@ private fun AboutPage(
             // the line widens on a wider phone, its margins kept
             val signLine = stretched(InfoSize.SignLineWidth, LocalWidthExtra.current)
             Canvas(
-                Modifier.fillMaxSize().pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown()
-                        down.consume()
-                        val line = mutableListOf(Offset(down.position.x / size.width, down.position.y / size.height))
-                        signature.add(line.toList())
-                        while (true) {
-                            val ch = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                            if (!ch.pressed) break
-                            line.add(Offset(ch.position.x / size.width, ch.position.y / size.height))
-                            signature[signature.size - 1] = line.toList()
-                            ch.consume()
-                        }
-                    }
-                },
+                Modifier.fillMaxSize().signing(signature),
             ) {
                 val y = InfoSize.SignLineY.toPx()
                 val from = (size.width - signLine.toPx()) / 2f
@@ -503,7 +501,7 @@ private fun AboutPage(
                     k.signLine, Offset(from, y), Offset(from + signLine.toPx(), y), 1.dp.toPx(),
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 2.dp.toPx())),
                 )
-                for (stroke in signature) {
+                for (stroke in signature.strokes) {
                     val path = Path()
                     stroke.forEachIndexed { i, p -> if (i == 0) path.moveTo(p.x * size.width, p.y * size.height) else path.lineTo(p.x * size.width, p.y * size.height) }
                     drawPath(path, k.ink, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))

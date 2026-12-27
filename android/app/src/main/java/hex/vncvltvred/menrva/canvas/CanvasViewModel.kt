@@ -84,6 +84,8 @@ import hex.vncvltvred.menrva.core.TransformHandle
 import hex.vncvltvred.menrva.core.TransformKind
 import hex.vncvltvred.menrva.gallery.PALETTE_SLOTS
 import hex.vncvltvred.menrva.gallery.Palette
+import hex.vncvltvred.menrva.ui.CanvasAboutWrites
+import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import hex.vncvltvred.menrva.core.blendModes
 import hex.vncvltvred.menrva.core.brushBlendModes
 import hex.vncvltvred.menrva.core.grainBlendModes
@@ -4688,6 +4690,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         // a plugin's panel goes with the artwork it was open over
         closePluginPanel()
         val lapse = timeLapse
+        canvasInfoOpen = false
         session = null
         wideColorWindow = false
         artworkDir = null
@@ -4954,8 +4957,22 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The page Gesture controls was last on: it opens there again. */
     var gesturePage by mutableStateOf(GesturePurpose.EYEDROPPER)
 
-    /** Canvas information is open. */
-    var canvasInfoOpen by mutableStateOf(false)
+    /** Canvas information is open; its opening visit owns any draft or confirmation. */
+    private var canvasInfoShown by mutableStateOf(false)
+    private var canvasInfoVisit by mutableStateOf(Any())
+    var canvasInfoOpen: Boolean
+        get() = canvasInfoShown
+        set(value) {
+            if (canvasInfoShown == value) return
+            if (value) canvasInfoVisit = Any()
+            canvasInfoShown = value
+        }
+
+    internal fun canvasInfoOwner(origin: CanvasSession): CanvasInfoOwner? =
+        if (session === origin) CanvasInfoOwner(origin, artworkDir?.path, canvasInfoVisit) else null
+
+    internal fun ownsCanvasInfo(owner: CanvasInfoOwner): Boolean =
+        owner.matches(session, artworkDir?.path, canvasInfoVisit, canvasInfoOpen && !leaving)
 
     /** The artwork's facts, its time counted up to now. */
     fun artworkInfo(): hex.vncvltvred.menrva.core.ArtworkInfo? {
@@ -4976,34 +4993,40 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun timeLapseSettings(): TimeLapseSettings = timeLapse?.settings ?: TimeLapseSettings()
 
     /** Renames the artwork and sets its author, from Canvas information. */
-    fun changeArtworkInfo(name: String, author: String) {
-        val s = session ?: return
+    internal fun changeArtworkInfo(owner: CanvasInfoOwner, name: String, author: String): Boolean {
+        if (!ownsCanvasInfo(owner)) return false
+        val s = session ?: return false
         if (name.isNotBlank()) s.setName(name.trim())
         s.setAuthor(author)
+        return true
     }
 
     /**
      * Keeps the author's photo (the picture at [photo], when one was picked) and the [signature]
-     * (strokes of x, y across its box) in the artwork's folder, off the main thread; each takes
-     * the old one's place only once written whole, and a notice says which couldn't be kept.
+     * (strokes of x, y across its box, null when untouched) in the admitted artwork's folder,
+     * off the main thread; each takes the old one's place only once written whole.
      */
-    fun keepAbout(photo: android.net.Uri?, signature: List<List<Float>>) {
-        val dir = artworkDir ?: return
+    internal fun keepAbout(owner: CanvasInfoOwner, photo: android.net.Uri?, signature: List<List<Float>>?) {
+        if (!ownsCanvasInfo(owner) || (photo == null && signature == null)) return
+        val origin = session ?: return
+        val dir = owner.folder ?: return
         viewModelScope.launch {
-            val failed = withContext(Dispatchers.IO) {
-                val resolver = getApplication<Application>().contentResolver
-                val photoKept = photo == null || runCatching {
-                    val bytes = resolver.openInputStream(photo)?.use { it.readBytes() } ?: error("no photo")
-                    hex.vncvltvred.menrva.core.writePhoto(dir.path, bytes)
-                }.isSuccess
-                val signed = runCatching { hex.vncvltvred.menrva.core.writeSignature(dir.path, signature) }.isSuccess
-                when {
-                    !photoKept -> tr("The photo couldn't be kept.")
-                    !signed -> tr("The signature couldn't be kept.")
-                    else -> null
+            val failed = CanvasAboutWrites.lock.withLock {
+                withContext(Dispatchers.IO) {
+                    val resolver = getApplication<Application>().contentResolver
+                    val photoKept = photo == null || runCatching {
+                        val bytes = resolver.openInputStream(photo)?.use { it.readBytes() } ?: error("no photo")
+                        hex.vncvltvred.menrva.core.writePhoto(dir, bytes)
+                    }.isSuccess
+                    val signed = runCatching { hex.vncvltvred.menrva.core.writeSignatureEdit(dir, signature) }.isSuccess
+                    when {
+                        !photoKept -> tr("The photo couldn't be kept.")
+                        !signed -> tr("The signature couldn't be kept.")
+                        else -> null
+                    }
                 }
             }
-            failed?.let { showNotice(it, warning = true) }
+            if (session === origin && artworkDir?.path == dir) failed?.let { showNotice(it, warning = true) }
         }
     }
 

@@ -11,8 +11,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,8 +34,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -65,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.canvas.CanvasViewModel
 import hex.vncvltvred.menrva.canvas.TimeLapse
+import hex.vncvltvred.menrva.core.CanvasSession
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -138,7 +137,15 @@ private val InfoTabs get() = listOf(
 @Composable
 fun CanvasInfo(vm: CanvasViewModel) {
     val session = vm.session ?: return
-    val dir = vm.artworkFolder()
+    val owner = vm.canvasInfoOwner(session) ?: return
+    val dir = owner.folder?.let { File(it) }
+    key(session, owner.folder, owner.visit) {
+        CanvasInfoOwned(vm, session, dir, owner)
+    }
+}
+
+@Composable
+private fun CanvasInfoOwned(vm: CanvasViewModel, session: CanvasSession, dir: File?, owner: CanvasInfoOwner) {
     val about = remember(dir) { dir?.let { File(it, "about") } }
     val info = remember { vm.artworkInfo() }
     var page by remember { mutableIntStateOf(0) }
@@ -150,14 +157,17 @@ fun CanvasInfo(vm: CanvasViewModel) {
     // the profile picked on its page, set on Done
     var profile by remember { mutableStateOf(session.profile()) }
     var askProfile by remember { mutableStateOf(false) }
-    val signature = remember { mutableStateListOf<List<Offset>>().apply { addAll(readSignature(dir)) } }
+    val signature = remember { CanvasSignatureDraft(readSignature(dir)) }
     val context = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let {
             scope.launch {
                 // a profile of the canvas's kind is picked to change to
-                vm.importProfile(it)?.takeIf { name -> hex.vncvltvred.menrva.core.isCmykProfile(name) == session.isCmyk() }?.let { name -> profile = name }
+                if (vm.ownsCanvasInfo(owner)) {
+                    val imported = vm.importProfile(it)
+                    if (imported != null && vm.ownsCanvasInfo(owner) && hex.vncvltvred.menrva.core.isCmykProfile(imported) == session.isCmyk()) profile = imported
+                }
             }
         }
     }
@@ -170,16 +180,17 @@ fun CanvasInfo(vm: CanvasViewModel) {
         }
     }
     fun close() {
-        vm.canvasInfoOpen = false
+        if (vm.ownsCanvasInfo(owner)) vm.canvasInfoOpen = false
     }
     fun done(asked: Boolean = false) {
+        if (!vm.ownsCanvasInfo(owner)) return
         // another profile is asked about first, as measured (a time-lapse recorded or not)
         if (!asked && profile != session.profile()) {
             askProfile = true
             return
         }
-        vm.changeArtworkInfo(name.takeUnless { it == initialDisplayName }.orEmpty(), author)
-        vm.keepAbout(newPhoto, signature.map { s -> s.flatMap { listOf(it.x, it.y) } })
+        if (!vm.changeArtworkInfo(owner, name.takeUnless { it == initialDisplayName }.orEmpty(), author)) return
+        vm.keepAbout(owner, newPhoto, signature.edit())
         if (profile != session.profile()) vm.changeProfile(profile)
         close()
     }
@@ -311,8 +322,10 @@ fun CanvasInfo(vm: CanvasViewModel) {
             cancel = tr("Don't change"),
             onCancel = {
                 askProfile = false
-                profile = session.profile()
-                done(asked = true)
+                if (vm.ownsCanvasInfo(owner)) {
+                    profile = session.profile()
+                    done(asked = true)
+                }
             },
             onAction = {
                 askProfile = false
@@ -364,7 +377,7 @@ private fun Rows(rows: List<Pair<String, String>>, tall: Int = 50) {
 
 /** The author: a photo (tap for another), "Made by" and the name, and a signature drawn on a line. */
 @Composable
-private fun AboutCard(photo: ImageBitmap?, author: String, onAuthor: (String) -> Unit, onPhoto: () -> Unit, signature: MutableList<List<Offset>>) {
+private fun AboutCard(photo: ImageBitmap?, author: String, onAuthor: (String) -> Unit, onPhoto: () -> Unit, signature: CanvasSignatureDraft) {
     Box(Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(CardCorner)).background(CardFill)) {
         Box(
             Modifier.align(Alignment.TopCenter).padding(top = 30.dp).size(97.dp).clip(CircleShape).background(PhotoFill).clickable(onClick = onPhoto),
@@ -390,26 +403,12 @@ private fun AboutCard(photo: ImageBitmap?, author: String, onAuthor: (String) ->
         // the signature: drawn with a finger or pen over the dashed line
         Box(Modifier.align(Alignment.TopCenter).padding(top = 180.dp).size(401.dp, 121.dp)) {
             Canvas(
-                Modifier.fillMaxSize().pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown()
-                        down.consume()
-                        val line = mutableListOf(Offset(down.position.x / size.width, down.position.y / size.height))
-                        signature.add(line.toList())
-                        while (true) {
-                            val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
-                            if (!c.pressed) break
-                            line.add(Offset(c.position.x / size.width, c.position.y / size.height))
-                            signature[signature.size - 1] = line.toList()
-                            c.consume()
-                        }
-                    }
-                },
+                Modifier.fillMaxSize().signing(signature),
             ) {
                 val lineY = 82.dp.toPx()
                 val from = (size.width - 305.dp.toPx()) / 2f
                 drawLine(SignLine, Offset(from, lineY), Offset(from + 305.dp.toPx(), lineY), 1.5.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 4.dp.toPx())))
-                for (stroke in signature) {
+                for (stroke in signature.strokes) {
                     val path = Path()
                     stroke.forEachIndexed { i, p -> if (i == 0) path.moveTo(p.x * size.width, p.y * size.height) else path.lineTo(p.x * size.width, p.y * size.height) }
                     drawPath(path, Ink, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))

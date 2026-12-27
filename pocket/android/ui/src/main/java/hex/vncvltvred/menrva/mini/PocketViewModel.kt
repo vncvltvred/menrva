@@ -51,6 +51,8 @@ import hex.vncvltvred.menrva.core.presetWidth
 import hex.vncvltvred.menrva.core.saveFailureToTell
 import hex.vncvltvred.menrva.core.textBox
 import hex.vncvltvred.menrva.core.textStyleFaces
+import hex.vncvltvred.menrva.ui.CanvasAboutWrites
+import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1510,7 +1512,21 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Canvas information (Actions › Canvas) is open over everything. */
-    var canvasInfoOpen by mutableStateOf(false)
+    private var canvasInfoShown by mutableStateOf(false)
+    private var canvasInfoVisit by mutableStateOf(Any())
+    var canvasInfoOpen: Boolean
+        get() = canvasInfoShown
+        set(value) {
+            if (canvasInfoShown == value) return
+            if (value) canvasInfoVisit = Any()
+            canvasInfoShown = value
+        }
+
+    internal fun canvasInfoOwner(origin: CanvasSession): CanvasInfoOwner? =
+        if (session === origin) CanvasInfoOwner(origin, (screen as? PocketScreen.Canvas)?.dir, canvasInfoVisit) else null
+
+    internal fun ownsCanvasInfo(owner: CanvasInfoOwner): Boolean =
+        owner.matches(session, (screen as? PocketScreen.Canvas)?.dir, canvasInfoVisit, canvasInfoOpen && !leaving)
 
     fun openCanvasInfo() {
         open(null)
@@ -1520,11 +1536,14 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     /**
      * Canvas information's Done: the artwork's [name] (unless blank) and [author]; the author's
      * [photo] (a picture's bytes, if one was picked) and [signature] (strokes of x, y across its
-     * box) kept in the artwork's folder off the main thread; and the colour profile [profile], if
-     * another was picked (the colour in use turned into it).
+     * box, null when untouched) kept in the artwork's folder off the main thread; and the colour
+     * profile [profile], if another was picked (the colour in use turned into it).
      */
-    fun keepCanvasInfo(name: String, author: String, photo: ByteArray?, signature: List<List<Float>>, profile: String?) {
-        val s = session ?: return
+    internal fun keepCanvasInfo(
+        owner: CanvasInfoOwner, name: String, author: String, photo: ByteArray?, signature: List<List<Float>>?, profile: String?,
+    ): Boolean {
+        if (!ownsCanvasInfo(owner)) return false
+        val s = session ?: return false
         if (name.isNotBlank()) s.setName(name.trim())
         s.setAuthor(author)
         if (profile != null) {
@@ -1535,14 +1554,19 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                 s.setColor(((to shr 16) and 0xFF) / 255f, ((to shr 8) and 0xFF) / 255f, (to and 0xFF) / 255f)
             }
         }
-        val dir = (screen as? PocketScreen.Canvas)?.dir
-        if (dir != null) {
-            viewModelScope.launch(Dispatchers.IO) {
-                if (photo != null) runCatching { hex.vncvltvred.menrva.core.writePhoto(dir, photo) }.onFailure { Log.e(TAG, "keeping the photo", it) }
-                runCatching { hex.vncvltvred.menrva.core.writeSignature(dir, signature) }.onFailure { Log.e(TAG, "keeping the signature", it) }
+        val dir = owner.folder
+        if (dir != null && (photo != null || signature != null)) {
+            viewModelScope.launch {
+                CanvasAboutWrites.lock.withLock {
+                    withContext(Dispatchers.IO) {
+                        if (photo != null) runCatching { hex.vncvltvred.menrva.core.writePhoto(dir, photo) }.onFailure { Log.e(TAG, "keeping the photo", it) }
+                        runCatching { hex.vncvltvred.menrva.core.writeSignatureEdit(dir, signature) }.onFailure { Log.e(TAG, "keeping the signature", it) }
+                    }
+                }
             }
         }
         changed()
+        return true
     }
 
     /** The cluster and the side bar have stepped aside while painting (Auto-hide Interface). */
@@ -2658,6 +2682,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         // a colour set without a change heard of yet, kept as the canvas goes
         if (s != null) keepColour(s)
         val waitFor = released
+        canvasInfoOpen = false
         screen = backFrom(canvas) ?: PocketScreen.Gallery
         session = null
         followStrokeSound()
