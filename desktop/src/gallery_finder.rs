@@ -49,6 +49,8 @@ struct Slots {
 struct Shared {
     slots: Mutex<Slots>,
     ready: Condvar,
+    #[cfg(test)]
+    query_checkpoint: Mutex<Option<Arc<dyn Fn(Owner) + Send + Sync>>>,
 }
 
 /// One running job, one replaceable pending job and one completion. Index
@@ -72,7 +74,21 @@ impl SearchWorker {
                     slots.pending.take().expect("pending search request") // i18n: literal
                 };
                 let answer = match job.request {
-                    Request::Query(text, size, sort) => Answer::Rows(job.index.query(&text, size, sort)),
+                    Request::Query(text, size, sort) => {
+                        let cancelled = || {
+                            #[cfg(test)]
+                            {
+                                let checkpoint =
+                                    runner.query_checkpoint.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                                if let Some(checkpoint) = checkpoint {
+                                    checkpoint(job.owner);
+                                }
+                            }
+                            let slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
+                            slots.stopped || slots.current != Some(job.owner)
+                        };
+                        Answer::Rows(job.index.query_cancellable(&text, size, sort, cancelled))
+                    }
                     Request::Verify(selection) => Answer::Verified(job.index.validate(&selection).map(|_| ())),
                     Request::Preview(selection) => {
                         let cancelled = || {
@@ -828,6 +844,69 @@ mod tests {
             assert!(Instant::now() < deadline, "Finder did not finish: {:?}", search.status);
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn native_finder_running_query_yields_to_the_latest_of_100_replacements() {
+        let root = Scratch::new("query-cooperative-owner");
+        for n in 0..160 {
+            root.artwork(&format!("art-{n:03}"), &format!("Title {n:03}"), 32);
+        }
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let index = search.index.as_ref().unwrap().clone();
+        assert_eq!(index.rows().len(), 160);
+
+        // Pause the actual old query at its second cooperative check, after
+        // its first 64 rows and before checking current ownership. The
+        // checkpoint holds no worker owner lock, so rapid input still queues.
+        let old =
+            Owner { generation: search.generation.unwrap(), revision: search.revision + 1, ticket: search.ticket + 1 };
+        let counts = Arc::new(Mutex::new(Vec::<Owner>::new()));
+        let (entered, running) = std::sync::mpsc::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let release = Mutex::new(release);
+        let counted = counts.clone();
+        *search.worker.as_ref().unwrap().0.query_checkpoint.lock().unwrap() = Some(Arc::new(move |owner| {
+            let pause = {
+                let mut seen = counted.lock().unwrap();
+                seen.push(owner);
+                owner == old && seen.iter().filter(|&&seen| seen == old).count() == 2
+            };
+            if pause {
+                entered.send(()).unwrap();
+                release.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();
+            }
+        }));
+        search.query = "Title".into();
+        search.sort = FinderSort::Title;
+        search.query_changed();
+        assert_eq!(search.pending, Some(old));
+        running.recv_timeout(Duration::from_secs(8)).expect("running query reached checkpoint");
+        for n in 1..=100 {
+            search.query = format!("Title {n:03}");
+            search.query_changed();
+            search.poll();
+            assert_eq!(search.status, Status::Searching);
+            assert!(search.rows.is_empty() && search.selected.is_none());
+        }
+        let latest = search.pending.unwrap();
+        assert_ne!(old, latest);
+        assert_eq!(latest.revision, old.revision + 100);
+        assert_eq!(latest.ticket, old.ticket + 100);
+        resume.send(()).unwrap();
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert!(Arc::ptr_eq(search.index.as_ref().unwrap(), &index));
+        assert_eq!(search.rows, index.query("Title 100", None, FinderSort::Title).unwrap());
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(index.rows()[search.rows[0]].title, "Title 100");
+        assert!(!search.waiting() && search.pending.is_none());
+        let seen = counts.lock().unwrap();
+        assert_eq!(seen.as_slice(), &[old, old, latest, latest, latest, latest, latest]);
+        assert_eq!(contents(&root.0), before);
+        println!("FINDER_QUERY_LATEST_REPLACES_RUNNING_EXECUTED");
     }
 
     #[test]

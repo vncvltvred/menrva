@@ -32,10 +32,15 @@ const MAX_STACK: usize = 64 * 1024;
 const MAX_TITLE: usize = 4096;
 const MAX_QUERY: usize = 1024;
 const MAX_QUERY_TERMS: usize = 32;
+/// Check ownership before each fixed block of rows, never take the worker's
+/// owner lock for every individual title comparison.
+const QUERY_CANCEL_ROWS: usize = 64;
 
 #[cfg(test)]
 std::thread_local! {
     static ENUMERATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Rows examined, ownership checks, requested stable sorts.
+    static QUERY_WORK: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -624,6 +629,21 @@ impl FinderIndex {
         dimensions: Option<(u32, u32)>,
         sort: FinderSort,
     ) -> Result<Vec<usize>, FinderError> {
+        self.query_cancellable(text, dimensions, sort, || false)
+    }
+
+    /// The same exact immutable index and result ordering, with cooperative
+    /// query-owner checks during the bounded scan and around the stable sort.
+    /// Never return a partial result, even if the current owner changes as a
+    /// sort finishes. A sort that has started is not interrupted inside its
+    /// comparator (the comparator must remain a total order).
+    pub fn query_cancellable(
+        &self,
+        text: &str,
+        dimensions: Option<(u32, u32)>,
+        sort: FinderSort,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<usize>, FinderError> {
         if text.len() > MAX_QUERY {
             return Err(FinderError::QueryTooLong);
         }
@@ -634,20 +654,46 @@ impl FinderIndex {
         if words.len() > MAX_QUERY_TERMS {
             return Err(FinderError::QueryTooLong);
         }
-        if !self.is_current() {
-            return Err(FinderError::StaleSelection);
+        let check = || {
+            #[cfg(test)]
+            QUERY_WORK.with(|w| {
+                let (rows, checks, sorts) = w.get();
+                w.set((rows, checks + 1, sorts));
+            });
+            if cancelled() {
+                Err(FinderError::Cancelled)
+            } else if !self.is_current() {
+                Err(FinderError::StaleSelection)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let mut matches = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if index != 0 && index.is_multiple_of(QUERY_CANCEL_ROWS) {
+                check()?;
+            }
+            #[cfg(test)]
+            QUERY_WORK.with(|w| {
+                let (rows, checks, sorts) = w.get();
+                w.set((rows + 1, checks, sorts));
+            });
+            let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
+            if dimensions.is_none_or(|d| d == (row.width, row.height))
+                && words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word))
+            {
+                matches.push(index);
+            }
         }
-        let mut matches: Vec<_> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
-                (dimensions.is_none_or(|d| d == (row.width, row.height))
-                    && words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word)))
-                .then_some(index)
-            })
-            .collect();
+        check()?;
+        #[cfg(test)]
+        if sort != FinderSort::GalleryOrder {
+            QUERY_WORK.with(|w| {
+                let (rows, checks, sorts) = w.get();
+                w.set((rows, checks, sorts + 1));
+            });
+        }
         match sort {
             FinderSort::GalleryOrder => {}
             FinderSort::MostRecent => matches.sort_by_key(|&i| Reverse(self.rows[i].modified_ms)),
@@ -655,6 +701,9 @@ impl FinderIndex {
             // equal displayed (case-insensitive) titles, including those with aliases.
             FinderSort::Title => matches.sort_by(|&a, &b| self.rows[a].sort_title().cmp(self.rows[b].sort_title())),
         }
+        // The sort is bounded by MAX_ROWS, and remains stable. If ownership
+        // changed during it, discard the entire result rather than publishing it.
+        check()?;
         Ok(matches)
     }
 
@@ -1011,6 +1060,96 @@ mod tests {
             assert_eq!(index.rows().last().unwrap().sort_title(), "i\u{307}");
             assert_eq!(tree(&f.0), before);
         }
+    }
+
+    #[test]
+    fn native_finder_query_cancellation_bounds_scan_skips_sort_and_keeps_exact_order() {
+        let f = Fixture::new();
+        for n in 0..160 {
+            let title = match n % 4 {
+                0 => "Ink",
+                1 => "ink",
+                2 => "Ink Lab",
+                _ => "Oil",
+            };
+            f.artwork(&format!("art-{n:03}"), title, if n % 2 == 0 { 16 } else { 32 });
+        }
+        let before = tree(&f.0);
+        let mut index = f.capture();
+        assert_eq!(index.rows.len(), 160);
+        for (n, row) in index.rows.iter_mut().enumerate() {
+            row.modified_ms = (n % 3) as i64;
+        }
+        let epoch = Arc::new(AtomicU64::new(1));
+        index.epoch = Some((epoch.clone(), 1));
+        // Same old stable filtering/sort algorithm on this exact index,
+        // including equal case-folded titles and tied modification times.
+        let prior = |text: &str, dimensions: Option<(u32, u32)>, sort: FinderSort| {
+            let lowered = text.to_lowercase();
+            let mut words: Vec<_> = lowered.split_whitespace().collect();
+            words.sort_unstable();
+            words.dedup();
+            let mut matches: Vec<_> = index
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
+                    (dimensions.is_none_or(|d| d == (row.width, row.height))
+                        && words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word)))
+                    .then_some(i)
+                })
+                .collect();
+            match sort {
+                FinderSort::GalleryOrder => {}
+                FinderSort::MostRecent => matches.sort_by_key(|&i| Reverse(index.rows[i].modified_ms)),
+                FinderSort::Title => {
+                    matches.sort_by(|&a, &b| index.rows[a].sort_title().cmp(index.rows[b].sort_title()))
+                }
+            }
+            matches
+        };
+        for sort in [FinderSort::GalleryOrder, FinderSort::MostRecent, FinderSort::Title] {
+            for (text, dimensions) in [("", None), ("INK ink", None), ("ink", Some((16, 32))), ("not there", None)] {
+                QUERY_WORK.with(|w| w.set((0, 0, 0)));
+                assert_eq!(
+                    index.query_cancellable(text, dimensions, sort, || false).unwrap(),
+                    prior(text, dimensions, sort)
+                );
+                assert_eq!(
+                    QUERY_WORK.with(std::cell::Cell::get),
+                    (160, 5, usize::from(sort != FinderSort::GalleryOrder))
+                );
+            }
+        }
+        for (cancel_on, expected) in [(1, (0, 1, 0)), (2, (64, 2, 0)), (4, (160, 4, 0)), (5, (160, 5, 1))] {
+            let checks = std::cell::Cell::new(0);
+            let cancelled = || {
+                checks.set(checks.get() + 1);
+                checks.get() == cancel_on
+            };
+            QUERY_WORK.with(|w| w.set((0, 0, 0)));
+            assert_eq!(index.query_cancellable("", None, FinderSort::Title, cancelled), Err(FinderError::Cancelled));
+            assert_eq!(QUERY_WORK.with(std::cell::Cell::get), expected);
+        }
+        // A surviving current query is still valid after the canceled ones.
+        assert_eq!(index.query("ink", None, FinderSort::Title).unwrap(), prior("ink", None, FinderSort::Title));
+        let checks = std::cell::Cell::new(0);
+        QUERY_WORK.with(|w| w.set((0, 0, 0)));
+        assert_eq!(
+            index.query_cancellable("", None, FinderSort::Title, || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 2 {
+                    epoch.store(2, Ordering::Release);
+                }
+                false
+            }),
+            Err(FinderError::StaleSelection)
+        );
+        assert_eq!(QUERY_WORK.with(std::cell::Cell::get), (64, 2, 0));
+        assert!(!index.is_current());
+        assert_eq!(tree(&f.0), before);
+        println!("FINDER_QUERY_COOPERATIVE_SCAN_WORK_EXECUTED");
     }
 
     #[test]
