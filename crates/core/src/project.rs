@@ -4029,6 +4029,19 @@ pub fn write_signature(dir: String, strokes: Vec<Vec<f32>>) -> Result<(), Mobile
     })
 }
 
+/// Keeps an explicitly edited signature. None means the user did not touch the signature, even
+/// if its old file could not be read or decoded; do not create, replace or repair anything then.
+/// An empty Some is the user's explicit clear. The artwork's folder must still exist.
+#[uniffi::export]
+pub fn write_signature_edit(dir: String, strokes: Option<Vec<Vec<f32>>>) -> Result<(), MobileError> {
+    let Some(strokes) = strokes else { return Ok(()) };
+    let saving = |e| file_error(crate::message!("keeping the signature"), e);
+    if !fs::symlink_metadata(&dir).map_err(saving)?.file_type().is_dir() {
+        return Err(saving(std::io::Error::from(std::io::ErrorKind::NotADirectory)));
+    }
+    write_signature(dir, strokes)
+}
+
 /// Keeps the picture `bytes` as the author's photo in the artwork's folder `dir`, in the old
 /// one's place only once written whole.
 #[uniffi::export]
@@ -6130,6 +6143,46 @@ mod signature_tests {
         assert_eq!(fs::read(&final_path).unwrap(), b"old");
         assert_eq!(fs::read(seen.into_inner().unwrap()).unwrap(), b"foreign");
         assert!(preserved.is_file());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn untouched_signature_edit_keeps_unreadable_bytes_and_explicit_clear_is_atomic() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let dir = std::env::temp_dir().join(format!("menrva-signature-edit-{}", crate::gallery::fresh_name()));
+        let path = dir.to_string_lossy().into_owned();
+        write_signature_edit(path.clone(), None).unwrap();
+        assert!(!dir.exists());
+        assert!(write_signature_edit(path.clone(), Some(Vec::new())).is_err());
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        write_signature_edit(path.clone(), None).unwrap();
+        assert!(!dir.join("about").exists());
+        let about = dir.join("about");
+        fs::create_dir(&about).unwrap();
+        let signature = about.join("signature.json");
+        let unreadable = b"not a signature\x00\xff (keep exact bytes)";
+        fs::write(&signature, unreadable).unwrap();
+        assert!(read_signature(path.clone()).is_empty());
+        write_signature_edit(path.clone(), None).unwrap();
+        write_photo(path.clone(), b"new author photo".to_vec()).unwrap();
+        assert_eq!(fs::read(&signature).unwrap(), unreadable);
+        let disk = crate::storage::FullDisk::at(&dir, 1);
+        assert!(write_signature_edit(path.clone(), Some(Vec::new())).is_err());
+        assert_eq!(fs::read(&signature).unwrap(), unreadable);
+        assert_eq!(fs::read_dir(&about).unwrap().count(), 2);
+        drop(disk);
+        write_signature_edit(path.clone(), Some(Vec::new())).unwrap();
+        assert_eq!(fs::read(&signature).unwrap(), b"[]");
+        let signed = vec![vec![0.2, 0.3, 0.5, 0.7]];
+        write_signature_edit(path.clone(), Some(signed.clone())).unwrap();
+        assert_eq!(read_signature(path.clone()), signed);
+        let literal = b" [ [0.2, 0.3, 0.5, 0.7] ]\n";
+        fs::write(&signature, literal).unwrap();
+        write_signature_edit(path, None).unwrap();
+        assert_eq!(fs::read(&signature).unwrap(), literal);
+        assert_eq!(fs::read_dir(&about).unwrap().count(), 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 
