@@ -1054,6 +1054,99 @@ mod tests {
         assert_eq!(gpu.errors(), 0);
     }
     #[test]
+    fn oil_bound_material_gpu_exact_metadata_budget_includes_redo_only_owners() {
+        use menrva_engine::material_binding::{BlobKind, BlobRef, COHORTS_MAX, HISTORY_METADATA_MAX};
+        use std::sync::Arc;
+        let gpu = Gpu::headless().expect("actual metadata custody requires GPU");
+        let mut doc = Document::new(4, 4);
+        let id = doc.add_layer();
+        let mut c = Canvas::new(&gpu, &doc).unwrap();
+        c.render(&gpu, &mut doc, None);
+        c.keep_steps(16);
+        let palette = BlobRef::from_body(BlobKind::Palette, Arc::from(&b"PCSPAL1\0p"[..])).unwrap();
+        let palette_len = palette.bytes().unwrap().len();
+        // Opaque carrier fixture only, not a claim these padded bytes are
+        // canonical typed cohort books (the core separately validates those).
+        let cohort = |i: u8, len: usize| {
+            let mut bytes = vec![i; len];
+            bytes[..8].copy_from_slice(b"PCOILCH1");
+            BlobRef::from_body(BlobKind::Cohorts, bytes.into()).unwrap()
+        };
+        assert_eq!(HISTORY_METADATA_MAX, 8 * COHORTS_MAX);
+        let bindings: Vec<_> = (1..=8u8)
+            .map(|i| {
+                let len = if i == 8 { COHORTS_MAX - palette_len } else { COHORTS_MAX };
+                MaterialBinding::new(u64::from(i), palette.clone(), Some(cohort(i, len))).unwrap()
+            })
+            .collect();
+        let exact_cap =
+            bindings.iter().map(|b| b.cohorts().unwrap().bytes().unwrap().len()).sum::<usize>() + palette_len;
+        assert_eq!(exact_cap, HISTORY_METADATA_MAX);
+        let rect = IRect::new(0, 0, 2, 2);
+        let vis = [24, 15, 10, 40].repeat(4);
+        let p = planes(4, 12);
+        let cv = c.id();
+        let blank = snapshot(&c, &gpu, id);
+        for binding in &bindings {
+            let rev = c.layer_version(id);
+            assert!(
+                c.commit_bound_oil_material_region(&gpu, &doc, id, cv, rev, rect, &vis, &p, binding.clone()).unwrap()
+            );
+        }
+        let painted = snapshot(&c, &gpu, id);
+        for _ in &bindings {
+            c.undo();
+            c.render(&gpu, &mut doc, None);
+        }
+        assert_eq!(snapshot(&c, &gpu, id), blank);
+        assert!(c.store(id).is_none() && c.undo.is_empty());
+        assert_eq!(c.redo.len(), bindings.len());
+        let mut table = BlobTable::default();
+        for step in &c.redo {
+            for (_, store) in &step.stores {
+                if let Some(binding) = store.as_ref().and_then(|s| s.material.as_ref()) {
+                    table.add_binding(binding).unwrap();
+                }
+            }
+        }
+        assert_eq!((table.bytes(), table.len()), (HISTORY_METADATA_MAX, 9));
+        // The only charged metadata is in real redo. Its exact duplicate
+        // remains admitted; any additional distinct body is over the cap.
+        assert!(c.check_material_metadata_budget(&bindings[0]).is_ok());
+        let novel = MaterialBinding::new(1, palette.clone(), Some(cohort(9, 9))).unwrap();
+        let history = c.history_at();
+        let rev = c.layer_version(id);
+        let next_plane = c.next_plane;
+        let refusal = c.commit_bound_oil_material_region(&gpu, &doc, id, cv, rev, rect, &vis, &p, novel);
+        assert!(matches!(refusal, Err(GpuError::Failed(why)) if why.contains("Capacity")));
+        assert_eq!(snapshot(&c, &gpu, id), blank);
+        assert_eq!((c.history_at(), c.layer_version(id), c.next_plane), (history, rev, next_plane));
+        assert!(c.store(id).is_none());
+        for binding in &bindings {
+            c.redo();
+            c.render(&gpu, &mut doc, None);
+            assert_eq!(c.store(id).unwrap().material.as_ref(), Some(binding));
+            assert_eq!(snapshot(&c, &gpu, id), painted);
+        }
+        assert!(!c.can_redo());
+
+        // A real branch using a body already retained at the exact boundary
+        // can commit and clears redo in the usual way only after admission.
+        for _ in &bindings {
+            c.undo();
+            c.render(&gpu, &mut doc, None);
+        }
+        let rev = c.layer_version(id);
+        assert!(
+            c.commit_bound_oil_material_region(&gpu, &doc, id, cv, rev, rect, &vis, &p, bindings[0].clone()).unwrap()
+        );
+        assert_eq!(snapshot(&c, &gpu, id), painted);
+        assert_eq!(c.store(id).unwrap().material.as_ref(), Some(&bindings[0]));
+        assert_eq!(c.steps_ahead(), (1, 0));
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn oil_material_gpu_raw_private_planes_reject_ordinary_writes_including_redo() {
         let gpu = Gpu::headless().expect("actual material GPU required");
         let mut doc = Document::new(4, 4);
