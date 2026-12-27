@@ -136,6 +136,9 @@ final class ModelScene {
     func start() {
         let info = session.modelInfo()
         open = info != nil
+        if open {
+            model.resetLayerThumbnails()
+        }
         textureSets = info?.textureSets ?? []
         textureSet = Int(session.textureSet())
         flat = session.modelFlat()
@@ -233,7 +236,9 @@ final class ModelScene {
         readMeshes()
         openSubmesh = activeMeshes.first
         followTextureSet()
-        model.refresh()
+        if !follow() {
+            model.refresh()
+        }
         model.showNotice(said)
     }
 
@@ -320,6 +325,7 @@ final class ModelScene {
         let actual = Int(session.textureSet())
         guard actual != textureSet else { return }
         closeTray()
+        model.resetLayerThumbnails()
         textureSet = actual
     }
 
@@ -370,14 +376,16 @@ final class ModelScene {
 
     /// The channel and tile as the core has them now (a tile chosen, or its choice undone or
     /// redone), the channel's own colour shown.
-    func follow() {
-        guard open else { return }
+    @discardableResult
+    func follow() -> Bool {
+        guard open else { return false }
         tileChosen = session.channelTileChosen()
         let now = Int(session.modelChannel())
-        guard now != channel else { return }
+        guard now != channel else { return false }
         if channelColors.indices.contains(channel) {
             channelColors[channel] = [model.hue, model.saturation, model.brightness]
         }
+        model.resetLayerThumbnails()
         channel = now
         let kept = channelColors.indices.contains(now) ? channelColors[now] : nil
         // roughness and metalness start black
@@ -385,7 +393,10 @@ final class ModelScene {
             model.setColor(hue: c[0], saturation: c[1], brightness: c[2])
         }
         model.refresh()
-        model.refreshThumbnails()
+        if !model.layersShown {
+            model.refreshThumbnails()
+        }
+        return true
     }
 
     /// What undo or redo changed on the model: the meshes, the channel, and the pictures the

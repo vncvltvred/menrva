@@ -334,6 +334,15 @@ final class CanvasModel {
     private(set) var thumbnails: [UInt64: UIImage] = [:]
     /// The pixels' version each thumbnail was read at: read again only once its layer's is new.
     @ObservationIgnored private var thumbnailVersions: [UInt64: UInt64] = [:]
+    @ObservationIgnored private var activeModelThumbnailVersions: [UInt64: ModelChannelThumbnailVersion] = [:]
+    @ObservationIgnored private let activeModelThumbnailOwner = ActiveModelThumbnailOwner()
+
+    func resetLayerThumbnails() {
+        activeModelThumbnailOwner.revoke()
+        activeModelThumbnailVersions.removeAll()
+        thumbnails.removeAll()
+        thumbnailVersions.removeAll()
+    }
     /// The blend modes, for the letters on the layers' rows.
     @ObservationIgnored let blendModeList = blendModes()
 
@@ -520,6 +529,9 @@ final class CanvasModel {
                 try? await Task.sleep(for: .milliseconds(32))
             }
             self?.refreshFlags()
+            if let model = self, model.scene.open, model.layersShown {
+                model.refreshThumbnails()
+            }
             if let model = self, let recovery = model.session.takeMaterialRecoveryNotice() {
                 model.materialRecoveryMessage = materialRecoveryWords(recovery)
             }
@@ -2439,6 +2451,10 @@ final class CanvasModel {
     /// Reads again the thumbnails of the layers whose pixels changed since theirs was read (or have
     /// none), off the main thread.
     func refreshThumbnails() {
+        if scene.open {
+            refreshActiveModelLayerThumbnails()
+            return
+        }
         let session = session
         let known = thumbnailVersions
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2450,9 +2466,59 @@ final class CanvasModel {
             }
             guard !read.isEmpty else { return }
             DispatchQueue.main.async {
+                // A model can finish opening after its initial ordinary-canvas refresh.
+                guard let self, !self.scene.open else { return }
                 for (id, version, image) in read {
-                    self?.thumbnails[id] = image
-                    self?.thumbnailVersions[id] = version
+                    self.thumbnails[id] = image
+                    self.thumbnailVersions[id] = version
+                }
+            }
+        }
+    }
+
+    /// Read the exact active model rows, keeping one batch of native reads and one publication.
+    private func refreshActiveModelLayerThumbnails() {
+        let session = session
+        let batch = activeModelThumbnailOwner.batch(session: session, part: scene.textureSet, channel: scene.channel)
+        let visit = batch.visit
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let sources = session.mobileActiveModelLayerSources(part: UInt32(visit.part), channel: UInt32(visit.channel)) else { return }
+            DispatchQueue.main.async {
+                guard let self,
+                      self.activeModelThumbnailOwner.accepts(batch, session: session, part: self.scene.textureSet, channel: self.scene.channel) else { return }
+                let live = Set(self.layers.map(\.id))
+                self.activeModelThumbnailOwner.retain(live)
+                if self.activeModelThumbnailVersions.keys.contains(where: { !live.contains($0) }) {
+                    self.activeModelThumbnailVersions = self.activeModelThumbnailVersions.filter { live.contains($0.key) }
+                }
+                if self.thumbnails.keys.contains(where: { !live.contains($0) }) {
+                    self.thumbnails = self.thumbnails.filter { live.contains($0.key) }
+                }
+                let requests = sources.compactMap { source -> ActiveModelThumbnailOwner.Request? in
+                    guard live.contains(source.id),
+                          source.pending || self.thumbnails[source.id] == nil || self.activeModelThumbnailVersions[source.id] != source.version else { return nil }
+                    return self.activeModelThumbnailOwner.read(batch, layer: source.id)
+                }
+                guard !requests.isEmpty else { return }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    var read: [(ActiveModelThumbnailOwner.Request, ModelChannelThumbnailVersion, UIImage)] = []
+                    for request in requests {
+                        if let result = session.mobileActiveModelLayerThumbnail(part: UInt32(visit.part), channel: UInt32(visit.channel), id: request.layer, maxSide: Self.thumbSide),
+                           let image = Self.image(result.image) {
+                            read.append((request, result.version, image))
+                        }
+                    }
+                    guard !read.isEmpty else { return }
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        let live = Set(self.layers.map(\.id))
+                        for (request, version, image) in read {
+                            guard self.activeModelThumbnailOwner.accepts(request, session: session, part: self.scene.textureSet, channel: self.scene.channel),
+                                  live.contains(request.layer) else { continue }
+                            self.thumbnails[request.layer] = image
+                            self.activeModelThumbnailVersions[request.layer] = version
+                        }
+                    }
                 }
             }
         }
@@ -3123,9 +3189,9 @@ final class CanvasModel {
     /// layers, their thumbnails and the undo buttons read again.
     private func reopenedAgain(_ count: UInt64) {
         reopenedSeen = count
-        thumbnails.removeAll()
-        thumbnailVersions.removeAll()
+        resetLayerThumbnails()
         scene.resetMaterialThumbnails()
+        _ = scene.follow()
         refresh()
         refreshView()
         refreshThumbnails()
@@ -3161,6 +3227,7 @@ final class CanvasModel {
 
     /// The artwork is being left: nothing goes on watching it.
     func stopWatching() {
+        activeModelThumbnailOwner.revoke()
         saveWatch?.invalidate()
         saveWatch = nil
         settling?.invalidate()
