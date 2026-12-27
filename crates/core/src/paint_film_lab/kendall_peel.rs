@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(a.inextensible, Some(Inextensible::NoFiniteForce));
         assert!(a.zero_angle_limit);
         let b = Input { strip, mode: Mode::ForceForEnergy(q(-0., Unit::MilliNewtonPerMetre)) }.calculate().unwrap();
-        assert_eq!(b.force_n.to_bits(), 0.);
+        assert_eq!(b.force_n.to_bits(), 0.0_f64.to_bits());
         assert_eq!(b.energy_j_m2, 0.);
         assert_eq!(b.elastic_share, None);
         assert_eq!(b.inextensible, Some(Inextensible::Indeterminate));
