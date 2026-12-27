@@ -116,9 +116,40 @@ impl From<&Palette> for PaletteInfo {
     }
 }
 
+/// Existing stored v1 paths may have included a hidden endpoint. Compare
+/// only the active source controls and complete ordered sample/page identity,
+/// without migrating, renaming, or rewriting any existing palette.
+fn same_study_identity(a: &MunsellStudyIdentity, b: &MunsellStudyIdentity) -> bool {
+    if a == b {
+        return true;
+    }
+    use MunsellStudySource::Path;
+    let (
+        Path { path: ap, anchor: aa, steps: as_, hue_travel: ah, value: av, chroma: ac, displayable: ad },
+        Path { path: bp, anchor: ba, steps: bs, hue_travel: bh, value: bv, chroma: bc, displayable: bd },
+    ) = (&a.source, &b.source)
+    else {
+        return false;
+    };
+    a.version == b.version
+        && a.samples == b.samples
+        && a.page == b.page
+        && a.pages == b.pages
+        && ap == bp
+        && aa == ba
+        && as_ == bs
+        && ah == bh
+        && (ap == &MunsellStudyPath::Flat || av == bv)
+        && (ap == &MunsellStudyPath::Cylindrical || ac == bc)
+        && ad == bd
+}
+
 fn same_study_page(a: &Palette, b: &Palette) -> bool {
     a.colors == b.colors
-        && a.munsell_study.as_ref().zip(b.munsell_study.as_ref()).is_some_and(|(a, b)| a.identity == b.identity)
+        && a.munsell_study
+            .as_ref()
+            .zip(b.munsell_study.as_ref())
+            .is_some_and(|(a, b)| same_study_identity(&a.identity, &b.identity))
 }
 
 /// The palettes kept in `file` and which is the default, or why they can't be had.
@@ -582,7 +613,7 @@ impl Palettes {
     pub fn add_munsell_path(&self, spec: crate::munsell::path::Spec) -> Option<MunsellPaletteReceipt> {
         use crate::munsell::{
             chips,
-            path::{Kind, compose, study_receipt},
+            path::{Kind, compose, receipt_controls, study_receipt},
         };
         let refs = compose(spec)?;
         if refs.len() > palette::SLOTS || refs.iter().any(|s| !chips()[s.selected].in_gamut) {
@@ -598,13 +629,14 @@ impl Palettes {
             Kind::Conical => MunsellStudyPath::Conical,
             Kind::Circuit => MunsellStudyPath::Circuit,
         };
+        let (value, chroma) = receipt_controls(spec);
         let source = MunsellStudySource::Path {
             path,
             anchor: study_sample(chips().get(spec.anchor)?),
             steps: spec.steps,
             hue_travel: spec.hue_travel,
-            value: spec.value,
-            chroma: spec.chroma,
+            value,
+            chroma,
             displayable: spec.displayable,
         };
         let samples = refs.iter().map(|s| study_sample(&chips()[s.selected])).collect();
@@ -1297,13 +1329,12 @@ mod tests {
         owner.rename(index, "Artist trajectory".into());
         assert!(owner.commit_note(&owner.note_draft(index).unwrap(), "my edited note"));
         assert!(!owner.add_munsell_path(spec).unwrap().added);
-        // Flat paths ignore the V endpoint in composition; the user's
-        // distinct requested controls still must not be collapsed by RGB.
+        // Flat paths fix V by their anchor. Hidden V state does not
+        // identify a different authored path or rewrite an artist page.
         let another = Spec { value: 6, ..spec };
-        assert!(owner.add_munsell_path(another).unwrap().added);
-        let other = owner.kept().0.last().unwrap().clone();
-        assert_eq!(other.colors, original.colors);
-        assert_ne!(other.munsell_study.unwrap().identity, provenance.identity);
+        let before_hidden = owner.kept().0.clone();
+        assert!(!owner.add_munsell_path(another).unwrap().added);
+        assert_eq!(owner.kept().0, before_hidden);
         assert_eq!(owner.note_draft(index).unwrap().name(), "Artist trajectory");
         assert_eq!(owner.note_draft(index).unwrap().note(), "my edited note");
 
@@ -1328,6 +1359,100 @@ mod tests {
         assert_eq!(owner.note_draft(index).unwrap().note(), "key annotation");
         assert!(owner.add_munsell_key_selection(key, &[a, a]).is_none());
         assert_eq!(owner.default_palette(), 0);
+    }
+
+    #[test]
+    fn native_munsell_path_fixed_axis_receipt_preserves_legacy_artist_rows_and_active_direction() {
+        use crate::munsell::{
+            lookup_notation,
+            path::{Kind, Spec, compose},
+        };
+        let root = palette_test_path("munsell-path-fixed");
+        std::fs::create_dir(&root).unwrap();
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Scratch(root);
+        let file = root.0.join("palettes.json");
+        let open = || Palettes::open(file.to_string_lossy().into_owned());
+        let owner = open();
+        owner.choose_default(1);
+        let anchor = lookup_notation("5R 5/2").unwrap();
+        let flat = Spec { anchor, kind: Kind::Flat, steps: 3, hue_travel: 2, value: 9, chroma: 2, displayable: true };
+        let cyl = Spec { kind: Kind::Cylindrical, value: 7, chroma: 38, ..flat };
+        let flat_at = owner.list().len();
+        assert!(owner.add_munsell_path(flat).unwrap().added);
+        assert!(owner.add_munsell_path(cyl).unwrap().added);
+        let cyl_at = flat_at + 1;
+        let saved = owner.kept().0.clone();
+        for (i, value, chroma) in [(flat_at, 5, 2), (cyl_at, 7, 2)] {
+            let identity = &saved[i].munsell_study.as_ref().unwrap().identity;
+            assert!(
+                matches!(&identity.source, MunsellStudySource::Path {value: v, chroma: c, ..} if (*v,*c)==(value,chroma))
+            );
+        }
+        assert!(saved[flat_at].note.as_deref().unwrap().contains("(V fixed by anchor)"));
+        assert!(saved[cyl_at].note.as_deref().unwrap().contains("(C fixed by anchor)"));
+        // Simulate exact v1 stored identities made before the fixed-axis
+        // correction; preserve those rows, user titles, notes and bytes.
+        owner.rename(flat_at as u32, "My flat study".into());
+        assert!(owner.commit_note(&owner.note_draft(flat_at as u32).unwrap(), "artist flat annotation"));
+        owner.rename(cyl_at as u32, "My cylindrical study".into());
+        assert!(owner.commit_note(&owner.note_draft(cyl_at as u32).unwrap(), "artist cylinder annotation"));
+        owner.change(|list, _| {
+            if let MunsellStudySource::Path { value, .. } =
+                &mut list[flat_at].munsell_study.as_mut().unwrap().identity.source
+            {
+                *value = 9;
+            } else {
+                panic!("old flat path identity")
+            }
+            if let MunsellStudySource::Path { chroma, .. } =
+                &mut list[cyl_at].munsell_study.as_mut().unwrap().identity.source
+            {
+                *chroma = 38;
+            } else {
+                panic!("old cylindrical path identity")
+            }
+        });
+        let kept = owner.kept().0.clone();
+        let bytes = std::fs::read(&file).unwrap();
+        drop(owner);
+        let owner = open();
+        assert_eq!(owner.kept().0, kept);
+        for variant in [Spec { value: -4, ..flat }, Spec { chroma: -9, ..cyl }] {
+            let receipt = owner.add_munsell_path(variant).unwrap();
+            assert!(!receipt.added);
+            assert_eq!(receipt.persistence, PaletteSaveStatus::Unchanged);
+        }
+        assert_eq!(owner.kept().0, kept);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(owner.default_palette(), 1);
+
+        let full = Spec { kind: Kind::Circuit, hue_travel: 40, value: 1, chroma: 0, ..flat };
+        let reversed = Spec { hue_travel: -40, ..full };
+        let inverse = Spec { value: -1, ..full };
+        let ids = |spec| compose(spec).unwrap().iter().map(|p| p.selected).collect::<Vec<_>>();
+        assert_eq!(ids(full), ids(reversed));
+        assert_eq!(ids(full), ids(inverse));
+        let first = owner.list().len();
+        for spec in [full, reversed, inverse] {
+            assert!(owner.add_munsell_path(spec).unwrap().added);
+            assert!(!owner.add_munsell_path(spec).unwrap().added);
+        }
+        let final_rows = owner.kept().0.clone();
+        assert_eq!(&final_rows[..first], &kept);
+        for p in &final_rows[first + 1..] {
+            assert_eq!(p.colors, final_rows[first].colors);
+            assert_ne!(
+                p.munsell_study.as_ref().unwrap().identity,
+                final_rows[first].munsell_study.as_ref().unwrap().identity
+            );
+        }
+        assert_eq!(open().kept().0, final_rows);
     }
 
     #[test]

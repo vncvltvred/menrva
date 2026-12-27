@@ -145,14 +145,34 @@ pub fn compose(s: Spec) -> Option<Vec<Step>> {
     }
     Some(out)
 }
+/// The exact authored controls as a receipt: inactive axes are the fixed
+/// anchor coordinates, never a hidden slider's last value. The real atlas
+/// admits chromatic value_tenths only in whole steps (10, 20, ..., 90).
+/// This does not alter the editable Spec, validation, or composed requests.
+pub(crate) fn receipt_controls(s: Spec) -> (i8, i8) {
+    let anchor = &chips()[s.anchor];
+    match s.kind {
+        Kind::Flat => ((anchor.value_tenths / 10) as i8, s.chroma),
+        Kind::Cylindrical => (s.value, anchor.chroma as i8),
+        Kind::Conical | Kind::Circuit => (s.value, s.chroma),
+    }
+}
+
 pub fn study_receipt(s: Spec, steps: &[Step]) -> String {
+    let (value, chroma) = receipt_controls(s);
+    let fixed_axis = match s.kind {
+        Kind::Flat => " (V fixed by anchor)", // i18n: literal — canonical source receipt.
+        Kind::Cylindrical => " (C fixed by anchor)", // i18n: literal — canonical source receipt.
+        _ => "",
+    };
     let mut out = format!(
-        "Munsell {}\nanchor: {} | hue travel: {} | V/C controls: {}/{} | in-gamut only: {}\n",
+        "Munsell {}\nanchor: {} | hue travel: {} | V/C controls: {}/{}{} | in-gamut only: {}\n", // i18n: literal — canonical source receipt.
         s.kind.label(),
         notation(&chips()[s.anchor]),
         s.hue_travel,
-        s.value,
-        s.chroma,
+        value,
+        chroma,
+        fixed_axis,
         s.displayable
     );
     for p in steps {
@@ -178,6 +198,47 @@ pub fn inverse_area(a: usize, b: usize) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::munsell::lookup_notation;
+    #[test]
+    fn path_receipt_canonical_fixed_axes_and_signed_authored_controls() {
+        let anchor = lookup_notation("5R 5/2").unwrap();
+        let flat = Spec { anchor, kind: Kind::Flat, steps: 3, hue_travel: 2, value: 9, chroma: 2, displayable: true };
+        let same_flat = Spec { value: -4, ..flat };
+        let p = compose(flat).unwrap();
+        assert_eq!(compose(same_flat), Some(p.clone()));
+        assert_eq!(receipt_controls(flat), (5, 2));
+        let receipt = study_receipt(flat, &p);
+        assert!(receipt.contains("V/C controls: 5/2 (V fixed by anchor)"));
+        assert_eq!(receipt, study_receipt(same_flat, &p));
+        assert_eq!(flat.value, 9);
+        assert_eq!(same_flat.value, -4);
+
+        let cyl = Spec { kind: Kind::Cylindrical, value: 7, chroma: 38, ..flat };
+        let same_cyl = Spec { chroma: -9, ..cyl };
+        let p = compose(cyl).unwrap();
+        assert_eq!(compose(same_cyl), Some(p.clone()));
+        assert_eq!(receipt_controls(cyl), (7, 2));
+        let receipt = study_receipt(cyl, &p);
+        assert!(receipt.contains("V/C controls: 7/2 (C fixed by anchor)"));
+        assert_eq!(receipt, study_receipt(same_cyl, &p));
+        assert_eq!(cyl.chroma, 38);
+
+        // Three steps on a full turn can sample identical references at
+        // the start, opposite and closure despite opposite authored travel
+        // or signed excursions. Neither active control is canonicalized.
+        let circuit = Spec { kind: Kind::Circuit, hue_travel: 40, value: 1, chroma: 0, ..flat };
+        let reversed = Spec { hue_travel: -40, ..circuit };
+        let inverse = Spec { value: -1, ..circuit };
+        let p = compose(circuit).unwrap();
+        let ids = |steps: &[Step]| steps.iter().map(|s| s.selected).collect::<Vec<_>>();
+        for changed in [reversed, inverse] {
+            let q = compose(changed).unwrap();
+            assert_eq!(ids(&p), ids(&q));
+            assert_ne!(study_receipt(circuit, &p), study_receipt(changed, &q));
+        }
+        assert_eq!(receipt_controls(circuit), (1, 0));
+        assert_eq!(receipt_controls(inverse), (-1, 0));
+    }
+
     #[test]
     fn native_path_exact_wrap_sparse_repeat_and_visible_fallback() {
         let anchor = lookup_notation("10RP 5/4").unwrap();
