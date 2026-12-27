@@ -13,8 +13,9 @@ use menrva_core::munsell::{
         SpectralAppearancePair, compare_appearance, compare_pair, read_file,
     },
 };
+use menrva_core::tr;
 use menrva_core::viewing_conditions::{Surround, ViewingConditions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 mod mismatch;
 mod resolution;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,15 +72,25 @@ impl Slot {
         }
     }
 }
+// Scope confirmation is a declaration about a specific source snapshot,
+// not a reusable checkbox privilege. Only the two passive-reflectance
+// slots keep a bounded snapshot (at most the core's 128 KiB per slot).
+struct ConfirmedSource {
+    path: PathBuf,
+    bytes: Box<[u8]>,
+    method: Method,
+    origin: Origin,
+}
 struct Draft {
     path: String,
     selected_path: Option<PathBuf>,
     name: String,
+    auto_name: Option<String>,
     geometry: Geometry,
     backing: Backing,
     uv: Uv,
     setup: String,
-    confirmed: bool,
+    confirmation: Option<ConfirmedSource>,
     origin: Origin,
 }
 impl Default for Draft {
@@ -88,11 +99,12 @@ impl Default for Draft {
             path: String::new(),
             selected_path: None,
             name: String::new(),
+            auto_name: None,
             geometry: Geometry::Unknown,
             backing: Backing::Unknown,
             uv: Uv::Unknown,
             setup: String::new(),
-            confirmed: false,
+            confirmation: None,
             origin: Origin::Declared,
         }
     }
@@ -100,6 +112,88 @@ impl Default for Draft {
 impl Draft {
     fn path(&self) -> PathBuf {
         self.selected_path.clone().unwrap_or_else(|| PathBuf::from(&self.path))
+    }
+    fn refresh_automatic_name(&mut self, path: &Path) {
+        // Only a label we supplied (or an empty label) follows the file.
+        // Explicitly authored labels are not replaced, even if a new
+        // file has the same basename or the old label resembles one.
+        if self.name.trim().is_empty() || self.auto_name.as_deref() == Some(self.name.as_str()) {
+            self.name =
+                path.file_name().map(|name| name.to_string_lossy().chars().take(64).collect()).unwrap_or_default();
+            self.auto_name = (!self.name.is_empty()).then(|| self.name.clone());
+        } else {
+            self.auto_name = None;
+        }
+    }
+    fn accept_choice(&mut self, choice: Option<(PathBuf, String)>) -> bool {
+        let Some((path, _name)) = choice else {
+            return false; // Cancel leaves every draft/source owner intact.
+        };
+        if self.path() != path {
+            self.confirmation = None;
+        }
+        self.path = path.to_string_lossy().into_owned();
+        self.refresh_automatic_name(&path);
+        self.selected_path = Some(path);
+        true
+    }
+    fn manual_path_changed(&mut self) {
+        // The native PathBuf from a picker may not round-trip through
+        // a lossy display path; an actual manual edit starts a new owner.
+        self.selected_path = None;
+        self.confirmation = None;
+        let path = self.path();
+        self.refresh_automatic_name(&path);
+    }
+    fn method(&self) -> Result<Method, String> {
+        Method::new(self.geometry, self.backing, self.uv, &self.setup).map_err(|e| e.message().to_owned())
+    }
+    fn confirm_source(&mut self) -> Result<(), String> {
+        self.confirmation = None;
+        let path = self.path();
+        let method = self.method()?;
+        let bytes = read_file(&path).map_err(|e| e.message().to_owned())?;
+        self.confirmation =
+            Some(ConfirmedSource { path, bytes: bytes.into_boxed_slice(), method, origin: self.origin });
+        Ok(())
+    }
+    fn confirmed_reflectance(&mut self) -> Result<(Vec<u8>, Method), String> {
+        let stale = || {
+            tr("Reflectance path, declared protocol or file bytes changed. Confirm the current source before importing; the prior admitted source is unchanged.").to_owned()
+        };
+        if self.confirmation.is_none() {
+            return Err(tr("Confirm the current reflectance source and declared protocol before importing.").to_owned());
+        }
+        let path = self.path();
+        let method = match self.method() {
+            Ok(method) => method,
+            Err(e) => {
+                self.confirmation = None;
+                return Err(e);
+            }
+        };
+        if !self
+            .confirmation
+            .as_ref()
+            .is_some_and(|scope| scope.path == path && scope.method == method && scope.origin == self.origin)
+        {
+            self.confirmation = None;
+            return Err(stale());
+        }
+        let bytes = match read_file(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.confirmation = None;
+                return Err(e.message().to_owned());
+            }
+        };
+        if !self.confirmation.as_ref().is_some_and(|scope| scope.bytes.as_ref() == bytes.as_slice()) {
+            self.confirmation = None;
+            return Err(stale());
+        }
+        // Return precisely these verified bytes to the typed CSV parser;
+        // no second reopen between verification and admission.
+        Ok((bytes, method))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,7 +229,12 @@ pub(super) struct SpectralState {
 #[derive(Default)]
 struct Hits {
     slots: [Option<Rect>; 6],
+    path: Option<Rect>,
+    name: Option<Rect>,
+    confirm: Option<Rect>,
+    origin: [Option<Rect>; 2],
     import: Option<Rect>,
+    copy: Option<Rect>,
     calculate: Option<Rect>,
     clear: Option<Rect>,
     appearance_calculate: Option<Rect>,
@@ -162,21 +261,22 @@ fn select<T: Copy + PartialEq>(ui: &mut Ui, id: &str, value: &mut T, all: &[T], 
 impl SpectralState {
     fn import(&mut self, slot: Slot) -> Result<(), String> {
         let i = slot.index();
-        let d = &self.drafts[i];
-        let bytes = read_file(&d.path()).map_err(|e| e.message().to_owned())?;
+        let d = &mut self.drafts[i];
         let err = |e: Error| e.message().to_owned();
         // Construct the entire newly admitted typed value before assigning.
         match slot {
             Slot::A | Slot::B => {
-                let method = Method::new(d.geometry, d.backing, d.uv, &d.setup).map_err(|e| e.message().to_owned())?;
-                let value = Reflectance::from_csv(&d.name, &bytes, method, d.origin, d.confirmed).map_err(err)?;
+                let (bytes, method) = d.confirmed_reflectance()?;
+                let value = Reflectance::from_csv(&d.name, &bytes, method, d.origin, true).map_err(err)?;
                 self.samples[i] = Some(value);
             }
             Slot::ReferenceLight | Slot::AlternateLight => {
+                let bytes = read_file(&d.path()).map_err(err)?;
                 let value = Illuminant::from_csv(&d.name, &bytes).map_err(err)?;
                 self.lights[i - 2] = Some(value);
             }
             Slot::ReferenceObserver | Slot::AlternateObserver => {
+                let bytes = read_file(&d.path()).map_err(err)?;
                 let value = Observer::from_csv(&d.name, &bytes).map_err(err)?;
                 self.observers[i - 4] = Some(value);
             }
@@ -368,25 +468,50 @@ impl SpectralState {
         ui.push_id(("spectral import",i),|ui|{
             ui.strong(slot.label());ui.label(slot.help());
             let d=&mut self.drafts[i];
-            if ui.button("Choose local CSV").clicked(){
-                if let Some((path,name))=crate::files::pick_path("Import local spectral CSV"){
-                    d.path=path.to_string_lossy().into_owned();d.selected_path=Some(path);
-                    if d.name.trim().is_empty(){d.name=name.chars().take(64).collect();}
-                }
+            if ui.button(tr("Choose local CSV")).clicked() &&
+                d.accept_choice(crate::files::pick_path(tr("Import local spectral CSV"))){
+                self.notice[i]=None;
             }
-            if field(ui,"File path (local only)",&mut d.path,4096).changed(){d.selected_path=None;}
-            field(ui,"Source label",&mut d.name,64);
+            let path=field(ui,tr("File path (local only)"),&mut d.path,4096);
+            #[cfg(test)]{self.hits.path=Some(path.rect);}
+            if path.changed(){
+                d.manual_path_changed();self.notice[i]=None;
+            }
+            let name=field(ui,tr("Source label"),&mut d.name,64);
+            #[cfg(test)]{self.hits.name=Some(name.rect);}
+            if name.changed(){
+                d.auto_name=None;self.notice[i]=None;
+            }
             if slot.reflectance(){
-                ui.label("Declare reflectance source");
+                let old=(d.origin,d.geometry,d.backing,d.uv);
+                ui.label(tr("Declare reflectance source"));
                 ui.horizontal_wrapped(|ui|{
-                    ui.selectable_value(&mut d.origin,Origin::Declared,"Declared measured values");
-                    ui.selectable_value(&mut d.origin,Origin::Synthetic,"Authored synthetic exercise");
+                    let _declared=ui.selectable_value(&mut d.origin,Origin::Declared,tr("Declared measured values"));
+                    let _synthetic=ui.selectable_value(&mut d.origin,Origin::Synthetic,tr("Authored synthetic exercise"));
+                    #[cfg(test)]{self.hits.origin=[Some(_declared.rect),Some(_synthetic.rect)];}
                 });
-                ui.label("Reported geometry");select(ui,"geometry",&mut d.geometry,&Geometry::ALL,Geometry::label);
-                ui.label("Backing");select(ui,"backing",&mut d.backing,&Backing::ALL,Backing::label);
-                ui.label("UV");select(ui,"uv",&mut d.uv,&Uv::ALL,Uv::label);
-                field(ui,"Same specific instrument/setup, reference, aperture and finish ID",&mut d.setup,96);
-                ui.checkbox(&mut d.confirmed,"Confirm bounded opaque passive nonfluorescent, non-emissive reflectance");
+                ui.label(tr("Reported geometry"));select(ui,"geometry",&mut d.geometry,&Geometry::ALL,Geometry::label);
+                ui.label(tr("Backing"));select(ui,"backing",&mut d.backing,&Backing::ALL,Backing::label);
+                ui.label(tr("UV"));select(ui,"uv",&mut d.uv,&Uv::ALL,Uv::label);
+                let setup=field(ui,tr("Same specific instrument/setup, reference, aperture and finish ID"),&mut d.setup,96);
+                if old!=(d.origin,d.geometry,d.backing,d.uv) || setup.changed(){
+                    d.confirmation=None;self.notice[i]=None;
+                }
+                let mut confirmed=d.confirmation.is_some();
+                let check=ui.checkbox(&mut confirmed,tr("Confirm bounded opaque passive nonfluorescent, non-emissive reflectance"));
+                #[cfg(test)]{self.hits.confirm=Some(check.rect);}
+                if check.changed(){
+                    if confirmed {
+                        self.notice[i]=Some(match d.confirm_source(){
+                            Ok(())=>tr("Scope confirmed for the exact selected file bytes and declared protocol. Import still validates the CSV.").into(),
+                            Err(e)=>e,
+                        });
+                    }else{
+                        d.confirmation=None;self.notice[i]=None;
+                    }
+                    ui.ctx().request_repaint();
+                }
+                ui.label(tr("Changing the source path or declared protocol clears scope confirmation. Import rechecks the exact confirmed file bytes; changed bytes require new confirmation."));
             }
             ui.label("Editing the draft does not replace an admitted table. Import explicitly; a failed replacement preserves the old receipt.");
             let import=ui.button("Import / replace admitted CSV");
@@ -481,7 +606,12 @@ impl SpectralState {
                 }
             }
             ui.label("Different functions or illuminants can yield different relative-white responses. Residual match and alternate mismatch are numeric, not a certification of exact metamerism, commercial tolerance, actual vision, or official metamerism index.");
-            if ui.button("Copy spectral calculation receipt").clicked() {
+            let copy = ui.button(tr("Copy spectral calculation receipt"));
+            #[cfg(test)]
+            {
+                self.hits.copy = Some(copy.rect);
+            }
+            if copy.clicked() {
                 let mut s = String::from(
                     "Spectral pair — equal 5 nm sampled sum, no extrapolation, no calibration or color commit\n",
                 );
@@ -616,6 +746,250 @@ mod tests {
         o
     }
     #[test]
+    fn munsell_native_spectral_replacement_exact_scope_label_and_receipt_custody() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("menrva-spectral-scope-{}-{tick}", std::process::id())));
+        std::fs::create_dir_all(dir.0.join("first")).unwrap();
+        std::fs::create_dir_all(dir.0.join("second")).unwrap();
+        let first = dir.0.join("first/sample.csv");
+        let second = dir.0.join("second/sample.csv");
+        let third = dir.0.join("other.csv");
+        let csv = |value| csv_scalar("wavelength_nm,reflectance_fraction", [value; N]);
+        let old_bytes = csv(0.25);
+        let changed_bytes = csv(0.35);
+        let replacement = csv(0.75);
+        std::fs::write(&first, &old_bytes).unwrap();
+        // Different directory and same basename; equal bytes to the
+        // changed first source for the independent path-only control.
+        std::fs::write(&second, &changed_bytes).unwrap();
+        std::fs::write(&third, csv(0.6)).unwrap();
+        let bpath = dir.0.join("b.csv");
+        let light = dir.0.join("illuminant.csv");
+        let observer = dir.0.join("observer.csv");
+        std::fs::write(&bpath, csv(0.5)).unwrap();
+        std::fs::write(&light, csv_scalar("wavelength_nm,relative_spd", [1.; N])).unwrap();
+        std::fs::write(&observer, csv_obs([[1.; 3]; N])).unwrap();
+
+        let ctx = Context::default();
+        let mut s = SpectralState::default();
+        let pick = |path: &Path| Some((path.to_path_buf(), path.file_name().unwrap().to_string_lossy().into_owned()));
+        let method_draft = || Draft {
+            geometry: Geometry::FortyFive0,
+            backing: Backing::Opaque,
+            uv: Uv::Controlled,
+            setup: "Shared numerical scope fixture".into(),
+            origin: Origin::Synthetic,
+            ..Default::default()
+        };
+        let entry = |s: &mut SpectralState, at: Pos2, text: &str| {
+            resolution_click(&ctx, s, at);
+            let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+            resolution_frame(
+                &ctx,
+                s,
+                vec![
+                    Event::Key {
+                        key: egui::Key::A,
+                        physical_key: Some(egui::Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Key {
+                        key: egui::Key::A,
+                        physical_key: Some(egui::Key::A),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Paste(text.to_owned()),
+                ],
+            );
+            resolution_frame(&ctx, s, vec![]);
+        };
+        let copy = |s: &mut SpectralState| {
+            let at = s.hits.copy.unwrap().center();
+            resolution_click(&ctx, s, at)
+                .into_iter()
+                .find_map(|cmd| if let egui::OutputCommand::CopyText(text) = cmd { Some(text) } else { None })
+                .expect("actual spectral report copy")
+        };
+        for _ in 0..3 {
+            resolution_frame(&ctx, &mut s, vec![]);
+        }
+        s.drafts[0] = method_draft();
+        // Exercise the actual production dialog-answer adapter without
+        // opening a system picker in the native synthetic input fixture.
+        assert!(s.drafts[0].accept_choice(pick(&first)));
+        assert_eq!(s.drafts[0].name, "sample.csv");
+        assert_eq!(s.drafts[0].auto_name.as_deref(), Some("sample.csv"));
+        resolution_frame(&ctx, &mut s, vec![]);
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert!(s.samples[0].is_none());
+        assert!(s.notice[0].as_ref().unwrap().contains("Confirm the current reflectance"));
+        let at = s.hits.confirm.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert_eq!(s.drafts[0].confirmation.as_ref().unwrap().path, first);
+        assert_eq!(s.drafts[0].confirmation.as_ref().unwrap().bytes.as_ref(), old_bytes.as_bytes());
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let old = s.samples[0].clone().unwrap();
+        assert_eq!(old.receipt().name(), "sample.csv");
+        assert_eq!(old.receipt().sha256(), "dd2340c08cfefceda93c32efc50c0a75758ffbef3fbaccd06f25c65668e89a09");
+        assert_eq!(old.values(), &[0.25; N]);
+        for (slot, path) in [(Slot::B, &bpath), (Slot::ReferenceLight, &light), (Slot::ReferenceObserver, &observer)] {
+            let i = slot.index();
+            let at = s.hits.slots[i].unwrap().center();
+            resolution_click(&ctx, &mut s, at);
+            s.drafts[i] = method_draft();
+            assert!(s.drafts[i].accept_choice(pick(path)));
+            resolution_frame(&ctx, &mut s, vec![]);
+            if slot.reflectance() {
+                let at = s.hits.confirm.unwrap().center();
+                resolution_click(&ctx, &mut s, at);
+            }
+            let at = s.hits.import.unwrap().center();
+            resolution_click(&ctx, &mut s, at);
+            assert!(s.present(slot));
+        }
+        let at = s.hits.calculate.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let old_report = s.report.unwrap();
+        assert!(old_report.reference.unwrap().a.iter().all(|v| (v - 25.).abs() < 1e-9));
+        let at = s.hits.appearance_calculate.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let old_appearance = s.appearance_report.unwrap();
+        let old_copy = copy(&mut s);
+        assert!(old_copy.contains(old.receipt().sha256()));
+        let check_old = |s: &mut SpectralState| {
+            assert_eq!(s.samples[0].as_ref(), Some(&old));
+            assert_eq!(s.report, Some(old_report));
+            assert_eq!(s.appearance_report, Some(old_appearance));
+            assert_eq!(copy(s), old_copy);
+        };
+        let at = s.hits.slots[0].unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        // Same exact source path, byte count unchanged, distinct valid
+        // reflectance bytes after confirmation. Refuse before admission.
+        assert_eq!(old_bytes.len(), changed_bytes.len());
+        std::fs::write(&first, &changed_bytes).unwrap();
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert!(s.drafts[0].confirmation.is_none());
+        assert!(s.notice[0].as_ref().unwrap().contains("file bytes changed"));
+        check_old(&mut s);
+        // Confirm this new draft, but do not import; cancelling a picker
+        // does not change the selected path, scoped bytes or old receipt.
+        let at = s.hits.confirm.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert_eq!(s.drafts[0].confirmation.as_ref().unwrap().bytes.as_ref(), changed_bytes.as_bytes());
+        let prior_label = s.drafts[0].name.clone();
+        assert!(!s.drafts[0].accept_choice(None));
+        assert_eq!(s.drafts[0].path(), first);
+        assert_eq!(s.drafts[0].name, prior_label);
+        assert_eq!(s.drafts[0].confirmation.as_ref().unwrap().path, first);
+        check_old(&mut s);
+        // Even equal bytes and basename are not the same selected path.
+        assert!(s.drafts[0].accept_choice(pick(&second)));
+        assert_eq!(s.drafts[0].name, "sample.csv");
+        assert_eq!(s.drafts[0].path(), second);
+        assert!(s.drafts[0].confirmation.is_none());
+        resolution_frame(&ctx, &mut s, vec![]);
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert!(s.drafts[0].confirmation.is_none());
+        check_old(&mut s);
+
+        // Real manual path edit changes the automatic label. A deliberate
+        // Source label edit becomes custom and follows a later chooser
+        // result rather than being silently overwritten.
+        let at = s.hits.path.unwrap().center();
+        entry(&mut s, at, &third.to_string_lossy());
+        assert!(s.drafts[0].selected_path.is_none());
+        assert_eq!(s.drafts[0].path(), third);
+        assert_eq!(s.drafts[0].name, "other.csv");
+        assert_eq!(s.drafts[0].auto_name.as_deref(), Some("other.csv"));
+        let at = s.hits.name.unwrap().center();
+        entry(&mut s, at, "Specimen A studio batch");
+        assert_eq!(s.drafts[0].name, "Specimen A studio batch");
+        assert!(s.drafts[0].auto_name.is_none());
+        assert!(s.drafts[0].accept_choice(pick(&second)));
+        assert_eq!(s.drafts[0].name, "Specimen A studio batch");
+        resolution_frame(&ctx, &mut s, vec![]);
+        let at = s.hits.confirm.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert!(s.drafts[0].confirmation.is_some());
+        // Actual origin buttons change the declaration owner, even if
+        // the path/bytes remain unchanged.
+        let at = s.hits.origin[0].unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert_eq!(s.drafts[0].origin, Origin::Declared);
+        assert!(s.drafts[0].confirmation.is_none());
+        let at = s.hits.origin[1].unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert_eq!(s.drafts[0].origin, Origin::Synthetic);
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        check_old(&mut s);
+        let at = s.hits.confirm.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        std::fs::write(&second, &replacement).unwrap();
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert!(s.drafts[0].confirmation.is_none());
+        check_old(&mut s);
+
+        // Explicit current byte/protocol confirmation now permits the
+        // exact new typed source, retaining the user-authored label.
+        let at = s.hits.confirm.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert!(!s.drafts[0].accept_choice(None));
+        assert_eq!(s.drafts[0].name, "Specimen A studio batch");
+        assert_eq!(s.drafts[0].confirmation.as_ref().unwrap().bytes.as_ref(), replacement.as_bytes());
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let admitted = s.samples[0].clone().unwrap();
+        assert_eq!(admitted.values(), &[0.75; N]);
+        assert_eq!(admitted.receipt().name(), "Specimen A studio batch");
+        assert_eq!(admitted.receipt().sha256(), "a25eaa7296408c86f04c950f33364aeef9720201e676fdff8cafa22e5741f8c8");
+        assert!(s.report.is_none() && s.appearance_report.is_none());
+        let at = s.hits.calculate.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let new_report = s.report.unwrap();
+        assert_ne!(new_report, old_report);
+        assert!(new_report.reference.unwrap().a.iter().all(|v| (v - 75.).abs() < 1e-9));
+        let new_copy = copy(&mut s);
+        assert!(new_copy.contains(admitted.receipt().sha256()) && new_copy.contains("Specimen A studio batch"));
+        // Read failure and a later malformed-but-explicitly-confirmed
+        // candidate still retain the admitted record/hash and report.
+        std::fs::remove_file(&second).unwrap();
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert!(s.drafts[0].confirmation.is_none());
+        assert_eq!(s.samples[0].as_ref(), Some(&admitted));
+        assert_eq!(s.report, Some(new_report));
+        assert_eq!(copy(&mut s), new_copy);
+        std::fs::write(&second, "wavelength_nm,reflectance_fraction\n380,NaN\n").unwrap();
+        let at = s.hits.confirm.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert!(s.drafts[0].confirmation.is_some());
+        let at = s.hits.import.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert_eq!(s.drafts[0].name, "Specimen A studio batch");
+        assert_eq!(s.samples[0].as_ref(), Some(&admitted));
+        assert_eq!(s.report, Some(new_report));
+        assert_eq!(copy(&mut s), new_copy);
+        eprintln!("NATIVE SPECTRAL EXACT SOURCE CONFIRMATION AND RECEIPT EXECUTED");
+    }
+
+    #[test]
     fn munsell_native_spectral_grid_one_sample_import_phase_copy_and_source_custody() {
         struct Scratch(PathBuf);
         impl Drop for Scratch {
@@ -655,11 +1029,15 @@ mod tests {
                 backing: Backing::Opaque,
                 uv: Uv::Controlled,
                 setup: "Shared synthetic test rig".into(),
-                confirmed: true,
                 origin: Origin::Synthetic,
                 ..Default::default()
             };
             resolution_frame(&ctx, &mut s, vec![]);
+            if slot.reflectance() {
+                let at = s.hits.confirm.unwrap().center();
+                resolution_click(&ctx, &mut s, at);
+                assert!(s.drafts[i].confirmation.is_some());
+            }
             let at = s.hits.import.unwrap().center();
             resolution_click(&ctx, &mut s, at);
             assert!(s.present(slot));
@@ -706,11 +1084,12 @@ mod tests {
             backing: Backing::Opaque,
             uv: Uv::Controlled,
             setup: "Shared synthetic test rig".into(),
-            confirmed: true,
             origin: Origin::Synthetic,
             ..Default::default()
         };
         resolution_frame(&ctx, &mut s, vec![]);
+        let at = s.hits.confirm.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
         let at = s.hits.import.unwrap().center();
         resolution_click(&ctx, &mut s, at);
         assert!(s.present(Slot::B));
@@ -738,6 +1117,8 @@ mod tests {
         // even if byte contents are identical.
         s.drafts[0].path = dir.0.join("source0.csv").to_string_lossy().into_owned();
         resolution_frame(&ctx, &mut s, vec![]);
+        let at = s.hits.confirm.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
         let at = s.hits.import.unwrap().center();
         resolution_click(&ctx, &mut s, at);
         assert!(s.present(Slot::A) && s.resolution.fixture_study().is_none() && s.report.is_none());
@@ -867,11 +1248,15 @@ mod tests {
                 backing: Backing::Opaque,
                 uv: Uv::Controlled,
                 setup: "Shared numerical setup".into(),
-                confirmed: true,
                 origin: Origin::Synthetic,
                 ..Default::default()
             };
             resolution_frame(&ctx, &mut s, vec![]);
+            if slot.reflectance() {
+                let at = s.hits.confirm.unwrap().center();
+                resolution_click(&ctx, &mut s, at);
+                assert!(s.drafts[i].confirmation.is_some());
+            }
             let at = s.hits.import.unwrap().center();
             resolution_click(&ctx, &mut s, at);
             assert!(s.present(slot));
@@ -1077,11 +1462,15 @@ mod tests {
                 backing: Backing::Opaque,
                 uv: Uv::Controlled,
                 setup: "Numerical test protocol".into(),
-                confirmed: true,
                 origin: Origin::Synthetic,
                 ..Default::default()
             };
             frame(&mut s, vec![]);
+            if slot.reflectance() {
+                let p = s.hits.confirm.unwrap().center();
+                click(&mut s, p);
+                assert!(s.drafts[i].confirmation.is_some());
+            }
             let p = s.hits.import.unwrap().center();
             click(&mut s, p);
             assert!(s.present(slot), "{}: {:?}", slot.label(), s.notice[i]);
@@ -1201,10 +1590,12 @@ mod tests {
                 backing: Backing::Opaque,
                 uv: Uv::Controlled,
                 setup: "Original synthetic numerical protocol".into(),
-                confirmed: true,
                 origin: Origin::Synthetic,
                 ..Default::default()
             };
+            if slot.reflectance() {
+                s.drafts[slot.index()].confirm_source().unwrap();
+            }
             s.import(slot).unwrap();
         }
         assert_eq!(s.observers[0].as_ref().unwrap().verified_cie(), Some(Official::Cie1931));
