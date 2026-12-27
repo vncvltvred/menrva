@@ -30,3 +30,6 @@ if __name__=="__main__":
  for theme in PALETTES:
   for n in SIZES:
    f=root/theme/f"{n}x{n}"/"apps/menrva.svg";f.parent.mkdir(parents=True,exist_ok=True);f.write_text(svg(n,theme))
+  # Papirus explicitly declares logical 32px at scale 2; use the selected
+  # higher-density 64px original without resampling or changing its design.
+  f=root/theme/"32x32@2x"/"apps/menrva.svg";f.parent.mkdir(parents=True,exist_ok=True);f.write_text(svg(64,theme))

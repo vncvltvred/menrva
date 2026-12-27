@@ -8,10 +8,10 @@ def main():
  p.add_argument("--dry-run",action="store_true");a=p.parse_args()
  root=Path(__file__).resolve().parent;files=[]
  for theme in ("Papirus-Light","Papirus-Dark"):
-  for n in (16,22,24,32,48,64):
-   rel=Path(theme)/f"{n}x{n}"/"apps/menrva.svg";target=a.dest/rel;data=(root/rel).read_bytes()
-   if target.exists():
-    if target.read_bytes()!=data:p.error(f"existing different icon: {target}; move it aside or keep it")
+  for size in ("16x16","22x22","24x24","32x32","48x48","64x64","32x32@2x"):
+   rel=Path(theme)/size/"apps/menrva.svg";target=a.dest/rel;data=(root/rel).read_bytes()
+   if target.exists() or target.is_symlink():
+    if target.is_symlink() or not target.is_file() or target.read_bytes()!=data:p.error(f"existing different icon: {target}; move it aside or keep it")
     continue
    files.append((target,data))
  if a.dry_run:
