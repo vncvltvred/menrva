@@ -35,24 +35,41 @@ trap - EXIT
 # Other asset names remain unrelated; only the chosen stem needs two valid,
 # unambiguous architecture records.
 checksum_line='^([0-9a-f]{64}) [ *](.+)$'
+# GNU --tag uses SHA256 (filename) = digest, which the producer does not
+# emit. Recognize the complete tagged filename as an unsupported candidate,
+# not as a digest or a loose token (a literal * or parentheses in another
+# tagged filename are not untagged-mode syntax).
+tagged_name='^[[:blank:]]*SHA256[[:blank:]]+\((.*)\)([[:blank:]]*=|[[:blank:]]*$)'
+candidate() {
+  case "$1" in
+    "menrva-$VERSION-linux-x86_64.tar.gz"|"menrva-$VERSION-linux-aarch64.tar.gz"|\
+    "procraft-$VERSION-linux-x86_64.tar.gz"|"procraft-$VERSION-linux-aarch64.tar.gz") return 0 ;;
+    *) return 1 ;;
+  esac
+}
 declare -A seen=() digests=() invalid=()
 while IFS= read -r line; do
   line="${line%$'\r'}"
+  if [[ "$line" =~ $tagged_name ]]; then
+    file="${BASH_REMATCH[1]}"
+    if candidate "$file"; then
+      seen["$file"]=1
+      invalid["$file"]=1
+    fi
+    continue
+  fi
   IFS=$' \t' read -r -a words <<<"$line"
   for word in "${words[@]}"; do
     file="${word#\*}"
-    case "$file" in
-      "menrva-$VERSION-linux-x86_64.tar.gz"|"menrva-$VERSION-linux-aarch64.tar.gz"|\
-      "procraft-$VERSION-linux-x86_64.tar.gz"|"procraft-$VERSION-linux-aarch64.tar.gz")
-        seen["$file"]=1
-        if [[ ! "$line" =~ $checksum_line || "${BASH_REMATCH[2]}" != "$file" ||
-              -n "${digests[$file]+present}" ]]; then
-          invalid["$file"]=1
-        else
-          digests["$file"]="${BASH_REMATCH[1]}"
-        fi
-        ;;
-    esac
+    if candidate "$file"; then
+      seen["$file"]=1
+      if [[ ! "$line" =~ $checksum_line || "${BASH_REMATCH[2]}" != "$file" ||
+            -n "${digests[$file]+present}" ]]; then
+        invalid["$file"]=1
+      else
+        digests["$file"]="${BASH_REMATCH[1]}"
+      fi
+    fi
   done
 done <<<"$SUMS"
 

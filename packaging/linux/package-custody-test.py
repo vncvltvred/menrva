@@ -724,6 +724,16 @@ def nix_checksum_fixtures(base):
     new = checksums("menrva", "--text")
     old_binary = checksums("procraft", "--binary")
     new_binary = checksums("menrva", "--binary")
+    old_tagged = checksums("procraft", "--tag")
+    new_tagged = checksums("menrva", "--tag")
+    # Literal punctuation and a selected name inside an unrelated filename
+    # are not that basename. Generate real GNU tagged rows for these too.
+    selected = names["menrva"][0]
+    unrelated = ("extra-" + selected, selected + ".sig", "*" + selected,
+                 "(" + selected + ")", "prefix " + selected + " suffix")
+    for name in unrelated:
+        (base / name).write_bytes(b"unrelated checksum subject")
+    unrelated_tagged = subprocess.check_output(["sha256sum", "--tag", "--", *unrelated], cwd=base)
     source = base / "update.sh"
     shutil.copyfile(P.parent / "nix/update.sh", source)
     receipt = base / "release.json"
@@ -776,6 +786,10 @@ def nix_checksum_fixtures(base):
     digest = expected["menrva"]["x86_64"].encode()
     new_row = new.splitlines()[0] + b"\n"
     old_row = old.splitlines()[0] + b"\n"
+    new_tagged_row = new_tagged.splitlines()[0] + b"\n"
+    old_tagged_row = old_tagged.splitlines()[0] + b"\n"
+    assert new_tagged_row.startswith(b"SHA256 (" + modern_x86 + b") = ")
+    assert old_tagged_row.startswith(b"SHA256 (" + old_x86 + b") = ")
     positives = (
         ("legacy-text", old, "procraft"),
         ("legacy-binary", old_binary, "procraft"),
@@ -787,6 +801,9 @@ def nix_checksum_fixtures(base):
         ("prefer-modern", old + new, "menrva"),
         ("unused-legacy-malformed", new + old + old_x86 + b"\n", "menrva"),
         ("unused-legacy-duplicate", new + old + old_row, "menrva"),
+        ("unused-legacy-tagged-pair", new + old_tagged, "menrva"),
+        ("unused-legacy-tagged-duplicate", new + old + old_tagged_row, "menrva"),
+        ("unrelated-tagged-names", old + unrelated_tagged, "procraft"),
         ("unrelated-stems", old + digest + b"  extra-" + modern_x86 + b"\n"
          + digest + b"  " + modern_x86 + b".sig\n"
          + b"unrelated malformed entry\n", "procraft"),
@@ -810,6 +827,9 @@ def nix_checksum_fixtures(base):
         "trailing-field": new_row.rstrip(b"\n") + b" other\n",
         "uppercase-digest": digest.upper() + b"  " + modern_x86 + b"\n",
         "short-digest": digest[:-1] + b"  " + modern_x86 + b"\n",
+        "gnu-tagged": new_tagged_row,
+        "gnu-tagged-missing-digest": b"SHA256 (" + modern_x86 + b") =\n",
+        "gnu-tagged-missing-separator": b"SHA256 (" + modern_x86 + b")\n",
     }
     for label, row in malformed.items():
         run("no-legacy-fallback-" + label, old + row)
@@ -818,6 +838,11 @@ def nix_checksum_fixtures(base):
         ("single-modern-arch", old + new_row),
         ("duplicate-standard-row", new + new_row),
         ("legacy-malformed-duplicate", old + old_x86 + b"\n"),
+        ("tagged-modern-pair-cannot-select-legacy", old + new_tagged),
+        ("tagged-modern-pair-alone", new_tagged),
+        ("tagged-legacy-pair-alone", old_tagged),
+        ("tagged-legacy-duplicate", old + old_tagged_row),
+        ("tagged-modern-second-architecture", old + new_tagged.splitlines()[1] + b"\n"),
         ("modern-missing-arch", new_row),
         ("legacy-missing-arch", old_row),
         ("mixed-incomplete-pairs", old_row + new.splitlines()[1] + b"\n"),
