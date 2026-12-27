@@ -159,20 +159,31 @@ import runpy
 import xml.etree.ElementTree as ET
 root = Path(os.environ["GITHUB_WORKSPACE"])
 tasks = runpy.run_path(str(root / "packaging/android-ci-unit-receipts.py"))["TASKS"]
+mode = os.environ["MOCK_RECEIPTS"]
+omit = {
+    "new-full-method": (":app:testFullDebugUnitTest", "CanvasInfoTextDraftTest"),
+    "new-mini-method": (":app:testMiniDebugUnitTest", "ActiveModelThumbnailOwnerTest"),
+    "new-library-method": (":pocket-ui:testDebugUnitTest", "PocketCanvasInfoDiskTest"),
+}.get(mode)
 for task, (directory, classes) in tasks.items():
     for index, (name, required) in enumerate(classes.items()):
         first_library = task == ":pocket-ui:testDebugUnitTest" and index == 0
-        if first_library and os.environ["MOCK_RECEIPTS"] == "missing":
+        if first_library and mode == "missing":
             continue
-        suite = ET.Element("testsuite", name=name, tests=str(len(required.methods)),
+        methods = required.methods[1:] if omit == (task, name.rsplit(".", 1)[1]) else required.methods
+        suite = ET.Element("testsuite", name=name, tests=str(len(methods)),
                            failures="0", errors="0", skipped="0")
-        for method in required.methods:
+        for method in methods:
             method = f"{method}[{required.sdk}]" if required.sdk else method
             ET.SubElement(suite, "testcase", classname=name, name=method)
-        path = root / directory / f"TEST-{name}.xml"
+        output = directory
+        if (mode == "new-library-wrong-root" and task == ":pocket-ui:testDebugUnitTest"
+                and name.endswith(".PocketCanvasInfoDiskTest")):
+            output = tasks[":app:testFullDebugUnitTest"][0]
+        path = root / output / f"TEST-{name}.xml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(ET.tostring(suite))
-        if first_library and os.environ["MOCK_RECEIPTS"] == "stale":
+        if first_library and mode == "stale":
             os.utime(path, ns=(1, 1))
 PY
 """)
@@ -184,8 +195,12 @@ PY
             assert ":pocket-ui:testDebugUnitTest" in result.stdout
             assert "required named local tests passed in fresh XML" in result.stdout
         else:
-            assert ":pocket-ui:testDebugUnitTest" in result.stderr, result.stderr
+            task = {"new-full-method": ":app:testFullDebugUnitTest",
+                    "new-mini-method": ":app:testMiniDebugUnitTest"}.get(missing, ":pocket-ui:testDebugUnitTest")
+            assert task in result.stderr, result.stderr
             assert "Android unit receipts refused" in result.stderr, result.stderr
+            if missing.endswith("-method"):
+                assert "required test not uniquely executed" in result.stderr, result.stderr
         assert not list(self.workspace.rglob("*.apk"))
         assert not (self.workspace / "dist").exists()
 
@@ -282,7 +297,8 @@ def main():
         f.check_assembly(want=True, ci=True)
         f.check_assembly(want=False)  # cannot reuse a CI receipt for release
 
-        for mode in ("none", "missing", "stale"):
+        for mode in ("none", "missing", "stale", "new-full-method", "new-mini-method",
+                     "new-library-method", "new-library-wrong-root"):
             f = fixture("ci-xml-" + mode)
             f.prepare(ci=True)
             f.check_ci_receipts(missing=mode)

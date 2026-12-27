@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MAX_XML = 8 * 1024 * 1024
 MINI = "hex.vncvltvred.menrva.mini."
 UI = "hex.vncvltvred.menrva.ui."
+CANVAS = "hex.vncvltvred.menrva.canvas."
 
 
 @dataclass(frozen=True)
@@ -43,9 +44,18 @@ POCKET_UI = {
     MINI + "PocketSignatureCustodyTest": Required((
         "miniLibraryRetainsUntouchedSignatureAndExplicitClearIntent",
     )),
+    MINI + "PocketCanvasInfoTextDraftTest": Required((
+        "miniUsesIndependentTextEditsAndRetainsUnchangedImportedAuthor",
+    )),
+    MINI + "PocketCanvasInfoDiskTest": Required((
+        "statisticsStartsOnlyOnItsOwnPageAndRetiresTheEarlierAppearance",
+    )),
+    MINI + "PocketCanvasTabTest": Required((
+        "thePagesReadAsThePhoneShowsThem",
+    )),
 }
 
-# Both app variants compile the Mini interface, and both use the shared signature editor.
+# Both app variants compile the Mini interface and the shared canvas/editor sources.
 # Robolectric may append its configured SDK marker, or preserve the plain method name.
 APP = {
     MINI + "MiniTaperPartGestureTest": Required((
@@ -69,6 +79,32 @@ APP = {
     UI + "CanvasSignatureGestureTest": Required((
         "explicitClearWhileHeldCannotBeUndoneByThatOldFinger",
     ), sdk=35),
+    CANVAS + "MaterialThumbnailOwnerTest": Required((
+        "oldMaterialTileCannotPublishOnAnotherPartOrReturnToTheSamePart",
+        "newestReadWinsAndClosedOrRecoveredTrayCannotAcceptTheOldRead",
+    )),
+    CANVAS + "ActiveModelThumbnailOwnerTest": Required((
+        "partAndChannelVisitsDoNotReviveAnOldLayerRead",
+        "delayedBatchCannotDisplaceNewerLayerReadAndRemovedRowCannotPublish",
+    )),
+    UI + "LightingSettingsPlacementTest": Required((
+        "extremeLogicalBoundsAndArrowNeverExceedTheAvailableFrame",
+    )),
+    UI + "LightingSettingsReachTest": Required((
+        "actualExtremelyShortAndNarrowSettingsScrollsItsTitleAndEachFullAction",
+        "ordinaryConstrainedSettingsKeepsItsHeadingAndNativeActionBehavior",
+    ), sdk=35),
+    UI + "PhoneSurfacesReachTest": Required((
+        "aLightsSettingsOpenWhereThereIsMoreRoom",
+    ), sdk=35),
+    UI + "CanvasInfoTextDraftTest": Required((
+        "supplementaryCombiningAndJoinedTextReachesTheScalarBudgetIntact",
+        "untouchedLongLegacyTextAndExactCombiningRepresentationRemainSeparateFromClear",
+    )),
+    UI + "CanvasInfoDiskTest": Required((
+        "countsNestedOwnedFilesOnlyAndRefusesIncompleteOrCancelledWalk",
+        "changedRootAndOldStatisticsAppearanceCannotPublish",
+    )),
 }
 
 TASKS = {
@@ -182,13 +218,7 @@ def self_test():
     want = sum(len(spec.methods) for _, (_, classes) in TASKS.items() for spec in classes.values())
     assert sum(len(passed) for _, _, passed, _ in verify(root, started, reports.__getitem__)) == want
 
-    def refuse(path, changed):
-        invalid = dict(reports)
-        if changed is None:
-            del invalid[path]
-        else:
-            invalid[path] = changed
-
+    def refuse_inventory(invalid):
         def load(wanted):
             if wanted not in invalid:
                 raise FileNotFoundError(wanted)
@@ -198,7 +228,31 @@ def self_test():
             verify(root, started, load)
         except ReceiptError:
             return
-        raise AssertionError(f"invalid receipt accepted: {changed}")
+        raise AssertionError("invalid receipt inventory accepted")
+
+    def refuse(path, changed):
+        invalid = dict(reports)
+        if changed is None:
+            del invalid[path]
+        else:
+            invalid[path] = changed
+        refuse_inventory(invalid)
+
+    # Every named method must execute in its own task root, not merely
+    # appear in the class or in a successful report from the other variant.
+    # Exercise the complete current manifest rather than one older class.
+    for task, (directory, classes) in TASKS.items():
+        other_directory = next(path for name, (path, _) in TASKS.items() if name != task)
+        for class_name, required in classes.items():
+            path = root / directory / f"TEST-{class_name}.xml"
+            names = [f"{m}[{required.sdk}]" if required.sdk else m for m in required.methods]
+            for name in names:
+                others = [method for method in names if method != name]
+                refuse(path, Report(xml(class_name, others), started + 1))
+                refuse(path, Report(xml(class_name, [name] + others, child="skipped"), started + 1))
+            invalid = dict(reports)
+            invalid[root / other_directory / path.name] = invalid.pop(path)
+            refuse_inventory(invalid)
 
     path = root / TASKS[":pocket-ui:testDebugUnitTest"][0] / f"TEST-{MINI}PocketPressureCurveOwnerTest.xml"
     cls = MINI + "PocketPressureCurveOwnerTest"
