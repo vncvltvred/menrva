@@ -408,6 +408,82 @@ mod tests {
         ]
     }
     #[test]
+    fn native_measurement_copy_same_condition_receipt_preserves_raw_and_rounded_sign() {
+        use egui::OutputCommand;
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut s = MeasurementState::default();
+        s.slots[0].draft = Draft { values: ["50", "20", "0"].map(str::to_owned), ..Draft::example(0) };
+        s.slots[1].draft = Draft { values: ["50", "20", "-0.0000001"].map(str::to_owned), ..Draft::example(1) };
+        let frame = |s: &mut MeasurementState, events| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 2100.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click = |s: &mut MeasurementState, p| {
+            frame(s, pointer(p, true));
+            let out = frame(s, pointer(p, false));
+            frame(s, vec![]);
+            out
+        };
+        fn find(s: &egui::Shape, label: &str) -> Option<Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(ss) => ss.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        frame(&mut s, vec![]);
+        frame(&mut s, vec![]);
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at);
+        assert!(s.slots[0].record.is_some());
+        let at = s.hits.b.unwrap().center();
+        click(&mut s, at);
+        let at = s.hits.record.unwrap().center();
+        click(&mut s, at);
+        let a = s.slots[0].record.as_ref().unwrap();
+        let b = s.slots[1].record.as_ref().unwrap();
+        let d = compare(a, b).unwrap();
+        assert!(d.db < 0. && d.hue.unwrap() < 0.);
+        assert_eq!(b.input(), Input::Lab([50., 20., -1e-7]));
+        let single = b.receipt();
+        assert!(
+            single.contains("-0.000000100"),
+            "individual 9-decimal coordinate retains a visible negative magnitude"
+        );
+        let expected = format!("A: {}\n\nB: {}\n\n{}", a.receipt(), single, d.receipt());
+        assert!(expected.contains("Δb* +0.000000") && expected.contains("Δh_ab angle +0.000°"));
+        let out = frame(&mut s, vec![]);
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, "Copy recorded coordinates").filter(|p| s.clip_rect.contains(*p)))
+            .expect("actual Copy coordinates");
+        let out = click(&mut s, at);
+        assert!(out.platform_output.commands.iter().any(|cmd| matches!(cmd,OutputCommand::CopyText(t) if t==&single)));
+        let out = frame(&mut s, vec![]);
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|s| find(&s.shape, "Copy same-condition A/B report").filter(|p| s.clip_rect.contains(*p)))
+            .expect("actual Copy comparison");
+        let out = click(&mut s, at);
+        assert!(
+            out.platform_output.commands.iter().any(|cmd| matches!(cmd,OutputCommand::CopyText(t) if t==&expected))
+        );
+        assert_eq!(compare(s.slots[0].record.as_ref().unwrap(), s.slots[1].record.as_ref().unwrap()).unwrap(), d);
+        eprintln!("NATIVE MEASUREMENT COPY EXACT CANONICAL ROUNDED ZERO RECEIPT EXECUTED");
+    }
+
+    #[test]
     fn munsell_native_spectral_pair_child_opens_and_returns_without_inventing_samples() {
         let ctx = Context::default();
         let candidate = lookup_notation("5R 4/6").unwrap();

@@ -296,6 +296,21 @@ fn label(s: &str, most: usize, required: bool) -> Result<String, Error> {
     Ok(s.to_owned())
 }
 
+/// A negative quantity that rounds to zero has no visible negative
+/// magnitude at the stated receipt precision. Canonicalize only that
+/// already-formatted zero; keep declared inputs and all derived f64s.
+fn displayed_rounded(value: f64, precision: usize, signed: bool) -> String {
+    let mut text = if signed { format!("{value:+.precision$}") } else { format!("{value:.precision$}") };
+    if text.starts_with('-') && text[1..].bytes().all(|b| b == b'0' || b == b'.') {
+        if signed {
+            text.replace_range(..1, "+");
+        } else {
+            text.remove(0);
+        }
+    }
+    text
+}
+
 /// A source-declared identity plus numerical coordinates under the supplied
 /// white; no default reading is minted. Its fields can only be admitted via
 /// the scoped constructor. An ordinary XYZ input is on the Y=100 scale.
@@ -400,20 +415,24 @@ impl Measurement {
         (sum > 0.0).then(|| [x / sum, y / sum])
     }
     pub fn receipt(&self) -> String {
-        let xy = self.chromaticity().map_or("undefined (black)".into(), |v| format!("{:.9} {:.9}", v[0], v[1]));
+        let number = |v| displayed_rounded(v, 9, false);
+        let xyz = self.xyz.map(number);
+        let lab = self.lab.map(number);
+        let xy =
+            self.chromaticity().map_or("undefined (black)".into(), |v| format!("{} {}", number(v[0]), number(v[1])));
         format!(
-            "{}\n{}\n{}\n{}\nDeclared input: {}\nRelative XYZ (Yw=100): {:.9} {:.9} {:.9}\nCIELAB (same white): {:.9} {:.9} {:.9}\nxy: {}\nDerived numbers rounded for display, not instrument uncertainty. No RGB, spectrum, pigment, appearance/calibration or mixing inference.",
+            "{}\n{}\n{}\n{}\nDeclared input: {}\nRelative XYZ (Yw=100): {} {} {}\nCIELAB (same white): {} {} {}\nxy: {}\nDerived numbers rounded for display, not instrument uncertainty. No RGB, spectrum, pigment, appearance/calibration or mixing inference.",
             self.name,
             self.origin.label(),
             self.condition.description(),
             self.method.description(),
             self.input.description(),
-            self.xyz[0],
-            self.xyz[1],
-            self.xyz[2],
-            self.lab[0],
-            self.lab[1],
-            self.lab[2],
+            xyz[0],
+            xyz[1],
+            xyz[2],
+            lab[0],
+            lab[1],
+            lab[2],
             xy
         )
     }
@@ -434,10 +453,11 @@ pub struct Difference {
 }
 impl Difference {
     pub fn receipt(self) -> String {
-        let hue = self.hue.map_or("undefined achromatic hue".into(), |h| format!("{h:+.3}°"));
+        let hue = self.hue.map_or("undefined achromatic hue".into(), |h| format!("{}°", displayed_rounded(h, 3, true)));
+        let [dl, da, db, dc] = [self.dl, self.da, self.db, self.dc].map(|v| displayed_rounded(v, 6, true));
         format!(
-            "ΔE00 {:.6}; ΔE76 {:.6}\nB-A: ΔL* {:+.6}, Δa* {:+.6}, Δb* {:+.6}, ΔC* {:+.6}; Δh_ab angle {hue}.\nRounded numerical differences, not instrument uncertainty. No universal visibility or pass/fail tolerance.",
-            self.de00, self.de76, self.dl, self.da, self.db, self.dc
+            "ΔE00 {:.6}; ΔE76 {:.6}\nB-A: ΔL* {dl}, Δa* {da}, Δb* {db}, ΔC* {dc}; Δh_ab angle {hue}.\nRounded numerical differences, not instrument uncertainty. No universal visibility or pass/fail tolerance.",
+            self.de00, self.de76
         )
     }
 }
@@ -553,6 +573,65 @@ mod tests {
             assert!((a - b).abs() < eps, "{a:.12} != {b:.12}");
         }
     }
+    #[test]
+    fn measurement_receipt_canonical_rounded_zero_without_changing_source_or_circular_hue() {
+        let a = sample(Input::Lab([50., 20., 0.]));
+        let b = sample(Input::Lab([50., 20., -1e-7]));
+        let d = compare(&a, &b).unwrap();
+        // Real admitted XYZ/Lab roundtrip, not a synthetic Difference
+        // struct. Both negative values remain nonzero at full precision.
+        assert!(d.db < 0. && d.hue.unwrap() < 0.);
+        assert_eq!(format!("{:+.6}", d.db), "-0.000000");
+        assert_eq!(format!("{:+.3}", d.hue.unwrap()), "-0.000");
+        assert!(d.receipt().contains("Δb* +0.000000"));
+        assert!(d.receipt().contains("Δh_ab angle +0.000°"));
+        assert!(!d.receipt().contains("-0.000000"));
+        assert_eq!(compare(&a, &b).unwrap(), d);
+        assert_eq!(b.input(), Input::Lab([50., 20., -1e-7]));
+
+        let derived = sample(Input::Lab([50., 0., -1e-11]));
+        assert!(derived.lab()[2] < 0.);
+        assert_eq!(format!("{:.9}", derived.lab()[2]), "-0.000000000");
+        let receipt = derived.receipt();
+        assert!(receipt.contains(&format!("Declared input: {}", derived.input().description())));
+        assert!(receipt.contains("CIELAB (same white): 50.000000000 0.000000000 0.000000000"));
+        assert_eq!(derived.input(), Input::Lab([50., 0., -1e-11]));
+        let exact_negative_zero = sample(Input::Lab([50., -0.0, 0.]));
+        assert!(
+            exact_negative_zero
+                .receipt()
+                .contains(&format!("Declared input: {}", exact_negative_zero.input().description()))
+        );
+
+        let nonzero = compare(&a, &sample(Input::Lab([50., 20., -0.000001]))).unwrap();
+        assert!(nonzero.receipt().contains("Δb* -0.000001"));
+        let hue = |h: f64| {
+            let r = h.to_radians();
+            sample(Input::Lab([50., 20. * r.cos(), 20. * r.sin()]))
+        };
+        for (requested, shown) in [(-0.0004, "+0.000°"), (0.0004, "+0.000°"), (-0.0006, "-0.001°"), (0.0006, "+0.001°")]
+        {
+            let d = compare(&hue(0.), &hue(requested)).unwrap();
+            assert!((d.hue.unwrap() - requested).abs() < 1e-9);
+            assert!(d.receipt().contains(&format!("Δh_ab angle {shown}")));
+        }
+        let turn = compare(&hue(359.), &hue(1.)).unwrap();
+        assert!((turn.hue.unwrap() - 2.).abs() < 1e-9);
+        assert!(turn.receipt().contains("Δh_ab angle +2.000°"));
+        // The mathematical antipodal tie has the existing -180 convention.
+        // A Lab→XYZ→Lab roundtrip can put a near-tie on either side.
+        let antipodal = difference([50., 20., 0.], [50., -20., 0.]);
+        assert_eq!(antipodal.hue, Some(-180.));
+        assert!(antipodal.receipt().contains("Δh_ab angle -180.000°"));
+        assert!((compare(&hue(0.), &hue(180.)).unwrap().hue.unwrap().abs() - 180.).abs() < 1e-9);
+        let gray = sample(Input::Lab([50., 0., 0.]));
+        let neutral = compare(&gray, &derived).unwrap();
+        assert_eq!(neutral.hue, None);
+        assert!(neutral.receipt().contains("undefined achromatic hue"));
+        assert!(sample(Input::Lab([0.; 3])).receipt().contains("xy: undefined (black)"));
+        eprintln!("NATIVE MEASUREMENT SIGNED ZERO RECEIPT AND CIRCULAR HUE EXECUTED");
+    }
+
     #[test]
     fn measurement_xyz_lab_same_white_piecewise_and_sharma_reference_pair() {
         near(Condition::atlas_c2().white(), [98.070597165991, 100.0, 118.224949392713], 1e-9);
