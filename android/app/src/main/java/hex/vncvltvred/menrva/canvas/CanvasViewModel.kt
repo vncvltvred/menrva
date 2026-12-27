@@ -9508,11 +9508,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         refreshPalettes()
     }
 
+    /** An accepted New from file belongs to this retained model, not the palette panel. */
+    fun paletteFromFile(uri: android.net.Uri) {
+        launchPaletteFileImport(viewModelScope, uri, ::importSwatches) { paletteFromImageNow(it) }
+    }
+
     /**
      * Reads a palette file at [uri] (ours, or another program's colour swatch or swatch exchange
      * file) into a new palette at the end; false if it isn't one.
      */
-    suspend fun importSwatches(uri: android.net.Uri): Boolean {
+    private suspend fun importSwatches(uri: android.net.Uri): Boolean {
         val resolver = getApplication<Application>().contentResolver
         val added = withContext(Dispatchers.IO) {
             runCatching {

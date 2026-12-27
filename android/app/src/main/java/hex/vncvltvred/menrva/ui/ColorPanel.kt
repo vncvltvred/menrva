@@ -1569,11 +1569,9 @@ private fun PaletteMenu(vm: CanvasViewModel, i: Int, onRename: () -> Unit) {
 @Composable
 private fun NewPaletteButton(vm: CanvasViewModel) {
     var open by remember { mutableStateOf(false) }
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
     // a file: a palette's, or a picture to take colours from
     val file = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let { scope.launch { if (!vm.importSwatches(it)) vm.paletteFromImage(it) } }
+        uri?.let(vm::paletteFromFile)
     }
     val photos = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()) { uri ->
         uri?.let(vm::paletteFromImage)

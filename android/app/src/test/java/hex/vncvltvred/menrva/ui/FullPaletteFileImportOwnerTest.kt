@@ -1,0 +1,135 @@
+package hex.vncvltvred.menrva.ui
+
+import android.app.Application
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import hex.vncvltvred.menrva.canvas.launchPaletteFileImport
+import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.RuleChain
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * The accepted-operation dispatcher and an actual retained ViewModel across disposal/recreation of the
+ * panel. The controlled native-call substitute pauses after mutation but before the visible refresh.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class FullPaletteFileImportOwnerTest {
+    private val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @get:Rule
+    val rules: RuleChain = RuleChain.outerRule(ActivityKnown()).around(compose)
+
+    class Model : ViewModel() {
+        private val kept = mutableListOf<String>()
+        val committed = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        var visible by mutableStateOf(emptyList<String>())
+            private set
+        var calls = 0
+            private set
+        var fallback = 0
+            private set
+
+        fun accept(source: String) = launchPaletteFileImport(
+            viewModelScope, source,
+            swatches = {
+                calls++
+                kept += it
+                committed.complete(Unit)
+                finish.await()
+                visible = kept.toList()
+                true
+            },
+            picture = { fallback++ },
+        )
+    }
+
+    @Test
+    fun acceptedSwatchesFinishAndRefreshRecreatedPanelWithoutDuplicate() {
+        val owner = ViewModelProvider(compose.activity)[Model::class.java]
+        var shown by mutableStateOf(true)
+        var disposed = false
+        compose.setContent {
+            if (shown) {
+                DisposableEffect(Unit) { onDispose { disposed = true } }
+                Column {
+                    Button(onClick = { owner.accept("Studio ink") }) { Text("Import") }
+                    Text("Palettes: ${owner.visible.joinToString().ifEmpty { "empty" }}")
+                }
+            }
+        }
+        compose.onNodeWithText("Import").performClick()
+        compose.waitUntil(5_000) { owner.committed.isCompleted }
+        compose.runOnIdle {
+            assertEquals(1, owner.calls)
+            assertTrue(owner.visible.isEmpty())
+            shown = false
+        }
+        compose.waitForIdle()
+        compose.runOnIdle {
+            assertTrue(disposed)
+            shown = true
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("Palettes: empty").assertExists()
+        owner.finish.complete(Unit)
+        compose.waitUntil(5_000) { owner.visible == listOf("Studio ink") }
+        compose.onNodeWithText("Palettes: Studio ink").assertExists()
+        compose.runOnIdle {
+            assertEquals(1, owner.calls)
+            assertEquals(0, owner.fallback)
+        }
+    }
+
+    @Test
+    fun eachAcceptedSourceHasOneDecisionAndOnlyRefusalsTryImage() = runBlocking<Unit> {
+        val reads = mutableListOf<String>()
+        val pictures = mutableListOf<String>()
+        for (source in listOf("swatches", "image", "swatches")) {
+            launchPaletteFileImport(
+                this, source,
+                swatches = { reads += it; it == "swatches" },
+                picture = { pictures += it },
+            ).join()
+        }
+        assertEquals(listOf("swatches", "image", "swatches"), reads)
+        assertEquals(listOf("image"), pictures)
+    }
+
+    @Test
+    fun realPickerDispatchesDirectlyToTheRetainedModelAndRefreshesTheNativeStore() {
+        val root = "src/main/java/hex/vncvltvred/menrva"
+        val panel = File("$root/ui/ColorPanel.kt").readText().substringAfter("private fun NewPaletteButton(").substringBefore("private fun SwatchGrid(")
+        val model = File("$root/canvas/CanvasViewModel.kt").readText()
+        assertTrue(panel.contains("uri?.let(vm::paletteFromFile)"))
+        assertFalse(panel.contains("rememberCoroutineScope"))
+        assertFalse(panel.contains("importSwatches("))
+        val accepted = model.substringAfter("fun paletteFromFile(").substringBefore("private suspend fun importSwatches(")
+        assertTrue(accepted.contains("launchPaletteFileImport(viewModelScope, uri, ::importSwatches)"))
+        assertTrue(accepted.contains("paletteFromImageNow(it)"))
+        val swatches = model.substringAfter("private suspend fun importSwatches(").substringBefore("private fun fileName(")
+        assertTrue(swatches.indexOf("paletteStore.importFile(bytes, fileName(uri))") in 0 until swatches.indexOf("if (added) refreshPalettes()"))
+    }
+}
