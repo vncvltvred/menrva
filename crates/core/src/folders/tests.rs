@@ -1036,6 +1036,70 @@ fn a_plugins_import_with_refused_gallery_order_keeps_both_published_artworks() {
     assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
 }
 
+/// An import that already published the artwork isn't a fresh failed import if the user moves it
+/// before its entry is reconstructed. All three placement routes report the actual publication.
+#[test]
+fn a_plugins_import_with_moved_published_artwork_returns_retained_receipt() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Placing};
+    EDITION.set(Edition::V2);
+    for mode in ["new", "beside", "replace"] {
+        let app = App::new(&format!("import-receipt-{mode}"), &[]);
+        let original = app.artwork("Original", [4, 5, 6, 255]);
+        let anchor = app.artwork("Stack anchor", [7, 8, 9, 255]);
+        let stack = app.store.stack(vec![anchor.to_string_lossy().into_owned()]);
+        assert!(!stack.is_empty());
+        let package = app.root.join("Incoming.procraft");
+        let bytes = package_bytes("Incoming", [81, 82, 83, 255]);
+        std::fs::write(&package, &bytes).unwrap();
+        let id = folder_name(&original);
+        let placing = match mode {
+            "new" => Placing::New,
+            "beside" => Placing::Beside(&id),
+            "replace" => Placing::Replace(&id),
+            _ => unreachable!(),
+        };
+        let folders = app.folders();
+        let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+        let moved = Arc::new(Mutex::new(None));
+        let (captured, store, into) = (Arc::clone(&moved), Arc::clone(&app.store), stack.clone());
+        crate::documents::brought_hook::on_before_receipt(Box::new(move |new| {
+            assert!(new.join("artwork.json").is_file());
+            let dest = Path::new(&into).join(new.file_name().unwrap());
+            store.move_entry(new.to_string_lossy().into_owned(), 0, Some(into));
+            assert!(!new.exists(), "the real Gallery move must retire the old path");
+            assert!(dest.join("artwork.json").is_file());
+            *captured.lock().unwrap() = Some(dest);
+        }));
+
+        let error = documents.import(&package, "Incoming.procraft", placing, Naming::AsItCame).unwrap_err();
+        assert!(matches!(&error, DocumentError::Retained(_)));
+        let api = error.to_api();
+        assert_eq!(api.code, "retained");
+        let dest = moved.lock().unwrap().take().unwrap();
+        let incoming = folder_name(&dest);
+        assert!(api.message.contains(&incoming));
+        assert_eq!(artwork_colour(&dest), [81, 82, 83, 255]);
+        let listed = documents.list().unwrap();
+        let kept = listed.iter().find(|doc| doc.document == incoming).unwrap();
+        assert_eq!(kept.name, "Incoming");
+        let stack_id = folder_name(Path::new(&stack));
+        assert_eq!(kept.stack.as_deref(), Some(stack_id.as_str()));
+        assert_eq!(listed.len(), if mode == "replace" { 2 } else { 3 }, "{mode}");
+        assert_eq!(original.exists(), mode != "replace");
+        if mode != "replace" {
+            assert_eq!(artwork_colour(&original), [4, 5, 6, 255]);
+        }
+        assert_eq!(std::fs::read(package).unwrap(), bytes);
+        let expected = match mode {
+            "new" => FolderBroughtIn { added: 1, ..FolderBroughtIn::default() },
+            "beside" => FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() },
+            "replace" => FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() },
+            _ => unreachable!(),
+        };
+        assert_eq!(folders.take_brought(), expected);
+    }
+}
+
 #[test]
 fn an_artwork_changed_on_both_sides_is_kept_both_ways() {
     on_both(|_edition| {

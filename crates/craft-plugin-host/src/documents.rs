@@ -92,8 +92,8 @@ pub enum DocumentError {
     NotFound(String),
     /// Not now: something under way on it, or it is open. Try again before long.
     Busy(String),
-    /// Replacement was refused after the incoming document was published. Review Gallery before
-    /// trying again; this is not permission to bring in another copy automatically.
+    /// The incoming document was published, but the placement or final Gallery receipt could
+    /// not be confirmed. Review Gallery before trying again; do not automatically import another.
     Retained(String),
     /// Something this app can't do (a format it doesn't write, a file it doesn't read).
     Unsupported(String),

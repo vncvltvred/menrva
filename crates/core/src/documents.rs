@@ -48,6 +48,16 @@ fn in_use() -> DocumentError {
     DocumentError::Busy("it is open".into())
 }
 
+/// Publication already crossed the import's custody boundary. Keep the actual document ID even
+/// if its placement or final Gallery receipt can no longer be confirmed at the original path.
+fn retained(dir: &Path, why: &str) -> DocumentError {
+    DocumentError::Retained(format!(
+        // i18n: literal — plugin protocol diagnostic for its author
+        "{why}; imported document `{}` was already published and was not removed by the import. Review Gallery before retrying",
+        folder_name(dir),
+    ))
+}
+
 impl AppDocuments<'_> {
     fn store(&self) -> Option<ArtworkStore> {
         self.folders.gallery().map(ArtworkStore::reading)
@@ -141,25 +151,32 @@ impl DocumentAccess for AppDocuments<'_> {
                     // editor may own it now, even if it was closed again. Refusal is not authority
                     // to remove it, or to remove whatever now occupies that path.
                     self.folders.note_brought(|b| b.copies += 1);
-                    return Err(DocumentError::Retained(format!(
+                    return Err(retained(
+                        &new,
                         // i18n: literal — plugin protocol diagnostic for its author
-                        "replacement refused: the original changed, is open, or its Gallery place could not be updated; \
-                         imported document `{}` was already published and was not removed. Review Gallery before retrying",
-                        folder_name(&new),
-                    )));
+                        "replacement refused: the original changed, is open, or its Gallery place could not be updated",
+                    ));
                 }
                 self.folders.note_brought(|b| b.updated += 1);
             }
             (None, Placing::Beside(_)) => self.folders.note_brought(|b| b.copies += 1),
             (None, _) => self.folders.note_brought(|b| b.added += 1),
         }
+        #[cfg(test)]
+        brought_hook::before_receipt(&new);
         let stack = (into != root).then_some(into.as_path());
-        entry(&new, stack).ok_or_else(|| DocumentError::Failed("it came in without its file".into()))
+        // A user may have moved the published document to another stack (or otherwise changed
+        // its old path). Failure to read the response is not a failed import, nor permission to
+        // repeat publication or remove anything. The recorded Gallery counts remain truthful.
+        entry(&new, stack).ok_or_else(|| {
+            // i18n: literal — plugin protocol diagnostic for its author
+            retained(&new, "the imported artwork's current Gallery entry could not be read")
+        })
     }
 }
 
-/// What runs as a package was made into an artwork, before it is put in another's place: in tests,
-/// something done in the app while a big one was being read.
+/// Deterministic test boundaries after an artwork was published: before replacement placement
+/// and before the final receipt is read.
 #[cfg(test)]
 pub(crate) mod brought_hook {
     use std::cell::RefCell;
@@ -169,6 +186,7 @@ pub(crate) mod brought_hook {
 
     thread_local! {
         static BROUGHT: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static BEFORE_RECEIPT: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
     /// What runs, once, on this thread.
@@ -178,6 +196,16 @@ pub(crate) mod brought_hook {
 
     pub(crate) fn brought(dir: &Path) {
         if let Some(hook) = BROUGHT.take() {
+            hook(dir);
+        }
+    }
+
+    pub(crate) fn on_before_receipt(hook: Hook) {
+        BEFORE_RECEIPT.set(Some(hook));
+    }
+
+    pub(crate) fn before_receipt(dir: &Path) {
+        if let Some(hook) = BEFORE_RECEIPT.take() {
             hook(dir);
         }
     }
