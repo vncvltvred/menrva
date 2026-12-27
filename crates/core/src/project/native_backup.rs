@@ -5,7 +5,10 @@
 //! unsupported external artwork/crop/Board/plugin owners are refused.
 //! All source paths are actual saved owner paths. Manifest SHA256 verifies
 //! bytes, not authorship. Import also runs real typed and GPU native restore
-//! admission before a fresh Gallery project can become visible.
+//! admission before a fresh Gallery project can become visible. The Gallery
+//! cover is a derived exception: if a restored document has private layers,
+//! replace its archived thumbnail with a filtered native render or omit it.
+//! The original archive, editable content and manifest receipt remain exact.
 
 use super::{ArtworkFile,CanvasSession,FORMAT,VERSION,history_file,pixels_hash};
 use menrva_engine::{document::{Document,LayerId},zip::{StrictZipReader,ZipWriter}};
@@ -551,7 +554,12 @@ fn create_verified_file(root:&Path,name:&str,data:&[u8])->Result<()>{
 /// GPU history's existing structural guards, not a success inferred just
 /// from ZIP hashes or a lenient CanvasSession::open. No save or brush edit
 /// is made. Whole stage remains hidden behind the Gallery import journal.
-fn verify_native_restore(root:&Path,plan:&Plan)->Result<()>{
+enum RestoredThumbnail {
+    Exact,
+    Private(Option<Vec<u8>>),
+}
+
+fn verify_native_restore(root:&Path,plan:&Plan)->Result<RestoredThumbnail>{
     let session=CanvasSession::open(root.to_string_lossy().into_owned()).map_err(|e|invalid(e.to_string()))?;
     if !session.prepare_offscreen(){return Err(invalid("native renderer could not verify this project"));}
     // The current native recovery owner reports independent material or
@@ -562,8 +570,10 @@ fn verify_native_restore(root:&Path,plan:&Plan)->Result<()>{
         ||custody.kind==crate::material_status::MaterialOwnerKind::InvalidBinding{
         return Err(invalid("native restore refused saved material or undo history"));
     }
-    let mut st=session.shared.lock();
-    let st=&mut *st;
+    let mut guard=session.shared.lock();
+    let st=&mut *guard;
+    let rebuild_private_thumbnail = !st.doc.private_layers().is_empty()
+        && plan.names.iter().any(|name|name=="thumbnail.png");
     let(c,g)=(st.canvas.as_mut().ok_or_else(||invalid("native canvas unavailable"))?,
         st.gpu.as_ref().ok_or_else(||invalid("native GPU unavailable"))?);
     c.render(g,&mut st.doc,None);
@@ -585,6 +595,31 @@ fn verify_native_restore(root:&Path,plan:&Plan)->Result<()>{
                 return Err(invalid("native restored raw material differs"));
             }
         }
+    }
+    drop(guard);
+    // The verified archive may legitimately contain an older, unfiltered
+    // display derivative. Editable data and its manifest remain exact. Never
+    // let that derivative become a public Gallery cover for private layers.
+    Ok(if rebuild_private_thumbnail {
+        RestoredThumbnail::Private(session.preview_png(super::THUMBNAIL_SIDE))
+    } else {
+        RestoredThumbnail::Exact
+    })
+}
+
+// Called only once the complete extracted source and exact file set were
+// verified. The stage is still unpublished. Only the derived cover can
+// change; if rendering refused, omit it rather than exposing stale pixels.
+fn publish_restored_thumbnail(root:&Path,thumbnail:RestoredThumbnail)->Result<()> {
+    let RestoredThumbnail::Private(bytes)=thumbnail else{return Ok(())};
+    let path=required(root,"thumbnail.png")?;
+    match bytes {
+        Some(bytes)=>{
+            let(part,mut out)=create_part(root)?;
+            out.write_all(&bytes)?;out.sync_all()?;drop(out);
+            fs::rename(&part.0,&path)?;
+        }
+        None=>fs::remove_file(&path)?,
     }
     Ok(())
 }
@@ -687,7 +722,7 @@ pub(crate) fn capture_earlier_copy(dir:&Path,stage:Option<&Path>,expected:Option
 pub(crate) fn verify_earlier_copy(stage:&Path,capture:&EarlierCopy)->Result<()>{
     let actual=plan(stage,&||false)?;
     verify_files(stage,&actual,&capture.manifest,&||false)?;
-    verify_native_restore(stage,&actual)?;
+    let thumbnail=verify_native_restore(stage,&actual)?;
     verify_files(stage,&actual,&capture.manifest,&||false)?;
     let mut after=BTreeSet::new();
     for e in fs::read_dir(stage)?{
@@ -705,7 +740,7 @@ pub(crate) fn verify_earlier_copy(stage:&Path,capture:&EarlierCopy)->Result<()>{
         if after.len()>MAX_FILES{return Err(NativeBackupError::Limit);}
     }
     if after.iter().ne(actual.names.iter()){return Err(invalid("native earlier copy changed its exact saved file set"));}
-    Ok(())
+    publish_restored_thumbnail(stage,thumbnail)
 }
 
 /// The Gallery alone creates this fresh directory, holds its import journal
@@ -732,7 +767,7 @@ pub(crate) fn restore_into_new_gallery_folder(
     let actual=plan(root,cancelled)?;
     verify_files(root,&actual,&manifest,cancelled)?;
     check_cancel(cancelled)?;
-    verify_native_restore(root,&actual)?;
+    let thumbnail=verify_native_restore(root,&actual)?;
     // Staging the native reader must not modify the retained artwork files.
     verify_files(root,&actual,&manifest,cancelled)?;
     let mut after=BTreeSet::new();
@@ -752,6 +787,8 @@ pub(crate) fn restore_into_new_gallery_folder(
         if after.len()>MAX_FILES{return Err(NativeBackupError::Limit);}
     }
     if after.iter().ne(actual.names.iter()){return Err(invalid("native restore changed its saved file set"));}
+    check_cancel(cancelled)?;
+    publish_restored_thumbnail(root,thumbnail)?;
     progress(1.0);Ok(receipt(&manifest,&bytes))
 }
 
@@ -907,6 +944,105 @@ mod strict_archive_tests {
             assert_eq!(fs::read(&path).unwrap(),stored);
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn earlier_private_copy_rebuilds_verified_cover_without_changing_the_kept_version(){
+        use crate::history_size_tests::{gpu,new_canvas,opened};
+        let gpu=gpu().expect("actual native GPU required for private earlier copy");
+        let root=folder("earlier-private-stale-thumbnail");fs::create_dir_all(&root).unwrap();
+        let gallery=crate::ArtworkStore::open(text(&root));
+        let source=PathBuf::from(gallery.new_folder(None));
+        let s=new_canvas(&gpu,12,10);
+        s.insert_image(crate::ThumbnailImage{width:12,height:10,rgba:[0,0,255,255].repeat(120)},false).unwrap();
+        let private=s.insert_image(crate::ThumbnailImage{width:12,height:10,rgba:[255,0,0,255].repeat(120)},true).unwrap();
+        let full=s.canvas_thumbnail(12).unwrap();
+        let filtered=s.time_lapse_frame(12).unwrap();
+        assert_ne!(full,filtered);
+        assert!(s.save_if_idle(text(&source)).unwrap());drop(s);
+        let red=super::super::png_of(12,10,&full.rgba).unwrap();
+        fs::write(source.join("thumbnail.png"),&red).unwrap();
+        assert!(crate::previous::keep(&source,crate::previous::Why::Opened).unwrap());
+        let kept=source.join(crate::previous::FOLDER);
+        let note=fs::read(kept.join("kept.txt")).unwrap();
+        let document=fs::read(kept.join("artwork.json")).unwrap();
+        assert_eq!(fs::read(kept.join("thumbnail.png")).unwrap(),red);
+        let offer=gallery.earlier_copy_offer(text(&source)).unwrap();
+        let copy=PathBuf::from(gallery.copy_earlier_version(text(&source),offer.clone()).unwrap());
+        assert_ne!(copy,source);
+        assert_eq!(gallery.list(None).len(),2);
+        let (_,_,rgba)=crate::brush_files::thumbnail_pixels(&fs::read(copy.join("thumbnail.png")).unwrap()).unwrap();
+        assert_eq!(rgba,filtered.rgba);
+        assert_eq!(fs::read(copy.join("artwork.json")).unwrap(),document);
+        assert_eq!(fs::read(source.join("thumbnail.png")).unwrap(),red);
+        assert_eq!(fs::read(kept.join("thumbnail.png")).unwrap(),red);
+        assert_eq!(fs::read(kept.join("kept.txt")).unwrap(),note);
+        assert_eq!(gallery.earlier_copy_offer(text(&source)),Some(offer));
+        let recovered=opened(&copy,&gpu);
+        assert!(recovered.layers().iter().find(|l|l.id==private).unwrap().private);
+        assert_eq!(recovered.canvas_thumbnail(12).unwrap(),full);
+        assert_eq!(recovered.time_lapse_frame(12).unwrap(),filtered);
+        drop(recovered);
+        assert_eq!(gpu.errors(),0);
+        drop(gallery);fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restored_private_thumbnail_uses_verified_public_pixels_not_stale_cover(){
+        use crate::history_size_tests::{gpu,new_canvas,opened};
+        let gpu=gpu().expect("actual native GPU required for private backup restore");
+        let root=folder("backup-private-stale-thumbnail");fs::create_dir_all(&root).unwrap();
+        let source=root.join("original");
+        let archive=root.join("private.pcbak");
+        let s=new_canvas(&gpu,12,10);
+        let public=s.insert_image(crate::ThumbnailImage{width:12,height:10,rgba:[0,0,255,255].repeat(120)},false).unwrap();
+        let private=s.insert_image(crate::ThumbnailImage{width:12,height:10,rgba:[255,0,0,255].repeat(120)},true).unwrap();
+        let full=s.canvas_thumbnail(12).unwrap();
+        let filtered=s.time_lapse_frame(12).unwrap();
+        assert_eq!(&full.rgba[..4],&[255,0,0,255]);
+        assert_eq!(&filtered.rgba[..4],&[0,0,255,255]);
+        assert!(s.save_if_idle(text(&source)).unwrap());drop(s);
+        // Deliberately archive a structurally valid but stale private-red
+        // display derivative: manifest integrity alone cannot identify it.
+        let red=super::super::png_of(12,10,&full.rgba).unwrap();
+        fs::write(source.join("thumbnail.png"),&red).unwrap();
+        let want=export_saved_native_backup(&source,&archive,&||false,&|_|{}).unwrap();
+        let archived=fs::read(&archive).unwrap();
+        let zip=LegacyZipReader::new(&archived).unwrap();
+        let originals:Vec<_>=zip.names().filter(|n|*n!=MANIFEST)
+            .map(|n|(n.to_owned(),zip.read(n).unwrap())).collect();
+        assert_eq!(zip.read("thumbnail.png").unwrap(),red);
+        let gallery=crate::ArtworkStore::open(text(&root.join("gallery")));
+        let (made,back)=gallery.restore_native_backup(&archive,None,&||false,&|_|{}).unwrap();
+        assert_eq!(back,want);
+        assert_eq!(gallery.list(None).len(),1);
+        let made=PathBuf::from(made);
+        // Before opening the restored artwork for editing, its public cover
+        // is actual filtered native pixels, not the stale full composite.
+        let png=fs::read(made.join("thumbnail.png")).unwrap();
+        let (w,h,rgba)=crate::brush_files::thumbnail_pixels(&png).unwrap();
+        assert_eq!((w,h),(12,10));
+        assert_eq!(rgba,filtered.rgba);
+        for (n,bytes) in &originals {
+            assert_eq!(&fs::read(source.join(n)).unwrap(),bytes);
+            if n!="thumbnail.png" {assert_eq!(&fs::read(made.join(n)).unwrap(),bytes);}
+        }
+        assert_eq!(fs::read(&archive).unwrap(),archived);
+        let recovered=opened(&made,&gpu);
+        assert!(recovered.layers().iter().find(|l|l.id==private).unwrap().private);
+        assert!(!recovered.layers().iter().find(|l|l.id==public).unwrap().private);
+        assert_eq!(recovered.canvas_thumbnail(12).unwrap(),full);
+        assert_eq!(recovered.time_lapse_frame(12).unwrap(),filtered);
+        assert!(recovered.undo().is_some());
+        assert!(recovered.redo().is_some());
+        assert_eq!(recovered.canvas_thumbnail(12).unwrap(),full);
+        drop(recovered);
+        // An unavailable derivative must never leave the old pixels behind.
+        publish_restored_thumbnail(&made,RestoredThumbnail::Private(None)).unwrap();
+        assert!(!made.join("thumbnail.png").exists());
+        assert!(made.join("artwork.json").exists());
+        assert_eq!(gpu.errors(),0);
+        drop(gallery);fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
