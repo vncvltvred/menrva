@@ -16,33 +16,58 @@ VERSION="${TAG#v}"
 # selected repository is invalid, not permission to fetch a different feed.
 REPO="${2-${MENRVA_RELEASE_REPOSITORY-vncvltvred/menrva}}"
 [[ "$REPO" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$ ]] || { echo 'invalid release repository' >&2; exit 2; }
-SUMS="$(curl -fsSL "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt")"
+# Keep the received bytes until the text format is checked. A shell command
+# substitution silently discards NUL bytes, which could repair an invalid row.
+manifest="$(mktemp "$HERE/.release.json.sums.XXXXXXXX")"
+trap 'rm -f -- "$manifest"' EXIT
+curl -fsSL "https://github.com/$REPO/releases/download/$TAG/SHA256SUMS.txt" >"$manifest"
+if IFS= read -r -d '' SUMS <"$manifest"; then
+  echo 'invalid NUL in release checksum manifest' >&2
+  exit 1
+fi
+rm -f -- "$manifest"
+trap - EXIT
 
-# A release's exact artifact stems, not the installed executable name.
-# Historical pinned releases retain the procraft name; new Menrva releases
-# use menrva. If a Menrva asset appears, both architectures must be valid.
-has_name() {
-  local wanted="$1-$VERSION-linux-$2.tar.gz" digest file tail
-  while read -r digest file tail; do
-    file="${file%$'\r'}"; file="${file#\*}"
-    if [ "$file" = "$wanted" ]; then return 0; fi
-  done <<<"$SUMS"
-  return 1
-}
-sum() {
-  local wanted="$1-$VERSION-linux-$2.tar.gz" digest file tail found='' count=0
-  while read -r digest file tail; do
-    file="${file%$'\r'}"; file="${file#\*}"
-    if [ "$file" = "$wanted" ]; then
-      [[ "$digest" =~ ^[0-9a-f]{64}$ && -z "$tail" ]] || { echo "invalid checksum for $wanted" >&2; return 1; }
-      count=$((count+1)); found="$digest"
-    fi
-  done <<<"$SUMS"
-  [ "$count" = 1 ] || { echo "error: $TAG requires exactly one checksum for $wanted" >&2; return 1; }
-  printf '%s' "$found"
-}
+# The release producer writes GNU sha256sum's untagged format: a lowercase
+# digest, one separator space, and a text (space) or binary (*) mode flag.
+# Detect exact candidate basenames even in malformed rows, so a broken
+# Menrva row cannot disappear and silently select a historical ProCraft feed.
+# Other asset names remain unrelated; only the chosen stem needs two valid,
+# unambiguous architecture records.
+checksum_line='^([0-9a-f]{64}) [ *](.+)$'
+declare -A seen=() digests=() invalid=()
+while IFS= read -r line; do
+  line="${line%$'\r'}"
+  IFS=$' \t' read -r -a words <<<"$line"
+  for word in "${words[@]}"; do
+    file="${word#\*}"
+    case "$file" in
+      "menrva-$VERSION-linux-x86_64.tar.gz"|"menrva-$VERSION-linux-aarch64.tar.gz"|\
+      "procraft-$VERSION-linux-x86_64.tar.gz"|"procraft-$VERSION-linux-aarch64.tar.gz")
+        seen["$file"]=1
+        if [[ ! "$line" =~ $checksum_line || "${BASH_REMATCH[2]}" != "$file" ||
+              -n "${digests[$file]+present}" ]]; then
+          invalid["$file"]=1
+        else
+          digests["$file"]="${BASH_REMATCH[1]}"
+        fi
+        ;;
+    esac
+  done
+done <<<"$SUMS"
+
 stem=procraft
-if has_name menrva x86_64 || has_name menrva aarch64; then stem=menrva; fi
+modern_x86="menrva-$VERSION-linux-x86_64.tar.gz"
+modern_arm="menrva-$VERSION-linux-aarch64.tar.gz"
+if [[ -n "${seen[$modern_x86]+present}" || -n "${seen[$modern_arm]+present}" ]]; then
+  stem=menrva
+fi
+sum() {
+  local wanted="$1-$VERSION-linux-$2.tar.gz"
+  [[ -z "${invalid[$wanted]+present}" && -n "${digests[$wanted]+present}" ]] ||
+    { echo "error: $TAG requires exactly one valid checksum for $wanted" >&2; return 1; }
+  printf '%s' "${digests[$wanted]}"
+}
 X86_64="$(sum "$stem" x86_64)"
 AARCH64="$(sum "$stem" aarch64)"
 

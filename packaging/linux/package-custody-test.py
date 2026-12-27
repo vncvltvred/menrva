@@ -686,6 +686,155 @@ def deb_output_fixtures(base):
           "verified selected payload and previous output custody.")
 
 
+
+def nix_checksum_fixtures(base):
+    # Exercise the real updater against GNU sha256sum output for actual tiny
+    # archives, and mutate only the manifest bytes. No archive download or
+    # Nix invocation is needed for this receipt-selection gate.
+    import hashlib
+    import io
+    import tarfile
+
+    base.mkdir()
+    version = "1.2.3-beta.2"
+    tag = "v" + version
+    repo = "vncvltvred/menrva"
+    arches = ("x86_64", "aarch64")
+    stems = ("procraft", "menrva")
+    names = {
+        stem: [f"{stem}-{version}-linux-{arch}.tar.gz" for arch in arches]
+        for stem in stems
+    }
+    expected = {}
+    for stem in stems:
+        expected[stem] = {}
+        for arch, name in zip(arches, names[stem]):
+            path = base / name
+            data = f"tiny archive receipt for {stem}, {arch}".encode()
+            with tarfile.open(path, "w:gz") as archive:
+                member = tarfile.TarInfo("fixture.txt")
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+            expected[stem][arch] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def checksums(stem, mode):
+        return subprocess.check_output(["sha256sum", mode, "--", *names[stem]], cwd=base)
+
+    old = checksums("procraft", "--text")
+    new = checksums("menrva", "--text")
+    old_binary = checksums("procraft", "--binary")
+    new_binary = checksums("menrva", "--binary")
+    source = base / "update.sh"
+    shutil.copyfile(P.parent / "nix/update.sh", source)
+    receipt = base / "release.json"
+    receipt.write_bytes(b"existing release receipt")
+    manifest = base / "checksums"
+    marker = base / "curl-called"
+    curl = base / "curl"
+    curl.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$@" >"$CURL_MARKER"\n'
+        '[ "$1" = -fsSL ] && [ "$2" = "$EXPECTED_URL" ] || exit 8\n'
+        'cat "$CHECKSUM_FIXTURE"\n'
+        'exit "$CURL_STATUS"\n'
+    )
+    curl.chmod(0o755)
+    url = f"https://github.com/{repo}/releases/download/{tag}/SHA256SUMS.txt"
+    env = {
+        "PATH": str(base) + os.pathsep + os.defpath,
+        "CHECKSUM_FIXTURE": str(manifest), "EXPECTED_URL": url,
+        "CURL_MARKER": str(marker), "CURL_STATUS": "0",
+    }
+
+    def run(label, contents, chosen=None, curl_status="0"):
+        manifest.write_bytes(contents)
+        marker.unlink(missing_ok=True)
+        before = receipt.stat()
+        previous = receipt.read_bytes()
+        result = subprocess.run(
+            ["bash", str(source), tag], env=dict(env, CURL_STATUS=curl_status),
+            capture_output=True, timeout=10,
+        )
+        assert marker.read_text().splitlines() == ["-fsSL", url], label
+        assert not list(base.glob(".release.json.*")), label
+        if chosen is None:
+            after = receipt.stat()
+            assert result.returncode != 0, (label, result.stdout, result.stderr)
+            assert receipt.read_bytes() == previous, label
+            assert (before.st_ino, before.st_mode, before.st_mtime_ns) == (
+                after.st_ino, after.st_mode, after.st_mtime_ns), label
+        else:
+            assert result.returncode == 0, (label, result.stdout, result.stderr)
+            assert json.loads(receipt.read_text()) == {
+                "version": version, "assetStem": chosen, "repository": repo,
+                "sha256": expected[chosen],
+            }, label
+            assert receipt.stat().st_mode & 0o777 == 0o644, label
+
+    modern_x86 = names["menrva"][0].encode()
+    old_x86 = names["procraft"][0].encode()
+    digest = expected["menrva"]["x86_64"].encode()
+    new_row = new.splitlines()[0] + b"\n"
+    old_row = old.splitlines()[0] + b"\n"
+    positives = (
+        ("legacy-text", old, "procraft"),
+        ("legacy-binary", old_binary, "procraft"),
+        ("modern-text", new, "menrva"),
+        ("modern-binary", new_binary, "menrva"),
+        ("mixed-modes", new_row + new_binary.splitlines()[1] + b"\n", "menrva"),
+        ("crlf", new.replace(b"\n", b"\r\n"), "menrva"),
+        ("unterminated-final-row", new.rstrip(b"\n"), "menrva"),
+        ("prefer-modern", old + new, "menrva"),
+        ("unused-legacy-malformed", new + old + old_x86 + b"\n", "menrva"),
+        ("unused-legacy-duplicate", new + old + old_row, "menrva"),
+        ("unrelated-stems", old + digest + b"  extra-" + modern_x86 + b"\n"
+         + digest + b"  " + modern_x86 + b".sig\n"
+         + b"unrelated malformed entry\n", "procraft"),
+    )
+    for label, contents, chosen in positives:
+        run(label, contents, chosen)
+    # A recognizable selected basename in a noncanonical row must not
+    # supply a digest, vanish into legacy selection, or evade duplicate
+    # detection alongside a valid selected pair.
+    malformed = {
+        "bare-name": modern_x86 + b"\n",
+        "bare-binary-name": b"*" + modern_x86 + b"\n",
+        "extra-prefix": b"malformed extra " + modern_x86 + b"\n",
+        "missing-digest": b"  " + modern_x86 + b"\n",
+        "single-space": digest + b" " + modern_x86 + b"\n",
+        "tab-delimiter": digest + b"\t" + modern_x86 + b"\n",
+        "triple-space": digest + b"   " + modern_x86 + b"\n",
+        "separated-binary-marker": digest + b" * " + modern_x86 + b"\n",
+        "leading-space": b" " + new_row,
+        "trailing-space": new_row.rstrip(b"\n") + b" \n",
+        "trailing-field": new_row.rstrip(b"\n") + b" other\n",
+        "uppercase-digest": digest.upper() + b"  " + modern_x86 + b"\n",
+        "short-digest": digest[:-1] + b"  " + modern_x86 + b"\n",
+    }
+    for label, row in malformed.items():
+        run("no-legacy-fallback-" + label, old + row)
+        run("no-malformed-duplicate-" + label, new + row)
+    negatives = (
+        ("single-modern-arch", old + new_row),
+        ("duplicate-standard-row", new + new_row),
+        ("legacy-malformed-duplicate", old + old_x86 + b"\n"),
+        ("modern-missing-arch", new_row),
+        ("legacy-missing-arch", old_row),
+        ("mixed-incomplete-pairs", old_row + new.splitlines()[1] + b"\n"),
+        ("nul-in-digest", new[:12] + b"\0" + new[12:]),
+        ("nul-in-name", new.replace(modern_x86, modern_x86[:5] + b"\0" + modern_x86[5:])),
+        ("nul-in-unrelated-row", old + b"other\0 record\n"),
+        ("empty-manifest", b""),
+    )
+    for label, contents in negatives:
+        run(label, contents)
+    run("partial-curl-failure", new, curl_status="7")
+    # A genuine subsequent receipt update must still succeed after refusal.
+    run("successful-retry", new_binary, "menrva")
+    print(f"Nix checksum selection: {len(positives) + 2 * len(malformed) + len(negatives) + 2} "
+          "actual updater cases; exact GNU rows, stem precedence and previous receipt custody.")
+
+
 def main():
     template = (P/"nfpm.yaml").read_text()
     # nFPM writes homepage to the binary DEB control record; WiX writes these
@@ -712,6 +861,7 @@ def main():
         deb_invocation_fixtures(t/"deb-fixtures")
         cargo_artifact_fixtures(t/"cargo-fixtures")
         deb_output_fixtures(t/"deb-output-fixtures")
+        nix_checksum_fixtures(t/"nix-checksum-fixtures")
         env=dict(os.environ, DIST=str(t/"dist"), CARGO_TARGET_DIR=str(t/"target"))
         for formats in ("", "   ", "rpm", "deb rpm", "deb deb", "tar\nappimage", "a*"):
             r=subprocess.run(["bash",str(P/"package.sh"),"--skip-build","--formats",formats], env=env, capture_output=True)
