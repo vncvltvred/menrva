@@ -27,7 +27,7 @@ bash "$ROOT/ios/build-rust.sh" iphoneos
 rm -rf "$WORK"
 xcodebuild -project "$ROOT/ios/Menrva.xcodeproj" -scheme "$PRODUCT" -configuration Release \
   -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$WORK/$PRODUCT.xcarchive" archive \
-  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+  ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
   MARKETING_VERSION="$SHORT" CURRENT_PROJECT_VERSION="$BUILD" PROCRAFT_NIGHTLY="$NIGHTLY"
 
 APP="$WORK/$PRODUCT.xcarchive/Products/Applications/$PRODUCT.app"

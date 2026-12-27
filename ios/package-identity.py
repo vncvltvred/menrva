@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Inspect the real app or its packaged IPA's Info.plist, never execute it."""
+"""Inspect actual app/IPA bundle and device executable identity without executing it."""
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
+import struct
 import sys
 import zipfile
 
@@ -10,6 +11,7 @@ EDITIONS={'ipad':('Menrva','hex.vncvltvred.menrva',2),
           'mini':('MenrvaMini','hex.vncvltvred.menrva.mini',1)}
 WIDGET_ID='hex.vncvltvred.menrva.RecentWidget'
 APP_GROUP='group.hex.vncvltvred.menrva'
+MAX_MACHO_LOAD_COMMAND_BYTES = 1024 * 1024
 
 
 def require(ok,message):
@@ -24,6 +26,47 @@ def verify_info(data, edition, version, build):
             info.get('CFBundleShortVersionString'),info.get('CFBundleVersion'),info.get('ProCraftNightly',''))
     require(actual==expected,f'{edition} bundle/family/version identity mismatch: {actual!r}, expected {expected!r}')
 
+def verify_device_executable(stream, size):
+    """Read only the Mach-O header and bounded load commands of the main app."""
+    header = stream.read(32)
+    require(len(header) == 32, 'truncated iOS executable Mach-O header')
+    magic, cpu, subtype, filetype, count, command_bytes, _, _ = struct.unpack('<8I', header)
+    # The archive explicitly builds arm64, not arm64e, and never a simulator
+    # or macOS slice. The CPU field alone cannot distinguish arm64 simulator.
+    require(magic == 0xfeedfacf and cpu == 0x0100000c
+            and (subtype & 0x00ffffff) in (0, 1) and filetype == 2,
+            'expected a thin arm64 iOS Mach-O executable')
+    require(0 < count <= command_bytes // 8
+            and command_bytes <= MAX_MACHO_LOAD_COMMAND_BYTES
+            and command_bytes < size - len(header) and command_bytes % 8 == 0,
+            'invalid iOS Mach-O load command extent')
+    commands = stream.read(command_bytes)
+    require(len(commands) == command_bytes, 'truncated iOS Mach-O load commands')
+    offset = 0
+    platform = None
+    legacy_platform = False
+    for _ in range(count):
+        require(offset + 8 <= len(commands), 'missing iOS Mach-O load command')
+        cmd, cmdsize = struct.unpack_from('<2I', commands, offset)
+        require(cmdsize >= 8 and cmdsize % 8 == 0 and offset + cmdsize <= len(commands),
+                'invalid iOS Mach-O load command size')
+        if cmd == 0x32:  # LC_BUILD_VERSION
+            require(platform is None and cmdsize >= 24, 'ambiguous or truncated Mach-O build version')
+            platform, _, _, tools = struct.unpack_from('<4I', commands, offset + 8)
+            require(cmdsize == 24 + 8 * tools, 'invalid Mach-O build version tool extent')
+        elif cmd in (0x24, 0x25, 0x2f, 0x30):  # older LC_VERSION_MIN_* declarations
+            legacy_platform = True
+        # Other load commands, including linker/codesign signature metadata,
+        # are not interpreted here. Signing remains an independent native gate.
+        offset += cmdsize
+    require(offset == command_bytes, 'unconsumed iOS Mach-O load commands')
+    # Both current products target iOS 17. Require their modern unambiguous
+    # PLATFORM_IOS metadata; legacy minimum-version commands cannot establish
+    # the intended platform independently of architecture.
+    require(platform == 2 and not legacy_platform,
+            'expected explicit iOS device Mach-O build platform (not simulator, Catalyst or macOS)')
+
+
 def verify(kind,path,edition,version,build):
     require(edition in EDITIONS and re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z.-]{0,127}',version) and re.fullmatch(r'[0-9]{1,9}',build),'unsafe edition/version/build')
     product,_,_=EDITIONS[edition]; directory=product+'.app'
@@ -34,6 +77,8 @@ def verify(kind,path,edition,version,build):
         require(exe.is_file() and not exe.is_symlink() and exe.stat().st_size>0,'missing/empty app executable')
         if edition=='mini':require(not list(path.glob('PlugIns/*.appex')),'Mini must not embed the iPad widget or another extension')
         verify_info(info.read_bytes(),edition,version,build)
+        with exe.open('rb') as stream:
+            verify_device_executable(stream,exe.stat().st_size)
     elif kind=='ipa':
         require(path.is_file() and not path.is_symlink() and path.stat().st_size>0,'missing/empty IPA')
         with zipfile.ZipFile(path) as z:
@@ -48,8 +93,10 @@ def verify(kind,path,edition,version,build):
             info=z.getinfo(prefix+'Info.plist'); exe=z.getinfo(prefix+product)
             require(info.file_size<=1024*1024 and exe.file_size>0 and not exe.is_dir(),'missing/empty IPA owner')
             verify_info(z.read(info),edition,version,build)
+            with z.open(exe) as stream:
+                verify_device_executable(stream,exe.file_size)
     else: raise ValueError('expected app|ipa')
-    print(f'{edition}: {product}, {EDITIONS[edition][1]}, family {EDITIONS[edition][2]}, version {version} build {build} verified')
+    print(f'{edition}: {product}, {EDITIONS[edition][1]}, family {EDITIONS[edition][2]}, version {version} build {build}, arm64 iOS device executable verified')
 
 def verify_profile(path, edition, group_required, team):
     # The OS security tool supplies this decoded profile. The certificate,
