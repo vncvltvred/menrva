@@ -47,6 +47,7 @@ import androidx.compose.ui.input.pointer.AwaitPointerEventScope
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.canvas.CanvasViewModel
@@ -248,7 +249,13 @@ fun LightingStudio(vm: CanvasViewModel) {
             } else {
                 val density = androidx.compose.ui.platform.LocalDensity.current
                 val (x, y, reach) = with(density) { Triple(at[0].toDp(), at[1].toDp(), at[2].toDp()) }
-                LightSettings(vm, index, light, x, y, reach, maxWidth, maxHeight, onDone = { lightOpen = null })
+                LightSettings(
+                    light, x, y, reach, maxWidth, maxHeight,
+                    onChange = { vm.changeLight(index, it) },
+                    onDelete = { vm.deleteLight(index) },
+                    onDuplicate = { vm.duplicateLight(index) },
+                    onDone = { lightOpen = null },
+                )
             }
         }
     }
@@ -258,17 +265,36 @@ fun LightingStudio(vm: CanvasViewModel) {
 private val SettingsWidth = 280.dp
 private val SettingsHeight = 347.dp
 
+/** The same bounded outer frame drives the popover, arrow and native action viewport. */
+internal data class LightSettingsPlacement(val above: Boolean, val left: Dp, val top: Dp, val width: Dp, val tall: Dp, val arrowX: Dp) {
+    val scrollTitle: Boolean get() = tall < 120.dp
+}
+
 /**
- * Whether a light's settings open above it (a light [y] down a screen [screenHeight] tall, [reach] its handle's radius)
- * and how tall their body stands: above where they fit under the top bar (85 and 8), else below where they fit, else
- * on the side with more room, as tall as it leaves them (their rows scrolling). On a phone on its side they opened
- * below at their full height, Delete and Duplicate under the screen's foot.
+ * Prefer the original whole-above or whole-below placement, otherwise the side with more room.
+ * The old 120dp minimum must itself fit: when neither side has room for an action, permit a
+ * bounded overlap with the light instead of putting Delete/Duplicate offscreen. A narrow
+ * screen also constrains the width, not merely the horizontal origin.
  */
-internal fun lightSettingsPlace(y: androidx.compose.ui.unit.Dp, reach: androidx.compose.ui.unit.Dp, screenHeight: androidx.compose.ui.unit.Dp): Pair<Boolean, androidx.compose.ui.unit.Dp> {
-    val roomAbove = y - reach - Pc.ArrowHeight - 85.dp - 8.dp
-    val roomBelow = screenHeight - (y + reach) - Pc.ArrowHeight - 12.dp
+internal fun lightSettingsPlace(x: Dp, y: Dp, reach: Dp, screenWidth: Dp, screenHeight: Dp): LightSettingsPlacement? {
+    if (!x.value.isFinite() || !y.value.isFinite() || !reach.value.isFinite() || !screenWidth.value.isFinite() || !screenHeight.value.isFinite()) return null
+    val roomTop = 93.dp
+    val roomBottom = screenHeight - 12.dp
+    val maxBody = roomBottom - roomTop - Pc.ArrowHeight
+    val width = minOf(SettingsWidth, screenWidth - 24.dp)
+    // Below this width or height even a single whole native action/slider cannot fit.
+    if (width < 80.dp || maxBody < 44.dp) return null
+    val radius = reach.coerceAtLeast(0.dp)
+    val aboveTip = (y - radius).coerceIn(roomTop, roomBottom)
+    val belowTip = (y + radius).coerceIn(roomTop, roomBottom)
+    val roomAbove = aboveTip - roomTop - Pc.ArrowHeight
+    val roomBelow = roomBottom - belowTip - Pc.ArrowHeight
     val above = roomAbove > SettingsHeight || (roomBelow < SettingsHeight && roomAbove > roomBelow)
-    return above to minOf(SettingsHeight, if (above) roomAbove else roomBelow).coerceAtLeast(120.dp)
+    val tall = minOf(SettingsHeight, maxOf(minOf(120.dp, maxBody), if (above) roomAbove else roomBelow))
+    val left = (x - width / 2).coerceIn(12.dp, (screenWidth - width - 12.dp).coerceAtLeast(12.dp))
+    val top = (if (above) aboveTip - Pc.ArrowHeight - tall else belowTip).coerceIn(roomTop, (roomBottom - Pc.ArrowHeight - tall).coerceAtLeast(roomTop))
+    val margin = minOf(28.dp, width / 2)
+    return LightSettingsPlacement(above, left, top, width, tall, (x - left).coerceIn(margin, width - margin))
 }
 
 /**
@@ -276,29 +302,34 @@ internal fun lightSettingsPlace(y: androidx.compose.ui.unit.Dp, reach: androidx.
  * how much of that colour it has, how strong it is; Delete and Duplicate.
  */
 @Composable
-private fun LightSettings(
-    vm: CanvasViewModel,
-    index: Int,
+internal fun LightSettings(
     light: ModelLight,
-    x: androidx.compose.ui.unit.Dp,
-    y: androidx.compose.ui.unit.Dp,
-    reach: androidx.compose.ui.unit.Dp,
-    screenWidth: androidx.compose.ui.unit.Dp,
-    screenHeight: androidx.compose.ui.unit.Dp,
+    x: Dp,
+    y: Dp,
+    reach: Dp,
+    screenWidth: Dp,
+    screenHeight: Dp,
+    onChange: (ModelLight) -> Unit,
+    onDelete: () -> Unit,
+    onDuplicate: () -> Unit,
     onDone: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val (above, tall) = lightSettingsPlace(y, reach, screenHeight)
-    val left = (x - SettingsWidth / 2).coerceIn(12.dp, (screenWidth - SettingsWidth - 12.dp).coerceAtLeast(12.dp))
-    val top = if (above) y - reach - Pc.ArrowHeight - tall else y + reach
+    val place = lightSettingsPlace(x, y, reach, screenWidth, screenHeight) ?: return
+    val tall = place.tall
     Popover(
-        SettingsWidth,
-        (x - left).coerceIn(28.dp, SettingsWidth - 28.dp),
-        Modifier.offset(left, top).heightIn(max = tall + Pc.ArrowHeight).pointerInput(Unit) { detectTapGestures { } },
+        place.width,
+        place.arrowX,
+        Modifier.offset(place.left, place.top).heightIn(max = tall + Pc.ArrowHeight).then(modifier).pointerInput(Unit) { detectTapGestures { } },
         fill = SettingsFill,
-        side = if (above) ArrowSide.BOTTOM else ArrowSide.TOP,
+        corner = minOf(Pc.PopoverCorner, place.width / 2, tall / 2),
+        side = if (place.above) ArrowSide.BOTTOM else ArrowSide.TOP,
     ) {
-        Text(tr("Light Settings"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = 16.dp, top = 5.dp).height(40.dp))
-        Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(androidx.compose.foundation.rememberScrollState()).padding(horizontal = 10.dp)) {
+        if (!place.scrollTitle) LightSettingsTitle(16.dp)
+        Column(Modifier.weight(1f, fill = false).kineticVerticalScroll(rememberScrollState()).padding(horizontal = 10.dp)) {
+            // Below the prior 120dp minimum a pinned 45dp heading can leave less
+            // than one selectable 44dp action. Scroll the same title with the rows.
+            if (place.scrollTitle) LightSettingsTitle(6.dp)
             Spacer(Modifier.height(10.dp))
             Column(Modifier.clip(RoundedCornerShape(14.dp)).background(SettingsGroup).padding(vertical = 5.dp)) {
                 val hue = hueColor(light.hue)
@@ -313,35 +344,40 @@ private fun LightSettings(
                     light.hue,
                     Brush.horizontalGradient(HueStops),
                     hue,
-                ) { vm.changeLight(index, light.copy(hue = it)) }
+                ) { onChange(light.copy(hue = it)) }
                 LightSlider(
                     tr("Saturation"),
                     level(light.saturation),
                     light.saturation,
                     Brush.horizontalGradient(listOf(SaturationStart, hue)),
                     androidx.compose.ui.graphics.lerp(SaturationStart, hue, light.saturation),
-                ) { vm.changeLight(index, light.copy(saturation = it)) }
+                ) { onChange(light.copy(saturation = it)) }
                 LightSlider(
                     tr("Intensity"),
                     level(light.intensity),
                     light.intensity,
                     Brush.horizontalGradient(listOf(Color.Black, Color.White)),
                     Color(light.intensity, light.intensity, light.intensity),
-                ) { vm.changeLight(index, light.copy(intensity = it)) }
+                ) { onChange(light.copy(intensity = it)) }
             }
             Spacer(Modifier.height(10.dp))
             Column(Modifier.clip(RoundedCornerShape(14.dp)).background(SettingsGroup)) {
-                Box(Modifier.fillMaxWidth().height(44.dp).clickable { vm.deleteLight(index); onDone() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
+                Box(Modifier.fillMaxWidth().height(44.dp).clickable { onDelete(); onDone() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
                     Text(tr("Delete"), color = LabelInk, fontSize = 17.sp, maxLines = 1)
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(RowLine))
-                Box(Modifier.fillMaxWidth().height(44.dp).clickable { vm.duplicateLight(index); onDone() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
+                Box(Modifier.fillMaxWidth().height(44.dp).clickable { onDuplicate(); onDone() }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
                     Text(tr("Duplicate"), color = LabelInk, fontSize = 17.sp, maxLines = 1)
                 }
             }
             Spacer(Modifier.height(10.dp))
         }
     }
+}
+
+@Composable
+private fun LightSettingsTitle(start: Dp) {
+    Text(tr("Light Settings"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(start = start, top = 5.dp).height(40.dp))
 }
 
 /** A share shown as the light's sliders show it: None, a percentage, or Max. */

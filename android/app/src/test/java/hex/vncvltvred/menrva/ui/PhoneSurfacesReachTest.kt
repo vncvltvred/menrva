@@ -95,13 +95,15 @@ class PhoneSurfacesReachTest {
     @Test
     fun aLightsSettingsOpenWhereThereIsMoreRoom() {
         // a tablet: above the light, whole
-        val (above, tall) = lightSettingsPlace(800.dp, 20.dp, 1600.dp)
-        assertTrue(above)
-        assertEquals(347f, tall.value, 0.01f)
+        val whole = lightSettingsPlace(800.dp, 800.dp, 20.dp, 1600.dp, 1600.dp)!!
+        assertTrue(whole.above)
+        assertEquals(347f, whole.tall.value, 0.01f)
+        assertFalse(whole.scrollTitle)
         // a phone on its side: below, as tall as the room under it
-        val (aboveLow, short) = lightSettingsPlace(200.dp, 20.dp, 411.dp)
-        assertFalse(aboveLow)
-        assertEquals(411f - 220f - 12f - 12f, short.value, 0.01f)
+        val short = lightSettingsPlace(445.dp, 200.dp, 20.dp, 891.dp, 411.dp)!!
+        assertFalse(short.above)
+        assertEquals(411f - 220f - 12f - 12f, short.tall.value, 0.01f)
+        assertFalse(short.scrollTitle)
     }
 
     @Test
