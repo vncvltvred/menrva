@@ -8,7 +8,7 @@
 //! admission before a fresh Gallery project can become visible.
 
 use super::{ArtworkFile,CanvasSession,FORMAT,VERSION,history_file,pixels_hash};
-use menrva_engine::{document::{Document,LayerId},zip::{ZipReader,ZipWriter}};
+use menrva_engine::{document::{Document,LayerId},zip::{StrictZipReader,ZipWriter}};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeSet,HashMap},fs,io::{Read,Write},path::{Path,PathBuf},sync::atomic::{AtomicU64,Ordering}};
@@ -468,11 +468,34 @@ pub fn export_saved_native_backup(
     Ok(receipt(&manifest,&bytes))
 }
 
-fn read_archive(path:&Path)->Result<(ZipReader<'static>,Manifest,Vec<u8>)>{
+// Only the separate, versioned portable .pcbak owner uses this admission:
+// its original v1 writer and today's writer both emit exact stored records.
+// Repacked valid ZIP64/descriptor archives can still prove the same manifest.
+// Ordinary artwork/package and legacy history recovery remain independent.
+fn read_archive(path:&Path)->Result<(StrictZipReader<'static>,Manifest,Vec<u8>)>{
+    const MAX_ARCHIVE:u64=MAX_TOTAL+MAX_MANIFEST+(4<<20);
     let m=fs::symlink_metadata(path)?;
-    if !m.file_type().is_file()||m.len()>MAX_TOTAL+MAX_MANIFEST+(4<<20){return Err(NativeBackupError::Limit);}
-    let zip=ZipReader::open(path).ok_or_else(||invalid("native backup archive is unreadable"))?;
-    if !zip.names_agree(){return Err(invalid("archive names disagree"));}
+    if !m.file_type().is_file()||m.len()>MAX_ARCHIVE{return Err(NativeBackupError::Limit);}
+    // Bound the actual opened file, not solely the initial path metadata.
+    // Stable symlinks were already refused; a substituted FIFO/symlink
+    // must not defeat this by blocking or redirecting the restore worker.
+    #[cfg(unix)]
+    let file={
+        use rustix::fs::{open,Mode,OFlags};
+        fs::File::from(open(path,OFlags::RDONLY|OFlags::NONBLOCK|OFlags::NOFOLLOW|OFlags::CLOEXEC,Mode::empty())
+            .map_err(std::io::Error::from)?)
+    };
+    #[cfg(windows)]
+    let file={
+        use std::os::windows::fs::{OpenOptionsExt,MetadataExt};
+        let file=fs::OpenOptions::new().read(true).custom_flags(0x0020_0000).open(path)?;
+        if file.metadata()?.file_attributes()&0x400!=0{return Err(invalid("native backup archive is not a regular file"));}
+        file
+    };
+    #[cfg(not(any(unix,windows)))]
+    let file=fs::File::open(path)?;
+    let zip=StrictZipReader::from_file(file,MAX_ARCHIVE,MAX_FILES+1,MAX_ENTRY as usize)
+        .ok_or_else(||invalid("native backup archive records disagree or are unreadable"))?;
     let mut found=std::collections::BTreeMap::new();
     for e in zip.facts(){
         let entry_max=if e.name==MANIFEST{MAX_MANIFEST}else{MAX_ENTRY};
@@ -503,7 +526,7 @@ fn read_archive(path:&Path)->Result<(ZipReader<'static>,Manifest,Vec<u8>)>{
     }
     Ok((zip,manifest,bytes))
 }
-fn entry_bytes(zip:&ZipReader<'_>,e:&Entry)->Result<Vec<u8>>{
+fn entry_bytes(zip:&StrictZipReader<'_>,e:&Entry)->Result<Vec<u8>>{
     let bytes=zip.read(&e.name).ok_or_else(||invalid(format!("unreadable {}",e.name)))?;
     if bytes.len()as u64!=e.size||digest(&bytes)!=e.sha256{return Err(invalid(format!("digest mismatch {}",e.name)));}
     Ok(bytes)
@@ -730,4 +753,223 @@ pub(crate) fn restore_into_new_gallery_folder(
     }
     if after.iter().ne(actual.names.iter()){return Err(invalid("native restore changed its saved file set"));}
     progress(1.0);Ok(receipt(&manifest,&bytes))
+}
+
+
+// Explicit portable native backup v1 only. The ordinary package reader and
+// legacy history salvage are not tightened by this archive-admission owner.
+#[cfg(test)]
+mod strict_archive_tests {
+    use super::*;
+    use menrva_engine::zip::{crc32,ZipReader as LegacyZipReader};
+    use crate::history_size_tests::{folder,text};
+
+    // Actual CPython 3.12.16 zipfile outputs, using force_zip64 for both
+    // members. The pipe has data descriptors, and GLOBAL also forces the
+    // writer's ZIP64 directory via its reduced fixture-only size threshold.
+    const PYTHON_SEEK:&str="UEsDBC0AAAAIAAAAIQBGxj4m//////////8MABQAYXJ0d29yay5qc29uAQAQAGAMAAAAAAAAVAAAAAAAAADtzNENgCAMBcB/p3gTuAWDVKhJQwRTi+L2Js7xboBLU3KgSdit2CTXcaKYa47uL3abMVxhF1oPSIN4PN0rSs/j0Bbrkjhw4MCBAwcOHDhw4MDhHz5QSwMELQAAAAgAAAAhAHthlgL//////////xkAFABQcm9DcmFmdE5hdGl2ZUJhY2t1cC5qc29uAQAQABwBAAAAAAAAxQAAAAAAAABlTV1ugzAMvoufzZQ4CVCuUlUoBaNlBYKSwKRWvfs8tLdJtmx9vy+YYlp8gQ62FIfkp1KtvoSDq+wPHqu7Hx77BggHpxziCp1GKGHhfvZb5j6sw7yPPEI3+TkzSgwfIe65/zPk/5IpzJyhu75g9QtLtU/lO6bHx1eWAoQcnoIaXbfyf3pytYhJKdQtkpZDDdoGjcLGoalRyzQNaueQlEESQl8skrWCyaoWjUGFgrnLSWkyWNOvXTsSsxjMGePOQGdv79v7B1BLAQItAy0AAAAIAAAAIQBGxj4mVAAAAGAMAAAMAAAAAAAAAAAAAACAAQAAAABhcnR3b3JrLmpzb25QSwECLQMtAAAACAAAACEAe2GWAsUAAAAcAQAAGQAAAAAAAAAAAAAAgAGSAAAAUHJvQ3JhZnROYXRpdmVCYWNrdXAuanNvblBLBQYAAAAAAgACAIEAAACiAQAAAAA=";
+    const PYTHON_PIPE:&str="UEsDBC0ACAAIAAAAIQAAAAAA//////////8MABQAYXJ0d29yay5qc29uAQAQAAAAAAAAAAAAAAAAAAAAAADtzNENgCAMBcB/p3gTuAWDVKhJQwRTi+L2Js7xboBLU3KgSdit2CTXcaKYa47uL3abMVxhF1oPSIN4PN0rSs/j0Bbrkjhw4MCBAwcOHDhw4MDhHz5QSwcIRsY+JlQAAAAAAAAAYAwAAAAAAABQSwMELQAIAAgAAAAhAAAAAAD//////////xkAFABQcm9DcmFmdE5hdGl2ZUJhY2t1cC5qc29uAQAQAAAAAAAAAAAAAAAAAAAAAABlTV1ugzAMvoufzZQ4CVCuUlUoBaNlBYKSwKRWvfs8tLdJtmx9vy+YYlp8gQ62FIfkp1KtvoSDq+wPHqu7Hx77BggHpxziCp1GKGHhfvZb5j6sw7yPPEI3+TkzSgwfIe65/zPk/5IpzJyhu75g9QtLtU/lO6bHx1eWAoQcnoIaXbfyf3pytYhJKdQtkpZDDdoGjcLGoalRyzQNaueQlEESQl8skrWCyaoWjUGFgrnLSWkyWNOvXTsSsxjMGePOQGdv79v7B1BLBwh7YZYCxQAAAAAAAAAcAQAAAAAAAFBLAQItAy0ACAAIAAAAIQBGxj4mVAAAAGAMAAAMAAAAAAAAAAAAAACAAQAAAABhcnR3b3JrLmpzb25QSwECLQMtAAgACAAAACEAe2GWAsUAAAAcAQAAGQAAAAAAAAAAAAAAgAGqAAAAUHJvQ3JhZnROYXRpdmVCYWNrdXAuanNvblBLBQYAAAAAAgACAIEAAADSAQAAAAA=";
+    const PYTHON_GLOBAL:&str="UEsDBC0ACAAIAAAAIQAAAAAA//////////8MABQAYXJ0d29yay5qc29uAQAQAAAAAAAAAAAAAAAAAAAAAADtzNENgCAMBcB/p3gTuAWDVKhJQwRTi+L2Js7xboBLU3KgSdit2CTXcaKYa47uL3abMVxhF1oPSIN4PN0rSs/j0Bbrkjhw4MCBAwcOHDhw4MDhHz5QSwcIRsY+JlQAAAAAAAAAYAwAAAAAAABQSwMELQAIAAgAAAAhAAAAAAD//////////xkAFABQcm9DcmFmdE5hdGl2ZUJhY2t1cC5qc29uAQAQAAAAAAAAAAAAAAAAAAAAAABlTV1ugzAMvoufzZQ4CVCuUlUoBaNlBYKSwKRWvfs8tLdJtmx9vy+YYlp8gQ62FIfkp1KtvoSDq+wPHqu7Hx77BggHpxziCp1GKGHhfvZb5j6sw7yPPEI3+TkzSgwfIe65/zPk/5IpzJyhu75g9QtLtU/lO6bHx1eWAoQcnoIaXbfyf3pytYhJKdQtkpZDDdoGjcLGoalRyzQNaueQlEESQl8skrWCyaoWjUGFgrnLSWkyWNOvXTsSsxjMGePOQGdv79v7B1BLBwh7YZYCxQAAAAAAAAAcAQAAAAAAAFBLAQItAy0ACAAIAAAAIQBGxj4m//////////8MABQAAAAAAAAAAACAAQAAAABhcnR3b3JrLmpzb24BABAAYAwAAAAAAABUAAAAAAAAAFBLAQItAy0ACAAIAAAAIQB7YZYC//////////8ZABwAAAAAAAAAAACAAf////9Qcm9DcmFmdE5hdGl2ZUJhY2t1cC5qc29uAQAYABwBAAAAAAAAxQAAAAAAAACqAAAAAAAAAFBLBgYsAAAAAAAAAC0ALQAAAAAAAAAAAAIAAAAAAAAAAgAAAAAAAACxAAAAAAAAANIBAAAAAAAAUEsGBwAAAACDAgAAAAAAAAEAAABQSwUGAAAAAAIAAgCxAAAA0gEAAAAA";
+
+    fn z16(bytes:&[u8],at:usize)->u16{u16::from_le_bytes(bytes[at..at+2].try_into().unwrap())}
+    fn z32(bytes:&[u8],at:usize)->u32{u32::from_le_bytes(bytes[at..at+4].try_into().unwrap())}
+    fn put16(bytes:&mut[u8],at:usize,v:u16){bytes[at..at+2].copy_from_slice(&v.to_le_bytes());}
+    fn put32(bytes:&mut[u8],at:usize,v:u32){bytes[at..at+4].copy_from_slice(&v.to_le_bytes());}
+    #[derive(Clone,Copy)]
+    struct Record{central:usize,local:usize,body:usize,compressed:usize}
+    fn records(bytes:&[u8])->(usize,Vec<(String,Record)>){
+        let end=bytes.len()-22;assert_eq!(z32(bytes,end),0x0605_4b50);
+        let directory=z32(bytes,end+16)as usize;let mut at=directory;
+        let mut records=Vec::new();
+        for _ in 0..z16(bytes,end+10){
+            assert_eq!(z32(bytes,at),0x0201_4b50);
+            let(n,x,c)=(z16(bytes,at+28)as usize,z16(bytes,at+30)as usize,z16(bytes,at+32)as usize);
+            let name=std::str::from_utf8(&bytes[at+46..at+46+n]).unwrap().to_owned();
+            let local=z32(bytes,at+42)as usize;
+            assert_eq!(z32(bytes,local),0x0403_4b50);
+            let body=local+30+z16(bytes,local+26)as usize+z16(bytes,local+28)as usize;
+            records.push((name,Record{central:at,local,body,compressed:z32(bytes,at+20)as usize}));
+            at+=46+n+x+c;
+        }
+        assert_eq!(at,end);
+        (directory,records)
+    }
+    fn record(bytes:&[u8],name:&str)->Record{
+        records(bytes).1.into_iter().find(|(n,_)|n==name).unwrap().1
+    }
+    // Insert physical data just before the next local header or the
+    // directory. Repair *all* affected central offsets and the EOCD start
+    // so a refusal cannot simply be attributed to an inconvenient offset.
+    fn insert(bytes:&[u8],at:usize,extra:&[u8])->Vec<u8>{
+        let(directory,entries)=records(bytes);
+        assert!(at<=directory);
+        let mut out=bytes.to_vec();
+        out.splice(at..at,extra.iter().copied());
+        let delta=extra.len();let end=out.len()-22;
+        put32(&mut out,end+16,(directory+delta)as u32);
+        for(_,e)in entries{
+            if e.local>=at{put32(&mut out,e.central+delta+42,(e.local+delta)as u32);}
+        }
+        out
+    }
+    fn mark_descriptor(bytes:&mut[u8],name:&str){
+        let e=record(bytes,name);let flags=z16(bytes,e.central+8)|8;
+        put16(bytes,e.central+8,flags);put16(bytes,e.local+6,flags);
+        for offset in [14,18,22]{put32(bytes,e.local+offset,0);}
+    }
+    fn add_descriptor(bytes:&[u8],signed:bool)->Vec<u8>{
+        let e=record(bytes,"artwork.json");
+        let mut descriptor=Vec::new();
+        if signed{descriptor.extend_from_slice(&0x0807_4b50u32.to_le_bytes());}
+        for offset in [16,20,24]{descriptor.extend_from_slice(&bytes[e.central+offset..e.central+offset+4]);}
+        let mut out=insert(bytes,e.body+e.compressed,&descriptor);
+        mark_descriptor(&mut out,"artwork.json");out
+    }
+    fn repack_deflated(bytes:&[u8])->Vec<u8>{
+        let old=LegacyZipReader::new(bytes).unwrap();
+        let mut zip=ZipWriter::new();
+        for name in old.names(){zip.add(name,&old.read(name).unwrap());}
+        let out=zip.finish();let e=record(&out,"artwork.json");
+        assert_eq!(z16(&out,e.central+10),8,"fixture document is actually deflated");
+        out
+    }
+    fn deflate_suffix(bytes:&[u8],tail:&[u8])->Vec<u8>{
+        let e=record(bytes,"artwork.json");assert_eq!(z16(bytes,e.central+10),8);
+        let mut out=insert(bytes,e.body+e.compressed,tail);
+        let n=(e.compressed+tail.len())as u32;
+        put32(&mut out,e.central+tail.len()+20,n);put32(&mut out,e.local+18,n);out
+    }
+    fn malformed(bytes:&[u8])->Vec<(&'static str,Vec<u8>)>{
+        let e=record(bytes,"artwork.json");assert_eq!(z16(bytes,e.central+10),0);
+        let mut bad=Vec::new();
+        let mut method=bytes.to_vec();put16(&mut method,e.local+8,8);bad.push(("method",method));
+        let mut flags=bytes.to_vec();put16(&mut flags,e.local+6,z16(bytes,e.local+6)|1);bad.push(("flags",flags));
+        for (name,offset) in [("crc",14),("compressed",18),("size",22)]{
+            let mut out=bytes.to_vec();put32(&mut out,e.local+offset,z32(bytes,e.local+offset)^1);bad.push((name,out));
+        }
+        let mut missing=bytes.to_vec();mark_descriptor(&mut missing,"artwork.json");bad.push(("missing-descriptor",missing));
+        let mut descriptor=add_descriptor(bytes,true);descriptor[e.body+e.compressed+4]^=1;bad.push(("bad-descriptor",descriptor));
+        bad.push(("unindexed-gap",insert(bytes,e.body+e.compressed,&[0x5a])));
+        let compressed=repack_deflated(bytes);
+        bad.push(("unused-deflate-suffix",deflate_suffix(&compressed,&[0xa5])));
+        let second=miniz_oxide::deflate::compress_to_vec(b"not the admitted entry",6);
+        bad.push(("second-deflate-stream",deflate_suffix(&compressed,&second)));
+        bad
+    }
+    fn legacy_exact(bytes:&[u8],valid:&[u8]){
+        let old=LegacyZipReader::new(bytes).unwrap();let expected=LegacyZipReader::new(valid).unwrap();
+        assert!(old.names_agree());
+        let names:Vec<_>=old.names().collect();
+        assert_eq!(names,expected.names().collect::<Vec<_>>());
+        for name in names{
+            assert_eq!(old.read(name).unwrap(),expected.read(name).unwrap(),
+                "old byte/digest gate alone would not detect this archive discrepancy");
+        }
+    }
+    fn all_entries(path:&Path)->Result<NativeBackupReceipt>{
+        let(zip,manifest,bytes)=read_archive(path)?;
+        for e in &manifest.files{entry_bytes(&zip,e)?;}
+        Ok(receipt(&manifest,&bytes))
+    }
+    #[test]
+    fn native_backup_exact_zip_v1_and_independent_zip64_descriptor_admission(){
+        let root=folder("backup-exact-zip-admission");fs::create_dir_all(&root).unwrap();
+        let path=root.join("fixture.pcbak");
+        let data=b"Exact native backup directory fixture is not an artwork document.\n".repeat(48);
+        let manifest=Manifest{format:FORMAT_TAG.into(),version:BACKUP_VERSION,
+            time_lapse_included:false,previous_versions_included:false,
+            files:vec![Entry{name:"artwork.json".into(),size:data.len()as u64,sha256:digest(&data)}]};
+        let metadata=serde_json::to_vec(&manifest).unwrap();
+        let want=receipt(&manifest,&metadata);
+        // Exactly the original v1 producer layout, unchanged since the
+        // format debuted: stored members, alignment 1, then the manifest.
+        let mut writer=ZipWriter::new();writer.add_aligned("artwork.json",&data,1);
+        writer.add_aligned(MANIFEST,&metadata,1);
+        let stored=writer.finish();let entry=record(&stored,"artwork.json");
+        assert_eq!(z32(&stored,entry.central+16),crc32(&data));
+        for bytes in [stored.clone(),repack_deflated(&stored),add_descriptor(&stored,true),
+            add_descriptor(&stored,false),menrva_engine::base64::decode(PYTHON_SEEK).unwrap(),
+            menrva_engine::base64::decode(PYTHON_PIPE).unwrap(),menrva_engine::base64::decode(PYTHON_GLOBAL).unwrap()]{
+            fs::write(&path,&bytes).unwrap();assert_eq!(all_entries(&path).unwrap(),want);
+            assert_eq!(fs::read(&path).unwrap(),bytes);
+        }
+        for (name,bytes) in malformed(&stored){
+            legacy_exact(&bytes,&stored);
+            fs::write(&path,&bytes).unwrap();assert!(all_entries(&path).is_err(),"{name}");
+            assert_eq!(fs::read(&path).unwrap(),bytes);
+        }
+        #[cfg(unix)]
+        {
+            fs::write(&path,&stored).unwrap();
+            let linked=root.join("linked.pcbak");
+            std::os::unix::fs::symlink(&path,&linked).unwrap();
+            assert!(all_entries(&linked).is_err());
+            assert_eq!(fs::read(&path).unwrap(),stored);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn actual_native_backup_strict_archive_refusal_preserves_gallery_source_and_history(){
+        use crate::history_size_tests::{gpu,new_canvas,opened};
+        let gpu=gpu().expect("actual native GPU required for the backup restore witness");
+        let root=folder("backup-exact-native-restore");fs::create_dir_all(&root).unwrap();
+        let source=root.join("original");
+        let archive=root.join("exact.pcbak");
+        let gallery_root=root.join("gallery");
+        let s=new_canvas(&gpu,12,10);
+        let id=s.shared.lock().doc.current().0;
+        assert!(s.rename_layer(id,"Portable original pixels".into()));
+        s.set_color(1.0,0.0,0.0);assert!(s.fill_layer(id));
+        let red=s.copy_layer_contents(id).unwrap().rgba;
+        assert_eq!(red,[255,0,0,255].repeat(120));
+        s.set_color(0.0,0.0,1.0);assert!(s.fill_layer(id));
+        let blue=s.copy_layer_contents(id).unwrap().rgba;
+        assert_ne!(red,blue);
+        assert!(s.undo().is_some());assert_eq!(s.copy_layer_contents(id).unwrap().rgba,red);
+        assert!(s.save_if_idle(text(&source)).unwrap());drop(s);
+        let want=export_saved_native_backup(&source,&archive,&||false,&|_|{}).unwrap();
+        let good=fs::read(&archive).unwrap();
+        let old=LegacyZipReader::new(&good).unwrap();
+        let originals:Vec<_>=old.names().filter(|n|*n!=MANIFEST)
+            .map(|name|(name.to_owned(),old.read(name).unwrap())).collect();
+        assert!(originals.iter().any(|(n,_)|n.starts_with("history/")));
+        let gallery=crate::ArtworkStore::open(text(&gallery_root));
+        assert!(gallery.list(None).is_empty());
+        // Genuine original v1 archive plus equally exact valid signed
+        // descriptor and DEFLATE repacks. Each restores through the actual Gallery
+        // import journal and native GPU verification, including redo.
+        for (name,bytes) in [("original",good.clone()),("descriptor",add_descriptor(&good,true)),("deflated",repack_deflated(&good))]{
+            let path=root.join(format!("positive-{name}.pcbak"));fs::write(&path,&bytes).unwrap();
+            let (made,back)=gallery.restore_native_backup(&path,None,&||false,&|_|{}).unwrap();
+            assert_eq!(back,want);
+            let made=PathBuf::from(made);
+            assert_ne!(made,source);
+            for (n,expected) in &originals{assert_eq!(&fs::read(made.join(n)).unwrap(),expected);}
+            let recovered=opened(&made,&gpu);
+            assert_eq!(recovered.copy_layer_contents(id).unwrap().rgba,red);
+            assert!(recovered.redo().is_some());
+            assert_eq!(recovered.copy_layer_contents(id).unwrap().rgba,blue);
+            assert!(recovered.undo().is_some());
+            assert_eq!(recovered.copy_layer_contents(id).unwrap().rgba,red);
+            drop(recovered);
+            assert_eq!(fs::read(&path).unwrap(),bytes);
+        }
+        assert_eq!(gallery.list(None).len(),3);
+        let listed=||fs::read_dir(&gallery_root).unwrap().map(|e|e.unwrap().file_name()).collect::<BTreeSet<_>>();
+        let before=listed();
+        for (name,bytes) in malformed(&good){
+            legacy_exact(&bytes,&good);
+            let path=root.join(format!("refused-{name}.pcbak"));fs::write(&path,&bytes).unwrap();
+            assert!(gallery.restore_native_backup(&path,None,&||false,&|_|{}).is_err(),"{name}");
+            assert_eq!(gallery.list(None).len(),3);
+            assert_eq!(listed(),before,"no partially published or stranded import directory: {name}");
+            assert_eq!(fs::read(&path).unwrap(),bytes);
+            for (n,expected) in &originals{assert_eq!(&fs::read(source.join(n)).unwrap(),expected);}
+        }
+        assert_eq!(fs::read(&archive).unwrap(),good);
+        assert_eq!(gpu.errors(),0);
+        drop(gallery);fs::remove_dir_all(root).unwrap();
+        eprintln!("STRICT NATIVE BACKUP EXECUTED: complete legacy-v1, descriptor and deflated restore, actual redo, ten byte-equivalent malformed containers refused without publication.");
+    }
 }

@@ -1,7 +1,8 @@
-//! Strict plain, indexed ZIP admission for the OpenRaster importer. Unlike
-//! the legacy salvage reader, one physical record inventory must agree with
-//! its central directory, and DEFLATE must consume exactly the admitted bytes.
-//! No change to other ZIP uses, legacy history or painting PNG salvage.
+//! Strict plain, indexed ZIP admission for OpenRaster exchange and explicit
+//! versioned portable native backups. Unlike the legacy salvage reader, one
+//! physical record inventory must agree with its central directory, and
+//! DEFLATE must consume exactly the admitted bytes. Compatible artwork/package,
+//! legacy history and painting PNG recovery retain their existing readers.
 
 use super::{Entry, EntryFacts, Source, ZipReader, MAX_DIRECTORY, MAX_ENTRY, TAIL, WIDE, crc32, u16le, u32le, u64le};
 use std::{collections::HashMap, fs};
@@ -222,7 +223,7 @@ fn central_entries(bytes:&[u8],count:usize,max_entry:usize)->Option<Vec<Central>
             local,attributes:u32le(fixed,38)?},zip64:wide.is_some(),wide_sizes});
         at=at.checked_add(46+n+x+c)?;
     }
-    // This plain ORA subset does not support hidden central records,
+    // This strict plain archive subset does not support hidden central records,
     // central-directory encryption/signatures, split archives or spare
     // unindexed local records. No ignored trailing directory bytes.
     (at==bytes.len()).then_some(out)
