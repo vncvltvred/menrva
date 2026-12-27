@@ -164,6 +164,9 @@ omit = {
     "new-full-method": (":app:testFullDebugUnitTest", "CanvasInfoTextDraftTest"),
     "new-mini-method": (":app:testMiniDebugUnitTest", "ActiveModelThumbnailOwnerTest"),
     "new-library-method": (":pocket-ui:testDebugUnitTest", "PocketCanvasInfoDiskTest"),
+    "full-camera-method": (":app:testFullDebugUnitTest", "CameraCaptureRegistryTest"),
+    "mini-reach-method": (":app:testMiniDebugUnitTest", "MiniCanvasInfoReachTest"),
+    "library-camera-method": (":pocket-ui:testDebugUnitTest", "PocketActionsAddTest"),
 }.get(mode)
 for task, (directory, classes) in tasks.items():
     for index, (name, required) in enumerate(classes.items()):
@@ -196,7 +199,9 @@ PY
             assert "required named local tests passed in fresh XML" in result.stdout
         else:
             task = {"new-full-method": ":app:testFullDebugUnitTest",
-                    "new-mini-method": ":app:testMiniDebugUnitTest"}.get(missing, ":pocket-ui:testDebugUnitTest")
+                    "new-mini-method": ":app:testMiniDebugUnitTest",
+                    "full-camera-method": ":app:testFullDebugUnitTest",
+                    "mini-reach-method": ":app:testMiniDebugUnitTest"}.get(missing, ":pocket-ui:testDebugUnitTest")
             assert task in result.stderr, result.stderr
             assert "Android unit receipts refused" in result.stderr, result.stderr
             if missing.endswith("-method"):
@@ -298,7 +303,8 @@ def main():
         f.check_assembly(want=False)  # cannot reuse a CI receipt for release
 
         for mode in ("none", "missing", "stale", "new-full-method", "new-mini-method",
-                     "new-library-method", "new-library-wrong-root"):
+                     "new-library-method", "new-library-wrong-root", "full-camera-method",
+                     "mini-reach-method", "library-camera-method"):
             f = fixture("ci-xml-" + mode)
             f.prepare(ci=True)
             f.check_ci_receipts(missing=mode)

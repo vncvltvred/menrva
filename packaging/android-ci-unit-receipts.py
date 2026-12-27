@@ -53,6 +53,9 @@ POCKET_UI = {
     MINI + "PocketCanvasTabTest": Required((
         "thePagesReadAsThePhoneShowsThem",
     )),
+    MINI + "PocketActionsAddTest": Required((
+        "eachCameraRequestUsesItsOwnFileOutsideTheShareFolder",
+    )),
 }
 
 # Both app variants compile the Mini interface and the shared canvas/editor sources.
@@ -105,6 +108,18 @@ APP = {
         "countsNestedOwnedFilesOnlyAndRefusesIncompleteOrCancelledWalk",
         "changedRootAndOldStatisticsAppearanceCannotPublish",
     )),
+    UI + "CameraCaptureOwnershipTest": Required((
+        "cancelKeepsOrdinaryExportsAndLateResultCannotClaimNewRequest",
+        "staleReplacedDirectoryAndLaunchedAbandonDoNotDeleteAnotherFile",
+    )),
+    UI + "CameraCaptureRegistryTest": Required((
+        "actualTakePictureRegistryRoutesRecreatedAndDuplicateResultsByExactRequestKey",
+        "actualFullAndMiniProvidersExposeDedicatedCapturePathOnlyByItsNewAlias",
+    ), sdk=35),
+    MINI + "MiniCanvasInfoReachTest": Required((
+        "shortWindowCanScrollEveryTabAndThePageIndependently",
+        "selectedTabRemainsReachableAsKeyboardInsetsShrinkAndReturn",
+    ), sdk=35),
 }
 
 TASKS = {
