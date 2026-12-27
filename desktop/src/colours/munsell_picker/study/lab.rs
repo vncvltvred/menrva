@@ -3,7 +3,7 @@
 //! conditions, not the spatial induction of those context fields.
 use egui::{Id, Rect, Ui, pos2, vec2};
 use menrva_core::{
-    munsell::{Reference, chips, notation, reference_indices},
+    munsell::{MunsellChip, Reference, SourceMetrics, chips, notation, reference_indices},
     tr,
     viewing_conditions::{Appearance, Surround, ViewingConditions, appearance},
 };
@@ -197,6 +197,29 @@ pub(super) struct AppearanceState {
     cache: Option<(u32, u32, ViewingConditions, [Option<Appearance>; 2])>,
     #[cfg(test)]
     dark_rect: Option<Rect>,
+    #[cfg(test)]
+    source_copy_rect: Option<Rect>,
+}
+// Keep the original source coordinates as provenance. Add a separate
+// sample xy rather than silently replacing the source columns at black.
+fn source_data_tsv(chip: &MunsellChip, m: SourceMetrics) -> String {
+    let [x, y] = m.illuminant_c_xy;
+    let [dx, dy, dz] = m.d65_xyz;
+    let [l, a, b] = m.d65_lab;
+    let raw = m.raw_y_percent_mgo.map_or_else(|| "n/a".to_owned(), |v| v.to_string());
+    let [sx, sy] = m
+        .illuminant_c_sample_xy()
+        .map_or_else(|| ["undefined (black)".to_owned(), "undefined (black)".to_owned()], |v| v.map(|n| n.to_string()));
+    let source_basis = if m.raw_y_percent_mgo.is_some() {
+        "renotation sample" // i18n: literal — canonical scientific TSV value.
+    } else {
+        "ideal neutral reference white" // i18n: literal — canonical scientific TSV value.
+    };
+    format!(
+        "Munsell\tC source x\tC source y\tMgO Y percent\tNormalized Y percent\tD65 X (Yw=100)\tD65 Y\tD65 Z\tD65 L*\tD65 a*\tD65 b*\tC sample x\tC sample y\tC source basis\n{}\t{x}\t{y}\t{raw}\t{}\t{dx}\t{dy}\t{dz}\t{l}\t{a}\t{b}\t{sx}\t{sy}\t{source_basis}\n", // i18n: literal — canonical scientific TSV headings/values.
+        notation(chip),
+        m.normalized_y_percent
+    )
 }
 impl AppearanceState {
     fn preset(&mut self, surround: Surround) {
@@ -482,7 +505,26 @@ impl MunsellPicker {
             let [l, a, b] = m.d65_lab;
             let raw = m.raw_y_percent_mgo.map_or_else(|| tr("n/a").to_owned(), |v| format!("{v:.5}"));
             line(ui, width, 19.0, tr("Reference source · separate from CAM16"), 11.5, Weight::Medium);
-            line(ui, width, 17.0, &format!("C xy: {x:.6}, {y:.6}"), 11.0, Weight::Regular);
+            if let Some([sx, sy]) = m.illuminant_c_sample_xy() {
+                line(ui, width, 17.0, &format!("{}: {sx:.6}, {sy:.6}", tr("C sample xy")), 11.0, Weight::Regular);
+            } else {
+                line(
+                    ui,
+                    width,
+                    17.0,
+                    &format!("{}: {}", tr("C sample xy"), tr("undefined (black)")),
+                    11.0,
+                    Weight::Regular,
+                );
+                line(
+                    ui,
+                    width,
+                    17.0,
+                    &format!("{}: {x:.6}, {y:.6}", tr("C reference white xy")),
+                    11.0,
+                    Weight::Regular,
+                );
+            }
             line(
                 ui,
                 width,
@@ -494,9 +536,12 @@ impl MunsellPicker {
             line(ui, width, 17.0, &format!("D65 XYZ: {dx:.4}, {dy:.4}, {dz:.4}"), 11.0, Weight::Regular);
             line(ui, width, 17.0, &format!("D65 Lab: {l:.4}, {a:.4}, {b:.4}"), 11.0, Weight::Regular);
             let r = row(ui, width, 26.0);
+            #[cfg(test)]
+            {
+                s.source_copy_rect = Some(r);
+            }
             if control(ui, r, base.with("copy source data"), tr("Copy source data"), false, true).clicked() {
-                let raw = m.raw_y_percent_mgo.map_or_else(|| "n/a".to_owned(), |v| v.to_string());
-                ui.ctx().copy_text(format!("Munsell\tC x\tC y\tMgO Y percent\tNormalized Y percent\tD65 X (Yw=100)\tD65 Y\tD65 Z\tD65 L*\tD65 a*\tD65 b*\n{}\t{x}\t{y}\t{raw}\t{}\t{dx}\t{dy}\t{dz}\t{l}\t{a}\t{b}\n",notation(chip),m.normalized_y_percent));
+                ui.ctx().copy_text(source_data_tsv(chip, m));
             }
         }
         line(ui, width, 17.0, tr("Predicted correlates only; both RGB values stay fixed."), 10.5, Weight::Regular);
@@ -589,6 +634,96 @@ mod tests {
             assert_eq!(picker.candidate, Some(candidate)); // no atlas selection or model mutation
         }
         eprintln!("NATIVE CAM16 CIRCULAR HUE DISPLAY AND ACHROMATIC UNDEFINED EXECUTED");
+    }
+
+    #[test]
+    fn native_appearance_sample_xy_and_copy_source_distinguish_black_from_reference_white() {
+        use menrva_core::munsell::source_metrics;
+        fn has_text(shape: &Shape, expected: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text() == expected,
+                Shape::Vec(children) => children.iter().any(|s| has_text(s, expected)),
+                _ => false,
+            }
+        }
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut picker = MunsellPicker::default();
+        let mut turn = 0;
+        let mut frame = |picker: &mut MunsellPicker, id, events| {
+            turn += 1;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 1200.))),
+                    time: Some(f64::from(turn) / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ui| picker.appearance_lab(ui, 700., Id::new("native source coordinates"), id, 0x35547B),
+            )
+        };
+        for (notation, source_xy, sample_xy, basis) in [
+            ("N 0/", [0.31006, 0.31616], None, "ideal neutral reference white"),
+            ("N 5/", [0.31006, 0.31616], Some([0.31006, 0.31616]), "ideal neutral reference white"),
+            ("10RP 1/2", [0.3629, 0.2710], Some([0.3629, 0.2710]), "renotation sample"),
+        ] {
+            let id = lookup_notation(notation).unwrap();
+            let source = source_metrics(id).unwrap();
+            assert_eq!(source.illuminant_c_xy, source_xy);
+            assert_eq!(source.illuminant_c_sample_xy(), sample_xy);
+            picker.candidate = Some(id);
+            let _ = frame(&mut picker, id, vec![]);
+            let drawn = frame(&mut picker, id, vec![]);
+            let reference_row = format!("{}: {:.6}, {:.6}", tr("C reference white xy"), source_xy[0], source_xy[1]);
+            let sample_row = sample_xy.map_or_else(
+                || format!("{}: {}", tr("C sample xy"), tr("undefined (black)")),
+                |[x, y]| format!("{}: {x:.6}, {y:.6}", tr("C sample xy")),
+            );
+            assert!(drawn.shapes.iter().any(|s| has_text(&s.shape, &sample_row)));
+            assert_eq!(drawn.shapes.iter().any(|s| has_text(&s.shape, &reference_row)), sample_xy.is_none());
+            let at = picker.study.appearance.source_copy_rect.unwrap().center();
+            let _ = frame(&mut picker, id, pointer(at, true));
+            let output = frame(&mut picker, id, pointer(at, false));
+            let copy = output
+                .platform_output
+                .commands
+                .iter()
+                .find_map(|c| match c {
+                    egui::OutputCommand::CopyText(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .expect("actual Copy source data action");
+            let mut lines = copy.lines();
+            let header = lines.next().unwrap().split('\t').collect::<Vec<_>>();
+            let values = lines.next().unwrap().split('\t').collect::<Vec<_>>();
+            assert_eq!(header.len(), 14);
+            assert_eq!(values.len(), header.len());
+            assert_eq!(&header[1..3], ["C source x", "C source y"]);
+            assert_eq!(&header[11..], ["C sample x", "C sample y", "C source basis"]);
+            assert_eq!(values[1].parse::<f64>().unwrap(), source_xy[0]);
+            assert_eq!(values[2].parse::<f64>().unwrap(), source_xy[1]);
+            if let Some(raw) = source.raw_y_percent_mgo {
+                assert_eq!(values[3].parse::<f64>().unwrap(), raw);
+            } else {
+                assert_eq!(values[3], "n/a");
+            }
+            assert_eq!(values[4].parse::<f64>().unwrap(), source.normalized_y_percent);
+            assert_eq!([5, 6, 7].map(|i| values[i].parse::<f64>().unwrap()), source.d65_xyz);
+            assert_eq!([8, 9, 10].map(|i| values[i].parse::<f64>().unwrap()), source.d65_lab);
+            assert_eq!(values[13], basis);
+            if let Some(xy) = sample_xy {
+                assert_eq!([11, 12].map(|i| values[i].parse::<f64>().unwrap()), xy);
+            } else {
+                assert_eq!(&values[11..13], ["undefined (black)"; 2]);
+                assert_eq!(source.d65_xyz, [0.; 3]);
+            }
+            assert!(lines.next().is_none());
+            assert_eq!(picker.candidate, Some(id));
+            assert_eq!(source_metrics(id), Some(source));
+            let cache = picker.study.appearance.cache.unwrap();
+            assert_eq!((cache.0, cache.1), (0x35547B, chips()[id].rgb));
+        }
+        eprintln!("NATIVE APPEARANCE SOURCE XY AND BLACK COPY EXECUTED");
     }
 
     #[test]

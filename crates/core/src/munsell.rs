@@ -256,6 +256,9 @@ fn ciede00_scaled_norm([x, y, z]: Triple, rt: f64) -> f64 {
 /// clipped/quantized display preview and hypothetical appearance model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourceMetrics {
+    /// Original Illuminant C source coordinates. For calculated ideal
+    /// neutrals these are the reference-white xy, including N0.
+    /// Use `Self::illuminant_c_sample_xy` for stimulus chromaticity.
     pub illuminant_c_xy: [f64; 2],
     /// Raw percentage Y from the historical MgO-normalized chromatic table.
     /// None for our separately calculated ideal neutrals.
@@ -264,6 +267,14 @@ pub struct SourceMetrics {
     /// Bradford-adapted D65 reference XYZ on the Yw=100 scale.
     pub d65_xyz: [f64; 3],
     pub d65_lab: [f64; 3],
+}
+impl SourceMetrics {
+    /// CIE chromaticity is undefined at a zero tristimulus sum. The
+    /// ideal N0 reference still retains Illuminant C's white coordinates
+    /// for the neutral construction, not a measured sample chromaticity.
+    pub fn illuminant_c_sample_xy(&self) -> Option<[f64; 2]> {
+        (self.normalized_y_percent > 0.0).then_some(self.illuminant_c_xy)
+    }
 }
 fn metrics(x: f64, y: f64, raw: Option<f64>, y_fraction: f64) -> SourceMetrics {
     let adapted = adapt_c_to_d65(xyz(x, y, y_fraction));
@@ -613,6 +624,14 @@ mod tests {
         assert_eq!(neutral.illuminant_c_xy, [C.0, C.1]);
         assert_eq!(neutral.raw_y_percent_mgo, None);
         assert!((neutral.normalized_y_percent - neutral_y(5.0) * 100.0).abs() < 1e-12);
+        assert_eq!(neutral.illuminant_c_sample_xy(), Some(neutral.illuminant_c_xy));
+        assert_eq!(chip.illuminant_c_sample_xy(), Some(chip.illuminant_c_xy));
+        let black = source_metrics(lookup_notation("N 0/").unwrap()).unwrap();
+        assert_eq!(black.illuminant_c_xy, [C.0, C.1]);
+        assert_eq!(black.raw_y_percent_mgo, None);
+        assert_eq!(black.normalized_y_percent, 0.0);
+        assert_eq!(black.d65_xyz, [0.0; 3]);
+        assert_eq!(black.illuminant_c_sample_xy(), None);
         assert!(source_metrics(usize::MAX).is_none());
     }
 
