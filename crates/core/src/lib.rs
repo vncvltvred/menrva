@@ -545,10 +545,10 @@ pub use reference_view::{
     reference_picture_rect, reference_view_pinched,
 };
 pub use reference_window::{
-    ReferencePictureSize, ReferencePlace, ReferenceShows, ReferenceSize, ReferenceWindowState, ScientificRegionPalette,
-    ScientificRoute, ScientificSnapshot, ScientificSnapshotError, ScientificSource, ScientificStamp,
-    reference_display_input, reference_picture_size, reference_window_first_size, reference_window_fitted,
-    reference_window_size,
+    PreparedReferencePicture, ReferencePictureSize, ReferencePlace, ReferenceShows, ReferenceSize,
+    ReferenceWindowState, ScientificRegionPalette, ScientificRoute, ScientificSnapshot, ScientificSnapshotError,
+    ScientificSource, ScientificStamp, reference_display_input, reference_picture_size, reference_window_first_size,
+    reference_window_fitted, reference_window_size,
 };
 pub use row_drag::{ROW_HOLD_EDGE, ROW_HOLD_STILL, RowAside, RowDragNow, RowDragging};
 pub use run_ends::{

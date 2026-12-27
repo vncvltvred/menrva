@@ -62,6 +62,17 @@ final class ReferenceTool {
         windows.first?.on == true
     }
 
+    /// A request follows the retained pane, never a numeric index occupied by another pane.
+    func owns(_ pane: ReferencePane) -> Bool {
+        let at = Int(pane.index)
+        return windows.indices.contains(at) && windows[at] === pane
+    }
+
+    /// Retire uncommitted picture reads before the artwork's final or background save.
+    func cancelPictureImports() {
+        windows.forEach { $0.cancelPictureImport() }
+    }
+
     /// Those showing, the last opened on top.
     var shown: [ReferencePane] {
         windows.filter(\.on)
@@ -114,10 +125,12 @@ final class ReferenceTool {
     /// `window` closed: the artwork's own hides; one opened besides it goes, with its picture, and
     /// those after it take the place before theirs (as the core numbers them).
     func close(_ window: ReferencePane) {
+        guard owns(window) else { return }
         guard window.index > 0 else {
             window.setOn(false)
             return
         }
+        window.cancelPictureImport()
         model.session.removeReferenceWindow(index: window.index)
         for w in windows where w.index > window.index {
             w.index -= 1
@@ -154,6 +167,10 @@ final class ReferencePane: Identifiable {
     /// The screen the window was last laid out on, none before it first is.
     private var room: CGSize?
 
+    @ObservationIgnored private var pictureCustody = ReferencePictureCustody()
+    @ObservationIgnored private var pictureTask: Task<Void, Never>?
+    @ObservationIgnored private var pictureWork: DispatchWorkItem?
+    private static let pictureQueue = DispatchQueue(label: "menrva.reference-picture", qos: .utility) // i18n: literal — queue name.
     @ObservationIgnored private var reading = false
     @ObservationIgnored private var stale = false
     /// The side the canvas was last read at (0: not yet).
@@ -190,10 +207,13 @@ final class ReferencePane: Identifiable {
         imageView = w.imageView
         on = w.shown
         let index = index
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        let revision = pictureCustody.revision
+        let model = model
+        DispatchQueue.global(qos: .utility).async { [weak self, weak model] in
             let picture = session.referencePictureAt(index: index).flatMap { Self.decode($0) }
-            DispatchQueue.main.async {
-                guard let self, let picture, self.model.session === session, self.index == index else { return }
+            DispatchQueue.main.async { [weak model] in
+                guard let self, let model, let picture, model.session === session,
+                      self.index == index, model.reference.owns(self), self.pictureCustody.revision == revision else { return }
                 self.image = picture
             }
         }
@@ -269,6 +289,7 @@ final class ReferencePane: Identifiable {
 
     /// Shown, it fades in where it is; hidden, it fades out.
     func setOn(_ on: Bool) {
+        if !on { cancelPictureImport() }
         withAnimation(on ? Motion.referenceFadeIn : Motion.referenceFadeOut) { self.on = on }
         keep()
         if on {
@@ -337,25 +358,68 @@ final class ReferencePane: Identifiable {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary).map { UIImage(cgImage: $0) }
     }
 
-    func importPicture(_ data: Data?) {
-        guard let picture = data.flatMap(Self.decode) else {
-            model.showNotice(tr("This picture can't be opened."), warning: true)
-            return
-        }
-        image = picture
-        imageView = ReferenceView(zoom: 1, x: 0, y: 0)
-        keep()
-        // kept with the artwork as a PNG, whatever kind of file it came from
+    /// A newer selection, clear, hide or save can retire this uncommitted request. A
+    /// provider transfer or PNG preparation may finish later, but can no longer publish.
+    func cancelPictureImport() {
+        pictureTask?.cancel()
+        pictureTask = nil
+        pictureWork?.cancel()
+        pictureWork = nil
+        pictureCustody.cancel()
+    }
+
+    private func ownsPictureRequest(_ request: UUID, model: CanvasModel, session: CanvasSession) -> Bool {
+        pictureCustody.owns(request) && model.session === session && model.reference.owns(self) &&
+            on && !model.canvasInfoLeaving && UIApplication.shared.applicationState != .background
+    }
+
+    func importPicture(_ item: PhotosPickerItem) {
+        cancelPictureImport()
+        let model = model
         let session = model.session
-        let index = index
-        DispatchQueue.global(qos: .utility).async {
-            if let png = picture.pngData() {
-                session.setReferencePictureAt(index: index, png: png)
-            }
+        guard model.reference.owns(self), on, !model.canvasInfoLeaving,
+              UIApplication.shared.applicationState != .background else { return }
+        let request = pictureCustody.begin()
+        pictureTask = Task { @MainActor [weak self, weak model, weak session] in
+            let data = try? await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled, let self, let model, let session,
+                  self.ownsPictureRequest(request, model: model, session: session) else { return }
+            self.pictureTask = nil
+            self.preparePicture(data, request: request, model: model, session: session)
         }
     }
 
+    private func preparePicture(_ data: Data?, request: UUID, model: CanvasModel, session: CanvasSession) {
+        // Preserve the accepted image and its view while decoding, encoding and validating the new
+        // one. This worker never calls the native mutating setter.
+        let work = DispatchWorkItem { [weak self, weak model, weak session] in
+            let picture = data.flatMap(Self.decode)
+            let png = picture?.pngData()
+            let prepared = png.flatMap { session?.prepareReferencePicturePng(png: $0) }
+            DispatchQueue.main.async { [weak self, weak model, weak session] in
+                guard let self, let model, let session,
+                      self.ownsPictureRequest(request, model: model, session: session) else { return }
+                self.pictureWork = nil
+                guard let picture, let prepared,
+                      session.commitPreparedReferencePictureAt(index: self.index, prepared: prepared) else {
+                    _ = self.pictureCustody.finish(request, accepted: false)
+                    model.showNotice(tr("This picture can't be opened."), warning: true)
+                    return
+                }
+                // The real session already holds the PNG and reset image view in one revision.
+                _ = self.pictureCustody.finish(request, accepted: true)
+                self.image = picture
+                self.imageView = ReferenceView(zoom: 1, x: 0, y: 0)
+            }
+        }
+        pictureWork = work
+        Self.pictureQueue.async(execute: work)
+    }
+
     func clear() {
+        guard model.reference.owns(self), !model.canvasInfoLeaving else { return }
+        cancelPictureImport()
+        pictureCustody.clear()
         image = nil
         imageView = ReferenceView(zoom: 1, x: 0, y: 0)
         model.session.clearReferencePictureAt(index: index)
@@ -779,9 +843,7 @@ struct ReferenceWindow: View {
         .onChange(of: photo) { _, item in
             guard let item else { return }
             photo = nil
-            Task { @MainActor in
-                tool.importPicture(try? await item.loadTransferable(type: Data.self))
-            }
+            tool.importPicture(item)
         }
     }
 }

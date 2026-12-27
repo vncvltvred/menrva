@@ -1222,6 +1222,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         model.keepChoicesNow()
         leaving = true
         model.canvasInfoLeaving = true
+        model.reference.cancelPictureImports()
         // off the main thread: a large artwork takes a while
         DispatchQueue.global(qos: .userInitiated).async {
             let left = session.saveToLeave(dir: dir)
@@ -1267,6 +1268,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         model.afterLeaving = nil
         model.canvasInfoLeaving = true
         model.canvasInfoOpen = false
+        model.reference.cancelPictureImports()
         model.stopWatching()
         StrokeSound.shared.follow(nil, on: false)
         // the gallery zooms out of the artwork's cell, a picture of the canvas fading away over it
@@ -1311,6 +1313,9 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
     /// at most. One that failed is tried `again` with the app back in front, and told only then.
     private func saveInBackground(again: Bool = false) {
         saveOnReturn = false
+        // An app that is ended in the background must retain the last accepted reference,
+        // not a late worker result which did not enter this save.
+        if !again { model.reference.cancelPictureImports() }
         model.noteTime()
         // away, the strokes' sound stops
         StrokeSound.shared.follow(nil, on: false)

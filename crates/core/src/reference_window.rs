@@ -3,11 +3,18 @@
 //! that undoing never moves the window.
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use menrva_engine::reference_window::{ReferenceKind, ReferenceWindow};
 
 use crate::{CanvasSession, ReferenceView};
+
+/// A validated native PNG that has not yet replaced any reference window.
+#[derive(uniffi::Object)]
+pub struct PreparedReferencePicture {
+    owner: Weak<crate::Shared>,
+    png: Mutex<Option<Vec<u8>>>,
+}
 
 /// The window's imported picture, beside the artwork's layers.
 pub(crate) const REFERENCE_PICTURE: &str = "reference.png";
@@ -546,6 +553,58 @@ impl CanvasSession {
             m.picture = Some(Arc::new(png));
             st.revision += 1;
         }
+    }
+
+    /// Validate the already-upright, size-bounded PNG made by a native host. This may run
+    /// away from the UI; it neither changes a window nor advances the artwork revision.
+    pub fn prepare_reference_picture_png(&self, png: Vec<u8>) -> Option<Arc<PreparedReferencePicture>> {
+        // At most one 2048-square PNG, allowing 16-bit RGBA without resampling or re-encoding.
+        if png.len() > 64 * 1024 * 1024 || image::guess_format(&png).ok()? != image::ImageFormat::Png {
+            return None;
+        }
+        let mut reader = image::ImageReader::with_format(Cursor::new(&png), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(PICTURE_MOST);
+        limits.max_image_height = Some(PICTURE_MOST);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let decoded = reader.decode().ok()?;
+        if decoded.width() == 0
+            || decoded.height() == 0
+            || decoded.width() > PICTURE_MOST
+            || decoded.height() > PICTURE_MOST
+        {
+            return None;
+        }
+        drop(decoded);
+        Some(Arc::new(PreparedReferencePicture { owner: Arc::downgrade(&self.shared), png: Mutex::new(Some(png)) }))
+    }
+
+    /// Commit a checked PNG once to a live index chosen by the host's retained pane owner.
+    /// Reset only that image's view, in the same state lock as the bytes, so a save cannot
+    /// capture the new image with the preceding image's pan/zoom (or the reverse).
+    pub fn commit_prepared_reference_picture_at(&self, index: u32, prepared: Arc<PreparedReferencePicture>) -> bool {
+        if !prepared.owner.ptr_eq(&Arc::downgrade(&self.shared)) {
+            return false;
+        }
+        let mut st = self.shared.lock();
+        let extra = index.checked_sub(1).map(|i| i as usize);
+        if extra.is_some_and(|i| i >= st.more_references.len()) {
+            return false;
+        }
+        let Some(png) = prepared.png.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return false;
+        };
+        if let Some(i) = extra {
+            let pane = &mut st.more_references[i];
+            pane.picture = Some(Arc::new(png));
+            pane.window.image_view = [1.0, 0.0, 0.0];
+        } else {
+            st.reference_picture = Some(Arc::new(png));
+            st.reference_window.image_view = [1.0, 0.0, 0.0];
+        }
+        st.revision += 1;
+        true
     }
 
     /// Window `index`'s imported picture goes.
@@ -1454,6 +1513,75 @@ mod tests {
         opened.set_reference_window(state());
         assert_eq!(opened.edits(), edits);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_prepared_reference_keeps_old_saved_bytes_until_atomic_commit_and_reopens() {
+        let dir = folder("prepared-commit");
+        let s = CanvasSession::new(64, 48);
+        let other = CanvasSession::new(64, 48);
+        let initial = picture(8, 6);
+        let replacement = picture(7, 5);
+        s.set_reference_window(state());
+        s.set_reference_picture(initial.clone());
+        assert_eq!(s.add_reference_window(state()), Some(1));
+        s.set_reference_picture_at(1, picture(9, 6));
+        let before = s.edits();
+        let prepared = s.prepare_reference_picture_png(replacement.clone()).unwrap();
+        assert_eq!(s.edits(), before);
+        assert_eq!(s.reference_picture(), Some(initial.clone()));
+        assert_eq!(s.reference_window(), state());
+        assert!(!other.commit_prepared_reference_picture_at(0, Arc::clone(&prepared)));
+        assert!(other.reference_picture().is_none());
+        assert!(!s.commit_prepared_reference_picture_at(2, Arc::clone(&prepared)));
+        assert_eq!(s.edits(), before);
+        // Saving while validation is pending/complete but not published retains the old acceptance.
+        s.save(path(&dir)).unwrap();
+        {
+            let reopened = CanvasSession::open(path(&dir)).unwrap();
+            assert_eq!(reopened.reference_picture(), Some(initial));
+            assert_eq!(reopened.reference_window(), state());
+        }
+        let before_commit = s.edits();
+        assert!(s.commit_prepared_reference_picture_at(0, Arc::clone(&prepared)));
+        let reset = ReferenceWindowState { image_view: ReferenceView { zoom: 1.0, x: 0.0, y: 0.0 }, ..state() };
+        assert_eq!(s.reference_picture(), Some(replacement.clone()));
+        assert_eq!(s.reference_window(), reset);
+        assert_eq!(s.reference_window_at(1), Some(state()));
+        assert_eq!(s.edits(), before_commit + 1);
+        assert!(!s.commit_prepared_reference_picture_at(1, prepared));
+        assert_eq!(s.edits(), before_commit + 1);
+        assert!(s.prepare_reference_picture_png(b"not png".to_vec()).is_none());
+        let mut broken = replacement.clone();
+        broken.truncate(24);
+        assert!(s.prepare_reference_picture_png(broken).is_none());
+        assert!(s.prepare_reference_picture_png(picture(PICTURE_MOST + 1, 1)).is_none());
+        assert_eq!(s.reference_picture(), Some(replacement.clone()));
+        assert_eq!(Arc::clone(&s).save_to_leave(path(&dir)), crate::project::Leaving::Left);
+        let reopened = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(reopened.reference_picture(), Some(replacement));
+        assert_eq!(reopened.reference_window(), reset);
+        assert_eq!(reopened.reference_window_at(1), Some(state()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_prepared_reference_extra_window_changes_only_its_picture_and_view() {
+        let s = CanvasSession::new(64, 48);
+        s.set_reference_window(state());
+        assert_eq!(s.add_reference_window(state()), Some(1));
+        let root = picture(10, 8);
+        let next = picture(8, 10);
+        s.set_reference_picture(root.clone());
+        let pending = s.prepare_reference_picture_png(next.clone()).unwrap();
+        assert!(s.commit_prepared_reference_picture_at(1, pending));
+        assert_eq!(s.reference_picture(), Some(root));
+        assert_eq!(s.reference_window(), state());
+        assert_eq!(s.reference_picture_at(1), Some(next));
+        assert_eq!(
+            s.reference_window_at(1),
+            Some(ReferenceWindowState { image_view: ReferenceView { zoom: 1.0, x: 0.0, y: 0.0 }, ..state() })
+        );
     }
 
     #[test]
