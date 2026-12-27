@@ -12,6 +12,8 @@ pub mod directional_gloss;
 pub mod marangoni;
 /// Independent explicit virtual gravity/yield material-flow study.
 pub mod sag;
+/// Detached pigment sedimentation and counter-displacement storage column.
+pub mod settling;
 /// Detached virtual elastic shrinkage and restraint comparison.
 pub mod shrinkage;
 /// Detached user-supplied specimen bending inference from published equations.

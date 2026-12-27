@@ -13,6 +13,8 @@ mod marangoni;
 use marangoni::MarangoniPanel;
 mod sag;
 use sag::SagPanel;
+mod settling;
+use settling::SettlingPanel;
 mod shrinkage;
 use shrinkage::ShrinkagePanel;
 mod specimen_bending;
@@ -37,9 +39,10 @@ enum Page {
     Shrinkage,
     SpecimenBending,
     DirectionalGloss,
+    Settling,
 }
 impl Page {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -52,6 +55,7 @@ impl Page {
         Self::Shrinkage,
         Self::SpecimenBending,
         Self::DirectionalGloss,
+        Self::Settling,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -67,6 +71,7 @@ impl Page {
             Self::Shrinkage => tr("Shrinkage / restraint"),
             Self::SpecimenBending => tr("Specimen bending"),
             Self::DirectionalGloss => tr("Directional gloss"),
+            Self::Settling => tr("Pigment settling"),
         }
     }
 }
@@ -90,6 +95,7 @@ pub(crate) struct FilmPanel {
     shrinkage: ShrinkagePanel,
     specimen_bending: SpecimenBendingPanel,
     directional_gloss: DirectionalGlossPanel,
+    settling: SettlingPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -117,6 +123,7 @@ impl Default for FilmPanel {
             shrinkage: ShrinkagePanel::default(),
             specimen_bending: SpecimenBendingPanel::default(),
             directional_gloss: DirectionalGlossPanel::default(),
+            settling: SettlingPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -174,6 +181,7 @@ impl FilmPanel {
             Page::Shrinkage => self.shrinkage.show(ui),
             Page::SpecimenBending => self.specimen_bending.show(ui),
             Page::DirectionalGloss => self.directional_gloss.show(ui),
+            Page::Settling => self.settling.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -554,7 +562,15 @@ mod tests {
         click(&mut panel, at, &mut frame);
         assert_ne!(panel.directional_gloss.evidence(), initial_gloss);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
+        let initial_settling = panel.settling.evidence();
+        page(&mut panel, Page::Settling, &mut frame);
+        let at = panel.settling.button_rect(1).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        let settled = panel.settling.evidence();
+        assert_ne!(settled, initial_settling);
+        assert_eq!(panel.specimen_bending.evidence(), calculated);
         page(&mut panel, Page::Hiding, &mut frame);
+        assert_eq!(panel.settling.evidence(), settled);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
         panel.film.coverage = 0.31;
         frame(&mut panel, vec![]);
@@ -566,6 +582,7 @@ mod tests {
             initial_gloss,
             "virtual directional study resets with other virtual examples"
         );
+        assert_eq!(panel.settling.evidence(), initial_settling, "virtual storage study resets with other examples");
         assert_eq!(panel.specimen_bending.evidence(), calculated, "virtual-example reset is not specimen clear");
         page(&mut panel, Page::SpecimenBending, &mut frame);
         assert_eq!(panel.specimen_bending.evidence(), calculated);
