@@ -1026,7 +1026,8 @@ impl Colours {
         mut y: f32,
     ) {
         let index = self.palettes.default_palette();
-        let colors = self.palettes.list().into_iter().nth(index as usize).map(|p| p.colors).unwrap_or_default();
+        let (name, colors) =
+            self.palettes.list().into_iter().nth(index as usize).map(|p| (p.name, p.colors)).unwrap_or_default();
         for row in 0..3 {
             let cells: Vec<Option<u32>> = (0..10).map(|c| colors.get(row * 10 + c).copied().flatten()).collect();
             let line = Rect::from_min_size(pos2(body.left() + 8.0, y), vec2(body.width() - 16.0, 36.0));
@@ -1036,20 +1037,22 @@ impl Colours {
                 _ => [0.0; 4],
             };
             for (i, (cell, rgb)) in paint_row(ui, line, &cells, EMPTY_SLOT, corners).into_iter().enumerate() {
-                let slot = (row * 10 + i) as u32;
-                let id = ui.scope_id().with(("palette swatch", slot));
+                let slot = row * 10 + i;
+                let id = palette_swatch_id(ui, "active palette", index, &name, slot, rgb);
+                let response =
+                    ui.interact(cell, id, if rgb.is_some() { Sense::click_and_drag() } else { Sense::click() });
+                palette_swatch_access(ui, &response, &name, slot, rgb, false);
                 match rgb {
-                    Some(c) => match drop.source(ui, session, id, cell, c, true, Some(panel)) {
+                    Some(c) => match drop.source_response(ui, session, &response, c, true, Some(panel)) {
                         Some(Touch::Tap) => self.set_rgb(session, c),
-                        Some(Touch::Hold) => self.hold_swatch(index, slot, cell),
+                        Some(Touch::Hold) => self.hold_swatch(index, slot as u32, cell),
                         Some(Touch::Dragged) | None => {}
                     },
-                    // not the swatch's id: a press on a colour cleared meanwhile doesn't tap the slot
-                    // it leaves when let go
+                    // The empty slot has its own identity, so a press on
+                    // a colour cleared meanwhile cannot tap that slot.
                     None => {
-                        let id = ui.scope_id().with(("palette slot", slot));
-                        if ui.interact(cell, id, Sense::click()).clicked() {
-                            self.palettes.set_swatch(index, slot, Some(to_hex(self.rgb())));
+                        if response.clicked() {
+                            self.fill_palette_slot(ui, &response, "active palette", index, &name, slot);
                         }
                     }
                 }
@@ -2068,7 +2071,7 @@ impl Colours {
                     galley,
                     lettering,
                 );
-                self.swatch_touch(ui, session, tile, i, slot, Some(rgb));
+                self.swatch_touch(ui, session, tile, i, &p.name, slot, Some(rgb));
             }
         } else {
             let cells: Vec<Option<u32>> = p.colors.iter().take(30).copied().collect();
@@ -2082,7 +2085,7 @@ impl Colours {
                 };
                 let part = cells.get(row * 10..row * 10 + 10).unwrap_or(&[]);
                 for (c, (cell, rgb)) in paint_row(ui, line, part, EMPTY_SLOT, corners).into_iter().enumerate() {
-                    self.swatch_touch(ui, session, cell, i, row * 10 + c, rgb);
+                    self.swatch_touch(ui, session, cell, i, &p.name, row * 10 + c, rgb);
                 }
             }
         }
@@ -2090,16 +2093,20 @@ impl Colours {
 
     /// A palette's swatch at `rect`: tapped, its colour is painted with (an empty one keeps the
     /// current colour); held, its menu opens.
+    #[allow(clippy::too_many_arguments)]
     fn swatch_touch(
         &mut self,
         ui: &Ui,
         session: &CanvasSession,
         rect: Rect,
         palette: u32,
+        name: &str,
         slot: usize,
         rgb: Option<u32>,
     ) {
-        let response = ui.interact(rect, ui.scope_id().with(("palette swatch", palette, slot)), Sense::click());
+        let response =
+            ui.interact(rect, palette_swatch_id(ui, "palette list", palette, name, slot, rgb), Sense::click());
+        palette_swatch_access(ui, &response, name, slot, rgb, true);
         let held = self.swatch_press.is_some_and(|(p, s, _, done)| p == palette && s == slot && done);
         if response.is_pointer_button_down_on() && rgb.is_some() {
             let (p, s, since, done) =
@@ -2117,13 +2124,37 @@ impl Colours {
         if response.clicked() && !held {
             match rgb {
                 Some(c) => self.set_rgb(session, c),
-                None => self.palettes.set_swatch(palette, slot as u32, Some(to_hex(self.rgb()))),
+                None => self.fill_palette_slot(ui, &response, "palette list", palette, name, slot),
             }
         }
         if !response.is_pointer_button_down_on()
             && self.swatch_press.is_some_and(|(p, s, _, _)| p == palette && s == slot)
         {
             self.swatch_press = None;
+        }
+    }
+
+    /// A keyboard user who fills an empty cell keeps focus on that same
+    /// admitted cell, not an old empty-widget ID or a different palette.
+    fn fill_palette_slot(
+        &mut self,
+        ui: &Ui,
+        response: &egui::Response,
+        view: &'static str,
+        palette: u32,
+        name: &str,
+        slot: usize,
+    ) {
+        let rgb = to_hex(self.rgb());
+        self.palettes.set_swatch(palette, slot as u32, Some(rgb));
+        if response.has_focus()
+            && self
+                .palettes
+                .list()
+                .get(palette as usize)
+                .is_some_and(|p| p.name == name && p.colors.get(slot) == Some(&Some(rgb)))
+        {
+            ui.memory_mut(|m| m.request_focus(palette_swatch_id(ui, view, palette, name, slot, Some(rgb))));
         }
     }
 
@@ -2547,6 +2578,44 @@ fn classic_tracks(model: ColourModel, coords: [f32; 3]) -> [(f32, Vec<Color32>);
     model.tracks(coords).map(|t| (t.place, t.colours.into_iter().map(|c| srgb(of_hex(c))).collect()))
 }
 
+/// A concrete swatch owner, including its current slot content. A focus
+/// for an old palette/index or changed swatch cannot select a new value.
+/// The Compact/Cards presentations share the same slot identity.
+fn palette_swatch_id(ui: &Ui, view: &'static str, palette: u32, name: &str, slot: usize, rgb: Option<u32>) -> egui::Id {
+    ui.scope_id().with(("palette swatch", view, palette, name, slot, rgb))
+}
+
+fn palette_swatch_label(name: &str, slot: usize, rgb: Option<u32>) -> String {
+    match rgb {
+        Some(rgb) => menrva_core::trf(
+            "Palette {0}, slot {1}: #{2}",
+            &[("0", &name), ("1", &(slot + 1)), ("2", &format!("{:06X}", rgb & 0xFF_FFFF))],
+        ),
+        None => {
+            menrva_core::trf("Palette {0}, slot {1}: Empty; place current color", &[("0", &name), ("1", &(slot + 1))])
+        }
+    }
+}
+
+/// The real swatch is the accessible button, not a second hit target.
+/// Two contrasting in-cell lines remain distinguishable on black, white,
+/// gray and saturated swatches; focus alone never chooses a color.
+fn palette_swatch_access(ui: &Ui, response: &egui::Response, name: &str, slot: usize, rgb: Option<u32>, scroll: bool) {
+    let label = || palette_swatch_label(name, slot, rgb);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label()));
+    if scroll && response.gained_focus() {
+        ui.scroll_to_rect(response.rect, None);
+    }
+    if response.has_focus() && ui.is_rect_visible(response.rect) {
+        let rect = response.rect;
+        ui.painter().rect_stroke(rect, 3, egui::Stroke::new(3.0, Color32::BLACK), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect.shrink(1.0), 2, egui::Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+    }
+    if response.hovered() {
+        response.clone().on_hover_text(label());
+    }
+}
+
 /// A row of equal swatches in `rect` (its corners rounded as given); returns the one tapped, with
 /// its place.
 fn swatch_row(
@@ -2751,6 +2820,183 @@ pub fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_palette_swatches_keyboard_focus_labels_and_activation_across_views() {
+        use egui::{Event, Id, Key, Modifiers, RawInput, Shape, output::OutputEvent};
+        fn ring(shape: &Shape, centre: Pos2, color: Color32) -> bool {
+            match shape {
+                Shape::Rect(r) => {
+                    r.rect.center().distance(centre) < 0.1 && r.stroke.width > 0.0 && r.stroke.color == color
+                }
+                Shape::Vec(shapes) => shapes.iter().any(|s| ring(s, centre, color)),
+                _ => false,
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn frame(
+            ctx: &egui::Context,
+            c: &mut Colours,
+            session: &CanvasSession,
+            drop: &mut ColourDrop,
+            look: &mut Look,
+            mode: usize,
+            palette: u32,
+            panel: Rect,
+            tick: &mut usize,
+            events: Vec<Event>,
+        ) -> (egui::FullOutput, Vec<(Id, Rect)>) {
+            let mut ids = Vec::new();
+            let mut output = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 830.))),
+                    time: Some(*tick as f64 / 60.0),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(Id::unique("R85 actual palette focus")).fixed_pos(panel.min).show(ui.ctx(), |ui| {
+                        let p = c.palettes.list()[palette as usize].clone();
+                        let filled: Vec<_> = p
+                            .colors
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(slot, value)| value.map(|rgb| (slot, rgb)))
+                            .collect();
+                        if mode == 0 {
+                            c.palette_rows(ui, session, drop, panel, panel, panel.top());
+                        } else {
+                            c.palette_cards = mode == 2;
+                            c.palette_card(ui, look, session, palette, &p, &filled, panel, true);
+                        }
+                        ids.clear();
+                        let view = if mode == 0 { "active palette" } else { "palette list" };
+                        for slot in 0..if mode == 2 { 3 } else { 4 } {
+                            let rgb = p.colors[slot];
+                            let cell = if mode == 2 {
+                                Rect::from_min_size(
+                                    panel.min + vec2(PALETTE_TILE * slot as f32, 44.),
+                                    vec2(PALETTE_TILE, PALETTE_TILE),
+                                )
+                            } else {
+                                let (left, top, w) = if mode == 0 {
+                                    (panel.left() + 8., panel.top(), (panel.width() - 16.) / 10.)
+                                } else {
+                                    (panel.left(), panel.top() + 44., panel.width() / 10.)
+                                };
+                                Rect::from_min_size(pos2(left + w * slot as f32, top), vec2(w, 36.))
+                            };
+                            ids.push((palette_swatch_id(ui, view, palette, &p.name, slot, rgb), cell));
+                        }
+                    });
+                },
+            );
+            *tick += 1;
+            output.textures_delta.clear();
+            (output, ids)
+        }
+        let key = |key, pressed| {
+            vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
+        };
+        let name = "Ink swatch owner";
+        for mode in 0..3 {
+            let file = std::env::temp_dir().join(format!(
+                "R85-palette-focus-{}-{}-{mode}.json",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+            ));
+            let palettes = Palettes::open(file.to_string_lossy().into_owned());
+            let index = palettes.list().len() as u32;
+            palettes.add();
+            palettes.rename(index, name.to_owned());
+            palettes.choose_default(index);
+            let values = [0x000000, 0x777777, 0xFFFFFF];
+            for (slot, c) in values.into_iter().enumerate() {
+                palettes.set_swatch(index, slot as u32, Some(c));
+            }
+            let before = palettes.list();
+            let mut c = Colours { palettes, ..Default::default() };
+            let session = CanvasSession::new(16, 16);
+            c.set_rgb(&session, 0xC1358A);
+            let initial = to_hex(c.rgb());
+            let ctx = egui::Context::default();
+            crate::look::install_fonts(&ctx);
+            let mut look = Look::default();
+            let mut drop = ColourDrop::default();
+            let panel = Rect::from_min_size(pos2(100., 100.), vec2(PANEL_WIDTH, 220.));
+            let mut tick = 0;
+            let mut run = |c: &mut Colours, events| {
+                frame(&ctx, c, &session, &mut drop, &mut look, mode, index, panel, &mut tick, events)
+            };
+            let (_, ids) = run(&mut c, vec![]);
+            ctx.memory_mut(|m| m.request_focus(ids[0].0));
+            for (slot, rgb) in values.into_iter().enumerate() {
+                if slot > 0 {
+                    // Real focus traversal through the actual next swatch.
+                    run(&mut c, key(Key::Tab, true));
+                    run(&mut c, key(Key::Tab, false));
+                }
+                let (out, ids) = run(&mut c, vec![]);
+                assert_eq!(ctx.memory(|m| m.focused()), Some(ids[slot].0), "view {mode}, slot {slot}");
+                assert_eq!(
+                    to_hex(c.rgb()),
+                    if slot == 0 { initial } else { values[slot - 1] },
+                    "focusing alone does not choose color"
+                );
+                for ink in [Color32::BLACK, Color32::WHITE] {
+                    assert!(
+                        out.shapes.iter().any(|s| ring(&s.shape, ids[slot].1.center(), ink)),
+                        "both visible focus strokes"
+                    );
+                }
+                let (out, _) = run(&mut c, key(Key::Enter, true));
+                let event = out
+                    .platform_output
+                    .events
+                    .iter()
+                    .find_map(|e| match e {
+                        OutputEvent::Clicked(w)
+                            if w.role == egui::Role::Button && w.label.as_ref().is_some_and(|l| l.contains(name)) =>
+                        {
+                            Some(w)
+                        }
+                        _ => None,
+                    })
+                    .expect("actual accessible swatch activation");
+                let label = event.label.as_deref().unwrap();
+                assert!(
+                    label.contains(name)
+                        && label.contains(&format!("#{rgb:06X}"))
+                        && label.contains(&(slot + 1).to_string())
+                );
+                assert_eq!(to_hex(c.rgb()), rgb);
+                assert_eq!(to_hex(session.color().try_into().unwrap()), rgb);
+                run(&mut c, key(Key::Enter, false));
+            }
+            assert_eq!(c.palettes.list(), before, "focus and selection never edit the palette");
+            if mode != 2 {
+                c.set_rgb(&session, 0xC1358A);
+                run(&mut c, key(Key::Tab, true));
+                run(&mut c, key(Key::Tab, false));
+                let (_, ids) = run(&mut c, vec![]);
+                assert_eq!(ctx.memory(|m| m.focused()), Some(ids[3].0));
+                assert!(c.palettes.list()[index as usize].colors[3].is_none());
+                let (out, _) = run(&mut c, key(Key::Space, true));
+                assert!(out.platform_output.events.iter().any(|e| match e {
+                    OutputEvent::Clicked(w) =>
+                        w.label.as_ref().is_some_and(|l| l == &palette_swatch_label(name, 3, None)),
+                    _ => false,
+                }));
+                run(&mut c, key(Key::Space, false));
+                assert_eq!(c.palettes.list()[index as usize].colors[3], Some(0xC1358A));
+                assert_eq!(to_hex(c.rgb()), 0xC1358A);
+                let (_, ids) = run(&mut c, vec![]);
+                assert_eq!(ctx.memory(|m| m.focused()), Some(ids[3].0), "filled slot keeps its admitted focus");
+            }
+            let _ = std::fs::remove_file(file);
+        }
+        eprintln!("NATIVE PALETTE SWATCH ACCESSIBLE FOCUS LABEL AND ACTIVATION EXECUTED");
+    }
 
     #[test]
     fn actual_munsell_palette_unchanged_inline_submit_preserves_generated_title() {

@@ -132,6 +132,22 @@ impl ColourDrop {
         avoid: Option<Rect>,
     ) -> Option<Touch> {
         let response = ui.interact(rect, id, Sense::click_and_drag());
+        self.source_response(ui, session, &response, rgb, swatch, avoid)
+    }
+
+    /// Follow the existing pointer/hold/drag owner using the actual
+    /// swatch response that its palette already labelled and focused.
+    /// No extra widget or second activation path.
+    pub(crate) fn source_response(
+        &mut self,
+        ui: &Ui,
+        session: &CanvasSession,
+        response: &egui::Response,
+        rgb: u32,
+        swatch: bool,
+        avoid: Option<Rect>,
+    ) -> Option<Touch> {
+        let (id, rect) = (response.id, response.rect);
         let ctx = ui.ctx();
         // where it, and the panel it is on, show in the window (a panel may show bigger or smaller)
         let to_window = ctx.layer_transform_to_global(ui.layer_id()).unwrap_or(egui::emath::TSTransform::IDENTITY);
