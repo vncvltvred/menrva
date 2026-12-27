@@ -238,6 +238,7 @@ struct Hits {
     calculate: Option<Rect>,
     clear: Option<Rect>,
     appearance_calculate: Option<Rect>,
+    appearance_copy: Option<Rect>,
     appearance_surround: [Option<Rect>; 3],
     resolution_header: Option<Rect>,
     mismatch_header: Option<Rect>,
@@ -305,7 +306,14 @@ impl SpectralState {
         let i = slot.index();
         match slot {
             Slot::A | Slot::B => Some(self.samples[i].as_ref()?.description()),
-            Slot::ReferenceLight | Slot::AlternateLight => Some(self.lights[i - 2].as_ref()?.receipt().description()),
+            Slot::ReferenceLight | Slot::AlternateLight => {
+                let light = self.lights[i - 2].as_ref()?;
+                Some(format!(
+                    "{}\nSPD diagram maximum (relative, 380–780 nm): {}", // i18n: literal — canonical calculation receipt.
+                    light.receipt().description(),
+                    illuminant_plot_max(light)
+                ))
+            }
             Slot::ReferenceObserver | Slot::AlternateObserver => {
                 Some(self.observers[i - 4].as_ref()?.receipt().description())
             }
@@ -436,7 +444,12 @@ impl SpectralState {
                 result(ui, "Alternate observer, same reference SPD", r);
             }
             ui.label("Each valid pair shares its own actual white and viewing hypothesis. No cross-white Lab distance or universal match threshold is inferred.");
-            if ui.button("Copy spectral appearance receipt").clicked() {
+            let copy = ui.button("Copy spectral appearance receipt");
+            #[cfg(test)]
+            {
+                self.hits.appearance_copy = Some(copy.rect);
+            }
+            if copy.clicked() {
                 ui.ctx().copy_text(self.appearance_receipt(report));
             }
         }
@@ -636,6 +649,26 @@ impl SpectralState {
         }
         self.appearance_controls(ui, ready);
     }
+    fn illuminant_plots(&self, ui: &mut Ui) {
+        if !self.lights.iter().any(Option::is_some) {
+            return;
+        }
+        ui.label(tr("SPD shape diagrams only: 380–780 nm, each displayed with its own maximum as 1. Relative power, not absolute luminance."));
+        // Use the same wavelength range and graph size in adjacent
+        // rows. Perfectly coincident normalized spectra can no longer
+        // hide each other or be identified by the label alone.
+        for (i, light) in self.lights.iter().enumerate() {
+            let Some(light) = light else { continue };
+            let receipt = light.receipt();
+            let role = if i == 0 { tr("Reference SPD") } else { tr("Alternate SPD") };
+            let max = illuminant_plot_max(light);
+            ui.strong(format!("{role} · {}", receipt.name()));
+            ui.label(format!("SHA256 {}", receipt.sha256())); // i18n: literal — exact source digest.
+            ui.label(format!("{} {max}", tr("Displayed 1 = relative SPD")));
+            let rect = plot_rect(ui);
+            plot(ui, rect, light.values(), max, colors(i));
+        }
+    }
     fn plots(&self, ui: &mut Ui) {
         if self.samples.iter().any(Option::is_some) {
             ui.label("Reflectance fractions: A amber, B cyan; horizontal 380 → 780 nm, vertical 0 → 1.");
@@ -646,15 +679,7 @@ impl SpectralState {
                 }
             }
         }
-        if self.lights.iter().any(Option::is_some) {
-            ui.label("SPD shape diagrams only: reference amber, alternate cyan; each displayed with its own maximum as 1 (actual import units retained).");
-            let rect = plot_rect(ui);
-            for (i, s) in self.lights.iter().enumerate() {
-                if let Some(s) = s {
-                    plot(ui, rect, s.values(), s.values().iter().copied().fold(0.0_f64, f64::max), colors(i));
-                }
-            }
-        }
+        self.illuminant_plots(ui);
         for (i, o) in self.observers.iter().enumerate() {
             let Some(o) = o else { continue };
             ui.label(if i == 0 {
@@ -674,6 +699,9 @@ impl SpectralState {
             }
         }
     }
+}
+fn illuminant_plot_max(light: &Illuminant) -> f64 {
+    light.values().iter().copied().fold(0.0_f64, f64::max)
 }
 fn colors(i: usize) -> Color32 {
     if i == 0 { Color32::from_rgb(255, 200, 92) } else { Color32::from_rgb(93, 220, 243) }
@@ -1517,8 +1545,11 @@ mod tests {
         // The actual valid replacement invalidates the previous report,
         // and only the alternate SPD changes.
         let valid = dir.join("valid-replace.csv");
-        std::fs::write(&valid, &files[2]).unwrap();
+        // Same name as reference, different bytes and relative amplitude,
+        // identical normalized curve. Both real source traces must remain.
+        std::fs::write(&valid, csv_scalar("wavelength_nm,relative_spd", [2.; N])).unwrap();
         s.drafts[3].path = valid.to_string_lossy().into_owned();
+        s.drafts[3].name = "Synthetic source 2".into();
         frame(&mut s, vec![]);
         let p = s.hits.import.unwrap().center();
         click(&mut s, p);
@@ -1528,12 +1559,141 @@ mod tests {
                 && s.samples.iter().all(Option::is_some)
                 && s.observers.iter().all(Option::is_some)
         );
-        let p = s.hits.calculate.unwrap().center();
+        let [ref_hash, alt_hash] = [
+            "af7c8825931ce1a9aeac1df90bfd12b23c45cfe15297b2f63e43a2671a47b691",
+            "4a870395fcc1a453788e048fcbfcd6d62de44153fdb7ef133a707a0247f7ffbe",
+        ];
+        for (i, digest) in [ref_hash, alt_hash].into_iter().enumerate() {
+            let light = s.lights[i].as_ref().unwrap();
+            assert_eq!(light.receipt().name(), "Synthetic source 2");
+            assert_eq!(light.receipt().sha256(), digest);
+            assert_eq!(light.values(), &[1. + i as f64; N]);
+        }
+        // Inspect actual painted egui traces and labels. Equal displayed
+        // y coordinates in each graph's own rect no longer overlap.
+        let check_plots = |s: &mut SpectralState, has_alternate: bool| {
+            use egui::epaint::{PathStroke, Shape};
+            fn collect(shape: &Shape, traces: &mut [Option<Vec<Pos2>>; 2], words: &mut Vec<String>) {
+                match shape {
+                    Shape::Text(t) => words.push(t.galley.text().to_owned()),
+                    Shape::Path(p) if p.points.len() == N => {
+                        for (i, slot) in traces.iter_mut().enumerate() {
+                            if p.stroke == PathStroke::from(Stroke::new(1.5, colors(i))) {
+                                assert!(slot.replace(p.points.clone()).is_none());
+                            }
+                        }
+                    }
+                    Shape::Vec(children) => children.iter().for_each(|s| collect(s, traces, words)),
+                    _ => {}
+                }
+            }
+            // Draw the same actual SPD subpanel used by the main view,
+            // avoiding unrelated A/B traces with the same colors.
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 1200.))),
+                    ..Default::default()
+                },
+                |ui| s.illuminant_plots(ui),
+            );
+            output.textures_delta.clear();
+            let mut traces = [None, None];
+            let mut words = vec![];
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut traces, &mut words);
+            }
+            let reference = traces[0].as_ref().expect("reference SPD actual trace");
+            assert!(reference.iter().all(|p| p.y == reference[0].y));
+            let has = |word: &str| words.iter().any(|s| s == word);
+            assert!(has(&format!("{} · Synthetic source 2", tr("Reference SPD"))));
+            assert!(has(&format!("SHA256 {ref_hash}")));
+            assert!(has(&format!("{} 1", tr("Displayed 1 = relative SPD"))));
+            if has_alternate {
+                let alternate = traces[1].as_ref().expect("alternate SPD actual trace");
+                assert!(alternate.iter().all(|p| p.y == alternate[0].y));
+                assert!(reference.iter().zip(alternate).all(|(a, b)| a.x == b.x && b.y > a.y + 44.));
+                assert!(has(&format!("{} · Synthetic source 2", tr("Alternate SPD"))));
+                assert!(has(&format!("SHA256 {alt_hash}")));
+                assert!(has(&format!("{} 2", tr("Displayed 1 = relative SPD"))));
+            } else {
+                assert!(traces[1].is_none());
+                assert!(!has(&format!("{} · Synthetic source 2", tr("Alternate SPD"))));
+                assert!(!has(&format!("SHA256 {alt_hash}")));
+            }
+        };
+        check_plots(&mut s, true);
+        let copy = |s: &mut SpectralState, appearance: bool| {
+            frame(s, vec![]);
+            let at = (if appearance { s.hits.appearance_copy } else { s.hits.copy }).unwrap().center();
+            resolution_click(&ctx, s, at)
+                .into_iter()
+                .find_map(|c| match c {
+                    egui::OutputCommand::CopyText(s) => Some(s),
+                    _ => None,
+                })
+                .expect("actual spectral copy button")
+        };
+        let calculate = |s: &mut SpectralState| {
+            frame(s, vec![]);
+            let at = s.hits.calculate.unwrap().center();
+            click(s, at);
+            let at = s.hits.appearance_calculate.unwrap().center();
+            click(s, at);
+            let report = s.report.unwrap();
+            assert_eq!(report.reference.unwrap(), report.light.unwrap().unwrap());
+            assert_eq!(s.appearance_report.unwrap().reference, Err(SpectralAppearanceError::Observer));
+        };
+        let verify_receipt = |s: &mut SpectralState, appearance| {
+            let text = copy(s, appearance);
+            let ref_start = text.find("\nReference SPD\nSynthetic source 2 — Relative illuminant SPD\n").unwrap();
+            let alt_start = text.find("\nAlternate SPD\nSynthetic source 2 — Relative illuminant SPD\n").unwrap();
+            let obs_start = text.find("\nReference observer\n").unwrap();
+            let reference = &text[ref_start..alt_start];
+            let alternate = &text[alt_start..obs_start];
+            assert!(reference.contains(ref_hash) && !reference.contains(alt_hash));
+            assert!(alternate.contains(alt_hash) && !alternate.contains(ref_hash));
+            assert!(reference.contains("SPD diagram maximum (relative, 380–780 nm): 1\n"));
+            assert!(alternate.contains("SPD diagram maximum (relative, 380–780 nm): 2\n"));
+            text
+        };
+        calculate(&mut s);
+        let _pair_copy = verify_receipt(&mut s, false);
+        let _appearance_copy = verify_receipt(&mut s, true);
+        let admitted_lights = s.lights.clone();
+        // Replacing an observer invalidates both calculations but cannot
+        // retarget a role label, curve, relative maximum or light digest.
+        let p = s.hits.slots[5].unwrap().center();
         click(&mut s, p);
-        assert_eq!(s.report.unwrap().light.unwrap().unwrap().response_l2, 0.0);
+        s.drafts[5].path = dir.join("source4.csv").to_string_lossy().into_owned();
+        frame(&mut s, vec![]);
+        let p = s.hits.import.unwrap().center();
+        click(&mut s, p);
+        assert_eq!(s.lights, admitted_lights);
+        assert!(s.report.is_none() && s.appearance_report.is_none());
+        check_plots(&mut s, true);
+        calculate(&mut s);
+        let pair_copy = verify_receipt(&mut s, false);
+        let appearance_copy = verify_receipt(&mut s, true);
+        let p = s.hits.slots[3].unwrap().center();
+        click(&mut s, p);
+        s.drafts[3].path = invalid.to_string_lossy().into_owned();
+        s.drafts[3].name = "Unadmitted draft label".into();
+        frame(&mut s, vec![]);
+        let p = s.hits.import.unwrap().center();
+        click(&mut s, p);
+        assert_eq!(s.lights, admitted_lights);
+        check_plots(&mut s, true);
+        assert_eq!(verify_receipt(&mut s, false), pair_copy);
+        assert_eq!(verify_receipt(&mut s, true), appearance_copy);
+        frame(&mut s, vec![]);
         let p = s.hits.clear.unwrap().center();
         click(&mut s, p);
         assert!(s.lights[1].is_none() && s.report.is_none() && s.appearance_report.is_none());
+        assert_eq!(s.lights[0], admitted_lights[0]);
+        check_plots(&mut s, false);
+        frame(&mut s, vec![]);
+        assert!(s.hits.copy.is_none() && s.hits.appearance_copy.is_none());
+        eprintln!("NATIVE SPECTRAL COINCIDENT PLOT SOURCE IDENTITY AND COPY EXECUTED");
         let _ = std::fs::remove_dir_all(dir);
     }
 
