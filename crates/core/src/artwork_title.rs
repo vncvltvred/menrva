@@ -205,6 +205,104 @@ mod tests {
     }
 
     #[test]
+    fn canvas_info_only_normalizes_edited_metadata_at_unicode_scalar_boundaries() {
+        let root = std::env::temp_dir().join(format!("menrva-canvas-info-unicode-{}", crate::gallery::fresh_name()));
+        fs::create_dir_all(&root).unwrap();
+        let store = ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let doc = menrva_engine::document::Document::new(8, 8);
+        let imported_name = format!("  {}  ", "絵".repeat(300));
+        let imported_author = format!("\u{a0}{}  ", "🦉".repeat(300));
+        let file = root.join("legacy.procraft");
+        fs::write(
+            &file,
+            menrva_engine::native::write(&menrva_engine::native::Export {
+                document: &doc,
+                pixels: &std::collections::HashMap::new(),
+                composite: &[255; 8 * 8 * 4],
+                thumbnail_png: &[],
+                name: &imported_name,
+                author: &imported_author,
+                strokes: 0,
+                tracked_seconds: 0.,
+                seed: 51,
+                time_lapse: None,
+                reference: None,
+                reference_picture: None,
+                turns: 0,
+            }),
+        )
+        .unwrap();
+        let opened = CanvasSession::open_package(file.to_string_lossy().into_owned()).expect("actual legacy package");
+        assert_eq!(opened.name(), imported_name);
+        assert_eq!(opened.artwork_info().author, imported_author);
+        let before = opened.edits();
+        opened.set_canvas_info_text_edits(None, None);
+        assert_eq!(opened.edits(), before);
+        let dir = save(&store, opened);
+        assert_eq!(header(&dir)["name"], imported_name);
+        assert_eq!(header(&dir)["info"]["author"], imported_author);
+
+        // A separate author-only save retains the full original imported title.
+        let author_only = CanvasSession::open(dir.clone()).expect("author-only legacy metadata");
+        author_only.set_canvas_info_text_edits(None, Some("edited author".into()));
+        assert_eq!(author_only.name(), imported_name);
+        let author_only_dir = save(&store, author_only);
+        assert_eq!(header(&author_only_dir)["name"], imported_name);
+        assert_eq!(header(&author_only_dir)["info"]["author"], "edited author");
+
+        let s = CanvasSession::open(dir.clone()).expect("actual saved legacy metadata");
+        // Editing only the title leaves the full legacy author untouched, including its spaces.
+        let emoji = format!("{}🦉", "a".repeat(255));
+        s.set_canvas_info_text_edits(Some(format!("\u{a0}{emoji}x\u{3000}")), None);
+        assert_eq!(s.name(), emoji);
+        assert_eq!(s.artwork_info().author, imported_author);
+        s.save(dir.clone()).expect("save title only");
+        assert_eq!(header(&dir)["info"]["author"], imported_author);
+
+        // Editing only the author preserves the exact title. These are scalar, not grapheme,
+        // boundaries: both BMP combining marks and non-BMP/ZWJ scalars are counted individually.
+        let combining = format!("{}e\u{301}", "b".repeat(254));
+        let joint = format!("{}👩\u{200d}🔬", "c".repeat(253));
+        let partial_joint = format!("{}👩\u{200d}", "d".repeat(254));
+        let boundary_space = format!("{} ", "x".repeat(255));
+        for (given, expected) in [
+            (format!("  {combining}x  "), combining),
+            (format!("{joint}x"), joint),
+            (format!("{partial_joint}🔬"), partial_joint),
+            (format!("{boundary_space}y"), boundary_space.clone()),
+        ] {
+            s.set_canvas_info_text_edits(None, Some(given));
+            assert_eq!(s.artwork_info().author, expected);
+            assert_eq!(s.artwork_info().author.chars().count(), 256);
+            assert_eq!(s.name(), emoji);
+        }
+        // Taking the scalar prefix after trimming may itself end in a space; unrelated
+        // Done must not trim it again. The mobile draft must pass the whole explicit input.
+        s.set_canvas_info_text_edits(None, None);
+        assert_eq!(s.artwork_info().author, boundary_space);
+
+        // No implicit normalization of canonically equivalent forms.
+        s.set_canvas_info_text_edits(Some("é".into()), Some("e\u{301}".into()));
+        assert_eq!(s.name().as_bytes(), "é".as_bytes());
+        s.set_canvas_info_text_edits(Some("e\u{301}".into()), Some("é".into()));
+        assert_eq!(s.name().as_bytes(), "e\u{301}".as_bytes());
+        assert_eq!(s.artwork_info().author.as_bytes(), "é".as_bytes());
+        s.set_canvas_info_text_edits(Some(" \u{a0} ".into()), Some(String::new()));
+        assert_eq!(s.name(), "e\u{301}");
+        assert_eq!(s.artwork_info().author, "");
+        s.save(dir.clone()).expect("save explicitly edited metadata");
+        s.release_canvas();
+        drop(s);
+        let again = CanvasSession::open(dir.clone()).expect("edited metadata reopen");
+        assert_eq!(again.name().as_bytes(), "e\u{301}".as_bytes());
+        assert_eq!(again.artwork_info().author, "");
+        again.release_canvas();
+        drop(again);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn actual_unnamed_picture_and_package_import_do_not_infer_from_authored_title() {
         let picture = || ThumbnailImage { width: 8, height: 8, rgba: vec![200; 8 * 8 * 4] };
         let generated = CanvasSession::from_image(picture(), String::new());

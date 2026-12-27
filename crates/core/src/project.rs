@@ -3412,6 +3412,18 @@ impl CanvasSession {
         }
     }
 
+    /// Canvas Info keeps only explicitly edited text. Imported metadata can exceed
+    /// the current limit; Done on another page must not normalize that untouched text.
+    /// Each actual edit uses the existing trim and Unicode-scalar budget of its setter.
+    pub fn set_canvas_info_text_edits(&self, name: Option<String>, author: Option<String>) {
+        if let Some(name) = name {
+            self.set_name(name);
+        }
+        if let Some(author) = author {
+            self.set_author(author);
+        }
+    }
+
     pub fn set_author(&self, name: String) {
         let name: String = name.trim().chars().take(256).collect();
         let mut st = self.shared.lock();
