@@ -1593,6 +1593,37 @@ impl CanvasSession {
         self.shared.frame(&mut st);
     }
 
+    /// A mobile tray's exact material owner. The host captures its texture-set visit and
+    /// channel before dispatch; a different part with the same layer id cannot answer.
+    /// Work beside the frames, then check the actual rendered version once more after
+    /// both readbacks. This is for a background worker, not the UI thread.
+    pub fn mobile_channel_layer_thumbnail(
+        &self,
+        part: u32,
+        channel: u32,
+        id: u64,
+        max_side: u32,
+    ) -> Option<crate::layers::ThumbnailImage> {
+        if channel > 2 || self.laying_stroke() {
+            return None;
+        }
+        {
+            let (st, laid) = self.shared.lock_beside_frames();
+            if !laid
+                || !st.model_thumbnail_idle()
+                || st.model_channel_thumbnail_source(part as usize, channel as usize, LayerId(id))
+                    == ModelChannelThumbnailSource::Missing
+            {
+                return None;
+            }
+        }
+        // A frame may finish a pending upload before the read's admission. Mobile workers
+        // take the rendered version at admission, rather than losing an otherwise valid
+        // current request when that pending source becomes rendered.
+        let (version, image) = self.read_channel_layer_thumbnail(part, channel, id, max_side, None, true)?;
+        self.material_thumbnail_current(part, channel, id, version).then_some(image)
+    }
+
     /// Layer `id`'s picture in `channel` of the current texture set (as layer thumbnails are),
     /// for the channel tiles; none until it is drawn.
     pub fn channel_layer_thumbnail(
@@ -2593,14 +2624,30 @@ impl CanvasSession {
         max_side: u32,
         source: ModelChannelThumbnailSource,
     ) -> Option<(ModelChannelThumbnailVersion, crate::layers::ThumbnailImage)> {
+        self.read_channel_layer_thumbnail(part, channel, id, max_side, Some(source), false)
+    }
+
+    /// The same actual read owner for desktop and mobile. Mobile workers may wait for the
+    /// state lock as before; the desktop viewport remains non-blocking at every admission.
+    fn read_channel_layer_thumbnail(
+        &self,
+        part: u32,
+        channel: u32,
+        id: u64,
+        max_side: u32,
+        source: Option<ModelChannelThumbnailSource>,
+        blocking: bool,
+    ) -> Option<(ModelChannelThumbnailVersion, crate::layers::ThumbnailImage)> {
         use ModelChannelThumbnailSource as Source;
-        if source == Source::Missing || self.laying_stroke() {
+        let lock = || if blocking { Some(self.shared.lock()) } else { self.shared.try_lock() };
+        let admitted = |actual| actual != Source::Missing && source.is_none_or(|expected| actual == expected);
+        if source == Some(Source::Missing) || self.laying_stroke() {
             return None;
         }
         let (part, channel, id) = (part as usize, channel as usize, LayerId(id));
         let queue = {
-            let st = self.shared.try_lock()?;
-            if !st.model_thumbnail_idle() || st.model_channel_thumbnail_source(part, channel, id) != source {
+            let st = lock()?;
+            if !st.model_thumbnail_idle() || !admitted(st.model_channel_thumbnail_source(part, channel, id)) {
                 return None;
             }
             st.gpu.as_ref()?.queue.clone()
@@ -2610,8 +2657,8 @@ impl CanvasSession {
             return None;
         }
         let (version, first) = {
-            let mut st = self.shared.try_lock()?;
-            if !st.model_thumbnail_idle() || st.model_channel_thumbnail_source(part, channel, id) != source {
+            let mut st = lock()?;
+            if !st.model_thumbnail_idle() || !admitted(st.model_channel_thumbnail_source(part, channel, id)) {
                 return None;
             }
             let (gpu, canvas, doc) = st.model_channel_thumbnail_canvas(part, channel, id, true)?;
@@ -2633,7 +2680,7 @@ impl CanvasSession {
                     return None;
                 }
                 let fine = {
-                    let mut st = self.shared.try_lock()?;
+                    let mut st = lock()?;
                     if !st.model_thumbnail_idle()
                         || st.model_channel_thumbnail_source(part, channel, id) != Source::Rendered(version)
                     {
@@ -2649,6 +2696,24 @@ impl CanvasSession {
             version,
             crate::layers::ThumbnailImage { width: thumbnail.width, height: thumbnail.height, rgba: thumbnail.rgba },
         ))
+    }
+
+    /// A mobile worker's decoded bytes must still describe that exact rendered owner.
+    /// A queued overwrite is Pending, even where it retains the last rendered version.
+    fn material_thumbnail_current(
+        &self,
+        part: u32,
+        channel: u32,
+        id: u64,
+        version: ModelChannelThumbnailVersion,
+    ) -> bool {
+        if self.laying_stroke() {
+            return false;
+        }
+        let st = self.shared.lock();
+        st.model_thumbnail_idle()
+            && st.model_channel_thumbnail_source(part as usize, channel as usize, LayerId(id))
+                == ModelChannelThumbnailSource::Rendered(version)
     }
 }
 
@@ -6843,6 +6908,55 @@ f 1/1 2/2",
         }
         assert_eq!((again.texture_set(), again.model_channel(), again.active_submeshes(), again.edits()), before);
         assert_eq!(again.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+    }
+
+    #[test]
+    fn actual_mobile_material_thumbnails_refuse_foreign_part_and_retired_version() {
+        use super::ModelChannelThumbnailSource as Source;
+        let s = CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Two".into(), 64).unwrap();
+        let raw = [
+            [[22, 77, 118, 255], [43, 43, 43, 255], [151, 151, 151, 255]],
+            [[190, 70, 33, 255], [125, 125, 125, 255], [15, 15, 15, 255]],
+        ]
+        .map(|part| part.map(|p| p.repeat(64 * 64)));
+        for (part, channels) in raw.iter().enumerate() {
+            for (channel, pixels) in channels.iter().enumerate() {
+                assert!(s.set_model_texture(part as u32, channel as u32, pixels.clone()));
+            }
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MOBILE MATERIAL THUMBNAIL GPU");
+        }
+        frame(&s, 200);
+        let id = s.shared.lock().doc.current().0;
+        for part in [0u32, 1, 0] {
+            s.choose_texture_set(part);
+            frame(&s, 200);
+            assert_eq!(s.shared.lock().doc.current().0, id, "each material has the same numeric base layer id");
+            let before = (s.texture_set(), s.model_channel(), s.edits());
+            for channel in 0..3 {
+                assert!(s.mobile_channel_layer_thumbnail(1 - part, channel, id, 64).is_none());
+                assert_eq!(
+                    s.mobile_channel_layer_thumbnail(part, channel, id, 64).unwrap().rgba,
+                    raw[part as usize][channel as usize],
+                );
+            }
+            assert_eq!((s.texture_set(), s.model_channel(), s.edits()), before);
+        }
+        let changed = [217, 217, 217, 255].repeat(64 * 64);
+        let receipt = match s.desktop_channel_thumbnail_sources(0, id).unwrap()[1] {
+            Source::Rendered(version) => version,
+            _ => panic!("expected actual rendered material"),
+        };
+        assert!(s.material_thumbnail_current(0, 1, id, receipt));
+        assert!(!s.material_thumbnail_current(1, 1, id, receipt));
+        assert!(s.set_model_texture(0, 1, changed.clone()));
+        assert!(!s.material_thumbnail_current(0, 1, id, receipt));
+        assert!(s.read_channel_layer_thumbnail(0, 1, id, 64, Some(Source::Rendered(receipt)), true).is_none());
+        assert_eq!(s.mobile_channel_layer_thumbnail(0, 1, id, 64).unwrap().rgba, changed);
+        assert!(!s.material_thumbnail_current(0, 1, id, receipt));
+        assert!(s.mobile_channel_layer_thumbnail(0, 3, id, 64).is_none());
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     }
 
     #[test]
