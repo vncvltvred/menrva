@@ -4071,13 +4071,31 @@ struct CachedThumbnail<T> {
     observation: Option<ThumbnailObservation>,
     checked_refresh: u64,
 }
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ThumbnailEvictionWork {
+    minimum_candidates: usize,
+    sorted_candidates: usize,
+    candidate_capacity: usize,
+    victim_capacity: usize,
+    names_cloned: usize,
+    name_bytes: usize,
+}
+
 struct ThumbnailCache<T> {
     entries: HashMap<String, CachedThumbnail<T>>,
     bytes: usize,
+    #[cfg(test)]
+    eviction_work: ThumbnailEvictionWork,
 }
 impl<T> ThumbnailCache<T> {
     fn new() -> Self {
-        Self { entries: HashMap::new(), bytes: 0 }
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            #[cfg(test)]
+            eviction_work: ThumbnailEvictionWork::default(),
+        }
     }
     fn clear(&mut self) {
         self.entries.clear();
@@ -4105,26 +4123,66 @@ impl<T> ThumbnailCache<T> {
             self.remove(dir);
             return true;
         }
-        let mut oldest: Vec<_> = self
+        #[cfg(test)]
+        let scanned = std::cell::Cell::new(0usize);
+        let candidates = self
             .entries
             .iter()
             .filter(|(name, entry)| {
                 name.as_str() != dir && !(entry.texture.is_some() && visible_frame == Some(entry.used))
             })
-            .map(|(name, entry)| (entry.used, name.clone(), entry.bytes))
-            .collect();
+            .map(|(name, entry)| {
+                #[cfg(test)]
+                scanned.set(scanned.get() + 1);
+                (entry.used, name.as_str(), entry.bytes)
+            });
+        // Usually one victim does it (in particular a full entry-count cache receiving another
+        // zero-byte result). The minimum of the same ordered tuples is the first of the old
+        // sorted list, without copying every folder name or allocating a list to sort.
+        let first = candidates.clone().min();
+        #[cfg(test)]
+        {
+            self.eviction_work.minimum_candidates += scanned.get();
+        }
+        let Some((_, name, b)) = first else { return false };
+        if count - 1 < THUMBNAIL_CACHE_ENTRIES && held.saturating_sub(b) <= THUMBNAIL_CACHE_BYTES - bytes {
+            let victim = name.to_owned();
+            #[cfg(test)]
+            {
+                self.eviction_work.names_cloned += 1;
+                self.eviction_work.name_bytes += victim.len();
+            }
+            self.remove(dir);
+            self.remove(&victim);
+            return true;
+        }
+        // Several victims: the same deterministic oldest prefix, still a read-only plan. Sort
+        // borrowed names and own just the committed prefix after proving that all limits fit.
+        let mut oldest: Vec<_> = candidates.collect();
         oldest.sort_unstable();
-        let mut victims = Vec::new();
-        for (_, name, b) in oldest {
+        #[cfg(test)]
+        {
+            self.eviction_work.sorted_candidates += oldest.len();
+            self.eviction_work.candidate_capacity += oldest.capacity();
+        }
+        let mut needed = 0;
+        for &(_, _, b) in &oldest {
             if count < THUMBNAIL_CACHE_ENTRIES && held <= THUMBNAIL_CACHE_BYTES - bytes {
                 break;
             }
             held = held.saturating_sub(b);
             count -= 1;
-            victims.push(name);
+            needed += 1;
         }
         if count >= THUMBNAIL_CACHE_ENTRIES || held > THUMBNAIL_CACHE_BYTES - bytes {
             return false;
+        }
+        let victims: Vec<_> = oldest.into_iter().take(needed).map(|(_, name, _)| name.to_owned()).collect();
+        #[cfg(test)]
+        {
+            self.eviction_work.victim_capacity += victims.capacity();
+            self.eviction_work.names_cloned += victims.len();
+            self.eviction_work.name_bytes += victims.iter().map(String::len).sum::<usize>();
         }
         self.remove(dir);
         for name in victims {
@@ -4683,6 +4741,296 @@ impl ThumbnailReader {
 #[cfg(test)]
 mod bounded_gallery_thumbnail_tests {
     use super::*;
+
+    // The former eviction routine, with counts of the actual allocations/copies it requests.
+    // It is compiled only into the same-artifact comparison fixture.
+    fn former_thumbnail_room<T>(
+        cache: &mut ThumbnailCache<T>,
+        dir: &str,
+        bytes: usize,
+        visible_frame: Option<u64>,
+    ) -> (bool, ThumbnailEvictionWork) {
+        let mut work = ThumbnailEvictionWork::default();
+        if bytes > THUMBNAIL_CACHE_BYTES {
+            return (false, work);
+        }
+        let mut held = cache.bytes.saturating_sub(cache.entries.get(dir).map_or(0, |e| e.bytes));
+        let mut count = cache.entries.len() - (cache.entries.contains_key(dir) as usize);
+        if count < THUMBNAIL_CACHE_ENTRIES && held <= THUMBNAIL_CACHE_BYTES - bytes {
+            cache.remove(dir);
+            return (true, work);
+        }
+        let mut oldest: Vec<_> = cache
+            .entries
+            .iter()
+            .filter(|(name, entry)| {
+                name.as_str() != dir && !(entry.texture.is_some() && visible_frame == Some(entry.used))
+            })
+            .map(|(name, entry)| (entry.used, name.clone(), entry.bytes))
+            .collect();
+        work.sorted_candidates = oldest.len();
+        work.candidate_capacity = oldest.capacity();
+        work.names_cloned = oldest.len();
+        work.name_bytes = oldest.iter().map(|(_, name, _)| name.len()).sum();
+        oldest.sort_unstable();
+        let mut victims = Vec::new();
+        for (_, name, b) in oldest {
+            if count < THUMBNAIL_CACHE_ENTRIES && held <= THUMBNAIL_CACHE_BYTES - bytes {
+                break;
+            }
+            held = held.saturating_sub(b);
+            count -= 1;
+            victims.push(name);
+        }
+        work.victim_capacity = victims.capacity();
+        if count >= THUMBNAIL_CACHE_ENTRIES || held > THUMBNAIL_CACHE_BYTES - bytes {
+            return (false, work);
+        }
+        cache.remove(dir);
+        for name in victims {
+            cache.remove(&name);
+        }
+        (true, work)
+    }
+
+    fn same_thumbnail_cache(a: &ThumbnailCache<u32>, b: &ThumbnailCache<u32>) {
+        assert_eq!(a.bytes, b.bytes);
+        assert_eq!(a.entries.len(), b.entries.len());
+        for (name, x) in &a.entries {
+            let y = b.entries.get(name).unwrap_or_else(|| panic!("different eviction victim: {name}"));
+            assert_eq!((x.modified, x.texture, x.bytes, x.used), (y.modified, y.texture, y.bytes, y.used));
+            assert_eq!(x.retry.map(|r| (r.modified, r.due)), y.retry.map(|r| (r.modified, r.due)));
+            assert_eq!(x.observation, y.observation);
+            assert_eq!(x.checked_refresh, y.checked_refresh);
+        }
+    }
+
+    #[test]
+    fn native_gallery_thumbnail_single_victim_avoids_candidate_name_copies_and_sort() {
+        let now = Instant::now();
+        let name = |i| format!("gallery/folder-{i:04}-文-é");
+        let seed = || {
+            let mut cache = ThumbnailCache::<u32>::new();
+            for i in 0..THUMBNAIL_CACHE_ENTRIES {
+                let positive = i % 2 != 0;
+                let used = if i < 3 { 0 } else { 4 };
+                cache.insert(name(i), i as i64, positive.then_some(i as u32), if positive { 16 } else { 0 }, used);
+                cache.entries.get_mut(&name(i)).unwrap().checked_refresh = 2 + i as u64;
+            }
+            // A pending negative is still a valid count-bound victim, even if its used frame is
+            // the protected frame; a real texture used in that frame cannot be evicted.
+            cache.defer(&name(0), -1, now, 0);
+            assert_eq!(cache.entries.len(), THUMBNAIL_CACHE_ENTRIES);
+            cache
+        };
+        let mut old = seed();
+        let mut new = seed();
+        same_thumbnail_cache(&old, &new);
+        let (was, former_work) = former_thumbnail_room(&mut old, "incoming", 0, Some(0));
+        assert!(was && new.room_for_protected("incoming", 0, Some(0)));
+        let work = std::mem::take(&mut new.eviction_work);
+        let eligible = THUMBNAIL_CACHE_ENTRIES - 1;
+        assert_eq!(former_work.sorted_candidates, eligible);
+        assert_eq!(former_work.names_cloned, eligible);
+        assert!(former_work.candidate_capacity >= eligible && former_work.victim_capacity >= 1);
+        assert_eq!(work.minimum_candidates, eligible);
+        assert_eq!((work.sorted_candidates, work.candidate_capacity, work.victim_capacity), (0, 0, 0));
+        assert_eq!((work.names_cloned, work.name_bytes), (1, name(0).len()));
+        assert!(former_work.name_bytes > work.name_bytes);
+        assert!(!new.entries.contains_key(&name(0)), "same used-frame tie broken by exact folder bytes");
+        assert_eq!(new.entries[&name(1)].texture, Some(1), "prior visible positive kept");
+        assert!(new.entries.contains_key(&name(2)), "next tied negative remains");
+        same_thumbnail_cache(&old, &new);
+        for cache in [&mut old, &mut new] {
+            cache.insert("incoming".into(), 7, None, 0, 9);
+        }
+
+        // Warm saturated entry-count admissions. The actual production minimum path never makes
+        // either former heap vector. Keep source counters rather than a wall-clock threshold.
+        let (mut before_copies, mut after_copies, mut before_bytes, mut after_bytes) = (0, 0, 0, 0);
+        for i in 0..128 {
+            let incoming = format!("new/negative-{i:04}");
+            let (ok, before) = former_thumbnail_room(&mut old, &incoming, 0, Some(0));
+            assert!(ok && new.room_for_protected(&incoming, 0, Some(0)));
+            let after = std::mem::take(&mut new.eviction_work);
+            assert_eq!((before.names_cloned, before.sorted_candidates), (eligible, eligible));
+            assert_eq!((after.names_cloned, after.minimum_candidates), (1, eligible));
+            assert_eq!((after.sorted_candidates, after.candidate_capacity, after.victim_capacity), (0, 0, 0));
+            before_copies += before.names_cloned;
+            after_copies += after.names_cloned;
+            before_bytes += before.name_bytes;
+            after_bytes += after.name_bytes;
+            for cache in [&mut old, &mut new] {
+                cache.insert(incoming.clone(), 8, None, 0, 10 + i);
+            }
+            same_thumbnail_cache(&old, &new);
+        }
+        assert_eq!((before_copies, after_copies), (128 * eligible, 128));
+        assert!(before_bytes > after_bytes);
+        println!(
+            "NATIVE GALLERY SINGLE EVICTION: source-owned names {before_copies}/{after_copies}, copied UTF-8 bytes {before_bytes}/{after_bytes}, 128 admissions"
+        );
+    }
+
+    #[test]
+    fn native_gallery_thumbnail_eviction_keeps_ordered_prefix_and_atomic_refusal() {
+        let now = Instant::now();
+        let seed = |all_protected, negatives| {
+            let mut cache = ThumbnailCache::<u32>::new();
+            for i in 0..(THUMBNAIL_CACHE_BYTES / THUMBNAIL_MAX_BYTES) {
+                let used = if i == 0 || all_protected { 7 } else { 1 };
+                cache.insert(format!("positive-{i:02}"), i as i64, Some(i as u32), THUMBNAIL_MAX_BYTES, used);
+            }
+            if negatives {
+                cache.insert("a/negative".into(), 7, None, 0, 0);
+                cache.insert("ä/negative".into(), 8, None, 0, 0);
+                cache.defer("a/negative", 10, now, 0);
+                cache.entries.get_mut("ä/negative").unwrap().checked_refresh = 17;
+            }
+            assert_eq!(cache.bytes, THUMBNAIL_CACHE_BYTES);
+            cache
+        };
+        // Byte shortage: the old ordered prefix includes two zero-byte candidates even though
+        // skipping them would be possible. The replacement preserves that exact policy.
+        let mut old = seed(false, true);
+        let mut new = seed(false, true);
+        let (ok, before) = former_thumbnail_room(&mut old, "incoming", THUMBNAIL_MAX_BYTES, Some(7));
+        assert!(ok && new.room_for_protected("incoming", THUMBNAIL_MAX_BYTES, Some(7)));
+        same_thumbnail_cache(&old, &new);
+        let work = std::mem::take(&mut new.eviction_work);
+        assert_eq!(work.minimum_candidates, before.sorted_candidates);
+        assert_eq!(work.sorted_candidates, before.sorted_candidates);
+        assert_eq!(work.names_cloned, 3);
+        assert_eq!(work.name_bytes, "a/negative".len() + "ä/negative".len() + "positive-01".len());
+        assert!(work.candidate_capacity >= work.sorted_candidates && work.victim_capacity >= 3);
+        for victim in ["a/negative", "ä/negative", "positive-01"] {
+            assert!(!new.entries.contains_key(victim), "{victim}");
+        }
+        assert!(new.entries.contains_key("positive-00") && new.entries.contains_key("positive-02"));
+        assert_eq!(new.bytes + THUMBNAIL_MAX_BYTES, THUMBNAIL_CACHE_BYTES);
+
+        // A byte-bound single victim with spare entry capacity also avoids both vectors.
+        let mut old = seed(false, false);
+        let mut new = seed(false, false);
+        assert!(former_thumbnail_room(&mut old, "incoming", THUMBNAIL_MAX_BYTES, Some(7)).0);
+        assert!(new.room_for_protected("incoming", THUMBNAIL_MAX_BYTES, Some(7)));
+        same_thumbnail_cache(&old, &new);
+        let work = std::mem::take(&mut new.eviction_work);
+        assert_eq!((work.names_cloned, work.candidate_capacity, work.victim_capacity), (1, 0, 0));
+        assert!(!new.entries.contains_key("positive-01"));
+
+        // All actual texture bytes protected. The only eligible other name is negative. A
+        // refused replacement must keep the incoming old negative/retry and every other entry.
+        let mut old = seed(true, true);
+        let mut new = seed(true, true);
+        let (ok, former_work) = former_thumbnail_room(&mut old, "a/negative", THUMBNAIL_MAX_BYTES, Some(7));
+        assert!(!ok && !new.room_for_protected("a/negative", THUMBNAIL_MAX_BYTES, Some(7)));
+        same_thumbnail_cache(&old, &new);
+        same_thumbnail_cache(&new, &seed(true, true));
+        assert_eq!(former_work.names_cloned, 1);
+        let work = std::mem::take(&mut new.eviction_work);
+        assert_eq!((work.minimum_candidates, work.sorted_candidates, work.names_cloned, work.name_bytes), (1, 1, 0, 0));
+        assert_eq!(new.request_state("a/negative", 10, now, 0), (true, Some(THUMBNAIL_RETRY)));
+        // Oversize refusal and the replacement's own protected bytes are unchanged.
+        assert!(!new.room_for_protected("positive-00", THUMBNAIL_CACHE_BYTES + 1, Some(7)));
+        assert!(!former_thumbnail_room(&mut old, "positive-00", THUMBNAIL_CACHE_BYTES + 1, Some(7)).0);
+        assert!(new.room_for_protected("positive-00", THUMBNAIL_MAX_BYTES, Some(7)));
+        assert!(former_thumbnail_room(&mut old, "positive-00", THUMBNAIL_MAX_BYTES, Some(7)).0);
+        same_thumbnail_cache(&old, &new);
+        assert_eq!(new.eviction_work, ThumbnailEvictionWork::default());
+
+        // Bounded diverse exact comparisons: varying count/byte pressure, UTF-8 ties, target
+        // replacements, and protected frames. Seed separate HashMaps to vary traversal order.
+        let mut state = 0x8ad5_9c47_482d_1257u64;
+        let next = |state: &mut u64| {
+            *state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (*state >> 32) as usize
+        };
+        for trial in 0..128 {
+            let mut old = ThumbnailCache::<u32>::new();
+            let mut new = ThumbnailCache::<u32>::new();
+            let count = next(&mut state) % (THUMBNAIL_CACHE_ENTRIES + 1);
+            // Include full count cases independent of the otherwise uniformly distributed count.
+            let count = if trial % 4 == 0 { THUMBNAIL_CACHE_ENTRIES } else { count };
+            let mut remaining = THUMBNAIL_CACHE_BYTES;
+            let mut names = Vec::new();
+            for i in 0..count {
+                let name = format!("row-{i:03}-{}", if i % 2 == 0 { "文" } else { "é" });
+                let bytes = if i % 3 == 0 { 0 } else { (next(&mut state) % (THUMBNAIL_MAX_BYTES + 1)).min(remaining) };
+                remaining -= bytes;
+                let used = (next(&mut state) % 7) as u64;
+                for cache in [&mut old, &mut new] {
+                    cache.insert(name.clone(), i as i64, (bytes != 0).then_some(i as u32), bytes, used);
+                    if i % 5 == 0 {
+                        cache.defer(&name, -7, now, used);
+                    }
+                }
+                names.push(name);
+            }
+            let target = if trial % 3 == 0 && !names.is_empty() {
+                names[next(&mut state) % names.len()].clone()
+            } else {
+                "new-result".to_owned()
+            };
+            let bytes =
+                if trial % 7 == 0 { THUMBNAIL_CACHE_BYTES + 1 } else { next(&mut state) % (THUMBNAIL_MAX_BYTES + 1) };
+            let visible = (trial % 3 != 1).then_some((next(&mut state) % 7) as u64);
+            let (ok, _) = former_thumbnail_room(&mut old, &target, bytes, visible);
+            assert_eq!(new.room_for_protected(&target, bytes, visible), ok, "admission {trial}");
+            same_thumbnail_cache(&old, &new);
+            if ok {
+                for cache in [&mut old, &mut new] {
+                    cache.insert(target.clone(), 99, (bytes != 0).then_some(999), bytes, 11);
+                    assert!(cache.entries.len() <= THUMBNAIL_CACHE_ENTRIES && cache.bytes <= THUMBNAIL_CACHE_BYTES);
+                }
+                same_thumbnail_cache(&old, &new);
+            }
+        }
+    }
+
+    #[test]
+    fn native_gallery_thumbnail_single_eviction_retires_only_the_actual_old_texture() {
+        let ctx = egui::Context::default();
+        let crisp =
+            egui::TextureOptions { magnification: egui::TextureFilter::Nearest, ..egui::TextureOptions::LINEAR };
+        let make = |name: &str, pixel: [u8; 4]| {
+            ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([1, 1], &pixel), crisp)
+        };
+        let mut cache = ThumbnailCache::<TextureHandle>::new();
+        let old = make("old", [255, 0, 0, 255]);
+        let old_id = old.id();
+        let visible = make("visible", [0, 255, 0, 255]);
+        let visible_id = visible.id();
+        cache.insert("old".into(), 1, Some(old), 4, 1);
+        cache.insert("visible".into(), 2, Some(visible), 4, 0);
+        for i in 0..(THUMBNAIL_CACHE_ENTRIES - 2) {
+            cache.insert(format!("negative-{i:03}"), 3, None, 0, 5);
+        }
+        let first = ctx.clone().run_ui(egui::RawInput::default(), |_| {});
+        assert!(first.textures_delta.set.contains_key(&old_id));
+        assert!(first.textures_delta.set.contains_key(&visible_id));
+        assert!(cache.room_for_protected("incoming", 4, Some(0)));
+        let incoming = make("incoming", [0, 0, 255, 255]);
+        let incoming_id = incoming.id();
+        cache.insert("incoming".into(), 4, Some(incoming), 4, 2);
+        let next = ctx.clone().run_ui(egui::RawInput::default(), |_| {});
+        assert!(next.textures_delta.free.contains(&old_id));
+        assert!(!next.textures_delta.free.contains(&visible_id));
+        assert!(!next.textures_delta.set.contains_key(&visible_id));
+        let deltas = &next.textures_delta.set[&incoming_id];
+        assert_eq!(deltas.len(), 1);
+        assert!(deltas[0].is_whole());
+        assert_eq!(deltas[0].options, crisp);
+        let egui::ImageData::Color(image) = &deltas[0].image;
+        assert_eq!(image.size, [1, 1]);
+        assert_eq!(image.pixels, [Color32::BLUE]);
+        assert_eq!(cache.entries["visible"].texture.as_ref().unwrap().id(), visible_id);
+        assert!(!cache.entries.contains_key("old"));
+        assert_eq!(cache.entries.len(), THUMBNAIL_CACHE_ENTRIES);
+        assert_eq!(cache.bytes, 8);
+        assert_eq!(cache.entries.values().filter(|e| e.texture.is_none()).count(), THUMBNAIL_CACHE_ENTRIES - 2);
+    }
+
     #[test]
     fn thumbnail_cache_bounds_actual_bytes_entries_and_deterministic_oldest() {
         let mut cache = ThumbnailCache::<u32>::new();
