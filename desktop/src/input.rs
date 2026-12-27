@@ -86,27 +86,51 @@ pub struct InterfaceTouches {
     set_aside: Vec<u64>,
 }
 
+/// At most one synthetic cancellation followed by the original borrowed
+/// winit event. Neither the common case nor a pointer handover needs a
+/// heap-allocated event list or a copy of a non-touch event's owned payload.
+pub struct InterfaceEvents<'a> {
+    cancelled: Option<WindowEvent>,
+    original: Option<&'a WindowEvent>,
+}
+
+impl<'a> InterfaceEvents<'a> {
+    pub fn iter<'s>(&'s self) -> impl Iterator<Item = &'s WindowEvent> + 's
+    where
+        'a: 's,
+    {
+        let original: Option<&'s WindowEvent> = self.original;
+        self.cancelled.iter().chain(original)
+    }
+}
+
 impl InterfaceTouches {
     /// What of `event` the interface hears, in order (`on_interface`: whether a point is on the
     /// interface rather than the canvas): nothing, the event, or the resting touch cancelled and then
-    /// the event.
-    pub fn route(&mut self, event: WindowEvent, on_interface: impl Fn((f32, f32)) -> bool) -> Vec<WindowEvent> {
-        let WindowEvent::Touch(touch) = event else { return vec![event] };
+    /// the event. The original remains owned by the native caller and also reaches the canvas.
+    pub fn route<'a>(
+        &mut self,
+        event: &'a WindowEvent,
+        on_interface: impl Fn((f32, f32)) -> bool,
+    ) -> InterfaceEvents<'a> {
+        let mut heard = InterfaceEvents { cancelled: None, original: Some(event) };
+        let WindowEvent::Touch(touch) = event else { return heard };
+        let touch = *touch;
         if self.set_aside.contains(&touch.id) {
             if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
                 self.set_aside.retain(|id| *id != touch.id);
             }
-            return Vec::new();
+            heard.original = None;
+            return heard;
         }
         let following = self.pointer.is_some_and(|(p, _)| p.id == touch.id);
-        let mut heard = Vec::new();
         match touch.phase {
             TouchPhase::Started => {
                 let on_canvas = !on_interface((touch.location.x as f32, touch.location.y as f32));
                 match self.pointer {
                     None => self.pointer = Some((touch, on_canvas)),
                     Some((resting, true)) if !on_canvas => {
-                        heard.push(WindowEvent::Touch(Touch { phase: TouchPhase::Cancelled, ..resting }));
+                        heard.cancelled = Some(WindowEvent::Touch(Touch { phase: TouchPhase::Cancelled, ..resting }));
                         self.set_aside.push(resting.id);
                         self.pointer = Some((touch, false));
                     }
@@ -117,7 +141,6 @@ impl InterfaceTouches {
             TouchPhase::Ended | TouchPhase::Cancelled if following => self.pointer = None,
             _ => {}
         }
-        heard.push(WindowEvent::Touch(touch));
         heard
     }
 }
@@ -1201,16 +1224,16 @@ mod tests {
         let mut touches = InterfaceTouches::default();
         // the interface is left of x = 100
         let on_interface = |p: (f32, f32)| p.0 < 100.0;
-        let phases = |heard: &[WindowEvent]| -> Vec<(u64, TouchPhase)> {
-            heard
+        let mut route = |event| {
+            touches
+                .route(&event, on_interface)
                 .iter()
                 .filter_map(|e| match e {
                     WindowEvent::Touch(t) => Some((t.id, t.phase)),
                     _ => None,
                 })
-                .collect()
+                .collect::<Vec<_>>()
         };
-        let mut route = |event| phases(&touches.route(event, on_interface));
         // the hand rests on the canvas and moves a little
         assert_eq!(route(finger(1, TouchPhase::Started, 400.0, 300.0)), [(1, TouchPhase::Started)]);
         assert_eq!(route(finger(1, TouchPhase::Moved, 402.0, 301.0)), [(1, TouchPhase::Moved)]);
@@ -1230,6 +1253,110 @@ mod tests {
         // and a finger on the interface first keeps it
         assert_eq!(route(finger(5, TouchPhase::Started, 40.0, 300.0)), [(5, TouchPhase::Started)]);
         assert_eq!(route(finger(6, TouchPhase::Started, 60.0, 300.0)), [(6, TouchPhase::Started)]);
+    }
+
+    #[test]
+    fn native_interface_touch_route_borrows_original_and_preserves_ordered_full_touch_payloads() {
+        // Same-artifact prior owned routing, independently compared against
+        // the actual new borrowed route on every event and state transition.
+        fn prior(state: &mut InterfaceTouches, event: WindowEvent) -> Vec<WindowEvent> {
+            let WindowEvent::Touch(touch) = event else { return vec![event] };
+            if state.set_aside.contains(&touch.id) {
+                if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    state.set_aside.retain(|id| *id != touch.id);
+                }
+                return Vec::new();
+            }
+            let following = state.pointer.is_some_and(|(p, _)| p.id == touch.id);
+            let mut heard = Vec::new();
+            match touch.phase {
+                TouchPhase::Started => {
+                    let on_canvas = touch.location.x as f32 >= 100.0;
+                    match state.pointer {
+                        None => state.pointer = Some((touch, on_canvas)),
+                        Some((resting, true)) if !on_canvas => {
+                            heard.push(WindowEvent::Touch(Touch { phase: TouchPhase::Cancelled, ..resting }));
+                            state.set_aside.push(resting.id);
+                            state.pointer = Some((touch, false));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                TouchPhase::Moved if following => state.pointer = state.pointer.map(|(_, on)| (touch, on)),
+                TouchPhase::Ended | TouchPhase::Cancelled if following => state.pointer = None,
+                _ => {}
+            }
+            heard.push(WindowEvent::Touch(touch));
+            heard
+        }
+
+        let touch = |id, phase, x, y, force| {
+            WindowEvent::Touch(Touch {
+                device_id: DeviceId::dummy(),
+                phase,
+                location: PhysicalPosition::new(x, y),
+                force,
+                id,
+            })
+        };
+        let calibrated = Some(Force::Calibrated { force: 1.3, max_possible_force: 4.8, altitude_angle: Some(0.63) });
+        let normalized = Some(Force::Normalized(0.75));
+        let events = [
+            WindowEvent::Ime(winit::event::Ime::Commit("彩 original unsplit".repeat(32))),
+            WindowEvent::DroppedFile(std::path::PathBuf::from("source file with spaces.png")),
+            touch(1, TouchPhase::Started, 400.5, 300.75, normalized),
+            touch(1, TouchPhase::Moved, 402.25, 301.125, calibrated),
+            WindowEvent::RedrawRequested,
+            touch(2, TouchPhase::Started, 40.0, 300.0, None),
+            touch(1, TouchPhase::Moved, 404.0, 302.0, normalized),
+            touch(2, TouchPhase::Moved, 50.25, 250.125, calibrated),
+            touch(1, TouchPhase::Ended, 404.0, 302.0, None),
+            touch(2, TouchPhase::Cancelled, 50.25, 250.125, calibrated),
+            // The ended pointer ID may be reused for a genuinely new touch.
+            touch(1, TouchPhase::Started, 400.0, 300.0, calibrated),
+            touch(3, TouchPhase::Started, 500.0, 300.0, normalized),
+            touch(3, TouchPhase::Cancelled, 500.0, 300.0, normalized),
+            touch(1, TouchPhase::Ended, 400.0, 300.0, None),
+            touch(4, TouchPhase::Started, 40.0, 300.0, None),
+            touch(5, TouchPhase::Started, 80.0, 300.0, calibrated),
+            touch(5, TouchPhase::Ended, 81.0, 301.0, None),
+            touch(4, TouchPhase::Ended, 40.0, 300.0, None),
+            WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position: PhysicalPosition::new(401.0, 302.0) },
+        ];
+        let mut old = InterfaceTouches::default();
+        let mut new = InterfaceTouches::default();
+        let mut deliveries = (0, 0, 0);
+        for event in &events {
+            let expected = prior(&mut old, event.clone());
+            let routed = new.route(event, |(x, _)| x < 100.0);
+            let heard: Vec<_> = routed.iter().collect();
+            assert_eq!(heard, expected.iter().collect::<Vec<_>>());
+            assert_eq!(new.pointer, old.pointer);
+            assert_eq!(new.set_aside, old.set_aside);
+            match heard.as_slice() {
+                [] => deliveries.0 += 1,
+                [original] => {
+                    assert!(std::ptr::eq(*original, event), "the original winit allocation and event are borrowed");
+                    deliveries.1 += 1;
+                }
+                [cancelled, original] => {
+                    assert!(std::ptr::eq(*original, event));
+                    let WindowEvent::Touch(touch) = cancelled else {
+                        panic!("synthetic touch cancellation");
+                    };
+                    assert_eq!(touch.phase, TouchPhase::Cancelled);
+                    assert_eq!(touch.id, 1);
+                    assert_eq!(touch.location, PhysicalPosition::new(402.25, 301.125));
+                    assert_eq!(touch.force, calibrated);
+                    assert_eq!(touch.device_id, DeviceId::dummy());
+                    deliveries.2 += 1;
+                }
+                _ => panic!("never more than one synthetic event and its original"),
+            }
+        }
+        assert_eq!(deliveries, (2, events.len() - 3, 1));
+        assert!(new.pointer.is_none() && new.set_aside.is_empty());
+        println!("INTERFACE_ROUTE_BORROWS_EVENT_AND_CANCEL_EXECUTED");
     }
 
     #[test]

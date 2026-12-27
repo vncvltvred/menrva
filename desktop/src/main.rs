@@ -978,9 +978,9 @@ impl ApplicationHandler for App {
         screen.egui.set_clipboard_shortcuts(!canvas_keys);
         // a finger landing on the interface while a hand rests on the canvas takes the pointer over
         let canvas = self.ui.canvas_rect;
-        let heard = self.interface_touches.route(event.clone(), |p| screen.over_interface(p, canvas));
+        let heard = self.interface_touches.route(&event, |p| screen.over_interface(p, canvas));
         let mut response = egui_winit::EventResponse { consumed: false, repaint: false };
-        for each in &heard {
+        for each in heard.iter() {
             let one = screen.egui.on_window_event(&screen.window, each);
             response.consumed |= one.consumed;
             response.repaint |= one.repaint;

@@ -5728,17 +5728,22 @@ mod tests {
             const PEN: u64 = 77;
             crate::pen::pointer_kind(PEN, true);
             let location = PhysicalPosition::new(f64::from(at.x), f64::from(at.y));
-            let touch =
-                Touch { device_id: DeviceId::dummy(), phase, location, force: Some(Force::Normalized(force)), id: PEN };
+            let event = WindowEvent::Touch(Touch {
+                device_id: DeviceId::dummy(),
+                phase,
+                location,
+                force: Some(Force::Normalized(force)),
+                id: PEN,
+            });
             let canvas = self.ui.canvas_rect;
             let ctx = &self.ctx;
-            for heard in self.touches.route(WindowEvent::Touch(touch), |p| crate::screen::on_interface(ctx, p, canvas))
-            {
-                if let WindowEvent::Touch(t) = heard {
-                    self.egui_touch(&t);
+            let heard = self.touches.route(&event, |p| crate::screen::on_interface(ctx, p, canvas));
+            for each in heard.iter() {
+                if let WindowEvent::Touch(t) = each {
+                    self.egui_touch(t);
                 }
             }
-            self.canvas_hears(&WindowEvent::Touch(touch));
+            self.canvas_hears(&event);
         }
 
         /// A touch as egui-winit gives it to egui: as itself, and as the pointer while it is the
