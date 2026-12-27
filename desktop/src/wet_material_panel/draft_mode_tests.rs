@@ -87,6 +87,51 @@ fn pointer(at: Pos2, pressed: bool) -> Vec<Event> {
 }
 
 #[test]
+fn native_start_empty_changes_only_finite_starting_charge_not_pickup_or_deposit() {
+    let session = CanvasSession::new(64, 64);
+    let before = session.info();
+    let layers = session.layers();
+    let edits = session.edits();
+    let mut panel = WetMaterialPanel::default();
+    let curing = CuringPanel::default();
+    let ctx = Context::default();
+    crate::look::install_fonts_now(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400., 2500.));
+    let mut now = 0.;
+    let mut frame = |p: &mut WetMaterialPanel, events: Vec<Event>| {
+        now += 1. / 60.;
+        let mut out = ctx
+            .run_ui(RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+                p.show(ui, &session, &curing, None)
+            });
+        out.textures_delta.clear();
+        out
+    };
+    frame(&mut panel, vec![]);
+    let draft = WetSettings { pickup: 425, deposit: 733, ..chosen() };
+    panel.draft = draft;
+    let out = frame(&mut panel, vec![]);
+    let at = visible(&out, tr("Start empty")).unwrap();
+    assert!(screen.contains(at));
+    frame(&mut panel, pointer(at, true));
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    assert_eq!(panel.draft, WetSettings { stroke_load: 0, ..draft });
+    // Another explicit charge preset still only replaces the same field.
+    let out = frame(&mut panel, vec![]);
+    let at = visible(&out, tr("Light")).unwrap();
+    frame(&mut panel, pointer(at, true));
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    assert_eq!(panel.draft, WetSettings { stroke_load: 100_000, ..draft });
+    assert_eq!(session.wet_material_settings(), None);
+    let after = session.info();
+    assert_eq!((after.revision, after.can_undo, after.can_redo), (before.revision, before.can_undo, before.can_redo));
+    assert_eq!(session.layers(), layers);
+    assert_eq!(session.edits(), edits);
+}
+
+#[test]
 fn native_hidden_chronological_reentry_after_catalogue_and_independent_rgb_curing_controls() {
     let session = CanvasSession::new(64, 64);
     let before = session.info();

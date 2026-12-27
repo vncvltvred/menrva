@@ -241,8 +241,10 @@ impl WetMaterialPanel {
         self.oil_study(ui);
         ui.strong(tr("Finite brush charge"));
         ui.horizontal_wrapped(|ui| {
-            for (name, load) in [("Pickup only", 0), ("Light", 100_000), ("Body", 350_000), ("Impasto", 850_000)] {
-                if ui.button(tr(name)).clicked() {
+            for (name, load) in
+                [(tr("Start empty"), 0), (tr("Light"), 100_000), (tr("Body"), 350_000), (tr("Impasto"), 850_000)]
+            {
+                if ui.button(name).clicked() {
                     self.draft.stroke_load = load;
                 }
             }
@@ -252,7 +254,7 @@ impl WetMaterialPanel {
                 .logarithmic(true)
                 .text(tr("Load (virtual units)")),
         );
-        ui.small(tr("Each stroke introduces only its named finite charge. Pickup and redeposit transfer exact quantities within the stroke; remaining stock is returned on lift. Set zero to move existing mobile paint without adding new pigment."));
+        ui.small(tr("Each stroke introduces only its chosen finite charge. Start empty adds no fresh stock; it does not disable Deposit. A later dab can redeposit mobile paint picked up earlier in the stroke. Remaining stock is returned on lift."));
         control(ui, &mut self.draft.binder_share, tr("Binder share"));
         ui.strong(tr("Transport and contact"));
         ui.checkbox(&mut self.draft.continuous_contact, tr("Continuous bristle contact"));
