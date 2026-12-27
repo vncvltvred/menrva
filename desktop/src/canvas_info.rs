@@ -126,6 +126,8 @@ pub struct CanvasInfo {
         Option<(u32, Result<menrva_engine::mesh::uv_diagnostic::Report, menrva_engine::mesh::uv_diagnostic::Error>)>,
     /// The signature's strokes, x, y of each point across its box (0..1).
     signature: Vec<Vec<f32>>,
+    /// A missing/unreadable signature is not an instruction to overwrite it. Only actual edits commit.
+    signature_dirty: bool,
     /// The time-lapse recorded so far: its frames and what they take on disk (bytes), and its
     /// settings' names (quality, resolution, codec).
     lapse: (u32, u64),
@@ -154,6 +156,7 @@ impl CanvasInfo {
             initial_display_name,
             author: info.author.clone(),
             signature: dir.clone().map(read_signature).unwrap_or_default(),
+            signature_dirty: false,
             dir,
             info,
             photo: None,
@@ -195,10 +198,34 @@ impl CanvasInfo {
                 self.failure = Some(tr("The photo couldn't be kept."));
             }
         }
-        if let Err(e) = write_signature(dir.clone(), self.signature.clone()) {
-            log::warn!("keeping the signature: {e}");
-            self.failure = self.failure.or(Some(tr("The signature couldn't be kept.")));
+        if self.signature_dirty {
+            match write_signature(dir.clone(), self.signature.clone()) {
+                Ok(()) => self.signature_dirty = false,
+                Err(e) => {
+                    log::warn!("keeping the signature: {e}");
+                    self.failure = self.failure.or(Some(tr("The signature couldn't be kept.")));
+                }
+            }
         }
+    }
+
+    fn start_signature_stroke(&mut self, stroke: Vec<f32>) {
+        self.signature.push(stroke);
+        self.signature_dirty = true;
+    }
+
+    fn extend_signature_stroke(&mut self, point: [f32; 2]) -> bool {
+        let Some(stroke) = self.signature.last_mut() else {
+            return false;
+        };
+        stroke.extend(point);
+        self.signature_dirty = true;
+        true
+    }
+
+    fn clear_signature(&mut self) {
+        self.signature.clear();
+        self.signature_dirty = true;
     }
 
     /// Done retains the existing About edits, then asks before changing the
@@ -732,13 +759,13 @@ impl CanvasInfo {
         if let Some(p) = response.interact_pointer_pos() {
             if response.drag_started() {
                 let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
-                self.signature.push(across(from).into_iter().chain(across(p)).collect());
-            } else if response.dragged()
-                && let Some(stroke) = self.signature.last_mut()
-            {
-                stroke.extend(across(p));
+                self.start_signature_stroke(across(from).into_iter().chain(across(p)).collect());
+            } else if response.dragged() {
+                if !self.extend_signature_stroke(across(p)) && response.clicked() {
+                    self.start_signature_stroke(across(p).to_vec());
+                }
             } else if response.clicked() {
-                self.signature.push(across(p).to_vec());
+                self.start_signature_stroke(across(p).to_vec());
             }
         }
         for stroke in &self.signature {
@@ -768,7 +795,7 @@ impl CanvasInfo {
         painter.circle_filled(clear.center(), 11.0, argb(SIGN_CLEAR));
         look.icon(ui, &icons::CROSS, clear.center(), 14.0, argb(CARD));
         if ui.interact(clear, ui.scope_id().with("clear signature"), Sense::click()).clicked() {
-            self.signature.clear();
+            self.clear_signature();
         }
     }
 }
@@ -901,6 +928,79 @@ mod native_profile_proof_tests {
         info.keep(&session);
         assert_eq!(session.name(), "模型: {0}");
         assert_eq!(session.display_name(), "模型: {0}");
+    }
+
+    #[test]
+    fn desktop_author_only_done_preserves_unreadable_or_recovered_signature_bytes() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("menrva-signature-owner-{}", std::process::id()));
+        fs::create_dir(&dir).expect("isolated signature test directory");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.join("about/signature.json");
+        let folder = dir.to_string_lossy().into_owned();
+        let session = CanvasSession::new(8, 8);
+        let open =
+            || CanvasInfo::new(&session, Some(folder.clone()), (0, 0), menrva_core::TimeLapseSettings::default());
+
+        // Opening a previously unsigned document and saving the author must
+        // not create a signature or its containing directory.
+        let mut info = open();
+        info.author = "Author".into();
+        assert!(matches!(info.done(&session), Some(Ended::Done(None))));
+        assert!(!path.exists());
+        assert_eq!(session.artwork_info().author, "Author");
+
+        fs::create_dir(dir.join("about")).unwrap();
+        let unreadable = b"not currently decodable";
+        fs::write(&path, unreadable).unwrap();
+        let mut info = open();
+        assert!(info.signature.is_empty() && !info.signature_dirty);
+        info.author = "Another author".into();
+        info.keep(&session);
+        assert_eq!(fs::read(&path).unwrap(), unreadable);
+
+        // The bytes can become available while a draft is open. Preserve the
+        // exact file (including its original encoding/whitespace).
+        let authored = b"[[0.10, 0.20, 0.30, 0.40]]\n";
+        fs::write(&path, authored).unwrap();
+        info.keep(&session);
+        assert_eq!(fs::read(&path).unwrap(), authored);
+        let mut info = open();
+        assert!(!info.signature.is_empty() && !info.signature_dirty);
+        info.keep(&session);
+        assert_eq!(fs::read(&path).unwrap(), authored);
+
+        // Explicit edits remain writable; neither a no-op Done nor a
+        // cancelled draft is permitted to replace the exact recovered file.
+        info.start_signature_stroke(vec![0.5, 0.6]);
+        assert!(info.extend_signature_stroke([0.7, 0.8]));
+        drop(info);
+        assert_eq!(fs::read(&path).unwrap(), authored);
+        let mut info = open();
+        info.clear_signature();
+        info.keep(&session);
+        assert_eq!(fs::read(&path).unwrap(), b"[]");
+        assert!(!info.signature_dirty);
+        info.start_signature_stroke(vec![0.5, 0.6]);
+        assert!(info.extend_signature_stroke([0.7, 0.8]));
+        let backup = dir.join("about/prior-signature.json");
+        fs::rename(&path, &backup).unwrap();
+        fs::create_dir(&path).unwrap();
+        info.keep(&session);
+        assert!(info.signature_dirty && info.take_failure().is_some());
+        assert_eq!(fs::read(&backup).unwrap(), b"[]");
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&backup, &path).unwrap();
+        info.keep(&session);
+        assert_eq!(read_signature(folder), vec![vec![0.5, 0.6, 0.7, 0.8]]);
+        assert!(!info.signature_dirty);
     }
 
     fn text_at(shape: &Shape, words: &str) -> Option<Pos2> {
