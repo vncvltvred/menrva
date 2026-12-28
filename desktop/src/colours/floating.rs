@@ -308,7 +308,7 @@ impl Colours {
                         pos2(at.x + 6.0, at.y + 48.0),
                         vec2(WIDTH - 12.0, super::munsell_picker::COMPACT_BODY),
                     );
-                    if let Some(rgb) = self.show_munsell_owned(ui, area) {
+                    if let Some(rgb) = self.show_munsell_owned(ui, area, session) {
                         take_rgb(&mut self.hsv, rgb);
                     }
                 }

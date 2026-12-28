@@ -122,6 +122,7 @@ fn atlas(hue: Option<u8>) -> &'static Page {
 
 #[derive(Default)]
 pub(crate) struct MunsellPicker {
+    target_turn: Option<u64>,
     current: Option<u32>,
     closest: Option<(usize, f64)>,
     hue: Option<u8>,
@@ -141,6 +142,27 @@ pub(crate) struct MunsellPicker {
 impl MunsellPicker {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// The existing atlas candidate belongs to its previous paint
+    /// destination, even when both destinations have the same RGB code.
+    /// Return to the atlas and let the next sync re-establish the nearest
+    /// reference. Detached authored study inputs remain available for an
+    /// explicit later study; neither they nor a stale focus commit paint.
+    pub(super) fn follow_target_turn(&mut self, turn: u64) {
+        if self.target_turn == Some(turn) {
+            return;
+        }
+        self.target_turn = Some(turn);
+        self.current = None;
+        self.closest = None;
+        self.candidate = None;
+        self.hue = None;
+        self.family = 0;
+        self.reveal = true;
+        self.study.open = false;
+        self.study.candidate_changed(None);
+        self.solid.open = false;
     }
 
     fn sync(&mut self, rgb: u32) {
@@ -963,6 +985,179 @@ mod tests {
         assert_eq!(session.info().opacity, opacity);
         assert_eq!(colours.palettes.list(), palette);
         eprintln!("NATIVE MUNSELL MASK BRUSH BACKGROUND OWNER STAGES, REAL DOCKED AND FLOATING FOCUS CUSTODY EXECUTED");
+    }
+
+    #[test]
+    fn munsell_native_same_rgb_document_and_profile_target_custody() {
+        use menrva_engine::profile::Profile;
+        let (ctx, mut look, mut drop) =
+            (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
+        crate::look::install_fonts(&ctx);
+        let first = CanvasSession::new(64, 64);
+        let second = CanvasSession::new(64, 64);
+        assert!(first.set_new_profile(Profile::Srgb.name().to_owned()));
+        assert!(second.set_new_profile(Profile::DisplayP3.name().to_owned()));
+        let mut colours = Colours::default();
+        colours.mode = Mode::Munsell;
+        let neutral = menrva_core::munsell::lookup_notation("N 5/").unwrap();
+        let shared = chips()[neutral].rgb;
+        colours.set_rgb(&first, shared);
+        first.set_brush_opacity(0.37);
+        second.set_brush_opacity(0.61);
+        let old_opacity = first.info().opacity;
+        let next_opacity = second.info().opacity;
+        let secondary = colours.secondary;
+        let history_before = colours.history.colours();
+        let palettes = colours.palettes.list();
+        colours.panel_shown(true);
+        let button = Rect::from_min_size(pos2(1000., 10.), vec2(40., 40.));
+        let mut history = true;
+        let mut step = 0;
+        let mut run = |c: &mut Colours, session: &CanvasSession, events: Vec<Event>, floating: bool| -> Rect {
+            let mut shown = Rect::NOTHING;
+            step += 1;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 850.))),
+                time: Some(f64::from(step) / 60.),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                if floating {
+                    shown = c.show_floating(ui.ctx(), &mut look, session, &mut Vec::new()).unwrap();
+                } else {
+                    shown = c.show(ui.ctx(), &mut look, session, &mut drop, button, &mut history, &mut Vec::new());
+                }
+            });
+            output.textures_delta.clear();
+            crate::panel::body(shown)
+        };
+        let alternate = |c: &Colours| {
+            c.munsell
+                .visible
+                .iter()
+                .copied()
+                .find(|(i, r)| *i != neutral && chips()[*i].in_gamut && chips()[*i].rgb != shared && r.is_positive())
+                .expect("actual visible alternate exact swatch")
+        };
+        let enter = |pressed| Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        run(&mut colours, &first, vec![], false);
+        run(&mut colours, &first, vec![], false);
+        let (old, old_cell) = alternate(&colours);
+        run(&mut colours, &first, pointer(old_cell.center(), true), false);
+        run(&mut colours, &first, pointer(old_cell.center(), false), false);
+        let before_scope = colours.munsell.grid_scope.unwrap();
+        assert_eq!(colours.munsell.candidate, Some(old));
+        assert!(ctx.memory(|m| m.has_focus(before_scope.with(old))));
+        assert_eq!(to_hex(colours.rgb()), shared);
+        run(&mut colours, &first, vec![], false);
+        assert_eq!(colours.munsell.candidate, Some(old), "ordinary stable frames preserve the staged exact chip");
+        assert_eq!(colours.munsell.grid_scope, Some(before_scope));
+
+        // Actual profile assignment and the current-color conversion used
+        // by Canvas Information. D65 neutral numbers remain identical.
+        let from = first.profile();
+        assert!(first.change_profile(Profile::DisplayP3.name().to_owned()));
+        let turned = crate::canvas_info::colour_in(shared, &from, &first.profile());
+        assert_eq!(turned, shared);
+        colours.set_rgb(&first, turned);
+        colours.follow_munsell_target(&first);
+        run(&mut colours, &first, vec![enter(true)], false);
+        run(&mut colours, &first, vec![enter(false)], false);
+        let p3_scope = colours.munsell.grid_scope.unwrap();
+        assert_ne!(p3_scope, before_scope);
+        assert_eq!(colours.munsell.current, Some(shared));
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        assert!(!ctx.memory(|m| m.has_focus(p3_scope.with(old))));
+        assert_eq!(to_hex(colours.rgb()), shared, "old focused P3-stage Enter cannot commit");
+        assert_eq!(first.color(), colours.rgb().to_vec());
+
+        // A genuine freshly staged P3 chip remains noncommitting, then
+        // press (but do not release) its existing Use control.
+        let (stage, cell) = alternate(&colours);
+        run(&mut colours, &first, pointer(cell.center(), true), false);
+        run(&mut colours, &first, pointer(cell.center(), false), false);
+        assert_eq!(colours.munsell.candidate, Some(stage));
+        let button = colours.munsell.use_rect.unwrap().center();
+        run(&mut colours, &first, pointer(button, true), false);
+        assert_eq!(to_hex(colours.rgb()), shared);
+
+        // The actual interface reuses Colours and sends its chosen color
+        // to the newly opened artwork. Equal dimensions/profile/RGB do
+        // not carry the candidate or old held widget into that artwork.
+        assert_eq!(first.profile(), second.profile());
+        colours.follow_munsell_target(&second);
+        colours.send(&second);
+        run(&mut colours, &second, pointer(button, false), false);
+        run(&mut colours, &second, vec![], false);
+        let second_scope = colours.munsell.grid_scope.unwrap();
+        assert_ne!(second_scope, p3_scope);
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        assert_eq!(to_hex(colours.rgb()), shared, "old Use release cannot commit to another document");
+        assert_eq!(second.color(), colours.rgb().to_vec());
+        assert_eq!(first.color(), colours.rgb().to_vec());
+
+        // The new owner can still explicitly stage and commit a real
+        // exact chip. The atlas's existing raw sRGB-code semantics and
+        // non-sRGB approximation warning are deliberately unchanged.
+        let (fresh, cell) = alternate(&colours);
+        run(&mut colours, &second, pointer(cell.center(), true), false);
+        run(&mut colours, &second, pointer(cell.center(), false), false);
+        assert_eq!(colours.munsell.candidate, Some(fresh));
+        assert_eq!(to_hex(colours.rgb()), shared);
+        let use_at = colours.munsell.use_rect.unwrap().center();
+        run(&mut colours, &second, pointer(use_at, true), false);
+        run(&mut colours, &second, pointer(use_at, false), false);
+        assert_eq!(to_hex(colours.rgb()), chips()[fresh].rgb);
+        assert_eq!(second.color(), colours.rgb().to_vec());
+        assert_eq!(to_hex(first.color().try_into().unwrap()), shared);
+        run(&mut colours, &second, vec![], false);
+        assert_eq!(colours.munsell.candidate, Some(fresh), "explicit identity survives the same active target");
+
+        colours.set_rgb(&second, shared);
+        colours.floating = Some(pos2(250., 150.));
+        colours.panel_shown(false); // still shown by the floating owner
+        run(&mut colours, &second, vec![], true);
+        run(&mut colours, &second, vec![], true);
+        let (stale, cell) = alternate(&colours);
+        run(&mut colours, &second, pointer(cell.center(), true), true);
+        run(&mut colours, &second, pointer(cell.center(), false), true);
+        let floats = colours.munsell.grid_scope.unwrap();
+        assert_eq!(colours.munsell.candidate, Some(stale));
+        assert!(ctx.memory(|m| m.has_focus(floats.with(stale))));
+        // No explicit UI owner hook here: the floating native draw
+        // itself must follow a changed document encoding.
+        assert!(second.set_new_profile(Profile::Srgb.name().to_owned()));
+        run(&mut colours, &second, vec![enter(true)], true);
+        run(&mut colours, &second, vec![enter(false)], true);
+        assert_ne!(colours.munsell.grid_scope, Some(floats));
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        assert_eq!(to_hex(colours.rgb()), shared);
+        assert_eq!(second.color(), colours.rgb().to_vec());
+        let (study, cell) = alternate(&colours);
+        run(&mut colours, &second, pointer(cell.center(), true), true);
+        run(&mut colours, &second, pointer(cell.center(), false), true);
+        assert_eq!(colours.munsell.candidate, Some(study));
+        colours.munsell.open_study();
+        run(&mut colours, &second, vec![], true);
+        assert!(colours.munsell.study.open);
+        assert!(second.set_new_profile(Profile::SrgbV4Appearance.name().to_owned()));
+        run(&mut colours, &second, vec![], true);
+        assert!(!colours.munsell.study.open);
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        assert_eq!(to_hex(colours.rgb()), shared);
+        assert_eq!(first.info().opacity, old_opacity);
+        assert_eq!(second.info().opacity, next_opacity);
+        assert_eq!(colours.secondary, secondary);
+        assert_eq!(colours.history.colours(), history_before);
+        assert_eq!(colours.palettes.list(), palettes);
+        eprintln!("NATIVE MUNSELL SAME-CODE ARTWORK PROFILE STAGE FOCUS AND HELD RELEASE CUSTODY EXECUTED");
     }
 
     #[test]

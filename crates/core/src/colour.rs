@@ -3,7 +3,7 @@
 //! the colour panel.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use menrva_engine::cms::{CanvasIcc, IccProfile, Space};
 use menrva_engine::document::Document;
@@ -357,7 +357,36 @@ fn capability_sample(doc: &Document, rgb: u32, target: &str) -> Option<ProfileCa
         target: to.capability(),
     })
 }
+/// The native atlas's paint destination. A displayed profile name and an
+/// encoded RGB value do not establish the destination: two documents or
+/// two owned ICC profiles can have the same numbers and name.
+pub struct NativeAtlasTarget {
+    canvas: Weak<CanvasSession>,
+    profile: Profile,
+    icc: Option<CanvasIcc>,
+}
+
+impl PartialEq for NativeAtlasTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.canvas.ptr_eq(&other.canvas)
+            && self.profile == other.profile
+            && match (&self.icc, &other.icc) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0) || a == b,
+                _ => false,
+            }
+    }
+}
+
 impl CanvasSession {
+    /// Native Rust only. Capture the actual document encoding under its
+    /// lock, not the registry's possibly replaced profile of the same name.
+    /// The weak session identity does not hold an artwork open.
+    pub fn native_atlas_target(&self) -> NativeAtlasTarget {
+        let st = self.shared.lock();
+        NativeAtlasTarget { canvas: self.me.clone(), profile: st.doc.profile, icc: st.doc.icc.clone() }
+    }
+
     /// A straight displayed sRGB reference sample in this artwork's
     /// actual paint RGB encoding. Read-only; the picker calls it on
     /// explicit release. A press uses its underlying Display P3 RGB,
@@ -432,6 +461,76 @@ impl CanvasSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_atlas_target_history_profile_assignment_undo_redo() {
+        let s = crate::tests::session(32, 32).expect("native GPU session required for profile history");
+        s.set_color(0.5, 0.5, 0.5);
+        let original = s.native_atlas_target();
+        let color = s.color();
+        assert!(s.change_profile(Profile::DisplayP3.name().to_owned()));
+        let changed = s.native_atlas_target();
+        assert!(changed != original);
+        assert_eq!(s.color(), color);
+        assert!(s.undo().is_some());
+        assert!(s.native_atlas_target() == original);
+        assert_eq!(s.color(), color);
+        assert!(s.redo().is_some());
+        assert!(s.native_atlas_target() == changed);
+        assert_eq!(s.color(), color);
+        eprintln!("NATIVE ATLAS TARGET ACTUAL PROFILE HISTORY EXECUTED");
+    }
+
+    #[test]
+    fn native_atlas_target_distinguishes_document_and_exact_owned_profile() {
+        let a = CanvasSession::new(8, 8);
+        let b = CanvasSession::new(8, 8);
+        for s in [&a, &b] {
+            assert!(s.set_new_profile(Profile::Srgb.name().to_owned()));
+            s.set_color(0.5, 0.5, 0.5);
+        }
+        let target = a.native_atlas_target();
+        assert!(target == a.native_atlas_target());
+        assert!(target != b.native_atlas_target());
+        assert_eq!(a.color(), b.color());
+        assert_eq!(a.profile(), b.profile());
+
+        assert!(a.change_profile(Profile::DisplayP3.name().to_owned()));
+        assert_eq!(a.color(), b.color());
+        assert!(target != a.native_atlas_target());
+
+        // Actual distinct ICC matrix data under one description. Compare
+        // the documents' owned profiles, never the registry or name.
+        let bytes = named("Imported A");
+        let first = Arc::new(IccProfile::parse(&bytes).unwrap());
+        let mut changed = bytes.clone();
+        let count = u32::from_be_bytes(changed[128..132].try_into().unwrap()) as usize;
+        let red = changed[132..132 + count * 12].chunks_exact(12).find(|tag| &tag[..4] == b"rXYZ").unwrap();
+        let offset = u32::from_be_bytes(red[4..8].try_into().unwrap()) as usize + 8;
+        let x = i32::from_be_bytes(changed[offset..offset + 4].try_into().unwrap());
+        changed[offset..offset + 4].copy_from_slice(&(x + 256).to_be_bytes());
+        let second = Arc::new(IccProfile::parse(&changed).unwrap());
+        assert_eq!(first.name, second.name);
+        let srgb = menrva_engine::cms::builtin(Profile::Srgb);
+        assert_ne!(first.convert(&[0.6, 0.3, 0.2], &srgb), second.convert(&[0.6, 0.3, 0.2], &srgb));
+        a.shared.lock().doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(first)));
+        let owned = a.native_atlas_target();
+        // Re-reading identical bytes in a different allocation is still
+        // the same encoding. Replacing the bytes under that name is not.
+        a.shared
+            .lock()
+            .doc
+            .assign_profile(Profile::DisplayP3, Some(CanvasIcc(Arc::new(IccProfile::parse(&bytes).unwrap()))));
+        assert!(owned == a.native_atlas_target());
+        let name = a.profile();
+        a.shared.lock().doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(second)));
+        assert_eq!(a.profile(), name);
+        assert!(owned != a.native_atlas_target());
+        let weak = Arc::downgrade(&a);
+        drop(a);
+        assert!(weak.upgrade().is_none(), "native atlas receipts cannot retain a document");
+        eprintln!("NATIVE ATLAS TARGET SESSION AND EXACT OWNED ICC IDENTITY EXECUTED");
+    }
 
     #[test]
     fn reference_display_rgb_uses_owned_document_encoding_without_mutation() {

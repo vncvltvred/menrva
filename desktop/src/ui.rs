@@ -557,6 +557,7 @@ impl Interface {
         self.background_pick = None;
         self.background_munsell.reset();
         self.background_reference_lab = Default::default();
+        self.colours.follow_munsell_target(session);
         self.text.forget();
         crate::text::prepare_fonts();
         self.transform.on = false;
@@ -1606,6 +1607,7 @@ impl Interface {
                 Some(Ended::Done(Some(profile))) => {
                     let (from, rgb) = (session.profile(), to_hex(self.colours.rgb()));
                     if session.change_profile(profile.clone()) {
+                        self.colours.follow_munsell_target(session);
                         self.colours.set_rgb(session, crate::canvas_info::colour_in(rgb, &from, &profile));
                     }
                     self.canvas_info = None;
@@ -2161,6 +2163,7 @@ impl Interface {
         self.text.end(session, true);
         let could = session.info().can_undo;
         let name = session.undo();
+        self.colours.follow_munsell_target(session);
         if could || name.is_some() {
             self.step_notice(session, true, name);
         }
@@ -2214,6 +2217,7 @@ impl Interface {
         // a text edit redone is edited again
         let text = if editing { None } else { session.text_redo_layer() };
         let name = session.redo();
+        self.colours.follow_munsell_target(session);
         if could {
             self.step_notice(session, false, name);
         }

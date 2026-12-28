@@ -266,6 +266,8 @@ pub struct Colours {
     munsell: munsell_picker::MunsellPicker,
     /// The inactive brush/mask owner follows the other HSV, never the same RGB.
     other_munsell: munsell_picker::MunsellPicker,
+    munsell_target: Option<menrva_core::NativeAtlasTarget>,
+    munsell_target_turn: u64,
     /// The mode shown.
     pub mode: Mode,
     pub harmony: HarmonyKind,
@@ -360,6 +362,8 @@ impl Default for Colours {
             pickers: Pickers::default(),
             munsell: munsell_picker::MunsellPicker::default(),
             other_munsell: munsell_picker::MunsellPicker::default(),
+            munsell_target: None,
+            munsell_target_turn: 0,
             steps: false,
             before_shown: false,
             before: None,
@@ -635,11 +639,25 @@ impl Colours {
         }
     }
 
+    /// All three roles observe one actual artwork/profile generation.
+    /// Inactive roles are invalidated only when next drawn (including a
+    /// separately swapped background); the other HSV and palettes stay put.
+    pub(crate) fn follow_munsell_target(&mut self, session: &CanvasSession) {
+        let target = session.native_atlas_target();
+        if self.munsell_target.as_ref() != Some(&target) {
+            self.munsell_target = Some(target);
+            self.munsell_target_turn = self.munsell_target_turn.wrapping_add(1);
+        }
+    }
+
     /// The real docked and floating atlas use separate widget IDs for
     /// brush, mask and Layers background, as well as separate staged
     /// state. Equal RGB must not transfer keyboard focus, scroll or
     /// other native widget memory to the different color owner.
-    fn show_munsell_owned(&mut self, ui: &mut Ui, area: Rect) -> Option<u32> {
+    fn show_munsell_owned(&mut self, ui: &mut Ui, area: Rect, session: &CanvasSession) -> Option<u32> {
+        self.follow_munsell_target(session);
+        let turn = self.munsell_target_turn;
+        self.munsell.follow_target_turn(turn);
         let owner = if self.background {
             2u8
         } else if self.on_mask {
@@ -649,7 +667,7 @@ impl Colours {
         };
         let current = to_hex(self.rgb());
         let clip = ui.clip_rect();
-        let mut owned = ui.new_child(UiBuilder::new().id_salt(("munsell owner", owner)).max_rect(area)); // i18n: literal — stable widget identity.
+        let mut owned = ui.new_child(UiBuilder::new().id_salt(("munsell owner", owner, turn)).max_rect(area)); // i18n: literal — stable widget identity.
         owned.set_clip_rect(clip);
         self.munsell.show(&mut owned, area, current, self.palettes.as_ref())
     }
@@ -918,7 +936,7 @@ impl Colours {
                         pos2(body.left() + 8.0, top + 2.0),
                         vec2(body.width() - 16.0, picker_height - 4.0),
                     );
-                    if let Some(rgb) = self.show_munsell_owned(ui, area) {
+                    if let Some(rgb) = self.show_munsell_owned(ui, area, session) {
                         self.set_rgb(session, rgb);
                     }
                 }
