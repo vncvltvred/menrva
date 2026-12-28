@@ -6,6 +6,7 @@
 use std::sync::OnceLock;
 pub mod estimate;
 pub mod measurement;
+pub mod memory_colour;
 pub mod path;
 pub mod range;
 pub mod shadow;

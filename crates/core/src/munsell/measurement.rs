@@ -373,7 +373,7 @@ fn inverse_axis(
     }
     Ok(value)
 }
-fn lab_xyz(lab: Triple, white: Triple) -> Result<Triple, Error> {
+pub(super) fn lab_xyz(lab: Triple, white: Triple) -> Result<Triple, Error> {
     let [l, a, b] = lab;
     if l == 0.0 {
         // In the existing passive object-color domain, black at Y=0
