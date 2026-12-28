@@ -97,7 +97,13 @@ fn short_hash(h: Fingerprint) -> String {
 fn gray_image(mask: &[u8]) -> ColorImage {
     ColorImage::new([tooth::SIDE, tooth::SIDE], mask.iter().copied().map(Color32::from_gray).collect())
 }
+#[cfg(test)]
+std::thread_local! {
+    static PLATE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn plate_image(plate: Plate, r: &Response, paint: u32, ground: u32) -> Result<ColorImage, Error> {
+    #[cfg(test)]
+    PLATE_BUILDS.with(|n| n.set(n.get() + 1));
     if plate == Plate::Surface {
         let rgba = tooth::swatch_rgba(&r.surface, paint, ground)?;
         Ok(ColorImage::from_rgba_unmultiplied([tooth::SIDE, tooth::SIDE], &rgba))
@@ -156,9 +162,22 @@ struct ResponseKey {
     stamp: Fingerprint,
     settings: Settings,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlateKey {
+    response: ResponseKey,
+    plate: Plate,
+    rgb: Option<[u32; 2]>,
+}
 impl Key {
     fn response(self, pressure: u8) -> ResponseKey {
         ResponseKey { maps: self.maps, stamp: self.stamp, settings: Settings { pressure, ..self.settings } }
+    }
+    fn plate_key(self, pressure: u8, plate: Plate) -> PlateKey {
+        PlateKey {
+            response: self.response(pressure),
+            plate,
+            rgb: (plate == Plate::Surface).then_some([self.paint, self.ground]),
+        }
     }
 }
 #[cfg(test)]
@@ -196,6 +215,7 @@ struct Hits {
     pressure_zero: Option<Rect>,
     warm_backing: Option<Rect>,
     absorbed: Option<Rect>,
+    surface_plate: Option<Rect>,
     map_hash: [Option<egui::Id>; 3],
 }
 
@@ -288,13 +308,28 @@ impl PaperToothStudio {
         };
         let next_a = a.as_ref().or_else(|| old.map(|r| &r.a)).ok_or(Error::Controls)?;
         let next_b = b.as_ref().or_else(|| old.map(|r| &r.b)).ok_or(Error::Controls)?;
-        // Prepare both plates before touching either installed texture or
-        // numerical owner. Refusal cannot install half the new comparison.
-        let ia = plate_image(self.plate, next_a, key.paint, key.ground)?;
-        let ib = plate_image(self.plate, next_b, key.paint, key.ground)?;
+        // Each installed texture has its own response identity, plate and
+        // only the RGB inputs that its plate actually uses. Prepare all
+        // changed images before touching either installed owner.
+        let plate_a = key.plate_key(key.settings.pressure, self.plate);
+        let plate_b = key.plate_key(key.pressure_b, self.plate);
+        let ia = if old.is_none_or(|r| r.key.plate_key(r.key.settings.pressure, r.plate) != plate_a) {
+            Some(plate_image(self.plate, next_a, key.paint, key.ground)?)
+        } else {
+            None
+        };
+        let ib = if old.is_none_or(|r| r.key.plate_key(r.key.pressure_b, r.plate) != plate_b) {
+            Some(plate_image(self.plate, next_b, key.paint, key.ground)?)
+        } else {
+            None
+        };
         if let Some(r) = self.ready.as_mut() {
-            r.left.set(ia, TextureOptions::NEAREST);
-            r.right.set(ib, TextureOptions::NEAREST);
+            if let Some(ia) = ia {
+                r.left.set(ia, TextureOptions::NEAREST);
+            }
+            if let Some(ib) = ib {
+                r.right.set(ib, TextureOptions::NEAREST);
+            }
             if let Some(a) = a {
                 r.a = a;
             }
@@ -304,7 +339,7 @@ impl PaperToothStudio {
             r.key = key;
             r.plate = self.plate;
         } else {
-            let (Some(a), Some(b)) = (a, b) else {
+            let (Some(a), Some(b), Some(ia), Some(ib)) = (a, b, ia, ib) else {
                 return Err(Error::Controls);
             };
             let left = ctx.load_texture("paper tooth pressure A", ia, TextureOptions::NEAREST);
@@ -622,8 +657,10 @@ impl PaperToothStudio {
             for plane in Plate::ALL {
                 let r = ui.selectable_label(self.plate == plane, plane.name());
                 #[cfg(test)]
-                if plane == Plate::Absorbed {
-                    self.hits.absorbed = Some(r.rect);
+                match plane {
+                    Plate::Absorbed => self.hits.absorbed = Some(r.rect),
+                    Plate::Surface => self.hits.surface_plate = Some(r.rect),
+                    _ => {}
                 }
                 if r.clicked() {
                     self.plate = plane;
@@ -720,6 +757,98 @@ mod tests {
         Ok(())
     }
 
+    fn former_texture_refresh(panel: &mut PaperToothStudio, ctx: &egui::Context) -> Result<(), Error> {
+        let key = Key {
+            maps: Field::ALL.map(|f| panel.maps.get(f).fingerprint()),
+            stamp: panel.stamp.fingerprint(),
+            paint: panel.stamp.paint_rgb(),
+            ground: panel.ground,
+            settings: panel.settings,
+            pressure_b: panel.pressure_b,
+        };
+        let old = panel.ready.as_ref();
+        if old.is_some_and(|r| r.key == key && r.plate == panel.plate) {
+            return Ok(());
+        }
+        // The admitted numerical response does not consume the paint or
+        // backing RGB, the displayed plate or any source metadata.
+        let response_a = key.response(key.settings.pressure);
+        let response_b = key.response(key.pressure_b);
+        let a = if old.is_none_or(|r| r.key.response(r.key.settings.pressure) != response_a) {
+            Some(study_response(&panel.maps, &panel.stamp, response_a.settings)?)
+        } else {
+            None
+        };
+        let b = if old.is_none_or(|r| r.key.response(r.key.pressure_b) != response_b) {
+            Some(study_response(&panel.maps, &panel.stamp, response_b.settings)?)
+        } else {
+            None
+        };
+        let next_a = a.as_ref().or_else(|| old.map(|r| &r.a)).ok_or(Error::Controls)?;
+        let next_b = b.as_ref().or_else(|| old.map(|r| &r.b)).ok_or(Error::Controls)?;
+        // Prepare both plates before touching either installed texture or
+        // numerical owner. Refusal cannot install half the new comparison.
+        let ia = plate_image(panel.plate, next_a, key.paint, key.ground)?;
+        let ib = plate_image(panel.plate, next_b, key.paint, key.ground)?;
+        if let Some(r) = panel.ready.as_mut() {
+            r.left.set(ia, TextureOptions::NEAREST);
+            r.right.set(ib, TextureOptions::NEAREST);
+            if let Some(a) = a {
+                r.a = a;
+            }
+            if let Some(b) = b {
+                r.b = b;
+            }
+            r.key = key;
+            r.plate = panel.plate;
+        } else {
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(Error::Controls);
+            };
+            let left = ctx.load_texture("paper tooth pressure A", ia, TextureOptions::NEAREST);
+            let right = ctx.load_texture("paper tooth pressure B", ib, TextureOptions::NEAREST);
+            panel.ready = Some(Ready { key, plate: panel.plate, a, b, left, right });
+        }
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct PlateEvidence {
+        latest: [[Option<std::sync::Arc<ColorImage>>; 2]; 2],
+    }
+    impl PlateEvidence {
+        // Compare real installed texture contents, not the frequency of
+        // uploads. Reconstruct retained images independently from each
+        // context's actual native TextureDelta and maintain exact owners.
+        fn observe(&mut self, mut outputs: [&mut egui::FullOutput; 2], ready: &Ready) -> [[bool; 2]; 2] {
+            let mut uploads = [[false; 2]; 2];
+            let ids = texture_ids(ready);
+            let responses = [&ready.a, &ready.b];
+            for (i, (id, r)) in ids.into_iter().zip(responses).enumerate() {
+                let expected = plate_image(ready.plate, r, ready.key.paint, ready.key.ground).unwrap();
+                for (ctx, out) in outputs.iter_mut().enumerate() {
+                    assert!(!out.textures_delta.free.contains(&id));
+                    if let Some(delta) = out.textures_delta.set.remove(&id) {
+                        assert_eq!(delta.len(), 1);
+                        assert!(delta[0].is_whole());
+                        assert_eq!(delta[0].options, TextureOptions::NEAREST);
+                        let egui::ImageData::Color(image) = &delta[0].image;
+                        self.latest[ctx][i] = Some(std::sync::Arc::clone(image));
+                        uploads[ctx][i] = true;
+                    }
+                    assert_eq!(self.latest[ctx][i].as_deref(), Some(&expected));
+                }
+            }
+            uploads
+        }
+    }
+    fn plate_builds() -> usize {
+        PLATE_BUILDS.with(std::cell::Cell::get)
+    }
+    fn reset_plate_builds() {
+        PLATE_BUILDS.with(|n| n.set(0));
+    }
+
     fn response_work() -> [usize; 2] {
         RESPONSE_WORK.with(std::cell::Cell::get)
     }
@@ -744,16 +873,20 @@ mod tests {
         let contexts = [Context::default(), Context::default()];
         for ctx in &contexts {
             crate::look::install_fonts_now(ctx);
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
         }
         let mut panels = [PaperToothStudio::default(), PaperToothStudio::default()];
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200., 1800.));
         let time = std::cell::Cell::new(0.);
+        let retained = std::cell::RefCell::new(PlateEvidence::default());
+        let last_uploads = std::cell::Cell::new([[false; 2]; 2]);
         let draw = |panel: &mut PaperToothStudio, former: bool, events: Vec<Event>| {
             if former {
                 time.set(time.get() + 1. / 60.);
             }
             let ctx = &contexts[usize::from(!former)];
             reset_response_work();
+            reset_plate_builds();
             let out = ctx.run_ui(
                 RawInput { screen_rect: Some(screen), time: Some(time.get()), events, ..Default::default() },
                 |ui| {
@@ -764,28 +897,22 @@ mod tests {
                     }
                 },
             );
-            (out, response_work())
+            (out, response_work(), plate_builds())
         };
         let pair = |panels: &mut [PaperToothStudio; 2], events: Vec<Event>| {
-            let (old, old_work) = draw(&mut panels[0], true, events.clone());
-            let (current, current_work) = draw(&mut panels[1], false, events);
+            let (mut old, old_work, old_builds) = draw(&mut panels[0], true, events.clone());
+            let (mut current, current_work, current_builds) = draw(&mut panels[1], false, events);
             assert_eq!(old.shapes, current.shapes);
-            assert_eq!(old.textures_delta, current.textures_delta);
             let [a, b] = panels.each_ref().map(|p| p.ready.as_ref().unwrap());
             assert!(a.key == b.key);
             assert_eq!(a.plate, b.plate);
             assert_eq!(a.a, b.a);
             assert_eq!(a.b, b.b);
             assert_eq!(texture_ids(a), texture_ids(b));
-            for (i, id) in texture_ids(b).into_iter().enumerate() {
-                if let Some(delta) = current.textures_delta.set.get(&id) {
-                    assert_eq!(delta.len(), 1);
-                    assert_eq!(delta[0].options, TextureOptions::NEAREST);
-                    let egui::ImageData::Color(image) = &delta[0].image;
-                    let r = [&b.a, &b.b][i];
-                    assert_eq!(image.as_ref(), &plate_image(b.plate, r, b.key.paint, b.key.ground).unwrap());
-                }
-            }
+            let uploads = retained.borrow_mut().observe([&mut old, &mut current], b);
+            last_uploads.set(uploads);
+            assert_eq!(old.textures_delta, current.textures_delta);
+            assert_eq!([old_builds, current_builds], uploads.map(|s| s.into_iter().filter(|v| *v).count()));
             (old_work, current_work)
         };
         assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], [2, 2 * tooth::CELLS]));
@@ -794,6 +921,7 @@ mod tests {
         let b_ptr = response_pointers(panels[1].ready.as_ref().unwrap())[1];
         let mut visits = [0, 0];
         let mut calls = [0, 0];
+        let mut uploads = [0, 0];
         // 120 consecutive actual draft changes; 101 distinct admissible
         // pressure codes, so the cycle also exercises returning to a prior
         // code without accidentally retaining stale historical owners.
@@ -804,6 +932,10 @@ mod tests {
             }
             let (old, now) = pair(&mut panels, vec![]);
             assert_eq!((old, now), ([2, 2 * tooth::CELLS], [1, tooth::CELLS]));
+            assert_eq!(last_uploads.get(), [[true, true], [true, false]]);
+            for (i, sides) in last_uploads.get().into_iter().enumerate() {
+                uploads[i] += sides.into_iter().filter(|v| *v).count();
+            }
             assert_eq!(texture_ids(panels[1].ready.as_ref().unwrap()), ids);
             assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap())[1], b_ptr);
             calls[0] += old[0];
@@ -813,6 +945,8 @@ mod tests {
         }
         assert_eq!(calls, [240, 120]);
         assert_eq!(visits, [3_932_160, 1_966_080]);
+        assert_eq!(uploads, [240, 120]);
+        assert_eq!(uploads.map(|n| n * tooth::CELLS * 4), [15_728_640, 7_864_320]);
 
         // Actual native A=0 control: the same real response owner follows
         // the release; B's allocation and all values remain untouched.
@@ -901,6 +1035,243 @@ mod tests {
         eprintln!(
             "NATIVE PAPER TOOTH 120 A-ONLY CHANGES EXACT PAIRED PLANES, TOTALS, TEXTURE DELTAS AND RESPONSE OWNERS EXECUTED"
         );
+    }
+
+    #[test]
+    fn native_paper_tooth_plate_upload_owners_keep_exact_retained_images_and_latest_surface_rgb() {
+        let session = CanvasSession::new(64, 64);
+        let before = session.info();
+        let layers = session.layers();
+        let color = session.color();
+        let brush = session.current_brush();
+        let background = session.background();
+        let contexts = [Context::default(), Context::default()];
+        for ctx in &contexts {
+            crate::look::install_fonts_now(ctx);
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        }
+        let mut panels = [PaperToothStudio::default(), PaperToothStudio::default()];
+        let time = std::cell::Cell::new(0.);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200., 1900.));
+        let retained = std::cell::RefCell::new(PlateEvidence::default());
+        let pair = |panels: &mut [PaperToothStudio; 2], events: Vec<Event>| {
+            time.set(time.get() + 1. / 60.);
+            let output: [(egui::FullOutput, [usize; 2], usize); 2] = std::array::from_fn(|i| {
+                reset_response_work();
+                reset_plate_builds();
+                let out = contexts[i].run_ui(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time.get()),
+                        events: events.clone(),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if i == 0 {
+                            panels[i].show_with_refresh(ui, &session, former_texture_refresh);
+                        } else {
+                            panels[i].show(ui, &session);
+                        }
+                    },
+                );
+                (out, response_work(), plate_builds())
+            });
+            let [(mut old, old_response, old_builds), (mut now, new_response, new_builds)] = output;
+            assert_eq!(old.shapes, now.shapes);
+            assert_eq!(old_response, new_response);
+            let [a, b] = panels.each_ref().map(|p| p.ready.as_ref().unwrap());
+            assert!(a.key == b.key);
+            assert_eq!((a.plate, &a.a, &a.b), (b.plate, &b.a, &b.b));
+            assert_eq!(texture_ids(a), texture_ids(b));
+            let uploads = retained.borrow_mut().observe([&mut old, &mut now], b);
+            assert_eq!(old.textures_delta, now.textures_delta);
+            assert_eq!([old_builds, new_builds], uploads.map(|s| s.into_iter().filter(|v| *v).count()));
+            (new_response, uploads)
+        };
+        let click = |panels: &mut [PaperToothStudio; 2], at: Pos2| {
+            pair(panels, vec![Event::PointerMoved(at)]);
+            pair(panels, pointer(at, true));
+            pair(panels, pointer(at, false))
+        };
+        let both = [[true, true]; 2];
+        let none = [[false, false]; 2];
+        let color_only_gray = [[true, true], [false, false]];
+        assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], both));
+        assert_eq!(pair(&mut panels, vec![]), ([0, 0], none));
+        let ids = texture_ids(panels[1].ready.as_ref().unwrap());
+        let initial = response_pointers(panels[1].ready.as_ref().unwrap());
+        // 40/80 -> 80/80 -> 80/40: equal effective pressure still
+        // represents two independently owned numerical responses.
+        for p in &mut panels {
+            p.settings.pressure = 80;
+        }
+        assert_eq!(pair(&mut panels, vec![]), ([1, tooth::CELLS], [[true, true], [true, false]]));
+        let r = panels[1].ready.as_ref().unwrap();
+        assert_eq!(r.a, r.b);
+        assert_eq!(response_pointers(r)[1], initial[1]);
+        let left = response_pointers(r)[0];
+        for p in &mut panels {
+            p.pressure_b = 40;
+        }
+        assert_eq!(pair(&mut panels, vec![]), ([1, tooth::CELLS], [[true, true], [false, true]]));
+        assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap())[0], left);
+
+        // Actual native plate and backing controls, then record an actual
+        // same-mask stamp with a changed RGB source on that grayscale plate.
+        let at = panels[1].hits.absorbed.unwrap().center();
+        assert_eq!(click(&mut panels, at), ([0, 0], both));
+        assert_eq!(panels[1].plate, Plate::Absorbed);
+        let old_images = retained.borrow().latest[1].clone();
+        let owners = response_pointers(panels[1].ready.as_ref().unwrap());
+        let at = panels[1].hits.warm_backing.unwrap().center();
+        assert_eq!(click(&mut panels, at), ([0, 0], color_only_gray));
+        assert_eq!(panels[1].ready.as_ref().unwrap().key.ground, 0xf4ecd8);
+        assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap()), owners);
+        for i in 0..2 {
+            assert!(std::sync::Arc::ptr_eq(
+                retained.borrow().latest[1][i].as_ref().unwrap(),
+                old_images[i].as_ref().unwrap()
+            ));
+        }
+        pair(&mut panels, vec![Event::PointerGone]);
+        let captured = CanvasSession::new(64, 64);
+        captured.set_color(0.2, 0.4, 0.6);
+        let old_stamp = panels[1].stamp.fingerprint();
+        for p in &mut panels {
+            p.capture_brush(&captured).unwrap();
+        }
+        assert_ne!(panels[1].stamp.fingerprint(), old_stamp);
+        assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], both));
+        let owners = response_pointers(panels[1].ready.as_ref().unwrap());
+        let stamp = panels[1].stamp.clone();
+        captured.set_color(0.8, 0.15, 0.25);
+        for p in &mut panels {
+            p.capture_brush(&captured).unwrap();
+            assert_eq!(p.stamp.mask(), stamp.mask());
+            assert_eq!(p.stamp.fingerprint(), stamp.fingerprint());
+            assert_ne!(p.stamp.paint_rgb(), stamp.paint_rgb());
+        }
+        assert_eq!(pair(&mut panels, vec![]), ([0, 0], color_only_gray));
+        assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap()), owners);
+        // Same receipt-only change does not even generate an old image.
+        assert!(captured.rename_brush_by_id(captured.current_brush().id, "plate source name only".into()));
+        for p in &mut panels {
+            p.capture_brush(&captured).unwrap();
+        }
+        assert_eq!(pair(&mut panels, vec![]), ([0, 0], none));
+        for (plate, ground) in [(Plate::Contact, 0x182136), (Plate::Delivery, 0xcabc23), (Plate::Absorbed, 0x182136)] {
+            for p in &mut panels {
+                p.plate = plate;
+            }
+            assert_eq!(pair(&mut panels, vec![]), ([0, 0], both));
+            for p in &mut panels {
+                p.ground = ground;
+            }
+            assert_eq!(pair(&mut panels, vec![]), ([0, 0], color_only_gray));
+            assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap()), owners);
+        }
+        // Returning to Surface must use the latest paint and backing from
+        // the READY key despite the intentionally skipped grayscale uploads.
+        let at = panels[1].hits.surface_plate.unwrap().center();
+        assert_eq!(click(&mut panels, at), ([0, 0], both));
+        let r = panels[1].ready.as_ref().unwrap();
+        assert_eq!(r.plate, Plate::Surface);
+        assert_eq!(r.key.ground, 0x182136);
+        assert_eq!(r.key.paint, panels[1].stamp.paint_rgb());
+        for (i, response) in [&r.a, &r.b].into_iter().enumerate() {
+            let expected = ColorImage::from_rgba_unmultiplied(
+                [tooth::SIDE, tooth::SIDE],
+                &tooth::swatch_rgba(&response.surface, r.key.paint, r.key.ground).unwrap(),
+            );
+            assert_eq!(retained.borrow().latest[1][i].as_deref(), Some(&expected));
+        }
+        assert_eq!(response_pointers(r), owners);
+        assert_eq!(texture_ids(r), ids);
+        let after = session.info();
+        assert_eq!(
+            (after.revision, after.can_undo, after.can_redo, after.opacity),
+            (before.revision, before.can_undo, before.can_redo, before.opacity)
+        );
+        assert_eq!(session.layers(), layers);
+        assert_eq!(session.color(), color);
+        assert_eq!(session.current_brush(), brush);
+        assert_eq!(session.background(), background);
+        eprintln!(
+            "NATIVE PAPER TOOTH EXACT INDEPENDENT TEXTURE UPLOAD OWNERS, GRAYSCALE RGB EXCLUSION AND LATEST SURFACE EXECUTED"
+        );
+    }
+
+    #[test]
+    fn native_paper_tooth_second_changed_plate_refusal_preserves_installed_pair_before_retry() {
+        let ctx = Context::default();
+        let mut p = PaperToothStudio::default();
+        p.refresh(&ctx).unwrap();
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        // Inject an invalid private payload solely to exercise the genuine
+        // second fallible Surface image conversion after a successful first
+        // candidate. Actual admitted core responses always have CELLS bytes.
+        let r = p.ready.as_mut().unwrap();
+        let ids = texture_ids(r);
+        let key = r.key;
+        let a = r.a.clone();
+        let last = r.b.surface.pop().unwrap();
+        let broken = r.b.clone();
+        let pointers = response_pointers(r);
+        p.ground = 0x182136;
+        reset_plate_builds();
+        reset_response_work();
+        assert!(matches!(p.refresh(&ctx), Err(Error::Dimensions)));
+        assert_eq!(plate_builds(), 2);
+        assert_eq!(response_work(), [0, 0]);
+        let r = p.ready.as_ref().unwrap();
+        assert!(r.key == key);
+        assert_eq!(r.plate, Plate::Surface);
+        assert_eq!(texture_ids(r), ids);
+        assert_eq!(response_pointers(r), pointers);
+        assert_eq!((&r.a, &r.b), (&a, &broken));
+        let mut out = ctx.run_ui(RawInput::default(), |_| {});
+        assert!(ids.into_iter().all(|id| !out.textures_delta.set.contains_key(&id)));
+        out.textures_delta.clear();
+        p.ready.as_mut().unwrap().b.surface.push(last);
+        reset_plate_builds();
+        p.refresh(&ctx).unwrap();
+        assert_eq!(plate_builds(), 2);
+        assert_eq!(response_work(), [0, 0]);
+        let r = p.ready.as_ref().unwrap();
+        assert_eq!(r.key.ground, 0x182136);
+        assert_eq!(texture_ids(r), ids);
+        let mut out = ctx.run_ui(RawInput::default(), |_| {});
+        for (i, id) in ids.into_iter().enumerate() {
+            let delta = &out.textures_delta.set[&id];
+            assert_eq!(delta.len(), 1);
+            let egui::ImageData::Color(image) = &delta[0].image;
+            assert_eq!(
+                image.as_ref(),
+                &plate_image(Plate::Surface, [&r.a, &r.b][i], r.key.paint, r.key.ground).unwrap()
+            );
+        }
+
+        out.textures_delta.clear();
+
+        // A grayscale RGB-only change keeps its prior admitted texture,
+        // including legacy acceptance of out-of-range RGB on grayscale.
+        p.plate = Plate::Contact;
+        p.refresh(&ctx).unwrap();
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        p.ground = 0x1000000;
+        reset_plate_builds();
+        p.refresh(&ctx).unwrap();
+        assert_eq!(plate_builds(), 0);
+        assert_eq!(p.ready.as_ref().unwrap().key.ground, 0x1000000);
+        p.plate = Plate::Surface;
+        assert!(matches!(p.refresh(&ctx), Err(Error::Controls)));
+        let r = p.ready.as_ref().unwrap();
+        assert_eq!(r.plate, Plate::Contact);
+        assert_eq!(r.key.ground, 0x1000000);
+        assert_eq!(texture_ids(r), ids);
+        let mut out = ctx.run_ui(RawInput::default(), |_| {});
+        assert!(ids.into_iter().all(|id| !out.textures_delta.set.contains_key(&id)));
+        out.textures_delta.clear();
     }
 
     #[test]
