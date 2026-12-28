@@ -299,6 +299,9 @@ pub struct FinderRow {
     pub height: u32,
     pub modified_ms: i64,
     pub turns: u32,
+    // The legacy stored-dimension search retains its raw projection, but a
+    // print threshold must never admit dimensions truncated from malformed metadata.
+    print_dimensions_known: bool,
     searchable: String,
     // Byte boundary of the already NFC/lowercase/NFC visible title, before any
     // appended raw-name alias. Both fields are owned by this immutable row.
@@ -311,8 +314,45 @@ impl FinderRow {
         self.identity.stack.as_ref().map(|stack| stack.title.as_str())
     }
 
+    /// Display axes after the saved quarter-turns (not an arbitrary rotate-to-fit).
+    pub fn saved_dimensions(&self) -> (u32, u32) {
+        if self.turns % 2 == 0 { (self.width, self.height) } else { (self.height, self.width) }
+    }
+
     fn sort_title(&self) -> &str {
         &self.searchable[..self.sort_title_end]
+    }
+}
+
+/// Minimum source-pixel dimensions for a requested physical size and image
+/// pixel density. No resampling, cropping, or print-quality prediction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinderPrintSize {
+    pixels: (u32, u32),
+}
+
+impl FinderPrintSize {
+    /// Physical dimensions in hundredths of a millimetre, whole pixels per
+    /// inch. An inch is exactly 2540 hundredths of a mm. Round upwards so
+    /// even one insufficient source pixel fails the threshold.
+    pub fn from_hundredths_mm(width: u32, height: u32, ppi: u32) -> Option<Self> {
+        let minimum = |length: u32| {
+            if length == 0 || ppi == 0 {
+                return None;
+            }
+            let numerator = u64::from(length).checked_mul(u64::from(ppi))?;
+            u32::try_from(numerator.div_ceil(2540)).ok()
+        };
+        Some(Self { pixels: (minimum(width)?, minimum(height)?) })
+    }
+
+    pub fn minimum_pixels(self) -> (u32, u32) {
+        self.pixels
+    }
+
+    fn matches(self, row: &FinderRow) -> bool {
+        let (width, height) = row.saved_dimensions();
+        row.print_dimensions_known && width >= self.pixels.0 && height >= self.pixels.1
     }
 }
 
@@ -472,6 +512,9 @@ impl<F: Fn() -> bool> Scan<'_, F> {
             height: header.document.height.unwrap_or(0) as u32,
             modified_ms,
             turns: (header.turns.unwrap_or(0) % 4) as u32,
+            print_dimensions_known: [header.document.width, header.document.height]
+                .into_iter()
+                .all(|n| n.is_some_and(|n| (1..=u64::from(u32::MAX)).contains(&n))),
             searchable,
             sort_title_end,
             identity: RowIdentity { directory: component.to_owned(), id, manifest, stack },
@@ -665,6 +708,19 @@ impl FinderIndex {
         sort: FinderSort,
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<usize>, FinderError> {
+        self.query_filtered_cancellable(text, dimensions, None, sort, cancelled)
+    }
+
+    /// Optional minimum print size is conjunctive with the unchanged, exact
+    /// raw pixel-dimension search. Both use this same immutable/cancellable scan.
+    pub fn query_filtered_cancellable(
+        &self,
+        text: &str,
+        dimensions: Option<(u32, u32)>,
+        minimum_print: Option<FinderPrintSize>,
+        sort: FinderSort,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<usize>, FinderError> {
         if text.len() > MAX_QUERY {
             return Err(FinderError::QueryTooLong);
         }
@@ -702,6 +758,7 @@ impl FinderIndex {
             });
             let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
             if dimensions.is_none_or(|d| d == (row.width, row.height))
+                && minimum_print.is_none_or(|minimum| minimum.matches(row))
                 && words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word))
             {
                 matches.push(index);
@@ -1313,6 +1370,78 @@ mod tests {
     }
 
     #[test]
+    fn native_finder_minimum_print_size_exact_ceil_saved_orientation_and_threshold() {
+        let p = FinderPrintSize::from_hundredths_mm(21_000, 29_700, 300).unwrap();
+        assert_eq!(p.minimum_pixels(), (2481, 3508));
+        assert_eq!(FinderPrintSize::from_hundredths_mm(2540, 2541, 1).unwrap().minimum_pixels(), (1, 2));
+        assert_eq!(FinderPrintSize::from_hundredths_mm(1, 1, 1).unwrap().minimum_pixels(), (1, 1));
+        assert_eq!(
+            FinderPrintSize::from_hundredths_mm(u32::MAX, u32::MAX, 2540).unwrap().minimum_pixels(),
+            (u32::MAX, u32::MAX)
+        );
+        for (w, h, ppi) in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (u32::MAX, 1, 2541), (u32::MAX, u32::MAX, u32::MAX)] {
+            assert!(FinderPrintSize::from_hundredths_mm(w, h, ppi).is_none());
+        }
+
+        let f = Fixture::new();
+        for (title, width, height, turns) in [
+            ("Exact", 2481_u64, 3508_u64, 0),
+            ("Even", 2481, 3508, 2),
+            ("Odd", 3508, 2481, 1),
+            ("Odd again", 3508, 2481, 7),
+            ("Larger", 2482, 3509, 0),
+            ("Width short", 2480, 3508, 0),
+            ("Height short", 2481, 3507, 0),
+            ("Rotated short", 3507, 2481, 3),
+            ("Wrong orientation", 3508, 2481, 0),
+            ("Wrong turn", 2481, 3508, 3),
+            ("Malformed wrap", 2481 + (1_u64 << 32), 3508, 0),
+            ("Unknown height", 2481, 0, 0),
+        ] {
+            f.write(
+                &format!("{title}/{ARTWORK_FILE}"),
+                &serde_json::to_vec(&serde_json::json!({"name":title, "turns":turns,
+                    "document":{"width":width,"height":height}}))
+                .unwrap(),
+            );
+        }
+        let before = tree(&f.0);
+        let index = f.capture();
+        assert_eq!(index.rows().len(), 12);
+        let matching = |text, exact, minimum, sort| {
+            index.query_filtered_cancellable(text, exact, minimum, sort, || false).unwrap()
+        };
+        let titles =
+            |matches: Vec<usize>| matches.into_iter().map(|i| index.rows()[i].title.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            titles(matching("", None, Some(p), FinderSort::Title)),
+            ["Even", "Exact", "Larger", "Odd", "Odd again"]
+        );
+        assert_eq!(titles(matching("odd", None, Some(p), FinderSort::Title)), ["Odd", "Odd again"]);
+        assert_eq!(titles(matching("", Some((3508, 2481)), Some(p), FinderSort::Title)), ["Odd", "Odd again"]);
+        assert_eq!(titles(matching("", Some((2481, 3508)), Some(p), FinderSort::Title)), ["Even", "Exact"]);
+        for sort in [FinderSort::GalleryOrder, FinderSort::MostRecent, FinderSort::Title] {
+            assert_eq!(
+                matching("", Some((2481, 3508)), None, sort),
+                index.query("", Some((2481, 3508)), sort).unwrap()
+            );
+            let previous = index.query("", None, sort).unwrap();
+            let expected = previous
+                .into_iter()
+                .filter(|&i| {
+                    matches!(index.rows()[i].title.as_str(), "Even" | "Exact" | "Larger" | "Odd" | "Odd again")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(matching("", None, Some(p), sort), expected);
+        }
+        assert_eq!(
+            index.query_filtered_cancellable("", None, Some(p), FinderSort::Title, || true),
+            Err(FinderError::Cancelled)
+        );
+        assert_eq!(tree(&f.0), before);
+    }
+
+    #[test]
     fn finder_read_only_order_duplicates_and_query() {
         let f = Fixture::new();
         f.artwork("a", "Duplicate", 8);
@@ -1448,6 +1577,7 @@ mod tests {
                 height: 1,
                 modified_ms: 0,
                 turns: 0,
+                print_dimensions_known: true,
                 searchable,
                 sort_title_end,
                 identity: RowIdentity {

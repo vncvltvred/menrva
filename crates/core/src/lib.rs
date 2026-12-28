@@ -427,8 +427,8 @@ pub use font_files::linux_font_files;
 pub use frame::{configure, screen_profile};
 #[cfg(target_os = "linux")]
 pub use gallery::finder::{
-    FinderCompletion, FinderCoverage, FinderError, FinderIndex, FinderRow, FinderSelection, FinderSort, FinderWorker,
-    ValidatedFinderManifest,
+    FinderCompletion, FinderCoverage, FinderError, FinderIndex, FinderPrintSize, FinderRow, FinderSelection,
+    FinderSort, FinderWorker, ValidatedFinderManifest,
 };
 pub use gallery::{
     ArtworkStore, DELETE_UNDONE, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork,

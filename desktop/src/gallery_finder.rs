@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use egui::{Context, Id, Key, Modifiers, Ui};
 use menrva_core::{
-    FinderError, FinderIndex, FinderPrepareError, FinderPublicPreview, FinderSelection, FinderSort, FinderWorker, tr,
-    trf,
+    FinderError, FinderIndex, FinderPrepareError, FinderPrintSize, FinderPublicPreview, FinderSelection, FinderSort,
+    FinderWorker, tr, trf,
 };
 
 const ROW_HEIGHT: f32 = 44.0;
@@ -24,7 +24,7 @@ struct Owner {
 }
 
 enum Request {
-    Query(String, Option<(u32, u32)>, FinderSort),
+    Query(String, Option<(u32, u32)>, Option<FinderPrintSize>, FinderSort),
     Verify(FinderSelection),
     Preview(FinderSelection),
 }
@@ -80,7 +80,7 @@ impl SearchWorker {
                     slots.pending.take().expect("pending search request") // i18n: literal
                 };
                 let answer = match job.request {
-                    Request::Query(text, size, sort) => {
+                    Request::Query(text, size, minimum_print, sort) => {
                         let cancelled = || {
                             #[cfg(test)]
                             {
@@ -93,7 +93,7 @@ impl SearchWorker {
                             let slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
                             slots.stopped || slots.current != Some(job.owner)
                         };
-                        Answer::Rows(job.index.query_cancellable(&text, size, sort, cancelled))
+                        Answer::Rows(job.index.query_filtered_cancellable(&text, size, minimum_print, sort, cancelled))
                     }
                     Request::Verify(selection) => Answer::Verified(job.index.validate(&selection).map(|_| ())),
                     Request::Preview(selection) => {
@@ -167,6 +167,7 @@ enum Status {
     Searching,
     Ready,
     InvalidDimensions,
+    InvalidPrintSize,
     Failed(FinderError),
     Unavailable,
 }
@@ -199,6 +200,9 @@ pub(super) struct FinderSearch {
     width: String,
     height: String,
     dimension_refused: [bool; 2],
+    print_enabled: bool,
+    print_fields: [String; 3],
+    print_refused: [bool; 3],
     sort: FinderSort,
     rows: Vec<usize>,
     selected: Option<usize>,
@@ -215,6 +219,8 @@ pub(super) struct FinderSearch {
     drawn_rows: usize,
     #[cfg(test)]
     sort_control: Option<Id>,
+    #[cfg(test)]
+    print_control: Option<Id>,
     #[cfg(test)]
     preview_cancel_control: Option<Id>,
     #[cfg(test)]
@@ -240,6 +246,9 @@ impl Default for FinderSearch {
             width: String::new(),
             height: String::new(),
             dimension_refused: [false; 2],
+            print_enabled: false,
+            print_fields: [String::new(), String::new(), String::new()],
+            print_refused: [false; 3],
             sort: FinderSort::GalleryOrder,
             rows: Vec::new(),
             selected: None,
@@ -256,6 +265,8 @@ impl Default for FinderSearch {
             drawn_rows: 0,
             #[cfg(test)]
             sort_control: None,
+            #[cfg(test)]
+            print_control: None,
             #[cfg(test)]
             preview_cancel_control: None,
             #[cfg(test)]
@@ -487,6 +498,34 @@ fn dimension_id(width: bool) -> Id {
     Id::unique(("gallery finder dimension", width)) // i18n: literal
 }
 
+fn print_id(field: usize) -> Id {
+    Id::unique(("gallery finder print size", field)) // i18n: literal
+}
+
+/// Positive decimal millimetres, with at most hundredths and no float
+/// rounding. Accept an optional plus, leading zeros, ".5", and whitespace.
+fn print_hundredths(text: &str) -> Option<u32> {
+    if text.len() > MAX_DIMENSION_BYTES {
+        return None;
+    }
+    let text = text.trim();
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let (whole, fraction) = text.split_once('.').map_or((text, None), |(a, b)| (a, Some(b)));
+    if whole.is_empty() && fraction.is_none() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole: u32 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+    let fraction = match fraction {
+        None => 0,
+        Some(s) if (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) => {
+            let value: u32 = s.parse().ok()?;
+            if s.len() == 1 { 10 * value } else { value }
+        }
+        _ => return None,
+    };
+    whole.checked_mul(100)?.checked_add(fraction).filter(|&n| n != 0)
+}
+
 /// TextEdit's char_limit silently inserts a prefix of an oversized paste.
 /// Instead, move the field's unchanged String through this bounded buffer;
 /// reject the entire edit pass on overflow, restoring before any selection
@@ -610,6 +649,9 @@ impl FinderSearch {
         self.width.clear();
         self.height.clear();
         self.dimension_refused = [false; 2];
+        self.print_enabled = false;
+        self.print_fields = ["210".into(), "297".into(), "300".into()];
+        self.print_refused = [false; 3];
         self.sort = FinderSort::GalleryOrder;
         self.reindex(root.into(), refresh);
     }
@@ -672,6 +714,34 @@ impl FinderSearch {
         dimensions(&self.width, &self.height)
     }
 
+    fn filter_print_size(&self) -> Result<Option<FinderPrintSize>, ()> {
+        if !self.print_enabled {
+            return Ok(None);
+        }
+        if self.print_refused.iter().any(|&refused| refused) {
+            return Err(());
+        }
+        let [width, height, ppi] = &self.print_fields;
+        if ppi.len() > MAX_DIMENSION_BYTES {
+            return Err(());
+        }
+        let ppi = ppi.trim().parse::<u32>().map_err(|_| ())?;
+        FinderPrintSize::from_hundredths_mm(
+            print_hundredths(width).ok_or(())?,
+            print_hundredths(height).ok_or(())?,
+            ppi,
+        )
+        .map(Some)
+        .ok_or(())
+    }
+
+    fn filters(&self) -> Result<(Option<(u32, u32)>, Option<FinderPrintSize>), Status> {
+        Ok((
+            self.filter_dimensions().map_err(|_| Status::InvalidDimensions)?,
+            self.filter_print_size().map_err(|_| Status::InvalidPrintSize)?,
+        ))
+    }
+
     fn reindex(&mut self, root: PathBuf, refresh: u64) {
         self.clear_query();
         self.index = None;
@@ -693,8 +763,7 @@ impl FinderSearch {
             {
                 self.generation = Some(generation);
                 self.capture = Capture::Pending;
-                self.status =
-                    if self.filter_dimensions().is_ok() { Status::Indexing } else { Status::InvalidDimensions };
+                self.status = self.filters().map_or_else(|status| status, |_| Status::Indexing);
             }
         }
     }
@@ -736,9 +805,12 @@ impl FinderSearch {
             }
             Capture::Pending | Capture::Ready => {}
         }
-        let Ok(size) = self.filter_dimensions() else {
-            self.status = Status::InvalidDimensions;
-            return;
+        let (size, minimum_print) = match self.filters() {
+            Ok(filters) => filters,
+            Err(status) => {
+                self.status = status;
+                return;
+            }
         };
         if self.capture == Capture::Pending {
             // Capture completion submits these latest controls, not those
@@ -748,7 +820,7 @@ impl FinderSearch {
         }
         // Width, sort, refresh and capture completion all use the same
         // committed owner, even while the editor shows an IME candidate.
-        self.status = if self.queue(Request::Query(self.committed_query().to_owned(), size, self.sort)) {
+        self.status = if self.queue(Request::Query(self.committed_query().to_owned(), size, minimum_print, self.sort)) {
             Status::Searching
         } else {
             Status::Unavailable
@@ -1101,7 +1173,24 @@ impl FinderSearch {
                                 self.sort_control = Some(actual);
                             }
                             changed |= before != self.sort;
+                            let print = ui.checkbox(&mut self.print_enabled, tr("Minimum print size"));
+                            changed |= print.changed();
+                            #[cfg(test)]
+                            { self.print_control = Some(print.id); }
                         });
+                        if self.print_enabled {
+                            ui.horizontal_wrapped(|ui| {
+                                for (field, name) in [tr("Width (mm)"), tr("Height (mm)"), tr("Pixels per inch (PPI)")].into_iter().enumerate() {
+                                    ui.label(name);
+                                    changed |= dimension_edit(ui, print_id(field), &mut self.print_fields[field], &mut self.print_refused[field]);
+                                }
+                            });
+                            if let Ok(Some(minimum)) = self.filter_print_size() {
+                                let (width, height) = minimum.minimum_pixels();
+                                ui.label(trf("Minimum: {width} × {height} pixels in the saved orientation.", &[("width", &width), ("height", &height)]));
+                            }
+                            ui.label(tr("Pixel count only; print quality is not guaranteed."));
+                        }
                         // Another control can take focus after the query
                         // was shown. Revoke a remaining candidate before
                         // capture completion or a new dimensions/sort query.
@@ -1126,6 +1215,13 @@ impl FinderSearch {
                                     ui.label(tr("Dimension input is too long. Edit the field to try again."));
                                 } else {
                                     ui.label(tr("Enter both positive dimensions, or leave both blank."));
+                                }
+                            }
+                            Status::InvalidPrintSize => {
+                                if self.print_refused.iter().any(|&refused| refused) {
+                                    ui.label(tr("Dimension input is too long. Edit the field to try again."));
+                                } else {
+                                    ui.label(tr("Enter positive millimetres (up to two decimal places using a period) and whole PPI, within the pixel limit."));
                                 }
                             }
                             Status::Failed(error) => { ui.label(error_text(error)); }
@@ -1190,7 +1286,8 @@ impl FinderSearch {
                                     self.visible_rows = range.clone();
                                     for at in range {
                                         let row = &index.rows()[self.rows[at]];
-                                        let detail = format!("{} × {}{}", row.width, row.height,
+                                        let (width, height) = if self.print_enabled { row.saved_dimensions() } else { (row.width, row.height) };
+                                        let detail = format!("{} × {}{}", width, height,
                                             row.stack_title().map_or(String::new(), |name| format!("   ·   {name}")));
                                         let (rect, _) = ui.allocate_exact_size(
                                             egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
@@ -1455,6 +1552,131 @@ mod tests {
         frame(&mut search, escape(), true);
         assert!(!search.is_open());
         assert!(egui::Popup::is_id_open(&ctx, unrelated));
+    }
+
+    #[test]
+    fn native_finder_print_fields_parse_exact_hundredths_and_reject_whole_invalid_edits() {
+        for (raw, expected) in
+            [("210", 21000), ("297.00", 29700), ("+.5", 50), (" 001.2 ", 120), ("0.01", 1), ("42949672.95", u32::MAX)]
+        {
+            assert_eq!(print_hundredths(raw), Some(expected), "{raw}");
+        }
+        for raw in ["", " ", ".", "2.", "0", "-1", "++1", "1.234", "1,5", "1e3", "42949672.96", "42949673", "１２"] {
+            assert_eq!(print_hundredths(raw), None, "{raw}");
+        }
+        assert_eq!(print_hundredths(&"0".repeat(MAX_DIMENSION_BYTES + 1)), None);
+    }
+
+    #[test]
+    fn native_finder_minimum_print_size_controls_use_current_query_and_saved_orientation() {
+        let root = Scratch::new("print-size-controls");
+        for (title, width, height, turns) in [
+            ("Exact", 2481, 3508, 0),
+            ("Rotated", 3508, 2481, 1),
+            ("Width short", 2480, 3508, 0),
+            ("Height short", 2481, 3507, 0),
+            ("Wrong orientation", 3508, 2481, 0),
+        ] {
+            let file = root.artwork(title, title, width);
+            fs::write(
+                file,
+                format!(r#"{{"name":"{title}","document":{{"width":{width},"height":{height}}},"turns":{turns}}}"#),
+            )
+            .unwrap();
+        }
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let ctx = Context::default();
+        let frame = |search: &mut FinderSearch, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(920.0, 650.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), 0));
+            output.textures_delta.clear();
+        };
+        let match_titles = |search: &mut FinderSearch, expected: &[&str]| {
+            wait(search, |s| s.status == Status::Ready);
+            let index = search.index.as_ref().unwrap();
+            let mut titles = search.rows.iter().map(|&i| index.rows()[i].title.as_str()).collect::<Vec<_>>();
+            titles.sort_unstable();
+            assert_eq!(titles, expected);
+        };
+        let toggle = |search: &mut FinderSearch| {
+            frame(search, vec![]);
+            let at = ctx.read_response(search.print_control.unwrap()).unwrap().rect.center();
+            frame(search, vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                frame(
+                    search,
+                    vec![egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                        pressed,
+                    }],
+                );
+            }
+        };
+        let print_paste = |search: &mut FinderSearch, field: usize, text: &str| {
+            let id = print_id(field);
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            frame(search, vec![]);
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&search.print_fields[field])));
+            state.store(&ctx, id);
+            frame(search, vec![egui::Event::Paste(text.to_owned())]);
+        };
+        frame(&mut search, vec![]);
+        match_titles(&mut search, &["Exact", "Height short", "Rotated", "Width short", "Wrong orientation"]);
+        assert_eq!(search.filter_print_size(), Ok(None));
+        toggle(&mut search);
+        assert!(search.print_enabled);
+        assert_eq!(search.filter_print_size().unwrap().unwrap().minimum_pixels(), (2481, 3508));
+        match_titles(&mut search, &["Exact", "Rotated"]);
+        search.choose(0, false);
+        assert!(search.selected.is_some());
+        print_paste(&mut search, 2, "300.5");
+        assert_eq!(search.status, Status::InvalidPrintSize);
+        assert!(search.rows.is_empty() && search.pending.is_none() && search.selected.is_none());
+        print_paste(&mut search, 2, "300");
+        match_titles(&mut search, &["Exact", "Rotated"]);
+        print_paste(&mut search, 0, "209.95");
+        assert_eq!(search.filter_print_size().unwrap().unwrap().minimum_pixels(), (2480, 3508));
+        match_titles(&mut search, &["Exact", "Rotated", "Width short"]);
+        print_paste(&mut search, 0, "210");
+        match_titles(&mut search, &["Exact", "Rotated"]);
+        print_paste(&mut search, 1, &format!("{}297", "0".repeat(MAX_DIMENSION_BYTES - 2)));
+        assert_eq!(search.status, Status::InvalidPrintSize);
+        assert_eq!(search.print_fields[1], "297");
+        assert!(search.print_refused[1]);
+        assert!(search.rows.is_empty() && search.pending.is_none());
+        // Turning the optional filter off is independent of invalid retained print inputs.
+        toggle(&mut search);
+        assert!(!search.print_enabled);
+        match_titles(&mut search, &["Exact", "Height short", "Rotated", "Width short", "Wrong orientation"]);
+        toggle(&mut search);
+        assert_eq!(search.status, Status::InvalidPrintSize);
+        print_paste(&mut search, 1, "297.00");
+        match_titles(&mut search, &["Exact", "Rotated"]);
+        // The prior exact dimension search still compares stored (unturned)
+        // pixel dimensions and is conjunctive with minimum print size.
+        search.width = "3508".into();
+        search.height = "2481".into();
+        search.query_changed();
+        match_titles(&mut search, &["Rotated"]);
+        search.query = "Wrong orientation".into();
+        search.query_changed();
+        match_titles(&mut search, &[]);
+        search.query = "Rotated".into();
+        search.query_changed();
+        match_titles(&mut search, &["Rotated"]);
+        search.reindex(root.0.clone(), 1);
+        match_titles(&mut search, &["Rotated"]);
+        assert_eq!(contents(&root.0), before);
     }
 
     #[test]
