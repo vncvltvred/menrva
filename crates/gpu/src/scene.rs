@@ -1614,16 +1614,17 @@ impl MeshView {
         clear: [f64; 4],
         environment: bool,
     ) -> Result<Vec<u8>, GpuError> {
-        let kept = (self.orbit, self.grid.take(), self.backdrop.is_some());
+        let kept = (self.orbit, self.grid.take());
         self.orbit = orbit;
-        if !environment {
-            self.backdrop = None;
-        }
+        // Temporarily omit the actual viewport backdrop, as submesh_picture
+        // does. Recreating its shader, layout and pipeline after every
+        // background-free turntable frame would not change the picture.
+        let backdrop = if environment { None } else { self.backdrop.take() };
         let picture = self.picture(gpu, width, height, clear);
         self.orbit = kept.0;
         self.grid = kept.1;
-        if kept.2 && self.backdrop.is_none() {
-            self.backdrop = Some(MeshView::backdrop_pipeline(gpu, &self.view_layout, self.format, self.samples));
+        if !environment {
+            self.backdrop = backdrop;
         }
         picture
     }
@@ -4277,6 +4278,108 @@ mod tests {
         assert_eq!(studio(&mut view), first_studio);
         assert_eq!(gpu.errors(), 0);
         eprintln!("ACTUAL MESH FRAMING SNAPSHOT NATIVE EXECUTED: model and studio full RGBA, exact former fields");
+    }
+
+    #[test]
+    fn native_background_free_model_captures_keep_the_same_backdrop_pipeline_and_exact_pixels() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED NATIVE CAPTURE BACKDROP GPU") };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut mesh = Mesh::default();
+        for (part, positions) in [
+            [[-2.0, -1.0, 0.0], [-0.15, -0.8, 0.0], [-1.2, 1.0, 0.0]],
+            [[0.15, -1.0, 0.25], [2.0, -0.7, 0.25], [1.0, 0.9, 0.25]],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let first = mesh.vertices.len() as u32;
+            for (position, uv) in positions.into_iter().zip([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]]) {
+                mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+            }
+            let name = format!("part {part}");
+            mesh.triangles.push([first, first + 1, first + 2]);
+            mesh.parts.push(Part { material: name.clone(), first: part, count: 1 });
+            mesh.submeshes.push(Submesh { name, part, first: part, count: 1 });
+        }
+        let mut view = MeshView::with_samples(&gpu, &mesh, 16, format, 1);
+        assert!(view.set_albedo(&gpu, 0, &[180u8, 51, 79, 255].repeat(16 * 16)));
+        assert!(view.set_albedo(&gpu, 1, &[38u8, 165, 106, 255].repeat(16 * 16)));
+        let grid = Some(SurroundGrid {
+            spacing: 8.0,
+            origin: [2.0, 3.0],
+            top: 0.0,
+            width: 1.0,
+            color: [0.2, 0.3, 0.4],
+            ..Default::default()
+        });
+        view.set_grid(grid);
+        let convert = Some([[0.9, 0.1, 0.0], [0.0, 0.85, 0.15], [0.05, 0.0, 0.95]]);
+        view.set_convert(convert);
+        let camera = view.orbit;
+
+        // This is the previous capture ownership sequence, with a receipt at
+        // its actual GPU pipeline constructor. The real renderer, bind
+        // groups, target format/readback and shaders are identical in both
+        // arms; no fake pixels or inferred renderer timing.
+        let former = |view: &mut MeshView, orbit, w, h, clear, environment| {
+            let kept = (view.orbit, view.grid.take(), view.backdrop.is_some());
+            view.orbit = orbit;
+            if !environment {
+                view.backdrop = None;
+            }
+            let picture = view.picture(&gpu, w, h, clear).unwrap();
+            view.orbit = kept.0;
+            view.grid = kept.1;
+            let rebuilt = kept.2 && view.backdrop.is_none();
+            if rebuilt {
+                view.backdrop = Some(MeshView::backdrop_pipeline(&gpu, &view.view_layout, view.format, view.samples));
+            }
+            (picture, rebuilt)
+        };
+        let clear = [0.0; 4];
+        let mut old_rebuilds = 0usize;
+        let mut retained_backdrops = 0usize;
+        for shown in [true, false, true] {
+            view.show_environment(&gpu, shown);
+            for hidden in [false, true] {
+                view.set_hidden(1, hidden);
+                let viewport = view.picture(&gpu, 100, 84, clear).unwrap();
+                for (w, h, environment, yaw) in
+                    [(96, 64, false, 0.15), (64, 96, false, -0.21), (88, 88, true, 0.12), (120, 80, false, 0.37)]
+                {
+                    let orbit = view.upright_orbit(yaw, 0.1, 6.5);
+                    let retained = view.backdrop.clone();
+                    let actual = view.picture_from(&gpu, orbit, w, h, clear, environment).unwrap();
+                    assert_eq!(actual.len(), (w * h * 4) as usize);
+                    assert!(actual.chunks_exact(4).any(|p| p[3] == 255), "actual visible model");
+                    assert_eq!(actual[3], if shown && environment { 255 } else { 0 });
+                    // wgpu's actual RenderPipeline handle identity, not an
+                    // equality of descriptors or assumptions about a driver cache.
+                    assert_eq!(view.backdrop, retained);
+                    if shown && !environment {
+                        retained_backdrops += 1;
+                    }
+                    assert_eq!((view.orbit, view.grid, view.convert), (camera, grid, convert));
+                    assert_eq!(view.hidden, [false, hidden]);
+                    let (expected, rebuilt) = former(&mut view, orbit, w, h, clear, environment);
+                    assert_eq!(actual, expected, "full RGBA {shown}/{hidden}/{environment}/{w}/{h}");
+                    assert_eq!(rebuilt, shown && !environment);
+                    if rebuilt {
+                        old_rebuilds += 1;
+                        assert_ne!(view.backdrop, retained, "former capture constructed a different real pipeline");
+                    } else {
+                        assert_eq!(view.backdrop, retained);
+                    }
+                    assert_eq!((view.orbit, view.grid, view.convert), (camera, grid, convert));
+                    assert_eq!(view.hidden, [false, hidden]);
+                    assert_eq!(view.picture(&gpu, 100, 84, clear).unwrap(), viewport, "viewport unchanged");
+                }
+            }
+        }
+        assert_eq!((old_rebuilds, retained_backdrops), (12, 12));
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE CAPTURE BACKDROP EXECUTED: 24 full images, 12 former rebuilds, 12 exact retained handles");
     }
 
     #[test]
