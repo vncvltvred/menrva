@@ -18,7 +18,7 @@ fn cohort_flow_scratch_equal_mass_different_age_and_forbidden_rows_rebuild_offer
     assert_ne!(first, second);
     assert_ne!(book.cohort(first).unwrap().workability_q16(), book.cohort(second).unwrap().workability_q16());
     let mut stage = Stage::start(&book);
-    let brush = Brush::start(&book, None, 65535).unwrap();
+    let brush = Brush::start(&book, None, 65535, false).unwrap();
     let mut row = CellBefore::default();
     row.capture(&mut stage, &brush, 0, true).unwrap();
     assert_eq!(row.parts[0].cohort, first);
@@ -81,7 +81,7 @@ fn cohort_flow_scratch_exact_staged_rows_receipts_and_highwater_across_masks() {
     assert_ne!(b, c);
     assert!(book.cell(10).unwrap().fixed().volume() > 0);
     let saved = book.encode();
-    let brush = Brush::start(&book, None, 65535).unwrap();
+    let brush = Brush::start(&book, None, 65535, false).unwrap();
     let mut actual = Stage::start(&book);
     let mut prior = Stage::start(&book);
     let mut scratch = FlowScratch::default();

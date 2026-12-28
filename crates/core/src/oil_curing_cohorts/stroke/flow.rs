@@ -146,6 +146,9 @@ pub(super) struct FlowScratch {
     field: Vec<CellBefore>,
     flux: Vec<[u32; 4]>,
     arrivals: Vec<Vec<Fragment>>,
+    // Lazily allocated only for opt-in chronology. No default-path field
+    // copy, retained model state or per-cell full chemistry.
+    tracer: Vec<Option<u16>>,
 }
 impl FlowScratch {
     fn active<T: Default>(storage: &mut Vec<T>, n: usize) -> Result<&mut [T], Error> {
@@ -194,6 +197,15 @@ impl CellBefore {
         self.height = height;
         Ok(())
     }
+}
+
+// Positive chooses toward higher retained surface tracer; negative toward
+// lower. This is a virtual sign, not an inferred surface tension coefficient.
+fn tracer_drive(strength: i16, from: Option<u16>, to: Option<u16>, touch: u16) -> u16 {
+    let (Some(from), Some(to)) = (from, to) else { return 0 };
+    let difference = if strength > 0 { to.saturating_sub(from) } else { from.saturating_sub(to) };
+    let relative = (u64::from(difference) * u64::from(ONE) / Q) as u16;
+    scale(scale(u32::from(strength.unsigned_abs()), relative), touch) as u16
 }
 
 fn insert_mobile(dst: &mut Vec<Fragment>, cell: u32, id: CohortId, amount: Amounts) -> Result<(), Error> {
@@ -304,7 +316,11 @@ pub(super) fn advect_with_pressure(
     if rates.mobility == 0 || rates.viscosity == ONE || !rates.flow_enabled() {
         return Ok(());
     }
-    if rates.leveling == 0 && rates.pressure_squeeze == 0 && motion == Motion::default() {
+    if rates.leveling == 0
+        && rates.pressure_squeeze == 0
+        && rates.volatile_gradient_drag == 0
+        && motion == Motion::default()
+    {
         return Ok(());
     }
     let (x, y, w, h) = p.rect.xywh();
@@ -319,6 +335,16 @@ pub(super) fn advect_with_pressure(
         let cell = (y + i as u32 / w) * canvas_w + x + i as u32 % w;
         row.capture(stage, brush, cell, allowed)?;
     }
+
+    let tracer = if rates.volatile_gradient_drag != 0 {
+        let rows = FlowScratch::active(&mut scratch.tracer, n)?;
+        for (out, row) in rows.iter_mut().zip(field.iter()) {
+            *out = if row.writable { brush.mobile_surface_tracer(&row.parts)? } else { None };
+        }
+        Some(&*rows)
+    } else {
+        None
+    };
 
     // Face requests from original source/recipient geometry only. Aging
     // offers cap combined flow across all faces; directional drag, leveling
@@ -352,9 +378,24 @@ pub(super) fn advect_with_pressure(
             let direction = directional(motion, d);
             let directed = scale(drag, direction);
             let drop = pressure.map_or(0, |p| p[i].saturating_sub(p[j]));
-            *offer = rates
-                .face_offer(directed + level, squeeze_cap, slope, touch, direction, drop)
-                .min(CELL_CAP - dest.height);
+            let face = if let Some(s) = tracer {
+                let gradient = tracer_drive(rates.volatile_gradient_drag, s[i], s[j], touch);
+                let gradient_offer = scale(cap, gradient) / 4;
+                rates.face_offer_with_extra_drive(
+                    directed + level + gradient_offer,
+                    squeeze_cap,
+                    slope,
+                    touch,
+                    direction,
+                    drop,
+                    gradient,
+                )
+            } else {
+                // Preserve the original default face path with no extra
+                // zero-gradient arithmetic or chemistry table reads.
+                rates.face_offer(directed + level, squeeze_cap, slope, touch, direction, drop)
+            };
+            *offer = face.min(CELL_CAP - dest.height);
         }
         *out = allocate_faces(wanted, cap);
     }

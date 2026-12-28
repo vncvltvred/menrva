@@ -14,6 +14,8 @@ mod crowding_tests;
 #[cfg(test)]
 mod depth_flow_tests;
 mod flow;
+#[cfg(test)]
+mod volatile_gradient_tests;
 pub use flow::{CohortFlow, FlowPrepared, FlowPulse, FlowReceipt};
 use std::collections::BTreeMap;
 
@@ -142,10 +144,13 @@ struct Brush {
     // Slots 1.. match actual CohortId. Slot 0 is finite unused fresh supply.
     lots: Vec<LotAmounts>,
     workability: Vec<u16>,
+    // Only the opt-in chronological gradient consumes a separate exact
+    // relative surface tracer per known cohort; no per-pixel chemistry.
+    surface_tracer: Option<Vec<u16>>,
     cap: u32,
 }
 impl Brush {
-    fn start(layer: &Layer, source: Option<&FreshSupply>, cap: u32) -> Result<Self, Error> {
+    fn start(layer: &Layer, source: Option<&FreshSupply>, cap: u32, gradient: bool) -> Result<Self, Error> {
         if cap == 0 || cap > BRUSH_CAP {
             return Err(Error::Amount);
         }
@@ -172,7 +177,34 @@ impl Brush {
         workability.extend(layer.cohorts.iter().map(Cohort::workability_q16));
         // Reserved possible fresh cohort ID after first actual deposition.
         workability.push(workability.first().copied().unwrap_or(0));
-        Ok(Self { lots, workability, cap })
+        let surface_tracer = gradient.then(|| {
+            let q = |film: &Chemistry| fraction(film.cells()[0].volatile) as u16;
+            let fresh = source.map_or(0, |s| q(&s.chemistry));
+            let mut rows = Vec::with_capacity(lots.len());
+            rows.push(fresh);
+            rows.extend(layer.cohorts.iter().map(|c| q(c.chemistry())));
+            // Same admitted reserved fresh cohort slot as workability.
+            // A held brush charge itself is not yet a surface cell.
+            rows.push(fresh);
+            rows
+        });
+        Ok(Self { lots, workability, surface_tracer, cap })
+    }
+    // The actual exposed volatile proxy is averaged by original mobile
+    // binder units. Empty/fixed-only/pigment-only material is not a liquid
+    // surface assigned an invented concentration of zero.
+    fn mobile_surface_tracer(&self, parts: &[Fragment]) -> Result<Option<u16>, Error> {
+        let q = self.surface_tracer.as_ref().ok_or(Error::Custody)?;
+        let (mut binder, mut weighted) = (0u64, 0u64);
+        for f in parts {
+            let b = u64::from(f.mobile[BINDER]);
+            if b != 0 {
+                let v = q.get(f.cohort.raw() as usize).copied().ok_or(Error::Custody)?;
+                binder += b;
+                weighted += b * u64::from(v);
+            }
+        }
+        Ok(if binder == 0 { None } else { Some((weighted / binder) as u16) })
     }
     fn offers(&self) -> Vec<u64> {
         self.lots.iter().zip(&self.workability).map(|(a, q)| target(u64::from(lot_volume(*a)), u64::from(*q))).collect()
@@ -276,6 +308,9 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
     // Film depth shares the bounded original mobile scan with crowding;
     // one independent integer response and per-face attenuation remain.
     let depth_flow = if flow && rates.film_depth_enabled() { 32 } else { 0 };
+    // At most four original fragments per cell and four signed face offers.
+    // Charge only the opt-in chronological mechanism.
+    let gradient_flow = if flow && rates.volatile_gradient_drag != 0 { 64 } else { 0 };
     let binder_pulse = if rates.pickup > 0 || rates.deposit > 0 {
         (pulses.len() as u64).saturating_mul((layer.cohorts.len() as u64 + 2) * 48)
     } else {
@@ -285,7 +320,7 @@ fn preflight(layer: &Layer, pulses: &[Pulse<'_>], rates: Rates, flow: bool) -> R
         + (layer.cohorts.len() as u64 + 2) * 12
         + binder_cell
         + crowding_pickup
-        + if flow { 192 + yield_work + pressure_work + crowding_flow + depth_flow } else { 0 };
+        + if flow { 192 + yield_work + pressure_work + crowding_flow + depth_flow + gradient_flow } else { 0 };
     if (cells as u64).saturating_mul(per_cell).saturating_add(binder_pulse) > MAX_STROKE_WORK {
         return Err(Error::Limit);
     }
@@ -819,6 +854,9 @@ pub(crate) fn stage_with_flow_fresh_reference(
     pulses: &[FlowPulse<'_>],
     rates: Rates,
 ) -> Result<Option<FlowPrepared>, Error> {
+    if rates.volatile_gradient_drag != 0 {
+        return Err(Error::Unsupported);
+    }
     stage_with_flow_using(
         layer,
         expected,
@@ -910,7 +948,7 @@ where
             }
         }
     }
-    let mut brush = Brush::start(layer, source, capacity)?;
+    let mut brush = Brush::start(layer, source, capacity, active_flow && rates.volatile_gradient_drag != 0)?;
     let introduced = source.map_or(Stock::EMPTY, |s| s.stock).units();
     let mut receipt = Receipt {
         introduced,

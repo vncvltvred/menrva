@@ -125,6 +125,9 @@ pub struct WetSettings {
     /// Optional mobile-film depth response for leveling and pressure squeeze.
     /// An artistic session setting, not a measured film thickness.
     pub film_depth_flow: u16,
+    /// Chronological-only signed response to actual retained surface tracer.
+    /// No new chemistry, real solvent formula, or automatic clock.
+    pub volatile_gradient_drag: i16,
     pub drag: u16,
     pub leveling: u16,
     /// Opt-in outward face flow from actual settled continuous load.
@@ -152,6 +155,7 @@ impl Default for WetSettings {
             viscosity: 150,
             pigment_crowding: 0,
             film_depth_flow: 0,
+            volatile_gradient_drag: 0,
             drag: 350,
             leveling: 120,
             pressure_squeeze: 0,
@@ -185,6 +189,7 @@ impl WetSettings {
             leveling: if chronological { 0 } else { rate(h.leveling) },
             drag: if chronological { 0 } else { self.drag },
             pressure_squeeze: if chronological { 0 } else { self.pressure_squeeze },
+            volatile_gradient_drag: if chronological { 0 } else { self.volatile_gradient_drag },
             ..self
         };
         mapped.valid().then_some(mapped)
@@ -202,6 +207,7 @@ impl WetSettings {
             && self.ribbon_strain <= continuous::MAX_RIBBON_STRAIN
             && (!self.pressure_paper_reach || (self.native_paper_contact && self.continuous_contact))
             && self.stroke_load <= t::BRUSH_CAP / 2
+            && self.volatile_gradient_drag.unsigned_abs() <= t::ONE
             && [
                 self.binder_share,
                 self.mobility,
@@ -225,6 +231,7 @@ impl WetSettings {
             viscosity: self.viscosity,
             pigment_crowding: self.pigment_crowding,
             film_depth_flow: self.film_depth_flow,
+            volatile_gradient_drag: self.volatile_gradient_drag,
             drag: self.drag,
             leveling: self.leveling,
             pressure_squeeze: self.pressure_squeeze,
@@ -1115,6 +1122,11 @@ impl CanvasSession {
             }
             if !s.valid() {
                 st.wet_error("Invalid wet material settings.");
+                self.shared.frame(st);
+                return false;
+            }
+            if s.volatile_gradient_drag != 0 {
+                st.wet_error(crate::tr("Volatile-gradient flow requires a chronological material owner."));
                 self.shared.frame(st);
                 return false;
             }

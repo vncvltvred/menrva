@@ -338,6 +338,7 @@ fn transport_scratch_varying_masks_dimensions_phases_and_readonly_refusal_match_
                 viscosity: rate(),
                 pigment_crowding: 0,
                 film_depth_flow: 0,
+                volatile_gradient_drag: 0,
                 drag: rate(),
                 leveling: rate(),
                 yield_threshold: rate() / 2,

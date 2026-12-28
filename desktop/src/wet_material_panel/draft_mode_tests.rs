@@ -26,7 +26,7 @@ fn chosen() -> WetSettings {
     }
 }
 fn no_flow(s: WetSettings) -> WetSettings {
-    WetSettings { drag: 0, leveling: 0, pressure_squeeze: 0, ..s }
+    WetSettings { drag: 0, leveling: 0, pressure_squeeze: 0, volatile_gradient_drag: 0, ..s }
 }
 
 #[test]
@@ -68,6 +68,54 @@ fn effective_mode_entry_is_one_transition_and_preserves_an_existing_active_recip
     clean.initialize_draft(false, None, None);
     clean.select_draft_mode(true, true);
     assert_eq!(clean.draft, no_flow(WetSettings::default()));
+}
+
+#[test]
+fn chronological_volatile_gradient_is_explicit_and_not_admitted_into_other_modes() {
+    let mut panel = WetMaterialPanel::default();
+    let selected = WetSettings { volatile_gradient_drag: -631, ..chosen() };
+    assert_eq!(WetSettings::default().volatile_gradient_drag, 0);
+    panel.initialize_draft(true, Some(selected), Some(CureSettings::default()));
+    assert_eq!(panel.activation_draft(), selected);
+    // Real catalogue mapping does not infer gradient polarity or chemistry.
+    for id in 1..=100 {
+        assert_eq!(selected.with_oil_study_aged_flow(id).unwrap().volatile_gradient_drag, -631);
+        assert_eq!(selected.with_oil_study(id, true).unwrap().volatile_gradient_drag, 0);
+    }
+    panel.select_draft_mode(false, true);
+    assert_eq!(panel.draft, selected);
+    assert_eq!(panel.activation_draft(), WetSettings { volatile_gradient_drag: 0, ..selected });
+    panel.select_draft_mode(true, true);
+    assert_eq!(panel.draft, no_flow(selected));
+    panel.draft.volatile_gradient_drag = 487;
+    panel.select_draft_mode(true, true);
+    assert_eq!(panel.activation_draft().volatile_gradient_drag, 487);
+    panel.select_draft_mode(true, false);
+    assert_eq!(panel.draft.volatile_gradient_drag, 487);
+    assert_eq!(panel.activation_draft().volatile_gradient_drag, 0);
+
+    // Actual panel widget is exposed only in effective chronological mode;
+    // drawing it does not mutate the CanvasSession or activate a model.
+    let session = CanvasSession::new(64, 64);
+    let before = session.info();
+    let ctx = Context::default();
+    crate::look::install_fonts_now(&ctx);
+    let curing = CuringPanel::default();
+    let frame = |panel: &mut WetMaterialPanel| {
+        ctx.run_ui(
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400., 2500.))), ..Default::default() },
+            |ui| panel.show(ui, &session, &curing, None),
+        )
+    };
+    let not_age = frame(&mut panel);
+    assert!(visible(&not_age, tr("Volatile-gradient flow (virtual)")).is_none());
+    panel.select_draft_mode(true, true);
+    let age = frame(&mut panel);
+    assert!(visible(&age, tr("Volatile-gradient flow (virtual)")).is_some());
+    assert_eq!(panel.draft.volatile_gradient_drag, 0);
+    let after = session.info();
+    assert_eq!((after.revision, after.can_undo, after.can_redo), (before.revision, before.can_undo, before.can_redo));
+    assert!(session.wet_material_settings().is_none());
 }
 
 fn visible(out: &egui::FullOutput, words: &str) -> Option<Pos2> {

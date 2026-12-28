@@ -14,6 +14,8 @@ use menrva_gpu::{Canvas, Gpu, STORE_OIL_BOUND};
 use std::{collections::HashSet, sync::Arc};
 
 mod optical_study;
+#[cfg(test)]
+mod volatile_gradient_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CureSettings {
@@ -172,6 +174,9 @@ fn read_book(
     Book::decode_checked(owner, bytes, raw).map_err(|e| format!("Exact curing book/raw admission refused: {e:?}"))
 }
 fn validate_aged_settings(settings: WetSettings, cure: Option<CureSettings>) -> Result<(), String> {
+    if settings.volatile_gradient_drag != 0 && cure.is_none() {
+        return Err(crate::tr("Volatile-gradient flow requires a chronological material owner.").into());
+    }
     if let Some(c) = cure {
         if !c.valid() {
             return Err("Invalid virtual curing formulation, depth or starting conditions.".into());

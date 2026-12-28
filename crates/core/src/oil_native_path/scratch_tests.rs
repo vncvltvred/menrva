@@ -92,6 +92,7 @@ fn transport_scratch_native_exact_artifact_for_varied_dabs_paper_and_partial_hea
         viscosity: ONE / 8,
         pigment_crowding: 0,
         film_depth_flow: 0,
+        volatile_gradient_drag: 0,
         drag: ONE / 2,
         leveling: ONE / 3,
         pickup: ONE / 5,

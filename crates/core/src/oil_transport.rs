@@ -376,6 +376,9 @@ pub struct Rates {
     /// Opt-in mobile-film depth response for leveling and pressure squeeze.
     /// Zero preserves the original flow. Directional drag and pickup are independent.
     pub film_depth_flow: u16,
+    /// Chronological-only signed, virtual surface-tracer gradient flow.
+    /// Zero is the original response; positive chooses higher tracer.
+    pub volatile_gradient_drag: i16,
     pub drag: u16,
     pub leveling: u16,
     /// Optional outward flow from actual continuous-contact pressure differences.
@@ -395,6 +398,7 @@ impl Default for Rates {
             viscosity: 0,
             pigment_crowding: 0,
             film_depth_flow: 0,
+            volatile_gradient_drag: 0,
             drag: 0,
             leveling: 0,
             pressure_squeeze: 0,
@@ -422,9 +426,10 @@ impl Rates {
         ]
         .iter()
         .all(|&v| v <= ONE)
+            && self.volatile_gradient_drag.unsigned_abs() <= ONE
     }
     pub(crate) fn flow_enabled(self) -> bool {
-        self.drag != 0 || self.leveling != 0 || self.pressure_squeeze != 0
+        self.drag != 0 || self.leveling != 0 || self.pressure_squeeze != 0 || self.volatile_gradient_drag != 0
     }
     /// Explicit pressure is a separate, admitted normalized field. An alpha
     /// value alone is not a pressure measurement. Every positive pressure
@@ -527,15 +532,42 @@ impl Rates {
         direction: u16,
         pressure_drop: u16,
     ) -> u32 {
+        self.face_offer_with_extra_drive(offered, squeeze_cap, slope, touch, direction, pressure_drop, 0)
+    }
+
+    // The chronological adapter can supply an independent bounded gradient
+    // drive alongside the extra offer. Keep the original yield equation and
+    // pressure arithmetic exactly when that source is disabled or absent.
+    #[inline]
+    pub(crate) fn face_offer_with_extra_drive(
+        self,
+        offered: u32,
+        squeeze_cap: u32,
+        slope: u32,
+        touch: u16,
+        direction: u16,
+        pressure_drop: u16,
+        extra_drive: u16,
+    ) -> u32 {
         if self.pressure_squeeze == 0 || pressure_drop == 0 {
-            return self.flow_offer(offered, slope, touch, direction);
+            return if extra_drive == 0 {
+                self.flow_offer(offered, slope, touch, direction)
+            } else {
+                self.flow_offer_with_squeeze_drive(offered, slope, touch, direction, u32::from(extra_drive))
+            };
         }
         let drive = u32::from(self.pressure_squeeze) * u32::from(pressure_drop);
         // The caller may attenuate this pressure-specific offer by original
         // mobile-film depth; pressure drive and the shared total donor cap
         // stay independent. This changes mobility, not pressure/threshold.
         let squeezed = (u64::from(squeeze_cap) * u64::from(drive) / (4 * u64::from(ONE).pow(2))) as u32;
-        self.flow_offer_with_squeeze_drive(offered + squeezed, slope, touch, direction, drive / u32::from(ONE))
+        self.flow_offer_with_squeeze_drive(
+            offered + squeezed,
+            slope,
+            touch,
+            direction,
+            drive / u32::from(ONE) + u32::from(extra_drive),
+        )
     }
     #[inline]
     fn flow_offer_with_squeeze_drive(
@@ -701,7 +733,11 @@ impl Film {
         if contact.writable.len() != n || contact.touch.len() != n {
             return Err(Error::Length);
         }
-        if !rates.valid() || contact.touch.iter().any(|&v| v > ONE) || !rates.valid_pressure(contact, pressure) {
+        if !rates.valid()
+            || rates.volatile_gradient_drag != 0 // This owner has no actual chronological tracer.
+            || contact.touch.iter().any(|&v| v > ONE)
+            || !rates.valid_pressure(contact, pressure)
+        {
             return Err(Error::Rate);
         }
         if !contact.motion.valid() {
@@ -1410,6 +1446,7 @@ mod tests {
                 viscosity: rate(),
                 pigment_crowding: 0,
                 film_depth_flow: 0,
+                volatile_gradient_drag: 0,
                 drag: rate(),
                 leveling: rate(),
                 pressure_squeeze: 0,

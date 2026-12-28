@@ -59,6 +59,16 @@ impl WetMaterialPanel {
         self.draft.drag = 0;
         self.draft.leveling = 0;
         self.draft.pressure_squeeze = 0;
+        self.draft.volatile_gradient_drag = 0;
+    }
+    fn activation_draft(&self) -> WetSettings {
+        if self.effective_age_draft() {
+            self.draft
+        } else {
+            // A hidden chronological choice is not admitted into a legacy
+            // or palette-only owner. Keep the editable draft independent.
+            WetSettings { volatile_gradient_drag: 0, ..self.draft }
+        }
     }
     /// Both mode bits matter. The hidden chronological choice is retained
     /// while full spectral material is disabled, but does not make legacy
@@ -186,6 +196,9 @@ impl WetMaterialPanel {
             }
             if active.pressure_squeeze > 0 {
                 ui.small(format!("{}: {}", tr("Pressure squeeze (virtual)"), active.pressure_squeeze));
+            }
+            if active.volatile_gradient_drag != 0 {
+                ui.small(format!("{}: {}", tr("Volatile-gradient flow (virtual)"), active.volatile_gradient_drag));
             }
             if ui.button(tr("Use active settings as draft")).clicked() {
                 self.draft = active;
@@ -317,6 +330,11 @@ impl WetMaterialPanel {
         control(ui, &mut self.draft.yield_threshold, tr("Yield threshold (virtual)"));
         ui.small(tr("Optional local resistance to face flow: weak drag or shallow height-driven leveling can stop while stronger admitted drives can still move mobile material. Zero retains the original flow; pickup and deposit are independent. This is not measured yield stress."));
         if self.effective_age_draft() {
+            ui.add(
+                egui::Slider::new(&mut self.draft.volatile_gradient_drag, -1024..=1024)
+                    .text(tr("Volatile-gradient flow (virtual)")),
+            );
+            ui.small(tr("Uses differences in the retained surface tracer of neighboring mobile binder during actual brush contact. Negative moves toward lower tracer, positive toward higher tracer, and zero disables this flow. The direction is explicitly chosen, not inferred from real surface tension. Empty or fixed-only surfaces have no tracer comparison; age, pigment and binder custody are preserved. No solvent exchange, elapsed time or calibrated fluid prediction is added."));
             ui.small(tr("Age-tracked motion transfers only mobile material between adjacent cells, preserving its recorded age. Directional drag follows settled brush contact; leveling uses local film-height differences inside the stroke. Fixed material stays in place. These are bounded virtual controls, not calibrated fluid dynamics."));
             ui.collapsing(tr("Fresh supply chemistry"),|ui|{
                 ui.horizontal_wrapped(|ui|{
@@ -332,20 +350,19 @@ impl WetMaterialPanel {
                 ui.add(egui::Slider::new(&mut self.cure.conditioning,0.0..=1.0).text(tr("Conditioning")));
                 ui.small(tr("These choices apply only to newly introduced binder-bearing stock. Earlier deposits keep their own history."));
             });
+        } else if self.draft.volatile_gradient_drag != 0 {
+            ui.small(tr("The draft's volatile-gradient flow is inactive outside chronological material."));
         }
         control(ui, &mut self.draft.pickup, tr("Pickup"));
         control(ui, &mut self.draft.deposit, tr("Deposit"));
         ui.horizontal_wrapped(|ui| {
             if ui.button(tr("Activate / apply draft")).clicked() {
+                let draft = self.activation_draft();
                 let ok = if self.bound {
                     let requested = if current.is_some() { None } else { palette.clone() };
-                    session.set_bound_wet_material_settings(
-                        self.draft,
-                        requested,
-                        self.chronological.then_some(self.cure),
-                    )
+                    session.set_bound_wet_material_settings(draft, requested, self.chronological.then_some(self.cure))
                 } else {
-                    session.set_wet_material_settings(Some(self.draft))
+                    session.set_wet_material_settings(Some(draft))
                 };
                 self.notice = session
                     .take_wet_material_notice()
