@@ -207,6 +207,66 @@ def self_test():
             attempt(name, changed, altered)
     print("Release archive custody: three valid and seventeen refusal fixtures passed (synthetic archives).")
 
+    # Execute the real CLI and binary subprocess path, not the injected fetch
+    # adapter above. The gh mock admits only the exact expected endpoints.
+    with tempfile.TemporaryDirectory(prefix="menrva-download-cli-") as tmp:
+        root = Path(tmp)
+        mock = root / "gh"
+        mock.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+mode = os.environ["MOCK_MODE"]
+fixture = Path(os.environ["MOCK_ROOT"])
+args = sys.argv[1:]
+if args == ["api", "--method", "GET", "--paginate", "--slurp", "repos/fixture/repo/actions/runs/123/artifacts?per_page=100"]:
+    if mode == "list-failed": sys.exit(90)
+    sys.stdout.buffer.write((fixture / "pages.json").read_bytes()); sys.exit(0)
+if len(args) == 4 and args[:3] == ["api", "--method", "GET"]:
+    prefix = "repos/fixture/repo/actions/artifacts/"
+    endpoint = args[3]
+    if not endpoint.startswith(prefix) or not endpoint.endswith("/zip"): sys.exit(91)
+    ident = endpoint[len(prefix):-4]
+    if not ident.isdecimal(): sys.exit(92)
+    data = (fixture / (ident + ".zip")).read_bytes()
+    if ident == "1":
+        if mode == "long": data += b"!"
+        if mode == "short": data = data[:-1]
+        if mode == "same-size": data = data[:-1] + bytes([data[-1] ^ 1])
+    sys.stdout.buffer.write(data)
+    sys.exit(93 if ident == "1" and mode == "download-failed" else 0)
+sys.exit(94)
+""")
+        mock.chmod(0o755)
+        inventory = runpy.run_path(str(Path(__file__).with_name("release-inventory.py")))
+        v, mini = "1.2.3", "1.0.0"
+        spec = inventory["inventory"](v, mini, inventory["REQUIRED"], set())
+        rows = []
+        for i, (name, names) in enumerate(sorted(spec.items()), 1):
+            data = archive([(asset, asset.encode()) for asset in sorted(names)])
+            (root / f"{i}.zip").write_bytes(data)
+            rows.append(metadata(name, data, i))
+        (root / "pages.json").write_text(json.dumps(pages(rows)))
+        env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                   GITHUB_REPOSITORY=repository, GITHUB_SHA=sha, GITHUB_RUN_ID=str(run_id),
+                   GITHUB_REPOSITORY_ID=str(repository_id), VERSION=v, MINI_VERSION=mini,
+                   RELEASE_ALLOW_LINUX_ARM="false", RELEASE_ALLOW_MACOS="false",
+                   RELEASE_ALLOW_IPADOS="false", RELEASE_ALLOW_IPHONE_MINI="false",
+                   PROCRAFT_APPIMAGE_PUBLIC_RELEASE="false", MOCK_ROOT=str(root))
+        # No real authentication is required or passed to the fake service.
+        env.pop("GH_TOKEN", None)
+        env.pop("GITHUB_TOKEN", None)
+        for mode in ("exact", "long", "short", "same-size", "download-failed", "list-failed"):
+            target = root / mode
+            result = subprocess.run([sys.executable, "-I", __file__, str(target)],
+                                    env=dict(env, MOCK_MODE=mode), capture_output=True, text=True)
+            assert (result.returncode == 0) == (mode == "exact"), (mode, result.stderr)
+            if mode == "exact":
+                assert {str(x.relative_to(target)): x.read_bytes() for x in target.rglob("*") if x.is_file()} == {
+                    f"{name}/{asset}": asset.encode() for name, assets in spec.items() for asset in assets}
+            else:
+                assert not target.exists(), mode
+        print("Release archive CLI: exact binary path plus five refusal controls passed (stub gh only).")
+
 
 def main():
     if sys.argv[1:] == ["--self-test"]:
