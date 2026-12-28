@@ -104,11 +104,36 @@ fn error(e: lab::Error) -> &'static str {
 struct SourceHits {
     // Side, capacity, prewet, surface source, absorption and mean face rate.
     values: [Option<egui::Id>; 6],
+    threshold: Option<egui::Id>,
     copy: Option<Rect>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StatsKey {
+    setup: Setup,
+    pulses: u32,
+    threshold: u32,
+}
+struct StatsOwner {
+    key: StatsKey,
+    values: [Stats; 3],
+}
+#[cfg(test)]
+std::thread_local! {
+    static STATS_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn comparison_stats(study: &Comparison, threshold: u32) -> [Stats; 3] {
+    let [a, b] = study.fields();
+    [study.seed(), a, b].map(|grid| {
+        let stats = grid.stats(threshold).expect("bounded display threshold"); // i18n: literal
+        #[cfg(test)]
+        STATS_CELLS.with(|cells| cells.set(cells.get() + grid.cells().len()));
+        stats
+    })
 }
 pub(super) struct LateralPaperPanel {
     draft: Setup,
     study: Comparison,
+    stats: Option<StatsOwner>,
     requested: u32,
     threshold: u32,
     map: Map,
@@ -128,6 +153,7 @@ impl Default for LateralPaperPanel {
         Self {
             draft,
             study: Comparison::new(draft).expect("bounded lateral paper example"), // i18n: literal
+            stats: None,
             requested: 0,
             threshold: 256,
             map: Map::Saturation,
@@ -172,7 +198,24 @@ impl LateralPaperPanel {
             Err(e) => self.notice = Some(e),
         }
     }
-    fn loaded_chart_receipt(&self) -> String {
+    fn loaded_stats(&mut self) -> [Stats; 3] {
+        // The loaded fields can only be replayed/advanced from their exact
+        // admitted Setup with deterministic integer pulses. Neither an
+        // edited draft, selected map nor viewport can change this owner.
+        let key = StatsKey { setup: self.study.setup(), pulses: self.study.pulses(), threshold: self.threshold };
+        if let Some(owner) = self.stats.as_ref().filter(|owner| owner.key == key) {
+            return owner.values;
+        }
+        let values = comparison_stats(&self.study, key.threshold);
+        self.stats = Some(StatsOwner { key, values });
+        values
+    }
+    #[cfg(test)]
+    fn loaded_chart_receipt(&mut self) -> String {
+        let stats = self.loaded_stats();
+        self.loaded_chart_receipt_with_stats(stats)
+    }
+    fn loaded_chart_receipt_with_stats(&self, stats: [Stats; 3]) -> String {
         use std::fmt::Write as _;
         let setup = self.study.setup();
         let rates = setup.rates().expect("validated loaded paper rates"); // i18n: literal
@@ -205,12 +248,11 @@ impl LateralPaperPanel {
         out.push_str("trial\tpore_capacity\tpore_water\tsurface_water\tlabelled_pore\tlabelled_surface\twet_cells\twet_bounds_zero_based_inclusive\tlabelled_moment_x4_x\tlabelled_moment_x4_y\tmean_square_displacement_x\tmean_square_displacement_y\tcumulative_absorbed\tcumulative_labelled_absorbed\tcumulative_lateral\tcumulative_labelled_lateral\n"); // i18n: literal — canonical scientific TSV schema.
         let transfers = self.study.transfers();
         let fields = self.study.fields();
-        for (name, grid, transfer) in [
-            ("seed", self.study.seed(), Transfer::default()),
-            ("directional", &fields[0], transfers[0]),
-            ("isotropic", &fields[1], transfers[1]),
+        for (name, s, transfer) in [
+            ("seed", stats[0], Transfer::default()),
+            ("directional", stats[1], transfers[0]),
+            ("isotropic", stats[2], transfers[1]),
         ] {
-            let s = grid.stats(self.threshold).expect("bounded display threshold"); // i18n: literal
             let bounds =
                 s.wet_bounds.map_or_else(|| "none".to_owned(), |[x0, y0, x1, y1]| format!("{x0},{y0},{x1},{y1}")); // i18n: literal — canonical TSV value.
             let [dx, dy] = s.mean_square_displacement().map_or_else(
@@ -272,6 +314,9 @@ impl LateralPaperPanel {
         self.buttons.get(i).copied().flatten()
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
+        self.show_with_stats(ui, Self::loaded_stats);
+    }
+    fn show_with_stats(&mut self, ui: &mut Ui, get_stats: impl FnOnce(&mut Self) -> [Stats; 3]) {
         #[cfg(test)]
         {
             self.source_hits = SourceHits::default();
@@ -429,11 +474,16 @@ impl LateralPaperPanel {
                 let _ = i;
             }
             ui.label(tr("Pore wetness threshold / 1024"));
-            ui.add(egui::DragValue::new(&mut self.threshold).range(0..=lab::Q));
+            let _threshold = ui.add(egui::DragValue::new(&mut self.threshold).range(0..=lab::Q));
+            #[cfg(test)]
+            {
+                self.source_hits.threshold = Some(_threshold.id);
+            }
         });
         ui.small(tr("Display-only pore wetness: 0 counts every cell with any nonzero pore water; 1024 counts only fully saturated pores. Surface water alone does not count, and capacity-zero barriers never count."));
         ui.small(tr("Common map scale: occupancy and threshold use saturation relative to local capacity; labelled stock and capacity use whole-cell quanta out of 1024. Dark end is the zero scale (small nonzero values can share a display code), red means blocked pore, white ring means nonzero surface water. Colours identify model quantities, not pigment or display calibration."));
-        let seed = self.study.seed().stats(self.threshold).expect("bounded display threshold"); // i18n: literal
+        let stats = get_stats(self);
+        let seed = stats[0];
         ui.label(format!(
             "{}: {} · {}: {} · {}: {}",
             tr("Initial total water"),
@@ -449,29 +499,36 @@ impl LateralPaperPanel {
             self.source_hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.loaded_chart_receipt());
+            ui.ctx().copy_text(self.loaded_chart_receipt_with_stats(stats));
         }
         let titles = [tr("Directional"), tr("Isotropic control")];
         let cumulative = self.study.transfers();
         if ui.available_width() >= 520. {
             ui.columns(2, |columns| {
                 for i in 0..2 {
-                    trial(&mut columns[i], titles[i], &self.study.fields()[i], cumulative[i], self.map, self.threshold);
+                    trial(
+                        &mut columns[i],
+                        titles[i],
+                        &self.study.fields()[i],
+                        stats[i + 1],
+                        cumulative[i],
+                        self.map,
+                        self.threshold,
+                    );
                 }
             });
         } else {
             for i in 0..2 {
-                trial(ui, titles[i], &self.study.fields()[i], cumulative[i], self.map, self.threshold);
+                trial(ui, titles[i], &self.study.fields()[i], stats[i + 1], cumulative[i], self.map, self.threshold);
             }
         }
         ui.small(tr("Water amounts are conserved integer quanta with closed edges. Old surface water is admitted into old pore headroom. Each lateral face uses old normalized occupancy and a bounded share of remaining old receiver headroom. New arrivals cannot relay in that pulse. A deterministic prefix allocates old labelled volume across admitted faces, which can produce one-quantum directional label asymmetries."));
         ui.small(tr("Label displacement is a mean-square distance of labelled pore water from the initial central source, in virtual cell². It excludes surface stock; the two trials can admit different labelled pore volume. It is not measured diffusivity. No evaporation, shallow-water or pigment flow, adsorption, swelling, dry stain, actual time, real fibre calibration, treatment or artwork change is predicted."));
     }
 }
-fn trial(ui: &mut Ui, title: &str, g: &Grid, flux: Transfer, map: Map, threshold: u32) {
+fn trial(ui: &mut Ui, title: &str, g: &Grid, stats: Stats, flux: Transfer, map: Map, threshold: u32) {
     ui.strong(title);
     field_map(ui, g, map, threshold);
-    let stats = g.stats(threshold).expect("bounded field display threshold"); // i18n: literal
     metrics(ui, stats, flux);
 }
 fn field_map(ui: &mut Ui, g: &Grid, map: Map, threshold: u32) {
@@ -913,6 +970,247 @@ mod tests {
         assert_eq!(labelled, reset.replacen("Display-only map\toccupancy\n", "Display-only map\tlabelled\n", 1));
         eprintln!(
             "NATIVE LATERAL PAPER EXACT LOADED ABSORPTION CAP, REFUSED DRAFT, ACTUAL STOCK DISCRIMINATOR AND CLIPBOARD EXECUTED"
+        );
+    }
+
+    #[test]
+    fn native_lateral_paper_warm_stats_owner_keeps_exact_maps_metrics_receipt_and_replay() {
+        use egui::{
+            FullOutput, OutputCommand,
+            accesskit::{Action, ActionData, ActionRequest, TreeId},
+        };
+        let contexts = [egui::Context::default(), egui::Context::default()];
+        for ctx in &contexts {
+            crate::look::install_fonts_now(ctx);
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        }
+        let mut panels = [LateralPaperPanel::default(), LateralPaperPanel::default()];
+        for p in &mut panels {
+            p.draft = Setup { side: 31, pattern: Pattern::Mottled, ..Setup::default() };
+            p.requested = 9;
+            p.load();
+            assert_eq!(p.study.pulses(), 9);
+        }
+        let time = std::cell::Cell::new(0.);
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1100., 1800.));
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(480., 2350.));
+        let cells = 3 * 31 * 31;
+        let pair = |panels: &mut [LateralPaperPanel; 2], screen: Rect, events: Vec<Event>| {
+            time.set(time.get() + 1. / 60.);
+            let outputs: [(FullOutput, usize); 2] = std::array::from_fn(|i| {
+                STATS_CELLS.with(|n| n.set(0));
+                let ctx = &contexts[i];
+                let out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time.get()),
+                        events: events.clone(),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if i == 0 {
+                            // Exact former three numerical scans on every
+                            // frame, same native map/layout/metric consumers.
+                            panels[i].show_with_stats(ui, |p| comparison_stats(&p.study, p.threshold));
+                        } else {
+                            panels[i].show(ui);
+                        }
+                    },
+                );
+                (out, STATS_CELLS.with(std::cell::Cell::get))
+            });
+            let [(old, a), (now, b)] = outputs;
+            assert_eq!(old.shapes, now.shapes);
+            assert_eq!(old.textures_delta, now.textures_delta);
+            assert_eq!(old.platform_output.commands, now.platform_output.commands);
+            assert_eq!(panels[0].study, panels[1].study);
+            assert_eq!(panels[0].threshold, panels[1].threshold);
+            let p = &panels[1];
+            let fresh = [p.study.seed(), &p.study.fields()[0], &p.study.fields()[1]]
+                .map(|grid| grid.stats(p.threshold).unwrap());
+            let owner = p.stats.as_ref().unwrap();
+            assert!(owner.key == StatsKey { setup: p.study.setup(), pulses: p.study.pulses(), threshold: p.threshold });
+            assert_eq!(owner.values, fresh);
+            let [x, y] = [owner.values, fresh];
+            for i in 0..3 {
+                assert_eq!(x[i].wet_bounds, y[i].wet_bounds);
+                assert_eq!(x[i].labelled_moment_x4, y[i].labelled_moment_x4);
+                assert_eq!(
+                    x[i].mean_square_displacement().map(|s| s.map(f64::to_bits)),
+                    y[i].mean_square_displacement().map(|s| s.map(f64::to_bits))
+                );
+            }
+            (now, [a, b])
+        };
+        let click = |panels: &mut [LateralPaperPanel; 2], at: egui::Pos2| {
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let (mut moved, n) = pair(panels, wide, vec![Event::PointerMoved(at)]);
+            assert_eq!(n, [cells, 0]);
+            moved.textures_delta.clear();
+            let (mut press, n) = pair(panels, wide, pointer(true));
+            assert_eq!(n, [cells, 0]);
+            press.textures_delta.clear();
+            pair(panels, wide, pointer(false))
+        };
+        let (mut cold, n) = pair(&mut panels, wide, vec![]);
+        assert_eq!(n, [cells, cells]);
+        cold.textures_delta.clear();
+        let (mut warm, n) = pair(&mut panels, wide, vec![]);
+        assert_eq!(n, [cells, 0]);
+        warm.textures_delta.clear();
+        let initialized = panels[1].evidence();
+        let mut work = [0, 0];
+        for _ in 0..120 {
+            let (mut out, n) = pair(&mut panels, wide, vec![]);
+            out.textures_delta.clear();
+            assert_eq!(n, [cells, 0]);
+            work[0] += n[0];
+            work[1] += n[1];
+        }
+        assert_eq!(work, [345_960, 0]);
+        assert_eq!(panels[1].evidence(), initialized);
+        // Both column and stacked map geometry must remain exactly the
+        // former native output without revoking the numerical owner.
+        for screen in [narrow, wide] {
+            let (mut out, n) = pair(&mut panels, screen, vec![]);
+            assert_eq!(n, [cells, 0]);
+            out.textures_delta.clear();
+        }
+        // Actual map selection and other draft-only controls are not part
+        // of numerical ownership. Width changes use the same frozen data.
+        let (mut out, _) = pair(&mut panels, wide, vec![]);
+        out.textures_delta.clear();
+        for i in [1, 2, 3, 0] {
+            let at = panels[1].maps[i].unwrap().center();
+            let (mut out, n) = click(&mut panels, at);
+            assert_eq!(panels[1].map, Map::ALL[i]);
+            assert_eq!(n, [cells, 0]);
+            out.textures_delta.clear();
+        }
+        let at = panels[1].patterns[3].unwrap().center();
+        let (mut draft, n) = click(&mut panels, at);
+        assert_eq!(panels[1].draft.pattern, Pattern::GappedBarrier);
+        assert_eq!(panels[1].evidence(), initialized);
+        assert_eq!(n, [cells, 0]);
+        draft.textures_delta.clear();
+
+        // The threshold alone changes the exact wet counts/bounds but not
+        // physical stocks or labelled moments, including both endpoints.
+        let moments = panels[1].stats.as_ref().unwrap().values.map(|s| s.labelled_moment_x4);
+        let at = panels[1].maps[3].unwrap().center();
+        let (mut out, n) = click(&mut panels, at);
+        assert_eq!(n, [cells, 0]);
+        out.textures_delta.clear();
+        for threshold in [0, 256, lab::Q, lab::Q] {
+            let changed = panels[1].threshold != threshold;
+            let id = panels[1].source_hits.threshold.unwrap();
+            assert_eq!(panels[0].source_hits.threshold, Some(id));
+            let (mut out, n) = pair(
+                &mut panels,
+                wide,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetValue,
+                    target_tree: TreeId::ROOT,
+                    target_node: id.accesskit_id(),
+                    data: Some(ActionData::NumericValue(f64::from(threshold))),
+                })],
+            );
+            assert_eq!(panels[1].threshold, threshold);
+            assert_eq!(n, [cells, if changed { cells } else { 0 }]);
+            assert_eq!(panels[1].stats.as_ref().unwrap().values.map(|s| s.labelled_moment_x4), moments);
+            assert_eq!(panels[1].evidence(), initialized);
+            out.textures_delta.clear();
+            let (mut out, n) = pair(&mut panels, wide, vec![]);
+            assert_eq!(n, [cells, 0]);
+            out.textures_delta.clear();
+        }
+        // Same pulse count, different admitted spatial setup is never a
+        // cache hit. Actual native load and advance/rewind owners.
+        let at = panels[1].buttons[0].unwrap().center();
+        let (mut loaded, n) = click(&mut panels, at);
+        assert_eq!(n, [cells, cells]);
+        assert_eq!(panels[1].study.pulses(), initialized.pulses());
+        assert_ne!(panels[1].study.setup(), initialized.setup());
+        assert_eq!(panels[1].study.setup().pattern, Pattern::GappedBarrier);
+        assert_eq!(panels[1].evidence(), Comparison::replay(panels[1].draft, 9).unwrap());
+        loaded.textures_delta.clear();
+        let (mut out, n) = pair(&mut panels, wide, vec![]);
+        assert_eq!(n, [cells, 0]);
+        out.textures_delta.clear();
+        let before = panels[1].evidence();
+        let at = panels[1].buttons[1].unwrap().center();
+        let (mut advanced, n) = click(&mut panels, at);
+        assert_eq!(n, [cells, cells]);
+        assert_eq!(panels[1].study.pulses(), 10);
+        advanced.textures_delta.clear();
+        let (mut out, _) = pair(&mut panels, wide, vec![]);
+        out.textures_delta.clear();
+        let at = panels[1].buttons[2].unwrap().center();
+        let (mut rewound, n) = click(&mut panels, at);
+        assert_eq!(n, [cells, cells]);
+        assert_eq!(panels[1].evidence(), before);
+        rewound.textures_delta.clear();
+        // Invalid draft/replay and exact same loaded replay do not revoke
+        // the admitted deterministic products.
+        for p in &mut panels {
+            p.draft.side = 10;
+        }
+        let (mut out, n) = pair(&mut panels, wide, vec![]);
+        assert_eq!(n, [cells, 0]);
+        out.textures_delta.clear();
+        let at = panels[1].buttons[0].unwrap().center();
+        let (mut refused, n) = click(&mut panels, at);
+        assert_eq!(n, [cells, 0]);
+        assert_eq!(panels[1].notice, Some(lab::Error::Setup));
+        assert_eq!(panels[1].evidence(), before);
+        refused.textures_delta.clear();
+        for p in &mut panels {
+            p.draft = p.study.setup();
+        }
+        let (mut out, n) = pair(&mut panels, wide, vec![]);
+        assert_eq!(n, [cells, 0]);
+        out.textures_delta.clear();
+        let at = panels[1].buttons[0].unwrap().center();
+        let (mut replayed, n) = click(&mut panels, at);
+        assert_eq!(n, [cells, 0]);
+        assert!(panels[1].notice.is_none());
+        assert_eq!(panels[1].evidence(), before);
+        replayed.textures_delta.clear();
+
+        // Actual native Copy must produce the same complete current loaded
+        // receipt and every chart stock byte, without another statistics
+        // traversal. The summary comes from the very same drawn owner.
+        let (mut out, _) = pair(&mut panels, wide, vec![]);
+        out.textures_delta.clear();
+        let at = panels[1].source_hits.copy.unwrap().center();
+        let (mut copied, n) = click(&mut panels, at);
+        assert_eq!(n, [cells, 0]);
+        let p = &panels[1];
+        let fresh = [p.study.seed(), &p.study.fields()[0], &p.study.fields()[1]].map(|g| g.stats(p.threshold).unwrap());
+        let report = p.loaded_chart_receipt_with_stats(fresh);
+        assert!(
+            copied
+                .platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, OutputCommand::CopyText(text) if text == &report))
+        );
+        copied.textures_delta.clear();
+        STATS_CELLS.with(|n| n.set(0));
+        assert_eq!(panels[1].loaded_chart_receipt(), report);
+        assert_eq!(STATS_CELLS.with(std::cell::Cell::get), 0);
+        eprintln!(
+            "NATIVE LATERAL PAPER EXACT PAIR MAPS, STATS, 120 WARM FRAMES, THRESHOLDS AND LOADED RECEIPT EXECUTED"
         );
     }
 
