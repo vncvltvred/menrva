@@ -125,6 +125,12 @@ impl Shape {
     }
 }
 pub(super) const PALETTE_TILE: f32 = 120.0;
+
+#[cfg(test)]
+std::thread_local! {
+    // Named projection input slots, copied filled entries, Compact fixed rows.
+    static PALETTE_CARD_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
 /// A swatch held this long is taken out of its palette.
 const SWATCH_HOLD: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -2051,8 +2057,7 @@ impl Colours {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     for (i, p) in palettes.iter().enumerate() {
-                        let filled: Vec<(usize, u32)> =
-                            p.colors.iter().enumerate().filter_map(|(slot, c)| c.map(|c| (slot, c))).collect();
+                        let filled = palette_card_filled(&p.colors, self.palette_cards);
                         let body_height = if self.palette_cards {
                             filled.len().div_ceil(3) as f32 * PALETTE_TILE
                         } else {
@@ -2144,20 +2149,9 @@ impl Colours {
                 self.swatch_touch(ui, session, tile, i, &p.name, slot, Some(rgb));
             }
         } else {
-            let cells: Vec<Option<u32>> = p.colors.iter().take(30).copied().collect();
-            for row in 0..3 {
-                let line =
-                    Rect::from_min_size(pos2(below.left(), below.top() + 36.0 * row as f32), vec2(below.width(), 36.0));
-                let corners = match row {
-                    0 => [8.0, 8.0, 0.0, 0.0],
-                    2 => [0.0, 0.0, 12.0, 12.0],
-                    _ => [0.0; 4],
-                };
-                let part = cells.get(row * 10..row * 10 + 10).unwrap_or(&[]);
-                for (c, (cell, rgb)) in paint_row(ui, line, part, EMPTY_SLOT, corners).into_iter().enumerate() {
-                    self.swatch_touch(ui, session, cell, i, &p.name, row * 10 + c, rgb);
-                }
-            }
+            compact_palette_grid(ui, below, &p.colors, |cell, slot, rgb| {
+                self.swatch_touch(ui, session, cell, i, &p.name, slot, rgb);
+            });
         }
     }
 
@@ -2667,6 +2661,49 @@ fn palette_swatch_label(name: &str, slot: usize, rgb: Option<u32>) -> String {
     }
 }
 
+/// Only named Cards need the sparse, indexed projection. Compact draws
+/// all thirty original slots, including empty ones, from the same snapshot.
+fn palette_card_filled(colors: &[Option<u32>], cards: bool) -> Vec<(usize, u32)> {
+    if !cards {
+        return Vec::new();
+    }
+    let filled: Vec<_> = colors.iter().enumerate().filter_map(|(slot, c)| c.map(|c| (slot, c))).collect();
+    #[cfg(test)]
+    PALETTE_CARD_WORK.with(|work| {
+        let [slots, entries, rows] = work.get();
+        work.set([slots + colors.len(), entries + filled.len(), rows]);
+    });
+    filled
+}
+
+/// The ordinary Palette list's Compact card (distinct from the Compact
+/// Colour picker). Borrow complete ten-slot rows, preserving the previous
+/// whole-row omission for any malformed short snapshot. Paint all cells in
+/// a row before registering their same ordered touch actions.
+fn compact_palette_grid(ui: &Ui, below: Rect, colors: &[Option<u32>], mut visit: impl FnMut(Rect, usize, Option<u32>)) {
+    let cells = &colors[..colors.len().min(30)];
+    for row in 0..3 {
+        let Some(part) = cells.get(row * 10..row * 10 + 10).and_then(|part| part.try_into().ok()) else {
+            continue;
+        };
+        let line = Rect::from_min_size(pos2(below.left(), below.top() + 36.0 * row as f32), vec2(below.width(), 36.0));
+        let corners = match row {
+            0 => [8.0, 8.0, 0.0, 0.0],
+            2 => [0.0, 0.0, 12.0, 12.0],
+            _ => [0.0; 4],
+        };
+        #[cfg(test)]
+        PALETTE_CARD_WORK.with(|work| {
+            let [slots, entries, rows] = work.get();
+            work.set([slots, entries, rows + 1]);
+        });
+        for (c, (cell, rgb)) in paint_fixed_row::<10>(ui, line, part, EMPTY_SLOT, corners, true).into_iter().enumerate()
+        {
+            visit(cell, row * 10 + c, rgb);
+        }
+    }
+}
+
 /// Move the already-localized, owned tile name into the exact one-section
 /// layout. Appending it to an empty job copied its text buffer again.
 fn palette_tile_name_job(name: String, lettering: Color32) -> egui::text::LayoutJob {
@@ -3091,6 +3128,216 @@ mod tests {
         current.palettes.choose_default(4);
         frame(&mut old, &mut current, vec![]);
         assert_eq!(current.palette_name(), rows[4].name);
+    }
+
+    #[test]
+    fn native_palette_list_compact_grid_borrows_slots_and_preserves_former_draw_hits_and_actions() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        use menrva_engine::palette::{self, Palette};
+        // Literal former Compact card's slot copy and per-row placement
+        // vectors, with identical pre-existing paint callback and hit order.
+        // The former sparse projection is compared separately below.
+        fn former_grid(ui: &Ui, below: Rect, colors: &[Option<u32>], mut visit: impl FnMut(Rect, usize, Option<u32>)) {
+            let cells: Vec<Option<u32>> = colors.iter().take(30).copied().collect();
+            for row in 0..3 {
+                let line =
+                    Rect::from_min_size(pos2(below.left(), below.top() + 36.0 * row as f32), vec2(below.width(), 36.0));
+                let corners = match row {
+                    0 => [8.0, 8.0, 0.0, 0.0],
+                    2 => [0.0, 0.0, 12.0, 12.0],
+                    _ => [0.0; 4],
+                };
+                let part = cells.get(row * 10..row * 10 + 10).unwrap_or(&[]);
+                for (c, (cell, rgb)) in paint_row(ui, line, part, EMPTY_SLOT, corners).into_iter().enumerate() {
+                    visit(cell, row * 10 + c, rgb);
+                }
+            }
+        }
+
+        let below = Rect::from_min_size(pos2(101.25, 144.75), vec2(359.5, 108.));
+        let colors = (0..40).map(|i| (i % 3 != 1).then_some(0x123456 + 0x101 * i)).collect::<Vec<_>>();
+        let (a_ctx, b_ctx) = (egui::Context::default(), egui::Context::default());
+        crate::look::install_fonts_now(&a_ctx);
+        crate::look::install_fonts_now(&b_ctx);
+        let geometry = |ctx: &egui::Context, colors: &[Option<u32>], old: bool| {
+            let mut slots = Vec::new();
+            let output = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    slots.clear();
+                    let place = |rect, slot, color| slots.push((rect, slot, color));
+                    if old {
+                        former_grid(ui, below, colors, place);
+                    } else {
+                        compact_palette_grid(ui, below, colors, place);
+                    }
+                },
+            );
+            (output, slots)
+        };
+        for n in [0, 1, 9, 10, 12, 19, 20, 29, 30, 31, 40, 30] {
+            let colors = &colors[..n];
+            let old_filled = colors.iter().enumerate().filter_map(|(slot, c)| c.map(|c| (slot, c))).collect::<Vec<_>>();
+            let compact = palette_card_filled(colors, false);
+            assert!(compact.is_empty() && compact.capacity() == 0);
+            assert_eq!(palette_card_filled(colors, true), old_filled, "named projection retains every original slot");
+            let (a, slots_a) = geometry(&a_ctx, colors, true);
+            let (b, slots_b) = geometry(&b_ctx, colors, false);
+            assert_eq!(slots_a, slots_b, "all actual hit rectangles, colors and original slots");
+            assert_eq!(slots_a.len(), n.min(30) / 10 * 10);
+            assert_eq!(a.shapes, b.shapes);
+            let a_jobs = a_ctx.tessellate(a.shapes, a.pixels_per_point);
+            let b_jobs = b_ctx.tessellate(b.shapes, b.pixels_per_point);
+            assert_eq!(a_jobs.len(), b_jobs.len());
+            for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                assert_eq!(a.clip_rect, b.clip_rect);
+                let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) = (&a.primitive, &b.primitive)
+                else {
+                    panic!("ordinary palette grid uses meshes");
+                };
+                assert_eq!(a.texture_id, b.texture_id);
+                assert_eq!(a.indices, b.indices);
+                assert_eq!(a.vertices, b.vertices);
+            }
+        }
+
+        // Actual Palette list work, not just a call to a new helper. Three
+        // full slot records with sparse contents; count each real egui pass.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("menrva-palette-list-grid-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let authored = (0..3).map(|i| Palette::new(format!("Grid {i}"), colors.iter().copied())).collect::<Vec<_>>();
+        let original = palette::write_store(&authored, 0);
+        let open = |file: &str| {
+            let path = scratch.0.join(file);
+            std::fs::write(&path, &original).unwrap();
+            Colours { palettes: Palettes::open(path.to_string_lossy().into_owned()), ..Default::default() }
+        };
+        let (mut former, mut current) = (open("former.json"), open("current.json"));
+        let (former_session, current_session) = (CanvasSession::new(16, 16), CanvasSession::new(16, 16));
+        former.set_rgb(&former_session, 0xC1358A);
+        current.set_rgb(&current_session, 0xC1358A);
+        let ctx = egui::Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut look = Look::default();
+        let body = Rect::from_min_size(pos2(80., 80.), vec2(PANEL_WIDTH, 600.));
+        let visible_filled = authored.iter().map(|p| p.colors.iter().flatten().count()).sum::<usize>();
+        for cards in [false, false, true, true, false] {
+            current.palette_cards = cards;
+            PALETTE_CARD_WORK.with(|work| work.set([0; 3]));
+            let mut passes = 0;
+            let _ = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 900.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    passes += 1;
+                    current.palettes_view(ui, &mut look, &current_session, body, body.top(), 500.);
+                },
+            );
+            assert!(passes > 0);
+            let expected = if cards { [90 * passes, visible_filled * passes, 0] } else { [0, 0, 9 * passes] };
+            assert_eq!(PALETTE_CARD_WORK.with(std::cell::Cell::get), expected);
+        }
+        assert_eq!(std::fs::read_to_string(scratch.0.join("current.json")).unwrap(), original);
+
+        // Old and current native grid with the exact swatch action/identity
+        // owner, not synthetic colour selection. Compare keyboard activation,
+        // empty-cell placement, focus handoff and persisted current slot.
+        let (a_ctx, b_ctx) = (egui::Context::default(), egui::Context::default());
+        crate::look::install_fonts_now(&a_ctx);
+        crate::look::install_fonts_now(&b_ctx);
+        let draw = |ctx: &egui::Context, c: &mut Colours, session: &CanvasSession, old: bool, time, events| {
+            let mut placed = Vec::new();
+            let output = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::unique("palette compact list rows")).fixed_pos(below.min).show(
+                        ui.ctx(),
+                        |ui| {
+                            let p = c.palettes.list()[0].clone();
+                            placed.clear();
+                            let place = |rect, slot, rgb| {
+                                placed.push((palette_swatch_id(ui, "palette list", 0, &p.name, slot, rgb), rect));
+                                c.swatch_touch(ui, session, rect, 0, &p.name, slot, rgb);
+                            };
+                            if old {
+                                former_grid(ui, below, &p.colors, place);
+                            } else {
+                                compact_palette_grid(ui, below, &p.colors, place);
+                            }
+                        },
+                    );
+                },
+            );
+            (output, placed)
+        };
+        let mut time = 0.;
+        let mut pair = |former: &mut Colours, current: &mut Colours, events: Vec<Event>| {
+            time += 1. / 60.;
+            let (a, ids_a) = draw(&a_ctx, former, &former_session, true, time, events.clone());
+            let (b, ids_b) = draw(&b_ctx, current, &current_session, false, time, events);
+            assert_eq!(ids_a, ids_b);
+            assert_eq!(a.shapes, b.shapes);
+            assert_eq!(former.rgb(), current.rgb());
+            assert_eq!(former_session.color(), current_session.color());
+            assert_eq!(former.palettes.list(), current.palettes.list());
+            (a, b, ids_a)
+        };
+        let key = |key, pressed| {
+            vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
+        };
+        for _ in 0..3 {
+            pair(&mut former, &mut current, vec![]);
+        }
+        let (_, _, ids) = pair(&mut former, &mut current, vec![]);
+        assert_eq!(ids.len(), 30);
+        for &(id, rect) in &ids {
+            assert_eq!(a_ctx.read_response(id).unwrap().rect, rect);
+            assert_eq!(b_ctx.read_response(id).unwrap().rect, rect);
+        }
+        a_ctx.memory_mut(|m| m.request_focus(ids[0].0));
+        b_ctx.memory_mut(|m| m.request_focus(ids[0].0));
+        pair(&mut former, &mut current, vec![]);
+        let (a, b, _) = pair(&mut former, &mut current, key(Key::Enter, true));
+        let rgb = authored[0].colors[0].unwrap();
+        let label = palette_swatch_label(&authored[0].name, 0, Some(rgb));
+        for output in [a, b] {
+            assert!(output.platform_output.events.iter().any(|event| matches!(event, egui::output::OutputEvent::Clicked(info) if info.label.as_deref()==Some(label.as_str()))));
+        }
+        assert_eq!(to_hex(current.rgb()), rgb);
+        pair(&mut former, &mut current, key(Key::Enter, false));
+        a_ctx.memory_mut(|m| m.request_focus(ids[1].0));
+        b_ctx.memory_mut(|m| m.request_focus(ids[1].0));
+        pair(&mut former, &mut current, vec![]);
+        pair(&mut former, &mut current, key(Key::Space, true));
+        pair(&mut former, &mut current, key(Key::Space, false));
+        let (_, _, after) = pair(&mut former, &mut current, vec![]);
+        assert_eq!(current.palettes.list()[0].colors[1], Some(rgb));
+        assert_eq!(a_ctx.memory(|m| m.focused()), Some(after[1].0));
+        assert_eq!(b_ctx.memory(|m| m.focused()), Some(after[1].0));
+        assert_ne!(after[1].0, ids[1].0);
+        assert_eq!(after[1].1, ids[1].1);
+        assert_eq!(
+            std::fs::read(scratch.0.join("former.json")).unwrap(),
+            std::fs::read(scratch.0.join("current.json")).unwrap()
+        );
     }
 
     #[test]
