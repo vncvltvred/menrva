@@ -344,6 +344,11 @@ const STRUCTURED: Color32 = Color32::from_rgb(122, 188, 167);
 const BROKEN: Color32 = Color32::from_rgb(144, 147, 167);
 const UP: Color32 = Color32::from_rgb(225, 163, 90);
 const DOWN: Color32 = Color32::from_rgb(109, 174, 211);
+
+#[cfg(test)]
+std::thread_local! {
+    static RHEOLOGY_PLOT_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn structure_bar(ui: &mut Ui, p: Point) {
     ui.horizontal_wrapped(|ui| {
         ui.colored_label(STRUCTURED, tr("Structured fraction"));
@@ -369,17 +374,38 @@ fn chart(ui: &mut Ui, r: &LoopReport, metric: Metric) {
     let painter = ui.painter();
     painter.rect_filled(rect, 2., ui.visuals().extreme_bg_color);
     let plot = |p: Point| {
+        #[cfg(test)]
+        RHEOLOGY_PLOT_POINTS.with(|work| work.set(work.get() + 1));
         pos2(
             rect.left() + rect.width() * p.shear as f32 / r.protocol.peak as f32,
             rect.bottom() - rect.height() * (metric.value(p) / scale) as f32,
         )
     };
+    // Actual stepped protocols admit at most 32 intervals, including
+    // their one shared peak endpoint. Reuse one small stack buffer for
+    // each branch, preserving all separate line segments before markers.
+    let mut positions = [egui::Pos2::ZERO; rheo::MAX_LEVELS as usize + 1];
     for (points, color) in [(&r.up, UP), (&r.down, DOWN)] {
-        for pair in points.windows(2) {
-            painter.line_segment([plot(pair[0]), plot(pair[1])], Stroke::new(1.5, color));
-        }
-        for &p in points {
-            painter.circle_filled(plot(p), 2., color);
+        if let Some(positions) = positions.get_mut(..points.len()) {
+            for (position, &point) in positions.iter_mut().zip(points) {
+                *position = plot(point);
+            }
+            for pair in positions.windows(2) {
+                painter.line_segment([pair[0], pair[1]], Stroke::new(1.5, color));
+            }
+            for &position in positions.iter() {
+                painter.circle_filled(position, 2., color);
+            }
+        } else {
+            // Defensive full-quality path for an externally assembled
+            // report outside the actual bounded protocol. Never truncate
+            // samples or allocate an unbounded coordinate buffer.
+            for pair in points.windows(2) {
+                painter.line_segment([plot(pair[0]), plot(pair[1])], Stroke::new(1.5, color));
+            }
+            for &p in points {
+                painter.circle_filled(plot(p), 2., color);
+            }
         }
     }
     ui.small(tr("Lines connect sampled end-of-dwell points; they do not denote an integrated continuous ramp."));
@@ -397,6 +423,225 @@ fn matched(ui: &mut Ui, label: &str, p: Point) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_rheology_chart_reuses_exact_bounded_line_and_marker_positions() {
+        use egui::{Context, Pos2, RawInput, Shape};
+
+        // Literal former chart. Retain the same shared scale, each line
+        // before its branch's markers, and the two coincident peak circles.
+        fn former_chart(ui: &mut Ui, r: &LoopReport, metric: Metric, work: &std::cell::Cell<usize>) {
+            let max = r.up.iter().chain(&r.down).map(|&p| metric.value(p)).fold(0., f64::max);
+            let scale = max.max(1e-12);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(UP, tr("Ascending"));
+                ui.colored_label(DOWN, tr("Descending"));
+                ui.label(format!("{} 0–{max:.5} · {} 0–{:.4}", metric.label(), tr("Shear"), q(r.protocol.peak)));
+            });
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 480.), 132.), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, 2., ui.visuals().extreme_bg_color);
+            let plot = |p: Point| {
+                work.set(work.get() + 1);
+                pos2(
+                    rect.left() + rect.width() * p.shear as f32 / r.protocol.peak as f32,
+                    rect.bottom() - rect.height() * (metric.value(p) / scale) as f32,
+                )
+            };
+            for (points, color) in [(&r.up, UP), (&r.down, DOWN)] {
+                for pair in points.windows(2) {
+                    painter.line_segment([plot(pair[0]), plot(pair[1])], Stroke::new(1.5, color));
+                }
+                for &p in points {
+                    painter.circle_filled(plot(p), 2., color);
+                }
+            }
+            ui.small(tr(
+                "Lines connect sampled end-of-dwell points; they do not denote an integrated continuous ramp.",
+            ));
+        }
+
+        let default = rheo::stepped_loop(Material::default(), Protocol::default()).unwrap();
+        let min = rheo::stepped_loop(
+            Material {
+                initial_structure: 0,
+                recovery: 0,
+                breakdown: 0,
+                eta_structured: rheo::ONE,
+                ..Material::default()
+            },
+            Protocol { levels: rheo::MIN_LEVELS, peak: rheo::MIN_LEVELS, dwell: 1, final_rest: 0 },
+        )
+        .unwrap();
+        let max = rheo::stepped_loop(
+            Material { breakdown: 0, ..Material::default() },
+            Protocol {
+                levels: rheo::MAX_LEVELS,
+                peak: rheo::MAX_SHEAR,
+                dwell: rheo::MAX_HOLD,
+                final_rest: rheo::MAX_HOLD,
+            },
+        )
+        .unwrap();
+        assert_eq!(max.up.len(), rheo::MAX_LEVELS as usize + 1);
+        assert_eq!(max.up.last(), max.down.last(), "actual one shared peak receipt");
+        assert!(min.up.iter().chain(&min.down).all(|p| p.structure == 0.));
+        assert_eq!(max.signed_stress_gap, 0.);
+        // No such report is admitted by the core. Preserve the defensive
+        // rendering path without silent truncation if one is assembled.
+        let mut oversized = max.clone();
+        oversized.up.push(*oversized.up.last().unwrap());
+        let mut short = default.clone();
+        short.up.clear();
+        short.down.truncate(1);
+        let cases = [default, min, max, oversized, short];
+
+        let (former, current) = (Context::default(), Context::default());
+        crate::look::install_fonts_now(&former);
+        crate::look::install_fonts_now(&current);
+        let mut time = 0.;
+        // Shapes retain exact source emission order and bit coordinates,
+        // including separate strokes, marker colors/radii, and shared peak.
+        fn marks(shape: &Shape, out: &mut Vec<Shape>) {
+            match shape {
+                Shape::LineSegment { .. } | Shape::Circle(_) => out.push(shape.clone()),
+                Shape::Vec(children) => children.iter().for_each(|s| marks(s, out)),
+                _ => {}
+            }
+        }
+        let bits = |p: Pos2| (p.x.to_bits(), p.y.to_bits());
+        let former_count = |len: usize| len + 2 * len.saturating_sub(1);
+        let current_count = |len: usize| if len <= rheo::MAX_LEVELS as usize + 1 { len } else { former_count(len) };
+        for r in &cases {
+            let original = r.clone();
+            for metric in Metric::ALL {
+                for width in [39.5, 319.75, 480., 800.] {
+                    time += 1. / 60.;
+                    let raw = || RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 650.))),
+                        time: Some(time),
+                        ..Default::default()
+                    };
+                    let old_work = std::cell::Cell::new(0);
+                    let mut old_passes = 0;
+                    let mut new_passes = 0;
+                    RHEOLOGY_PLOT_POINTS.with(|work| work.set(0));
+                    let a = former.clone().run_ui(raw(), |ui| {
+                        old_passes += 1;
+                        former_chart(ui, r, metric, &old_work);
+                    });
+                    let b = current.clone().run_ui(raw(), |ui| {
+                        new_passes += 1;
+                        chart(ui, r, metric);
+                    });
+                    assert_eq!(old_work.get(), old_passes * (former_count(r.up.len()) + former_count(r.down.len())));
+                    assert_eq!(
+                        RHEOLOGY_PLOT_POINTS.with(std::cell::Cell::get),
+                        new_passes * (current_count(r.up.len()) + current_count(r.down.len()))
+                    );
+                    assert_eq!(a.shapes, b.shapes, "exact native chart/labels and ordered shapes");
+                    let mut old_marks = Vec::new();
+                    let mut new_marks = Vec::new();
+                    for shape in &a.shapes {
+                        marks(&shape.shape, &mut old_marks);
+                    }
+                    for shape in &b.shapes {
+                        marks(&shape.shape, &mut new_marks);
+                    }
+                    assert_eq!(
+                        old_marks.len(),
+                        r.up.len() + r.up.len().saturating_sub(1) + r.down.len() + r.down.len().saturating_sub(1)
+                    );
+                    assert_eq!(old_marks.len(), new_marks.len());
+                    for (a, b) in old_marks.iter().zip(&new_marks) {
+                        match (a, b) {
+                            (
+                                Shape::LineSegment { points: a, stroke: sa },
+                                Shape::LineSegment { points: b, stroke: sb },
+                            ) => {
+                                assert_eq!((*a).map(bits), (*b).map(bits));
+                                assert_eq!(sa, sb);
+                            }
+                            (Shape::Circle(a), Shape::Circle(b)) => {
+                                assert_eq!(bits(a.center), bits(b.center));
+                                assert_eq!(a.radius.to_bits(), b.radius.to_bits());
+                                assert_eq!(a.fill, b.fill);
+                                assert_eq!(a.stroke, b.stroke);
+                            }
+                            _ => panic!("same former shape kind and order"),
+                        }
+                    }
+                    let a_jobs = former.tessellate(a.shapes, a.pixels_per_point);
+                    let b_jobs = current.tessellate(b.shapes, b.pixels_per_point);
+                    assert!(!a_jobs.is_empty());
+                    assert_eq!(a_jobs.len(), b_jobs.len());
+                    for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                        assert_eq!(a.clip_rect, b.clip_rect);
+                        let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) =
+                            (&a.primitive, &b.primitive)
+                        else {
+                            panic!("actual rheology plots use ordinary meshes");
+                        };
+                        assert_eq!(a.texture_id, b.texture_id);
+                        assert_eq!(a.indices, b.indices);
+                        assert_eq!(a.vertices, b.vertices);
+                    }
+                }
+            }
+            assert_eq!(*r, original, "drawing cannot change the protocol, branch samples or receipts");
+        }
+        assert_eq!((former_count(33) * 2, current_count(33) * 2), (194, 66));
+        assert_eq!((former_count(5) * 2, current_count(5) * 2), (26, 10));
+
+        // Actual complete page uses the admitted loop, not the current
+        // draft or independent manual state. Refusal retains exact old
+        // results; loading a new material retires the chart.
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut panel = RheologyPanel::default();
+        let mut time = 0.;
+        let mut frame = |panel: &mut RheologyPanel| {
+            time += 1. / 60.;
+            let mut passes = 0;
+            RHEOLOGY_PLOT_POINTS.with(|work| work.set(0));
+            let _ = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 2000.))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    passes += 1;
+                    panel.show(ui);
+                },
+            );
+            let expected = panel.loop_result.as_ref().map_or(0, |r| r.up.len() + r.down.len());
+            assert_eq!(RHEOLOGY_PLOT_POINTS.with(std::cell::Cell::get), passes * expected);
+        };
+        frame(&mut panel);
+        panel.protocol.levels = rheo::MAX_LEVELS;
+        panel.run_loop();
+        let original = panel.loop_result.clone().unwrap();
+        assert_eq!(original.up.len(), 33);
+        for metric in Metric::ALL {
+            panel.metric = metric;
+            frame(&mut panel);
+            frame(&mut panel);
+            assert_eq!(panel.loop_result.as_ref(), Some(&original));
+        }
+        panel.hold(rheo::ONE);
+        panel.protocol.peak = 1; // invalid smaller than loaded intervals
+        panel.run_loop();
+        frame(&mut panel);
+        assert_eq!(panel.loop_result.as_ref(), Some(&original));
+        panel.protocol = Protocol::default();
+        panel.run_loop();
+        frame(&mut panel);
+        assert_eq!(panel.loop_result.as_ref().unwrap().up.len(), 5);
+        panel.load();
+        frame(&mut panel);
+        assert!(panel.loop_result.is_none());
+    }
+
     #[test]
     fn actual_rheology_panel_native_click_hold_rest_loop_refusal_and_frozen_inputs() {
         let mut panel = RheologyPanel::default();
