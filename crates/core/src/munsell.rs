@@ -5,6 +5,7 @@
 //! Out-of-gamut entries preserve their notation and carry an explicit flag.
 use std::sync::OnceLock;
 pub mod estimate;
+pub mod hue_paths;
 pub mod measurement;
 pub mod memory_colour;
 pub mod path;

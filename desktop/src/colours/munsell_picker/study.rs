@@ -17,6 +17,7 @@ use crate::look::{Weight, argb, text_in};
 use crate::panel::PANEL_TITLE;
 
 mod estimate;
+mod hue_paths;
 mod lab;
 mod measurement;
 mod path;
@@ -118,6 +119,7 @@ pub(super) struct StudyState {
     difference: Option<(u32, u32, f64)>,
     alternatives: Option<GamutAlternatives>,
     context: lab::ContextState,
+    hue_paths: hue_paths::State,
     appearance: lab::AppearanceState,
     path: path::PathState,
     shadow: shadow::ShadowState,
@@ -555,6 +557,9 @@ impl MunsellPicker {
             for message in note.lines() {
                 line(ui, width, 16.0, message, 10.5, Weight::Medium);
             }
+        }
+        if kind == Reference::Chroma {
+            self.study.hue_paths.show(ui, width, base.with("equal-Y chroma paths"), index); // i18n: literal — stable widget identity.
         }
         if refs.is_empty() {
             line(ui, width, 24.0, tr("No tabulated references for this selection."), 11.0, Weight::Regular);
