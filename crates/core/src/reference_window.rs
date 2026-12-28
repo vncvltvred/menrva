@@ -1680,6 +1680,140 @@ mod tests {
     }
 
     #[test]
+    fn native_previous_restore_reconciles_absent_reference_slots_and_restores_displaced_exact_pictures() {
+        use std::{fs, path::PathBuf};
+        let root = folder("previous-reference-slots");
+        fs::create_dir_all(&root).unwrap();
+        let store = crate::gallery::ArtworkStore::open(path(&root));
+        let dir = PathBuf::from(store.new_folder(None));
+        let seed = CanvasSession::new(64, 48);
+        seed.set_reference_window(state());
+        assert_eq!(seed.add_reference_window(state()), Some(1));
+        assert_eq!(seed.add_reference_window(state()), Some(2));
+        seed.set_reference_picture_at(1, picture(8, 6));
+        seed.save(path(&dir)).unwrap();
+        drop(seed);
+        let primary = dir.join(REFERENCE_PICTURE);
+        let extra_one = dir.join(more_picture(0));
+        let extra_two = dir.join(more_picture(1));
+        let a_extra = fs::read(&extra_one).unwrap();
+        assert!(!primary.exists() && !extra_two.exists());
+
+        let b = CanvasSession::open(path(&dir)).unwrap();
+        b.set_reference_picture(picture(11, 9));
+        b.clear_reference_picture_at(1);
+        b.set_reference_picture_at(2, picture(13, 7));
+        assert!(b.set_name("Later reference stage".to_owned())); // i18n: literal — native fixture title
+        b.save(path(&dir)).unwrap();
+        drop(b);
+        let later_primary = fs::read(&primary).unwrap();
+        let later_extra = fs::read(&extra_two).unwrap();
+        let previous = dir.join(crate::previous::FOLDER);
+        assert!(!previous.join(REFERENCE_PICTURE).exists());
+        assert_eq!(fs::read(previous.join(more_picture(0))).unwrap(), a_extra);
+        assert!(!extra_one.exists());
+        let unrelated = dir.join("unrelated-root.txt");
+        fs::write(&unrelated, b"not a Reference slot").unwrap(); // i18n: literal — native fixture
+        let similar = dir.join("reference-999.png");
+        fs::write(&similar, b"not an admitted Reference slot").unwrap(); // i18n: literal — native fixture
+
+        assert!(store.restore_previous_version(path(&dir)));
+        assert!(!primary.exists() && !extra_two.exists());
+        assert_eq!(fs::read(&extra_one).unwrap(), a_extra);
+        assert_eq!(fs::read(previous.join(REFERENCE_PICTURE)).unwrap(), later_primary);
+        assert_eq!(fs::read(previous.join(more_picture(1))).unwrap(), later_extra);
+        let earlier = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(earlier.reference_picture(), None);
+        assert_eq!(earlier.reference_picture_at(1), Some(a_extra.clone()));
+        assert_eq!(earlier.reference_picture_at(2), None);
+        drop(earlier);
+
+        assert!(store.restore_previous_version(path(&dir)));
+        assert_eq!(fs::read(&primary).unwrap(), later_primary);
+        assert!(!extra_one.exists());
+        assert_eq!(fs::read(&extra_two).unwrap(), later_extra);
+        let later = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(later.reference_picture(), Some(later_primary));
+        assert_eq!(later.reference_picture_at(1), None);
+        assert_eq!(later.reference_picture_at(2), Some(later_extra));
+        assert_eq!(fs::read(&unrelated).unwrap(), b"not a Reference slot");
+        assert_eq!(fs::read(&similar).unwrap(), b"not an admitted Reference slot");
+        drop(later);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_previous_restore_interrupted_after_keep_preserves_sole_earlier_stage_on_restart_and_retry() {
+        use crate::project::cut_short;
+        use std::{
+            fs,
+            panic::{AssertUnwindSafe, catch_unwind},
+            path::PathBuf,
+        };
+        let root = folder("previous-reference-interrupted");
+        fs::create_dir_all(&root).unwrap();
+        let store = crate::gallery::ArtworkStore::open(path(&root));
+        let dir = PathBuf::from(store.new_folder(None));
+        let a = CanvasSession::new(64, 48);
+        a.set_reference_window(state());
+        assert!(a.set_name("Earlier artwork".to_owned())); // i18n: literal — native fixture title
+        a.save(path(&dir)).unwrap();
+        drop(a);
+        let marker = dir.join("artwork.json");
+        let reference = dir.join(REFERENCE_PICTURE);
+        let a_document = fs::read(&marker).unwrap();
+        assert!(!reference.exists());
+
+        let b = CanvasSession::open(path(&dir)).unwrap();
+        b.set_reference_picture(picture(11, 8));
+        assert!(b.set_name("Displaced artwork".to_owned())); // i18n: literal — native fixture title
+        b.save(path(&dir)).unwrap();
+        drop(b);
+        let b_document = fs::read(&marker).unwrap();
+        let b_reference = fs::read(&reference).unwrap();
+        assert_ne!(a_document, b_document);
+        let previous = dir.join(crate::previous::FOLDER);
+        let restoring = dir.join("previous.restoring");
+        let a_note = fs::read(previous.join("kept.txt")).unwrap();
+        assert_eq!(fs::read(previous.join("artwork.json")).unwrap(), a_document);
+        assert!(!previous.join(REFERENCE_PICTURE).exists());
+
+        // The existing native interruption harness stops the real Gallery
+        // restoration just after B was kept and before A has moved in.
+        cut_short::after(Some(0));
+        let interrupted = catch_unwind(AssertUnwindSafe(|| store.restore_previous_version(path(&dir))));
+        cut_short::after(None);
+        assert!(interrupted.err().is_some_and(|e| e.is::<cut_short::Ended>()));
+        assert_eq!(fs::read(&marker).unwrap(), b_document);
+        assert_eq!(fs::read(&reference).unwrap(), b_reference);
+        assert_eq!(fs::read(previous.join("artwork.json")).unwrap(), b_document);
+        assert_eq!(fs::read(previous.join(REFERENCE_PICTURE)).unwrap(), b_reference);
+        assert_eq!(fs::read(restoring.join("artwork.json")).unwrap(), a_document);
+        assert_eq!(fs::read(restoring.join("kept.txt")).unwrap(), a_note);
+        assert!(!restoring.join(REFERENCE_PICTURE).exists());
+
+        // Reinitialize the real Gallery, then retry. B is the currently
+        // visible/kept version; the earlier A survives only in restoring.
+        // Neither Gallery nor direct native restore may erase that evidence.
+        drop(store);
+        let restarted = crate::gallery::ArtworkStore::open(path(&root));
+        assert!(!restarted.restore_previous_version(path(&dir)));
+        assert_eq!(crate::previous::restore(&dir).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(restoring.join("artwork.json")).unwrap(), a_document);
+        assert_eq!(fs::read(restoring.join("kept.txt")).unwrap(), a_note);
+        assert_eq!(fs::read(&marker).unwrap(), b_document);
+        assert_eq!(fs::read(&reference).unwrap(), b_reference);
+        assert_eq!(fs::read(previous.join("artwork.json")).unwrap(), b_document);
+        assert_eq!(fs::read(previous.join(REFERENCE_PICTURE)).unwrap(), b_reference);
+        let reopened = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(reopened.reference_picture(), Some(b_reference));
+        drop(reopened);
+        drop(restarted);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn native_saved_reference_read_refusal_preserves_exact_pixels_until_selected_clear() {
         use crate::project::recovery_read_hook::with_error;
         use std::{fs, io::ErrorKind};

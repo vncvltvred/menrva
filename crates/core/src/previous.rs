@@ -163,6 +163,12 @@ pub(crate) fn kept(dir: &Path) -> Option<KeptVersion> {
 /// before: whole, or (failing) not at all, the last version left as it was. False if the folder
 /// holds no artwork yet (nothing to keep).
 pub(crate) fn keep(dir: &Path, why: Why) -> io::Result<bool> {
+    keep_checked(dir, why, |_| Ok(()))
+}
+
+/// The caller may verify the exact new version before it displaces the old.
+/// A failed check leaves the old previous version in its original place.
+fn keep_checked(dir: &Path, why: Why, check: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<bool> {
     if !dir.join(DOCUMENT).is_file() {
         return Ok(false);
     }
@@ -172,7 +178,8 @@ pub(crate) fn keep(dir: &Path, why: Why) -> io::Result<bool> {
     let made = (|| {
         mirror(dir, &making, true)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        crate::storage::write(making.join(NOTE), format!("{now}\n{}\n", why.note()))
+        crate::storage::write(making.join(NOTE), format!("{now}\n{}\n", why.note()))?;
+        check(&making)
     })();
     if let Err(e) = made {
         let _ = fs::remove_dir_all(&making);
@@ -188,6 +195,126 @@ pub(crate) fn forget(dir: &Path) -> bool {
     at.exists() && fs::remove_dir_all(at).is_ok()
 }
 
+/// Open a specific ordinary Reference member, not an arbitrary root
+/// filename. Actual absence is distinct from any read or identity refusal.
+fn open_reference(path: &Path) -> io::Result<Option<(fs::File, crate::storage::OwnedPath)>> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => return Err(io::Error::other("unavailable previous-version reference file")), // i18n: literal — internal recovery diagnostic
+    };
+    #[cfg(test)]
+    crate::project::recovery_read_hook::reading(path)?;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        fs::File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let file = fs::File::options().read(true).custom_flags(0x0020_0000).open(path)?;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("unavailable previous-version reference file")); // i18n: literal — internal recovery diagnostic
+        }
+        file
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = fs::File::open(path)?;
+    let actual = file.metadata()?;
+    if !actual.is_file() || actual.len() != before.len() || actual.modified()? != before.modified()? {
+        return Err(io::Error::other("previous-version reference file changed")); // i18n: literal — internal recovery diagnostic
+    }
+    let owner = crate::storage::OwnedPath::from_open_file(path, &file)?;
+    owner.verify()?;
+    Ok(Some((file, owner)))
+}
+
+fn same_reference_bytes(a: &mut fs::File, b: &mut fs::File) -> io::Result<bool> {
+    use std::io::{Read as _, Seek as _};
+    let mut remaining = a.metadata()?.len();
+    if b.metadata()?.len() != remaining {
+        return Ok(false);
+    }
+    a.rewind()?;
+    b.rewind()?;
+    let window = remaining.min(64 * 1024) as usize;
+    let mut left = vec![0; window];
+    let mut right = vec![0; window];
+    while remaining != 0 {
+        let n = remaining.min(window as u64) as usize;
+        a.read_exact(&mut left[..n])?;
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok(a.read(&mut [0])? == 0 && b.read(&mut [0])? == 0)
+}
+
+/// A live Reference picture absent from the chosen earlier version. Its
+/// actual original and the new kept copy are independent evidence; never
+/// remove a live name merely because the staged version omits that name.
+struct RetiredReference {
+    name: PathBuf,
+    source: fs::File,
+    owner: crate::storage::OwnedPath,
+    copy: Option<fs::File>,
+}
+
+impl RetiredReference {
+    fn check_copy(&mut self, making: &Path) -> io::Result<()> {
+        let Some((mut copy, check)) = open_reference(&making.join(&self.name))? else {
+            return Err(io::Error::other("new kept reference copy is unavailable")); // i18n: literal — internal recovery diagnostic
+        };
+        self.owner.verify()?;
+        if !same_reference_bytes(&mut self.source, &mut copy)? {
+            return Err(io::Error::other("new kept reference copy differs")); // i18n: literal — internal recovery diagnostic
+        }
+        check.verify()?;
+        self.owner.verify()?;
+        self.copy = Some(copy);
+        Ok(())
+    }
+
+    fn verify_kept(&mut self, kept: &Path) -> io::Result<()> {
+        let copy = self.copy.as_mut().ok_or_else(|| io::Error::other("no retained reference copy"))?; // i18n: literal — internal recovery diagnostic
+        let check = crate::storage::OwnedPath::from_open_file(&kept.join(&self.name), copy)?;
+        self.owner.verify()?;
+        check.verify()?;
+        if !same_reference_bytes(&mut self.source, copy)? {
+            return Err(io::Error::other("new kept reference copy differs")); // i18n: literal — internal recovery diagnostic
+        }
+        check.verify()?;
+        self.owner.verify()
+    }
+}
+
+fn reference_retirements(dir: &Path, restoring: &Path) -> io::Result<Vec<RetiredReference>> {
+    use crate::reference_window::{MOST_REFERENCE_WINDOWS, REFERENCE_PICTURE, more_picture};
+    let names = std::iter::once(REFERENCE_PICTURE.to_owned()).chain((0..MOST_REFERENCE_WINDOWS - 1).map(more_picture));
+    let mut out = Vec::new();
+    for name in names {
+        let name = PathBuf::from(name);
+        match fs::symlink_metadata(restoring.join(&name)) {
+            Ok(meta) if meta.file_type().is_file() => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::Error::other("earlier reference is not a regular file")), // i18n: literal — internal recovery diagnostic
+        }
+        if let Some((source, owner)) = open_reference(&dir.join(&name))? {
+            out.push(RetiredReference { name, source, owner, copy: None });
+        }
+    }
+    Ok(out)
+}
+
 /// Puts the kept version of the artwork in `dir` back, keeping the version it replaces in its
 /// place (a restore undone by restoring again). The artwork mustn't be open. False if no version
 /// is kept.
@@ -198,17 +325,52 @@ pub(crate) fn restore(dir: &Path) -> io::Result<bool> {
     }
     // the kept version staged beside the artwork first: keeping the one it replaces takes its place
     let restoring = dir.join(RESTORING);
-    let _ = fs::remove_dir_all(&restoring);
-    fs::create_dir_all(&restoring)?;
+    // A prior interrupted restore can be the only retained earlier
+    // evidence after its keep succeeded. Never erase it on a blind retry.
+    fs::create_dir(&restoring)?;
     if let Err(e) = mirror(&kept_at, &restoring, false) {
         let _ = fs::remove_dir_all(&restoring);
         return Err(e);
     }
-    let _ = fs::remove_file(restoring.join(NOTE));
-    if let Err(e) = keep(dir, Why::Restored) {
-        let _ = fs::remove_dir_all(&restoring);
-        return Err(e);
+    let mut retirements = match reference_retirements(dir, &restoring) {
+        Ok(retirements) => retirements,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&restoring);
+            return Err(e);
+        }
+    };
+    let kept = keep_checked(dir, Why::Restored, |making| {
+        for reference in &mut retirements {
+            reference.check_copy(making)?;
+        }
+        Ok(())
+    });
+    match kept {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = fs::remove_dir_all(&restoring);
+            return Err(io::Error::other("current artwork disappeared during restore")); // i18n: literal — internal recovery diagnostic
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&restoring);
+            return Err(e);
+        }
     }
+    // The old current version is now the kept one; the selected earlier
+    // artwork exists independently in the restoring stage. Exercise this
+    // actual interruption boundary before any of its live files change.
+    crate::project::cut_short::step();
+    // The displaced version is now kept. Retire only the exact live
+    // Reference members it holds independently and that the earlier
+    // version does not have. Do this before the restored document marker.
+    // On any later refusal leave the staged earlier version recoverable.
+    for reference in &mut retirements {
+        reference.verify_kept(&kept_at)?;
+    }
+    for reference in retirements {
+        reference.owner.remove()?;
+    }
+    let _ = fs::remove_file(restoring.join(NOTE));
     // its files moved into place, the document last (an artwork whose document is there is whole)
     let mut files = Vec::new();
     list_files(&restoring, Path::new(""), &mut files)?;
@@ -445,6 +607,50 @@ mod tests {
         assert_eq!(read(&dir, "layers/1.png").as_deref(), Some("layer 1, garbage"));
         assert_eq!(read(&dir, "layers/3.png").as_deref(), Some("layer 3"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn previous_reference_removal_refuses_unavailable_source_and_existing_restore_evidence() {
+        use crate::project::recovery_read_hook::with_error;
+        let dir = folder("reference-retirement");
+        write(&dir, DOCUMENT, "before picture");
+        assert!(keep(&dir, Why::Opened).unwrap());
+        write(&dir, DOCUMENT, "after picture");
+        let reference = dir.join(crate::reference_window::REFERENCE_PICTURE);
+        fs::write(&reference, b"exact newer reference bytes").unwrap(); // i18n: literal — native fixture
+        let unrelated = dir.join("unrelated.txt");
+        fs::write(&unrelated, b"unrelated root file").unwrap(); // i18n: literal — native fixture
+
+        // A real source read refusal cannot authorize deleting the reference
+        // or replacing the previous version, even when its marker is absent.
+        assert!(with_error(&reference, 0, io::ErrorKind::PermissionDenied, || restore(&dir)).is_err());
+        assert_eq!(read(&dir, DOCUMENT).as_deref(), Some("after picture")); // i18n: literal — native fixture
+        assert_eq!(read(&dir.join(FOLDER), DOCUMENT).as_deref(), Some("before picture")); // i18n: literal — native fixture
+        assert_eq!(fs::read(&reference).unwrap(), b"exact newer reference bytes");
+        assert!(!dir.join(RESTORING).exists());
+
+        // A previously interrupted restore's staged evidence is never
+        // removed to make room for an unreviewed fresh attempt.
+        let prior_stage = dir.join(RESTORING);
+        fs::create_dir(&prior_stage).unwrap();
+        let evidence = prior_stage.join("retained-evidence");
+        fs::write(&evidence, b"other restore evidence").unwrap(); // i18n: literal — native fixture
+        assert!(restore(&dir).is_err());
+        assert_eq!(fs::read(&evidence).unwrap(), b"other restore evidence");
+        assert_eq!(fs::read(&reference).unwrap(), b"exact newer reference bytes");
+        fs::remove_dir_all(&prior_stage).unwrap();
+
+        assert!(restore(&dir).unwrap());
+        assert!(!reference.exists());
+        assert_eq!(
+            fs::read(dir.join(FOLDER).join(crate::reference_window::REFERENCE_PICTURE)).unwrap(),
+            b"exact newer reference bytes"
+        );
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated root file");
+        assert!(restore(&dir).unwrap());
+        assert_eq!(fs::read(&reference).unwrap(), b"exact newer reference bytes");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated root file");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// One version kept, the newest: a new one takes the old one's place, whole; with no version
