@@ -1405,9 +1405,29 @@ impl MeshView {
     /// now on: `map` premultiplied, its grey taking the place of the material's value as far as
     /// it covers (any size); none, the material's own everywhere.
     pub fn set_channel_view(&mut self, gpu: &Gpu, part: usize, channel: usize, map: Option<&wgpu::TextureView>) {
+        self.set_channel_view_with_health(gpu, part, channel, map, || !gpu.is_lost() && gpu.errors() == 0);
+    }
+
+    fn set_channel_view_with_health(
+        &mut self,
+        gpu: &Gpu,
+        part: usize,
+        channel: usize,
+        map: Option<&wgpu::TextureView>,
+        healthy: impl FnOnce() -> bool,
+    ) {
         let Some(p) = self.parts.get_mut(part) else { return };
         let Some(slot) = p.views.get_mut(channel).filter(|_| channel == 1 || channel == 2) else { return };
-        *slot = map.unwrap_or(&self.blank).clone();
+        let wanted = map.unwrap_or(&self.blank);
+        // A canvas redraw often changes the pixels of the very same
+        // composite view. Its current bind already reads those live pixels;
+        // leave the entire part's bindings alone unless the view changes.
+        // If the device is known unhealthy, preserve the prior attempted
+        // rebind rather than treating an earlier binding as a valid hit.
+        if &*slot == wanted && healthy() {
+            return;
+        }
+        *slot = wanted.clone();
         p.bind = part_bind(&gpu.device, &self.part_layout, &self.sampler, &p.views, &p.uniform);
     }
 
@@ -4903,6 +4923,185 @@ mod tests {
             assert_eq!(draw_studio(&mut view), old);
             assert_eq!(gpu.errors(), 0);
         }
+    }
+
+    #[test]
+    fn actual_painted_material_channels_reuse_only_the_current_exact_composite_view() {
+        use menrva_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MODEL CHANNEL BIND GPU");
+        };
+        const SIDE: u32 = 16;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -2 -1 0\nv 0 -1 0\nv 0 1 0\nv -2 1 0\nv 2 -1 0\nv 2 1 0\n\
+             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl A\nf 1/1 2/2 3/3 4/4\nusemtl B\nf 2/1 5/2 6/3 3/4\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mesh.parts.len(), 2);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, format, 1);
+        view.show_environment(&gpu, false);
+        view.set_base(&gpu, 0, [0.78, 0.34, 0.13]);
+        view.set_base(&gpu, 1, [0.21, 0.52, 0.73]);
+        view.set_material(&gpu, 0, 0.74, 0.35);
+        view.set_material(&gpu, 1, 0.55, 0.15);
+        view.orbit = view.upright_orbit(0.13, 0.07, 6.0);
+        view.lights = vec![Light { place: [0.0, 0.0, 8.0], color: [1.0; 3], intensity: 0.36 }];
+        let clear = [0.0; 4];
+        let picture = |view: &mut MeshView| view.picture(&gpu, 121, 81, clear).unwrap();
+        let plain = picture(&mut view);
+        assert!(plain.chunks_exact(4).any(|p| p[3] == 255));
+
+        let new_canvas = || {
+            let mut doc = Document::new(SIDE, SIDE);
+            doc.background_visible = false;
+            let canvas = crate::Canvas::new(&gpu, &doc).unwrap();
+            (canvas, doc)
+        };
+        let pixels = |grey: u8| [grey, grey, grey, 255].repeat((SIDE * SIDE) as usize);
+        let edit = |canvas: &mut crate::Canvas, doc: &mut Document, grey: u8| {
+            let old_count = canvas.composites();
+            canvas.write_layer(doc.current(), pixels(grey));
+            canvas.render(&gpu, doc, None);
+            assert!(canvas.composites() > old_count, "actual material canvas composited anew");
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), pixels(grey));
+        };
+        // The actual former setter always rebuilt the complete part bind
+        // from its exact current slots. Compare that native descriptor and
+        // actual pixels without replacing any material data or canvas state.
+        let eager_pair = |view: &mut MeshView, part: usize| {
+            let current = picture(view);
+            let old = view.parts[part].bind.clone();
+            let p = &view.parts[part];
+            let eager = part_bind(&gpu.device, &view.part_layout, &view.sampler, &p.views, &p.uniform);
+            assert_ne!(eager, old);
+            view.parts[part].bind = eager;
+            let former = picture(view);
+            assert_eq!(former, current, "actual former eager part bind and current live view");
+            view.parts[part].bind = old;
+            current
+        };
+        let initial_a = view.parts[0].bind.clone();
+        let initial_b = view.parts[1].bind.clone();
+        let (mut rough, mut rough_doc) = new_canvas();
+        edit(&mut rough, &mut rough_doc, 32);
+        let rough_view = rough.composite_view().clone();
+        view.set_channel_view(&gpu, 0, 1, Some(rough.composite_view()));
+        let rough_bind = view.parts[0].bind.clone();
+        assert_ne!(rough_bind, initial_a);
+        assert_eq!(view.parts[1].bind, initial_b);
+        let smooth = eager_pair(&mut view, 0);
+        assert_ne!(smooth, plain, "actual painted roughness affects rendered geometry");
+
+        edit(&mut rough, &mut rough_doc, 220);
+        assert_eq!(rough.composite_view(), &rough_view);
+        view.set_channel_view(&gpu, 0, 1, Some(rough.composite_view()));
+        assert_eq!(view.parts[0].bind, rough_bind, "same live view needs no new group");
+        let coarse = eager_pair(&mut view, 0);
+        assert_ne!(coarse, smooth, "changed same-view roughness is read by the retained group");
+
+        for undo in [true, false] {
+            let old_count = rough.composites();
+            if undo {
+                assert!(rough.undo_step().is_some());
+                rough.undo();
+            } else {
+                assert!(rough.redo_step().is_some());
+                rough.redo();
+            }
+            rough.render(&gpu, &mut rough_doc, None);
+            assert!(rough.composites() > old_count);
+            assert_eq!(rough.composite_view(), &rough_view);
+            assert_eq!(rough.read_composite(&gpu).unwrap(), pixels(if undo { 32 } else { 220 }));
+            view.set_channel_view(&gpu, 0, 1, Some(rough.composite_view()));
+            assert_eq!(view.parts[0].bind, rough_bind);
+            let expected = if undo { &smooth } else { &coarse };
+            assert_eq!(&picture(&mut view), expected);
+        }
+
+        let (mut metal, mut metal_doc) = new_canvas();
+        edit(&mut metal, &mut metal_doc, 0);
+        let metal_view = metal.composite_view().clone();
+        view.set_channel_view(&gpu, 0, 2, Some(&metal_view));
+        let both = view.parts[0].bind.clone();
+        assert_ne!(both, rough_bind);
+        assert_eq!(view.parts[0].views[1], rough_view);
+        let dielectric = eager_pair(&mut view, 0);
+        edit(&mut metal, &mut metal_doc, 255);
+        assert_eq!(metal.composite_view(), &metal_view);
+        view.set_channel_view(&gpu, 0, 2, Some(metal.composite_view()));
+        assert_eq!(view.parts[0].bind, both);
+        // Calling the older unchanged roughness slot must keep the current
+        // complete binding, not resurrect its earlier group without metal.
+        view.set_channel_view(&gpu, 0, 1, Some(&rough_view));
+        assert_eq!(view.parts[0].bind, both);
+        let conductive = eager_pair(&mut view, 0);
+        assert_ne!(conductive, dielectric, "actual painted metalness changes despite stable view");
+
+        view.set_channel_view(&gpu, 1, 2, Some(&metal_view));
+        let other = view.parts[1].bind.clone();
+        assert_ne!(other, initial_b);
+        assert_eq!(view.parts[0].bind, both);
+        assert_eq!(view.parts[0].views[2], metal_view);
+        let two_parts = eager_pair(&mut view, 1);
+
+        // Equal bytes in a distinct Canvas are not equal view identity.
+        // The other part and other channel keep their current exact owners.
+        let (mut replacement, mut replacement_doc) = new_canvas();
+        edit(&mut replacement, &mut replacement_doc, 220);
+        assert_ne!(replacement.id(), rough.id());
+        assert_ne!(replacement.composite_view(), &rough_view);
+        assert_eq!(replacement.read_composite(&gpu).unwrap(), rough.read_composite(&gpu).unwrap());
+        let replacement_view = replacement.composite_view().clone();
+        view.set_channel_view(&gpu, 0, 1, Some(&replacement_view));
+        let replaced = view.parts[0].bind.clone();
+        assert_ne!(replaced, both);
+        assert_eq!(view.parts[1].bind, other);
+        assert_eq!(view.parts[0].views[1], replacement_view);
+        assert_eq!(view.parts[0].views[2], metal_view);
+        assert_eq!(eager_pair(&mut view, 0), two_parts);
+
+        edit(&mut rough, &mut rough_doc, 5);
+        assert_eq!(picture(&mut view), two_parts, "detached old roughness source cannot bleed into the new binding");
+        edit(&mut replacement, &mut replacement_doc, 66);
+        assert_eq!(replacement.composite_view(), &replacement_view);
+        view.set_channel_view(&gpu, 0, 1, Some(&replacement_view));
+        assert_eq!(view.parts[0].bind, replaced);
+        assert_ne!(eager_pair(&mut view, 0), two_parts);
+
+        // A deterministic unhealthy observation, not a simulated driver
+        // fault: the actual setter must still attempt the former fresh
+        // binding. Returning to a healthy observation keeps that new group.
+        let before_retry = picture(&mut view);
+        view.set_channel_view_with_health(&gpu, 0, 1, Some(&replacement_view), || false);
+        let retry = view.parts[0].bind.clone();
+        assert_ne!(retry, replaced);
+        assert_eq!(picture(&mut view), before_retry);
+        view.set_channel_view(&gpu, 0, 1, Some(&replacement_view));
+        assert_eq!(view.parts[0].bind, retry);
+
+        let owners = |view: &MeshView| view.parts.iter().map(|p| (p.views.clone(), p.bind.clone())).collect::<Vec<_>>();
+        let before = owners(&view);
+        let before_picture = picture(&mut view);
+        for (part, channel) in [(usize::MAX, 1), (2, 2), (0, 0), (0, 3), (1, 4), (0, usize::MAX)] {
+            view.set_channel_view(&gpu, part, channel, Some(&rough_view));
+        }
+        assert_eq!(owners(&view), before, "invalid channel or part cannot replace any view or group");
+        assert_eq!(picture(&mut view), before_picture);
+        let blank = view.blank.clone();
+        for (part, channel) in [(0, 1), (0, 2), (1, 2)] {
+            let before = view.parts[part].bind.clone();
+            view.set_channel_view(&gpu, part, channel, None);
+            let cleared = view.parts[part].bind.clone();
+            assert_ne!(cleared, before, "real clear changes the bound source");
+            assert_eq!(view.parts[part].views[channel], blank);
+            view.set_channel_view(&gpu, part, channel, None);
+            view.set_channel_view(&gpu, part, channel, Some(&blank));
+            assert_eq!(view.parts[part].bind, cleared, "already blank is an exact binding no-op");
+        }
+        assert_eq!(picture(&mut view), plain);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
