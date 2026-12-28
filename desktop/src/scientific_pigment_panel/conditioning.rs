@@ -3,6 +3,7 @@ use super::*;
 use menrva_core::pigment_mixture::conditioning::{
     self as cond, BandStudy, Bounds, CsvSourceReceipt, Interval, Readings, Study,
 };
+use std::cmp::Ordering;
 
 struct Imported {
     label: String,
@@ -247,6 +248,38 @@ impl ConditioningPanel {
     fn exact_range(i: Interval) -> String {
         format!("[{:.17e}, {:.17e}]", i.lo, i.hi)
     }
+    fn display_range(i: Interval, concealed: bool) -> String {
+        if concealed { Self::exact_range(i) } else { Self::range(i) }
+    }
+    // Parse only a presentation string, never feed it back to a study.
+    // The conservative nearby test avoids even this small formatting work
+    // for ordinary bands. A displayed value has either nine fractional
+    // digits or ten significant digits in the existing scientific range.
+    fn compact_value(value: f64, scientific: bool) -> Option<f64> {
+        if scientific { format!("{value:.9e}").parse().ok() } else { format!("{value:.9}").parse().ok() }
+    }
+    fn concealed_boundary(value: f64, boundary: f64, direction: Ordering, scientific: bool) -> bool {
+        let nearby = if scientific { boundary.abs() * 2e-9 } else { 1e-9 };
+        value.partial_cmp(&boundary) == Some(direction)
+            && (value - boundary).abs() <= nearby
+            && Self::compact_value(value, scientific)
+                .is_some_and(|shown| shown.partial_cmp(&boundary) != Some(direction))
+    }
+    fn concealed_interval_gap(a: Interval, b: Interval) -> bool {
+        // Only actual non-overlap can appear as overlap after monotone
+        // rounding. Work with the two opposing endpoints, in either order.
+        let (left, right) = if a.hi < b.lo {
+            (a.hi, b.lo)
+        } else if b.hi < a.lo {
+            (b.hi, a.lo)
+        } else {
+            return false;
+        };
+        right - left <= right.abs() * 2e-9
+            && Self::compact_value(left, true)
+                .zip(Self::compact_value(right, true))
+                .is_some_and(|(shown_left, shown_right)| shown_left >= shown_right)
+    }
     fn text(report: &Evaluated) -> String {
         let study = &report.study;
         let mut text = format!(
@@ -293,13 +326,22 @@ impl ConditioningPanel {
     }
     fn band_ui(ui: &mut Ui, b: &BandStudy) {
         ui.strong(format!("{} nm", b.nm));
-        ui.label(format!("{} {:.9}  /  {:.9}  ·  Δ {:.9}", tr("Backings:"), b.g0, b.g1, b.contrast()));
+        let contrast = b.contrast();
+        let backings = tr("Backings:");
+        if Self::concealed_boundary(contrast, mix::MIN_BACKING_CONTRAST, Ordering::Less, false) {
+            // Keep this existing comparison line, revealing the numerical
+            // guard only when its compact display would disagree with it.
+            ui.label(format!("{} {:.9}  /  {:.9}  ·  Δ {:.17e}", backings, b.g0, b.g1, contrast));
+        } else {
+            ui.label(format!("{} {:.9}  /  {:.9}  ·  Δ {:.9}", backings, b.g0, b.g1, contrast));
+        }
         ui.label(format!("{} {:.9}  /  {:.9}  ·  Δ {:.9}", tr("Film readings:"), b.y0, b.y1, b.film_separation()));
+        let hidden_gap = Self::concealed_interval_gap(b.observed0, b.observed1);
         ui.small(format!(
             "{} {} / {}",
             tr("Admitted reading intervals:"),
-            Self::range(b.observed0),
-            Self::range(b.observed1)
+            Self::display_range(b.observed0, hidden_gap),
+            Self::display_range(b.observed1, hidden_gap)
         ));
         if b.weak_backing() {
             ui.label(tr("Backing contrast below the existing strict fit guard (0.05). A resolution enclosure does not override it."));
@@ -322,15 +364,28 @@ impl ConditioningPanel {
                     "R  {}\nT  {}\nK  {}\nS  {}",
                     Self::range(r),
                     Self::range(t),
-                    Self::range(k),
-                    Self::range(s)
+                    Self::display_range(
+                        k,
+                        Self::concealed_boundary(k.hi, mix::MAX_COEFFICIENT, Ordering::Greater, true)
+                    ),
+                    Self::display_range(
+                        s,
+                        Self::concealed_boundary(s.hi, mix::MAX_COEFFICIENT, Ordering::Greater, true)
+                    )
                 ));
                 if k.hi > mix::MAX_COEFFICIENT || s.hi > mix::MAX_COEFFICIENT {
                     ui.small(tr("Enclosure extends beyond the strict fit coefficient range; it is diagnostic only."));
                 }
             }
             Bounds::TransmissionUnresolved { r, t } => {
-                ui.label(format!("R  {}\nT  {}", Self::range(r), Self::range(t)));
+                ui.label(format!(
+                    "R  {}\nT  {}",
+                    Self::range(r),
+                    Self::display_range(
+                        t,
+                        Self::concealed_boundary(t.lo, mix::MIN_FIT_TRANSMITTANCE, Ordering::Less, true)
+                    )
+                ));
                 ui.small(tr("No reliable positive lower transmission bound at the strict inverse threshold (0.000001). Separate finite K and S ranges are not reported."));
             }
             _ => {}
@@ -835,6 +890,157 @@ mod tests {
         assert_eq!(strong.counts, (mix::N, 0, 0, mix::N));
         assert_eq!(strong.counts, ConditioningPanel::counts(&strong.study));
         assert_eq!(COUNT_VISITS.with(std::cell::Cell::get), mix::N);
+    }
+
+    #[test]
+    fn actual_inverse_band_display_reveals_only_rounding_concealed_classifications() {
+        fn report(g0: f64, g1: f64, y0: f64, y1: f64, thickness: f64) -> Evaluated {
+            let mut csv = format!("{}\n", cond::CSV_HEADER);
+            for nm in mix::wavelengths() {
+                csv.push_str(&format!("{nm},{g0:.17e},{g1:.17e},{y0:.17e},{y1:.17e}\n"));
+            }
+            let mut p = ConditioningPanel::default();
+            p.import("Exact local boundary fixture", csv.as_bytes()).unwrap();
+            p.d = thickness;
+            p.step = 0.;
+            p.confirmed = true;
+            p.evaluate();
+            p.report.take().unwrap()
+        }
+        fn visible(report: &Evaluated) -> Vec<String> {
+            fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(s) => s.iter().for_each(|s| collect(s, texts)),
+                    _ => {}
+                }
+            }
+            let copy = ConditioningPanel::text(report);
+            let ctx = Context::default();
+            crate::look::install_fonts_now(&ctx);
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1300., 700.))),
+                    ..Default::default()
+                },
+                |ui| ConditioningPanel::band_ui(ui, &report.study.bands[0]),
+            );
+            out.textures_delta.clear();
+            let mut texts = vec![];
+            for shape in &out.shapes {
+                collect(&shape.shape, &mut texts);
+            }
+            assert_eq!(ConditioningPanel::text(report), copy);
+            assert!(!texts.is_empty());
+            texts
+        }
+        let guard = mix::MIN_BACKING_CONTRAST;
+        for (contrast, reveal) in [(guard.next_down(), true), (guard, false), (guard.next_up(), false), (0.049, false)]
+        {
+            let source = Readings::virtual_uniform(0.8, 1.7, 0.37, 0., contrast, 0.).unwrap();
+            let owner =
+                report(source.dark[0], source.light[0], source.film_over_dark[0], source.film_over_light[0], 0.37);
+            let b = &owner.study.bands[0];
+            assert_eq!(b.contrast().to_bits(), contrast.to_bits());
+            let shown = visible(&owner);
+            let old = format!("{} {:.9}  /  {:.9}  ·  Δ {:.9}", tr("Backings:"), b.g0, b.g1, contrast);
+            let full = format!("{} {:.9}  /  {:.9}  ·  Δ {:.17e}", tr("Backings:"), b.g0, b.g1, contrast);
+            assert_eq!(shown.contains(&full), reveal);
+            assert_eq!(shown.contains(&old), !reveal);
+            assert_eq!(b.weak_backing(), contrast < guard);
+        }
+
+        for (a, reading_b, reveal) in
+            [(0.25, 0.25000000001, true), (0.25000000001, 0.25, true), (0.25, 0.25, false), (0.25, 0.2501, false)]
+        {
+            let owner = report(0., 1., a, reading_b, 0.37);
+            let b = &owner.study.bands[0];
+            let shown = visible(&owner);
+            let old = format!(
+                "{} {} / {}",
+                tr("Admitted reading intervals:"),
+                ConditioningPanel::range(b.observed0),
+                ConditioningPanel::range(b.observed1)
+            );
+            let full = format!(
+                "{} {} / {}",
+                tr("Admitted reading intervals:"),
+                ConditioningPanel::exact_range(b.observed0),
+                ConditioningPanel::exact_range(b.observed1)
+            );
+            assert_eq!(shown.contains(&full), reveal);
+            assert_eq!(shown.contains(&old), !reveal);
+            assert_eq!(b.overlap(), a == reading_b);
+        }
+
+        // A real positive lower-bound interval, widened by software
+        // arithmetic around the existing threshold, can print as exactly
+        // 1e-6 while the core correctly withholds finite K/S intervals.
+        for (film_light, reveal) in [(1e-12, true), (0.99e-12, false)] {
+            let owner = report(0., 1., 0., film_light, 0.37);
+            let Bounds::TransmissionUnresolved { r, t } = owner.study.bands[0].bounds else {
+                panic!("expected actual unresolved transmission");
+            };
+            assert!(t.lo < mix::MIN_FIT_TRANSMITTANCE);
+            let shown = visible(&owner);
+            let old = format!("R  {}\nT  {}", ConditioningPanel::range(r), ConditioningPanel::range(t));
+            let full = format!("R  {}\nT  {}", ConditioningPanel::range(r), ConditioningPanel::exact_range(t));
+            assert_eq!(shown.contains(&full), reveal);
+            assert_eq!(shown.contains(&old), !reveal);
+        }
+        let owner = report(0., 1., 0., 1.000000001e-12, 0.37);
+        let Bounds::Enclosure { r, t, k, s } = owner.study.bands[0].bounds else {
+            panic!("expected admitted enclosure above threshold");
+        };
+        assert!(t.lo >= mix::MIN_FIT_TRANSMITTANCE);
+        assert!(visible(&owner).contains(&format!(
+            "R  {}\nT  {}\nK  {}\nS  {}",
+            ConditioningPanel::range(r),
+            ConditioningPanel::range(t),
+            ConditioningPanel::range(k),
+            ConditioningPanel::range(s)
+        )));
+
+        // Independently authored pure absorption or scattering numerical
+        // boundary readings. They do not claim a valid point coefficient
+        // above the model guard; the diagnostic may enclose such limits.
+        for scattering in [false, true] {
+            for (coefficient, reveal) in [
+                (mix::MAX_COEFFICIENT + 0.0002, true),
+                (mix::MAX_COEFFICIENT + 0.002, false),
+                (mix::MAX_COEFFICIENT - 0.002, false),
+            ] {
+                let d = 1e-6;
+                let (dark, light) = if scattering {
+                    (coefficient * d / (1. + coefficient * d), 1.)
+                } else {
+                    (0., (-2. * coefficient * d).exp())
+                };
+                let owner = report(0., 1., dark, light, d);
+                let Bounds::Enclosure { r, t, k, s } = owner.study.bands[0].bounds else {
+                    panic!("expected actual coefficient enclosure");
+                };
+                let bounded = if scattering { s } else { k };
+                assert_eq!(bounded.hi > mix::MAX_COEFFICIENT, coefficient > mix::MAX_COEFFICIENT);
+                let shown = visible(&owner);
+                let old = format!(
+                    "R  {}\nT  {}\nK  {}\nS  {}",
+                    ConditioningPanel::range(r),
+                    ConditioningPanel::range(t),
+                    ConditioningPanel::range(k),
+                    ConditioningPanel::range(s)
+                );
+                let full = format!(
+                    "R  {}\nT  {}\nK  {}\nS  {}",
+                    ConditioningPanel::range(r),
+                    ConditioningPanel::range(t),
+                    ConditioningPanel::display_range(k, !scattering),
+                    ConditioningPanel::display_range(s, scattering)
+                );
+                assert_eq!(shown.contains(&full), reveal);
+                assert_eq!(shown.contains(&old), !reveal);
+            }
+        }
     }
 
     #[test]
