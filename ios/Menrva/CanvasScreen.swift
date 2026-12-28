@@ -419,6 +419,7 @@ struct CanvasScreen: View {
                     onCancel: {
                         model.leaveUnsaved = nil
                         model.afterLeaving = nil
+                        if model.scene.open, model.layersShown { model.scene.refreshMeshThumbnails() }
                     },
                     onAction: { model.leaveWithoutSaving() }
                 )

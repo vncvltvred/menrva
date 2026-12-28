@@ -3241,12 +3241,14 @@ final class CanvasModel {
     private func reopenedAgain(_ count: UInt64) {
         reopenedSeen = count
         resetLayerThumbnails()
+        scene.resetMeshThumbnails(recovery: count, verifyCatalog: true)
         scene.resetMaterialThumbnails()
         _ = scene.follow()
         refresh()
         refreshView()
         refreshThumbnails()
         scene.refreshMaterialThumbnails()
+        if layersShown { scene.refreshMeshThumbnails() }
     }
 
     /// A save failed, for `reason`: said the first time since one last succeeded (the storage full
@@ -3279,6 +3281,7 @@ final class CanvasModel {
     /// The artwork is being left: nothing goes on watching it.
     func stopWatching() {
         activeModelThumbnailOwner.revoke()
+        scene.stopMeshThumbnails()
         saveWatch?.invalidate()
         saveWatch = nil
         settling?.invalidate()

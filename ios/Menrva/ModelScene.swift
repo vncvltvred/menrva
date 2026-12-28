@@ -90,6 +90,8 @@ final class ModelScene {
     private(set) var lockedMeshes: [Bool] = []
     private(set) var activeMeshes: [Int] = []
     private(set) var meshThumbnails: [Int: UIImage] = [:]
+    @ObservationIgnored private let meshThumbnailOwner = SubmeshThumbnailOwner<UIImage>()
+    @ObservationIgnored private var meshThumbnailVisit: SubmeshThumbnailOwner<UIImage>.Visit?
     /// The channel painted: 0 its colour, 1 roughness, 2 metalness.
     private(set) var channel = 0
     /// A channel's tile is chosen (blue, the layer's row not): painting goes to that channel of the
@@ -146,7 +148,7 @@ final class ModelScene {
         submeshes = info?.submeshes ?? []
         readMeshes()
         openSubmesh = nil
-        meshThumbnails = [:]
+        resetMeshThumbnails(recovery: session.reopenedAfterLoss())
         session.setSelectionXRay(on: AppSettings.shared.selectionXRay)
         warnings = session.takeModelWarnings().map { modelWarningName(warning: $0) }
         channel = Int(session.modelChannel())
@@ -254,21 +256,64 @@ final class ModelScene {
         model.refreshThumbnails()
     }
 
-    /// Draws each mesh's picture again, as the model is seen now, off the main thread.
-    func refreshMeshThumbnails() {
-        guard open else { return }
+    /// Retire queued and collected mesh thumbnails when the native scene is replaced or left.
+    /// The already-entered native read retains its slot until it actually returns.
+    func stopMeshThumbnails() {
+        meshThumbnailOwner.revoke()
+        meshThumbnailVisit = nil
+        meshThumbnails = [:]
+    }
+
+    func resetMeshThumbnails(recovery: UInt64, verifyCatalog: Bool = false) {
+        stopMeshThumbnails()
+        guard open, !submeshes.isEmpty else { return }
         let session = session
-        let count = submeshes.count
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var read: [Int: UIImage] = [:]
-            for i in 0 ..< count {
-                if let t = session.submeshThumbnail(index: UInt32(i), side: modelThumbSide), let image = CanvasModel.image(t) {
-                    read[i] = image
-                }
+        // A reopened scene may not have the catalog currently shown by the panel. Do not draw
+        // into unrelated row indices if the actual native catalog no longer matches.
+        if verifyCatalog, session.modelInfo()?.submeshes != submeshes { return }
+        meshThumbnailVisit = meshThumbnailOwner.beginVisit(session: session, rows: submeshes, recovery: recovery)
+    }
+
+    /// Draws each mesh's picture again, one native read at a time. Later refreshes coalesce.
+    func refreshMeshThumbnails() {
+        guard open, let visit = meshThumbnailVisit, visit.rows == submeshes else { return }
+        let model = model
+        guard !model.canvasInfoLeaving, visit.session === model.session,
+              visit.recovery == model.session.reopenedAfterLoss() else { return }
+        guard meshThumbnailOwner.offer(visit) else { return }
+        readNextMeshThumbnail(model: model)
+    }
+
+    private func readNextMeshThumbnail(model: CanvasModel) {
+        let session = model.session
+        guard open, !model.canvasInfoLeaving, model.scene === self, let visit = meshThumbnailVisit,
+              let read = meshThumbnailOwner.take(visit: visit, session: session, recovery: session.reopenedAfterLoss()) else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak model] in
+            let image: UIImage?
+            if self != nil, model != nil {
+                let t = session.submeshThumbnail(index: UInt32(read.index), side: modelThumbSide)
+                image = t.flatMap { CanvasModel.image($0) }
+            } else {
+                image = nil
             }
-            DispatchQueue.main.async {
-                guard let self, self.model.session === session else { return }
-                self.meshThumbnails.merge(read) { _, new in new }
+            DispatchQueue.main.async { [weak self, weak model] in
+                guard let self else { return }
+                guard let model else {
+                    _ = self.meshThumbnailOwner.finish(read, image: nil, visit: nil, session: nil, recovery: nil)
+                    self.stopMeshThumbnails()
+                    return
+                }
+                guard model.session === session, model.scene === self, self.open,
+                      !model.canvasInfoLeaving, let visit = self.meshThumbnailVisit else {
+                    _ = self.meshThumbnailOwner.finish(read, image: nil, visit: nil, session: nil, recovery: nil)
+                    return
+                }
+                if let pictures = self.meshThumbnailOwner.finish(
+                    read, image: image, visit: visit, session: session, recovery: session.reopenedAfterLoss()
+                ) {
+                    self.meshThumbnails.merge(pictures) { _, new in new }
+                }
+                self.readNextMeshThumbnail(model: model)
             }
         }
     }
