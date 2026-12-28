@@ -8602,14 +8602,14 @@ mod tests {
         let at_gif = pos2(centre, 69.0 + 55.0 + (row_height + 1.0) * row as f32 + row_height * 0.5);
         shown.gallery.begin_share(vec![original.clone()], None, "Animated".into());
         let checks = SHARE_SOURCE_CHECKS.with(|work| work.get());
-        let Some(Asked::ShareAnimated(source, Animated::Gif)) = choose(&mut shown, at_gif) else {
+        let Some(Asked::ShareAnimated(animated_source, Animated::Gif)) = choose(&mut shown, at_gif) else {
             panic!("current animation source refused")
         };
         assert_eq!(SHARE_SOURCE_CHECKS.with(|work| work.get()), checks + 1, "dispatch must move the receipt");
-        assert_eq!(source.artwork(), &original);
-        assert!(source.still_current());
+        assert_eq!(animated_source.artwork(), &original);
+        assert!(animated_source.still_current());
         std::fs::write(&marker, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
-        assert!(!source.still_current());
+        assert!(!animated_source.still_current());
         std::fs::remove_file(&marker).unwrap();
 
         // Preserve both normal quality result and cancellation on the same
