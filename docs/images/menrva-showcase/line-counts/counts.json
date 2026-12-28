@@ -1,9 +1,9 @@
 {
   "basis": "staged Git index (stage 0; intent-to-add excluded)",
-  "source_snapshot_sha256": "87e6578d00029175ffa35bb0277ea3b4d761bb50a3a8ac1eee40148270b61e9e",
-  "total_source_lines": 986273,
+  "source_snapshot_sha256": "027d1f1aae261735aad26305a779069e9b46f0644867eef50aaef71ac1d249c1",
+  "total_source_lines": 986509,
   "lines": {
-    "Rust": 784863,
+    "Rust": 785099,
     "Kotlin": 111612,
     "Swift": 57583,
     "WGSL": 9710,

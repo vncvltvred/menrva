@@ -16,6 +16,18 @@ const ROUNDS: usize = 12;
 #[cfg(test)]
 std::thread_local! {
     static BIN_MEAN_CALLS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    // Actual bitmap words examined, set-bit weight reads, dense weight reads.
+    static SPARSE_ENTRY_WORK: std::cell::Cell<Option<[usize; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn note_sparse_entry_work(kind: usize) {
+    SPARSE_ENTRY_WORK.with(|work| {
+        if let Some(mut counts) = work.get() {
+            counts[kind] += 1;
+            work.set(Some(counts));
+        }
+    });
 }
 
 #[derive(Clone, Copy, Default)]
@@ -122,7 +134,21 @@ fn select_bin_representatives<const FIXED_MEANS: bool>(pixels: &[u32], bins: &mu
 struct SparseColours {
     parents: Vec<usize>,
     counts: Vec<u64>,
+    /// One bit per exact low-bin candidate, once it receives its first
+    /// admitted pixel. Dense rows retain the former contiguous counter scan.
+    occupied: Vec<u64>,
+    unique: [u16; palette::SLOTS],
 }
+
+const LOW_WORD_BITS: usize = u64::BITS as usize;
+const LOW_WORDS: usize = BINS / LOW_WORD_BITS;
+// Only choose bitmap traversal when it avoids a substantial number of
+// counter reads. This is a work-count policy, not a measured latency cutoff.
+const BITMAP_DENSE_AT: usize = BINS / 2;
+// The underoccupied path can have at most palette::SLOTS-1 parents, so
+// the temporary coarse-bin lookup needs only a byte (MAX is unassigned).
+const _: () = assert!(palette::SLOTS <= u8::MAX as usize);
+
 fn low_bin(rgb: u32) -> usize {
     let [r, g, b] = channels(rgb);
     (usize::from(r & 15) << 8) | (usize::from(g & 15) << 4) | usize::from(b & 15)
@@ -137,27 +163,67 @@ impl SparseColours {
     fn collect(pixels: &[u32], bins: &[Bin], count: usize) -> Self {
         let parents: Vec<usize> = bins.iter().enumerate().filter_map(|(i, b)| (b.weight != 0).then_some(i)).collect();
         assert!(parents.len() < count && count <= palette::SLOTS);
-        let mut lookup = [usize::MAX; BINS];
+        let mut lookup = [u8::MAX; BINS];
         for (slot, &parent) in parents.iter().enumerate() {
-            lookup[parent] = slot;
+            lookup[parent] = slot as u8;
         }
         let mut counts = vec![0u64; parents.len() * BINS];
+        let mut occupied = vec![0u64; parents.len() * LOW_WORDS];
+        let mut unique = [0u16; palette::SLOTS];
         for rgb in pixels.iter().copied().filter_map(admitted) {
             // The complete first pass supplied the occupied parent list.
-            let parent = lookup[bin(rgb)];
-            let weight = &mut counts[parent * BINS + low_bin(rgb)];
+            let parent = usize::from(lookup[bin(rgb)]);
+            let low = low_bin(rgb);
+            let weight = &mut counts[parent * BINS + low];
+            if *weight == 0 {
+                occupied[parent * LOW_WORDS + low / LOW_WORD_BITS] |= 1u64 << (low % LOW_WORD_BITS);
+                unique[parent] += 1; // at most 4096 distinct low codes
+            }
             *weight = weight.saturating_add(1);
         }
-        Self { parents, counts }
+        Self { parents, counts, occupied, unique }
     }
+
     fn entries(&self) -> impl Iterator<Item = (u32, u64)> + '_ {
-        self.counts.chunks_exact(BINS).zip(&self.parents).flat_map(|(counts, &parent)| {
-            counts
-                .iter()
-                .enumerate()
-                .filter(|&(_, &weight)| weight != 0)
-                .map(move |(low, &weight)| (full_rgb(parent, low), weight))
-        })
+        self.counts
+            .chunks_exact(BINS)
+            .zip(self.parents.iter().copied())
+            .zip(self.occupied.chunks_exact(LOW_WORDS))
+            .zip(self.unique.iter().copied())
+            .flat_map(|(((counts, parent), occupied), unique)| {
+                // Only one path visits storage for this parent. Both use
+                // the previous ascending low-bin order, and parents are
+                // still in ascending coarse-bin order.
+                let (words, dense) =
+                    if usize::from(unique) <= BITMAP_DENSE_AT { (occupied, &[][..]) } else { (&[][..], counts) };
+                let bitmap = words
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .flat_map(|(word, mut bits)| {
+                        #[cfg(test)]
+                        note_sparse_entry_work(0);
+                        std::iter::from_fn(move || {
+                            if bits == 0 {
+                                return None;
+                            }
+                            let bit = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            Some(word * LOW_WORD_BITS + bit)
+                        })
+                    })
+                    .map(move |low| {
+                        #[cfg(test)]
+                        note_sparse_entry_work(1);
+                        (full_rgb(parent, low), counts[low])
+                    });
+                let linear = dense.iter().copied().enumerate().filter_map(move |(low, weight)| {
+                    #[cfg(test)]
+                    note_sparse_entry_work(2);
+                    (weight != 0).then(|| (full_rgb(parent, low), weight))
+                });
+                bitmap.chain(linear)
+            })
     }
 }
 /// Retain high channel bits, successively splitting each occupied box
@@ -388,6 +454,176 @@ mod tests {
         }
         bins
     }
+    fn counted_sparse_entries<T>(run: impl FnOnce() -> T) -> (T, [usize; 3]) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SPARSE_ENTRY_WORK.with(|work| work.set(None));
+            }
+        }
+        SPARSE_ENTRY_WORK.with(|work| {
+            assert!(work.get().is_none());
+            work.set(Some([0; 3]));
+        });
+        let _reset = Reset;
+        let value = run();
+        let work = SPARSE_ENTRY_WORK.with(|work| work.get().unwrap());
+        (value, work)
+    }
+
+    /// The literal earlier contiguous low-counter iterator and its probes.
+    fn legacy_sparse_entries(exact: &SparseColours) -> (Vec<(u32, u64)>, usize) {
+        let mut visits = 0;
+        let mut entries = Vec::new();
+        for (counts, &parent) in exact.counts.chunks_exact(BINS).zip(&exact.parents) {
+            for (low, &weight) in counts.iter().enumerate() {
+                visits += 1;
+                if weight != 0 {
+                    entries.push((full_rgb(parent, low), weight));
+                }
+            }
+        }
+        (entries, visits)
+    }
+
+    /// Same literal first-density stop, weighted means and source-candidate
+    /// comparator, driven by the former complete ordered counter scan.
+    fn legacy_sparse_points(entries: &[(u32, u64)], count: usize) -> Vec<Point> {
+        for shift in (0..=3).rev() {
+            let mut groups = BTreeMap::<u32, (Bin, [f64; 3])>::new();
+            for &(rgb, weight) in entries {
+                groups.entry(refined_key(rgb, shift)).or_default().0.add_weighted(rgb, weight);
+            }
+            if groups.len() < count && shift != 0 {
+                continue;
+            }
+            for (bin, mean) in groups.values_mut() {
+                *mean = bin.mean();
+            }
+            for &(rgb, _) in entries {
+                let (b, mean) = groups.get_mut(&refined_key(rgb, shift)).unwrap();
+                b.consider(rgb, *mean);
+            }
+            return groups
+                .into_values()
+                .filter_map(|(b, _)| b.representative.map(|(_, rgb)| Point::new(rgb, b.weight)))
+                .collect();
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn native_perceptual_sparse_candidate_occupancy_keeps_exact_dense_order_and_bounds_work() {
+        let count = palette::SLOTS;
+        assert_eq!(LOW_WORDS, 64);
+        let sparse = (0..29).map(|n| ((n * 137 + 13) & (BINS - 1), 143)).collect::<Vec<_>>();
+        // Both sides of the adaptive threshold occur in this mixed fixture,
+        // in addition to one fully dense and one almost empty parent.
+        let mixed = vec![(0xabc, BINS), (0x123, 1), (0x456, BITMAP_DENSE_AT), (0x789, BITMAP_DENSE_AT + 1)];
+        let dense = vec![(0x021, BINS), (0xfed, BINS)];
+        for (case, parents) in [("sparse", sparse), ("mixed", mixed), ("dense", dense)] {
+            let mut pixels = Vec::new();
+            for &(parent, unique) in &parents {
+                for k in 0..unique {
+                    // An odd permutation reaches every bit position, spans
+                    // zero and nonzero words, and makes original input order
+                    // deliberately unlike the required low-bin order.
+                    let low = (k * 2053 + 63) & (BINS - 1);
+                    let rgb = full_rgb(parent, low);
+                    let alpha = if k % 2 == 0 { 0x81_000000 } else { 0xff_000000 };
+                    pixels.extend(std::iter::repeat_n(alpha | rgb, 1 + k % 3));
+                }
+                // Both excluded alphas must not create an occupied bit or
+                // change a real candidate's weight, even within a parent.
+                pixels.extend([0x80_000000 | full_rgb(parent, 64), full_rgb(parent, 1023)]);
+            }
+            pixels.extend([0x80_ffffff, 0x00_abcdef]);
+            let original = pixels.clone();
+            let bins = coarse_bins(&pixels);
+            let hist = SparseColours::collect(&pixels, &bins, count);
+            let mut direct = BTreeMap::<u32, u64>::new();
+            for rgb in pixels.iter().copied().filter_map(admitted) {
+                *direct.entry(rgb).or_default() += 1;
+            }
+            assert!(direct.len() > MAX_EXACT && parents.len() < count);
+            let mut independent = direct.iter().map(|(&rgb, &w)| (rgb, w)).collect::<Vec<_>>();
+            independent.sort_unstable_by_key(|&(rgb, _)| (bin(rgb), low_bin(rgb)));
+            let (former, probes) = legacy_sparse_entries(&hist);
+            let (entries, work) = counted_sparse_entries(|| hist.entries().collect::<Vec<_>>());
+            assert_eq!(entries, former, "{case}");
+            assert_eq!(entries, independent, "{case}");
+            assert_eq!(probes, parents.len() * BINS);
+            assert_eq!(hist.counts.len(), parents.len() * BINS);
+            assert_eq!(hist.occupied.len(), parents.len() * LOW_WORDS);
+            assert!(hist.occupied.len() * std::mem::size_of::<u64>() <= (palette::SLOTS - 1) * 512);
+            assert_eq!(hist.unique.iter().map(|&n| usize::from(n)).sum::<usize>(), direct.len());
+
+            let (mut words, mut sparse_reads, mut dense_reads) = (0, 0, 0);
+            for &(_, unique) in &parents {
+                if unique <= BITMAP_DENSE_AT {
+                    words += LOW_WORDS;
+                    sparse_reads += unique;
+                } else {
+                    dense_reads += BINS;
+                }
+            }
+            assert_eq!(work, [words, sparse_reads, dense_reads], "{case}");
+            if case == "dense" {
+                assert_eq!(work, [0, 0, probes]);
+            } else {
+                assert!(words + sparse_reads + dense_reads < probes);
+            }
+            if case == "sparse" {
+                assert_eq!(probes, 118_784);
+                assert_eq!(words + sparse_reads, 6003);
+            }
+
+            let mut reference = legacy_sparse_points(&former, count);
+            let (points, total) = counted_sparse_entries(|| sparse_refined_points(&pixels, &bins, count));
+            let bits = |points: &[Point]| {
+                points.iter().map(|p| (p.rgb, p.weight, p.lab.map(f64::to_bits))).collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&points), bits(&reference), "{case}");
+            let level = (0..=3)
+                .rev()
+                .find(|&shift| {
+                    direct.keys().map(|&rgb| refined_key(rgb, shift)).collect::<std::collections::BTreeSet<_>>().len()
+                        >= count
+                })
+                .unwrap();
+            let passes = 5 - level as usize; // one per level plus final representative scan
+            assert_eq!(total, work.map(|n| n * passes));
+            reference.sort_unstable_by_key(|p| p.rgb);
+            let expected = palette::main_colours(&representatives(&reference, count), count);
+            assert_eq!(extract(&pixels, count), expected);
+            assert_eq!(expected.len(), count);
+            assert!(expected.iter().all(|rgb| direct.contains_key(rgb)));
+            assert_eq!(pixels, original);
+            pixels.reverse();
+            let reversed = SparseColours::collect(&pixels, &coarse_bins(&pixels), count);
+            assert_eq!(reversed.entries().collect::<Vec<_>>(), independent);
+            assert_eq!(extract(&pixels, count), expected);
+            pixels.rotate_left(137);
+            assert_eq!(extract(&pixels, count), expected);
+        }
+
+        // A deliberate equal-distance source pair in one sparsely occupied
+        // parent. The midpoint exists only below the admitted alpha cut.
+        let low = full_rgb(0x123, 0);
+        let middle = full_rgb(0x123, 1);
+        let high = full_rgb(0x123, 2);
+        let mut tie = (0..BINS).map(|k| 0xff_000000 | full_rgb(0xabc, k)).collect::<Vec<_>>();
+        tie.extend([0x81_000000 | high, 0x80_000000 | middle, 0xff_000000 | low, middle]);
+        let bins = coarse_bins(&tie);
+        let points = sparse_refined_points(&tie, &bins, count);
+        let chosen = points.iter().find(|p| bin(p.rgb) == 0x123).unwrap();
+        assert_eq!((chosen.rgb, chosen.weight), (low, 2));
+        let before = extract(&tie, count);
+        tie.reverse();
+        assert_eq!(extract(&tie, count), before);
+        assert!(before.iter().all(|&rgb| rgb != middle));
+    }
+
     #[test]
     fn sparse_large_perceptual_palette_refines_minimally_and_retains_real_frequency_candidates() {
         let mut pixels = sparse_source();
