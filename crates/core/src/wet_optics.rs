@@ -80,6 +80,63 @@ impl CapturedCell {
             added_stock: added,
         })
     }
+
+    /// Separate detached boundary experiment: the captured and hypothetical
+    /// film inventories stay exactly as in the opaque strata study. Only a
+    /// declared passive terminal return and unreturned escape split changes.
+    pub fn study_transmission(
+        &self,
+        added: [u32; spectral::CHANNELS],
+        backing: TransmissiveBacking,
+    ) -> Result<TransmissionStudy, Error> {
+        let actual =
+            spectral::combined_stock(self.cell.mobile().units(), self.cell.fixed().units()).map_err(Error::Source)?;
+        let actual = spectral::intrinsic_film(&self.palette, actual).map_err(Error::Source)?;
+        let virtual_film = spectral::intrinsic_film(&self.palette, added).map_err(Error::Source)?;
+        let only = transmission_stack(&self.palette, &actual, &virtual_film, backing, Order::ActualOnly)?;
+        let above = transmission_stack(&self.palette, &actual, &virtual_film, backing, Order::AddedAbove)?;
+        let below = transmission_stack(&self.palette, &actual, &virtual_film, backing, Order::AddedBelow)?;
+        Ok(TransmissionStudy {
+            actual: Isolated::of(&actual),
+            added: Isolated::of(&virtual_film),
+            only,
+            above,
+            below,
+            backing,
+            added_stock: added,
+        })
+    }
+}
+
+/// Declared wavelength-independent diffuse BACKING coefficients for front
+/// incidence only. No rear illumination or returned light beyond this
+/// terminal, no physical substrate or RGB inference, no monitor calibration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransmissiveBacking {
+    reflectance: f64,
+    transmission: f64,
+}
+impl TransmissiveBacking {
+    pub fn new(reflectance: f64, transmission: f64) -> Result<Self, Error> {
+        if !reflectance.is_finite() || !(0. ..=1.).contains(&reflectance) {
+            return Err(Error::Backing);
+        }
+        // Reject, never silently clip invalid declarations. This comparison
+        // also catches tiny positive T at exact R=1 despite rounding R+T.
+        if !transmission.is_finite() || !(0. ..=1. - reflectance).contains(&transmission) {
+            return Err(Error::Passive);
+        }
+        Ok(Self { reflectance, transmission })
+    }
+    pub fn reflectance(self) -> f64 {
+        self.reflectance
+    }
+    pub fn transmission(self) -> f64 {
+        self.transmission
+    }
+    pub fn absorption(self) -> f64 {
+        (1. - self.reflectance) - self.transmission
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +212,9 @@ pub(crate) struct Flux {
     pub(crate) loss: [f64; 2],
     pub(crate) ground: f64,
     pub(crate) residual: f64,
+    // Internal downward flux at the original opaque backing location,
+    // needed only to split nonreturn into absorption and open rear exit.
+    incident_on_backing: f64,
 }
 
 /// Unit incident diffuse flux, one or two layers top to bottom, a declared
@@ -199,7 +259,38 @@ fn trace(layers: &[Port], rho: f64) -> Result<Flux, Error> {
     if residual > EPS {
         return Err(Error::Balance);
     }
-    Ok(Flux { reflected: returned[0], loss, ground, residual })
+    Ok(Flux { reflected: returned[0], loss, ground, residual, incident_on_backing: d })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TransmissionFlux {
+    reflected: f64,
+    loss: [f64; 2],
+    backing_loss: f64,
+    rear_exit: f64,
+    residual: f64,
+}
+fn trace_transmission(layers: &[Port], backing: TransmissiveBacking) -> Result<TransmissionFlux, Error> {
+    // The terminal return R determines all repeated returns above it;
+    // separating the nonreturn into absorption and transmission cannot
+    // change the actual slab optical solution. Reuse that exact trace.
+    let f = trace(layers, backing.reflectance())?;
+    if backing.transmission() == 0. {
+        return Ok(TransmissionFlux {
+            reflected: f.reflected,
+            loss: f.loss,
+            backing_loss: f.ground,
+            rear_exit: 0.,
+            residual: f.residual,
+        });
+    }
+    let backing_loss = unit(backing.absorption() * f.incident_on_backing)?;
+    let rear_exit = unit(backing.transmission() * f.incident_on_backing)?;
+    let residual = (f.reflected + f.loss[0] + f.loss[1] + backing_loss + rear_exit - 1.).abs();
+    if (backing_loss + rear_exit - f.ground).abs() > EPS || residual > EPS {
+        return Err(Error::Balance);
+    }
+    Ok(TransmissionFlux { reflected: f.reflected, loss: f.loss, backing_loss, rear_exit, residual })
 }
 
 /// Reuse the actual passive trace for detached homogeneous K/S films.
@@ -305,6 +396,82 @@ fn stack(
     })
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransmissionStackView {
+    pub reflectance: mix::Spectrum,
+    pub transmission: mix::Spectrum,
+    pub captured_absorption: mix::Spectrum,
+    pub added_absorption: mix::Spectrum,
+    pub backing_absorption: mix::Spectrum,
+    pub reflected_display: mix::DisplayReference,
+    pub transmitted_display: mix::DisplayReference,
+    /// [front return, captured loss, declared loss, backing loss, rear exit]
+    /// relative D65/CIE 1931 Y percentages, not measured radiant power.
+    pub relative_y: [f64; 5],
+    pub max_balance_error: f64,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransmissionStudy {
+    pub actual: Isolated,
+    pub added: Isolated,
+    pub only: TransmissionStackView,
+    pub above: TransmissionStackView,
+    pub below: TransmissionStackView,
+    pub backing: TransmissiveBacking,
+    pub added_stock: [u32; spectral::CHANNELS],
+}
+fn transmission_stack(
+    p: &spectral::Palette,
+    a: &mix::FilmResult,
+    b: &mix::FilmResult,
+    backing: TransmissiveBacking,
+    order: Order,
+) -> Result<TransmissionStackView, Error> {
+    let (mut r, mut t, mut ca, mut aa, mut ba) = ([0.; mix::N], [0.; mix::N], [0.; mix::N], [0.; mix::N], [0.; mix::N]);
+    let mut max_balance_error = 0.0_f64;
+    for i in 0..mix::N {
+        let actual = Port::from_band(a.bands[i])?;
+        let added = Port::from_band(b.bands[i])?;
+        let (f, ci, ai) = match order {
+            Order::ActualOnly => (trace_transmission(&[actual], backing)?, 0, 1),
+            Order::AddedAbove => (trace_transmission(&[added, actual], backing)?, 1, 0),
+            Order::AddedBelow => (trace_transmission(&[actual, added], backing)?, 0, 1),
+        };
+        r[i] = f.reflected;
+        t[i] = f.rear_exit;
+        ca[i] = f.loss[ci];
+        aa[i] = f.loss[ai];
+        ba[i] = f.backing_loss;
+        max_balance_error = max_balance_error.max(f.residual);
+    }
+    let response = |s: &mix::Spectrum| {
+        mix::relative_response(s, p.light().values(), p.observer().values()).map_err(|_| Error::Display)
+    };
+    let reflected_display = mix::d65_display_reference(response(&r)?).map_err(|_| Error::Display)?;
+    let transmitted_display = mix::d65_display_reference(response(&t)?).map_err(|_| Error::Display)?;
+    let relative_y = [
+        reflected_display.sampled.object[1],
+        response(&ca)?.object[1],
+        response(&aa)?.object[1],
+        response(&ba)?.object[1],
+        transmitted_display.sampled.object[1],
+    ];
+    if (relative_y.iter().sum::<f64>() - 100.).abs() > 1e-8 {
+        return Err(Error::Balance);
+    }
+    Ok(TransmissionStackView {
+        reflectance: r,
+        transmission: t,
+        captured_absorption: ca,
+        added_absorption: aa,
+        backing_absorption: ba,
+        reflected_display,
+        transmitted_display,
+        relative_y,
+        max_balance_error,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +523,96 @@ mod tests {
             }
         }
         eprintln!("WET STRATA TWO PORT EXECUTED analytic passive/order/singular cases");
+    }
+
+    #[test]
+    fn wet_strata_transmissive_terminal_preserves_exact_return_and_splits_passive_nonreturn() {
+        let a = Port::new(0.1, 0.1, 0.7).unwrap();
+        let b = Port::new(0.5, 0.5, 0.4).unwrap();
+        let terminal = TransmissiveBacking::new(0.3, 0.4).unwrap();
+        let f = trace_transmission(&[a, b], terminal).unwrap();
+        // Independently solved five shares of exact rational network:
+        // front, two actual slab losses, terminal absorption, rear exit.
+        near(f.reflected, 15602. / 40135.);
+        near(f.loss[0], 11338. / 40135.);
+        near(f.loss[1], 679. / 8027.);
+        near(f.backing_loss, 840. / 8027.);
+        near(f.rear_exit, 1120. / 8027.);
+        let old = trace(&[a, b], 0.3).unwrap();
+        let opaque = trace_transmission(&[a, b], TransmissiveBacking::new(0.3, 0.).unwrap()).unwrap();
+        assert_eq!(
+            (opaque.reflected, opaque.loss, opaque.backing_loss, opaque.residual),
+            (old.reflected, old.loss, old.ground, old.residual)
+        );
+        assert_eq!(opaque.rear_exit, 0.);
+        assert_eq!(f.reflected, old.reflected);
+        assert_eq!(f.loss, old.loss);
+        near(f.backing_loss + f.rear_exit, old.ground);
+        near(f.reflected + f.loss.iter().sum::<f64>() + f.backing_loss + f.rear_exit, 1.);
+        assert!(f.residual <= EPS);
+        let reverse = trace_transmission(&[b, a], terminal).unwrap();
+        assert!((f.reflected - reverse.reflected).abs() > 0.01);
+
+        let clear = Port::new(0., 0., 1.).unwrap();
+        let mirror = Port::new(1., 1., 0.).unwrap();
+        let open = TransmissiveBacking::new(0., 1.).unwrap();
+        let f = trace_transmission(&[clear, clear], open).unwrap();
+        assert_eq!((f.reflected, f.loss, f.backing_loss, f.rear_exit), (0., [0.; 2], 0., 1.));
+        for (r, t) in [(0., 0.), (0., 0.25), (0.25, 0.5), (0.5, 0.5), (1., 0.)] {
+            let terminal = TransmissiveBacking::new(r, t).unwrap();
+            let f = trace_transmission(&[clear], terminal).unwrap();
+            assert_eq!((f.reflected, f.loss, f.backing_loss, f.rear_exit), (r, [0.; 2], terminal.absorption(), t));
+            let reflected = trace_transmission(&[mirror, clear], terminal).unwrap();
+            assert_eq!(
+                (reflected.reflected, reflected.loss, reflected.backing_loss, reflected.rear_exit),
+                (1., [0.; 2], 0., 0.)
+            );
+        }
+        // Separate exact single pure-absorber slab, with return through
+        // the film and a transmitted terminal; retain direct slab loss.
+        let coeff = mix::Coefficients::new([2.; mix::N], [0.; mix::N]).unwrap();
+        let band = mix::film(&coeff, 0.5, &[0.; mix::N]).unwrap().bands[0];
+        let p = Port::from_band(band).unwrap();
+        let t = (-1_f64).exp();
+        let f = trace_transmission(&[p], terminal).unwrap();
+        near(f.reflected, t * t * 0.3);
+        near(f.rear_exit, t * 0.4);
+        near(f.backing_loss, t * 0.3);
+        near(f.loss[0], (1. - t) * (1. + 0.3 * t));
+        for (r, t) in
+            [(f64::NAN, 0.), (0., f64::INFINITY), (-0.1, 0.), (0., -0.1), (0.75, 0.5), (1., f64::MIN_POSITIVE)]
+        {
+            assert!(TransmissiveBacking::new(r, t).is_err());
+        }
+        eprintln!("WET STRATA TRANSMISSION EXECUTED passive terminal and independent exact split");
+    }
+
+    #[test]
+    fn wet_strata_transmission_split_identical_film_and_tiny_direct_losses() {
+        for (k, s) in [(0., 0.), (0.3, 0.), (0., 1.2), (0.45, 1.2), (30., 20.)] {
+            let coeff = mix::Coefficients::new([k; mix::N], [s; mix::N]).unwrap();
+            for d in [0., 0.031, 1., 5.] {
+                let full = mix::film(&coeff, d, &[0.; mix::N]).unwrap().bands[0];
+                let half = mix::film(&coeff, d / 2., &[0.; mix::N]).unwrap().bands[0];
+                for (r, t) in [(0., 1.), (0.25, 0.5), (0.7, 0.1), (1. - 1e-12, 0.), (1., 0.)] {
+                    let b = TransmissiveBacking::new(r, t).unwrap();
+                    let joined = trace_transmission(&[Port::from_band(full).unwrap()], b).unwrap();
+                    let split =
+                        trace_transmission(&[Port::from_band(half).unwrap(), Port::from_band(half).unwrap()], b)
+                            .unwrap();
+                    near(joined.reflected, split.reflected);
+                    near(joined.rear_exit, split.rear_exit);
+                    near(joined.backing_loss, split.backing_loss);
+                    near(joined.loss.iter().sum(), split.loss.iter().sum());
+                    assert!(joined.residual <= EPS && split.residual <= EPS);
+                }
+            }
+        }
+        let tiny = mix::Coefficients::new([1e-20; mix::N], [0.1; mix::N]).unwrap();
+        let p = Port::from_band(mix::film(&tiny, 7., &[0.; mix::N]).unwrap().bands[0]).unwrap();
+        let f = trace_transmission(&[p], TransmissiveBacking::new(0.25, 0.5).unwrap()).unwrap();
+        assert!(f.loss[0] > 0. && f.loss[0] < 1e-18);
+        assert!(f.rear_exit > 0. && f.residual <= EPS);
     }
 
     #[test]

@@ -134,7 +134,11 @@ impl CanvasSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{oil_render::spectral_fixture_pair, pigment_mixture as mix, wet_optics::Study};
+    use crate::{
+        oil_render::spectral_fixture_pair,
+        pigment_mixture as mix,
+        wet_optics::{Study, TransmissiveBacking},
+    };
 
     #[derive(Debug, PartialEq)]
     struct Snapshot {
@@ -247,6 +251,74 @@ mod tests {
                 }
             };
             check(&study);
+            // Same captured finite pigment/binder quantities and immutable
+            // coefficients. Independent terminal transmittance partitions
+            // ground nonreturn; it never changes reflected film solution.
+            let terminal = TransmissiveBacking::new(0.3, 0.4).unwrap();
+            let transmitted = capture.study_transmission(extra, terminal).unwrap();
+            let opaque = capture.study(extra, 0.3).unwrap();
+            let neutral = capture.study_transmission(extra, TransmissiveBacking::new(0.3, 0.).unwrap()).unwrap();
+            assert_eq!(transmitted.actual, opaque.actual);
+            assert_eq!(transmitted.added, opaque.added);
+            assert_eq!(transmitted.added_stock, extra);
+            assert_eq!(transmitted.backing, terminal);
+            for (open, old, closed) in [
+                (&transmitted.only, &opaque.only, &neutral.only),
+                (&transmitted.above, &opaque.above, &neutral.above),
+                (&transmitted.below, &opaque.below, &neutral.below),
+            ] {
+                assert_eq!(open.reflectance, old.reflectance);
+                assert_eq!(open.captured_absorption, old.captured_absorption);
+                assert_eq!(open.added_absorption, old.added_absorption);
+                assert_eq!(open.reflected_display, old.display);
+                assert_eq!(closed.reflectance, old.reflectance);
+                assert_eq!(closed.backing_absorption, old.backing_absorption);
+                assert_eq!(closed.transmission, [0.; mix::N]);
+                assert_eq!(&closed.relative_y[..4], &old.relative_y[..]);
+                assert_eq!(closed.relative_y[4], 0.);
+                assert!(open.transmission.iter().any(|&t| t > 0.));
+                assert!((open.relative_y.iter().sum::<f64>() - 100.).abs() < 1e-8);
+                for i in 0..mix::N {
+                    assert!(
+                        (open.transmission[i] + open.backing_absorption[i] - old.backing_absorption[i]).abs() <= 2e-12
+                    );
+                    assert!(
+                        (open.reflectance[i]
+                            + open.captured_absorption[i]
+                            + open.added_absorption[i]
+                            + open.backing_absorption[i]
+                            + open.transmission[i]
+                            - 1.)
+                            .abs()
+                            <= 2e-12
+                    );
+                }
+            }
+            // An actually empty *retained spectral* cell has no film
+            // inventory; it must not turn open rear transmission into
+            // absorption or invent pigment/binder/age at that pixel.
+            let empty_capture = s.capture_wet_optical_cell([95, 95]).unwrap();
+            assert_eq!(empty_capture.cell().height(), 0);
+            let empty = empty_capture.study_transmission([0; 5], terminal).unwrap();
+            assert_eq!(empty.actual.thickness, 0.);
+            assert_eq!(empty.only.reflectance, [0.3; mix::N]);
+            assert_eq!(empty.only.transmission, [0.4; mix::N]);
+            assert_eq!(empty.only.captured_absorption, [0.; mix::N]);
+            assert_eq!(empty.only.added_absorption, [0.; mix::N]);
+            assert_eq!(empty.only.backing_absorption, [terminal.absorption(); mix::N]);
+            assert_eq!(empty.above, empty.only);
+            assert_eq!(empty.below, empty.only);
+            // Positive finite transparent binder has its own declared
+            // stock and optical thickness even when every optical share
+            // equals the empty film. Transmission is not inventory.
+            let binder_stock = [0, 0, 0, 0, 65535];
+            let binder = empty_capture.study_transmission(binder_stock, terminal).unwrap();
+            assert_eq!(binder.added_stock, binder_stock);
+            assert!(binder.added.thickness > 0.);
+            assert_eq!(binder.added.transmission, [1.; mix::N]);
+            assert_eq!(binder.above, empty.only);
+            assert_eq!(binder.below, empty.only);
+            assert!(capture.study_transmission([65535, 1, 0, 0, 0], terminal).is_err());
             assert!(capture.study([65535, 1, 0, 0, 0], 0.75).is_err());
             assert!(capture.study(extra, f64::NAN).is_err());
             assert_eq!(snapshot(), before, "no visible, private, metadata, revision or undo mutation");
@@ -271,11 +343,13 @@ mod tests {
             assert!(!s.wet_optical_capture_current(&capture));
             assert!(s.capture_wet_optical_cell(at).is_err());
             assert_eq!(capture.study(extra, 0.75).unwrap(), study, "frozen study remains exact after undo");
+            assert_eq!(capture.study_transmission(extra, terminal).unwrap(), transmitted);
             assert!(s.redo().is_some());
             let _ = snapshot();
             let restored = s.capture_wet_optical_cell(at).unwrap();
             assert_eq!(restored.cell(), cell);
             assert_eq!(restored.study(extra, 0.75).unwrap(), study);
+            assert_eq!(restored.study_transmission(extra, terminal).unwrap(), transmitted);
             assert!(s.wet_optical_capture_current(&restored));
             assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
         }
