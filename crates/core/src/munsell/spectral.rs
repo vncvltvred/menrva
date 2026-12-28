@@ -227,6 +227,15 @@ impl Error {
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+/// Identify the exact bounded raw snapshot before a caller declares or
+/// admits its scope. A digest is not a parsed spectral receipt, scientific
+/// table admission, official-source authentication or calibration.
+pub fn bounded_source_sha256(bytes: &[u8]) -> Result<String, Error> {
+    if bytes.len() > MAX_BYTES {
+        return Err(Error::Oversize);
+    }
+    Ok(hash(bytes))
+}
 pub fn read_file(path: &Path) -> Result<Vec<u8>, Error> {
     let initial = std::fs::metadata(path).map_err(|_| Error::File)?;
     if !initial.is_file() {

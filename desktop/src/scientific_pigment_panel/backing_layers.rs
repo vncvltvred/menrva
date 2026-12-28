@@ -974,8 +974,9 @@ mod tests {
         parent.ground_uv = Uv::Controlled;
         parent.ground_setup = "Old opaque support setup".into();
         parent.ground_origin = MeasureOrigin::Synthetic;
-        parent.ground_confirm = true;
-        parent.import_ground("Same support.csv", &old_ground).unwrap();
+        parent.stage_ground_choice(Some(Ok(("Same support.csv".into(), old_ground.clone())))).unwrap().unwrap();
+        parent.confirm_ground().unwrap();
+        parent.import_ground().unwrap();
         let first_slots = parent.pigments.clone();
         let first_ground = parent.ground.clone().unwrap();
         assert_eq!(first_ground.receipt().sha256(), old_ground_sha);
@@ -1014,12 +1015,19 @@ mod tests {
         parent.ground_geometry = Geometry::D8Sce;
         parent.ground_uv = Uv::Excluded;
         parent.ground_setup = "New opaque support setup".into();
-        parent.ground_confirm = false;
-        let refusal = parent.import_ground("Same support.csv", &new_ground);
+        parent.stage_ground_choice(Some(Ok(("Same support.csv".into(), new_ground.clone())))).unwrap().unwrap();
+        let refusal = parent.import_ground();
         assert!(refusal.is_err());
         parent.notice(refusal);
-        parent.ground_confirm = true;
-        let refusal = parent.import_ground("Same support.csv", b"wavelength_nm,reflectance_percent\n380,25\n");
+        parent
+            .stage_ground_choice(Some(Ok((
+                "Same support.csv".into(),
+                b"wavelength_nm,reflectance_percent\n380,25\n".to_vec(),
+            ))))
+            .unwrap()
+            .unwrap();
+        parent.confirm_ground().unwrap();
+        let refusal = parent.import_ground();
         assert!(refusal.is_err());
         parent.notice(refusal);
         assert_eq!(parent.ground.as_ref(), Some(&first_ground));
@@ -1032,7 +1040,9 @@ mod tests {
 
         // Same names and exact same numerical coefficients/reflectance,
         // different original bytes, support units and declared condition.
-        parent.import_ground("Same support.csv", &new_ground).unwrap();
+        parent.stage_ground_choice(Some(Ok(("Same support.csv".into(), new_ground.clone())))).unwrap().unwrap();
+        parent.confirm_ground().unwrap();
+        parent.import_ground().unwrap();
         parent.import_coefficients(0, "Same upper.csv", &new_upper).unwrap();
         assert_eq!(parent.ground.as_ref().unwrap().values(), first_ground.values());
         assert_eq!(

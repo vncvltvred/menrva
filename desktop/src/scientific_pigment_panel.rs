@@ -99,6 +99,20 @@ impl EvaluatedSource {
     }
 }
 
+/// An immutable bounded selection, distinct from the currently admitted
+/// backing. Confirmation belongs to these exact bytes and the declared
+/// method/origin, never a reusable checkbox across file selections.
+struct PendingGround {
+    name: String,
+    bytes: Box<[u8]>,
+    sha256: String,
+    confirmation: Option<GroundConfirmation>,
+}
+struct GroundConfirmation {
+    method: Method,
+    origin: MeasureOrigin,
+}
+
 struct Report {
     mixture: Mixture,
     sources: Vec<EvaluatedSource>,
@@ -220,7 +234,8 @@ pub(crate) struct PigmentPanel {
     ground_uv: Uv,
     ground_setup: String,
     ground_origin: MeasureOrigin,
-    ground_confirm: bool,
+    ground_pending: Option<PendingGround>,
+    ground_notice: Option<String>,
     light: Option<Illuminant>,
     observer: Option<Observer>,
     report: Option<Report>,
@@ -229,6 +244,16 @@ pub(crate) struct PigmentPanel {
     fluorescence: fluorescence::FluorescencePanel,
     lifetime: fluorescence_lifetime::LifetimePanel,
     basis: concentration_basis::BasisPanel,
+    #[cfg(test)]
+    ground_header_rect: Option<Rect>,
+    #[cfg(test)]
+    ground_choose_rect: Option<Rect>,
+    #[cfg(test)]
+    ground_discard_rect: Option<Rect>,
+    #[cfg(test)]
+    ground_confirm_rect: Option<Rect>,
+    #[cfg(test)]
+    ground_import_rect: Option<Rect>,
     #[cfg(test)]
     conditioning_rect: Option<Rect>,
     #[cfg(test)]
@@ -270,7 +295,8 @@ impl Default for PigmentPanel {
             ground_uv: Uv::Unknown,
             ground_setup: String::new(),
             ground_origin: MeasureOrigin::Synthetic,
-            ground_confirm: false,
+            ground_pending: None,
+            ground_notice: None,
             light: None,
             observer: None,
             report: None,
@@ -279,6 +305,16 @@ impl Default for PigmentPanel {
             fluorescence: Default::default(),
             lifetime: Default::default(),
             basis: Default::default(),
+            #[cfg(test)]
+            ground_header_rect: None,
+            #[cfg(test)]
+            ground_choose_rect: None,
+            #[cfg(test)]
+            ground_discard_rect: None,
+            #[cfg(test)]
+            ground_confirm_rect: None,
+            #[cfg(test)]
+            ground_import_rect: None,
             #[cfg(test)]
             conditioning_rect: None,
             light_bytes: None,
@@ -427,16 +463,68 @@ impl PigmentPanel {
         self.changed();
         Ok(())
     }
-    fn import_ground(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+    fn stage_ground_choice(&mut self, choice: Option<Result<(String, Vec<u8>), String>>) -> Option<Result<(), String>> {
+        let choice = choice?; // Cancel leaves selection and admitted backing intact.
+        // An actual new selection, including a read failure, cannot inherit
+        // a prior declaration. File bytes are captured once at selection;
+        // later Import admits exactly these immutable bytes, never a reopen.
+        self.ground_pending = None;
+        Some(choice.and_then(|(name, bytes)| {
+            let sha256 =
+                menrva_core::munsell::spectral::bounded_source_sha256(&bytes).map_err(|e| e.message().to_owned())?;
+            self.ground_pending = Some(PendingGround {
+                name: source_label(&name),
+                bytes: bytes.into_boxed_slice(),
+                sha256,
+                confirmation: None,
+            });
+            Ok(())
+        }))
+    }
+    fn clear_ground_confirmation(&mut self) {
+        if let Some(pending) = &mut self.ground_pending {
+            pending.confirmation = None;
+        }
+    }
+    fn ground_method(&self) -> Result<Method, String> {
         let method = Method::new(self.ground_geometry, MeasuredBacking::Opaque, self.ground_uv, &self.ground_setup)
             .map_err(|e| e.message().to_owned())?;
-        if !method.complete() || !self.ground_confirm {
+        if !method.complete() {
             return Err(tr("Declare complete geometry, UV, setup and bounded opaque backing first.").into());
         }
-        let value = Reflectance::from_csv(&source_label(name), bytes, method, self.ground_origin, true)
+        Ok(method)
+    }
+    fn confirm_ground(&mut self) -> Result<(), String> {
+        self.clear_ground_confirmation();
+        let method = self.ground_method()?;
+        let pending =
+            self.ground_pending.as_mut().ok_or_else(|| tr("Select exact backing CSV bytes first.").to_owned())?;
+        pending.confirmation = Some(GroundConfirmation { method, origin: self.ground_origin });
+        Ok(())
+    }
+    fn import_ground(&mut self) -> Result<(), String> {
+        let method = match self.ground_method() {
+            Ok(method) => method,
+            Err(e) => {
+                self.clear_ground_confirmation();
+                return Err(e);
+            }
+        };
+        let pending =
+            self.ground_pending.as_mut().ok_or_else(|| tr("Select exact backing CSV bytes first.").to_owned())?;
+        // Consume scope on every attempted admission, including malformed
+        // CSV or an altered declaration. A new attempt needs confirmation.
+        let confirmed = pending.confirmation.take().ok_or_else(|| {
+            tr("Confirm the selected backing bytes and current declaration before importing.").to_owned()
+        })?;
+        if confirmed.method != method || confirmed.origin != self.ground_origin {
+            return Err(tr("The backing declaration changed. Confirm this exact selection again.").into());
+        }
+        let value = Reflectance::from_csv(&pending.name, &pending.bytes, method, self.ground_origin, true)
             .map_err(|e| e.message().to_owned())?;
         self.ground = Some(value);
         self.ground_mode = GroundMode::Imported;
+        self.ground_pending = None;
         self.changed();
         Ok(())
     }
@@ -823,27 +911,68 @@ impl PigmentPanel {
         } else if let Some(g) = &self.ground {
             ui.small(g.description());
         }
-        ui.collapsing(tr("Import actual declared/model ground spectrum"),|ui|{
+        let ground_import = ui.collapsing(tr("Import actual declared/model ground spectrum"),|ui|{
             ui.small(tr("Original strict reflectance CSV, fraction or percent, same 81-point grid. Declare actual ground preparation and geometry; the application does not verify measurement hardware."));
+            let choose_file=ui.button(tr("Choose backing CSV for review"));
+            #[cfg(test)]{self.ground_choose_rect=Some(choose_file.rect);}
+            if choose_file.clicked()&&let Some(result)=self.stage_ground_choice(Self::pick_bytes(tr("Choose local backing spectrum"))){
+                self.ground_notice=Some(match result{
+                    Ok(())=>tr("Exact backing bytes selected for review; not admitted yet.").into(),
+                    Err(e)=>e,
+                });
+            }
+            if let Some(p)=&self.ground_pending{
+                ui.strong(tr("Selected backing source (not admitted yet)"));
+                ui.small(format!("{} · {} {} · SHA-256 {}",p.name,p.bytes.len(),tr("bytes"),p.sha256));
+                ui.small(tr("Import uses exactly this frozen local byte snapshot. Choose again to review different or changed file bytes."));
+                let _discard=ui.button(tr("Discard staged backing"));
+                #[cfg(test)]{self.ground_discard_rect=Some(_discard.rect);}
+                if _discard.clicked(){self.ground_pending=None;self.ground_notice=None;}
+            }
             let prior=(self.ground_geometry,self.ground_uv,self.ground_setup.clone(),self.ground_origin);
             choose(ui,"pigment_ground_geometry",&mut self.ground_geometry,&Geometry::ALL,Geometry::label);
             choose(ui,"pigment_ground_uv",&mut self.ground_uv,&Uv::ALL,Uv::label);
-            field(ui,tr("Backing setup ID"),&mut self.ground_setup,96);
+            let setup_changed=field(ui,tr("Backing setup ID"),&mut self.ground_setup,96);
             ui.horizontal_wrapped(|ui|{
                 ui.selectable_value(&mut self.ground_origin,MeasureOrigin::Declared,tr("Declared measured"));
                 ui.selectable_value(&mut self.ground_origin,MeasureOrigin::Synthetic,tr("Synthetic"));
             });
-            if prior.0!=self.ground_geometry||prior.1!=self.ground_uv||prior.2!=self.ground_setup||prior.3!=self.ground_origin{
-                self.ground_confirm=false;
+            if prior.0!=self.ground_geometry||prior.1!=self.ground_uv||prior.2!=self.ground_setup||prior.3!=self.ground_origin||setup_changed{
+                self.clear_ground_confirmation();
+                self.ground_notice=None;
             }
-            ui.checkbox(&mut self.ground_confirm,tr("Confirm this is a passive opaque nonfluorescent non-emissive backing spectrum."));
-            if ui.button(tr("Import backing CSV")).clicked()&&let Some(chosen)=Self::pick_bytes(tr("Choose local backing spectrum")){
-                let result=chosen.and_then(|(name,bytes)|self.import_ground(&name,&bytes));self.notice(result);
+            let mut confirmed=self.ground_pending.as_ref().is_some_and(|p|p.confirmation.is_some());
+            let confirm=ui.add_enabled(self.ground_pending.is_some(),egui::Checkbox::new(&mut confirmed,tr("Confirm these selected bytes are passive opaque nonfluorescent non-emissive backing under this declaration.")));
+            #[cfg(test)]{self.ground_confirm_rect=Some(confirm.rect);}
+            if confirm.changed(){
+                if confirmed{
+                    self.ground_notice=Some(match self.confirm_ground(){
+                        Ok(())=>tr("Confirmed these exact selected bytes and declaration; import still validates the CSV.").into(),
+                        Err(e)=>e,
+                    });
+                }else{self.clear_ground_confirmation();self.ground_notice=None;}
             }
+            ui.small(tr("A new selection or changed declaration requires fresh confirmation. Failed replacement leaves the admitted backing unchanged."));
+            let import=ui.add_enabled(self.ground_pending.is_some(),egui::Button::new(tr("Import confirmed backing CSV")));
+            #[cfg(test)]{self.ground_import_rect=Some(import.rect);}
+            if import.clicked(){
+                let result=self.import_ground();
+                self.ground_notice=Some(match result{
+                    Ok(())=>tr("Backing admitted; calculate the updated mixture.").into(),
+                    Err(e)=>e,
+                });
+            }
+            if let Some(notice)=&self.ground_notice{ui.small(notice);}
             if ui.add_enabled(self.ground.is_some(),egui::Button::new(tr("Remove imported backing"))).clicked(){
-                self.ground=None;self.ground_mode=GroundMode::Ideal;self.changed();
+                self.ground=None;self.ground_mode=GroundMode::Ideal;self.ground_pending=None;self.ground_notice=None;self.changed();
             }
         });
+        #[cfg(test)]
+        {
+            self.ground_header_rect = Some(ground_import.header_response.rect);
+        }
+        #[cfg(not(test))]
+        let _ = ground_import;
 
         let _backing_layers = ui.collapsing(tr("Finite spectral backing layers"), |ui| {
             let current = self.protocol_current();
@@ -1229,6 +1358,135 @@ mod tests {
         }
         assert!(receipt_number(f64::from_bits(1)).len() < 16);
         eprintln!("NATIVE PIGMENT EXACT NUMERIC RECEIPT POSITIVE AND TRUE ZERO EXECUTED");
+    }
+
+    #[test]
+    fn native_pigment_backing_exact_selection_confirmation_and_refused_replacement() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        let csv = |value: &str| {
+            let mut t = String::from("wavelength_nm,reflectance_fraction\n");
+            for nm in mix::wavelengths() {
+                t.push_str(&format!("{nm},{value}\n"));
+            }
+            t.into_bytes()
+        };
+        let a = csv("0.25");
+        let b = csv("0.75");
+        let c = csv("0.5");
+        let sha_a = "dd2340c08cfefceda93c32efc50c0a75758ffbef3fbaccd06f25c65668e89a09";
+        let sha_b = "a25eaa7296408c86f04c950f33364aeef9720201e676fdff8cafa22e5741f8c8";
+        let sha_c = "d4434c1c60e93bda90918eaaea1a24cfcb73d73e5b642f2ba9820eb1508b2f93";
+        let select = |p: &mut PigmentPanel, bytes: &[u8]| {
+            p.stage_ground_choice(Some(Ok(("Same support.csv".into(), bytes.to_vec())))).unwrap().unwrap()
+        };
+        let settle = |p: &mut PigmentPanel| {
+            for _ in 0..14 {
+                assert_eq!(frame(&ctx, p, true, vec![]).0, None);
+            }
+        };
+        let copy = |p: &mut PigmentPanel| {
+            let at = p.copy_rect.unwrap();
+            click(&ctx, p, true, at)
+                .1
+                .into_iter()
+                .find_map(|c| match c {
+                    OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let calculate = |p: &mut PigmentPanel| {
+            settle(p);
+            let at = p.calculate_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, at).0, None);
+        };
+        let confirm = |p: &mut PigmentPanel| {
+            settle(p);
+            let at = p.ground_confirm_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, at).0, None);
+        };
+        let import = |p: &mut PigmentPanel| {
+            settle(p);
+            let at = p.ground_import_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, at).0, None);
+        };
+        p.ground_geometry = Geometry::FortyFive0;
+        p.ground_uv = Uv::Controlled;
+        p.ground_setup = "Actual authored support setup".into();
+        p.ground_origin = MeasureOrigin::Synthetic;
+        settle(&mut p);
+        let at = p.ground_header_rect.unwrap();
+        click(&ctx, &mut p, true, at);
+        select(&mut p, &a);
+        settle(&mut p);
+        assert_eq!(p.ground_pending.as_ref().unwrap().sha256, sha_a);
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        import(&mut p);
+        assert!(p.ground.is_none());
+        confirm(&mut p);
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_some());
+        import(&mut p);
+        assert!(p.ground_pending.is_none());
+        assert_eq!(p.ground.as_ref().unwrap().receipt().sha256(), sha_a);
+        calculate(&mut p);
+        let old = p.ground.clone().unwrap();
+        let old_film = p.report.as_ref().unwrap().film.clone();
+        let receipt = copy(&mut p);
+        assert!(receipt.contains(sha_a));
+        // New bytes with identical name and admitted declaration need
+        // fresh confirmation. Even an unsuccessful import leaves the
+        // actual main report and existing admitted backing unchanged.
+        select(&mut p, &b);
+        assert_eq!(p.ground_pending.as_ref().unwrap().sha256, sha_b);
+        import(&mut p);
+        assert_eq!(p.ground.as_ref(), Some(&old));
+        assert_eq!(p.report.as_ref().unwrap().film, old_film);
+        assert_eq!(copy(&mut p), receipt);
+        confirm(&mut p);
+        // Direct declaration edit before any UI frame cannot slip past
+        // the import owner's exact method comparison.
+        p.ground_setup = "Different authored setup".into();
+        assert!(p.import_ground().is_err());
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        assert_eq!(copy(&mut p), receipt);
+        confirm(&mut p);
+        assert!(p.stage_ground_choice(None).is_none()); // Native chooser cancellation.
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_some());
+        assert_eq!(p.ground_pending.as_ref().unwrap().sha256, sha_b);
+        // Further source selection consumes the reviewed byte identity.
+        select(&mut p, &c);
+        assert_eq!(p.ground_pending.as_ref().unwrap().sha256, sha_c);
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        assert!(p.import_ground().is_err());
+        settle(&mut p);
+        let at = p.ground_discard_rect.unwrap();
+        click(&ctx, &mut p, true, at);
+        assert!(p.ground_pending.is_none());
+        assert_eq!(copy(&mut p), receipt);
+        select(&mut p, &b);
+        confirm(&mut p);
+        let failed = p.stage_ground_choice(Some(Err("fixture read refusal".into()))).unwrap();
+        assert!(failed.is_err() && p.ground_pending.is_none());
+        assert_eq!(copy(&mut p), receipt);
+        select(&mut p, b"wavelength_nm,reflectance_fraction\n380,0.75\n");
+        confirm(&mut p);
+        import(&mut p);
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        assert_eq!(p.ground.as_ref(), Some(&old));
+        assert_eq!(copy(&mut p), receipt);
+        select(&mut p, &b);
+        confirm(&mut p);
+        import(&mut p);
+        assert!(p.ground_pending.is_none() && p.report.is_none());
+        assert_eq!(p.ground.as_ref().unwrap().receipt().sha256(), sha_b);
+        assert_eq!(p.ground.as_ref().unwrap().values()[0], 0.75);
+        assert_eq!(p.ground.as_ref().unwrap().method().setup(), "Different authored setup");
+        calculate(&mut p);
+        let replacement = copy(&mut p);
+        assert!(replacement.contains(sha_b) && !replacement.contains(sha_a));
+        assert_ne!(p.report.as_ref().unwrap().film, old_film);
     }
 
     #[test]

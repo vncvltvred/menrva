@@ -10,7 +10,15 @@ Mixtures use explicit normalized constituent volume parts under one compatible
 declared formulation and protocol; they are not averaged RGB or K/S ratios.
 Choose the original authored virtual set or import actual separate coefficient
 CSV files. Set film thickness and an ideal or explicitly admitted backing
-spectrum. The model reports reflection, film absorption, backing absorption and
+spectrum. An imported backing is reviewed in two steps: selecting a local
+CSV freezes its bounded original bytes and shows its raw SHA-256, then scope
+confirmation binds that exact selection to the declared complete method and
+origin. Import uses the frozen snapshot (not a later file reopen) and validates
+the CSV. New selection or method/origin changes require fresh confirmation;
+cancellation, discarded/failed selection and refused import never replace
+the admitted support or prior calculation. A successful import requires
+recalculating the main mixture; independent finite-backing history remains
+frozen. The model reports reflection, film absorption, backing absorption and
 the original coefficient curves. Each successfully evaluated positive-volume
 constituent also freezes its original 1-based slot identity. The visible
 calculation and copied receipt distinguish the admitted CSV's original byte
