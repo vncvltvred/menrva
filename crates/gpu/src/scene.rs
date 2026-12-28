@@ -538,9 +538,12 @@ pub struct MeshView {
     view_bind: wgpu::BindGroup,
     /// The samples a pixel of it takes as it shows (see [`live_samples`]).
     samples: u32,
-    /// The depth and samples for each size the model was last drawn at (the window, and small
-    /// under frosted panels).
+    /// The depth and samples for the two most recently used model-picture sizes, oldest first.
     attachments: Vec<Attachments>,
+    #[cfg(test)]
+    former_attachment_fifo: bool,
+    #[cfg(test)]
+    attachment_creations: usize,
     texture_size: u32,
     part_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -1088,6 +1091,10 @@ impl MeshView {
             view_bind,
             samples,
             attachments: Vec::new(),
+            #[cfg(test)]
+            former_attachment_fifo: false,
+            #[cfg(test)]
+            attachment_creations: 0,
             texture_size: side,
             part_layout,
             sampler,
@@ -1773,13 +1780,31 @@ impl MeshView {
         }
         let samples = self.samples;
         let found = self.attachments.iter().position(|a| a.size == (width, height));
-        let at = found.unwrap_or_else(|| {
+        let at = if let Some(at) = found {
+            #[cfg(not(test))]
+            let promote = true;
+            #[cfg(test)]
+            let promote = !self.former_attachment_fifo;
+            if promote {
+                // A real hit is now the most recently used size. Alternate
+                // captures should not evict a viewport which just drew.
+                // Keep the same two-entry budget and the very same views.
+                self.attachments[at..].rotate_left(1);
+                self.attachments.len() - 1
+            } else {
+                at
+            }
+        } else {
             if self.attachments.len() >= 2 {
                 self.attachments.remove(0);
             }
             self.attachments.push(Attachments::new(gpu, (width, height), self.format, samples));
+            #[cfg(test)]
+            {
+                self.attachment_creations += 1;
+            }
             self.attachments.len() - 1
-        });
+        };
         let Some(attached) = self.attachments.get(at) else { return };
         let aspect = width as f32 / height as f32;
         let view = look_at(orbit.eye(), orbit.target, orbit.up());
@@ -5057,6 +5082,123 @@ mod tests {
         eprintln!(
             "NATIVE STUDIO LIGHT SCRATCH EXECUTED: 12 exact images, 18 unused position visits/6 vector owners removed"
         );
+    }
+
+    #[test]
+    fn native_model_attachments_promote_actual_recent_sizes_with_same_budget_and_pixels() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED NATIVE MODEL ATTACHMENT RECENCY GPU") };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut mesh = Mesh::default();
+        for (index, positions) in [
+            [[-2.4, -1.0, 0.0], [-0.3, -0.9, 0.0], [-1.6, 1.2, 0.0]],
+            [[0.1, -0.8, 0.1], [2.2, -1.0, 0.1], [1.5, 1.6, 0.1]],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let first = mesh.vertices.len() as u32;
+            for (position, uv) in positions.into_iter().zip([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]]) {
+                mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+            }
+            mesh.triangles.push([first, first + 1, first + 2]);
+            mesh.submeshes.push(Submesh { name: format!("row {index}"), part: 0, first: index, count: 1 });
+        }
+        mesh.parts.push(Part { material: "shared".into(), first: 0, count: 2 });
+        let mut sample_modes = vec![1];
+        let flags = |format| gpu.adapter.get_texture_format_features(format).flags;
+        if samples_of(flags(format), flags(DEPTH), false, false) == 4 {
+            sample_modes.push(4);
+        }
+
+        const A: (u32, u32) = (128, 92);
+        const B: (u32, u32) = (72, 72);
+        const C: (u32, u32) = (96, 96);
+        const REQUESTS: [u8; 9] = [b'A', b'B', b'A', b'C', b'A', b'B', b'A', b'C', b'A'];
+        let expected_old = ["A", "AB", "AB", "BC", "CA", "AB", "AB", "BC", "CA"];
+        let expected_new = ["A", "AB", "BA", "AC", "CA", "AB", "BA", "AC", "CA"];
+        let old_counts = [1, 2, 2, 3, 4, 5, 5, 6, 7];
+        let new_counts = [1, 2, 2, 3, 3, 4, 4, 5, 5];
+        let clear = [0.0; 4];
+        for samples in sample_modes {
+            let mut view = MeshView::with_samples(&gpu, &mesh, 16, format, samples);
+            view.show_environment(&gpu, false);
+            assert!(view.set_albedo(&gpu, 0, &[197u8, 85, 51, 255].repeat(16 * 16)));
+            view.orbit = view.upright_orbit(0.15, 0.2, 8.0);
+            view.set_hidden(0, true);
+            let owner = (view.orbit, view.hidden.clone(), view.grid, view.convert, view.backdrop.clone());
+            let mut former_pictures = Vec::new();
+            for fifo in [true, false] {
+                view.former_attachment_fifo = fifo;
+                view.attachments.clear();
+                view.attachment_creations = 0;
+                let mut first_a = None;
+                for (step, route) in REQUESTS.into_iter().enumerate() {
+                    // Real model, row and independently posed picture routes.
+                    // Each restores the exact viewport owner where it began.
+                    let picture = match route {
+                        b'A' => view.picture(&gpu, A.0, A.1, clear).unwrap(),
+                        b'B' => view.submesh_picture(&gpu, 0, B.0).unwrap(),
+                        _ => {
+                            let orbit = view.upright_orbit(-0.35, 0.1, 6.5);
+                            view.picture_from(&gpu, orbit, C.0, C.1, clear, false).unwrap()
+                        }
+                    };
+                    assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
+                    assert!(picture.chunks_exact(4).any(|p| p[3] == 0));
+                    if fifo {
+                        former_pictures.push(picture);
+                    } else {
+                        assert_eq!(
+                            picture, former_pictures[step],
+                            "full native RGBA at step {step}, samples {samples}"
+                        );
+                    }
+                    let order: String = view
+                        .attachments
+                        .iter()
+                        .map(|a| match a.size {
+                            A => 'A',
+                            B => 'B',
+                            C => 'C',
+                            _ => panic!("unexpected attachment size"),
+                        })
+                        .collect();
+                    assert_eq!(order, if fifo { expected_old[step] } else { expected_new[step] });
+                    assert_eq!(view.attachment_creations, if fifo { old_counts[step] } else { new_counts[step] });
+                    assert!(view.attachments.len() <= 2);
+                    assert!(view.attachments.iter().all(|a| a.samples.is_some() == (samples > 1)));
+                    assert_eq!(
+                        (view.orbit, view.hidden.clone(), view.grid, view.convert, view.backdrop.clone()),
+                        owner
+                    );
+
+                    let a = view.attachments.iter().find(|a| a.size == A);
+                    if step == 0 {
+                        let a = a.unwrap();
+                        first_a = Some((a.depth.clone(), a.samples.clone()));
+                    }
+                    let (depth, msaa) = first_a.as_ref().unwrap();
+                    if step == 3 && fifo {
+                        assert!(a.is_none(), "the former FIFO lost the recently drawn viewport");
+                    } else if step >= 3 && !fifo {
+                        let a = a.unwrap();
+                        assert_eq!(&a.depth, depth, "the exact active viewport depth survives");
+                        assert_eq!(&a.samples, msaa, "the exact active viewport MSAA survives");
+                    } else if step == 4 && fifo {
+                        let a = a.unwrap();
+                        assert_ne!(&a.depth, depth, "the former FIFO really recreated the viewport attachment");
+                        if samples > 1 {
+                            assert_ne!(&a.samples, msaa);
+                        }
+                    }
+                }
+            }
+            assert_eq!(gpu.errors(), 0);
+            eprintln!(
+                "NATIVE MODEL ATTACHMENT RECENCY EXECUTED: {samples} samples, nine full images, seven versus five creations"
+            );
+        }
     }
 
     #[test]
