@@ -427,9 +427,9 @@ impl LightingStudio {
             self.environment_popover(ctx, look, session, screen);
         }
         if let Some(i) = self.light_open {
-            match (session.model_lights().get(i as usize).copied(), session.model_light_on_screen(i)) {
-                (Some(light), Some(at)) if at.len() >= 3 => {
-                    let at = [0, 1, 2].map(|k| at.get(k).copied().unwrap_or(0.0) / ppp);
+            match session.desktop_model_light_on_screen(i) {
+                Some((light, at)) => {
+                    let at = at.map(|v| v / ppp);
                     if let Some(s) = self.light_settings(ctx, look, session, i, light, at, screen) {
                         said = Some(s);
                     }

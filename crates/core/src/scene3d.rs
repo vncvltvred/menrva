@@ -326,6 +326,20 @@ impl CanvasSession {
         Some(menrva_engine::mesh::uv_diagnostic::report(&scene.mesh, scene.current, scene.texture_size))
     }
 
+    /// The selected light's authored settings and its actual screen geometry,
+    /// from one model/camera snapshot. Desktop does not need two full light
+    /// lists or a newly allocated vector of three projected values.
+    pub fn desktop_model_light_on_screen(&self, index: u32) -> Option<(ModelLight, [f32; 3])> {
+        let st = self.shared.lock();
+        let (w, h) = st.window_size;
+        let scene = st.scene.as_ref()?;
+        let view = scene.view.as_ref()?;
+        let orbit = scene.studio_orbit()?;
+        let light = *scene.lights.get(index as usize)?;
+        let at = view.place_on_screen(&orbit, [light.x, light.y, light.z], w, h)?;
+        Some((light, at))
+    }
+
     /// A point-light list edit, already admitted by its caller. Lights are
     /// CPU-side view inputs, so a picture can use the new list without a window
     /// frame. As a saved model setting, it also retires the old save/loupe receipt.
@@ -2634,12 +2648,7 @@ impl CanvasSession {
 
     /// Light `index` in the studio: its middle on the window and how far its cube reaches (pixels).
     pub fn model_light_on_screen(&self, index: u32) -> Option<Vec<f32>> {
-        let st = self.shared.lock();
-        let (w, h) = st.window_size;
-        let scene = st.scene.as_ref()?;
-        let view = scene.view.as_ref()?;
-        let orbit = scene.studio_orbit()?;
-        scene.lights_view(view).light_on_screen(&orbit, index as usize, w, h).map(|p| p.to_vec())
+        self.desktop_model_light_on_screen(index).map(|(_, at)| at.to_vec())
     }
 
     /// Drags light `index` by (`dx`, `dy`) window pixels across the studio, at its depth.
@@ -5379,22 +5388,23 @@ impl Scene {
         })
     }
 
-    /// A copy of the view's lights as the scene's lights set them (to project and move them).
-    fn lights_view<'a>(&self, view: &'a MeshView) -> LightsView<'a> {
-        LightsView { view, lights: self.lights.iter().map(|l| l.to_gpu()).collect() }
+    /// Geometry reads need only the same authored positions, not each light's
+    /// converted display colour or a copy of the list.
+    fn lights_view<'a>(&'a self, view: &'a MeshView) -> LightsView<'a> {
+        LightsView { view, lights: &self.lights }
     }
 }
 
 /// The view's way of placing lights on the screen, for lights of the scene's own.
 struct LightsView<'a> {
     view: &'a MeshView,
-    lights: Vec<Light>,
+    lights: &'a [ModelLight],
 }
 
 impl LightsView<'_> {
     fn light_on_screen(&self, orbit: &Orbit, index: usize, width: u32, height: u32) -> Option<[f32; 3]> {
         let light = self.lights.get(index)?;
-        self.view.place_on_screen(orbit, light.place, width, height)
+        self.view.place_on_screen(orbit, [light.x, light.y, light.z], width, height)
     }
 }
 
@@ -7783,6 +7793,142 @@ mod tests {
         assert_eq!(owner(), before);
         eprintln!(
             "ACTUAL MODEL LIGHT MOVE TURN NATIVE EXECUTED: finite bounds, exact no-ops, cancel, cache, view and save/reopen"
+        );
+    }
+
+    #[test]
+    fn native_studio_geometry_borrows_authored_positions_and_pairs_settings_in_one_snapshot() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Lights".into(), 64).unwrap();
+        let lights = vec![
+            super::ModelLight { x: -0.0, y: 0.7, z: 0.2, hue: 0.1, saturation: 0.8, intensity: 0.35 },
+            super::ModelLight { x: -0.0, y: 0.7, z: 0.2, hue: 0.65, saturation: 0.9, intensity: 0.6 },
+            super::ModelLight { x: -1.8, y: 1.2, z: -0.5, hue: 0.5, saturation: 0.7, intensity: 0.2 },
+            super::ModelLight { x: 0.0, y: 0.0, z: 10000.0, hue: 0.9, saturation: 0.9, intensity: 0.0 },
+        ];
+        s.set_model_lights(lights.clone());
+        assert!(s.model_light_on_screen(0).is_none());
+        assert!(s.desktop_model_light_on_screen(0).is_none());
+        assert!(s.model_light_at(100.0, 100.0).is_none());
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE BORROWED STUDIO LIGHT GEOMETRY GPU");
+        }
+        frame(&s, 200);
+        s.set_lighting_studio(true);
+        frame(&s, 200);
+        let paint = s.model_pixels().unwrap().pixels;
+        let orbit = {
+            let st = s.shared.lock();
+            st.scene.as_ref().unwrap().studio_orbit().unwrap()
+        };
+        let first_picture = frame_pixels(&s, 200);
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                st.doc.clone(),
+                st.revision,
+                st.color,
+                scene.current,
+                scene.channel,
+                scene.look.clone(),
+                scene.orbit().unwrap(),
+                scene.studio,
+                scene.lights.clone(),
+                scene.view.as_ref().unwrap().lights.clone(),
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        for (case, (w, h, yaw, pitch)) in
+            [(200u32, 200u32, 0.0, 0.0), (320, 173, 0.4, 0.15), (173, 320, -0.8, 0.5), (1, 1, 0.2, -0.2)]
+                .into_iter()
+                .enumerate()
+        {
+            let actual_orbit = super::Orbit { rotation: super::Orbit::rotation_of(yaw, pitch), ..orbit };
+            let old = {
+                let mut st = s.shared.lock();
+                st.window_size = (w, h);
+                let scene = st.scene.as_mut().unwrap();
+                scene.studio = Some(actual_orbit);
+                let view = scene.view.as_ref().unwrap();
+                // Literal former all-light conversion and geometry read, independent
+                // of the new borrowed helper's place extraction.
+                let former: Vec<_> = scene.lights.iter().map(|l| l.to_gpu()).collect();
+                let borrowed = scene.lights_view(view);
+                assert_eq!(borrowed.lights.as_ptr(), scene.lights.as_ptr());
+                assert_eq!(borrowed.lights.len(), former.len());
+                former
+                    .iter()
+                    .enumerate()
+                    .map(|(i, light)| {
+                        let authored = scene.lights[i];
+                        assert_eq!(
+                            light.place.map(f32::to_bits),
+                            [authored.x, authored.y, authored.z].map(f32::to_bits)
+                        );
+                        let at = view.place_on_screen(&actual_orbit, light.place, w, h);
+                        assert_eq!(
+                            borrowed.light_on_screen(&actual_orbit, i, w, h).map(|v| v.map(f32::to_bits)),
+                            at.map(|v| v.map(f32::to_bits))
+                        );
+                        (authored, at)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = owner();
+            let mut probes = vec![[w as f32 / 2.0, h as f32 / 2.0], [-1e6, -1e6], [f32::NAN, 0.0]];
+            for (i, (light, at)) in old.iter().enumerate() {
+                let exact = at.map(|at| (light, at.map(f32::to_bits)));
+                let actual = s.desktop_model_light_on_screen(i as u32);
+                assert_eq!(actual.as_ref().map(|(l, at)| (l, at.map(f32::to_bits))), exact);
+                assert_eq!(
+                    s.model_light_on_screen(i as u32).map(|v| v.into_iter().map(f32::to_bits).collect::<Vec<_>>()),
+                    at.map(|v| v.map(f32::to_bits).to_vec())
+                );
+                if let Some([x, y, r]) = at {
+                    probes.extend([[*x, *y], [*x + 2.0, *y - 2.0], [*x + *r + super::LIGHT_SLACK, *y]]);
+                }
+            }
+            assert!(s.model_light_on_screen(u32::MAX).is_none());
+            assert!(s.desktop_model_light_on_screen(u32::MAX).is_none());
+            if case == 0 {
+                assert_eq!(old[0].1, old[1].1, "coincident but differently coloured lights");
+                assert!(old[3].1.is_none(), "actual light behind camera is not a hit");
+                let [x, y, _] = old[0].1.unwrap();
+                assert_eq!(s.model_light_at(x, y), Some(0), "the old first tied light still wins");
+            }
+            for [x, y] in probes {
+                // Identical former hit distance, cutoff, ordered minimum and tie.
+                let expected = old
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (_, at))| {
+                        let [lx, ly, reach] = (*at)?;
+                        let d = ((lx - x).powi(2) + (ly - y).powi(2)).sqrt();
+                        (d <= reach + super::LIGHT_SLACK).then_some((i, d))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i as u32);
+                assert_eq!(s.model_light_at(x, y), expected);
+            }
+            assert_eq!(owner(), before);
+        }
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 200);
+            st.scene.as_mut().unwrap().studio = Some(orbit);
+        }
+        assert_eq!(
+            frame_pixels(&s, 200),
+            first_picture,
+            "read-only light queries did not change the actual studio raster"
+        );
+        assert_eq!(s.model_lights(), lights);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+        eprintln!(
+            "NATIVE BORROWED STUDIO GEOMETRY EXECUTED: exact former projection, ties, behind/invalid, source/position and pixels"
         );
     }
 
