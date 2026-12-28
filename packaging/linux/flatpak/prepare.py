@@ -19,11 +19,29 @@ ARGS = ["--share=ipc", "--socket=wayland", "--socket=fallback-x11", "--device=dr
         "--socket=pulseaudio", "--share=network", "--env=MENRVA_WINDOW_FLAVOUR=modern"]
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:beta|rc)(?:\.[0-9]+)?)?\Z")
 
+def desktop_identity_command():
+    desktop = f"/app/share/applications/{ID}.desktop"
+    # Only the main Desktop Entry owns the launcher identity; action groups
+    # can have independent icons. Refuse duplicate or missing main keys.
+    awk = r"""/^[[:space:]]*\[/ { main = ($0 ~ /^[[:space:]]*\[Desktop Entry\][[:space:]]*$/) }
+main && /^[[:space:]]*Icon[[:space:]]*=/ {
+    icons++; if ($0 !~ /^[[:space:]]*Icon[[:space:]]*=[[:space:]]*menrva[[:space:]]*$/) bad=1
+    print "Icon=" id; next
+}
+main && /^[[:space:]]*StartupWMClass[[:space:]]*=/ { classes++; print "StartupWMClass=" id; next }
+{ print }
+END { if (bad || icons != 1 || classes != 1) exit 1 }"""
+    return (f"tmp=$(mktemp {desktop}.XXXXXXXX); "
+            f"""if awk -v id={ID} '{awk}' {desktop} > "$tmp"; then """
+            f"""chmod 0644 "$tmp" && mv -f "$tmp" {desktop}; """
+            """else rm -f "$tmp"; exit 1; fi""")
+
+
 def recipe(archive, sha):
     commands = [
         "install -Dm755 bin/menrva /app/bin/menrva",
         f"install -Dm644 share/applications/procraft.desktop /app/share/applications/{ID}.desktop",
-        f"sed -i 's/^Icon=menrva$/Icon={ID}/;s/^StartupWMClass=.*/StartupWMClass={ID}/' /app/share/applications/{ID}.desktop",
+        desktop_identity_command(),
         f"install -Dm644 share/mime/packages/procraft.xml /app/share/mime/packages/{ID}.xml",
         f"install -Dm644 {ID}.metainfo.xml /app/share/metainfo/{ID}.metainfo.xml",
     ]
