@@ -1,12 +1,14 @@
 //! Explicit, separate local interpolation study. Estimated colors never
 //! replace the selected atlas row or modify the brush, profile or document.
 use crate::colours::{of_hex, srgb};
-use egui::{Color32, Sense, TextEdit, Ui, vec2};
+use egui::{Color32, Sense, Ui, vec2};
 use menrva_core::munsell::{
     chips,
     estimate::{ChromaMap, Estimate, Hvc, forward, inverse, reduce_chroma},
     notation, source_metrics,
 };
+
+use super::measurement::{NumericRefusal, numeric_field_with_limit};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Direction {
@@ -20,6 +22,8 @@ pub(super) struct EstimateState {
     mode: Direction,
     hvc: [String; 3],
     xy_y: [String; 3],
+    hvc_refusals: [Option<NumericRefusal>; 3],
+    xy_y_refusals: [Option<NumericRefusal>; 3],
     neutral: bool,
     estimate: Option<Estimate>,
     mapped: Option<ChromaMap>,
@@ -39,17 +43,29 @@ struct Hits {
     map: Option<egui::Rect>,
     inverse: Option<egui::Rect>,
     third: Option<egui::Rect>,
+    neutral: Option<egui::Rect>,
+    hvc: [Option<egui::Rect>; 3],
+    hvc_ids: [Option<egui::Id>; 3],
+    xyz: [Option<egui::Rect>; 3],
+    xyz_ids: [Option<egui::Id>; 3],
+    copy: Option<egui::Rect>,
+    map_copy: Option<egui::Rect>,
 }
+const ESTIMATE_BYTES: usize = 32;
 fn number(s: &str) -> Option<f64> {
-    if s.len() > 32 || s.chars().any(char::is_control) {
+    if s.len() > ESTIMATE_BYTES || s.chars().any(char::is_control) {
         return None;
     }
     let v = s.trim().parse::<f64>().ok()?;
     v.is_finite().then_some(v)
 }
-fn input(ui: &mut Ui, name: &str, s: &mut String) -> egui::Response {
-    ui.label(name);
-    ui.add(TextEdit::singleline(s).char_limit(32).desired_width((ui.available_width() - 4.).max(65.)))
+fn input(ui: &mut Ui, name: &str, value: &mut String, refusal: &mut Option<NumericRefusal>) -> (egui::Response, bool) {
+    let original = value.clone();
+    let response = numeric_field_with_limit(ui, name, value, refusal, "local estimate number", ESTIMATE_BYTES); // i18n: literal — stable widget identity.
+    // TextEdit can report changed even when a rejected selection/paste
+    // restores the prior draft. Only an accepted different complete
+    // value invalidates the prior calculated result.
+    (response, *value != original)
 }
 fn show_hex(ui: &mut Ui, e: &Estimate) {
     ui.horizontal(|ui| {
@@ -105,6 +121,39 @@ fn map_report(m: &ChromaMap) -> String {
     )
 }
 impl EstimateState {
+    fn refused(&self) -> bool {
+        match self.mode {
+            Direction::Forward => {
+                self.hvc_refusals[1].is_some()
+                    || (!self.neutral && (self.hvc_refusals[0].is_some() || self.hvc_refusals[2].is_some()))
+            }
+            Direction::Inverse => self.xy_y_refusals.iter().any(Option::is_some),
+        }
+    }
+    fn hvc_input(&mut self, ui: &mut Ui, i: usize, name: &str) -> bool {
+        let (_r, changed) = input(ui, name, &mut self.hvc[i], &mut self.hvc_refusals[i]);
+        #[cfg(test)]
+        {
+            self.hits.hvc[i] = Some(_r.rect);
+            self.hits.hvc_ids[i] = Some(_r.id);
+            if i == 2 {
+                self.hits.chroma = Some(_r.rect);
+            }
+        }
+        changed
+    }
+    fn inverse_input(&mut self, ui: &mut Ui, i: usize, name: &str) -> bool {
+        let (_r, changed) = input(ui, name, &mut self.xy_y[i], &mut self.xy_y_refusals[i]);
+        #[cfg(test)]
+        {
+            self.hits.xyz[i] = Some(_r.rect);
+            self.hits.xyz_ids[i] = Some(_r.id);
+            if i == 2 {
+                self.hits.third = Some(_r.rect);
+            }
+        }
+        changed
+    }
     fn clear_result(&mut self) {
         self.estimate = None;
         self.mapped = None;
@@ -113,6 +162,8 @@ impl EstimateState {
     fn seed(&mut self, index: usize) {
         self.clear_result();
         let Some(c) = chips().get(index) else { return };
+        self.hvc_refusals = [None; 3];
+        self.xy_y_refusals = [None; 3];
         self.neutral = c.hue.is_none();
         let value = f64::from(c.value_tenths) / 10.;
         self.hvc = [
@@ -141,6 +192,7 @@ impl EstimateState {
         self.mode = Direction::Forward;
         self.neutral = false;
         self.hvc = ["0", "1", "12"].map(str::to_owned);
+        self.hvc_refusals = [None; 3];
         self.clear_result();
     }
     fn requested(&self) -> Option<Hvc> {
@@ -148,6 +200,9 @@ impl EstimateState {
         Some(Hvc { hue, value: number(&self.hvc[1])?, chroma: if self.neutral { 0. } else { number(&self.hvc[2])? } })
     }
     fn convert(&mut self) {
+        if self.refused() {
+            return;
+        }
         self.clear_result();
         self.estimate = match self.mode {
             Direction::Forward => self.requested().and_then(forward),
@@ -162,8 +217,12 @@ impl EstimateState {
         }
     }
     fn to_inverse(&mut self) {
+        if self.refused() {
+            return;
+        }
         let Some(e) = self.estimate else { return };
         self.xy_y = e.xy_y.map(|v| format!("{v:.12}"));
+        self.xy_y_refusals = [None; 3];
         self.mode = Direction::Inverse;
         self.clear_result();
     }
@@ -210,36 +269,31 @@ impl EstimateState {
         let mut changed = false;
         match self.mode {
             Direction::Forward => {
-                changed |= ui.checkbox(&mut self.neutral, "Achromatic model axis (C=0, H absent)").changed();
-                if !self.neutral {
-                    changed |= input(ui, "H (0–100; 10RP=0, 5R=5)", &mut self.hvc[0]).changed();
+                let neutral = ui.checkbox(&mut self.neutral, "Achromatic model axis (C=0, H absent)");
+                #[cfg(test)]
+                {
+                    self.hits.neutral = Some(neutral.rect);
                 }
-                changed |= input(ui, "V (1–9)", &mut self.hvc[1]).changed();
+                changed |= neutral.changed();
                 if !self.neutral {
-                    let r = input(ui, "C (>0, ≤38; actual support varies)", &mut self.hvc[2]);
-                    #[cfg(test)]
-                    {
-                        self.hits.chroma = Some(r.rect);
-                    }
-                    changed |= r.changed();
+                    changed |= self.hvc_input(ui, 0, "H (0–100; 10RP=0, 5R=5)");
+                }
+                changed |= self.hvc_input(ui, 1, "V (1–9)");
+                if !self.neutral {
+                    changed |= self.hvc_input(ui, 2, "C (>0, ≤38; actual support varies)");
                 }
             }
             Direction::Inverse => {
                 ui.label("Enter xyY already on Illuminant C, CIE 1931 2°, diffuser-relative Yw=100. Do not enter D65 screen coordinates, raw MgO Y or unconverted instrument data.");
-                changed |= input(ui, "x", &mut self.xy_y[0]).changed();
-                changed |= input(ui, "y", &mut self.xy_y[1]).changed();
-                let r = input(ui, "Y (%)", &mut self.xy_y[2]);
-                #[cfg(test)]
-                {
-                    self.hits.third = Some(r.rect);
-                }
-                changed |= r.changed();
+                changed |= self.inverse_input(ui, 0, "x");
+                changed |= self.inverse_input(ui, 1, "y");
+                changed |= self.inverse_input(ui, 2, "Y (%)");
             }
         }
         if changed {
             self.clear_result();
         }
-        let convert = ui.button("Calculate local estimate");
+        let convert = ui.add_enabled(!self.refused(), egui::Button::new("Calculate local estimate"));
         #[cfg(test)]
         {
             self.hits.convert = Some(convert.rect);
@@ -247,11 +301,22 @@ impl EstimateState {
         if convert.clicked() {
             self.convert();
         }
+        if self.refused() {
+            // Retain the exact earlier plan, but present no result or
+            // action as though it answered the refused new request.
+            ui.label(menrva_core::tr("Correct the refused numeric field before calculating or using a prior result."));
+            return;
+        }
         if let Some(e) = self.estimate {
             ui.separator();
             show_hex(ui, &e);
             ui.label(report(&e));
-            if ui.button("Copy local estimate").clicked() {
+            let copy = ui.button("Copy local estimate");
+            #[cfg(test)]
+            {
+                self.hits.copy = Some(copy.rect);
+            }
+            if copy.clicked() {
                 ui.ctx().copy_text(report(&e));
             }
             if self.mode == Direction::Forward {
@@ -285,7 +350,12 @@ impl EstimateState {
             show_hex(ui, &m.mapped);
             ui.label(map_report(&m));
             ui.label("No clipping used for this alternative. Same H until the neutral axis (where hue is undefined), same V; not a perceptual nearest-color rendering intent.");
-            if ui.button("Copy boundary estimate").clicked() {
+            let copy = ui.button("Copy boundary estimate");
+            #[cfg(test)]
+            {
+                self.hits.map_copy = Some(copy.rect);
+            }
+            if copy.clicked() {
                 ui.ctx().copy_text(map_report(&m));
             }
         }
@@ -515,5 +585,257 @@ mod tests {
         let r = s.hits.convert.unwrap();
         click(&mut s, r);
         assert!(s.estimate.is_none() && s.error.is_some());
+    }
+
+    #[test]
+    fn native_local_estimate_complete_forward_input_and_retained_exact_plan() {
+        use egui::{Context, Event, Key, Modifiers, PointerButton, RawInput};
+
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let candidate = menrva_core::munsell::lookup_notation("5R 5/4").unwrap();
+        let wanted = menrva_core::munsell::lookup_notation("5R 5/2").unwrap();
+        let mut s = EstimateState::default();
+        let mut turn = 0;
+        let mut frame = |s: &mut EstimateState, events| {
+            turn += 1;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 1500.))),
+                    time: Some(f64::from(turn) / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            )
+        };
+        let pointer = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let key =
+            |key, pressed, modifiers| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let all = || vec![key(Key::A, true, ctrl), key(Key::A, false, ctrl)];
+        macro_rules! click {
+            ($rect:expr) => {{
+                let at = ($rect).unwrap().center();
+                let _ = frame(&mut s, pointer(at, true));
+                frame(&mut s, pointer(at, false))
+            }};
+        }
+        let _ = frame(&mut s, vec![]);
+        let _ = frame(&mut s, vec![]);
+        let _ = click!(s.hits.load);
+        let _ = click!(s.hits.convert);
+        let before = s.estimate.unwrap();
+        assert_eq!(before.exact_source, Some(candidate));
+        let original = s.hvc.clone();
+
+        // Old widget truncation admitted an incomplete numeric prefix.
+        // The complete exponent changes the value, and the 34-byte offer
+        // is outside the existing 32-byte input domain.
+        for i in 0..3 {
+            let digit = if i == 2 { "2" } else { "5" };
+            let prefix = format!("{digit}.{}", "0".repeat(30));
+            let whole = format!("{prefix}e1");
+            assert_eq!(prefix.len(), ESTIMATE_BYTES);
+            assert_eq!(whole.len(), 34);
+            assert_eq!(whole.parse::<f64>().unwrap(), number(&prefix).unwrap() * 10.);
+            assert!(number(&whole).is_none());
+            if i == 2 {
+                assert_eq!(
+                    forward(Hvc { hue: Some(5.), value: 5., chroma: number(&prefix).unwrap() }).unwrap().exact_source,
+                    Some(wanted),
+                );
+            }
+            let _ = click!(s.hits.hvc[i]);
+            let _ = frame(&mut s, all());
+            let id = s.hits.hvc_ids[i].unwrap();
+            let selection = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+            assert!(!selection.is_empty());
+            let _ = frame(&mut s, vec![Event::Paste(whole)]);
+            assert_eq!(s.hvc_refusals[i], Some(NumericRefusal::Length(34)));
+            assert_eq!(s.hvc, original);
+            assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selection));
+            assert_eq!(s.estimate, Some(before));
+            assert!(s.refused() && s.hits.copy.is_none() && s.hits.map.is_none() && s.hits.inverse.is_none());
+            let _ = click!(s.hits.convert);
+            assert_eq!(s.estimate, Some(before), "disabled Calculate cannot overwrite an admitted result");
+            let _ = click!(s.hits.hvc[i]);
+            let _ = frame(&mut s, all());
+            let _ = frame(&mut s, vec![Event::Paste(original[i].clone())]);
+            assert!(s.hvc_refusals[i].is_none());
+            assert_eq!(s.estimate, Some(before), "corrected identical accepted input retains its result");
+            assert!(s.hits.copy.is_some());
+        }
+
+        let valid = format!("2.{}", "0".repeat(30));
+        let _ = click!(s.hits.hvc[2]);
+        let _ = frame(&mut s, all());
+        let _ = frame(&mut s, vec![Event::Paste(valid.clone())]);
+        assert_eq!(s.hvc[2], valid);
+        assert!(s.estimate.is_none() && s.mapped.is_none() && !s.refused());
+        let _ = click!(s.hits.convert);
+        let two = s.estimate.unwrap();
+        assert_eq!(two.exact_source, Some(wanted));
+        // A one-byte insertion at an interior caret exceeds the exact
+        // bound; retained source/result and cursor must stay identical.
+        let _ = click!(s.hits.hvc[2]);
+        for k in [Key::Home, Key::ArrowRight, Key::ArrowRight] {
+            let _ = frame(&mut s, vec![key(k, true, Modifiers::NONE), key(k, false, Modifiers::NONE)]);
+        }
+        let id = s.hits.hvc_ids[2].unwrap();
+        let caret = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(caret.is_empty() && caret.primary.index.0 > 0 && caret.primary.index.0 < valid.len());
+        let _ = frame(&mut s, vec![Event::Paste("1".into())]);
+        assert_eq!(s.hvc_refusals[2], Some(NumericRefusal::Length(33)));
+        assert_eq!(s.hvc[2], valid);
+        assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(caret));
+        assert_eq!(s.estimate, Some(two));
+        assert!(s.hits.copy.is_none());
+        let _ = frame(&mut s, all());
+        let _ = frame(&mut s, vec![Event::Paste(valid)]);
+        assert!(!s.refused());
+        let out = click!(s.hits.copy);
+        let expected = report(&two);
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &expected))
+        );
+
+        // Explicitly load the boundary exercise to prove that rejected
+        // fields cannot erase its existing real calculated gamut map.
+        let _ = click!(s.hits.demo);
+        let _ = click!(s.hits.convert);
+        let outside = s.estimate.unwrap();
+        assert!(!outside.in_gamut);
+        let _ = click!(s.hits.map);
+        let prior_map = s.mapped.unwrap();
+        let _ = click!(s.hits.hvc[0]);
+        let _ = frame(&mut s, all());
+        let _ = frame(&mut s, vec![Event::Paste(format!("0.{}!", "0".repeat(30)))]);
+        assert_eq!(s.hvc_refusals[0], Some(NumericRefusal::Length(33)));
+        assert_eq!(s.estimate, Some(outside));
+        assert_eq!(s.mapped, Some(prior_map));
+        assert!(s.hits.copy.is_none() && s.hits.map_copy.is_none() && s.hits.inverse.is_none());
+        // H/C are inactive on the neutral axis. An explicit mode/axis
+        // change uses its independent valid input, not a hidden refusal.
+        let _ = click!(s.hits.neutral);
+        assert!(s.neutral && !s.refused());
+        let _ = click!(s.hits.convert);
+        assert!(s.estimate.is_some_and(|e| e.hvc.hue.is_none()));
+        let _ = click!(s.hits.neutral);
+        assert!(!s.neutral && s.refused());
+        assert!(s.estimate.is_none() && s.hits.copy.is_none());
+        let _ = click!(s.hits.load);
+        assert!(!s.refused() && s.hvc_refusals.iter().all(Option::is_none));
+        let _ = click!(s.hits.convert);
+        assert_eq!(s.estimate.unwrap().exact_source, Some(candidate));
+        eprintln!("NATIVE LOCAL ESTIMATE COMPLETE FORWARD INPUT, RETAINED EXACT SOURCE AND MAP EXECUTED");
+    }
+
+    #[test]
+    fn native_local_estimate_complete_inverse_input_and_exact_recovery() {
+        use egui::{Context, Event, Key, Modifiers, PointerButton, RawInput};
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let candidate = menrva_core::munsell::lookup_notation("5R 5/2").unwrap();
+        let mut s = EstimateState::default();
+        let mut turn = 0;
+        let mut frame = |s: &mut EstimateState, events| {
+            turn += 1;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 1500.))),
+                    time: Some(f64::from(turn) / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            )
+        };
+        let pointer = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let all = || {
+            vec![
+                Event::Key { key: Key::A, physical_key: Some(Key::A), pressed: true, repeat: false, modifiers: ctrl },
+                Event::Key { key: Key::A, physical_key: Some(Key::A), pressed: false, repeat: false, modifiers: ctrl },
+            ]
+        };
+        macro_rules! click {
+            ($rect:expr) => {{
+                let at = ($rect).unwrap().center();
+                let _ = frame(&mut s, pointer(at, true));
+                frame(&mut s, pointer(at, false))
+            }};
+        }
+        let _ = frame(&mut s, vec![]);
+        let _ = frame(&mut s, vec![]);
+        let _ = click!(s.hits.mode_inverse);
+        let _ = click!(s.hits.load);
+        let _ = click!(s.hits.convert);
+        let original = s.estimate.unwrap();
+        assert_eq!(original.exact_source, Some(candidate));
+        let draft = s.xy_y.clone();
+        let m = source_metrics(candidate).unwrap();
+        assert!((m.normalized_y_percent - 19.27575).abs() < 1e-9);
+        for i in 0..3 {
+            let valid = format!("{}{}", draft[i], "0".repeat(ESTIMATE_BYTES - draft[i].len()));
+            assert_eq!(valid.len(), ESTIMATE_BYTES);
+            assert_eq!(number(&valid), number(&draft[i]));
+            let malformed = format!("{valid}!");
+            assert!(number(&malformed).is_none());
+            let _ = click!(s.hits.xyz[i]);
+            let _ = frame(&mut s, all());
+            let id = s.hits.xyz_ids[i].unwrap();
+            let selection = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+            let _ = frame(&mut s, vec![Event::Paste(malformed)]);
+            assert_eq!(s.xy_y_refusals[i], Some(NumericRefusal::Length(33)));
+            assert_eq!(s.xy_y, draft);
+            assert_eq!(s.estimate, Some(original));
+            assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selection));
+            assert!(s.hits.copy.is_none() && s.hits.map.is_none());
+            let _ = click!(s.hits.convert);
+            assert_eq!(s.estimate, Some(original));
+            let _ = click!(s.hits.xyz[i]);
+            let _ = frame(&mut s, all());
+            let _ = frame(&mut s, vec![Event::Paste(draft[i].clone())]);
+            assert!(s.xy_y_refusals[i].is_none());
+            assert_eq!(s.estimate, Some(original));
+        }
+        let _ = click!(s.hits.xyz[2]);
+        let _ = frame(&mut s, all());
+        let _ = frame(&mut s, vec![Event::Paste("é".repeat(17))]);
+        assert_eq!(s.xy_y_refusals[2], Some(NumericRefusal::Length(34)));
+        let _ = frame(&mut s, vec![Event::Paste("19.27575\n".into())]);
+        assert_eq!(s.xy_y_refusals[2], Some(NumericRefusal::Control));
+        assert_eq!(s.xy_y, draft);
+        assert_eq!(s.estimate, Some(original));
+        let valid = format!("{}{}", draft[2], "0".repeat(ESTIMATE_BYTES - draft[2].len()));
+        let _ = frame(&mut s, vec![Event::Paste(valid.clone())]);
+        assert_eq!(s.xy_y[2], valid);
+        assert!(!s.refused() && s.estimate.is_none());
+        let _ = click!(s.hits.convert);
+        assert_eq!(s.estimate, Some(original));
+        let out = click!(s.hits.copy);
+        let expected = report(&original);
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &expected))
+        );
+        assert_eq!(source_metrics(candidate), Some(m));
+        eprintln!("NATIVE LOCAL ESTIMATE COMPLETE INVERSE INPUT, EXACT SOURCE RECOVERY AND COPY EXECUTED");
     }
 }

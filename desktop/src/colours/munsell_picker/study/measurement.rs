@@ -63,7 +63,7 @@ impl Default for Draft {
 const NUMERIC_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NumericRefusal {
+pub(super) enum NumericRefusal {
     Length(usize),
     Control,
 }
@@ -76,9 +76,27 @@ impl NumericRefusal {
             Self::Control => "Numeric edit refused: control characters or line breaks. Previous text retained.".into(),
         }
     }
+    fn message_at(self, limit: usize) -> String {
+        if limit == NUMERIC_BYTES {
+            return self.message();
+        }
+        match self {
+            Self::Length(bytes) => menrva_core::trf(
+                "Numeric edit refused ({0} UTF-8 bytes; maximum {1}). Previous text retained.",
+                &[("0", &bytes), ("1", &limit)],
+            ),
+            Self::Control => {
+                menrva_core::tr("Numeric edit refused: control characters or line breaks. Previous text retained.")
+                    .to_owned()
+            }
+        }
+    }
 }
 fn numeric_refusal(s: &str) -> Option<NumericRefusal> {
-    if s.len() > NUMERIC_BYTES {
+    numeric_refusal_at(s, NUMERIC_BYTES)
+}
+fn numeric_refusal_at(s: &str, limit: usize) -> Option<NumericRefusal> {
+    if s.len() > limit {
         Some(NumericRefusal::Length(s.len()))
     } else if s.chars().any(char::is_control) {
         Some(NumericRefusal::Control)
@@ -232,6 +250,7 @@ fn field(ui: &mut Ui, name: &str, v: &mut String, limit: usize) -> egui::Respons
 struct NumericBuffer {
     original: String,
     value: String,
+    limit: usize,
     refusal: Option<NumericRefusal>,
 }
 impl NumericBuffer {
@@ -254,11 +273,11 @@ impl TextBuffer for NumericBuffer {
             return 0;
         }
         let bytes = self.value.len().saturating_add(text.len());
-        if bytes > NUMERIC_BYTES {
+        if bytes > self.limit {
             self.reject(NumericRefusal::Length(bytes));
             return 0;
         }
-        if let Some(reason) = numeric_refusal(text) {
+        if let Some(reason) = numeric_refusal_at(text, self.limit) {
             self.reject(reason);
             return 0;
         }
@@ -303,13 +322,30 @@ fn offered_numeric_text(event: &Event, id: Id, focused: bool, middle: bool) -> O
 }
 
 fn numeric_field(ui: &mut Ui, name: &str, value: &mut String, refused: &mut Option<NumericRefusal>) -> egui::Response {
+    numeric_field_with_limit(ui, name, value, refused, "measurement number", NUMERIC_BYTES) // i18n: literal — stable widget identity.
+}
+
+// Local Estimate has its own existing 32-byte admission bound and
+// widget namespace. Keep the Measurement wrapper's exact 64-byte
+// contract, IDs, diagnostics and edit semantics unchanged.
+pub(super) fn numeric_field_with_limit(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut String,
+    refused: &mut Option<NumericRefusal>,
+    owner: &str,
+    limit: usize,
+) -> egui::Response {
     ui.label(name);
-    let id = ui.make_persistent_id(("measurement number", name));
+    let id = ui.make_persistent_id((owner, name));
     let focused = ui.memory(|m| m.has_focus(id));
     let middle = ui.ctx().read_response(id).is_some_and(|r| r.contains_pointer());
     let (raw_refusal, editing) = ui.input(|i| {
-        let reason =
-            i.events.iter().filter_map(|e| offered_numeric_text(e, id, focused, middle)).find_map(numeric_refusal);
+        let reason = i
+            .events
+            .iter()
+            .filter_map(|e| offered_numeric_text(e, id, focused, middle))
+            .find_map(|s| numeric_refusal_at(s, limit));
         // Focus may arrive by Tab during the native widget's own pass.
         // Snapshot potential insertion frames, not idle frames.
         let editing = focused && !i.events.is_empty()
@@ -329,7 +365,7 @@ fn numeric_field(ui: &mut Ui, name: &str, value: &mut String, refused: &mut Opti
     // Native state clones share the undoer. Snapshot it only on an edit
     // frame so a rejected paste cannot become an undo/redo entry.
     let undo = editing.then(|| previous_state.undoer());
-    let mut buffer = NumericBuffer { original: value.clone(), value: value.clone(), refusal: raw_refusal };
+    let mut buffer = NumericBuffer { original: value.clone(), value: value.clone(), limit, refusal: raw_refusal };
     let output = TextEdit::singleline(&mut buffer).id(id).desired_width((ui.available_width() - 4.).max(65.)).show(ui);
     let response = output.response.response;
     // The first visible middle-click target or a field gaining keyboard
@@ -342,7 +378,7 @@ fn numeric_field(ui: &mut Ui, name: &str, value: &mut String, refused: &mut Opti
             i.events
                 .iter()
                 .filter_map(|e| offered_numeric_text(e, id, newly_focused_edit, actual_middle))
-                .find_map(numeric_refusal)
+                .find_map(|s| numeric_refusal_at(s, limit))
         });
         if let Some(reason) = reason {
             buffer.reject(reason);
@@ -365,7 +401,7 @@ fn numeric_field(ui: &mut Ui, name: &str, value: &mut String, refused: &mut Opti
         *value = buffer.value;
     }
     if let Some(reason) = refused {
-        ui.label(reason.message());
+        ui.label(reason.message_at(limit));
     }
     response
 }
