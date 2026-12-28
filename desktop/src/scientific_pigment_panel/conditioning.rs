@@ -22,8 +22,30 @@ struct Evaluated {
     study: Study,
     source: EvaluatedSource,
     model_units: bool,
+    counts: ReportCounts,
+}
+type ReportCounts = (usize, usize, usize, usize);
+#[cfg(test)]
+std::thread_local! {
+    static COUNT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FORMER_COUNT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 impl Evaluated {
+    fn new(study: Study, source: EvaluatedSource, model_units: bool) -> Self {
+        // Only a successfully admitted study gets summary ownership.
+        // Keep numeric counts with its immutable bands, not a localized
+        // line, current filename or draft controls.
+        let mut counts = (0, 0, 0, 0);
+        for b in &study.bands {
+            #[cfg(test)]
+            COUNT_VISITS.with(|work| work.set(work.get() + 1));
+            counts.0 += usize::from(b.nominal.is_ok());
+            counts.1 += usize::from(b.weak_backing());
+            counts.2 += usize::from(b.overlap());
+            counts.3 += usize::from(matches!(b.bounds, Bounds::Enclosure { .. }));
+        }
+        Self { study, source, model_units, counts }
+    }
     fn source_text(&self) -> String {
         match &self.source {
             EvaluatedSource::Authored { k, s } => format!(
@@ -158,18 +180,18 @@ impl ConditioningPanel {
                 let input = Readings::virtual_uniform(self.k, self.s, self.d, self.g0, self.g1, self.step)
                     .map_err(|e| e.to_string())?;
                 let study = cond::analyze(&input, self.d, self.step).map_err(|e| e.to_string())?;
-                Ok(Evaluated { study, source: EvaluatedSource::Authored { k: self.k, s: self.s }, model_units: true })
+                Ok(Evaluated::new(study, EvaluatedSource::Authored { k: self.k, s: self.s }, true))
             } else {
                 if !self.confirmed {
                     return Err(tr("Confirm the local drawdown assumptions first").into());
                 }
                 let source = self.imported.as_ref().ok_or_else(|| tr("No admitted local drawdown table").to_owned())?;
                 let study = cond::analyze(&source.readings, self.d, self.step).map_err(|e| e.to_string())?;
-                Ok(Evaluated {
+                Ok(Evaluated::new(
                     study,
-                    source: EvaluatedSource::Imported { label: source.label.clone(), receipt: source.receipt.clone() },
-                    model_units: self.model_units,
-                })
+                    EvaluatedSource::Imported { label: source.label.clone(), receipt: source.receipt.clone() },
+                    self.model_units,
+                ))
             }
         })();
         match result {
@@ -180,12 +202,43 @@ impl ConditioningPanel {
             Err(e) => self.status = Some(e),
         }
     }
-    fn counts(report: &Study) -> (usize, usize, usize, usize) {
+    // Former exact four-scan reduction remains only for native parity.
+    #[cfg(test)]
+    fn counts(report: &Study) -> ReportCounts {
+        let visit = || FORMER_COUNT_VISITS.with(|work| work.set(work.get() + 1));
         (
-            report.bands.iter().filter(|b| b.nominal.is_ok()).count(),
-            report.bands.iter().filter(|b| b.weak_backing()).count(),
-            report.bands.iter().filter(|b| b.overlap()).count(),
-            report.bands.iter().filter(|b| matches!(b.bounds, Bounds::Enclosure { .. })).count(),
+            report
+                .bands
+                .iter()
+                .filter(|b| {
+                    visit();
+                    b.nominal.is_ok()
+                })
+                .count(),
+            report
+                .bands
+                .iter()
+                .filter(|b| {
+                    visit();
+                    b.weak_backing()
+                })
+                .count(),
+            report
+                .bands
+                .iter()
+                .filter(|b| {
+                    visit();
+                    b.overlap()
+                })
+                .count(),
+            report
+                .bands
+                .iter()
+                .filter(|b| {
+                    visit();
+                    matches!(b.bounds, Bounds::Enclosure { .. })
+                })
+                .count(),
         )
     }
     fn range(i: Interval) -> String {
@@ -284,6 +337,9 @@ impl ConditioningPanel {
         }
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
+        self.show_with_counts(ui, |report| report.counts);
+    }
+    fn show_with_counts(&mut self, ui: &mut Ui, get_counts: impl FnOnce(&Evaluated) -> ReportCounts) {
         #[cfg(test)]
         {
             self.evaluate_rect = None;
@@ -428,7 +484,7 @@ impl ConditioningPanel {
         };
         report.show_source(ui);
         let study = &report.study;
-        let (fit, weak, overlap, bounds) = Self::counts(study);
+        let (fit, weak, overlap, bounds) = get_counts(report);
         ui.label(format!(
             "{} {fit}/{} · {} {weak} · {} {overlap} · {} {bounds}",
             tr("Strict point-fit bands"),
@@ -632,6 +688,153 @@ mod tests {
         assert!(model_copy.contains("virtual inverse length; thickness in virtual length"));
         assert_eq!(model_copy.split_once("\nnm\t").unwrap().1, second_copy.split_once("\nnm\t").unwrap().1);
         assert_eq!(ConditioningPanel::text(&second), second_copy);
+    }
+
+    #[test]
+    fn actual_inverse_mixed_summary_is_owned_once_and_warm_native_draw_matches_former_four_scans() {
+        let strong = Readings::virtual_uniform(0.8, 1.7, 0.37, 0.04, 0.91, 0.001).unwrap();
+        let weak = Readings::virtual_uniform(0.8, 1.7, 0.37, 0.48, 0.52, 0.001).unwrap();
+        let overlapping = Readings::virtual_uniform(0.8, 1.7, 0.37, 0.4999, 0.5001, 0.001).unwrap();
+        let mut csv = format!("{}\n", cond::CSV_HEADER);
+        for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+            let readings = if i < 40 {
+                &strong
+            } else if i < 60 {
+                &weak
+            } else {
+                &overlapping
+            };
+            csv.push_str(&format!(
+                "{nm},{},{},{},{}\n",
+                readings.dark[i], readings.light[i], readings.film_over_dark[i], readings.film_over_light[i]
+            ));
+        }
+        let ctxs = [Context::default(), Context::default()];
+        for ctx in &ctxs {
+            crate::look::install_fonts_now(ctx);
+        }
+        let mut panels = [ConditioningPanel::default(), ConditioningPanel::default()];
+        for p in &mut panels {
+            p.import("Mixed numerical drawdown", csv.as_bytes()).unwrap();
+        }
+        let source_receipt = panels[1].imported.as_ref().unwrap().receipt.clone();
+        let mut time = 0.;
+        let passes = [std::cell::Cell::new(0), std::cell::Cell::new(0)];
+        let mut frame = |panels: &mut [ConditioningPanel; 2], events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut outputs = Vec::new();
+            for (i, (ctx, p)) in ctxs.iter().zip(panels.iter_mut()).enumerate() {
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1400.))),
+                        time: Some(time),
+                        events: events.clone(),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        passes[i].set(passes[i].get() + 1);
+                        if i == 0 {
+                            p.show_with_counts(ui, |report| ConditioningPanel::counts(&report.study));
+                        } else {
+                            p.show(ui);
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+                assert!(!output.shapes.is_empty());
+                outputs.push(output);
+            }
+            let [old, actual]: [egui::FullOutput; 2] = outputs.try_into().ok().unwrap();
+            assert_eq!(old.shapes, actual.shapes);
+            assert_eq!(old.platform_output.commands, actual.platform_output.commands);
+            actual
+        };
+        let click =
+            |panels: &mut [ConditioningPanel; 2],
+             rect: Rect,
+             frame: &mut dyn FnMut(&mut [ConditioningPanel; 2], Vec<Event>) -> egui::FullOutput| {
+                let pos = rect.center();
+                let event = |pressed| {
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                };
+                frame(panels, event(true));
+                let out = frame(panels, event(false));
+                frame(panels, vec![]);
+                out
+            };
+        COUNT_VISITS.with(|work| work.set(0));
+        frame(&mut panels, vec![]);
+        let rect = panels[1].confirm_rect.unwrap();
+        click(&mut panels, rect, &mut frame);
+        let rect = panels[1].evaluate_rect.unwrap();
+        click(&mut panels, rect, &mut frame);
+        assert_eq!(COUNT_VISITS.with(std::cell::Cell::get), 2 * mix::N); // one admitted evaluation per panel
+        let evaluated = panels[1].report.as_ref().unwrap().clone();
+        assert_eq!(evaluated.counts, (40, 41, 21, 60));
+        assert_eq!(panels[0].report.as_ref(), Some(&evaluated));
+        assert_eq!(evaluated.counts, ConditioningPanel::counts(&evaluated.study));
+        assert!(matches!(&evaluated.source, EvaluatedSource::Imported { receipt, .. } if receipt == &source_receipt));
+        let canonical = ConditioningPanel::text(&evaluated);
+
+        // Compare the real shown UI against the former reductions, with
+        // changing selected band. Both still format current localized
+        // labels at render time rather than freezing label strings.
+        COUNT_VISITS.with(|work| work.set(0));
+        FORMER_COUNT_VISITS.with(|work| work.set(0));
+        let baseline_passes = passes[0].get();
+        for i in 0..120 {
+            for p in &mut panels {
+                p.band = i * 13 % mix::N;
+            }
+            frame(&mut panels, vec![]);
+            assert_eq!(panels[1].report.as_ref(), Some(&evaluated));
+        }
+        assert_eq!(COUNT_VISITS.with(std::cell::Cell::get), 0);
+        let old_visits = FORMER_COUNT_VISITS.with(std::cell::Cell::get);
+        assert_eq!(old_visits, (passes[0].get() - baseline_passes) * 4 * mix::N);
+        assert!(old_visits >= 120 * 4 * mix::N);
+        let rect = panels[1].copy_rect.unwrap();
+        let copied = click(&mut panels, rect, &mut frame);
+        assert!(
+            copied.platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyText(s) if s == &canonical))
+        );
+
+        for p in &mut panels {
+            let problem = p.import("Refused replacement", b"bad").unwrap_err();
+            p.status = Some(problem);
+        }
+        frame(&mut panels, vec![]);
+        assert_eq!(panels[1].report.as_ref(), Some(&evaluated));
+        assert_eq!(COUNT_VISITS.with(std::cell::Cell::get), 0);
+        let rect = panels[1].copy_rect.unwrap();
+        let copied = click(&mut panels, rect, &mut frame);
+        assert!(
+            copied.platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyText(s) if s == &canonical))
+        );
+
+        for p in &mut panels {
+            p.d = 0.;
+            p.evaluate();
+            assert!(p.report.is_none() && p.status.is_some());
+        }
+        frame(&mut panels, vec![]);
+        assert!(panels[1].copy_rect.is_none());
+        assert_eq!(COUNT_VISITS.with(std::cell::Cell::get), 0);
+
+        let mut authored = ConditioningPanel::default();
+        authored.evaluate();
+        let strong = authored.report.as_ref().unwrap();
+        assert_eq!(strong.counts, (mix::N, 0, 0, mix::N));
+        assert_eq!(strong.counts, ConditioningPanel::counts(&strong.study));
+        assert_eq!(COUNT_VISITS.with(std::cell::Cell::get), mix::N);
     }
 
     #[test]
