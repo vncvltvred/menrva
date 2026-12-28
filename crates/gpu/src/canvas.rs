@@ -5632,6 +5632,8 @@ pub struct Canvas {
     /// been before each, and where it redrew (see [`Canvas::composited_since`]).
     redrawn: VecDeque<(u64, Vec<IRect>)>,
     active: Option<ActiveStroke>,
+    /// A projected picture can be kept only by its exact placement lease.
+    picture_stroke: Option<Arc<()>>,
     smudge: Option<Smudge>,
     /// The open smudge stroke couldn't be begun (what it takes couldn't be made): it does nothing
     /// until it ends. And whether that (or that it couldn't go on) is still to be told.
@@ -6297,6 +6299,7 @@ impl Canvas {
             last_parts: Vec::new(),
             redrawn: VecDeque::new(),
             active: None,
+            picture_stroke: None,
             smudge: None,
             smudge_refused: false,
             smudge_untold: false,
@@ -7607,6 +7610,72 @@ impl Canvas {
         self.begin_stroke(layer, style);
     }
 
+    /// The exact new picture row and its external stroke are installed
+    /// under the caller's document lock. A lease is unique to this
+    /// particular open stroke, not to a document-local layer number.
+    pub fn begin_placed_picture(
+        &mut self,
+        layer: LayerId,
+        style: StrokeStyle,
+        name: &str,
+        before: Document,
+        after: &Document,
+    ) -> Option<Arc<()>> {
+        if self.picture_stroke.is_some()
+            || style.tool != StrokeTool::Paint
+            || style.in_place()
+            || self.oil_material_reserved_plane(layer)
+            || before.layer(layer).is_some()
+            || after.current() != layer
+            || after.is_locked(layer)
+            || after.unseen(layer).is_some()
+            || after.layer(layer).is_none_or(|l| l.kind != LayerKind::Paint)
+        {
+            return None;
+        }
+        self.name_next_step(name);
+        self.record_document_transition(before, after);
+        self.begin_drawn_stroke(layer, style);
+        let lease = Arc::new(());
+        self.picture_stroke = Some(lease.clone());
+        Some(lease)
+    }
+
+    pub fn owns_placed_picture(&self, layer: LayerId, lease: &Arc<()>) -> bool {
+        self.active.is_some_and(|s| s.layer == layer && s.style.tool == StrokeTool::Paint && !s.style.in_place())
+            && self.picture_stroke.as_ref().is_some_and(|own| Arc::ptr_eq(own, lease))
+    }
+
+    /// Only the explicit, matching native picture Keep releases the
+    /// lease and allows a normal stroke commit.
+    pub fn keep_placed_picture(&mut self, layer: LayerId, lease: &Arc<()>) -> bool {
+        if !self.owns_placed_picture(layer, lease) {
+            return false;
+        }
+        self.picture_stroke = None;
+        self.end_stroke();
+        true
+    }
+
+    pub fn cancel_placed_picture(&mut self, layer: LayerId, lease: &Arc<()>) -> bool {
+        if !self.owns_placed_picture(layer, lease) {
+            return false;
+        }
+        self.cancel_stroke();
+        true
+    }
+
+    /// The retired picture's canvas is no longer the active owner of its
+    /// shared stroke texture. Drop only its own speculative stroke,
+    /// never queue a transparent clear against another canvas's paint.
+    pub fn abandon_parked_picture(&mut self, layer: LayerId, lease: &Arc<()>) -> bool {
+        if !self.owns_placed_picture(layer, lease) {
+            return false;
+        }
+        self.cancel_stroke_inner(false);
+        true
+    }
+
     /// Where a drawn stroke's pixels go: premultiplied, the canvas's size.
     pub fn stroke_target(&self) -> &wgpu::TextureView {
         &self.stroke_view
@@ -8393,6 +8462,12 @@ impl Canvas {
     }
 
     pub fn end_stroke(&mut self) {
+        if self.picture_stroke.is_some() {
+            // An unrelated document change must not keep a speculative
+            // picture. Only keep_placed_picture can publish it.
+            self.cancel_stroke();
+            return;
+        }
         self.prediction.clear();
         self.laid = None;
         self.laid_second = None;
@@ -8645,6 +8720,10 @@ impl Canvas {
     /// within `rects` (a stroke drawn in from elsewhere, whose reach is known more closely than
     /// its bounds): its undo step keeps only what is under them, and none if they are empty.
     pub fn end_stroke_within(&mut self, rects: Vec<IRect>) {
+        if self.picture_stroke.is_some() {
+            self.cancel_stroke();
+            return;
+        }
         self.prediction.clear();
         self.laid = None;
         self.laid_second = None;
@@ -9629,6 +9708,11 @@ impl Canvas {
 
     /// Drops the open stroke.
     pub fn cancel_stroke(&mut self) {
+        self.cancel_stroke_inner(true);
+    }
+
+    fn cancel_stroke_inner(&mut self, clear_shared: bool) {
+        self.picture_stroke = None;
         // (a stroke shown from a smaller canvas goes with it, see `provisional.rs`)
         self.end_provisional();
         self.prediction.clear();
@@ -9650,7 +9734,17 @@ impl Canvas {
             if active.pencil {
                 self.ops.push(Op::PencilTakeBack);
             }
-            self.ops.push(Op::Cancel);
+            if clear_shared {
+                self.ops.push(Op::Cancel);
+            } else {
+                // Only the exact parked external-picture lease can
+                // arrive here: it has no internal stamp/smudge/dual
+                // passes to roll back and no right to clear shared GPU
+                // paint owned by another canvas.
+                self.within = None;
+                self.end_carried();
+                self.first_parts = None;
+            }
         }
     }
 

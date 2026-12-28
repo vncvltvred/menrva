@@ -718,9 +718,13 @@ impl CanvasSession {
             if !needed(&st.doc) {
                 return selected(&st.doc);
             }
+            if st.placing_model_picture() {
+                return false;
+            }
         }
+        let state_needed = |st: &crate::State| !st.placing_model_picture() && needed(&st.doc);
         let ok = self
-            .change_noted_if(crate::message!("select layer"), None, Some(&needed), |d| {
+            .change_noted_if_state(crate::message!("select layer"), None, Some(&state_needed), |d| {
                 // Confirm the target before clearing the old real picks.
                 // A stale row must not lose choices without a history step.
                 if !needed(d) || !d.set_current(id) {

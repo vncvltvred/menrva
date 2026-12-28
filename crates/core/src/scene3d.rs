@@ -1202,6 +1202,8 @@ pub(crate) struct Scene {
     refuse_projected_grain: bool,
     #[cfg(test)]
     refuse_picture_projection: bool,
+    #[cfg(test)]
+    force_stale_picture_part: bool,
     /// A stroke is being carried onto the model each frame; `ending`: once more, then it ends.
     pub(crate) stroking: bool,
     ending: bool,
@@ -1316,9 +1318,80 @@ struct LookStep {
     after: MeshLook,
 }
 
+/// A placement owns a particular model, part, channel, actual native
+/// canvas, newly added document-local row and exact open stroke lease.
+#[derive(Clone)]
+struct PictureOwner {
+    source: Weak<ModelSource>,
+    part: usize,
+    channel: usize,
+    canvas: u64,
+    layer: LayerId,
+    lease: Arc<()>,
+}
+
+impl PictureOwner {
+    fn in_model(&self, scene: &Scene) -> bool {
+        self.source.as_ptr() == Arc::as_ptr(&scene.source)
+    }
+
+    fn current(&self, st: &State) -> bool {
+        let Some(scene) = st.scene.as_ref() else { return false };
+        self.in_model(scene)
+            && !scene.flat
+            && (scene.current, scene.channel) == (self.part, self.channel)
+            && st.doc.current() == self.layer
+            && !st.doc.is_locked(self.layer)
+            && st.doc.unseen(self.layer).is_none()
+            && st.doc.layer(self.layer).is_some_and(|l| {
+                l.kind == LayerKind::Paint && l.text.is_none() && l.filter.is_none() && l.plugin.is_none()
+            })
+            && st.doc.mask_of(self.layer).is_none()
+            && st
+                .canvas
+                .as_ref()
+                .is_some_and(|c| c.id() == self.canvas && c.owns_placed_picture(self.layer, &self.lease))
+    }
+
+    /// A mismatched placement may relinquish its own exact speculative
+    /// stroke, but never delete another (even an identically numbered)
+    /// row or clear another part's shared projection texture.
+    fn retire_without_delete(&self, st: &mut State) {
+        let Some(scene) = st.scene.as_mut() else { return };
+        if !self.in_model(scene) {
+            return;
+        }
+        if (scene.current, scene.channel) == (self.part, self.channel) {
+            if let Some(canvas) = st.canvas.as_mut().filter(|c| c.id() == self.canvas)
+                && canvas.cancel_placed_picture(self.layer, &self.lease)
+                && let Some(gpu) = st.gpu.as_ref()
+            {
+                canvas.settle_drawn_cancel(gpu, &mut st.doc);
+            }
+            return;
+        }
+        let set = if self.channel == 0 {
+            scene.sets.get_mut(self.part).and_then(Option::as_mut)
+        } else {
+            scene.channels.get_mut(self.part).and_then(|pair| pair.get_mut(self.channel - 1)).and_then(Option::as_mut)
+        };
+        if let Some(set) = set
+            && let Some(canvas) = set.canvas.as_mut().filter(|c| c.id() == self.canvas)
+            && canvas.abandon_parked_picture(self.layer, &self.lease)
+            && !canvas.lays_over_frames()
+            && let Some(gpu) = st.gpu.as_ref()
+        {
+            // No queued operations and no active stroke: remove its
+            // speculative composite, without clearing a shared texture.
+            canvas.render(gpu, &mut set.doc, None);
+        }
+    }
+}
+
 /// A picture being placed on a model, shown as it lands, a stroke on its own new layer until it
 /// is kept.
 struct PlacedPicture {
+    owner: PictureOwner,
     view: wgpu::TextureView,
     size: (u32, u32),
     place: PicturePlace,
@@ -1588,6 +1661,8 @@ impl Scene {
             refuse_projected_grain: false,
             #[cfg(test)]
             refuse_picture_projection: false,
+            #[cfg(test)]
+            force_stale_picture_part: false,
             stroking: false,
             ending: false,
             material_paint: None,
@@ -2180,17 +2255,45 @@ impl CanvasSession {
     /// lands, taken from the camera, until [`CanvasSession::model_picture_end`]. False if it can't
     /// be (no model shown, no room for a layer, nothing to place).
     pub fn model_picture_begin(&self, image: crate::layers::ThumbnailImage, straight: bool) -> bool {
-        let image = if straight { crate::clipboard::premultiplied(image) } else { image };
         let (w, h) = (image.width, image.height);
-        if w == 0 || h == 0 || image.rgba.len() != w as usize * h as usize * 4 {
+        if w == 0
+            || h == 0
+            || usize::try_from(u64::from(w) * u64::from(h)).ok().and_then(|n| n.checked_mul(4))
+                != Some(image.rgba.len())
+        {
             return false;
         }
-        if !self.shared.lock().scene_shown() || self.add_layer_quietly() == 0 {
+        let image = if straight { crate::clipboard::premultiplied(image) } else { image };
+        let needed = |st: &State| {
+            st.scene_shown()
+                && !st.placing_model_picture()
+                && st.doc.has_room(1)
+                && st.canvas.is_some()
+                && st
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|gpu| !gpu.is_lost() && w <= gpu.max_texture_size() && h <= gpu.max_texture_size())
+                && PicturePlace::first((w, h), st.window_size).representable((w, h))
+        };
+        if !needed(&self.shared.lock()) {
             return false;
         }
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        let layer = st.doc.current();
+        if !needed(st) {
+            return false;
+        }
+        st.finish_stroke();
+        st.settle_but_beside();
+        if let (Some(gpu), Some(canvas)) = (st.gpu.as_ref(), st.canvas.as_mut())
+            && !canvas.settle_drawn_cancel(gpu, &mut st.doc)
+        {
+            return false;
+        }
+        if !needed(st) {
+            return false;
+        }
         let size = st.window_size;
         let (Some(gpu), Some(scene), Some(canvas)) = (st.gpu.as_ref(), st.scene.as_mut(), st.canvas.as_mut()) else {
             return false;
@@ -2208,8 +2311,35 @@ impl CanvasSession {
             },
             &image.rgba,
         );
+        // Trial the new row and install its exact lease and transition
+        // while still holding this model/Canvas owner. The old quiet add
+        // followed by another lock could select someone else's current row.
+        let before = st.doc.clone();
+        let had = before.layers().len();
+        let mut after = before.clone();
+        let layer = after.add_layer();
+        let name = crate::message!("new layer");
+        let Some(lease) = canvas.begin_placed_picture(
+            layer,
+            StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0),
+            name,
+            before,
+            &after,
+        ) else {
+            return false;
+        };
+        st.doc = after;
+        let owner = PictureOwner {
+            source: Arc::downgrade(&scene.source),
+            part: scene.current,
+            channel: scene.channel,
+            canvas: canvas.id(),
+            layer,
+            lease,
+        };
         let first = PicturePlace::first((w, h), size);
         scene.placing = Some(PlacedPicture {
+            owner,
             view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
             size: (w, h),
             place: first,
@@ -2218,7 +2348,8 @@ impl CanvasSession {
             pending: None,
             failed: None,
         });
-        canvas.begin_drawn_stroke(layer, StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0));
+        crate::layers::note_layers(name, had, &st.doc);
+        st.revision += 1;
         self.shared.frame(st);
         true
     }
@@ -2263,40 +2394,76 @@ impl CanvasSession {
 
     /// Ends placing a picture: it stays on its layer (`keep`), or goes with the layer.
     pub fn model_picture_end(&self, keep: bool) {
-        let layer = {
-            let mut guard = self.shared.lock();
-            let st = &mut *guard;
-            if st.scene.as_ref().and_then(|scene| scene.placing.as_ref()).is_none() {
-                return;
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let Some(owner) = st.scene.as_ref().and_then(|s| s.placing.as_ref()).map(|p| p.owner.clone()) else {
+            return;
+        };
+        if !owner.current(st) {
+            if !keep {
+                owner.retire_without_delete(st);
+                if let Some(scene) = st.scene.as_mut() {
+                    scene.placing = None;
+                }
             }
-            if keep && !st.carry_picture(true) {
-                // A Keep immediately after moving may arrive before any
-                // frame. The current pose must be proved, not the last
-                // visible preview. Keep the box and all history open.
+            st.crop_edit.failure.get_or_insert_with(|| {
+                crate::tr("The picture no longer owns its original layer. No other layer was changed.").to_owned()
+            });
+            self.shared.frame(st);
+            return;
+        }
+        if keep {
+            if !st.carry_picture(true) || !owner.current(st) {
                 st.crop_edit.failure.get_or_insert_with(|| {
                     crate::tr("The picture could not be kept at its current position. Try again or cancel.").to_owned()
                 });
                 self.shared.frame(st);
                 return;
             }
-            let Some(scene) = st.scene.as_mut() else { return };
-            if scene.placing.take().is_none() {
+            let (Some(gpu), Some(canvas)) = (st.gpu.as_ref(), st.canvas.as_mut()) else { return };
+            if !canvas.keep_placed_picture(owner.layer, &owner.lease) {
                 return;
             }
-            let (Some(gpu), Some(canvas)) = (st.gpu.as_ref(), st.canvas.as_mut()) else { return };
-            if keep {
-                canvas.end_stroke();
-                canvas.render(gpu, &mut st.doc, None);
-            } else {
-                canvas.cancel_stroke();
+            canvas.render(gpu, &mut st.doc, None);
+        } else {
+            // Exact original row and real deletion admission under the
+            // same lock as canceling its speculative stroke. Never call
+            // a public delete with a later current row after unlocking.
+            let Some(after) = crate::layers::delete_row_trial(&st.doc, owner.layer) else {
+                owner.retire_without_delete(st);
+                if let Some(scene) = st.scene.as_mut() {
+                    scene.placing = None;
+                }
+                st.crop_edit.failure.get_or_insert_with(|| {
+                    crate::tr("The picture's original layer could not be removed. It was left intact.").to_owned()
+                });
+                self.shared.frame(st);
+                return;
+            };
+            let before = st.doc.clone();
+            let had = before.layers().len();
+            let prior = before.current();
+            let Some(canvas) = st.canvas.as_mut() else { return };
+            if !canvas.cancel_placed_picture(owner.layer, &owner.lease) {
+                return;
             }
-            st.revision += 1;
-            self.shared.frame(st);
-            st.doc.current()
-        };
-        if !keep {
-            self.delete_layer(layer.0);
+            let name = crate::message!("delete layer");
+            st.doc = after;
+            canvas.name_next_step(name);
+            canvas.record_document_transition(before, &st.doc);
+            if let Some(gpu) = st.gpu.as_ref() {
+                // Retire the exact current target before a new picture
+                // or ordinary external stroke can be projected into it.
+                canvas.render(gpu, &mut st.doc, None);
+            }
+            st.finish_oil_layer_structure(&[owner.layer], prior);
+            crate::layers::note_layers(name, had, &st.doc);
         }
+        if let Some(scene) = st.scene.as_mut() {
+            scene.placing = None;
+        }
+        st.revision += 1;
+        self.shared.frame(st);
     }
 
     /// The model as the Reference window shows it, `side` square: through a camera of its own, at
@@ -3025,7 +3192,7 @@ impl CanvasSession {
     pub fn set_model_flat(&self, on: bool) {
         let mut st = self.shared.lock();
         let Some(flat) = st.scene.as_ref().map(|s| s.flat) else { return };
-        if flat == on {
+        if flat == on || st.placing_model_picture() {
             return;
         }
         // the stroke under way ends where it was drawn
@@ -4438,7 +4605,10 @@ impl State {
     /// for a temporary save snapshot. Ordinary interactive channel changes retain their existing
     /// Paint fallback/selection rules.
     fn choose_channel_with_panel_choices(&mut self, channel: usize, choices: Option<&LayerPanelChoices>) {
-        if channel > 2 || self.scene.as_ref().is_none_or(|s| s.channel == channel) {
+        if channel > 2
+            || self.scene.as_ref().is_none_or(|s| s.channel == channel)
+            || (choices.is_none() && self.placing_model_picture())
+        {
             return;
         }
         if self.scene_shown() {
@@ -4485,6 +4655,9 @@ impl State {
     /// chosen channel's (one step when the channel stays the same).
     pub(crate) fn choose_tile(&mut self, tile: Option<usize>) {
         let Some(scene) = self.scene.as_ref() else { return };
+        if scene.placing.is_some() {
+            return;
+        }
         let to = match tile {
             Some(c) if c <= 2 => (c, true),
             Some(_) => return,
@@ -4655,6 +4828,10 @@ impl State {
         }
     }
 
+    pub(crate) fn placing_model_picture(&self) -> bool {
+        self.scene.as_ref().is_some_and(|scene| scene.placing.is_some())
+    }
+
     /// Whether a picture is being placed on the model, and whether window point `at` is on it.
     pub(crate) fn scene_picture_under(&self, at: (f32, f32)) -> Option<bool> {
         let placing = self.scene.as_ref()?.placing.as_ref()?;
@@ -4664,6 +4841,9 @@ impl State {
     /// Carries the picture at its current pose. Preview does not block;
     /// an explicit Keep may wait. True only for proved current pixels.
     fn carry_picture(&mut self, keep: bool) -> bool {
+        if !self.scene.as_ref().and_then(|s| s.placing.as_ref()).is_some_and(|p| p.owner.current(self)) {
+            return false;
+        }
         let size = self.window_size;
         let (Some(gpu), Some(scene), Some(canvas)) = (self.gpu.as_ref(), self.scene.as_mut(), self.canvas.as_mut())
         else {
@@ -4932,7 +5112,13 @@ impl State {
 
     /// Makes texture set `index` the current one: the session's document and canvas.
     pub(crate) fn choose_texture_set(&mut self, index: usize) {
-        if self.scene.as_ref().is_none_or(|s| index == s.current || index >= s.sets.len()) {
+        #[cfg(test)]
+        let forced = self.scene.as_ref().is_some_and(|s| s.force_stale_picture_part);
+        #[cfg(not(test))]
+        let forced = false;
+        if self.scene.as_ref().is_none_or(|s| index == s.current || index >= s.sets.len())
+            || (!forced && self.placing_model_picture())
+        {
             return;
         }
         let edits = self.edits();
@@ -5229,6 +5415,13 @@ impl State {
     }
 
     pub(crate) fn scene_stroke_cancel(&mut self) {
+        // A gesture cancel is not an instruction to end the independent
+        // picture tool's exact open placement stroke.
+        if self.scene.as_ref().and_then(|s| s.placing.as_ref()).is_some_and(|p| p.owner.current(self))
+            && self.scene.as_ref().is_some_and(|s| !s.stroking)
+        {
+            return;
+        }
         self.painted_cursor.forget();
         self.stroke = None;
         let Some(scene) = self.scene.as_mut() else { return };
@@ -7648,6 +7841,171 @@ mod tests {
         // picking it alone moves to its texture set
         s.pick_submesh(1);
         assert_eq!((s.active_submeshes(), s.texture_set()), (vec![1], 1));
+    }
+
+    #[test]
+    fn native_placed_picture_owns_its_exact_new_row_canvas_and_stroke_lease() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PLACED PICTURE OWNER");
+        };
+        let setup = || {
+            let s = CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Two".into(), 64).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            frame(&s, 200);
+            s
+        };
+        let start = |s: &CanvasSession| {
+            let rgba = [210u8, 40, 120, 255].repeat(16 * 16);
+            assert!(s.model_picture_begin(crate::layers::ThumbnailImage { width: 16, height: 16, rgba }, true));
+            frame(s, 200);
+            assert!(s.shared.lock().carry_picture(true));
+            let st = s.shared.lock();
+            let p = st.scene.as_ref().unwrap().placing.as_ref().unwrap();
+            assert!(p.owner.current(&st));
+            p.owner.clone()
+        };
+        let rows = |s: &CanvasSession| s.layers().iter().map(|l| l.id).collect::<Vec<_>>();
+        let raw = |s: &CanvasSession, id: menrva_engine::document::LayerId| {
+            let st = s.shared.lock();
+            st.canvas.as_ref().unwrap().read_layer(&gpu, id).unwrap()
+        };
+
+        let s = setup();
+        s.choose_texture_set(1);
+        let b = s.add_layer();
+        assert_ne!(b, 0);
+        s.set_color(0.1, 0.7, 0.2);
+        assert!(s.fill_layer(b));
+        frame(&s, 200);
+        let b_rows = rows(&s);
+        let b_raw = raw(&s, menrva_engine::document::LayerId(b));
+        assert!(b_raw.chunks_exact(4).any(|p| p[3] > 0));
+        s.choose_texture_set(0);
+        let a_rows = rows(&s);
+        let owner = start(&s);
+        assert_eq!(owner.layer.0, b, "actual distinct texture documents reuse the row number");
+        assert_eq!(owner.part, 0);
+        let placement_rows = rows(&s);
+        assert_eq!(placement_rows.len(), a_rows.len() + 1);
+        assert!(raw(&s, owner.layer).iter().all(|&p| p == 0));
+        assert!(!s.model_picture_begin(
+            crate::layers::ThumbnailImage { width: 1, height: 1, rgba: vec![0, 0, 0, 255] },
+            true
+        ));
+        assert_eq!(rows(&s), placement_rows, "no second orphan placement layer");
+        assert!(!s.select_layer(a_rows[0]));
+        s.choose_texture_set(1);
+        s.set_model_channel(1);
+        s.choose_channel_tile(2);
+        s.set_model_flat(true);
+        s.stroke_cancel();
+        {
+            let st = s.shared.lock();
+            assert!(owner.current(&st));
+            assert_eq!(st.scene.as_ref().unwrap().current, 0);
+            assert_eq!(st.scene.as_ref().unwrap().channel, 0);
+        }
+        // A real user Cancel removes only the actual new placement row.
+        s.model_picture_end(false);
+        assert!(s.model_picture_box().is_none());
+        assert_eq!(rows(&s), a_rows);
+        frame(&s, 200);
+        s.choose_texture_set(1);
+        assert_eq!(rows(&s), b_rows);
+        assert_eq!(raw(&s, menrva_engine::document::LayerId(b)), b_raw);
+        let b_next = s.add_layer();
+        assert_ne!(b_next, 0);
+        s.set_color(0.2, 0.3, 0.8);
+        assert!(s.fill_layer(b_next));
+        frame(&s, 200);
+        s.choose_texture_set(0);
+
+        // Force a real stale cross-part transition through the old
+        // admission boundary, retaining the original parked canvas.
+        let owner = start(&s);
+        assert_eq!(owner.layer.0, b_next, "stale current layer has the exact same numeric ID");
+        {
+            let mut st = s.shared.lock();
+            st.scene.as_mut().unwrap().force_stale_picture_part = true;
+        }
+        s.choose_texture_set(1);
+        frame(&s, 200);
+        let other_rows = rows(&s);
+        let selected = s.shared.lock().doc.current();
+        assert_eq!(selected, owner.layer, "the stale layer number resolves to a different native document");
+        let other_raw = raw(&s, selected);
+        let other_history = {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            (c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended())
+        };
+        assert!(!owner.current(&s.shared.lock()));
+        s.model_picture_end(true);
+        assert!(s.model_picture_box().is_some(), "stale Keep is refused");
+        s.model_picture_end(false);
+        assert!(s.model_picture_box().is_none(), "stale Cancel retires only its picture");
+        assert_eq!(rows(&s), other_rows);
+        assert_eq!(raw(&s, selected), other_raw);
+        {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            assert_eq!((c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended()), other_history);
+            let parked = st.scene.as_ref().unwrap().sets[0].as_ref().unwrap().canvas.as_ref().unwrap();
+            assert_eq!(parked.id(), owner.canvas);
+            assert!(!parked.owns_placed_picture(owner.layer, &owner.lease));
+            assert!(parked.read_layer(&gpu, owner.layer).unwrap().iter().all(|&p| p == 0));
+        }
+
+        // An unrelated generic layer edit used to end_stroke and keep
+        // the speculative picture. It must instead cancel the exact
+        // lease, and later stale Cancel must not remove either row.
+        let other = setup();
+        let old = start(&other);
+        let new_row = other.add_layer();
+        assert_ne!(new_row, 0);
+        frame(&other, 200);
+        assert!(raw(&other, old.layer).iter().all(|&p| p == 0), "generic end cannot publish picture pixels");
+        let kept = rows(&other);
+        other.model_picture_end(false);
+        assert_eq!(rows(&other), kept);
+        assert!(other.model_picture_box().is_none());
+        assert!(other.layers().iter().any(|l| l.id == new_row));
+
+        // An identical row and native Canvas with a replacement active
+        // ordinary stroke is still NOT the same picture lease.
+        let exact = setup();
+        let old = start(&exact);
+        {
+            let mut guard = exact.shared.lock();
+            let st = &mut *guard;
+            let c = st.canvas.as_mut().unwrap();
+            c.cancel_stroke();
+            c.settle_drawn_cancel(&gpu, &mut st.doc);
+            let layer = st.doc.current();
+            st.canvas
+                .as_mut()
+                .unwrap()
+                .begin_drawn_stroke(layer, menrva_gpu::StrokeStyle::new(menrva_gpu::StrokeTool::Paint, [0.0; 3], 1.0));
+            assert!(!old.current(&st));
+        }
+        let kept = rows(&exact);
+        exact.model_picture_end(true);
+        assert!(exact.model_picture_box().is_some());
+        exact.model_picture_end(false);
+        assert_eq!(rows(&exact), kept);
+        assert!(exact.shared.lock().canvas.as_ref().unwrap().has_stroke(), "unrelated replacement stroke untouched");
+
+        let keep = setup();
+        let owner = start(&keep);
+        keep.model_picture_end(true);
+        assert!(keep.model_picture_box().is_none());
+        assert!(raw(&keep, owner.layer).chunks_exact(4).any(|p| p[3] > 0));
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
