@@ -200,6 +200,7 @@ final class CanvasModel {
     /// A save failed and was told of: the next isn't, until one succeeds again.
     @ObservationIgnored private var saveFailing = false
     @ObservationIgnored private var saveWatch: Timer?
+    @ObservationIgnored private let recoveryWatch = CanvasRecoveryWatchOwner()
 
     /// The colour history, kept across artworks and, in its file, from one run of the app to the
     /// next: each canvas's paint strokes add to it.
@@ -525,20 +526,21 @@ final class CanvasModel {
         scene.start()
         // time on it counts from now (the core counts it, and each save keeps what has counted)
         session.setTracking(on: true)
-        watchSaves()
+        let watch = watchSaves()
         // its canvas is made after this, on threads of its own, with the undo history it was saved
         // with: Undo and Redo show what there is to step once it is there
         Task { @MainActor [weak self] in
-            while let model = self, !model.session.canvasMade() {
+            while let model = self, model.recoveryWatch.owns(watch, session: model.session), !model.session.canvasMade() {
                 try? await Task.sleep(for: .milliseconds(32))
             }
-            self?.refreshFlags()
-            if let model = self, model.scene.open, model.layersShown {
+            guard let model = self, model.recoveryWatch.owns(watch, session: model.session) else { return }
+            model.refreshFlags()
+            if model.scene.open, model.layersShown {
                 model.refreshThumbnails()
             }
-            if let model = self, let recovery = model.session.takeMaterialRecoveryNotice() {
-                model.materialRecoveryMessage = materialRecoveryWords(recovery)
-            }
+            // Material recovery is a one-shot native notice. The readiness wake uses the same
+            // read slot as the timer instead of racing another consumer (or blocking Main).
+            model.pollRecovery(watch)
         }
         // brushes or palettes of theirs that couldn't be read, the app's own in their place
         let unread = [session.takeBrushesUnread(), Self.paletteStore.takeUnread()].compactMap { $0 }
@@ -3200,46 +3202,55 @@ final class CanvasModel {
     /// Watches for a failed autosave, told once until a save succeeds again, and for what stops away
     /// from any touch: a plugin or a smudge the GPU had no memory for, or its device lost. A plugin's
     /// card says so too, once its page reads the list again.
-    private func watchSaves() {
-        // (the session reached through the model, never held: a repeating timer stays until it is
-        // stopped, and with the session in it the artwork's memory would stay with it)
+    private func watchSaves() -> CanvasRecoveryWatchOwner.Watch {
+        saveWatch?.invalidate()
+        let watch = recoveryWatch.begin(session: session)
+        // (the session reached through the model, never held by the repeating timer; the watch
+        // holds its identity only, and a native read retains it only until that read has finished)
         saveWatch = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] timer in
-            guard let session = self?.session else {
+            guard let self, self.saveWatch === timer else {
                 timer.invalidate()
                 return
             }
-            // off the main thread: a big artwork's first frame holds the session a while
-            DispatchQueue.global(qos: .utility).async {
-                let reason = session.takeSaveFailure()
-                // opened again from its folder after the graphics stopped (counted)
-                let reopened = session.reopenedAfterLoss()
-                let failure = session.takeFailure()
-                let material = session.takeMaterialRecoveryNotice().map(materialRecoveryWords)
-                guard reason != nil || failure != nil || material != nil || reopened > 0 else { return }
-                DispatchQueue.main.async {
-                    if let self, reopened != self.reopenedSeen {
-                        self.reopenedAgain(reopened)
-                    }
-                    if let reason {
-                        self?.saveFailed(reason)
-                    }
-                    if let failure {
-                        self?.showNotice(failure, warning: true)
-                        PluginsModel.shared.read()
-                    }
-                    if let material { self?.materialRecoveryMessage = material }
+            self.pollRecovery(watch)
+        }
+        return watch
+    }
+
+    /// One native read at a time, including while its result is queued for Main. A tick while
+    /// occupied is skipped; the next timer tick tries again instead of another worker piling up.
+    private func pollRecovery(_ watch: CanvasRecoveryWatchOwner.Watch) {
+        let session = session
+        guard let read = recoveryWatch.take(watch, session: session) else { return }
+        // off Main: a big artwork's first frame or a plugin can hold the session a while
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let reading = CanvasRecoveryWatchOwner.Reading.read(session)
+            // Even an entirely quiet poll must return its exact occupied slot.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let receipt = self.recoveryWatch.finish(
+                    read, session: self.session, reading: reading,
+                    currentRecovery: { self.session.reopenedAfterLoss() }
+                ) else { return }
+                if let reopened = receipt.reopened {
+                    self.reopenedAgain(reopened)
+                }
+                if let reason = receipt.reading.saveFailure {
+                    self.saveFailed(reason)
+                }
+                if let failure = receipt.reading.failure {
+                    self.showNotice(failure, warning: true)
+                    PluginsModel.shared.read()
+                }
+                if let material = receipt.reading.material {
+                    self.materialRecoveryMessage = materialRecoveryWords(material)
                 }
             }
         }
     }
 
-    /// How many times the artwork was opened again after the graphics stopped, as last read.
-    @ObservationIgnored private var reopenedSeen: UInt64 = 0
-
     /// The artwork was opened again from its folder after the graphics stopped (`count` times): its
     /// layers, their thumbnails and the undo buttons read again.
     private func reopenedAgain(_ count: UInt64) {
-        reopenedSeen = count
         resetLayerThumbnails()
         scene.resetMeshThumbnails(recovery: count, verifyCatalog: true)
         scene.resetMaterialThumbnails()
@@ -3280,6 +3291,7 @@ final class CanvasModel {
 
     /// The artwork is being left: nothing goes on watching it.
     func stopWatching() {
+        recoveryWatch.revoke()
         activeModelThumbnailOwner.revoke()
         scene.stopMeshThumbnails()
         saveWatch?.invalidate()
