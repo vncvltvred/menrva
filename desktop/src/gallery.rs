@@ -261,8 +261,15 @@ struct Sharing {
 }
 
 impl Sharing {
-    fn capture(artworks: Vec<GalleryArtwork>, from: Option<Rect>, group: String, checked_refresh: u64) -> Option<Self> {
-        let ReviewedShare { artworks, sources } = ReviewedShare::capture(artworks)?;
+    fn capture(
+        artworks: Vec<GalleryArtwork>,
+        from: Option<Rect>,
+        group: String,
+        checked_refresh: u64,
+        root: &std::path::Path,
+        displayed: &HashMap<String, Arc<crate::trash::GalleryTitleObservation>>,
+    ) -> Option<Self> {
+        let ReviewedShare { artworks, sources } = ReviewedShare::capture_displayed(artworks, root, displayed)?;
         let models = sources.iter().any(|source| source.model);
         Some(Self { artworks, from, group, sources, models, checked_refresh })
     }
@@ -281,12 +288,43 @@ pub struct ReviewedShare {
 }
 
 impl ReviewedShare {
-    pub(crate) fn capture(artworks: Vec<GalleryArtwork>) -> Option<Self> {
+    fn capture_with(
+        artworks: Vec<GalleryArtwork>,
+        observe: impl Fn(&GalleryArtwork) -> Option<ShareSourceReceipt>,
+    ) -> Option<Self> {
         if artworks.is_empty() {
             return None;
         }
-        let sources = artworks.iter().map(ShareSourceReceipt::observe).collect::<Option<Vec<_>>>()?;
+        let sources = artworks.iter().map(observe).collect::<Option<Vec<_>>>()?;
         Some(Self { artworks, sources })
+    }
+
+    /// Accept the exact current visible artwork(s) at the deliberate Share
+    /// click, not another saved owner newly found at the same path and
+    /// millisecond stamp. Upgrade one compact listing witness at a time;
+    /// the existing Share receipt then carries that bounded observation
+    /// through format, destination and worker without retaining all files.
+    fn capture_displayed(
+        artworks: Vec<GalleryArtwork>,
+        root: &std::path::Path,
+        displayed: &HashMap<String, Arc<crate::trash::GalleryTitleObservation>>,
+    ) -> Option<Self> {
+        Self::capture_with(artworks, |artwork| {
+            displayed.get(&artwork.dir)?.capture_offer(
+                root,
+                std::path::Path::new(&artwork.dir),
+                false,
+                || ShareSourceReceipt::observe(artwork),
+                |_| true, // observe already brackets its own current source/model check
+            )
+        })
+    }
+
+    /// Native file/worker fixtures supply a freshly obtained exact row.
+    /// Production Gallery Share must use the observed listing path above.
+    #[cfg(test)]
+    pub(crate) fn capture(artworks: Vec<GalleryArtwork>) -> Option<Self> {
+        Self::capture_with(artworks, ShareSourceReceipt::observe)
     }
 
     pub(crate) fn artworks(&self) -> &[GalleryArtwork] {
@@ -1510,6 +1548,14 @@ impl Gallery {
         if !self.can(action) {
             return;
         }
+        if action == SelectAction::Share && !Arc::ptr_eq(&self.drawn_cells.entries, &self.entries) {
+            // The header precedes the grid. A newly published listing has
+            // not yet been shown to the person who initiated this action.
+            self.sharing = None;
+            self.share_notice_pending = true;
+            self.more_open = false;
+            return;
+        }
         let pick = self.pick();
         match action {
             // the first stack picked takes in the rest; with none, a new stack
@@ -1615,7 +1661,12 @@ impl Gallery {
                 SelectAction::More => self.more_button = button,
                 _ => {}
             }
-            if ui.interact(button, ui.scope_id().with(("select", b.label.as_str())), Sense::click()).clicked() {
+            let id = if action == SelectAction::Share {
+                ui.scope_id().with(("select share", self.thumbnail_refresh)) // i18n: literal — widget identity
+            } else {
+                ui.scope_id().with(("select", b.label.as_str()))
+            };
+            if ui.interact(button, id, Sense::click()).clicked() {
                 chosen = Some(action);
             }
             x += b.width;
@@ -1703,7 +1754,12 @@ impl Gallery {
                     Weight::Regular,
                     colour,
                 );
-                if on && ui.interact(row, ui.scope_id().with(("more", i)), Sense::click()).clicked() {
+                let id = if select == SelectAction::Share {
+                    ui.scope_id().with(("more share", self.thumbnail_refresh)) // i18n: literal — widget identity
+                } else {
+                    ui.scope_id().with(("more", i))
+                };
+                if on && ui.interact(row, id, Sense::click()).clicked() {
                     chosen = Some(action);
                 }
             }
@@ -3572,7 +3628,12 @@ impl Gallery {
             if !shown {
                 continue;
             }
-            if ui.interact(pill, ui.scope_id().with(("swiped", label)), Sense::click()).clicked() {
+            let id = if label == message!("Share") {
+                ui.scope_id().with(("swiped share", on.dir, self.thumbnail_refresh)) // i18n: literal — widget identity
+            } else {
+                ui.scope_id().with(("swiped", label))
+            };
+            if ui.interact(pill, id, Sense::click()).clicked() {
                 match label {
                     "Duplicate" => {
                         let sources = self.capture_reviewed_rows(vec![on.dir.to_owned()], |dir| {
@@ -3617,9 +3678,19 @@ impl Gallery {
     }
 
     fn begin_share(&mut self, artworks: Vec<GalleryArtwork>, from: Option<Rect>, group: String) {
-        self.sharing = Sharing::capture(artworks, from, group, self.thumbnail_refresh);
+        self.sharing = Sharing::capture(
+            artworks,
+            from,
+            group,
+            self.thumbnail_refresh,
+            std::path::Path::new(&self.store.root()),
+            &self.title_rows,
+        );
         if self.sharing.is_none() {
             self.share_notice_pending = true;
+            // Observe the actual current rows for an explicit retry;
+            // refusing to share isn't authorization to normalize order.
+            self.refresh_stack_titles();
         }
     }
 
@@ -7580,6 +7651,177 @@ mod tests {
         assert!(share.from.is_some());
         assert_eq!(share.group, "Pair");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gallery_select_share_refuses_same_display_saved_source_before_formats() {
+        use std::{fs, path::Path};
+        let root = std::env::temp_dir().join(format!("menrva-gallery-share-before-format-{}", std::process::id()));
+        let outside = root.with_extension("prior-share-source");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir(&outside).unwrap();
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let alternate = ArtworkStore::open(outside.join("alternate").to_string_lossy().into_owned());
+        let seed = |store: &ArtworkStore, rgba: [u8; 4]| {
+            let art = menrva_core::CanvasSession::from_image(
+                menrva_core::ThumbnailImage { width: 12, height: 10, rgba: rgba.repeat(120) },
+                "Same".into(),
+            );
+            assert!(art.prepare_offscreen(), "actual native Gallery source required");
+            let dir = store.new_folder(None);
+            art.save(dir.clone()).unwrap();
+            dir
+        };
+        let red = seed(&store, [255, 0, 0, 255]);
+        let blue = seed(&alternate, [0, 0, 255, 255]);
+        let original = Path::new(&red);
+        let document = original.join("artwork.json");
+        let blue_doc = Path::new(&blue).join("artwork.json");
+        let red_bytes = fs::read(&document).unwrap();
+        let blue_bytes = fs::read(&blue_doc).unwrap();
+        let modified = fs::metadata(&document).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(&blue_doc).unwrap().set_modified(modified).unwrap();
+        let read = ArtworkStore::for_reading(store.root());
+        let mut shown = Shown {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            gallery: Gallery::with_store(store.clone()),
+            time: 0.,
+            size: vec2(1400., 900.),
+        };
+        let displayed = read.list(None);
+        let order = fs::read(root.join("order.txt")).unwrap();
+        let pick = |shown: &mut Shown| {
+            shown.gallery.clear_picks();
+            shown.gallery.begin_selecting();
+            shown.page(Vec::new());
+            let cell = *shown.gallery.drawn_cells.iter().find(|(entry, _)| entry_dir(entry) == red).unwrap().1;
+            shown.click(Gallery::thumb_box(cell).center());
+            assert_eq!(shown.gallery.picked, [red.clone()]);
+            shown.page(Vec::new());
+        };
+        let share = |shown: &mut Shown| {
+            let at = shown.gallery.share_button.center();
+            assert!(
+                shown.gallery.header_fit.as_ref().unwrap().buttons.iter().any(|b| b.action == GalleryAction::Share)
+            );
+            shown.page(vec![Event::PointerMoved(at), Shown::button(at, true)]);
+            shown.page(vec![Shown::button(at, false)]);
+        };
+        pick(&mut shown);
+        // The visible red artwork is replaced by a genuine native blue
+        // artwork with the same title, dimensions, and exact file mtime.
+        // No Gallery refresh occurs before the actual Share header click.
+        let retained = outside.join("retained-red");
+        fs::rename(original, &retained).unwrap();
+        fs::rename(&blue, original).unwrap();
+        assert_eq!(read.list(None), displayed);
+        share(&mut shown);
+        assert!(shown.gallery.sharing.is_none() && shown.gallery.share_notice_pending);
+        assert_eq!(fs::read(root.join("order.txt")).unwrap(), order);
+        assert_eq!(fs::read(retained.join("artwork.json")).unwrap(), red_bytes);
+        assert_eq!(fs::read(&document).unwrap(), blue_bytes);
+
+        // An explicit retry after the refusal's observational refresh
+        // admits the actual new source; the R117 receipt keeps that source.
+        shown.gallery.show_share_notice();
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        pick(&mut shown);
+        share(&mut shown);
+        let admitted = shown.gallery.sharing.as_ref().expect("intentionally reviewed current artwork");
+        assert!(admitted.still_current());
+        assert_eq!(admitted.artworks.len(), 1);
+        assert_eq!(admitted.artworks[0].dir, red);
+        let reopened = menrva_core::CanvasSession::open_to_read(admitted.artworks[0].dir.clone()).unwrap();
+        assert!(reopened.prepare_offscreen());
+        let pixels = reopened.canvas_thumbnail(12).unwrap();
+        assert_eq!(pixels.rgba, [0, 0, 255, 255].repeat(120));
+        let retained_red = menrva_core::CanvasSession::open_to_read(retained.to_string_lossy().into_owned()).unwrap();
+        assert!(retained_red.prepare_offscreen());
+        assert_eq!(retained_red.canvas_thumbnail(12).unwrap().rgba, [255, 0, 0, 255].repeat(120));
+        drop(retained_red);
+        assert_eq!(fs::read(retained.join("artwork.json")).unwrap(), red_bytes);
+        assert_eq!(fs::read(&document).unwrap(), blue_bytes);
+        drop(reopened);
+        drop(shown);
+        drop(read);
+        drop(store);
+        drop(alternate);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_swipe_share_refuses_stale_child_and_recycled_share_press() {
+        use std::{fs, path::Path};
+        let (mut shown, stack, root) = with_a_stack("swipe-share-reviewed-saved-source");
+        let store = Arc::clone(&shown.gallery.store);
+        let read = ArtworkStore::for_reading(store.root());
+        let displayed = read.list(Some(stack.clone()));
+        let child = entry_dir(&displayed[1]).to_owned();
+        let marker = Path::new(&child).join("artwork.json");
+        let bytes = fs::read(&marker).unwrap();
+        let modified = fs::metadata(&marker).unwrap().modified().unwrap();
+        let retained = root.join("retained-child-marker.json");
+        let swipe = |shown: &mut Shown| {
+            shown.gallery.clear_swipe();
+            shown.frame(Vec::new());
+            let cell = *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == stack).unwrap().1;
+            shown.drag(cell.center(), vec2(-120.0, 0.0));
+            shown.settle();
+            assert_eq!(shown.gallery.swiped.as_deref(), Some(stack.as_str()));
+            let left = cell.center().x - (SWIPE_PILL.0 * 3.0 + 6.0) / 2.0;
+            pos2(left + SWIPE_PILL.0 / 2.0, Gallery::thumb_box(cell).center().y)
+        };
+        let at = swipe(&mut shown);
+        fs::rename(&marker, &retained).unwrap();
+        fs::write(&marker, &bytes).unwrap();
+        fs::File::options().write(true).open(&marker).unwrap().set_modified(modified).unwrap();
+        assert_eq!(read.list(Some(stack.clone())), displayed);
+        let order = fs::read(Path::new(&stack).join("order.txt")).unwrap();
+        shown.click(at);
+        assert!(shown.gallery.sharing.is_none() && shown.gallery.share_notice_pending);
+        assert_eq!(fs::read(Path::new(&stack).join("order.txt")).unwrap(), order);
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+        assert_eq!(fs::read(&retained).unwrap(), bytes);
+        shown.gallery.show_share_notice();
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+
+        // A refreshed stack legitimately has its current title/order; an
+        // old pointer press must not activate Share on that new projection.
+        let at = swipe(&mut shown);
+        shown.frame(vec![Event::PointerMoved(at), Shown::button(at, true)]);
+        store.move_entry(child.clone(), 0, None);
+        store.rename_stack(stack.clone(), "Current share pair".into());
+        shown.gallery.refresh();
+        shown.frame(vec![Shown::button(at, false)]);
+        assert!(shown.gallery.sharing.is_none());
+
+        // Another explicit swipe/click on the new actual view accepts the
+        // current membership/order and title, not the old swipe snapshot.
+        let at = swipe(&mut shown);
+        shown.click(at);
+        let share = shown.gallery.sharing.as_ref().expect("actual refreshed stack Share");
+        assert!(share.still_current());
+        assert_eq!(share.group, "Current share pair");
+        let expected: Vec<_> = read
+            .list(Some(stack))
+            .into_iter()
+            .filter_map(|entry| match entry {
+                GalleryEntry::Artwork { artwork } => Some(artwork),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(share.artworks, expected);
+        assert_eq!(share.artworks[0].dir, child);
+        assert_eq!(fs::read(&marker).unwrap(), bytes);
+        assert_eq!(fs::read(&retained).unwrap(), bytes);
+        drop(shown);
+        drop(read);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
