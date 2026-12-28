@@ -203,6 +203,15 @@ fn traced_outline(key: OutlineKey, own: Option<menrva_engine::brush::Pixels>) ->
 /// [`CanvasSession::brush_stamp`]), the last one kept.
 fn pictured_stamp(key: StampKey, own: Option<menrva_engine::brush::Pixels>) -> Vec<u8> {
     let mut kept = STAMPS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pictured_stamp_in(&mut kept, key, own)
+}
+
+/// The same stamp cache operation, with the cache owned by the caller.
+fn pictured_stamp_in(
+    kept: &mut Option<(StampKey, Vec<u8>)>,
+    key: StampKey,
+    own: Option<menrva_engine::brush::Pixels>,
+) -> Vec<u8> {
     if let Some((k, stamp)) = kept.as_ref()
         && *k == key
     {
@@ -217,19 +226,7 @@ fn pictured_stamp(key: StampKey, own: Option<menrva_engine::brush::Pixels>) -> V
     };
     let roundness = if roundness.is_finite() { roundness.clamp(LEAST_ROUNDNESS, MOST_ROUNDNESS) } else { 1.0 };
     let (sin, cos) = if turn.is_finite() { turn.sin_cos() } else { (0.0, 1.0) };
-    let size = menrva_engine::textures::TEXTURE_SIZE;
-    // averaged down to about the picture's size first, so a small picture keeps fine detail's
-    // weight rather than catching a few of its pixels
-    let (picture, n) = match &pixels {
-        Some(p) if p.len() >= size * size => {
-            let mut at = (p.clone(), size);
-            while at.1 / 2 >= side.max(1) && at.1 > 1 {
-                at = (halved(&at.0, at.1), at.1 / 2);
-            }
-            (Some(at.0), at.1)
-        }
-        _ => (None, 0),
-    };
+    let (picture, n) = stamp_picture(pixels, side);
     let r = side as f32 / 2.0;
     let mut out = vec![0u8; side * side];
     for (i, o) in out.iter_mut().enumerate() {
@@ -254,6 +251,22 @@ fn pictured_stamp(key: StampKey, own: Option<menrva_engine::brush::Pixels>) -> V
     }
     *kept = Some((key, out.clone()));
     out
+}
+
+/// The owned grey source averaged down to about the picture's size first, so a small picture
+/// keeps fine detail's weight rather than catching a few of its pixels.
+fn stamp_picture(pixels: Option<Vec<u8>>, side: usize) -> (Option<Vec<u8>>, usize) {
+    let size = menrva_engine::textures::TEXTURE_SIZE;
+    match pixels {
+        Some(p) if p.len() >= size * size => {
+            let mut at = (p, size);
+            while at.1 / 2 >= side.max(1) && at.1 > 1 {
+                at = (halved(&at.0, at.1), at.1 / 2);
+            }
+            (Some(at.0), at.1)
+        }
+        _ => (None, 0),
+    }
 }
 
 impl CanvasSession {
@@ -1904,6 +1917,164 @@ mod tests {
             assert_eq!(super::plugin_brush_place(value as i64), former(value as i64));
         }
         println!("NATIVE PLUGIN POSITIONAL BRUSH KEY DECODER EXACT SIGNED PARITY EXECUTED");
+    }
+
+    #[test]
+    fn native_owned_stamp_cache_miss_moves_gray_source_and_matches_former_pixels() {
+        fn former_stamp(key: super::StampKey, own: Option<menrva_engine::brush::Pixels>) -> Vec<u8> {
+            use super::{LEAST_ROUNDNESS, MOST_ROUNDNESS, bilinear, halved};
+            let (image, _, [hardness, roundness, turn], side) = key;
+            let (hardness, roundness, turn) =
+                (f32::from_bits(hardness), f32::from_bits(roundness), f32::from_bits(turn));
+            let pixels = match (own, image) {
+                (Some(own), _) => Some(own.to_vec()),
+                (None, Some(i)) => menrva_engine::textures::shape_image(i).map(|s| s.pixels),
+                (None, None) => None,
+            };
+            let roundness = if roundness.is_finite() { roundness.clamp(LEAST_ROUNDNESS, MOST_ROUNDNESS) } else { 1.0 };
+            let (sin, cos) = if turn.is_finite() { turn.sin_cos() } else { (0.0, 1.0) };
+            let size = menrva_engine::textures::TEXTURE_SIZE;
+            // averaged down to about the picture's size first, so a small picture keeps fine detail's
+            // weight rather than catching a few of its pixels
+            let (picture, n) = match &pixels {
+                Some(p) if p.len() >= size * size => {
+                    let mut at = (p.clone(), size);
+                    while at.1 / 2 >= side.max(1) && at.1 > 1 {
+                        at = (halved(&at.0, at.1), at.1 / 2);
+                    }
+                    (Some(at.0), at.1)
+                }
+                _ => (None, 0),
+            };
+            let r = side as f32 / 2.0;
+            let mut out = vec![0u8; side * side];
+            for (i, o) in out.iter_mut().enumerate() {
+                let (px, py) = ((i % side) as f32 + 0.5 - r, (i / side) as f32 + 0.5 - r);
+                // back into the stamp's own frame: turned back, then unsquashed across
+                let (x, y) = (px * cos + py * sin, (-px * sin + py * cos) / roundness);
+                let cover = match &picture {
+                    Some(pic) => {
+                        let (u, v) =
+                            ((x / side as f32 + 0.5) * n as f32 - 0.5, (y / side as f32 + 0.5) * n as f32 - 0.5);
+                        bilinear(pic, n, u, v)
+                    }
+                    None => {
+                        // the round tip as the stamp shader draws it: a one-pixel rim, softened from
+                        // its hardness outwards
+                        let d = x.hypot(y);
+                        let rim = (r - d + 0.5).clamp(0.0, 1.0);
+                        let t = ((d - hardness.min(0.999) * r) / (r + 0.5 - hardness.min(0.999) * r)).clamp(0.0, 1.0);
+                        rim.min(1.0 - t * t * (3.0 - 2.0 * t))
+                    }
+                };
+                *o = (cover.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            out
+        }
+
+        use menrva_engine::brush::{Pixels, Source};
+        use menrva_engine::textures::{TEXTURE_SIZE, shape};
+        let area = TEXTURE_SIZE * TEXTURE_SIZE;
+        let grey = (0..area).map(|i| ((i * 73 + i / TEXTURE_SIZE * 17) % 256) as u8).collect::<Vec<_>>();
+        for side in [TEXTURE_SIZE / 2 + 1, TEXTURE_SIZE, 1024] {
+            let mut source = Vec::with_capacity(area + 19);
+            source.extend_from_slice(&grey);
+            let (pointer, capacity) = (source.as_ptr(), source.capacity());
+            let (moved, n) = super::stamp_picture(Some(source), side);
+            let moved = moved.unwrap();
+            assert_eq!(n, TEXTURE_SIZE);
+            assert_eq!(moved.as_ptr(), pointer, "reuse the source allocation when no halving is needed");
+            assert_eq!(moved.capacity(), capacity);
+            assert_eq!(moved, grey);
+        }
+        // The old guard accepted a longer-than-minimum source, and refused a short one. Preserve
+        // that exactly; no normalization/truncation of the original source.
+        let mut long = grey.clone();
+        long.extend([17, 23, 97]);
+        let pointer = long.as_ptr();
+        let (retained, n) = super::stamp_picture(Some(long.clone()), TEXTURE_SIZE);
+        assert_eq!((retained.as_deref(), n), (Some(long.as_slice()), TEXTURE_SIZE));
+        let (retained, n) = super::stamp_picture(Some(long), TEXTURE_SIZE);
+        assert_eq!((retained.unwrap().as_ptr(), n), (pointer, TEXTURE_SIZE));
+        assert_eq!(super::stamp_picture(Some(grey[..area - 1].to_vec()), TEXTURE_SIZE), (None, 0));
+        assert_eq!(super::stamp_picture(None, TEXTURE_SIZE), (None, 0));
+
+        let source = Source::new(grey.clone()).unwrap();
+        let bits = [0.71f32, 0.63, 0.37].map(f32::to_bits);
+        let key = |image, source, side| (image, source, bits, side);
+        let mut cache = None;
+        let checks = [
+            (key(None, Some(source.id), 1), Some(source.pixels.clone())),
+            (key(None, Some(source.id), 17), Some(source.pixels.clone())),
+            (key(None, Some(source.id), 128), Some(source.pixels.clone())),
+            (key(None, Some(source.id), 129), Some(source.pixels.clone())),
+            (key(None, Some(source.id), 256), Some(source.pixels.clone())),
+            (key(None, Some(source.id), 1024), Some(source.pixels.clone())),
+            (key(Some(shape::BRISTLES), None, 31), None),
+            (key(Some(shape::BRISTLES), None, 129), None),
+            (key(Some(u32::MAX), None, 17), None),
+            (key(Some(shape::BRISTLES), Some(1), 17), Some(Pixels::drawn(Arc::new(vec![200; area - 1])))),
+            (key(None, Some(2), 129), Some(Pixels::drawn(Arc::new([grey.as_slice(), &[11, 17]].concat())))),
+            ((None, None, [0.84, f32::NAN, f32::INFINITY].map(f32::to_bits), 129), None),
+        ];
+        for (key, own) in checks {
+            let former = former_stamp(key, own.clone());
+            let actual = super::pictured_stamp_in(&mut cache, key, own.clone());
+            assert_eq!(actual, former, "exact coverage on cache miss {key:?}");
+            assert_eq!(actual.len(), key.3 * key.3);
+            assert_eq!(cache.as_ref().unwrap().0, key);
+            let hit = super::pictured_stamp_in(&mut cache, key, own);
+            assert_eq!(hit, former, "same cache key returns exact owned coverage");
+        }
+        // A cache hit must not read its source at all. Two lazy cells describing the same
+        // unchanged source identity: the second is not drawn, even when the caller drops or
+        // mutates the independent return value.
+        let again = |pixels: Vec<u8>| Pixels::later(move || Some(pixels.clone()));
+        let first = again(grey.clone());
+        let same = again(grey.clone());
+        let key = key(None, Some(source.id), 73);
+        let exact = former_stamp(key, Some(source.pixels.clone()));
+        assert!(!first.is_drawn());
+        assert_eq!(super::pictured_stamp_in(&mut cache, key, Some(first.clone())), exact);
+        assert!(first.is_drawn());
+        let mut hit = super::pictured_stamp_in(&mut cache, key, Some(same.clone()));
+        assert_eq!(hit, exact);
+        hit[0] ^= 255;
+        assert!(!same.is_drawn());
+        assert_eq!(super::pictured_stamp_in(&mut cache, key, Some(same.clone())), exact);
+        assert!(!same.is_drawn());
+
+        // The real size-slider/hover-stamp source is purely coverage, independent of paint colour.
+        // The public size clamp still uses [1, 1024].
+        let s = CanvasSession::new(32, 32);
+        s.set_tool(crate::ToolKind::Paint);
+        {
+            let mut st = s.shared.lock();
+            let (set, index) = st.brush_ref(st.tool);
+            let brush = &mut st.library[set].brushes[index];
+            brush.shape.source = Some(source);
+            brush.shape.image = None;
+            brush.shape.roundness = 0.63;
+            brush.shape.rotation = 0.37;
+            brush.hardness = 0.71;
+        }
+        let former_at = |side| {
+            let (key, own) = s.shared.lock().stamp_source(side);
+            former_stamp(key, own)
+        };
+        let small = former_at(1);
+        let large = former_at(1024);
+        let middle = former_at(129);
+        for colour in [[0.0, 0.0, 0.0], [0.91, 0.17, 0.04], [0.17, 0.81, 0.92]] {
+            s.set_color(colour[0], colour[1], colour[2]);
+            assert_eq!(s.brush_stamp(0), small);
+            assert_eq!(s.brush_stamp(1), small);
+            assert_eq!(s.brush_stamp(129), middle);
+            assert_eq!(s.brush_stamp(129), middle);
+            assert_eq!(s.brush_stamp(1024), large);
+            assert_eq!(s.brush_stamp(u32::MAX), large);
+        }
+        println!("NATIVE OWNED GRAYSCALE STAMP CACHE MISS SOURCE POINTER PIXELS AND BOUNDS PARITY EXECUTED");
     }
 
     #[test]
