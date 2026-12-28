@@ -1192,6 +1192,18 @@ impl MeshView {
     /// Submesh `index` on its own, seen from where the camera looks at the model now, filling a
     /// `side` square with a little room round it, on nothing (RGBA8): its row's picture.
     pub fn submesh_picture(&mut self, gpu: &Gpu, index: usize, side: u32) -> Result<Vec<u8>, GpuError> {
+        self.submesh_picture_from(gpu, index, side, self.orbit)
+    }
+
+    /// The same isolated row picture from a retained camera orientation and field of
+    /// view. The row still frames its own corners, not the retained target or distance.
+    pub fn submesh_picture_from(
+        &mut self,
+        gpu: &Gpu,
+        index: usize,
+        side: u32,
+        orbit: Orbit,
+    ) -> Result<Vec<u8>, GpuError> {
         let Some(&(_, first, count)) = self.submeshes.get(index) else {
             return Ok(vec![0; (side * side * 4) as usize]);
         };
@@ -1199,7 +1211,7 @@ impl MeshView {
         let tris = self.triangles.get(first as usize / 3..(first + count) as usize / 3).unwrap_or(&[]);
         let (middle, reach) = Self::submesh_framing(&self.positions, tris);
         let kept = (self.orbit, self.hidden.clone(), self.backdrop.take(), self.grid.take());
-        self.orbit = Orbit { target: middle, distance: reach * 1.15 / (self.orbit.fov / 2.0).sin(), ..self.orbit };
+        self.orbit = Orbit { target: middle, distance: reach * 1.15 / (orbit.fov / 2.0).sin(), ..orbit };
         for (k, h) in self.hidden.iter_mut().enumerate() {
             *h = k != index;
         }

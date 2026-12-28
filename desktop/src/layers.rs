@@ -19,9 +19,9 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use menrva_core::{
     BlendModeInfo, CanvasSession, LayerInfo, LayerOption, LayerOptionRow, LayerType, ModelChannelThumbnailSource,
-    ModelChannelThumbnailVersion, ModelInfo, NoticeKind, RowDragNow, RowDragging, RowDrop, ScrollMotion, ShownRow,
-    ThumbnailImage, blend_centred, blend_coast, blend_coast_at, blend_pull_for, blend_pulled, blend_tap, blend_tap_at,
-    scroll_drag_velocity,
+    ModelChannelThumbnailVersion, ModelInfo, ModelSubmeshThumbnailPose, NoticeKind, RowDragNow, RowDragging, RowDrop,
+    ScrollMotion, ShownRow, ThumbnailImage, blend_centred, blend_coast, blend_coast_at, blend_pull_for, blend_pulled,
+    blend_tap, blend_tap_at, scroll_drag_velocity,
 };
 use resvg::tiny_skia;
 
@@ -408,6 +408,8 @@ pub struct Layers {
     tray_for: Option<(u32, u64)>,
     channel: u32,
     channel_colours: [Option<[f32; 3]>; 3],
+    /// All lazy rows in one opening use the same admitted camera orientation.
+    mesh_pose: Option<ModelSubmeshThumbnailPose>,
     mesh_pictures: HashMap<usize, TextureHandle>,
     /// Each tile is labelled by its own actual rendered canvas and layer version.
     channel_pictures: HashMap<(u32, u64), (ModelChannelThumbnailVersion, TextureHandle)>,
@@ -606,6 +608,7 @@ impl Layers {
         self.tray_for = None;
         self.channel = 0;
         self.channel_colours = [None; 3];
+        self.mesh_pose = None;
         self.mesh_pictures.clear();
         self.channel_pictures.clear();
     }
@@ -726,13 +729,20 @@ impl Layers {
             panel::Hang::Button(button) => panel::place(ctx, LAYERS_WIDTH, button.center().x),
             panel::Hang::Floating(window) => (window.left(), 0.0),
         };
-        // on a model: its meshes pictured as it is seen when the panel opens
-        let model = session.model_info();
-        let chosen_tile = model.is_some() && session.channel_tile_chosen();
+        // On a model, every lazy mesh row uses the camera from this opening,
+        // even if the model turns while a later row is waiting for the read budget.
+        // Its paint and lights remain those actually present at each capture.
         let frame = ctx.cumulative_frame_nr();
-        if frame > self.last_frame + 1 {
-            self.mesh_pictures.clear();
+        let reopening = frame > self.last_frame + 1;
+        if reopening {
+            self.mesh_pose = None;
             self.channel_pictures.clear();
+        }
+        let (model, mesh_owner_changed) = session.desktop_model_info_with_submesh_pose(&mut self.mesh_pose);
+        let chosen_tile = model.is_some() && session.channel_tile_chosen();
+        if reopening || mesh_owner_changed {
+            self.mesh_pictures.clear();
+            self.thumb_frame.missing.retain(|key, _| !matches!(key, ThumbKey::Mesh(_)));
         }
         self.last_frame = frame;
         let top = screen.top() + pc::BAR_HEIGHT;
@@ -1489,10 +1499,12 @@ impl Layers {
         let tile = Rect::from_center_size(pos2(row.left() + 4.0 + tw / 2.0, row.center().y), vec2(tw, th));
         ui.painter().rect_filled(tile, 4, argb(SUBMESH_TILE));
         if !self.mesh_pictures.contains_key(&index)
+            && self.mesh_pose.is_some()
             && ui.is_rect_visible(tile)
             && self.admit_thumbnail(ui.ctx(), session, ThumbKey::Mesh(index))
         {
-            if let Some(t) = session.submesh_thumbnail(index as u32, THUMB_SIDE) {
+            let pose = self.mesh_pose.as_ref().expect("admitted mesh pose");
+            if let Some(t) = session.desktop_submesh_thumbnail(index as u32, THUMB_SIDE, pose) {
                 let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
                 let texture = ui.ctx().load_texture(format!("mesh {index}"), image, TextureOptions::LINEAR);
                 self.mesh_pictures.insert(index, texture);
@@ -5176,6 +5188,154 @@ mod tests {
         assert_ne!(other_images[&first], new_images[&first]);
         assert_eq!(gpu.errors(), 0);
         println!("NATIVE LAYER THUMBNAIL VERSION CAPACITY 256 WARM ROWS AND OWNER EXECUTED");
+    }
+
+    #[test]
+    fn native_lazy_submesh_rows_keep_opening_pose_until_reopen_and_do_not_reuse_another_model() {
+        use menrva_gpu::wgpu;
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE LAZY SUBMESH POSE GPU");
+        };
+        // Six asymmetric model rows share one material and fit the actual panel, but
+        // exceed its shared four-read frame budget. Their orientation is observable.
+        let count = THUMBS_A_FRAME + 2;
+        let mut obj = String::from("vt 0 0\nvt 1 0\nvt 0 1\nusemtl Plate\n");
+        for i in 0..count {
+            let x = i * 3;
+            obj.push_str(&format!("v {x} 0 0\nv {} 0 0\nv {x} 2 0\n", x + 1));
+        }
+        for i in 0..count {
+            let v = i * 3 + 1;
+            obj.push_str(&format!("o Row{i}\nf {v}/1 {}/2 {}/3\n", v + 1, v + 2));
+        }
+        let bytes = obj.into_bytes();
+        let session =
+            CanvasSession::open_model(bytes.clone(), "rows.obj".into(), Vec::new(), "Rows".into(), 64).unwrap();
+        assert_eq!(session.model_info().unwrap().submeshes.len(), count);
+        assert_eq!(session.model_info().unwrap().texture_sets.len(), 1);
+        assert!(session.set_model_texture(0, 0, [160u8, 80, 24, 255].repeat(64 * 64)));
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("deferred mesh row pose owner"),
+            size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let draw = || {
+            session.draw(&view, format, (200, 200), menrva_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        };
+        draw();
+        let oracle = || {
+            (0..count)
+                .map(|i| {
+                    let t = session.submesh_thumbnail(i as u32, THUMB_SIDE).unwrap();
+                    assert_eq!((t.width, t.height), (THUMB_SIDE, THUMB_SIDE));
+                    let image =
+                        egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
+                    (i, (image.size, image.pixels))
+                })
+                .collect::<HashMap<usize, ThumbnailTexels>>()
+        };
+        let original = oracle();
+        assert!(original.values().all(|(_, pixels)| pixels.iter().any(|p| p.a() == 255)));
+        let mut run = PanelRun::unshown(std::sync::Arc::clone(&session));
+        let collect = |run: &mut PanelRun, images: &mut HashMap<usize, ThumbnailTexels>| {
+            let mut out = run.frame_output(Vec::new());
+            assert!(run.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            for (&i, texture) in &run.layers.mesh_pictures {
+                let Some(deltas) = out.textures_delta.set.get(&texture.id()) else { continue };
+                assert_eq!(deltas.len(), 1);
+                assert!(deltas[0].is_whole());
+                assert_eq!(deltas[0].options, TextureOptions::LINEAR);
+                let egui::ImageData::Color(image) = &deltas[0].image;
+                images.insert(i, (image.size, image.pixels.clone()));
+            }
+            out.textures_delta.clear();
+        };
+        let mut images = HashMap::new();
+        for _ in 0..12 {
+            collect(&mut run, &mut images);
+            if !images.is_empty() {
+                break;
+            }
+        }
+        assert!(!images.is_empty() && images.len() <= THUMBS_A_FRAME && images.len() < count);
+        let early = run.layers.mesh_pictures.iter().map(|(&i, t)| (i, t.id())).collect::<HashMap<_, _>>();
+        assert!(images.iter().all(|(i, p)| *p == original[i]));
+        assert!(run.layers.mesh_pose.is_some());
+
+        session.turn_model(21.0, 9.0);
+        draw();
+        let current = oracle();
+        assert!((0..count).filter(|i| !early.contains_key(i)).all(|i| original[&i] != current[&i]));
+        let owner = (
+            session.texture_set(),
+            session.model_channel(),
+            session.active_submeshes(),
+            session.color(),
+            session.info().can_undo,
+        );
+        let id = session.layers().iter().find(|l| l.current).unwrap().id;
+        let paint = session.layer_thumbnail(id, 64).unwrap().rgba;
+        for _ in 0..12 {
+            collect(&mut run, &mut images);
+            if images.len() == count {
+                break;
+            }
+        }
+        assert_eq!(images, original, "later actual rows must not silently mix the new pose into the opening");
+        assert!(early.iter().all(|(i, t)| run.layers.mesh_pictures[i].id() == *t));
+        assert_eq!(oracle(), current, "painting the row does not change the model's live camera");
+
+        // An actual presentation gap starts another opening. Negative admission
+        // receipts for old rows must not suppress this generation.
+        run.layers.thumbnail_missing(ThumbKey::Mesh(count - 1));
+        for _ in 0..2 {
+            let mut out = run.ctx.clone().run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+        }
+        images.clear();
+        for _ in 0..12 {
+            collect(&mut run, &mut images);
+            if images.len() == count {
+                break;
+            }
+        }
+        assert_eq!(images, current);
+        assert!(early.iter().all(|(i, t)| run.layers.mesh_pictures[i].id() != *t));
+        assert_eq!(
+            (
+                session.texture_set(),
+                session.model_channel(),
+                session.active_submeshes(),
+                session.color(),
+                session.info().can_undo
+            ),
+            owner
+        );
+        assert_eq!(session.layer_thumbnail(id, 64).unwrap().rgba, paint);
+
+        // Even a same-geometry source substituted without the ordinary artwork
+        // forget hook cannot retain old row pictures before its view is available.
+        run.session =
+            CanvasSession::open_model(bytes, "replacement.obj".into(), Vec::new(), "Replacement".into(), 64).unwrap();
+        run.frame(Vec::new());
+        assert!(run.layers.mesh_pose.is_none());
+        assert!(run.layers.mesh_pictures.is_empty());
+        run.layers.forget();
+        assert!(run.layers.mesh_pose.is_none());
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE LAZY SUBMESH POSE EXECUTED: six actual rows, four-read budget, turn, reopen, source replacement"
+        );
     }
 
     #[test]

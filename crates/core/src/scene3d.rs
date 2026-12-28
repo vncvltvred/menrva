@@ -1585,6 +1585,78 @@ impl CanvasSession {
     }
 }
 
+/// The row camera of one desktop Layers panel opening. Its weak source receipt
+/// cannot hold an old model's file bytes alive or be mistaken for a newly opened model.
+pub struct ModelSubmeshThumbnailPose {
+    owner: Weak<ModelSource>,
+    orbit: Orbit,
+}
+
+impl CanvasSession {
+    /// Retain the first available actual camera for this opening, including a saved
+    /// camera while its view is being made. Return the actual model info together
+    /// with whether the retained owner changed.
+    /// This does not draw, read pixels or freeze the model's paint and lights.
+    pub fn desktop_model_info_with_submesh_pose(
+        &self,
+        kept: &mut Option<ModelSubmeshThumbnailPose>,
+    ) -> (Option<ModelInfo>, bool) {
+        let st = self.shared.lock();
+        let Some(scene) = st.scene.as_deref() else { return (None, kept.take().is_some()) };
+        // The same model snapshot already needed for the panel supplies owner
+        // and pose under one lock, not an additional per-frame session read.
+        let model = Some(ModelInfo::of(scene));
+        if kept.as_ref().is_some_and(|pose| pose.owner.as_ptr() == Arc::as_ptr(&scene.source)) {
+            return (model, false);
+        }
+        let replaced = kept.is_some();
+        *kept = scene.orbit().map(|orbit| ModelSubmeshThumbnailPose { owner: Arc::downgrade(&scene.source), orbit });
+        (model, replaced || kept.is_some())
+    }
+
+    /// A desktop row from the panel's retained pose, still using the exact current
+    /// material on the same model. Never render with a different source's pose.
+    pub fn desktop_submesh_thumbnail(
+        &self,
+        index: u32,
+        side: u32,
+        pose: &ModelSubmeshThumbnailPose,
+    ) -> Option<crate::layers::ThumbnailImage> {
+        self.submesh_thumbnail_at_pose(index, side, Some(pose))
+    }
+
+    fn submesh_thumbnail_at_pose(
+        &self,
+        index: u32,
+        side: u32,
+        pose: Option<&ModelSubmeshThumbnailPose>,
+    ) -> Option<crate::layers::ThumbnailImage> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        let side = side.clamp(8, 1024);
+        let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return None };
+        if pose.is_some_and(|pose| pose.owner.as_ptr() != Arc::as_ptr(&scene.source)) {
+            return None;
+        }
+        // An invalid index returns an empty picture, which needs no surface-map work.
+        if scene.mesh.submeshes.get(index as usize).is_some() {
+            scene.tell_view_surface_maps(gpu);
+        }
+        let view = scene.view.as_mut()?;
+        let picture = match pose {
+            Some(pose) => view.submesh_picture_from(gpu, index as usize, side, pose.orbit),
+            None => view.submesh_picture(gpu, index as usize, side),
+        };
+        match picture {
+            Ok(rgba) => Some(crate::layers::ThumbnailImage { width: side, height: side, rgba }),
+            Err(e) => {
+                log::warn!("submesh picture: {e}");
+                None
+            }
+        }
+    }
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// Opens a model to paint on: `file` the model file named `file_name` (OBJ, USDZ or USDC, by
@@ -2342,22 +2414,7 @@ impl CanvasSession {
     /// Submesh `index` on its own, seen as the model is now, filling a `side` square on nothing:
     /// its row's picture. None until the model has been drawn.
     pub fn submesh_thumbnail(&self, index: u32, side: u32) -> Option<crate::layers::ThumbnailImage> {
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        let side = side.clamp(8, 1024);
-        let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return None };
-        // An invalid index returns an empty picture, which needs no surface-map work.
-        if scene.mesh.submeshes.get(index as usize).is_some() {
-            scene.tell_view_surface_maps(gpu);
-        }
-        let view = scene.view.as_mut()?;
-        match view.submesh_picture(gpu, index as usize, side) {
-            Ok(rgba) => Some(crate::layers::ThumbnailImage { width: side, height: side, rgba }),
-            Err(e) => {
-                log::warn!("submesh picture: {e}");
-                None
-            }
-        }
+        self.submesh_thumbnail_at_pose(index, side, None)
     }
 
     /// Shows the Lighting Studio (the model on its floor among its lights) or the model again.
@@ -10511,6 +10568,84 @@ f 1/1 2/2",
         let _ = gpu.note_textures(false);
         eprintln!(
             "NATIVE SURFACE UPLOAD IDENTITY EXECUTED: exact current images, changed-only map bindings, new GPU view owns all"
+        );
+    }
+
+    #[test]
+    fn actual_desktop_submesh_pose_keeps_exact_capture_camera_and_refuses_another_model() {
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE RETAINED SUBMESH POSE GPU");
+        };
+        frame(&s, 200);
+        let mut kept = None;
+        assert!(s.desktop_model_info_with_submesh_pose(&mut kept).1);
+        let old = s.submesh_thumbnail(0, 96).unwrap().rgba;
+        assert!(old.chunks_exact(4).any(|p| p[3] == 255));
+        assert_eq!(s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).unwrap().rgba, old);
+        let first_orbit = kept.as_ref().unwrap().orbit;
+        s.turn_model(21.0, 9.0);
+        frame(&s, 200);
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut kept).1);
+        assert_eq!(kept.as_ref().unwrap().orbit, first_orbit);
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                scene.orbit().unwrap(),
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                st.doc.clone(),
+                st.color,
+                st.revision,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        let paint = s.model_pixels().unwrap().pixels;
+        let before = owner();
+        assert_ne!(before.0, first_orbit);
+        let current = s.submesh_thumbnail(0, 96).unwrap().rgba;
+        assert_ne!(current, old, "actual turn changes the raster");
+        assert_eq!(s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).unwrap().rgba, old);
+        assert_eq!(s.submesh_thumbnail(0, 96).unwrap().rgba, current, "live orbit restored");
+        assert!(
+            s.desktop_submesh_thumbnail(u32::MAX, 96, kept.as_ref().unwrap()).unwrap().rgba.iter().all(|&p| p == 0)
+        );
+        assert_eq!(owner(), before);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+
+        // A second actual source with the same imported geometry is still a different
+        // owner. A stale pose must be refused even when that model has a working view.
+        let (bytes, gpu) = {
+            let st = s.shared.lock();
+            (st.scene.as_ref().unwrap().source.bytes.clone(), st.gpu.as_ref().unwrap().clone())
+        };
+        let other = CanvasSession::open_model(bytes, "other.obj".into(), Vec::new(), "Other".into(), 64).unwrap();
+        assert!(other.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).is_none());
+        {
+            let mut st = other.shared.lock();
+            st.window_size = (200, 200);
+            st.gpu = Some(gpu);
+            st.ensure_canvas();
+        }
+        frame(&other, 200);
+        assert!(other.submesh_thumbnail(0, 96).is_some());
+        assert!(other.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).is_none());
+        assert!(other.desktop_model_info_with_submesh_pose(&mut kept).1);
+        assert!(!other.desktop_model_info_with_submesh_pose(&mut kept).1);
+        assert_eq!(
+            other.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).unwrap().rgba,
+            other.submesh_thumbnail(0, 96).unwrap().rgba
+        );
+        assert!(s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).is_none());
+        assert!(s.desktop_model_info_with_submesh_pose(&mut kept).1);
+        assert_eq!(s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).unwrap().rgba, current);
+        assert_eq!(owner(), before);
+        eprintln!(
+            "NATIVE DESKTOP SUBMESH POSE EXECUTED: actual old/current rasters, owner refusal, exact retained state"
         );
     }
 
