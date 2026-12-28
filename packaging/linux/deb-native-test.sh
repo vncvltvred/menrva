@@ -149,8 +149,9 @@ done
 desktop-file-validate /usr/share/applications/procraft.desktop
 verification="$(dpkg --verify procraft)"
 test -z "$verification"
-/usr/bin/menrva --verify-release "$version"
-/usr/bin/procraft --verify-release "$version"
+. "$here/verify-installed-release.sh"
+verify_installed_release /usr/bin/menrva "$version"
+verify_installed_release /usr/bin/procraft "$version"
 check_foreign installed
 
 dpkg --remove procraft
