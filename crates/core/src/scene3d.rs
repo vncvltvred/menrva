@@ -4180,6 +4180,11 @@ fn follow_layers(set: &mut TextureSet, structure: &Document, choices: Option<&La
     let had: Vec<LayerId> = set.doc.layers().iter().map(|l| l.id).collect();
     let side = set.doc.width();
     let mut doc = Document::from_layers(side, side, structure.layers().to_vec(), structure.current());
+    // The receiver owns its sample encoding, just as it owns its pixels.
+    // Following another channel's layer topology is neither a profile
+    // assignment nor a conversion. In particular, a scalar tile must not
+    // inherit Color's ICC, or silently reset Color's own profile on return.
+    doc.assign_profile(set.doc.profile, set.doc.icc.clone());
     doc.background_visible = false;
     // no id handed out in any channel handed out again: a layer new here is clear, or holds what
     // this channel's own steps left on it (undone away and back on the other channel)
@@ -6759,6 +6764,206 @@ mod tests {
     const TWO_SETS: &str = "v -2 -1 0\nv -0.2 -1 0\nv -0.2 1 0\nv -2 1 0\nv 0.2 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.2 1 0\n\
                             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
                             usemtl a\no A\nf 1/1 2/2 3/3 4/4\nusemtl b\no B\nf 5/1 6/2 7/3 8/4\n";
+
+    #[test]
+    fn model_map_import_admission_keeps_each_pending_receivers_exact_profile() {
+        use menrva_engine::{
+            cms::{CanvasIcc, IccProfile},
+            profile::Profile,
+        };
+        use std::sync::Arc;
+        let obj = format!("mtllib maps.mtl\n{TWO_SETS}");
+        let mtl = b"newmtl a\nKd .5 .25 .8\nmap_Kd source.png\nmap_Pr source.png\nmap_Pm source.png\n\
+                    newmtl b\nKd .5 .25 .8\nmap_Kd source.png\nmap_Pr source.png\nmap_Pm source.png\n";
+        let source = [200u8, 100, 50, 255].repeat(64 * 64);
+        let plain_png = crate::project::png_of(64, 64, &source).unwrap();
+        assert!(crate::tagged_png::model_colour_srgb_png(&plain_png));
+        let files = vec![
+            ModelFile { name: "maps.mtl".into(), bytes: mtl.to_vec() },
+            ModelFile { name: "source.png".into(), bytes: plain_png },
+        ];
+        let s = CanvasSession::open_model(obj.into_bytes(), "maps.obj".into(), files, "Profiles".into(), 64).unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets, ["a", "b"]);
+        assert!(s.set_new_profile(Profile::DisplayP3.name().to_owned()));
+        // Exact owned ICC, not resolved by its shared descriptive name. This is
+        // the same internal owner shape assigned by the public RGB profile API.
+        let custom = Arc::new(IccProfile::parse(&menrva_engine::icc::icc(Profile::Srgb)).unwrap());
+        s.shared.lock().doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(custom.clone())));
+        let assert_colour = || {
+            let st = s.shared.lock();
+            assert_eq!(st.doc.profile, Profile::DisplayP3);
+            assert!(Arc::ptr_eq(&st.doc.icc.as_ref().unwrap().0, &custom), "exact receiver-owned ICC retained");
+        };
+        s.set_model_channel(1);
+        assert_eq!(s.profile(), Profile::Srgb.name());
+        assert!(s.set_new_profile(Profile::SrgbV4Appearance.name().to_owned()));
+        s.set_model_channel(2);
+        assert_eq!(s.profile(), Profile::Srgb.name(), "a new scalar role does not inherit another role's profile");
+        s.set_model_channel(0);
+        assert_colour();
+        s.choose_texture_set(1);
+        assert_eq!(s.profile(), Profile::Srgb.name(), "another part does not inherit this Color profile");
+        s.choose_texture_set(0);
+        assert_colour();
+        s.set_model_channel(1);
+        assert_eq!(s.profile(), Profile::SrgbV4Appearance.name());
+        assert!(s.shared.lock().doc.icc.is_none());
+        // One actual authored PNG feeds the six mapped roles. Only the second
+        // part has the admitted plain-sRGB Color destination. The first's owned
+        // profile therefore takes the existing untinted route, as do scalar maps.
+        assert_eq!(s.load_model_textures(), 6);
+        let tinted = [99u8, 19, 38, 255].repeat(64 * 64); // independent IEC sRGB + Kd numeric control
+        let expected = [[source.clone(), source.clone(), source.clone()], [tinted, source.clone(), source.clone()]];
+        let base = super::base_layer();
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(st.gpu.is_none());
+            for (part, channels) in expected.iter().enumerate() {
+                for (channel, want) in channels.iter().enumerate() {
+                    let pending = if (part, channel) == (scene.current, scene.channel) {
+                        st.pending_pixels.clone()
+                    } else if channel == 0 {
+                        scene.sets[part].as_ref().unwrap().pending_with_fill()
+                    } else {
+                        scene.channels[part][channel - 1].as_ref().unwrap().pending_with_fill()
+                    };
+                    let (_, opened) = pending.into_iter().find(|(id, _)| *id == base).unwrap();
+                    assert_eq!(&opened.pixels(64, 64).unwrap(), want, "actual source admission {part}:{channel}");
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-map-profile-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        assert_eq!(s.model_channel(), 1);
+        assert_eq!(s.profile(), Profile::SrgbV4Appearance.name(), "temporary Color save restores scalar profile");
+        s.set_model_channel(0);
+        assert_colour();
+        assert_raster_install_reopened(&dir, &expected, base);
+        let again = CanvasSession::open(path).unwrap();
+        {
+            let st = again.shared.lock();
+            assert_eq!(st.doc.profile, Profile::DisplayP3);
+            assert_eq!(st.doc.icc.as_ref().unwrap().0.bytes, custom.bytes, "exact persisted ICC bytes");
+        }
+        again.set_model_channel(1);
+        assert_eq!(again.profile(), Profile::SrgbV4Appearance.name());
+        again.set_model_channel(2);
+        assert_eq!(again.profile(), Profile::Srgb.name());
+        again.set_model_channel(0);
+        assert_eq!(again.shared.lock().doc.icc.as_ref().unwrap().0.bytes, custom.bytes);
+        again.choose_texture_set(1);
+        assert_eq!(again.profile(), Profile::Srgb.name());
+    }
+
+    #[test]
+    fn model_profile_channel_switches_preserve_raw_numeric_maps_and_real_history() {
+        use menrva_engine::profile::Profile;
+        let s = CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Profile history".into(), 64)
+            .unwrap();
+        let base = super::base_layer();
+        let mut expected: [[Vec<u8>; 3]; 2] =
+            std::array::from_fn(|p| std::array::from_fn(|k| raster_install_pattern(p, k, 0)));
+        for (p, channels) in expected.iter().enumerate() {
+            for (k, rgba) in channels.iter().enumerate() {
+                assert!(s.set_model_texture(p as u32, k as u32, rgba.clone()));
+            }
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL PROFILE HISTORY GPU");
+        }
+        frame(&s, 200);
+        let history = || {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            (c.id(), c.steps_made(), c.steps_ahead(), c.undo_step(), c.redo_step())
+        };
+        assert!(s.change_profile(Profile::DisplayP3.name().to_owned()));
+        let colour_history = history();
+        s.set_model_channel(1);
+        assert_eq!(s.profile(), Profile::Srgb.name());
+        assert!(s.change_profile(Profile::SrgbV4Appearance.name().to_owned()));
+        let rough_history = history();
+        s.set_model_channel(2);
+        assert_eq!(s.profile(), Profile::Srgb.name());
+        let metal_history = history();
+        // Same asymmetric opaque numeric sample into all roles, without a
+        // color-space conversion or implicit gray rewrite of layer contents.
+        let raw = [230u8, 40, 91, 255].repeat(64 * 64);
+        for k in 0..3 {
+            expected[0][k] = raw.clone();
+            assert!(s.set_model_texture(0, k as u32, raw.clone()));
+        }
+        frame(&s, 200);
+        let exported = || s.model_pixels().unwrap().pixels;
+        let picture = exported();
+        let scalar = [84u8, 84, 84, 255].repeat(64 * 64); // 0.2126*230 + 0.7152*40 + 0.0722*91 = 84.0762
+        assert_eq!(picture[0], [raw.clone(), scalar.clone(), scalar.clone()]);
+        for (k, encoding, owner) in [
+            (0, Profile::DisplayP3, colour_history),
+            (1, Profile::SrgbV4Appearance, rough_history),
+            (2, Profile::Srgb, metal_history),
+        ] {
+            s.set_model_channel(k);
+            assert_eq!(s.profile(), encoding.name());
+            assert_eq!(history(), owner, "same canvas and exact history retained on channel {k}");
+            let st = s.shared.lock();
+            assert_eq!(st.canvas.as_ref().unwrap().read_layer(st.gpu.as_ref().unwrap(), base).unwrap(), raw);
+        }
+        // Actual profile assignment history remains independently usable.
+        for (k, encoding) in [(0, Profile::DisplayP3), (1, Profile::SrgbV4Appearance)] {
+            s.set_model_channel(k);
+            assert!(s.undo().is_some());
+            assert_eq!(s.profile(), Profile::Srgb.name());
+            assert_eq!(exported(), picture, "profile assignment undo does not replace raw raster edits");
+            assert!(s.redo().is_some());
+            assert_eq!(s.profile(), encoding.name());
+            assert_eq!(exported(), picture);
+        }
+        assert_eq!(s.model_channel(), 1);
+        let before = history();
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-profile-history-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        assert_eq!(s.model_channel(), 1);
+        assert_eq!(s.profile(), Profile::SrgbV4Appearance.name());
+        assert_eq!(history(), before);
+        assert_raster_install_reopened(&dir, &expected, base);
+        let again = CanvasSession::open(path).unwrap();
+        assert_eq!(again.profile(), Profile::DisplayP3.name());
+        if !shown(&again) {
+            return eprintln!("SKIPPED NATIVE MODEL PROFILE REOPEN GPU (disk checks passed)");
+        }
+        frame(&again, 200);
+        again.set_model_channel(1);
+        assert_eq!(again.profile(), Profile::SrgbV4Appearance.name());
+        again.set_model_channel(2);
+        assert_eq!(again.profile(), Profile::Srgb.name());
+        assert_eq!(again.model_pixels().unwrap().pixels, picture);
+    }
 
     #[test]
     fn actual_model_save_visibility_thumbnail_matches_the_saved_look_before_window_frame() {
