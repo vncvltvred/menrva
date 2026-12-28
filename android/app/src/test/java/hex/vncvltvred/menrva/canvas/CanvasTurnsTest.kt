@@ -69,6 +69,50 @@ class CanvasTurnsTest {
     }
 
     @Test
+    fun newCreationOpensItsOwnStudioBeforeAQueuedToolChoice() {
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var current = 33uL
+        var studio: ULong? = null
+        val holder = thread {
+            canvas.withLock {
+                held.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        assertTrue(held.await(5, TimeUnit.SECONDS))
+        try {
+            onApp {
+                take("create and open A") {
+                    // One native create-and-open call owns both results in this turn.
+                    current = 11uL
+                    studio = 11uL
+                }
+                take("choose C") { current = 33uL }
+                assertNull(studio)
+            }
+        } finally {
+            release.countDown()
+        }
+        holder.join()
+        assertEquals(listOf("create and open A", "choose C"), doneBy(2))
+        onApp {
+            assertEquals(11uL, studio)
+            assertEquals(33uL, current)
+        }
+        val vm = java.io.File("src/main/java/hex/vncvltvred/menrva/canvas/CanvasViewModel.kt").readText()
+        val create = vm.substringAfter("fun newBrush()").substringBefore("\n    }")
+        val close = vm.substringAfter("private fun studioClosed(").substringBefore("\n    }")
+        assertTrue(create.contains("s.newBrushStudioInLibraryById(library, set)"))
+        assertTrue(create.contains("studioNew = NewStudioBrush(s, library, made.id)"))
+        assertTrue(create.contains("showNativeStudio(s, made.name)"))
+        assertFalse(create.contains("openStudio()"))
+        assertFalse(create.contains("newBrushById(set)"))
+        assertTrue(close.contains("new.canvas.discardStudioBrushInLibraryById(new.library, new.id)"))
+        assertFalse(close.contains("deleteBrushById"))
+    }
+
+    @Test
     fun queuedPairUsesDisplayedPrimaryAndRejectsChangedPrimaryOrPickedVisit() {
         val selection = BrushDeleteSelectionOwner<Any>()
         val session = Any()

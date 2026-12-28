@@ -5045,6 +5045,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * more video (only once saved: the storage full, they stay pictures).
      */
     private fun leave(s: CanvasSession, dir: File?, saved: Boolean, then: (() -> Unit)?) {
+        studioNew = null
         studioSplitOwner.retire()
         clearPickedBrushes()
         sharedLayerDelete.retire()
@@ -5463,6 +5464,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [lapse]: the artwork's time-lapse, if it was opened off the app's thread (else opened here). */
     private fun start(s: CanvasSession, dir: File, lapse: TimeLapse? = null) {
+        studioNew = null
         studioSplitOwner.retire()
         clearPickedBrushes()
         sharedLayerDelete.retire()
@@ -7951,8 +7953,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         canvasTurns.take(s::canvasFreeSoon, s::awaitCanvas) { if (session === s) act() }
     }
 
-    /** The brush just made that the studio is open on (its number), if it is on one: cancelling throws it away. */
-    private var studioNew: ULong? = null
+    /** Exact new native Studio brush; Cancel can discard only this one. */
+    private class NewStudioBrush(val canvas: CanvasSession, val library: ULong, val id: ULong)
+    private var studioNew: NewStudioBrush? = null
 
     /**
      * After a change to the library: read it again, keep it, and draw previews again (they go by place); or, with the
@@ -8099,15 +8102,18 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** A new brush at the top of the shown set, opened in the studio. */
+    /** A new brush in the reviewed set and its native Studio open in one turn. */
     fun newBrush() {
+        val s = session ?: return
+        val library = libraryInUse
         if (shownSet == RECENT_SET) shownSet = currentBrush?.set?.toInt() ?: 0
         val set = brushSets.getOrNull(shownSet)?.id ?: return
         whenCanvasFree {
-            val made = session?.newBrushById(set) ?: return@whenCanvasFree
+            if (session !== s || libraryInUse != library || studioOpen) return@whenCanvasFree
+            val made = s.newBrushStudioInLibraryById(library, set) ?: return@whenCanvasFree
+            studioNew = NewStudioBrush(s, library, made.id)
             libraryChanged()
-            studioNew = made
-            openStudio()
+            showNativeStudio(s, made.name)
         }
     }
 
@@ -8786,9 +8792,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             runPluginAction(it)
             return@whenCanvasFree
         }
+        showNativeStudio(s, s.studioBegin())
+    }
+
+    /** The native Studio is already open; never enqueue another opening on a later choice. */
+    private fun showNativeStudio(s: CanvasSession, name: String) {
         // the brush library stays open under it, so Cancel and Done go back to it
         if (panel != Panel.BRUSHES) closePanels()
-        studioName = s.studioBegin()
+        studioName = name
         studioDual = s.studioIsDual()
         studioSplitOwner.begin(s, libraryInUse, if (studioDual) s.studioBrushId() else null)
         studioSecond = false
@@ -9112,13 +9123,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Closes the studio: [keep] keeps the edits, otherwise the brush goes back to how it opened. */
-    fun closeStudio(keep: Boolean) = whenCanvasFree { studioClosed(keep) }
+    fun closeStudio(keep: Boolean) {
+        val new = studioNew
+        whenCanvasFree {
+            if (studioNew === new) studioClosed(keep)
+        }
+    }
 
     private fun studioClosed(keep: Boolean, nativeClosed: Boolean = false) {
+        val new = studioNew
+        if (!keep && new != null) {
+            if (nativeClosed || session !== new.canvas || libraryInUse != new.library ||
+                !new.canvas.discardStudioBrushInLibraryById(new.library, new.id)) {
+                message = tr("Couldn't be deleted")
+                return
+            }
+        } else if (!nativeClosed) session?.studioEnd(keep)
         studioSplitOwner.retire()
-        if (!nativeClosed) session?.studioEnd(keep)
-        // a new brush cancelled is thrown away
-        if (!keep) studioNew?.let { session?.deleteBrushById(it) }
         studioNew = null
         studioOpen = false
         padShown = false
@@ -12462,6 +12483,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        studioNew = null
         studioSplitOwner.retire()
         clearPickedBrushes()
         sharedLayerDelete.retire()

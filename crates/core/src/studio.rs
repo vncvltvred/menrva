@@ -560,6 +560,53 @@ impl CanvasSession {
         st.brush_display_name(at).unwrap_or_else(|| crate::i18n::stock_brush_name(&st.brush(st.tool).name, false))
     }
 
+    /// A new blank brush and its Studio are one operation at the reviewed
+    /// library/set. No intervening tool choice can substitute the brush the
+    /// Studio owns, and an already-open Studio is never replaced.
+    pub fn new_brush_studio_in_library_by_id(&self, library: u64, set: u64) -> Option<crate::BrushInfo> {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if library == 0 || crate::brush_libraries::app_number(st.libraries.held()) != library || st.studio.is_some() {
+            return None;
+        }
+        let set = st.set_place(set)?;
+        u32::try_from(set).ok()?;
+        st.finish_stroke();
+        if !st.new_brush(set) {
+            return None;
+        }
+        let at = (set, 0);
+        let brush = st.library.get_mut(set)?.brushes.first_mut()?;
+        if brush.reset_point.is_none() {
+            brush.reset_point = Some(ResetPoint::of(brush, now()));
+        }
+        st.studio = Some((at, brush.clone()));
+        st.studio_second = false;
+        self.shared.desk_seen(st);
+        st.brush_info(at)
+    }
+
+    /// Cancel the native brush which actually owns this new-brush Studio,
+    /// never the currently chosen tool brush or a different Studio. The Full
+    /// host calls this only with the identity returned by creation.
+    pub fn discard_studio_brush_in_library_by_id(&self, library: u64, brush: u64) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if library == 0 || crate::brush_libraries::app_number(st.libraries.held()) != library {
+            return false;
+        }
+        let Some(at) = st.studio_at() else { return false };
+        if brush == 0 || st.brush_place(brush) != Some(at) {
+            return false;
+        }
+        // Existing deletion removes only this brush and its own Studio,
+        // shifts the tools' references, and retains other chosen brushes.
+        st.studio_second = false;
+        let removed = st.delete_brush(at);
+        self.shared.desk_seen(st);
+        removed
+    }
+
     /// Names the brush open in the studio (a dual brush's whole, not a part), as a set is named;
     /// Cancel puts the old name back with the rest. Returns its name now: for a name of nothing
     /// but spaces, which no brush has, the one it had when the studio opened.
@@ -2323,6 +2370,65 @@ pub(crate) struct PadSync {
     pub(crate) panics: u32,
     /// A panic in a redraw ends its thread, as it did: for tests holding that it no longer does.
     pub(crate) unguarded: bool,
+}
+
+#[cfg(test)]
+mod reviewed_new_studio_tests {
+    use super::*;
+
+    #[test]
+    fn new_studio_owns_its_created_brush_even_after_a_tool_choice_and_cancels_only_it() {
+        let root = std::env::temp_dir().join(format!("menrva-new-studio-{}", crate::gallery::fresh_name()));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let s = CanvasSession::new(32, 32);
+        s.open_brushes(root.to_string_lossy().into_owned());
+        let set = s.new_brush_set();
+        let at = s.new_brush(set).unwrap();
+        let c = s.brush_library()[set as usize].brushes[at as usize].id;
+        assert!(s.rename_brush_by_id(c, "Retained C".into()));
+        let set_id = s.brush_library()[set as usize].id;
+        let library = s.brush_libraries().into_iter().find(|l| l.current).unwrap().id;
+        let before = s.brush_library();
+        assert!(s.new_brush_studio_in_library_by_id(0, set_id).is_none());
+        assert!(s.new_brush_studio_in_library_by_id(library, 0).is_none());
+        assert_eq!(s.brush_library(), before);
+        s.studio_begin();
+        assert_eq!(s.studio_brush_id(), Some(c));
+        assert!(s.new_brush_studio_in_library_by_id(library, set_id).is_none());
+        assert_eq!(s.brush_library(), before);
+        assert_eq!(s.studio_brush_id(), Some(c));
+        s.studio_end(false);
+
+        let made = s.new_brush_studio_in_library_by_id(library, set_id).unwrap();
+        assert_ne!(made.id, c);
+        assert_eq!(s.current_brush().id, made.id);
+        assert_eq!(s.studio_brush_id(), Some(made.id));
+        assert!(s.select_brush_by_id(c));
+        assert_eq!(s.set_studio_name("New brush A".into()), "New brush A");
+        assert_eq!(s.brush_by_id(c).unwrap().name, "Retained C");
+        assert_eq!(s.brush_by_id(made.id).unwrap().name, "New brush A");
+        assert!(!s.discard_studio_brush_in_library_by_id(library, c));
+        assert!(!s.discard_studio_brush_in_library_by_id(0, made.id));
+        assert_eq!(s.studio_brush_id(), Some(made.id));
+        assert!(s.discard_studio_brush_in_library_by_id(library, made.id));
+        assert_eq!(s.studio_brush_id(), None);
+        assert!(s.brush_by_id(made.id).is_none());
+        assert_eq!(s.current_brush().id, c);
+        assert_eq!(s.brush_by_id(c).unwrap().name, "Retained C");
+        assert!(!s.discard_studio_brush_in_library_by_id(library, made.id));
+
+        let kept = s.new_brush_studio_in_library_by_id(library, set_id).unwrap();
+        s.set_studio_name("Keep this".into());
+        s.studio_end(true);
+        assert_eq!(s.brush_by_id(kept.id).unwrap().name, "Keep this");
+        assert!(!s.discard_studio_brush_in_library_by_id(library, kept.id));
+    }
 }
 
 #[cfg(test)]
