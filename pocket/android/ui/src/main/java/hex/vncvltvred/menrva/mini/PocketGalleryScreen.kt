@@ -118,10 +118,13 @@ fun PocketGallery(vm: PocketViewModel) {
     var swiped by remember(rowsOwner) { mutableStateOf<String?>(null) }
     val thumbs = remember(rowsOwner) { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
     val cells = remember(rowsOwner) { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
-    var tinted by remember { mutableStateOf<GalleryDragTint?>(null) }
+    val tints = remember { PocketGalleryTintSlot<GalleryDragTint> { it.receipt.retire() } }
+    var tintEpoch by remember { mutableStateOf(Any()) }
     fun retireDrag() {
+        val retired = drag
         drag = null
-        tinted = null
+        tints.clear()
+        retired?.retireNativeOwners()
     }
 
     fun routeCurrent(d: GalleryDrag): Boolean = vm.screen == PocketScreen.Gallery &&
@@ -134,37 +137,49 @@ fun PocketGallery(vm: PocketViewModel) {
 
     // The visual tint is granted only after pinning the actual aimed card.
     val overNow = drag?.takeIf { it.moved && it.source != null && routeCurrent(it) && vm.openStack == null }?.over(thumbs)
-    LaunchedEffect(overNow, rowsOwner, drag?.contact, drag?.source) {
-        tinted = null
+    val aimedEpoch = tintEpoch
+    LaunchedEffect(overNow, rowsOwner, drag?.contact, drag?.source, aimedEpoch) {
+        if (tintEpoch !== aimedEpoch) return@LaunchedEffect
+        tints.clear()
+        val epoch = aimedEpoch
         val original = drag ?: return@LaunchedEffect
         val target = vm.items.firstOrNull { it.dir == overNow } ?: return@LaunchedEffect
         fun stillAimed(): GalleryDrag? = drag?.takeIf {
-            it.contact === original.contact && it.source != null && it.spring == null &&
+            tintEpoch === epoch && it.contact === original.contact && it.source != null && it.spring == null &&
                 routeCurrent(it) && vm.ownsGalleryRow(rowsOwner, target) && it.over(thumbs) == target.dir
         }
         kotlinx.coroutines.delay(GalleryPress.TINT_MS)
         if (stillAimed() == null) return@LaunchedEffect
         val receipt = vm.reviewGalleryDragRow(rowsOwner, target) ?: return@LaunchedEffect
         if (stillAimed() == null) {
-            receipt.destroy()
+            receipt.retire()
             return@LaunchedEffect
         }
-        tinted = GalleryDragTint(original.contact, rowsOwner, target, receipt)
+        val offer = GalleryDragTint(original.contact, rowsOwner, target, receipt)
+        tints.show(offer)
         if (!target.isStack) return@LaunchedEffect
 
-        kotlinx.coroutines.delay(GalleryPress.SPRING_MS - GalleryPress.TINT_MS)
-        if (stillAimed() == null) return@LaunchedEffect
-        if (!vm.galleryDragCurrent(receipt)) {
-            tinted = null
-            return@LaunchedEffect
-        }
-        val live = stillAimed() ?: return@LaunchedEffect
-        tinted = null
-        vm.showStack(target)
-        if (vm.openStack === target && vm.galleryVisit !== original.contact.visit) {
-            drag = live.copy(spring = GalleryDragSpring(vm.galleryVisit, target, receipt))
-        } else {
-            retireDrag()
+        try {
+            kotlinx.coroutines.delay(GalleryPress.SPRING_MS - GalleryPress.TINT_MS)
+            if (stillAimed() == null || !vm.galleryDragCurrent(receipt)) return@LaunchedEffect
+            val live = stillAimed() ?: return@LaunchedEffect
+            // The very same tint becomes the spring's owner. Cancelling or
+            // replacing the tint cannot retire the newly accepted spring.
+            if (tints.take(offer) == null) return@LaunchedEffect
+            var transferred = false
+            try {
+                vm.showStack(target)
+                if (vm.openStack === target && vm.galleryVisit !== original.contact.visit) {
+                    drag = live.copy(spring = GalleryDragSpring(vm.galleryVisit, target, receipt))
+                    transferred = true
+                } else {
+                    retireDrag()
+                }
+            } finally {
+                if (!transferred) receipt.retire()
+            }
+        } finally {
+            tints.clear(offer)
         }
     }
 
@@ -175,7 +190,7 @@ fun PocketGallery(vm: PocketViewModel) {
         val sameGeometry = rowsOwner === vm.galleryRowsOwner && visit === vm.galleryVisit
         if (!sameGeometry && d.spring == null) return
         val rows = vm.items
-        val aim = tinted?.takeIf { it.contact === d.contact && sameGeometry &&
+        val aim = tints.current?.takeIf { it.contact === d.contact && sameGeometry &&
             vm.ownsGalleryRow(it.rowsOwner, it.item) }
         val slack = with(density) { (PocketSize.GalleryGap / 2).toPx() }
         // Before the exact spring's new geometry arrives, releasing into
@@ -198,6 +213,11 @@ fun PocketGallery(vm: PocketViewModel) {
     // The root owns a springing drag across navigation, but its release
     // must read the current route's rect maps, not the ones captured at down.
     val finishDrop by rememberUpdatedState<(GalleryDrag) -> Unit>({ dropped(it) })
+    val tintStillAt by rememberUpdatedState<(GalleryDragTint, GalleryDrag, androidx.compose.ui.geometry.Offset) -> Boolean>({ offer, d, at ->
+        offer.contact === d.contact && rowsOwner === vm.galleryRowsOwner && visit === vm.galleryVisit &&
+            routeCurrent(d) && vm.ownsGalleryRow(offer.rowsOwner, offer.item) &&
+            galleryDropTarget(d.dir, at, thumbs) == offer.item.dir
+    })
     var boxAt by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
     val shareAt = remember { AnchorBox() }
     val toolAt = remember { List(5) { AnchorBox() } }
@@ -293,10 +313,21 @@ fun PocketGallery(vm: PocketViewModel) {
                             val at = boxAt + ch.position
                             val moved = d.moved || (at - d.at).getDistance() > viewConfiguration.touchSlop ||
                                 ch.historical.any { (boxAt + it.position - d.at).getDistance() > viewConfiguration.touchSlop }
+                            // Retire a tint on the actual pointer event,
+                            // rather than waiting for the next composition.
+                            // Returning to its card now needs a fresh dwell.
+                            tints.current?.takeIf { !tintStillAt(it, d, at) }?.let {
+                                tints.clear(it)
+                                tintEpoch = Any()
+                            }
                             if (!ch.pressed) {
                                 drag = null
-                                if (moved && d.source != null) finishDrop(d.copy(at = at, moved = true))
-                                tinted = null
+                                try {
+                                    if (moved && d.source != null) finishDrop(d.copy(at = at, moved = true))
+                                } finally {
+                                    tints.clear()
+                                    d.retireNativeOwners()
+                                }
                             } else if (moved) {
                                 drag = d.copy(at = at, moved = true)
                             }
@@ -355,7 +386,7 @@ fun PocketGallery(vm: PocketViewModel) {
                     }
                     GalleryCell(
                         item, rowsOwner, grid, selecting, picked.any { it.item === item },
-                        CellLook(ghost = drag?.let { it.moved && it.dir == item.dir } == true, hovered = tinted?.item === item, menu = swiped == item.dir),
+                        CellLook(ghost = drag?.let { it.moved && it.dir == item.dir } == true, hovered = tints.current?.item === item, menu = swiped == item.dir),
                         onThumb = { if (vm.ownsGalleryRow(rowsOwner, item)) thumbs[item.dir] = it },
                         onCell = { if (vm.ownsGalleryRow(rowsOwner, item)) cells[item.dir] = it },
                         onTap = {
@@ -381,7 +412,7 @@ fun PocketGallery(vm: PocketViewModel) {
                                     if (source != null && live != null) {
                                         drag = live.copy(source = source)
                                     } else {
-                                        source?.destroy()
+                                        source?.retire()
                                         if (live != null) retireDrag()
                                     }
                                 }
@@ -758,10 +789,15 @@ internal data class GalleryDrag(
     val moved: Boolean,
     val contact: GalleryDragContact,
     val pointerType: PointerType,
-    val source: GalleryMobileDragRow? = null,
+    val source: PocketGalleryReceipt<GalleryMobileDragRow>? = null,
     val spring: GalleryDragSpring? = null,
 ) {
     val dir: String get() = item.dir
+
+    fun retireNativeOwners() {
+        source?.retire()
+        spring?.receipt?.retire()
+    }
 
     /** The other artwork whose thumbnail ([thumbs], root pixels) the finger is over. */
     fun over(thumbs: Map<String, androidx.compose.ui.geometry.Rect>): String? = galleryDropTarget(dir, at, thumbs)
@@ -776,8 +812,8 @@ internal class GalleryDragContact(val pointer: Long, private val downMs: Long, v
         else currentVisit === springVisit && springStack != null && openStack === springStack
 }
 
-internal data class GalleryDragSpring(val visit: Any, val stack: GalleryItem, val receipt: GalleryMobileDragRow)
-internal data class GalleryDragTint(val contact: GalleryDragContact, val rowsOwner: Any, val item: GalleryItem, val receipt: GalleryMobileDragRow)
+internal data class GalleryDragSpring(val visit: Any, val stack: GalleryItem, val receipt: PocketGalleryReceipt<GalleryMobileDragRow>)
+internal data class GalleryDragTint(val contact: GalleryDragContact, val rowsOwner: Any, val item: GalleryItem, val receipt: PocketGalleryReceipt<GalleryMobileDragRow>)
 internal data class GalleryVisibleGap(val before: GalleryItem?, val after: GalleryItem?)
 
 internal fun galleryVisibleGap(dragged: String, shown: List<GalleryItem>, at: Int): GalleryVisibleGap? {

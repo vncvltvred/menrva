@@ -6,6 +6,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
 
 class PocketGalleryDragOwnerTest {
     private fun row(dir: String, stack: Boolean = false) = GalleryItem(dir, dir, 64, 32, 1L, stack = stack)
@@ -49,9 +53,133 @@ class PocketGalleryDragOwnerTest {
         assertTrue(ui.contains("ch.id.value, ch.uptimeMillis, ch.previousPressed, ch.isConsumed"))
         assertTrue(ui.contains("if (moved && d.source != null) finishDrop"))
         assertTrue(ui.contains("vm.moveReviewedGallery(held, gap.before, gap.after, d.spring?.receipt)"))
-        assertTrue(vm.contains("store.moveMobileGalleryDrag(held, left, right, spring)"))
+        assertTrue(vm.contains("store.moveMobileGalleryDrag(source, left, right, target)"))
+        assertTrue(vm.contains("store.putMobileGalleryDragOnto(source, aimed)"))
+        assertTrue(vm.contains("PocketGalleryDragLeases.borrow(held, target)"))
+        assertTrue(vm.contains("leases.launchIn(viewModelScope)"))
+        assertTrue(vm.contains("pending.getAndSet(null)?.destroy()"))
+        assertTrue(vm.contains("val review = row.borrow() ?: return false"))
+        assertTrue(ui.contains("tints.take(offer)"))
+        assertTrue(ui.contains("tints.clear(offer)"))
+        assertTrue(ui.contains("d.retireNativeOwners()"))
         assertFalse(vm.contains("store.moveEntry("))
         assertFalse(vm.contains("store.putOnto("))
+    }
+
+    @Test
+    fun repeatedCancelledDragsAndRetiredTintsDisposeEachOwnerOnce() {
+        val dropped = mutableListOf<Any>()
+        val tints = PocketGalleryTintSlot<PocketGalleryReceipt<Any>> { it.retire() }
+        val expected = mutableListOf<Any>()
+        repeat(100) {
+            val held = Any()
+            val aim = Any()
+            val source = PocketGalleryReceipt(held) { dropped += it }
+            val tint = PocketGalleryReceipt(aim) { dropped += it }
+            tints.show(tint)
+            tints.clear(tint)
+            source.retire()
+            tints.clear(tint)
+            source.retire()
+            expected += aim
+            expected += held
+        }
+        assertEquals(expected, dropped)
+        assertNull(tints.current)
+    }
+
+    @Test
+    fun onlyExactCurrentTintCanTransferIntoSpringAndOldCleanupCannotRetireIt() {
+        val dropped = mutableListOf<Any>()
+        val tints = PocketGalleryTintSlot<PocketGalleryReceipt<Any>> { it.retire() }
+        val a = Any()
+        val b = Any()
+        val first = PocketGalleryReceipt(a) { dropped += it }
+        val second = PocketGalleryReceipt(b) { dropped += it }
+        tints.show(first)
+        tints.show(second)
+        assertEquals(listOf(a), dropped)
+        tints.clear(first)
+        assertSame(second, tints.current)
+        assertNull(tints.take(first))
+        val sprung = tints.take(second)!!
+        assertSame(second, sprung)
+        tints.clear(second)
+        assertNull(tints.current)
+        assertEquals(listOf(a), dropped)
+        sprung.retire()
+        assertEquals(listOf(a, b), dropped)
+    }
+
+    @Test
+    fun acceptedDropKeepsHeldAndSprungRowsThroughCancellationAndBlockingNativeWork() = runBlocking<Unit> {
+        val dropped = java.util.Collections.synchronizedList(mutableListOf<Any>())
+        val a = Any()
+        val b = Any()
+        val held = PocketGalleryReceipt(a) { dropped += it }
+        val sprung = PocketGalleryReceipt(b) { dropped += it }
+        val leases = PocketGalleryDragLeases.borrow(held, sprung)!!
+        val entered = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val job = leases.launchIn(this) { source, target ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                assertSame(a, source)
+                assertSame(b, target)
+                entered.complete(Unit)
+                assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                assertSame(a, source)
+                assertSame(b, target)
+            }
+        }
+        entered.await()
+        try {
+            job.cancel()
+            held.retire()
+            sprung.retire()
+            assertNull(PocketGalleryDragLeases.borrow(held, sprung))
+            assertTrue(dropped.isEmpty())
+        } finally {
+            release.countDown()
+        }
+        job.join()
+        assertEquals(listOf(a, b), dropped.toList())
+        leases.close()
+        assertEquals(listOf(a, b), dropped.toList())
+    }
+
+    @Test
+    fun missingTargetRejectsWholeDropAndCancellationBeforeEntryStillRetiresSource() = runBlocking<Unit> {
+        val dropped = mutableListOf<Any>()
+        val a = Any()
+        val b = Any()
+        val held = PocketGalleryReceipt(a) { dropped += it }
+        val target = PocketGalleryReceipt(b) { dropped += it }
+        target.retire()
+        assertNull(PocketGalleryDragLeases.borrow(held, target))
+        assertEquals(listOf(b), dropped)
+        val leases = PocketGalleryDragLeases.borrow(held, null)!!
+        val scope = CoroutineScope(Job().apply { cancel() })
+        val job = leases.launchIn(scope) { _, _ -> error("cancelled drop must not start") }
+        held.retire()
+        job.join()
+        assertEquals(listOf(b, a), dropped)
+    }
+
+    @Test
+    fun nativeSpringCheckRetainsItsBorrowAfterPointerRetiresTint() {
+        val dropped = mutableListOf<Any>()
+        val native = Any()
+        val receipt = PocketGalleryReceipt(native) { dropped += it }
+        val tints = PocketGalleryTintSlot<PocketGalleryReceipt<Any>> { it.retire() }
+        tints.show(receipt)
+        val read = receipt.borrow()!!
+        tints.clear(receipt)
+        assertNull(tints.take(receipt))
+        assertNull(receipt.borrow())
+        assertSame(native, read.native)
+        assertTrue(dropped.isEmpty())
+        read.close()
+        assertEquals(listOf(native), dropped)
     }
 
     @Test

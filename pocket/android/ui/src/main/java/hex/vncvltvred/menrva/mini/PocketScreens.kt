@@ -146,6 +146,56 @@ internal class PocketGalleryLease<T> internal constructor(private val receipt: P
     }
 }
 
+/** A tint owns exactly one examined card. Taking it transfers that same
+ * offer into a sprung stack; clearing an old offer cannot retire its
+ * replacement or the one already transferred out of this slot. */
+internal class PocketGalleryTintSlot<T : Any>(private val discard: (T) -> Unit) {
+    var current by androidx.compose.runtime.mutableStateOf<T?>(null, androidx.compose.runtime.referentialEqualityPolicy())
+        private set
+
+    fun show(offer: T) {
+        if (current === offer) return
+        clear()
+        current = offer
+    }
+
+    fun take(offer: T): T? {
+        if (current !== offer) return null
+        current = null
+        return offer
+    }
+
+    fun clear(offer: T? = current) {
+        if (offer != null && take(offer) != null) discard(offer)
+    }
+}
+
+/** A drop accepts the held row and, where relevant, the aimed/sprung
+ * target together before any UI gesture can retire either native owner. */
+internal class PocketGalleryDragLeases<T> private constructor(
+    private val held: PocketGalleryLease<T>, private val target: PocketGalleryLease<T>?,
+) {
+    fun close() {
+        held.close()
+        target?.close()
+    }
+
+    fun launchIn(scope: kotlinx.coroutines.CoroutineScope, work: suspend (T, T?) -> Unit): kotlinx.coroutines.Job =
+        scope.launch { work(held.native, target?.native) }.also { job -> job.invokeOnCompletion { close() } }
+
+    companion object {
+        fun <T> borrow(held: PocketGalleryReceipt<T>, target: PocketGalleryReceipt<T>?): PocketGalleryDragLeases<T>? {
+            val source = held.borrow() ?: return null
+            val destination = target?.borrow()
+            if (target != null && destination == null) {
+                source.close()
+                return null
+            }
+            return PocketGalleryDragLeases(source, destination)
+        }
+    }
+}
+
 internal class PocketGalleryPicked<T>(val item: GalleryItem, native: T, discard: (T) -> Unit) {
     private val receipt = PocketGalleryReceipt(native, discard)
     val native: T get() = receipt.native

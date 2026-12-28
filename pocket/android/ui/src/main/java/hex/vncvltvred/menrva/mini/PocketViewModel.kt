@@ -2804,39 +2804,52 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         else -> entry
     }
 
-    internal suspend fun reviewGalleryDragRow(owner: Any, item: GalleryItem): GalleryMobileDragRow? {
+    internal suspend fun reviewGalleryDragRow(owner: Any, item: GalleryItem): PocketGalleryReceipt<GalleryMobileDragRow>? {
         val entry = dragEntry(item) ?: return null
         if (!ownsGalleryRow(owner, item)) return null
-        val receipt = withContext(Dispatchers.IO) {
-            runCatching { store.captureMobileGalleryDragRow(entry) }
-                .onFailure { Log.e(TAG, "reviewing the held artwork", it) }.getOrNull()
+        val pending = java.util.concurrent.atomic.AtomicReference<GalleryMobileDragRow?>()
+        try {
+            withContext(Dispatchers.IO) {
+                pending.set(runCatching { store.captureMobileGalleryDragRow(entry) }
+                    .onFailure { Log.e(TAG, "reviewing the held artwork", it) }.getOrNull())
+            }
+            if (!ownsGalleryRow(owner, item)) return null
+            return pending.getAndSet(null)?.let { receipt -> PocketGalleryReceipt(receipt) { it.destroy() } }
+        } finally {
+            pending.getAndSet(null)?.destroy()
         }
-        if (!ownsGalleryRow(owner, item)) {
-            receipt?.destroy()
-            return null
-        }
-        return receipt
     }
 
-    internal suspend fun galleryDragCurrent(row: GalleryMobileDragRow): Boolean =
-        withContext(Dispatchers.IO) { runCatching { store.mobileGalleryDragRowCurrent(row) }.getOrDefault(false) }
+    internal suspend fun galleryDragCurrent(row: PocketGalleryReceipt<GalleryMobileDragRow>): Boolean {
+        val review = row.borrow() ?: return false
+        return try {
+            withContext(Dispatchers.IO) { runCatching { store.mobileGalleryDragRowCurrent(review.native) }.getOrDefault(false) }
+        } finally {
+            review.close()
+        }
+    }
 
-    internal fun dropReviewedGallery(held: GalleryMobileDragRow, target: GalleryMobileDragRow) =
-        reviewedGalleryDrop { store.putMobileGalleryDragOnto(held, target) }
+    internal fun dropReviewedGallery(held: PocketGalleryReceipt<GalleryMobileDragRow>, target: PocketGalleryReceipt<GalleryMobileDragRow>) =
+        reviewedGalleryDrop(held, target) { source, aimed -> aimed != null && store.putMobileGalleryDragOnto(source, aimed) }
 
     internal fun moveReviewedGallery(
-        held: GalleryMobileDragRow, before: GalleryItem?, after: GalleryItem?, spring: GalleryMobileDragRow?,
+        held: PocketGalleryReceipt<GalleryMobileDragRow>, before: GalleryItem?, after: GalleryItem?,
+        spring: PocketGalleryReceipt<GalleryMobileDragRow>?,
     ) {
         val left = before?.let(::dragEntry)
         val right = after?.let(::dragEntry)
         if ((before != null && left == null) || (after != null && right == null)) return
-        reviewedGalleryDrop { store.moveMobileGalleryDrag(held, left, right, spring) }
+        reviewedGalleryDrop(held, spring) { source, target -> store.moveMobileGalleryDrag(source, left, right, target) }
     }
 
-    private fun reviewedGalleryDrop(change: () -> Boolean) {
-        viewModelScope.launch {
+    private fun reviewedGalleryDrop(
+        held: PocketGalleryReceipt<GalleryMobileDragRow>, target: PocketGalleryReceipt<GalleryMobileDragRow>?,
+        change: (GalleryMobileDragRow, GalleryMobileDragRow?) -> Boolean,
+    ) {
+        val leases = PocketGalleryDragLeases.borrow(held, target) ?: return
+        leases.launchIn(viewModelScope) { source, destination ->
             val moved = withContext(Dispatchers.IO) {
-                runCatching(change).onFailure { Log.e(TAG, "moving a reviewed artwork", it) }.getOrDefault(false)
+                runCatching { change(source, destination) }.onFailure { Log.e(TAG, "moving a reviewed artwork", it) }.getOrDefault(false)
             }
             if (!moved) tell(tr("the folder can't be read"))
             refreshAfterGalleryMutation()
