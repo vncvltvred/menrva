@@ -104,6 +104,10 @@ with tempfile.TemporaryDirectory(prefix="fixture-deb-tree-", dir=output.parent) 
         (tree / "usr/bin/menrva").chmod(0o644)
     elif mutation == "wrong-share-mode":
         (tree / "usr/share/applications/procraft.desktop").chmod(0o755)
+    elif mutation in ("private-directory", "writable-directory", "setgid-directory"):
+        modes = {"private-directory": 0o700, "writable-directory": 0o777,
+                 "setgid-directory": 0o2755}
+        (tree / "usr/share/empty").chmod(modes[mutation])
     elif mutation == "stage-changed":
         alter(stage / "usr/bin/procraft")
         alter(tree / "usr/bin/procraft")
@@ -199,6 +203,8 @@ exit 78
         # Record actual packager inputs, then produce a tiny real fixture DEB.
         executable(bin_dir/"nfpm", """#!/usr/bin/env python3
 import json, os, pathlib, sys
+# Model nFPM control headers independently of the caller umask.
+os.umask(0o022)
 args = sys.argv[1:]
 assert args[:2] == ["package", "-f"] and len(args) == 7
 pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
@@ -221,7 +227,7 @@ pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
             "UNEXPECTED_TOOL": str(unexpected),
         }
         result = subprocess.run(["bash", str(linux/"package.sh"), "--skip-build", "--formats", "deb"],
-                                cwd=caller, env=env, capture_output=True, text=True, timeout=20)
+                                cwd=caller, env=env, capture_output=True, text=True, timeout=20, umask=0o077)
         assert not unexpected.exists(), (label, result.stdout, result.stderr)
         assert verify.read_text().splitlines()==[version,version,version+"-mismatch"]
         assert original_app.read_bytes()==binary_before and native.read_bytes()==b"synthetic webview"
@@ -242,6 +248,8 @@ pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
         assert private.parent.name.startswith(".deb-") and not private.parent.exists()
         assert {p.name for p in dist.iterdir()} == {"existing", output.name}
         assert output.is_file()
+        assert all(path.stat().st_mode & 0o7777 == 0o755
+                   for path in (stage, *stage.rglob("*")) if path.is_dir())
         assert record["cwd"] == str(checkout)
         assert record["version"] == record["app_version"] == version
         assert record["target"] == str(target)
@@ -653,6 +661,8 @@ def deb_output_fixtures(base):
         elif existing == "regular":
             assert output.read_bytes() == previous_bytes
             assert "Verified Debian package" not in result.stdout
+            if mutation in ("private-directory", "writable-directory", "setgid-directory"):
+                assert "wrong Debian directory mode: usr/share/empty" in result.stderr, result.stderr
 
     cases = 0
     for arch in ("x86_64", "aarch64"):
@@ -673,6 +683,7 @@ def deb_output_fixtures(base):
             "all-arch", "wrong-homepage", "missing-homepage", "duplicate-version",
             "wrong-app", "wrong-compat", "wrong-library", "wrong-desktop", "missing-mime",
             "extra-file", "extra-directory", "linked-compat", "wrong-app-mode", "wrong-share-mode",
+            "private-directory", "writable-directory", "setgid-directory",
             "wrong-md5", "missing-md5", "wrong-postinst", "missing-postrm", "wrong-postmode",
             "extra-postscript", "stage-changed", "no-output", "bad-output", "directory-output",
             "symlink-output", "producer-fail", "producer-invalid-status",

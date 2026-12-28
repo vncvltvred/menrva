@@ -153,6 +153,10 @@ def verify_data(package, expected):
             seen.add(name)
             if member.isdir():
                 check(name in directories, f"unexpected Debian directory: {name}")
+                # This package has no group-writable or private data directories.
+                # https://www.debian.org/doc/debian-policy/ch-files.html#permissions-and-owners
+                check(member.mode & 0o7777 == 0o755,
+                      f"wrong Debian directory mode: {name}")
                 continue
             check(name in files and member.isfile() and not member.issparse(),
                   f"unexpected Debian file: {name}")
@@ -183,6 +187,7 @@ def verify_control(package, expected, script):
                   f"duplicate or incorrectly owned Debian control member: {name}")
             seen.add(name)
             if name == "." and member.isdir():
+                check(member.mode & 0o7777 == 0o755, "wrong Debian control directory mode")
                 continue
             check(name in required and member.isfile() and not member.issparse(),
                   f"unexpected Debian control file: {name}")

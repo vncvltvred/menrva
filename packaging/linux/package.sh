@@ -150,6 +150,10 @@ if has deb; then
   command -v nfpm >/dev/null || { echo "error: nfpm not found (https://nfpm.goreleaser.com/install/)" >&2; exit 1; }
   command -v dpkg-deb >/dev/null || { echo "error: Debian package verification needs dpkg-deb" >&2; exit 1; }
   export VERSION NFPM_ARCH="$DEB_ARCH"
+  # This is our private package stage. Tree entries inherit the staged mode;
+  # normalize only directories so invoking umask or checkout metadata cannot
+  # make the installed assets inaccessible to ordinary users.
+  find "$STAGE" -type d -exec chmod 0755 {} +
   # Source paths are literal YAML scalars, not shell substitutions or globs.
   python3 "$HERE/nfpm-config.py" "$HERE/nfpm.yaml" "$STAGE" "$WORK/nfpm.yaml"
   python3 -B "$HERE/deb-package.py" --root "$ROOT" --stage "$STAGE" --config "$WORK/nfpm.yaml" \
