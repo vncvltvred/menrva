@@ -2657,7 +2657,7 @@ impl CanvasSession {
         if !reviewed() {
             return Err(changed());
         }
-        let open_mark = crate::open_marks::Mark::new(&dir);
+        let open_mark = crate::open_marks::Mark::new(&dir, with_history);
         let text = read_document(&dir)?;
         #[cfg(test)]
         crate::gallery::mobile_open_hook::after_header(&dir);

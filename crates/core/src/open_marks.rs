@@ -3,11 +3,18 @@
 //! so picking it again tells that rather than opening it at once into the same end: the gallery
 //! stays usable, and the artwork can be opened anyway, shared or deleted from there.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 /// The file the marks are kept in, once the app has said where.
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Each durable row remains a legacy run/name pair. Count its live owners in
+/// this process, and serialize reading, changing and publishing all rows.
+/// A failed publication doesn't acquire an owner.
+type MarkKey = (PathBuf, u32, String);
+static LIVE: Mutex<BTreeMap<MarkKey, usize>> = Mutex::new(BTreeMap::new());
 
 /// Where the app keeps the marks: a file of its own, outside the gallery. The log of a run before
 /// this one that closed while it opened an artwork is kept apart from now on, to share (see
@@ -47,7 +54,7 @@ pub fn opening_ended_app(dir: String) -> bool {
 pub fn opening_ended_run(dir: String) -> Option<u32> {
     let name = name_of(Path::new(&dir));
     let this_run = std::process::id();
-    read(&file()?).into_iter().find(|(run, n)| *n == name && *run != this_run).map(|(run, _)| run)
+    read(&file()?).into_iter().rev().find(|(run, n)| *n == name && *run != this_run).map(|(run, _)| run)
 }
 
 /// The title of what is asked before an artwork whose opening closed the app opens again.
@@ -126,42 +133,69 @@ fn ended_in(file: &Path, dir: &Path, run: u32) -> bool {
 /// An artwork being opened: its mark goes when this is dropped (it showed, its opening failed
 /// and was told, or it was let go), so only an opening the app ended in, or a panic, leaves one.
 pub(crate) struct Mark {
-    file: PathBuf,
-    name: String,
+    key: MarkKey,
 }
 
 impl Mark {
     /// The artwork in folder `dir` is being opened by this run of the app (nothing is noted until
-    /// the app has said where).
-    pub(crate) fn new(dir: &Path) -> Option<Mark> {
-        Mark::in_file(file()?, dir, std::process::id())
+    /// the app has said where). Only an editable retry may supersede an earlier failed opening;
+    /// read-only export, preview and plugin sessions skip undo history.
+    pub(crate) fn new(dir: &Path, editable: bool) -> Option<Mark> {
+        Mark::in_file(file()?, dir, std::process::id(), editable)
     }
 
     /// Notes in `file` that run `run` is opening the artwork in folder `dir`.
-    fn in_file(file: PathBuf, dir: &Path, run: u32) -> Option<Mark> {
+    fn in_file(file: PathBuf, dir: &Path, run: u32, editable: bool) -> Option<Mark> {
         let name = name_of(dir);
         if name.is_empty() {
             return None;
         }
-        let mut marks = read(&file);
-        marks.retain(|(_, n)| *n != name);
-        marks.push((run, name.clone()));
-        write(&file, &marks);
-        Some(Mark { file, name })
+        let key = (file, run, name);
+        let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut marks = read_to_edit(&key.0)?;
+        if editable {
+            // An explicit retry supersedes earlier ended marks of this artwork,
+            // including a caught panic or a failed retirement in this run.
+            // Keep every currently live opening: a second opening must not
+            // erase the first one's protection or vice versa.
+            let mut remaining = live.get(&key).copied().unwrap_or(0);
+            marks.retain(|(r, n)| {
+                if *n != key.2 {
+                    true
+                } else if *r == run && remaining != 0 {
+                    remaining -= 1;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        marks.push((run, key.2.clone()));
+        if !write(&key.0, &marks) {
+            return None;
+        }
+        *live.entry(key.clone()).or_default() += 1;
+        Some(Mark { key })
     }
 }
 
 impl Drop for Mark {
     fn drop(&mut self) {
-        // a panic as it opens is as the app ending: the artwork is asked about when next picked
+        let mut live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(count) = live.get_mut(&self.key) else { return };
+        *count -= 1;
+        if *count == 0 {
+            live.remove(&self.key);
+        }
+        // A panic leaves its durable row but no live owner. The next
+        // explicit retry may supersede it; a read-only operation may not.
         if std::thread::panicking() {
             return;
         }
-        let mut marks = read(&self.file);
-        let before = marks.len();
-        marks.retain(|(_, n)| *n != self.name);
-        if marks.len() != before {
-            write(&self.file, &marks);
+        let Some(mut marks) = read_to_edit(&self.key.0) else { return };
+        if let Some(at) = marks.iter().rposition(|(run, name)| *run == self.key.1 && *name == self.key.2) {
+            marks.remove(at);
+            write(&self.key.0, &marks);
         }
     }
 }
@@ -194,18 +228,40 @@ fn name_of(dir: &Path) -> String {
 /// The marks: the run of the app (its process) that began each opening, and the artwork's folder.
 /// A line that doesn't read is left out.
 fn read(file: &Path) -> Vec<(u32, String)> {
-    let text = std::fs::read_to_string(file).unwrap_or_default();
-    text.lines()
+    loaded(file).unwrap_or_default()
+}
+
+/// Refuse a change when the old notes could not be read at all. An ordinary
+/// absent file starts empty; the existing lenient legacy line parser remains.
+fn read_to_edit(file: &Path) -> Option<Vec<(u32, String)>> {
+    match loaded(file) {
+        Ok(marks) => Some(marks),
+        Err(e) => {
+            log::warn!("leaving unreadable opening marks unchanged: {e}");
+            None
+        }
+    }
+}
+
+fn loaded(file: &Path) -> std::io::Result<Vec<(u32, String)>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(text
+        .lines()
         .filter_map(|line| {
             let (run, name) = line.split_once(' ')?;
             let name = name.trim();
             (!name.is_empty()).then_some((run.parse().ok()?, name.to_owned()))
         })
-        .collect()
+        .collect())
 }
 
 /// Writes the marks whole (a failure only logged: the marks only help).
-fn write(file: &Path, marks: &[(u32, String)]) {
+/// Returns true only when publication succeeded.
+fn write(file: &Path, marks: &[(u32, String)]) -> bool {
     let text: String = marks.iter().map(|(run, name)| format!("{run} {name}\n")).collect();
     let written = crate::project::write_atomically(file, |p| {
         crate::storage::write(p, &text)
@@ -213,7 +269,9 @@ fn write(file: &Path, marks: &[(u32, String)]) {
     });
     if let Err(e) = written {
         log::warn!("{e}");
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -311,14 +369,14 @@ pub(crate) mod tests {
         let (a, b) = (root.join("ArtworkA"), root.join("ArtworkB"));
         let (this_run, next_run) = (7, 8);
         // being opened by this run: not told while it runs
-        let mark = Mark::in_file(file.clone(), &a, this_run).unwrap();
+        let mark = Mark::in_file(file.clone(), &a, this_run, true).unwrap();
         assert!(!ended_in(&file, &a, this_run));
         // the app ended while it opened (no drop): told to the next run, of that artwork only
         std::mem::forget(mark);
         assert!(ended_in(&file, &a, next_run));
         assert!(!ended_in(&file, &b, next_run));
         // opened again anyway, by the next run: its own mark, gone once it shows
-        let mark = Mark::in_file(file.clone(), &a, next_run).unwrap();
+        let mark = Mark::in_file(file.clone(), &a, next_run, true).unwrap();
         assert!(!ended_in(&file, &a, next_run));
         drop(mark);
         assert!(!ended_in(&file, &a, next_run));
@@ -327,6 +385,133 @@ pub(crate) mod tests {
         std::fs::write(&file, "x ArtworkB\n2\n3 ArtworkB\n").unwrap();
         assert_eq!(read(&file), [(3, "ArtworkB".to_owned())]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_only_and_overlapping_editable_opens_keep_their_own_marks() {
+        let root = std::env::temp_dir().join(format!("menrva-open-mark-owners-{}", crate::gallery::fresh_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("opening.txt");
+        let dir = root.join("Artwork");
+        let path = dir.to_string_lossy().into_owned();
+        let picture = crate::ThumbnailImage { width: 8, height: 6, rgba: vec![200; 8 * 6 * 4] };
+        crate::CanvasSession::from_image(picture, "Art".to_owned()).save(path.clone()).unwrap();
+        let run = std::process::id();
+        let ended = if run == 4242 { 4243 } else { 4242 };
+        let row = |r| (r, "Artwork".to_owned());
+        let older = if run == 4141 { 4142 } else { 4141 };
+        std::fs::write(&file, format!("{older} Artwork\n{ended} Artwork\n")).unwrap();
+        use_file_on_this_thread(Some(file.clone()));
+
+        // This is the actual read-only constructor used by Share, previews
+        // and plugins, not merely a mark helper. It has not read undo history.
+        let preview = crate::CanvasSession::open_to_read(path.clone()).unwrap();
+        assert_eq!(read(&file), [row(older), row(ended), row(run)]);
+        assert_eq!(opening_ended_run(path.clone()), Some(ended));
+        drop(preview);
+        assert_eq!(read(&file), [row(older), row(ended)]);
+        assert!(opening_ended_app(path.clone()));
+
+        let first = crate::CanvasSession::open(path.clone()).unwrap();
+        let second = crate::CanvasSession::open(path.clone()).unwrap();
+        let preview = crate::CanvasSession::open_to_read(path.clone()).unwrap();
+        assert_eq!(read(&file), [row(run), row(run), row(run)]);
+        assert!(!opening_ended_app(path.clone()));
+        drop(first);
+        assert_eq!(read(&file), [row(run), row(run)]);
+        drop(preview);
+        assert_eq!(read(&file), [row(run)]);
+        assert!(ended_in(&file, &dir, ended), "the latest overlapping open still has a mark");
+        drop(second);
+        assert!(read(&file).is_empty());
+
+        use_file_on_this_thread(None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parallel_open_mark_updates_do_not_lose_unrelated_or_live_rows() {
+        use std::sync::Barrier;
+        const WORKERS: usize = 8;
+        let root = std::env::temp_dir().join(format!("menrva-open-mark-parallel-{}", crate::gallery::fresh_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("opening.txt");
+        let run = std::process::id();
+        let ended = if run == 4242 { 4243 } else { 4242 };
+        std::fs::write(&file, format!("{ended} Other\n")).unwrap();
+        let begun = Barrier::new(WORKERS + 1);
+        let release = Barrier::new(WORKERS + 1);
+        let rows = std::thread::scope(|scope| {
+            for i in 0..WORKERS {
+                let (file, dir) = (file.clone(), root.join(format!("Artwork{}", i % 2)));
+                let (begun, release) = (&begun, &release);
+                scope.spawn(move || {
+                    let mark = Mark::in_file(file, &dir, run, true);
+                    begun.wait();
+                    release.wait();
+                    drop(mark);
+                });
+            }
+            begun.wait();
+            let rows = read(&file);
+            release.wait();
+            rows
+        });
+        assert_eq!(rows.len(), WORKERS + 1);
+        for i in 0..2 {
+            let name = format!("Artwork{i}");
+            assert_eq!(rows.iter().filter(|(r, n)| *r == run && *n == name).count(), WORKERS / 2);
+        }
+        assert_eq!(read(&file), [(ended, "Other".to_owned())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_or_refused_open_mark_updates_never_retire_another_open() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root = std::env::temp_dir().join(format!("menrva-open-mark-refused-{}", crate::gallery::fresh_name()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("opening.txt");
+        let dir = root.join("Artwork");
+        let run = std::process::id();
+        let live = Mark::in_file(file.clone(), &dir, run, true).unwrap();
+        let previous = std::fs::read(&file).unwrap();
+        let disk = crate::storage::FullDisk::at(&root, 0);
+        assert!(Mark::in_file(file.clone(), &dir, run, true).is_none());
+        assert!(disk.refused() > 0);
+        assert_eq!(std::fs::read(&file).unwrap(), previous);
+        drop(disk);
+
+        // A read error isn't an empty list. Neither a refused admission nor
+        // the already-live Mark's retirement can overwrite unknown bytes.
+        let unreadable = [0xff, 0xfe, 0xff];
+        std::fs::write(&file, unreadable).unwrap();
+        assert!(Mark::in_file(file.clone(), &dir, run, true).is_none());
+        drop(live);
+        assert_eq!(std::fs::read(&file).unwrap(), unreadable);
+        std::fs::write(&file, previous).unwrap();
+        let retry = Mark::in_file(file.clone(), &dir, run, true).unwrap();
+        assert_eq!(read(&file), [(run, "Artwork".to_owned())]);
+        drop(retry);
+        assert!(read(&file).is_empty());
+
+        // A caught panic also releases its live owner, not its crash note.
+        let crashed = std::panic::catch_unwind(|| {
+            let _mark = Mark::in_file(file.clone(), &dir, run, true).unwrap();
+            panic!("test panic during opening");
+        });
+        assert!(crashed.is_err());
+        assert_eq!(read(&file), [(run, "Artwork".to_owned())]);
+        let preview = Mark::in_file(file.clone(), &dir, run, false).unwrap();
+        drop(preview);
+        assert_eq!(read(&file), [(run, "Artwork".to_owned())]);
+        let retry = Mark::in_file(file.clone(), &dir, run, true).unwrap();
+        assert_eq!(read(&file), [(run, "Artwork".to_owned())]);
+        drop(retry);
+        assert!(read(&file).is_empty());
+        crate::storage::simulated::fresh();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// What is asked about an artwork whose opening closed the app says how that run ended: short
