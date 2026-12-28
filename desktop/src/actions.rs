@@ -1625,7 +1625,7 @@ impl Actions {
         rows_alpha: f32,
     ) -> Option<Tapped> {
         match page {
-            Page::Tabs => self.tabs(ui, look, body, groups, prefs, rows_alpha),
+            Page::Tabs => self.tabs(ui, look, body, groups, prefs, showing, rows_alpha),
             Page::Cursor => self.cursor_page(ui, look, body, prefs),
             Page::ViewStudy => self.study_page(ui, look, body, showing),
             Page::Pressure => self.pressure_page(ui, look, body, prefs),
@@ -1719,6 +1719,7 @@ impl Actions {
 
     /// The tabs page: the title, the tabs, and the open tab's groups (the Plugins tab's: its list,
     /// and Import beside the title).
+    #[allow(clippy::too_many_arguments)]
     fn tabs(
         &mut self,
         ui: &mut Ui,
@@ -1726,6 +1727,7 @@ impl Actions {
         body: Rect,
         groups: &[Vec<Row>],
         prefs: &mut Prefs,
+        showing: &Showing,
         alpha: f32,
     ) -> Option<Tapped> {
         text(
