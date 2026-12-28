@@ -6,7 +6,7 @@ use menrva_engine::mesh::Mesh;
 
 use crate::canvas::{draw_within, read_rendered_texture, scissor};
 use crate::lighting::{CUBE_LEVELS, Lighting};
-use crate::{Gpu, GpuError, SelectionLook, SurroundGrid, read_texture};
+use crate::{Gpu, GpuError, SelectionLook, SurroundGrid};
 use menrva_engine::environment::Equirect;
 
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -2870,6 +2870,24 @@ impl MeshView {
     ) -> Result<Vec<u8>, GpuError> {
         let (width, height) = (width.max(1), height.max(1));
         let side = self.texture_size;
+        // A failed projection is not a successful empty selection.
+        // Refuse invalid owners and incomplete source bytes before
+        // allocating or changing any retained projection receipt.
+        if self.parts.get(part).is_none() || side == 0 {
+            return Err(GpuError::Failed("no texture set for projected coverage".into()));
+        }
+        let maximum = gpu.max_texture_size();
+        if width > maximum || height > maximum {
+            return Err(GpuError::TooLarge(width, height, maximum));
+        }
+        if side > maximum {
+            return Err(GpuError::TooLarge(side, side, maximum));
+        }
+        if usize::try_from(u64::from(width) * u64::from(height)).ok() != Some(coverage.len()) {
+            return Err(GpuError::Failed("projected coverage has the wrong size".into()));
+        }
+        let had_projector = self.projector.is_some();
+        let had_island = self.projector.as_ref().and_then(|p| p.islands.get(part)).is_some_and(Option::is_some);
         let make = |label, format, usage, w, h| {
             gpu.texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -2896,7 +2914,7 @@ impl MeshView {
             (source.create_view(&Default::default()), target.create_view(&Default::default()));
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("project coverage") });
-        self.project_into(
+        if !self.project_into(
             gpu,
             &mut encoder,
             part,
@@ -2905,10 +2923,40 @@ impl MeshView {
             &target_view,
             Carried::Coverage,
             None,
-        );
-        gpu.queue.submit([encoder.finish()]);
-        let rgba = read_texture(gpu, &target, side, side)?;
-        Ok(rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect())
+        ) {
+            self.abandon_coverage_projection(part, had_projector, had_island);
+            return Err(GpuError::Failed("could not project coverage".into()));
+        }
+        // The coverage copy's proof must also certify the projection
+        // itself. A later successful copy of an unrendered mask is not
+        // permission to change the user's selection.
+        match read_rendered_texture(gpu, &target, side, side, encoder) {
+            Ok(rgba) => Ok(rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect()),
+            Err(e) => {
+                self.abandon_coverage_projection(part, had_projector, had_island);
+                Err(e)
+            }
+        }
+    }
+
+    /// The failed coverage command may have been dropped altogether.
+    /// Do not certify a newly constructed projector, its screen
+    /// distance or a first island drawn by it. Existing immutable
+    /// island views and their internal bindings were not redrawn by
+    /// this command; leave those independent owners alone.
+    fn abandon_coverage_projection(&mut self, part: usize, had_projector: bool, had_island: bool) {
+        if !had_projector {
+            // Its own white/selection resources were also new and
+            // have not yet been used by any proven draw.
+            self.projector = None;
+            return;
+        }
+        if let Some(p) = self.projector.as_mut() {
+            p.seen = None;
+            if !had_island && let Some(island) = p.islands.get_mut(part) {
+                *island = None;
+            }
+        }
     }
 
     /// Carries `stroke` onto part `part` into `target`: a stroke's texture, or for
@@ -4851,6 +4899,7 @@ fn mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::read_texture;
 
     // Independent spelling of the former construction's five bounds folds;
     // do not use either new helper to produce the expected camera fields.
@@ -8151,6 +8200,217 @@ mod tests {
         assert_eq!(before, (24, 24, 6));
         assert_eq!(after, (24, 8, 6), "two internal islands, two temporary masks and four temporary Color coverages");
         assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_projected_selection_proves_coverage_and_retires_only_unverified_receipts() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROVED PROJECTED SELECTION");
+        };
+        const SIDE: u32 = 64;
+        const W: u32 = 113;
+        const H: u32 = 79;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -0.5 -0.5 0.6\nv 0.5 -0.5 0.6\nv 0.5 0.5 0.6\nv -0.5 0.5 0.6\n\
+             v -1.5 -1 0\nv 1.5 -1 0\nv 1.5 1 0\nv -1.5 1 0\n\
+             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\n\
+             usemtl near\nf 1/1/1 2/2/1 3/3/1 4/4/1\n\
+             usemtl far\nf 5/1/1 6/2/1 7/3/1 8/4/1\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mesh.parts.len(), 2);
+        let setup = || {
+            let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            view
+        };
+        let coverage: Vec<u8> = (0..H).flat_map(|y| (0..W).map(move |x| (32 + (x * 5 + y * 7) % 223) as u8)).collect();
+        let mut view = setup();
+        let owner = |view: &MeshView, part: usize| {
+            view.projector
+                .as_ref()
+                .and_then(|p| p.islands.get(part))
+                .and_then(Option::as_ref)
+                .map(|i| (i.view.clone(), i.unselected_dilate.get().cloned()))
+        };
+        // The actual former project and separately proved readback.
+        // Also exercises a measured partial projection after a refused
+        // new one, using its ordinary render passes and texture format.
+        let former = |view: &mut MeshView, part, partial: bool, refuse: bool| {
+            let source = gpu.texture_with_data(
+                &wgpu::TextureDescriptor {
+                    label: Some("actual former screen coverage"),
+                    size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                &coverage,
+            );
+            let target = gpu.texture(&wgpu::TextureDescriptor {
+                label: Some("actual former projected coverage"),
+                size: wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: COVERAGE,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let output = target.create_view(&Default::default());
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("actual former coverage render"),
+            });
+            let rects = [IRect::from_size(SIDE, SIDE)];
+            assert!(view.project_into(
+                &gpu,
+                &mut e,
+                part,
+                &source.create_view(&Default::default()),
+                (W, H),
+                &output,
+                Carried::Coverage,
+                partial.then_some(Only { parts: &rects, afresh: true }),
+            ));
+            if refuse {
+                // A known unrelated retained target. The later copy
+                // succeeds but cannot certify this refused projection.
+                let mut old = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("known stale coverage target"),
+                });
+                drop(old.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("known stale full mask"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &output,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                }));
+                gpu.queue.submit([old.finish()]);
+                gpu.refuse_work(true);
+            }
+            gpu.queue.submit([e.finish()]);
+            if refuse {
+                gpu.refuse_work(false);
+            }
+            read_texture(&gpu, &target, SIDE, SIDE).unwrap().chunks_exact(4).map(|px| px[0]).collect::<Vec<_>>()
+        };
+        let mut reference = setup();
+        let expected_near = former(&mut reference, 0, false, false);
+        assert!(expected_near.iter().any(|&p| p > 0));
+        let bad_old = former(&mut reference, 0, false, true);
+        assert!(bad_old.iter().all(|&p| p == 255));
+        assert_ne!(bad_old, expected_near, "successful later copy is not proof of the projection");
+
+        // A completely cold failed request constructed the projector
+        // itself and encoded a first island and distance. None of
+        // those new owners has yet served a proven draw.
+        gpu.refuse_work(true);
+        let cold = view.project_coverage(&gpu, 0, &coverage, W, H);
+        gpu.refuse_work(false);
+        assert!(cold.is_err());
+        assert!(view.projector.is_none());
+        assert_eq!(view.project_coverage(&gpu, 0, &coverage, W, H).unwrap(), expected_near);
+        let near_owner = owner(&view, 0).unwrap();
+        // A first island on a different part can fail while the existing
+        // projector and previously proven near island remain owned.
+        gpu.refuse_work(true);
+        let new_part = view.project_coverage(&gpu, 1, &coverage, W, H);
+        gpu.refuse_work(false);
+        assert!(new_part.is_err());
+        assert!(view.projector.as_ref().unwrap().seen.is_none());
+        assert!(owner(&view, 1).is_none());
+        assert_eq!(owner(&view, 0), Some(near_owner.clone()));
+        let expected_far = view.project_coverage(&gpu, 1, &coverage, W, H).unwrap();
+        let far_owner = owner(&view, 1).unwrap();
+        assert!(expected_far.iter().any(|&p| p > 0) && expected_far.contains(&0));
+        assert!(view.projector.as_ref().unwrap().seen.is_some());
+        assert!(near_owner.1.is_some() && far_owner.1.is_some());
+
+        // Warm a measurably different distance map with the front
+        // occluder hidden. Reveal it and refuse the next projection.
+        // A prematurely published seen key would now claim that the
+        // old rear-only distances belong to the revealed front.
+        view.set_hidden(0, true);
+        let hidden_far = view.project_coverage(&gpu, 1, &coverage, W, H).unwrap();
+        assert_ne!(hidden_far, expected_far);
+        view.set_hidden(0, false);
+        reference.set_hidden(0, true);
+        assert_eq!(former(&mut reference, 1, false, false), hidden_far);
+        reference.set_hidden(0, false);
+        let _ = former(&mut reference, 1, false, true);
+        let old_measures = reference.distance_measurements;
+        let stale_incremental = former(&mut reference, 1, true, false);
+        assert_eq!(reference.distance_measurements, old_measures);
+        assert_eq!(stale_incremental, hidden_far);
+        assert_ne!(stale_incremental, expected_far, "former failed render left an unearned distance receipt");
+
+        // Once islands have actually been drawn, the failed readback
+        // must not discard the independently valid immutable owners.
+        gpu.refuse_work(true);
+        let warm = view.project_coverage(&gpu, 1, &coverage, W, H);
+        gpu.refuse_work(false);
+        assert!(warm.is_err());
+        assert!(view.projector.as_ref().unwrap().seen.is_none());
+        assert_eq!(owner(&view, 0), Some(near_owner.clone()));
+        assert_eq!(owner(&view, 1), Some(far_owner.clone()));
+        let measures = view.distance_measurements;
+        assert_eq!(former(&mut view, 1, true, false), expected_far);
+        assert_eq!(view.distance_measurements, measures + 1, "partial carry cannot reuse unproved distance");
+        assert_eq!(owner(&view, 1), Some(far_owner.clone()));
+
+        view.paint_through = true;
+        let through = view.project_coverage(&gpu, 1, &coverage, W, H).unwrap();
+        assert_ne!(through, expected_far);
+        assert_eq!(through, hidden_far);
+        view.paint_through = false;
+        view.set_hidden(0, true);
+        assert_eq!(view.project_coverage(&gpu, 1, &coverage, W, H).unwrap(), through);
+        view.set_hidden(0, false);
+        let empty = vec![0; (W * H) as usize];
+        assert!(
+            view.project_coverage(&gpu, 1, &empty, W, H).unwrap().iter().all(|&p| p == 0),
+            "a proved empty mask is a legitimate success"
+        );
+
+        // Malformed/refused requests leave prior valid state as it was
+        // rather than allocating or advertising an empty mask.
+        let seen = view.projector.as_ref().unwrap().seen.clone();
+        let before = crate::work_sent_here();
+        assert!(view.project_coverage(&gpu, usize::MAX, &coverage, W, H).is_err());
+        assert!(view.project_coverage(&gpu, 0, &coverage[..coverage.len() - 1], W, H).is_err());
+        let mut too_many = coverage.clone();
+        too_many.push(1);
+        assert!(view.project_coverage(&gpu, 0, &too_many, W, H).is_err());
+        let max = gpu.max_texture_size();
+        if max < u32::MAX {
+            assert!(matches!(view.project_coverage(&gpu, 0, &[], max + 1, 1), Err(GpuError::TooLarge(..))));
+        }
+        assert_eq!(crate::work_sent_here(), before);
+        assert_eq!(view.projector.as_ref().unwrap().seen, seen);
+        assert_eq!(owner(&view, 0), Some(near_owner));
+        assert_eq!(owner(&view, 1), Some(far_owner));
+        assert_eq!(
+            view.project_coverage(&gpu, 1, &[0], 0, 0).unwrap(),
+            view.project_coverage(&gpu, 1, &[0], 1, 1).unwrap(),
+            "existing normalized dimensions"
+        );
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE PROVED PROJECTED SELECTION EXECUTED: same-command proof, exact coverage, cold/warm island custody"
+        );
     }
 
     #[test]

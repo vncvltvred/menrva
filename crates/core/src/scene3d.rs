@@ -7914,6 +7914,69 @@ mod tests {
     }
 
     #[test]
+    fn native_refused_projected_selection_preserves_exact_feather_and_history_owner() {
+        use crate::SelectionJoin::{Add, Remove};
+        let s =
+            CanvasSession::open_model(FRONT_AND_BACK.into(), "two.obj".into(), Vec::new(), "Two".into(), 128).unwrap();
+        if !shown(&s) {
+            return;
+        }
+        frame(&s, 200);
+        s.select_shape(false, 80.0, 80.0, 120.0, 120.0, Add);
+        let (near, far) = selected_halves(&s);
+        assert!(near > 100 && far == 0);
+        frame(&s, 200);
+        s.select_feather(0.05);
+        frame(&s, 200);
+        s.set_selection_x_ray(true);
+        let snapshot = || {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            let scene = st.scene.as_ref().unwrap();
+            (
+                st.selection.clone(),
+                st.last_selection.clone(),
+                st.selection_version,
+                st.revision,
+                (c.id(), c.steps_made(), c.undo_step(), c.redo_step()),
+                (scene.current, scene.channel, scene.view.as_ref().unwrap().paint_through),
+                st.feather_edge,
+                st.doc.clone(),
+            )
+        };
+        let (gpu, feather, room) = {
+            let st = s.shared.lock();
+            let (base, room) = st.feather_base.as_ref().unwrap();
+            (st.gpu.as_ref().unwrap().clone(), base.clone(), (room.len(), room.capacity()))
+        };
+        let before = snapshot();
+        assert!(before.0.is_some());
+        assert_ne!(before.0.as_ref().unwrap(), feather.as_ref());
+        // Real selection entry point, while the feather popover owns a
+        // preview. Refuse the GPU work, not the user's existing mask.
+        gpu.refuse_work(true);
+        s.select_shape(false, 85.0, 85.0, 115.0, 115.0, Remove);
+        gpu.refuse_work(false);
+        assert_eq!(snapshot(), before, "refused mask never joins or settles anything");
+        {
+            let st = s.shared.lock();
+            let (now, storage) = st.feather_base.as_ref().unwrap();
+            assert!(std::sync::Arc::ptr_eq(now, &feather));
+            assert_eq!((storage.len(), storage.capacity()), room);
+        }
+        // The same admitted X-Ray request now genuinely operates on the
+        // model. It may retire the feather only when its coverage exists.
+        s.select_shape(false, 85.0, 85.0, 115.0, 115.0, Remove);
+        let after = snapshot();
+        assert_ne!(after.0, before.0);
+        assert!(after.3 > before.3);
+        assert_eq!(after.5, before.5, "temporary X-Ray must still restore paint-through and channel");
+        assert!(s.shared.lock().feather_base.is_none());
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE REFUSED PROJECTED SELECTION EXECUTED: feather, mask, channel and undo owner preserved");
+    }
+
+    #[test]
     fn a_selection_is_drawn_on_the_screen_and_x_ray_reaches_through_the_model() {
         use crate::SelectionJoin::Add;
         let s =
