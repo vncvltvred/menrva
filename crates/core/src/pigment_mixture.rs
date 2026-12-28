@@ -16,6 +16,7 @@
 use std::fmt;
 
 pub mod backing_layers;
+pub mod coherent_film;
 pub mod conditioning;
 
 pub const N: usize = 81;

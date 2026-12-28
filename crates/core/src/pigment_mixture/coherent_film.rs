@@ -1,0 +1,423 @@
+//! Detached coherent single transparent film. Smooth parallel lossless
+//! isotropic media, constant indices and propagating waves only. No
+//! scattering platelets, pigment identity, actual film or canvas owner.
+use super::{self as mix, DisplayReference, N, Spectrum};
+use crate::munsell::spectral::{Illuminant, Observer, Official};
+
+pub const MAX_THICKNESS_NM: f64 = 600.;
+pub const MAX_INCIDENCE: f64 = 80.;
+/// Model-domain numerical margin, not a material threshold. Exclude
+/// grazing/evanescent branches or frustrated total internal reflection.
+pub const MIN_COSINE: f64 = 0.05;
+const EPS: f64 = 2e-12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Index,
+    Thickness,
+    Incidence,
+    Propagation,
+    Numerical,
+    Standard,
+    Display,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Axis {
+    S,
+    P,
+    #[default]
+    Unpolarized,
+}
+impl Axis {
+    pub const ALL: [Self; 3] = [Self::S, Self::P, Self::Unpolarized];
+    fn index(self) -> usize {
+        match self {
+            Self::S => 0,
+            Self::P => 1,
+            Self::Unpolarized => 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Film {
+    /// Incident medium, film, exit medium. Nondispersive virtual indices.
+    pub indices: [f64; 3],
+    pub thickness_nm: f64,
+}
+impl Default for Film {
+    fn default() -> Self {
+        Self { indices: [1., 2.2, 1.5], thickness_nm: 160. }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Input {
+    pub film: Film,
+    /// Two angles from the same film's normal, independent of polarization.
+    pub incidence: [f64; 2],
+}
+impl Default for Input {
+    fn default() -> Self {
+        Self { film: Film::default(), incidence: [0., 50.] }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Power {
+    pub reflected: f64,
+    pub transmitted: f64,
+}
+impl Power {
+    fn average(self, b: Self) -> Self {
+        Self { reflected: (self.reflected + b.reflected) * 0.5, transmitted: (self.transmitted + b.transmitted) * 0.5 }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxisSpectrum {
+    reflected: Spectrum,
+    transmitted: Spectrum,
+    phase_average: Power,
+}
+impl AxisSpectrum {
+    pub fn reflected(&self) -> &Spectrum {
+        &self.reflected
+    }
+    pub fn transmitted(&self) -> &Spectrum {
+        &self.transmitted
+    }
+    /// Uniform optical-phase comparator at the same interface angles.
+    /// Independent of thickness; not a scattering or actual rough-film model.
+    pub fn phase_average(&self) -> Power {
+        self.phase_average
+    }
+    fn average(a: &Self, b: &Self) -> Self {
+        Self {
+            reflected: std::array::from_fn(|i| (a.reflected[i] + b.reflected[i]) * 0.5),
+            transmitted: std::array::from_fn(|i| (a.transmitted[i] + b.transmitted[i]) * 0.5),
+            phase_average: a.phase_average.average(b.phase_average),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilmSpectrum {
+    axes: [AxisSpectrum; 3],
+    pub incidence: f64,
+    /// Both refracted directions in degrees, for the admitted smooth geometry.
+    pub refraction: [f64; 2],
+}
+impl FilmSpectrum {
+    pub fn axis(&self, axis: Axis) -> &AxisSpectrum {
+        &self.axes[axis.index()]
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Comparison {
+    pub a: FilmSpectrum,
+    pub b: FilmSpectrum,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Preview {
+    pub reflected: DisplayReference,
+    pub transmitted: DisplayReference,
+    pub phase_reflected: DisplayReference,
+    pub phase_transmitted: DisplayReference,
+}
+#[derive(Clone, Copy)]
+struct Interface {
+    amplitude: f64,
+    forward_flux: f64,
+}
+impl Interface {
+    fn between(a: f64, b: f64) -> Self {
+        let sum = a + b;
+        Self { amplitude: (a - b) / sum, forward_flux: 4. * a * b / sum.powi(2) }
+    }
+    fn direct(self) -> Power {
+        let reflected = self.amplitude.powi(2);
+        Power { reflected, transmitted: 1. - reflected }
+    }
+}
+
+fn bounded(v: f64, low: f64, high: f64) -> bool {
+    v.is_finite() && (low..=high).contains(&v)
+}
+fn normalized(reflected_n: f64, transmitted_n: f64, denominator: f64) -> Result<Power, Error> {
+    // Two independently evaluated nonnegative numerators must agree
+    // with the analytical amplitude-denominator square. Normalize their
+    // positive sum rather than clipping a rounded reflectance residual.
+    let sum = reflected_n + transmitted_n;
+    if !(reflected_n.is_finite()
+        && transmitted_n.is_finite()
+        && reflected_n >= 0.
+        && transmitted_n >= 0.
+        && sum.is_finite()
+        && sum > 0.
+        && denominator.is_finite()
+        && denominator > 0.)
+        || (sum - denominator).abs() > EPS * denominator
+    {
+        return Err(Error::Numerical);
+    }
+    let p = Power { reflected: reflected_n / sum, transmitted: transmitted_n / sum };
+    if !bounded(p.reflected, 0., 1.)
+        || !bounded(p.transmitted, 0., 1.)
+        || (p.reflected + p.transmitted - 1.).abs() > EPS
+    {
+        return Err(Error::Numerical);
+    }
+    Ok(p)
+}
+fn phase_average(front: Interface, back: Interface) -> Result<Power, Error> {
+    if front.amplitude == 0. {
+        return Ok(back.direct());
+    }
+    if back.amplitude == 0. {
+        return Ok(front.direct());
+    }
+    let ra = front.amplitude.powi(2);
+    let rb = back.amplitude.powi(2);
+    let m = (front.amplitude * back.amplitude).abs();
+    normalized(
+        ra * back.forward_flux + rb * front.forward_flux,
+        front.forward_flux * back.forward_flux,
+        (1. - m) * (1. + m),
+    )
+}
+fn coherent(front: Interface, back: Interface, phase: f64) -> Result<Power, Error> {
+    if front.amplitude == 0. {
+        return Ok(back.direct());
+    }
+    if back.amplitude == 0. {
+        return Ok(front.direct());
+    }
+    // phase is the one-way optical phase. Resolve the coherent
+    // amplitude modulus in squared sum/difference form to retain the
+    // small residual close to destructive cancellation.
+    let (sin, cos) = phase.sin_cos();
+    let (sin2, cos2) = (sin.powi(2), cos.powi(2));
+    let (a, b) = (front.amplitude, back.amplitude);
+    let m = a * b;
+    normalized(
+        (a + b).powi(2) * cos2 + (a - b).powi(2) * sin2,
+        front.forward_flux * back.forward_flux,
+        (1. + m).powi(2) * cos2 + (1. - m).powi(2) * sin2,
+    )
+}
+
+fn spectrum_axis(q: [f64; 3], phase_nm: f64, zero_thickness: bool) -> Result<AxisSpectrum, Error> {
+    let [q0, q1, q2] = q;
+    let front = Interface::between(q0, q1);
+    let back = Interface::between(q1, q2);
+    let phase_average = phase_average(front, back)?;
+    let mut reflected = [0.; N];
+    let mut transmitted = [0.; N];
+    let direct = Interface::between(q0, q2).direct();
+    for (i, wavelength) in mix::wavelengths().into_iter().enumerate() {
+        let power = if zero_thickness {
+            // The absent layer is exactly the direct entrance/exit
+            // boundary, not a thickness-independent incoherent film.
+            direct
+        } else {
+            coherent(front, back, phase_nm / f64::from(wavelength))?
+        };
+        reflected[i] = power.reflected;
+        transmitted[i] = power.transmitted;
+    }
+    Ok(AxisSpectrum { reflected, transmitted, phase_average })
+}
+
+pub fn spectrum(film: Film, incidence: f64) -> Result<FilmSpectrum, Error> {
+    if !film.indices.into_iter().all(|v| bounded(v, 1., 4.)) {
+        return Err(Error::Index);
+    }
+    if !bounded(film.thickness_nm, 0., MAX_THICKNESS_NM) {
+        return Err(Error::Thickness);
+    }
+    if !bounded(incidence, 0., MAX_INCIDENCE) {
+        return Err(Error::Incidence);
+    }
+    let [n0, _, _] = film.indices;
+    let tangent = n0 * incidence.to_radians().sin();
+    let sin = film.indices.map(|n| tangent / n);
+    // Strict admission for all three propagating real directions. Do
+    // not substitute an approximate total-reflection intensity, which
+    // can be physically wrong for a thin evanescent layer.
+    if sin.into_iter().any(|v| !bounded(v, 0., 1.)) {
+        return Err(Error::Propagation);
+    }
+    let cos = sin.map(|v| ((1. - v) * (1. + v)).sqrt());
+    if cos.into_iter().any(|v| v < MIN_COSINE || !v.is_finite()) {
+        return Err(Error::Propagation);
+    }
+    let q_s = std::array::from_fn(|i| film.indices[i] * cos[i]);
+    let q_p = std::array::from_fn(|i| film.indices[i] / cos[i]);
+    let phase_nm = 2. * std::f64::consts::PI * film.indices[1] * film.thickness_nm * cos[1];
+    let s = spectrum_axis(q_s, phase_nm, film.thickness_nm == 0.)?;
+    let p = spectrum_axis(q_p, phase_nm, film.thickness_nm == 0.)?;
+    let unpolarized = AxisSpectrum::average(&s, &p);
+    Ok(FilmSpectrum {
+        axes: [s, p, unpolarized],
+        incidence,
+        refraction: [sin[1].asin().to_degrees(), sin[2].asin().to_degrees()],
+    })
+}
+
+pub fn compare(input: Input) -> Result<Comparison, Error> {
+    Ok(Comparison { a: spectrum(input.film, input.incidence[0])?, b: spectrum(input.film, input.incidence[1])? })
+}
+
+/// Optional numerical spectral-power preview, not a diffuse object
+/// reflectance prediction. Only the existing authenticated D65/1931
+/// source receipts permit sRGB conversion; no guessed RGB or observer.
+pub fn preview(s: &AxisSpectrum, light: &Illuminant, observer: &Observer) -> Result<Preview, Error> {
+    if light.receipt().official() != Some(Official::D65) || observer.verified_cie() != Some(Official::Cie1931) {
+        return Err(Error::Standard);
+    }
+    let display = |power: &Spectrum| {
+        mix::relative_response(power, light.values(), observer.values())
+            .and_then(mix::d65_display_reference)
+            .map_err(|_| Error::Display)
+    };
+    let reflected = display(s.reflected())?;
+    let transmitted = display(s.transmitted())?;
+    let phase_reflected = display(&[s.phase_average.reflected; N])?;
+    let phase_transmitted = display(&[s.phase_average.transmitted; N])?;
+    for (r, t) in [(reflected, transmitted), (phase_reflected, phase_transmitted)] {
+        if r.sampled
+            .white
+            .into_iter()
+            .zip(r.sampled.object)
+            .zip(t.sampled.object)
+            .any(|((w, a), b)| (w - a - b).abs() > EPS * 100.)
+        {
+            return Err(Error::Display);
+        }
+    }
+    Ok(Preview { reflected, transmitted, phase_reflected, phase_transmitted })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn near(a: f64, b: f64) {
+        assert!((a - b).abs() < EPS, "{a} != {b}");
+    }
+    fn all_flat(s: &AxisSpectrum, expected: f64) {
+        for (&r, &t) in s.reflected().iter().zip(s.transmitted()) {
+            near(r, expected);
+            near(t, 1. - expected);
+        }
+    }
+    #[test]
+    fn coherent_film_absent_and_matching_interface_controls() {
+        let [n0, n2] = [1.0_f64, 1.5];
+        let direct = ((n0 - n2) / (n0 + n2)).powi(2);
+        let absent = spectrum(Film { indices: [n0, 3.2, n2], thickness_nm: 0. }, 0.).unwrap();
+        let front_match = spectrum(Film { indices: [n0, n0, n2], thickness_nm: 600. }, 0.).unwrap();
+        let back_match = spectrum(Film { indices: [n0, n2, n2], thickness_nm: 300. }, 0.).unwrap();
+        let all_match = spectrum(Film { indices: [1.7; 3], thickness_nm: 239. }, 40.).unwrap();
+        for axis in Axis::ALL {
+            all_flat(absent.axis(axis), direct);
+            all_flat(front_match.axis(axis), direct);
+            all_flat(back_match.axis(axis), direct);
+            all_flat(all_match.axis(axis), 0.);
+            near(front_match.axis(axis).phase_average().reflected, direct);
+            near(back_match.axis(axis).phase_average().reflected, direct);
+            near(all_match.axis(axis).phase_average().reflected, 0.);
+        }
+        // Symmetric outer media with half-wave resonance at the 500 nm
+        // grid point, and independent quarter-wave anti-reflection.
+        let i = usize::from((500 - mix::FIRST_NM) / mix::STEP_NM);
+        let half = spectrum(Film { indices: [1., 2., 1.], thickness_nm: 125. }, 0.).unwrap();
+        near(half.axis(Axis::S).reflected()[i], 0.);
+        near(half.axis(Axis::S).transmitted()[i], 1.);
+        let quarter = spectrum(Film { indices: [1., 1.5, 2.25], thickness_nm: 500. / 6. }, 0.).unwrap();
+        near(quarter.axis(Axis::P).reflected()[i], 0.);
+        near(quarter.axis(Axis::P).transmitted()[i], 1.);
+        assert!(quarter.axis(Axis::P).phase_average().reflected > 0.05);
+    }
+
+    #[test]
+    fn coherent_film_angle_color_phase_average_and_energy() {
+        let c = compare(Input::default()).unwrap();
+        let zero = c.a.axis(Axis::Unpolarized);
+        let oblique = c.b.axis(Axis::Unpolarized);
+        assert_ne!(zero.reflected(), oblique.reflected());
+        let first = zero.reflected()[0];
+        assert!(zero.reflected().iter().any(|r| (r - first).abs() > 0.05));
+        let changed = spectrum(Film { thickness_nm: 300., ..Film::default() }, 0.).unwrap();
+        assert_ne!(zero.reflected(), changed.axis(Axis::Unpolarized).reflected());
+        assert_eq!(zero.phase_average(), changed.axis(Axis::Unpolarized).phase_average());
+        for indices in [[1., 4., 1.], [1.5, 1., 2.5], [4., 4., 4.], [1., 2.2, 1.5]] {
+            for thickness_nm in [0., 0.01, 73., 160., 600.] {
+                for angle in [0., 15., 45., 80.] {
+                    let f = match spectrum(Film { indices, thickness_nm }, angle) {
+                        Ok(v) => v,
+                        Err(Error::Propagation) => continue,
+                        Err(e) => panic!("unexpected admitted numerical failure: {e:?}"),
+                    };
+                    for i in 0..N {
+                        let s = f.axis(Axis::S);
+                        let p = f.axis(Axis::P);
+                        let u = f.axis(Axis::Unpolarized);
+                        for a in [s, p, u] {
+                            near(a.reflected()[i] + a.transmitted()[i], 1.);
+                            assert!(bounded(a.reflected()[i], 0., 1.) && bounded(a.transmitted()[i], 0., 1.));
+                            near(a.phase_average().reflected + a.phase_average().transmitted, 1.);
+                        }
+                        assert_eq!(u.reflected()[i], (s.reflected()[i] + p.reflected()[i]) * 0.5);
+                    }
+                    if f.refraction[1] <= MAX_INCIDENCE {
+                        let reversed = spectrum(
+                            Film { indices: [indices[2], indices[1], indices[0]], thickness_nm },
+                            f.refraction[1],
+                        )
+                        .unwrap();
+                        for axis in Axis::ALL {
+                            for (a, b) in f.axis(axis).reflected().iter().zip(reversed.axis(axis).reflected()) {
+                                near(*a, *b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(spectrum(Film { indices: [4., 1., 4.], thickness_nm: 10. }, 45.), Err(Error::Propagation));
+        assert_eq!(spectrum(Film { indices: [1., 2.2, 0.], ..Film::default() }, 0.), Err(Error::Index));
+        assert_eq!(spectrum(Film { thickness_nm: f64::NAN, ..Film::default() }, 0.), Err(Error::Thickness));
+        assert_eq!(spectrum(Film::default(), 90.), Err(Error::Incidence));
+    }
+    #[test]
+    fn coherent_film_real_standard_required_for_optional_preview() {
+        let mut light = String::from("wavelength_nm,relative_spd\n");
+        let mut observer = String::from("wavelength_nm,x_bar,y_bar,z_bar\n");
+        for nm in mix::wavelengths() {
+            light.push_str(&format!("{nm},1\n"));
+            observer.push_str(&format!("{nm},0.9,1,0.7\n"));
+        }
+        // Numerical files can be admitted for arbitrary spectral
+        // arithmetic but never masquerade as authenticated CIE inputs.
+        let light = Illuminant::from_csv("D65 misleading name", light.as_bytes()).unwrap();
+        let observer = Observer::from_csv("1931 misleading name", observer.as_bytes()).unwrap();
+        let f = spectrum(Film::default(), 0.).unwrap();
+        assert_eq!(preview(f.axis(Axis::S), &light, &observer), Err(Error::Standard));
+    }
+    #[test]
+    #[ignore = "requires original local public CIE files (documented env paths)"]
+    fn coherent_film_actual_cie_power_previews_and_complements() {
+        let paths = ["PROCRAFT_PIGMENT_D65_CSV", "PROCRAFT_PIGMENT_CMF_CSV"].map(|v| std::env::var_os(v).unwrap());
+        let [light_bytes, observer_bytes] = paths.map(|v| std::fs::read(v).unwrap());
+        let light = Illuminant::from_csv("Original D65", &light_bytes).unwrap();
+        let observer = Observer::from_csv("Original 1931", &observer_bytes).unwrap();
+        let c = compare(Input::default()).unwrap();
+        let a = preview(c.a.axis(Axis::Unpolarized), &light, &observer).unwrap();
+        let b = preview(c.b.axis(Axis::Unpolarized), &light, &observer).unwrap();
+        assert_eq!((a.reflected.rgb, b.reflected.rgb), (0x427f8f, 0x377393));
+        assert_eq!((a.transmitted.rgb, b.transmitted.rgb), (0xf9e6dd, 0xfbebdb));
+        assert!((a.reflected.sampled.object[1] - 18.32094361816742).abs() < 2e-10);
+        assert!((b.reflected.sampled.object[1] - 15.15000825417326).abs() < 2e-10);
+        for d in [a, b] {
+            near(d.reflected.sampled.object[1] + d.transmitted.sampled.object[1], 100.);
+            near(d.phase_reflected.sampled.object[1] + d.phase_transmitted.sampled.object[1], 100.);
+        }
+    }
+}
