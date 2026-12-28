@@ -308,8 +308,7 @@ impl Colours {
                         pos2(at.x + 6.0, at.y + 48.0),
                         vec2(WIDTH - 12.0, super::munsell_picker::COMPACT_BODY),
                     );
-                    let current = super::to_hex(self.rgb());
-                    if let Some(rgb) = self.munsell.show(ui, area, current, self.palettes.as_ref()) {
+                    if let Some(rgb) = self.show_munsell_owned(ui, area) {
                         take_rgb(&mut self.hsv, rgb);
                     }
                 }
@@ -317,7 +316,7 @@ impl Colours {
             let tabs = Rect::from_min_size(pos2(at.x, rect.bottom() - TABS), vec2(WIDTH, TABS));
             if let Some(mode) = tabs_row(ui, look, tabs, self.mode) {
                 if mode != self.mode {
-                    self.munsell.reset();
+                    self.reset_munsell_panel();
                 }
                 self.mode = mode;
                 self.hex = None;
@@ -346,7 +345,7 @@ impl Colours {
             self.floating = None;
             self.floating_grab = None;
             self.hex = None;
-            self.munsell.reset();
+            self.reset_munsell_panel();
             self.harmony_menu.close();
             if let Some(layout) = &self.layout {
                 layout.close(LayoutPiece::Colours);

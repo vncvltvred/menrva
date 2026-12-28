@@ -264,6 +264,8 @@ pub struct Colours {
     pub palettes: Arc<Palettes>,
     pickers: Pickers,
     munsell: munsell_picker::MunsellPicker,
+    /// The inactive brush/mask owner follows the other HSV, never the same RGB.
+    other_munsell: munsell_picker::MunsellPicker,
     /// The mode shown.
     pub mode: Mode,
     pub harmony: HarmonyKind,
@@ -357,6 +359,7 @@ impl Default for Colours {
             palettes: Palettes::open(crate::files::app_dir().join("palettes.json").to_string_lossy().into_owned()),
             pickers: Pickers::default(),
             munsell: munsell_picker::MunsellPicker::default(),
+            other_munsell: munsell_picker::MunsellPicker::default(),
             steps: false,
             before_shown: false,
             before: None,
@@ -622,6 +625,34 @@ impl Colours {
     pub(crate) fn swap_munsell(&mut self, other: &mut munsell_picker::MunsellPicker) {
         std::mem::swap(&mut self.munsell, other);
     }
+    /// A staged atlas is not a persistent second color. Leaving the
+    /// ordinary picker clears both brush/mask owners. The separately
+    /// swapped Layers background owner clears only its own state.
+    fn reset_munsell_panel(&mut self) {
+        self.munsell.reset();
+        if !self.background {
+            self.other_munsell.reset();
+        }
+    }
+
+    /// The real docked and floating atlas use separate widget IDs for
+    /// brush, mask and Layers background, as well as separate staged
+    /// state. Equal RGB must not transfer keyboard focus, scroll or
+    /// other native widget memory to the different color owner.
+    fn show_munsell_owned(&mut self, ui: &mut Ui, area: Rect) -> Option<u32> {
+        let owner = if self.background {
+            2u8
+        } else if self.on_mask {
+            1u8
+        } else {
+            0u8
+        };
+        let current = to_hex(self.rgb());
+        let clip = ui.clip_rect();
+        let mut owned = ui.new_child(UiBuilder::new().id_salt(("munsell owner", owner)).max_rect(area)); // i18n: literal — stable widget identity.
+        owned.set_clip_rect(clip);
+        self.munsell.show(&mut owned, area, current, self.palettes.as_ref())
+    }
     pub(crate) fn swap_reference_lab(&mut self, other: &mut reference_lab::ReferenceLab) {
         std::mem::swap(&mut self.pickers.reference_lab, other);
     }
@@ -639,7 +670,7 @@ impl Colours {
         // The atlas is a staged candidate, never a persistent second color.
         // While the Layers background picker is active it owns this panel too.
         if !shown && !self.background {
-            self.munsell.reset();
+            self.reset_munsell_panel();
         }
         // the colour as it opened, while it is open
         self.before = if shown { self.before.or(Some(to_hex(self.rgb()))) } else { None };
@@ -662,6 +693,7 @@ impl Colours {
         }
         self.on_mask = on_mask;
         std::mem::swap(&mut self.hsv, &mut self.other);
+        std::mem::swap(&mut self.munsell, &mut self.other_munsell);
         self.send(session);
     }
 
@@ -886,8 +918,7 @@ impl Colours {
                         pos2(body.left() + 8.0, top + 2.0),
                         vec2(body.width() - 16.0, picker_height - 4.0),
                     );
-                    let current = to_hex(self.rgb());
-                    if let Some(rgb) = self.munsell.show(ui, area, current, self.palettes.as_ref()) {
+                    if let Some(rgb) = self.show_munsell_owned(ui, area) {
                         self.set_rgb(session, rgb);
                     }
                 }
@@ -965,7 +996,7 @@ impl Colours {
             let tabs = Rect::from_min_max(pos2(body.left(), body.bottom() - 70.0), body.max);
             if let Some(mode) = mode_tabs(ui, look, tabs, self.mode) {
                 if mode != self.mode {
-                    self.munsell.reset();
+                    self.reset_munsell_panel();
                 }
                 self.mode = mode;
                 self.hex = None;

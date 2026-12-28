@@ -134,6 +134,8 @@ pub(crate) struct MunsellPicker {
     visible: Vec<(usize, Rect)>,
     #[cfg(test)]
     use_rect: Option<Rect>,
+    #[cfg(test)]
+    grid_scope: Option<Id>,
 }
 
 impl MunsellPicker {
@@ -270,6 +272,10 @@ impl MunsellPicker {
         }
         let base = ui.scope_id().with("munsell atlas");
         let grid_id = base.with("chip");
+        #[cfg(test)]
+        {
+            self.grid_scope = Some(grid_id);
+        }
         let apply = self.keyboard(ui, grid_id);
         let family_width = rect.width() / 10.0;
         for (f, label) in FAMILIES.into_iter().enumerate() {
@@ -729,6 +735,234 @@ mod tests {
         colours.munsell.sync(brush_rgb);
         assert_eq!(colours.munsell.candidate, brush_index);
         assert!(!colours.munsell.study.open);
+    }
+
+    #[test]
+    fn munsell_native_mask_and_brush_owner_equal_rgb_distinct_staged_state_and_focus() {
+        let (ctx, mut look, mut drop) =
+            (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
+        crate::look::install_fonts(&ctx);
+        let session = CanvasSession::new(64, 64);
+        let mut colours = Colours::default();
+        colours.mode = Mode::Munsell;
+        let neutral = menrva_core::munsell::lookup_notation("N 5/").unwrap();
+        let shared = chips()[neutral].rgb;
+        let layer = session.layers().iter().find(|l| l.current && l.kind == menrva_core::LayerType::Paint).unwrap().id;
+        let follow = |c: &mut Colours| {
+            c.follow_mask(
+                &session,
+                session.layers().iter().any(|l| l.current && l.kind == menrva_core::LayerType::Mask),
+            );
+        };
+        // Use real layer/mask custody and give both paint roles the exact
+        // same committed RGB. A cache keyed only by RGB cannot distinguish.
+        colours.set_rgb(&session, shared);
+        let mask = session.add_mask(layer).unwrap();
+        assert!(session.layers().iter().any(|l| l.current && l.id == mask && l.kind == menrva_core::LayerType::Mask));
+        follow(&mut colours);
+        colours.set_rgb(&session, shared);
+        assert!(session.select_layer(layer));
+        follow(&mut colours);
+        let (brush_hsv, mask_hsv) = colours.brush_and_mask();
+        // Achromatic HSV can retain a different remembered hue while
+        // its actual displayed RGB is exactly identical.
+        assert_eq!(to_hex(crate::colours::hsv_to_rgb(brush_hsv)), shared);
+        assert_eq!(to_hex(crate::colours::hsv_to_rgb(mask_hsv)), shared);
+        assert_eq!(to_hex(colours.rgb()), shared);
+        session.set_brush_opacity(0.37);
+        let opacity = session.info().opacity;
+        let secondary = colours.secondary;
+        let palette = colours.palettes.list();
+        let history_before = colours.history.colours();
+        colours.panel_shown(true);
+        let button = Rect::from_min_size(pos2(1000., 10.), vec2(40., 40.));
+        let mut history = true;
+        let mut step = 0;
+        let mut run = |c: &mut Colours, events: Vec<Event>| -> Rect {
+            let mut shown = Rect::NOTHING;
+            step += 1;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 850.))),
+                time: Some(f64::from(step) / 60.),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                shown = c.show(ui.ctx(), &mut look, &session, &mut drop, button, &mut history, &mut Vec::new());
+            });
+            output.textures_delta.clear();
+            crate::panel::body(shown)
+        };
+        let _ = run(&mut colours, vec![]);
+        let _ = run(&mut colours, vec![]);
+        assert_eq!(colours.munsell.current, Some(shared));
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        let brush_scope = colours.munsell.grid_scope.unwrap();
+        let (brush_stage, brush_cell) = colours
+            .munsell
+            .visible
+            .iter()
+            .copied()
+            .find(|(i, r)| *i != neutral && chips()[*i].in_gamut && chips()[*i].rgb != shared && r.is_positive())
+            .expect("actual visible alternate brush atlas chip");
+        run(&mut colours, pointer(brush_cell.center(), true));
+        run(&mut colours, pointer(brush_cell.center(), false));
+        assert_eq!(colours.munsell.candidate, Some(brush_stage));
+        assert!(ctx.memory(|m| m.has_focus(brush_scope.with(brush_stage))));
+        assert_eq!(to_hex(colours.rgb()), shared);
+        assert_eq!(session.color(), colours.rgb().to_vec());
+        // Entering the mask role with the SAME color used to keep this
+        // brush candidate and focused widget (sync(shared) was a no-op).
+        assert!(session.select_layer(mask));
+        follow(&mut colours);
+        colours.panel_shown(true);
+        let _ = run(&mut colours, vec![]);
+        assert_eq!(colours.munsell.current, Some(shared));
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        assert_eq!(colours.other_munsell.candidate, Some(brush_stage));
+        assert!(!colours.munsell.study.open);
+        let mask_scope = colours.munsell.grid_scope.unwrap();
+        assert_ne!(mask_scope, brush_scope);
+        assert!(!ctx.memory(|m| m.has_focus(mask_scope.with(brush_stage))));
+        let enter = Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = run(&mut colours, vec![enter]);
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        assert_eq!(to_hex(colours.rgb()), shared, "brush's old focus cannot commit on mask");
+        assert_eq!(session.color(), colours.rgb().to_vec());
+
+        // Stage a separate mask reference by actual swatch and enter its
+        // Study. No commit, no change in brush's stored source identity.
+        let (mask_stage, mask_cell) = colours
+            .munsell
+            .visible
+            .iter()
+            .copied()
+            .find(|(i, r)| {
+                *i != neutral
+                    && *i != brush_stage
+                    && chips()[*i].in_gamut
+                    && chips()[*i].rgb != shared
+                    && r.is_positive()
+            })
+            .expect("actual visible alternate mask atlas chip");
+        run(&mut colours, pointer(mask_cell.center(), true));
+        let body = run(&mut colours, pointer(mask_cell.center(), false));
+        assert_eq!(colours.munsell.candidate, Some(mask_stage));
+        let study_at = pos2(body.right() - 8. - 28., body.top() + crate::colours::HEADER_HEIGHT + 2. + 67.5);
+        run(&mut colours, pointer(study_at, true));
+        run(&mut colours, pointer(study_at, false));
+        run(&mut colours, vec![]);
+        assert!(colours.munsell.study.open);
+        assert_eq!(to_hex(colours.rgb()), shared);
+        assert!(session.select_layer(layer));
+        follow(&mut colours);
+        colours.panel_shown(true);
+        run(&mut colours, vec![]);
+        assert_eq!(colours.munsell.candidate, Some(brush_stage));
+        assert!(!colours.munsell.study.open);
+        assert_eq!(colours.munsell.grid_scope, Some(brush_scope));
+        assert_eq!(colours.other_munsell.candidate, Some(mask_stage));
+        assert!(colours.other_munsell.study.open);
+        assert!(session.select_layer(mask));
+        follow(&mut colours);
+        colours.panel_shown(true);
+        run(&mut colours, vec![]);
+        assert_eq!(colours.munsell.candidate, Some(mask_stage));
+        assert!(colours.munsell.study.open);
+        let use_at = colours.munsell.use_rect.unwrap().center();
+        run(&mut colours, pointer(use_at, true));
+        run(&mut colours, pointer(use_at, false));
+        let mask_selected = chips()[mask_stage].rgb;
+        assert_eq!(to_hex(colours.rgb()), mask_selected);
+        assert_eq!(session.color(), colours.rgb().to_vec());
+        assert_eq!(colours.munsell.candidate, Some(mask_stage));
+        assert_eq!(colours.brush_and_mask().0, brush_hsv);
+        assert_eq!(session.info().opacity, opacity);
+        assert_eq!(colours.secondary, secondary);
+        assert_eq!(colours.history.colours(), history_before);
+        assert_eq!(colours.palettes.list(), palette);
+        assert!(session.select_layer(layer));
+        follow(&mut colours);
+        colours.panel_shown(true);
+        run(&mut colours, vec![]);
+        assert_eq!(to_hex(colours.rgb()), shared);
+        assert_eq!(session.color(), colours.rgb().to_vec());
+        assert_eq!(colours.munsell.candidate, Some(brush_stage));
+        assert_eq!(colours.other_munsell.candidate, Some(mask_stage));
+
+        // Existing Layers background owner uses the same visible panel
+        // while separately swapping its stage. Exercise its same-code
+        // case too, without touching either brush or mask stage.
+        let mut background = MunsellPicker::default();
+        colours.background = true;
+        colours.swap_munsell(&mut background);
+        run(&mut colours, vec![]);
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        let background_scope = colours.munsell.grid_scope.unwrap();
+        assert_ne!(background_scope, brush_scope);
+        assert_ne!(background_scope, mask_scope);
+        let (background_stage, cell) = colours
+            .munsell
+            .visible
+            .iter()
+            .copied()
+            .find(|(i, r)| {
+                *i != neutral && *i != brush_stage && *i != mask_stage && chips()[*i].in_gamut && r.is_positive()
+            })
+            .expect("actual visible alternate background chip");
+        run(&mut colours, pointer(cell.center(), true));
+        run(&mut colours, pointer(cell.center(), false));
+        assert_eq!(colours.munsell.candidate, Some(background_stage));
+        colours.swap_munsell(&mut background);
+        colours.background = false;
+        assert_eq!(colours.munsell.candidate, Some(brush_stage));
+        assert_eq!(colours.other_munsell.candidate, Some(mask_stage));
+        assert_eq!(background.candidate, Some(background_stage));
+        assert_eq!(session.color(), colours.rgb().to_vec());
+        // Existing panel closure discards transient stages on BOTH
+        // ordinary roles, not the separately owned Layers popover.
+        colours.panel_shown(false);
+        assert!(colours.munsell.candidate.is_none() && colours.other_munsell.candidate.is_none());
+        assert_eq!(background.candidate, Some(background_stage));
+        std::mem::drop(run);
+
+        // Actual floating panel also draws through owner-scoped widget
+        // IDs; closing/reopening did not resurrect the old stages.
+        colours.floating = Some(pos2(250., 150.));
+        colours.panel_shown(false);
+        let mut floating = |c: &mut Colours| {
+            step += 1;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 850.))),
+                    time: Some(f64::from(step) / 60.),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = c.show_floating(ui.ctx(), &mut look, &session, &mut Vec::new());
+                },
+            )
+        };
+        let _ = floating(&mut colours);
+        let _ = floating(&mut colours);
+        assert_eq!(colours.munsell.candidate, Some(neutral));
+        let floating_brush = colours.munsell.grid_scope.unwrap();
+        assert!(session.select_layer(mask));
+        follow(&mut colours);
+        let _ = floating(&mut colours);
+        assert_eq!(colours.munsell.current, Some(mask_selected));
+        assert_eq!(colours.munsell.candidate, nearest(mask_selected).map(|(i, _)| i));
+        assert_ne!(colours.munsell.grid_scope, Some(floating_brush));
+        assert!(!colours.munsell.study.open);
+        assert_eq!(session.info().opacity, opacity);
+        assert_eq!(colours.palettes.list(), palette);
+        eprintln!("NATIVE MUNSELL MASK BRUSH BACKGROUND OWNER STAGES, REAL DOCKED AND FLOATING FOCUS CUSTODY EXECUTED");
     }
 
     #[test]
