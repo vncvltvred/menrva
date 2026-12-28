@@ -173,8 +173,12 @@ fn keep_checked(dir: &Path, why: Why, check: impl FnOnce(&Path) -> io::Result<()
         return Ok(false);
     }
     let making = dir.join(MAKING);
-    let _ = fs::remove_dir_all(&making);
-    fs::create_dir_all(&making)?;
+    // An incomplete prior keep may hold the only old or new version.
+    // Refuse before making any new copy; never clean an existing stage
+    // to manufacture permission for this keep.
+    require_absent_stage(&dir.join(REPLACED))?;
+    fs::create_dir(&making)?;
+    let owner = crate::gallery::PreviousVersionArea::capture(&making, false)?;
     let made = (|| {
         mirror(dir, &making, true)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -182,10 +186,12 @@ fn keep_checked(dir: &Path, why: Why, check: impl FnOnce(&Path) -> io::Result<()
         check(&making)
     })();
     if let Err(e) = made {
-        let _ = fs::remove_dir_all(&making);
+        if let Err(cleanup) = owner.discard(&making) {
+            log::warn!("leaving uncertain incomplete previous-version stage: {cleanup}");
+        }
         return Err(e);
     }
-    put_in_place(&making, &dir.join(FOLDER))?;
+    put_in_place(&making, owner, &dir.join(FOLDER))?;
     Ok(true)
 }
 
@@ -440,23 +446,66 @@ fn list_files(dir: &Path, at: &Path, files: &mut Vec<PathBuf>) -> io::Result<()>
     Ok(())
 }
 
-/// The version made in `made` put in `place`, the one there before let go once it is.
-fn put_in_place(made: &Path, place: &Path) -> io::Result<()> {
-    let replaced = place.with_file_name(REPLACED);
-    let _ = fs::remove_dir_all(&replaced);
-    let had = place.exists();
-    if had {
-        fs::rename(place, &replaced)?;
+fn require_absent_stage(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "unresolved previous-version keeper stage")), // i18n: literal — internal recovery diagnostic
     }
-    if let Err(e) = fs::rename(made, place) {
-        // the last version put back as it was
-        if had {
-            let _ = fs::rename(&replaced, place);
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum AfterRetire {
+    Interrupt,
+    OccupyDestination,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    // Separate from cut_short::step: Restore has its own interruption
+    // ordinal immediately after a complete keep (see restore).
+    static KEEP_AFTER_RETIRE: std::cell::Cell<Option<AfterRetire>> = const { std::cell::Cell::new(None) };
+}
+
+/// The exact newly made version goes into the absent final name. Only a
+/// complete successful publication authorizes retiring its old version.
+fn put_in_place(made: &Path, owner: crate::gallery::PreviousVersionArea, place: &Path) -> io::Result<()> {
+    let replaced = place.with_file_name(REPLACED);
+    require_absent_stage(&replaced)?;
+    let retired = match fs::symlink_metadata(place) {
+        Ok(_) => Some(crate::gallery::PreviousVersionArea::capture(place, true)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(retired) = &retired {
+        retired.move_exclusive(place, &replaced)?;
+        #[cfg(test)]
+        match KEEP_AFTER_RETIRE.with(|action| action.take()) {
+            Some(AfterRetire::Interrupt) => std::panic::resume_unwind(Box::new(crate::project::cut_short::Ended)),
+            Some(AfterRetire::OccupyDestination) => {
+                fs::create_dir(place)?;
+                fs::write(place.join("foreign"), b"foreign publication destination")?; // i18n: literal — native fixture
+            }
+            None => {}
         }
-        let _ = fs::remove_dir_all(made);
+    }
+    if let Err(e) = owner.move_exclusive(made, place) {
+        // A rollback is only an exclusive move of our actual old version.
+        // If either publication or rollback refused, preserve both stages
+        // for explicit reconciliation; no unconditional subtree cleanup.
+        if let Some(retired) = &retired
+            && let Err(rollback) = retired.move_exclusive(&replaced, place)
+        {
+            log::warn!("leaving displaced previous-version stage after rollback refusal: {rollback}");
+        }
         return Err(e);
     }
-    let _ = fs::remove_dir_all(&replaced);
+    if let Some(retired) = retired
+        && let Err(e) = retired.discard(&replaced)
+    {
+        log::warn!("leaving unverified retired previous-version stage: {e}");
+    }
     Ok(())
 }
 
@@ -501,6 +550,133 @@ mod tests {
 
     fn read(dir: &Path, name: &str) -> Option<String> {
         fs::read_to_string(dir.join(name)).ok()
+    }
+
+    #[test]
+    fn interrupted_previous_keep_retains_both_stages_on_retry_and_allows_explicit_recovery() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let root = folder("interrupted-keeper-gallery");
+        let gallery = crate::gallery::ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = PathBuf::from(gallery.new_folder(None));
+        let text = || dir.to_string_lossy().into_owned();
+        let marker = dir.join(DOCUMENT);
+        let previous = dir.join(FOLDER);
+        let making = dir.join(MAKING);
+        let replaced = dir.join(REPLACED);
+
+        let a = crate::CanvasSession::new(16, 16);
+        assert!(a.set_name("Earlier A".to_owned())); // i18n: literal — native fixture title
+        a.save(text()).unwrap();
+        drop(a);
+        let a_document = fs::read(&marker).unwrap();
+        let b = crate::CanvasSession::open(text()).unwrap();
+        assert!(b.set_name("Saved B".to_owned())); // i18n: literal — native fixture title
+        b.save(text()).unwrap();
+        drop(b);
+        let b_document = fs::read(&marker).unwrap();
+        let a_note = fs::read(previous.join(NOTE)).unwrap();
+        assert_eq!(fs::read(previous.join(DOCUMENT)).unwrap(), a_document);
+        assert_ne!(a_document, b_document);
+
+        // The actual next artwork save is interrupted in keep, just
+        // after moving old A out of previous and before publishing B.
+        let c = crate::CanvasSession::open(text()).unwrap();
+        assert!(c.set_name("Pending C".to_owned())); // i18n: literal — native fixture title
+        KEEP_AFTER_RETIRE.with(|action| action.set(Some(AfterRetire::Interrupt)));
+        let interrupted = catch_unwind(AssertUnwindSafe(|| c.save(text())));
+        KEEP_AFTER_RETIRE.with(|action| action.set(None));
+        assert!(interrupted.err().is_some_and(|e| e.is::<crate::project::cut_short::Ended>()));
+        drop(c);
+        assert!(!previous.exists());
+        assert_eq!(fs::read(replaced.join(DOCUMENT)).unwrap(), a_document);
+        assert_eq!(fs::read(replaced.join(NOTE)).unwrap(), a_note);
+        assert_eq!(fs::read(making.join(DOCUMENT)).unwrap(), b_document);
+        assert_eq!(fs::read(&marker).unwrap(), b_document);
+        let b_note = fs::read(making.join(NOTE)).unwrap();
+
+        // Restart Gallery and try the same legitimate artwork save again.
+        // Previous keeping refuses the two ambiguous stages, but the
+        // existing policy still saves the current artwork (R147 retains
+        // shared history until explicit recovery).
+        drop(gallery);
+        let restarted = crate::gallery::ArtworkStore::open(root.to_string_lossy().into_owned());
+        assert!(keep(&dir, Why::Opened).is_err());
+        let c = crate::CanvasSession::open(text()).unwrap();
+        assert!(c.set_name("Saved C".to_owned())); // i18n: literal — native fixture title
+        c.save(text()).unwrap();
+        drop(c);
+        let c_document = fs::read(&marker).unwrap();
+        assert_ne!(b_document, c_document);
+        assert!(!previous.exists());
+        assert_eq!(fs::read(replaced.join(DOCUMENT)).unwrap(), a_document);
+        assert_eq!(fs::read(replaced.join(NOTE)).unwrap(), a_note);
+        assert_eq!(fs::read(making.join(DOCUMENT)).unwrap(), b_document);
+        assert_eq!(fs::read(making.join(NOTE)).unwrap(), b_note);
+
+        // Synthetic explicit recovery: preserve the separate B candidate,
+        // then re-admit exact A to previous. Ordinary restore and its undo
+        // again work without automatic overwrite or removal of either stage.
+        let retained = dir.join("previous.retained-test");
+        fs::rename(&making, &retained).unwrap();
+        fs::rename(&replaced, &previous).unwrap();
+        assert!(restarted.restore_previous_version(text()));
+        assert_eq!(fs::read(&marker).unwrap(), a_document);
+        assert!(restarted.restore_previous_version(text()));
+        assert_eq!(fs::read(&marker).unwrap(), c_document);
+        assert_eq!(fs::read(retained.join(DOCUMENT)).unwrap(), b_document);
+        assert_eq!(fs::read(retained.join(NOTE)).unwrap(), b_note);
+        drop(restarted);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn previous_keeper_refuses_each_preexisting_stage_before_writing() {
+        let dir = folder("keeper-preexisting-stage");
+        write(&dir, DOCUMENT, "old document"); // i18n: literal — native fixture
+        assert!(keep(&dir, Why::Opened).unwrap());
+        let previous = dir.join(FOLDER);
+        let marker = fs::read(previous.join(DOCUMENT)).unwrap();
+        let note = fs::read(previous.join(NOTE)).unwrap();
+        write(&dir, DOCUMENT, "new document"); // i18n: literal — native fixture
+        for stage in [MAKING, REPLACED] {
+            let path = dir.join(stage);
+            fs::create_dir(&path).unwrap();
+            let evidence = path.join("unrelated");
+            fs::write(&evidence, b"preexisting recovery evidence").unwrap(); // i18n: literal — native fixture
+            assert_eq!(keep(&dir, Why::Opened).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&evidence).unwrap(), b"preexisting recovery evidence");
+            assert_eq!(fs::read(previous.join(DOCUMENT)).unwrap(), marker);
+            assert_eq!(fs::read(previous.join(NOTE)).unwrap(), note);
+            fs::remove_dir_all(path).unwrap();
+        }
+        assert!(keep(&dir, Why::Opened).unwrap());
+        assert_eq!(read(&previous, DOCUMENT).as_deref(), Some("new document")); // i18n: literal — native fixture
+        assert!(!dir.join(MAKING).exists() && !dir.join(REPLACED).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn previous_keeper_late_destination_collision_preserves_exact_old_and_new_candidates() {
+        let dir = folder("keeper-late-collision");
+        write(&dir, DOCUMENT, "old document"); // i18n: literal — native fixture
+        assert!(keep(&dir, Why::Opened).unwrap());
+        let previous = dir.join(FOLDER);
+        let old = fs::read(previous.join(DOCUMENT)).unwrap();
+        let old_note = fs::read(previous.join(NOTE)).unwrap();
+        write(&dir, DOCUMENT, "new document"); // i18n: literal — native fixture
+        let new = fs::read(dir.join(DOCUMENT)).unwrap();
+        KEEP_AFTER_RETIRE.with(|action| action.set(Some(AfterRetire::OccupyDestination)));
+        assert!(keep(&dir, Why::Opened).is_err());
+        assert_eq!(fs::read(previous.join("foreign")).unwrap(), b"foreign publication destination");
+        assert_eq!(fs::read(dir.join(REPLACED).join(DOCUMENT)).unwrap(), old);
+        assert_eq!(fs::read(dir.join(REPLACED).join(NOTE)).unwrap(), old_note);
+        assert_eq!(fs::read(dir.join(MAKING).join(DOCUMENT)).unwrap(), new);
+        assert_eq!(fs::read(dir.join(DOCUMENT)).unwrap(), new);
+        assert!(keep(&dir, Why::Opened).is_err());
+        assert_eq!(fs::read(previous.join("foreign")).unwrap(), b"foreign publication destination");
+        assert_eq!(fs::read(dir.join(REPLACED).join(DOCUMENT)).unwrap(), old);
+        assert_eq!(fs::read(dir.join(MAKING).join(DOCUMENT)).unwrap(), new);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

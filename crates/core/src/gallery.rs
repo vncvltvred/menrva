@@ -3601,6 +3601,52 @@ fn exclusive_gallery_move(from: &OrderDirectory, leaf: &std::ffi::OsStr, into: &
     exclusive_gallery_rename(from, leaf, into, leaf)
 }
 
+/// Previous-version keeper uses the same real sibling-directory identity
+/// and exclusive native rename as Gallery moves. An existing old version
+/// eligible for intentional retirement also has an exact inventory so an
+/// unexpected change does not become cleanup authority.
+pub(crate) struct PreviousVersionArea {
+    directory: DuplicateDir,
+    contents: Option<DuplicateInventory>,
+}
+
+impl PreviousVersionArea {
+    pub(crate) fn capture(path: &Path, retiring: bool) -> std::io::Result<Self> {
+        let directory = DuplicateDir::capture(path)?;
+        let contents = if retiring { Some(duplicate_inventory(path, true, false)?) } else { None };
+        directory.verify()?;
+        Ok(Self { directory, contents })
+    }
+
+    pub(crate) fn move_exclusive(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let parent_path = from.parent().ok_or_else(|| duplicate_error("previous-version stage lost its parent"))?; // i18n: literal — internal recovery diagnostic
+        if to.parent() != Some(parent_path) || from == to {
+            return Err(duplicate_error("previous-version stage lost its sibling destination")); // i18n: literal — internal recovery diagnostic
+        }
+        let from_leaf = from.file_name().ok_or_else(|| duplicate_error("unnamed previous-version stage"))?; // i18n: literal — internal recovery diagnostic
+        let to_leaf = to.file_name().ok_or_else(|| duplicate_error("unnamed previous-version destination"))?; // i18n: literal — internal recovery diagnostic
+        let parent = OrderDirectory::capture(parent_path)?;
+        self.directory.verify_at(from)?;
+        exclusive_gallery_rename(&parent, from_leaf, &parent, to_leaf)?;
+        self.directory.verify_at(to)?;
+        parent.verify()
+    }
+
+    /// For an old published version, verify every admitted member before
+    /// retiring it. For our fresh incomplete writer area, retain the legacy
+    /// subtree cleanup only while its exact original directory is still named.
+    pub(crate) fn discard(self, at: &Path) -> std::io::Result<()> {
+        self.directory.verify_at(at)?;
+        if let Some(expected) = &self.contents
+            && duplicate_inventory(at, true, false)?.as_slice() != expected.as_slice()
+        {
+            return Err(duplicate_error("retired previous-version contents changed")); // i18n: literal — internal recovery diagnostic
+        }
+        self.directory.verify_at(at)?;
+        fs::remove_dir_all(at)
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
 fn exclusive_gallery_rename(
     from: &OrderDirectory,
