@@ -124,6 +124,17 @@ pub enum GalleryEntry {
     Stack { dir: String, name: String, artworks: Vec<GalleryArtwork> },
 }
 
+/// A listing's visible rows, and whether its owned inventory was complete. An absent direct
+/// stack is separate from an incomplete, inaccessible or foreign listing.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct GalleryListStatus {
+    pub entries: Vec<GalleryEntry>,
+    pub complete: bool,
+    /// No actual child directory in a verified complete, named direct stack.
+    pub empty_stack: bool,
+    pub missing_stack: bool,
+}
+
 impl GalleryEntry {
     fn dir(&self) -> &str {
         match self {
@@ -4789,6 +4800,59 @@ impl ArtworkStore {
         self.entries(&self.at(folder), self.maintain_lists).0
     }
 
+    /// The same projection and maintenance policy as list, retaining the inventory's status.
+    /// A missing stack is admitted only as an absent direct child of the retained Gallery root;
+    /// an unowned path, damaged descriptor or failed enumeration is not an empty stack.
+    pub fn list_with_status(&self, folder: Option<String>) -> GalleryListStatus {
+        let _keeping = self.maintain_lists.then(keeping);
+        let at = self.at(folder);
+        let direct = at.parent() == Some(self.root.as_path())
+            && at.strip_prefix(&self.root).ok().is_some_and(|p| {
+                use std::path::Component::Normal;
+                let mut parts = p.components();
+                matches!((parts.next(), parts.next()), (Some(Normal(_)), None))
+            })
+            && !is_deleted(&at);
+        let root = direct.then(|| DuplicateDir::capture(&self.root).ok()).flatten();
+        let stack = direct.then(|| DuplicateDir::capture(&at).ok()).flatten();
+        let (mut entries, mut complete) = self.entries(&at, self.maintain_lists);
+        let mut empty_stack = false;
+        let mut missing_stack = false;
+        if let Some(root) = root {
+            if root.verify().is_err() || stack.as_ref().is_some_and(|s| s.verify().is_err()) {
+                entries.clear();
+                complete = false;
+            }
+            if entries.is_empty() && root.verify().is_ok() {
+                // Inventory completeness is not proof that every header was readable. A
+                // malformed artwork remains a real child, not permission to close its stack.
+                if complete && self.owns_listing(&at) && listing_stack_named(&at) {
+                    if let Some(stack) = &stack {
+                        let children = listing_folders(&at);
+                        empty_stack = children.complete
+                            && children.dirs.is_empty()
+                            && stack.verify().is_ok()
+                            && root.verify().is_ok();
+                    }
+                }
+                if !complete {
+                    #[cfg(unix)]
+                    let absent = at.file_name().is_some_and(|name| {
+                        use rustix::fs::{AtFlags, statat};
+                        statat(&root._file, name, AtFlags::SYMLINK_NOFOLLOW)
+                            .is_err_and(|e| e == rustix::io::Errno::NOENT)
+                    });
+                    #[cfg(windows)]
+                    let absent = fs::symlink_metadata(&at).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                    #[cfg(not(any(unix, windows)))]
+                    let absent = false;
+                    missing_stack = absent && root.verify().is_ok();
+                }
+            }
+        }
+        GalleryListStatus { entries, complete, empty_stack, missing_stack }
+    }
+
     /// The published artwork changed last, in the gallery or a stack. Always observational,
     /// even on an opened Gallery store (the widget and the action that opens its artwork).
     pub fn most_recent(&self) -> Option<GalleryArtwork> {
@@ -6458,6 +6522,63 @@ mod tests {
             .collect();
         entries.sort();
         entries
+    }
+
+    #[test]
+    fn mobile_gallery_list_status_distinguishes_verified_empty_missing_and_incomplete_stack() {
+        let (root, store, dirs) = mixed_gallery();
+        let two = &dirs["Two"];
+        let at = Path::new(two);
+        let populated = store.list_with_status(Some(two.clone()));
+        assert!(populated.complete && !populated.empty_stack && !populated.missing_stack);
+        assert_eq!(populated.entries.len(), 1);
+        assert_eq!(populated.entries, store.list(Some(two.clone())));
+        let art = PathBuf::from(populated.entries[0].dir());
+        let saved_order = fs::read(at.join(ORDER_FILE)).unwrap();
+        // The actual owned stack still has an artwork. A failed inventory with no returned
+        // rows must never be represented as the stack having been emptied or removed.
+        listing_hook::with_missing(at, art.file_name().unwrap(), || {
+            let hidden = store.list_with_status(Some(two.clone()));
+            assert!(hidden.entries.is_empty());
+            assert!(!hidden.complete && !hidden.empty_stack && !hidden.missing_stack);
+        });
+        assert!(art.join(ARTWORK_FILE).is_file());
+        assert_eq!(fs::read(at.join(ORDER_FILE)).unwrap(), saved_order);
+
+        let saved_header = fs::read(art.join(ARTWORK_FILE)).unwrap();
+        fs::write(art.join(ARTWORK_FILE), b"damaged header").unwrap();
+        let damaged = store.list_with_status(Some(two.clone()));
+        assert!(damaged.entries.is_empty() && !damaged.empty_stack && !damaged.missing_stack);
+        fs::write(art.join(ARTWORK_FILE), saved_header).unwrap();
+
+        let empty = store.stack(vec![]);
+        let empty_status = store.list_with_status(Some(empty.clone()));
+        assert!(
+            empty_status.entries.is_empty()
+                && empty_status.complete
+                && empty_status.empty_stack
+                && !empty_status.missing_stack
+        );
+        assert!(store.delete(empty.clone()));
+        let absent = store.list_with_status(Some(empty));
+        assert!(absent.entries.is_empty() && !absent.complete && !absent.empty_stack);
+        #[cfg(any(unix, windows))]
+        assert!(absent.missing_stack);
+
+        // A real directory with an unavailable descriptor is still not a verified missing stack.
+        let one = &dirs["One"];
+        let marker = Path::new(one).join(STACK_FILE);
+        fs::remove_file(&marker).unwrap();
+        let incomplete = store.list_with_status(Some(one.clone()));
+        assert!(!incomplete.complete && !incomplete.empty_stack && !incomplete.missing_stack);
+        assert!(Path::new(one).is_dir());
+        let foreign = root.with_extension("foreign");
+        let unowned = store.list_with_status(Some(foreign.to_string_lossy().into_owned()));
+        assert!(!unowned.complete && !unowned.empty_stack && !unowned.missing_stack);
+        let nested = at.join("absent-child");
+        let unowned = store.list_with_status(Some(nested.to_string_lossy().into_owned()));
+        assert!(!unowned.complete && !unowned.empty_stack && !unowned.missing_stack);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
