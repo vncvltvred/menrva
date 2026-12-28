@@ -435,6 +435,10 @@ pub struct Gallery {
     // Retained select-time owner for a whole-stack merge. A visual refresh
     // must not replace it with newly published children.
     stack_picks: HashMap<String, menrva_core::GalleryStackPick>,
+    // Compact source evidence from the actual native listing read. A deliberate
+    // selection retains its original evidence across refresh/reorder.
+    delete_rows: DeleteRows,
+    delete_picks: DeleteRows,
     more_open: bool,
     preview: Option<(Vec<GalleryArtwork>, usize, bool, f32)>,
     /// The animation of the artwork shown in Preview, by its folder.
@@ -463,6 +467,7 @@ pub struct Gallery {
     rename_fading: Option<(GalleryArtwork, String, Instant)>,
     /// The artwork (by folder) whose actions a swipe left shows, and the one asked about deleting.
     swiped: Option<String>,
+    swipe_delete_review: Option<(String, Arc<crate::trash::DeleteObservation>)>,
     deleting: Option<String>,
     /// Exact receipt of the items the current delete confirmation named, never a later selection.
     delete_offer: Vec<crate::trash::Doomed>,
@@ -659,6 +664,31 @@ impl EarlierCopyJob {
     }
 }
 
+type DeleteRows = HashMap<String, Arc<crate::trash::DeleteObservation>>;
+
+/// Bind receipt creation to the actual native header read, rather than the
+/// cached display label. No handles are retained for unselected rows and no
+/// passive Gallery frames inspect the filesystem for destructive consent.
+fn reviewed_gallery_listing(store: &ArtworkStore, folder: Option<String>) -> (Vec<GalleryEntry>, DeleteRows) {
+    let root = std::path::PathBuf::from(store.root());
+    let mut pending = HashMap::new();
+    let mut rows = HashMap::new();
+    let entries = store.list_observed(folder, |path, stack, entry| {
+        if let Some(entry) = entry {
+            if let Some(before) = pending.remove(path)
+                && crate::trash::DeleteObservation::capture(&root, path, stack).as_ref() == Some(&before)
+            {
+                rows.insert(entry_dir(entry).to_owned(), Arc::new(before));
+            }
+        } else if let Some(before) = crate::trash::DeleteObservation::capture(&root, path, stack) {
+            pending.insert(path.to_owned(), before);
+        } else {
+            pending.remove(path);
+        }
+    });
+    (entries, rows)
+}
+
 impl Gallery {
     /// The app's gallery. Artworks kept in it that it can't show (a newer version's, or damaged)
     /// are told once, from the window's thread; they are kept as they are.
@@ -715,6 +745,8 @@ impl Gallery {
             selecting: false,
             picked: Vec::new(),
             stack_picks: HashMap::new(),
+            delete_rows: HashMap::new(),
+            delete_picks: HashMap::new(),
             more_open: false,
             preview: None,
             played: None,
@@ -731,6 +763,7 @@ impl Gallery {
             rename_since: None,
             rename_fading: None,
             swiped: None,
+            swipe_delete_review: None,
             deleting: None,
             delete_offer: Vec::new(),
             restoring: None,
@@ -811,17 +844,24 @@ impl Gallery {
 
     /// Reads what is in the gallery (or the stack open) again.
     pub fn refresh(&mut self) {
-        let mut entries = self.store.list(self.folder());
+        let mut listing = reviewed_gallery_listing(&self.store, self.folder());
         // the stack open is gone (its last artwork taken out): back to the gallery
-        if self.stack.is_some() && entries.is_empty() {
+        if self.stack.is_some() && listing.0.is_empty() {
             self.stack = None;
-            entries = self.store.list(None);
+            listing = reviewed_gallery_listing(&self.store, None);
         }
-        self.publish_entries(entries);
+        self.publish_reviewed_entries(listing.0, listing.1);
     }
 
-    /// Publish the listing and its thumbnail index together.
+    /// Synthetic native layout tests may publish a listing with no saved source.
+    /// Such a row never supplies an authorization to delete.
+    #[cfg(test)]
     fn publish_entries(&mut self, entries: Vec<GalleryEntry>) {
+        self.publish_reviewed_entries(entries, HashMap::new());
+    }
+
+    /// Publish the listing, source evidence and its thumbnail index together.
+    fn publish_reviewed_entries(&mut self, entries: Vec<GalleryEntry>, deletion_rows: DeleteRows) {
         // A pick is a directly displayed row, not a remembered hidden
         // folder. Keep surviving picks through ordinary refresh/reorder;
         // one that disappears must be deliberately picked again if it later
@@ -843,9 +883,12 @@ impl Gallery {
             };
             self.picked.retain(|dir| present.contains(dir.as_str()));
             self.stack_picks.retain(|dir, _| present.contains(dir.as_str()));
+            self.delete_picks.retain(|dir, _| present.contains(dir.as_str()));
         } else {
             self.stack_picks.clear();
+            self.delete_picks.clear();
         }
+        self.delete_rows = deletion_rows;
         self.entries = Arc::new(entries);
         self.entry_stamps = gallery_entry_stamps(&self.entries);
         // Both positive and negative receipts are rechecked lazily after a real
@@ -1242,8 +1285,12 @@ impl Gallery {
         if let Some(at) = self.picked.iter().position(|d| d == dir) {
             self.picked.remove(at);
             self.stack_picks.remove(dir);
+            self.delete_picks.remove(dir);
         } else {
             self.picked.push(dir.to_owned());
+            if let Some(review) = self.delete_rows.get(dir) {
+                self.delete_picks.insert(dir.to_owned(), Arc::clone(review));
+            }
             if let Some(receipt) = self.store.capture_stack_pick(entry) {
                 self.stack_picks.insert(dir.to_owned(), receipt);
             }
@@ -1255,7 +1302,7 @@ impl Gallery {
         // Retire it before the first picked cell, regardless of which
         // entrance started Select. Its old animation may fade visually but
         // has no interactive owner.
-        self.swiped = None;
+        self.clear_swipe();
         self.selecting = true;
         self.new_open = false;
     }
@@ -1264,6 +1311,7 @@ impl Gallery {
         self.selecting = false;
         self.picked.clear();
         self.stack_picks.clear();
+        self.delete_picks.clear();
         self.more_open = false;
     }
 
@@ -1278,7 +1326,7 @@ impl Gallery {
         // source stack, saved order and copies untouched. The user chooses
         // again after reviewing the new membership.
         self.clear_picks();
-        self.publish_entries(ArtworkStore::for_reading(self.store.root()).list(self.folder()));
+        self.refresh_stack_titles();
         self.elsewhere_alert.tell(tr("Stack selection changed"),
             tr("The selected artworks or stack contents could not be verified. Nothing was stacked. Review the Gallery and select again."), None);
     }
@@ -1323,8 +1371,12 @@ impl Gallery {
                 self.end_selecting();
             }
             SelectAction::Delete => {
-                self.delete_offer = self.capture_delete(pick.dirs);
-                self.alert.open(&pick.delete_title, &pick.delete_message, tr("Delete"), Some(&icons::TRASH));
+                if let Some(offer) = self.capture_delete(pick.dirs, |dir| self.delete_picks.get(dir).cloned()) {
+                    self.delete_offer = offer;
+                    self.alert.open(&pick.delete_title, &pick.delete_message, tr("Delete"), Some(&icons::TRASH));
+                } else {
+                    self.refused_delete_offer();
+                }
             }
             SelectAction::More => unreachable!("handled without materializing a pick"),
             // several go into one PDF, named after the stack they are in (or the one picked alone)
@@ -1643,7 +1695,9 @@ impl Gallery {
 
     fn refresh_stack_titles(&mut self) {
         // Reading current titles must not repair or recreate a stale stack.
-        self.publish_entries(ArtworkStore::for_reading(self.store.root()).list(self.folder()));
+        let reading = ArtworkStore::for_reading(self.store.root());
+        let (entries, reviews) = reviewed_gallery_listing(&reading, self.folder());
+        self.publish_reviewed_entries(entries, reviews);
     }
 
     fn refreshed_stack_rename(&mut self, stack: &menrva_core::GalleryStackRename) {
@@ -2264,7 +2318,7 @@ impl Gallery {
                             self.lifted_owner = self.store.capture_gallery_drag(entry);
                             self.lifted_gap = None;
                             self.rest = DragRest::default();
-                            self.swiped = None;
+                            self.clear_swipe();
                         } else {
                             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(HOLD_S - held));
                         }
@@ -2315,7 +2369,7 @@ impl Gallery {
                                 && self.lifted.is_none()
                                 && self.dragged.x.abs() > self.dragged.y.abs()
                             {
-                                self.swiped = (self.dragged.x < 0.0).then(|| artwork.dir.clone());
+                                self.swipe_to((self.dragged.x < 0.0).then_some(artwork.dir.as_str()));
                             }
                             // swiped open, it fades back and its actions grow in over it
                             let swiped = self.swiped.as_ref() == Some(&artwork.dir);
@@ -2327,7 +2381,7 @@ impl Gallery {
                             // selecting, a tap picks it (or lets it go); a tap puts away actions
                             // showing
                             if tapped && self.swiped.is_some() {
-                                self.swiped = None;
+                                self.clear_swipe();
                             } else if tapped && on_name && !self.selecting {
                                 if let Some(offer) = self.store.capture_artwork_rename(artwork) {
                                     let initial = artwork.display_name();
@@ -2365,7 +2419,7 @@ impl Gallery {
                                 && self.lifted.is_none()
                                 && self.dragged.x.abs() > self.dragged.y.abs()
                             {
-                                self.swiped = (self.dragged.x < 0.0).then(|| dir.clone());
+                                self.swipe_to((self.dragged.x < 0.0).then_some(dir.as_str()));
                             }
                             let swiped = self.swiped.as_ref() == Some(dir);
                             let id = ui.scope_id().with(("swipe open", dir));
@@ -2375,7 +2429,7 @@ impl Gallery {
                                 self.swipe_actions(ui, cell, &on, open, swiped && !spread_input);
                             }
                             if tapped && self.swiped.is_some() {
-                                self.swiped = None;
+                                self.clear_swipe();
                             } else if tapped
                                 && on_name
                                 && !self.selecting
@@ -2522,12 +2576,12 @@ impl Gallery {
     fn refused_gallery_drop(&mut self) {
         // A refused source or gap does not normalize either saved order.
         let reading = ArtworkStore::for_reading(self.store.root());
-        let mut entries = reading.list(self.folder());
-        if self.stack.is_some() && entries.is_empty() {
+        let mut listing = reviewed_gallery_listing(&reading, self.folder());
+        if self.stack.is_some() && listing.0.is_empty() {
             self.stack = None;
-            entries = reading.list(None);
+            listing = reviewed_gallery_listing(&reading, None);
         }
-        self.publish_entries(entries);
+        self.publish_reviewed_entries(listing.0, listing.1);
         self.elsewhere_alert.tell(
             tr("Gallery changed"),
             tr("The artwork or its drop position could not be verified. Try the drag again in the refreshed Gallery."),
@@ -2540,7 +2594,7 @@ impl Gallery {
         if let Some((dir, name)) = self.stack.take() {
             // Back changes the owning direct listing. A child's ordinary
             // swipe cannot dismiss a tap or block Finder in the parent.
-            self.swiped = None;
+            self.clear_swipe();
             let cells = std::mem::take(&mut self.drawn_cells);
             self.leaving_stack = Some(LeavingStack { dir, name, cells, since: Instant::now() });
         }
@@ -2734,7 +2788,7 @@ impl Gallery {
         let Some(offer) = self.store.previous_restore_offer(&artwork.dir) else { return };
         let Some(current) = offer.artwork(&self.store) else { return };
         let (title, message) = restore_said(&current.display_name(), offer.info(), earlier_clock());
-        self.swiped = None;
+        self.clear_swipe();
         self.restoring = Some(offer);
         self.restore_alert.ask(crate::alert::Asking {
             title,
@@ -2911,13 +2965,14 @@ impl Gallery {
         // observational completion, and never scan or navigate another one.
         let container = self.folder().unwrap_or_else(|| self.store.root());
         if std::path::Path::new(receipt.path()).parent() == Some(std::path::Path::new(&container)) {
-            let entries = menrva_core::ArtworkStore::for_reading(self.store.root()).list(self.folder());
+            let reading = ArtworkStore::for_reading(self.store.root());
+            let (entries, reviews) = reviewed_gallery_listing(&reading, self.folder());
             if !receipt.still_current(&self.store) {
                 self.earlier_copy_destination_unavailable();
                 return;
             }
             if entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork: row } if row == &artwork)) {
-                self.publish_entries(entries);
+                self.publish_reviewed_entries(entries, reviews);
             }
         }
         let title = artwork.display_name();
@@ -2954,21 +3009,22 @@ impl Gallery {
             self.earlier_copy_destination_unavailable();
             return;
         };
-        let view =
-            earlier_copy_view(menrva_core::ArtworkStore::for_reading(self.store.root()).list(None), receipt.path())
-                .filter(|v| {
-                    v.entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork: row } if row == &artwork))
-                })
-                .filter(|_| receipt.still_current(&self.store));
+        let reading = ArtworkStore::for_reading(self.store.root());
+        let (entries, reviews) = reviewed_gallery_listing(&reading, None);
+        let view = earlier_copy_view(entries, receipt.path())
+            .filter(|v| {
+                v.entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork: row } if row == &artwork))
+            })
+            .filter(|_| receipt.still_current(&self.store));
         let Some(view) = view else {
             self.earlier_copy_destination_unavailable();
             return;
         };
         self.stack = view.stack;
-        self.publish_entries(view.entries);
+        self.publish_reviewed_entries(view.entries, reviews);
         self.opening_stack = None;
         self.leaving_stack = None;
-        self.swiped = None;
+        self.clear_swipe();
         self.lifts.clear();
         self.pictures.clear();
         self.boxes.clear();
@@ -3011,6 +3067,19 @@ impl Gallery {
         }
     }
 
+    /// Swipe actions other than Delete keep their established current-row semantics.
+    /// Destructive consent may only upgrade the source reviewed when the swipe opened.
+    fn swipe_to(&mut self, dir: Option<&str>) {
+        self.swiped = dir.map(str::to_owned);
+        self.swipe_delete_review =
+            dir.and_then(|dir| self.delete_rows.get(dir).map(|r| (dir.to_owned(), Arc::clone(r))));
+    }
+
+    fn clear_swipe(&mut self) {
+        self.swiped = None;
+        self.swipe_delete_review = None;
+    }
+
     /// A swiped artwork's (or stack's) actions: Share, Duplicate and Delete as pills across the
     /// middle of its thumbnail's box, the cell faded back under them, `open` of the way in (they
     /// grow from a fifth of their size about their right end, fading in, as the cell fades back);
@@ -3048,20 +3117,30 @@ impl Gallery {
             if ui.interact(pill, ui.scope_id().with(("swiped", label)), Sense::click()).clicked() {
                 match label {
                     "Duplicate" => {
-                        self.swiped = None;
+                        self.clear_swipe();
                         self.duplicate(vec![on.dir.to_owned()]);
                     }
                     "Delete" => {
-                        self.swiped = None;
-                        self.deleting = Some(on.dir.to_owned());
-                        self.delete_offer = self.capture_delete(vec![on.dir.to_owned()]);
-                        let title = trf("Delete \u{201c}{0}\u{201d}?", &[("0", &on.display_name())]);
-                        // what goes with it, and where (the system's trash), as Select's Delete says
-                        let message = self.pick_of(std::slice::from_ref(&on.dir.to_owned())).delete_message;
-                        self.alert.open(&title, &message, tr("Delete"), Some(&icons::TRASH));
+                        let offer = self.capture_delete(vec![on.dir.to_owned()], |dir| {
+                            self.swipe_delete_review
+                                .as_ref()
+                                .filter(|(picked, _)| picked == dir)
+                                .map(|(_, r)| Arc::clone(r))
+                        });
+                        self.clear_swipe();
+                        if let Some(offer) = offer {
+                            self.deleting = Some(on.dir.to_owned());
+                            self.delete_offer = offer;
+                            let title = trf("Delete \u{201c}{0}\u{201d}?", &[("0", &on.display_name())]);
+                            // what goes with it, and where (the system's trash), as Select's Delete says
+                            let message = self.pick_of(std::slice::from_ref(&on.dir.to_owned())).delete_message;
+                            self.alert.open(&title, &message, tr("Delete"), Some(&icons::TRASH));
+                        } else {
+                            self.refused_delete_offer();
+                        }
                     }
                     _ => {
-                        self.swiped = None;
+                        self.clear_swipe();
                         self.begin_share(on.share_artworks(), Some(pill), on.name.to_owned());
                     }
                 }
@@ -3358,26 +3437,48 @@ impl Gallery {
         free
     }
 
-    /// Capture only the exact current rows the confirmation names, not whatever is at that path
-    /// later. A vanished/unidentifiable row remains a refused offer, never a raw delete pathname.
-    fn capture_delete(&self, dirs: Vec<String>) -> Vec<crate::trash::Doomed> {
+    /// The confirmation may only pin the exact listing-time owner from the
+    /// user's selection or swipe. A stale member refuses the entire question;
+    /// no later path-only recapture can grant consent.
+    fn capture_delete(
+        &self,
+        dirs: Vec<String>,
+        review: impl Fn(&str) -> Option<Arc<crate::trash::DeleteObservation>>,
+    ) -> Option<Vec<crate::trash::Doomed>> {
         let root = self.store.root();
         dirs.into_iter()
-            .map(|dir| match self.entries.iter().find(|e| entry_dir(e) == dir) {
-                Some(GalleryEntry::Artwork { artwork }) => {
-                    crate::trash::Doomed::capture(std::path::Path::new(&root), dir, artwork.display_name(), false)
-                }
-                Some(GalleryEntry::Stack { name, .. }) => {
-                    crate::trash::Doomed::capture(std::path::Path::new(&root), dir, name.clone(), true)
-                }
-                None => crate::trash::Doomed::unavailable(dir),
+            .map(|dir| {
+                let receipt = review(&dir)?;
+                let (name, stack) = match self.entries.iter().find(|e| entry_dir(e) == dir)? {
+                    GalleryEntry::Artwork { artwork } => (artwork.display_name(), false),
+                    GalleryEntry::Stack { name, .. } => (name.clone(), true),
+                };
+                crate::trash::Doomed::capture_reviewed(std::path::Path::new(&root), dir, name, stack, receipt)
             })
             .collect()
     }
 
+    fn refused_delete_offer(&mut self) {
+        self.delete_offer.clear();
+        self.deleting = None;
+        self.clear_swipe();
+        self.picked.clear();
+        self.delete_picks.clear();
+        self.stack_picks.clear();
+        self.more_open = false;
+        // Do not repair or normalize the ordering of an uncertain source.
+        self.refresh_stack_titles();
+        self.elsewhere_alert.tell(
+            tr("Couldn't be deleted"),
+            tr("Some items changed or couldn't be checked. Select them again before deleting."),
+            None,
+        );
+    }
+
     #[cfg(test)]
     fn delete(&mut self, dirs: Vec<String>) {
-        let approved = self.capture_delete(dirs);
+        let approved =
+            self.capture_delete(dirs, |dir| self.delete_rows.get(dir).cloned()).expect("current displayed rows"); // i18n: literal — native test fixture
         self.delete_doomed(approved);
     }
 
@@ -4660,7 +4761,7 @@ fn preview_source_key(_: &std::fs::File) -> Option<(ThumbnailIdentity, (i64, i64
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ThumbnailFileStamp {
+pub(crate) struct ThumbnailFileStamp {
     len: u64,
     modified: std::time::SystemTime,
     key: ThumbnailIdentity,
@@ -4682,8 +4783,24 @@ impl ThumbnailFileStamp {
         let (key, changed) = preview_source_key(file)?;
         Some(Self { len: meta.len(), modified: meta.modified().ok()?, key, changed })
     }
-    fn path(path: &std::path::Path) -> Option<Self> {
+    pub(crate) fn path(path: &std::path::Path) -> Option<Self> {
         Self::opened(&open_preview_source(path, false)?)
+    }
+
+    /// Compact listing-time marker evidence on Unix. The native listing brackets
+    /// its actual read with this observation; later Delete holds directory pins.
+    #[cfg(unix)]
+    pub(crate) fn named_metadata(meta: std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        if !meta.is_file() || meta.ino() == 0 {
+            return None;
+        }
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            key: (meta.dev(), u128::from(meta.ino()).to_le_bytes()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
     }
     fn gallery_time(&self) -> i64 {
         self.modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
@@ -7219,7 +7336,8 @@ mod tests {
         // The actual Select Delete question freezes its current receipt. Replacement BEFORE
         // answering cannot be substituted by re-reading the selected pathname at the answer.
         shown.gallery.selecting = true;
-        shown.gallery.picked = vec![dir.clone()];
+        let row = shown.gallery.entries.iter().find(|e| entry_dir(e) == dir).unwrap().clone();
+        shown.gallery.toggle_pick(&row);
         shown.gallery.act(SelectAction::Delete);
         assert!(shown.gallery.alert.is_open() && shown.gallery.delete_offer.len() == 1);
         let kept = root.join("outside-original");
@@ -7235,6 +7353,170 @@ mod tests {
         assert!(std::fs::read_to_string(&file).unwrap().contains("Replacement"));
         assert!(std::fs::read_to_string(kept.join("artwork.json")).unwrap().contains("C"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gallery_delete_never_adopts_a_same_visible_row_before_or_after_the_question() {
+        use std::{fs, path::Path};
+        let (mut shown, _, root) = with_a_stack("delete-before-review");
+        let outside = root.with_extension("kept-originals");
+        fs::create_dir(&outside).unwrap();
+        let dir = shown.gallery.store.new_folder(None);
+        let path = Path::new(&dir);
+        let doc = path.join("artwork.json");
+        let json = |tag| format!(r#"{{"name":"Same","document":{{"width":64,"height":32}},"tag":"{tag}"}}"#);
+        let a = json("A");
+        let b = json("B");
+        let c = json("C");
+        fs::write(&doc, &a).unwrap();
+        fs::write(path.join("visible-pixels"), b"original red").unwrap();
+        let stamp = fs::metadata(&doc).unwrap().modified().unwrap();
+        let timestamp = |file: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(stamp))
+                .unwrap();
+        };
+        let replace = |retired: &str, bytes: &str, pixels: &[u8]| {
+            fs::rename(path, outside.join(retired)).unwrap();
+            fs::create_dir(path).unwrap();
+            fs::write(&doc, bytes).unwrap();
+            timestamp(&doc);
+            fs::write(path.join("visible-pixels"), pixels).unwrap();
+        };
+        shown.gallery.refresh();
+        shown.gallery.selecting = true;
+        shown.frame(Vec::new());
+        let row = |shown: &Shown| shown.gallery.entries.iter().find(|e| entry_dir(e) == dir).unwrap().clone();
+        let cell =
+            |shown: &Shown| shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1.center();
+        let displayed = row(&shown);
+        let receipt = Arc::clone(&shown.gallery.delete_rows[&dir]);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let called = calls.clone();
+        let expected = doc.clone();
+        let expected_c = c.clone();
+        shown.gallery.deletes = crate::trash::Deletes::new(Box::new(move |actual| {
+            assert_eq!(actual.join("artwork.json"), expected);
+            assert_eq!(fs::read_to_string(&expected).unwrap(), expected_c);
+            called.set(called.get() + 1);
+            Err(crate::trash::Refused::Kept)
+        }));
+
+        // The replacement arrives after A was drawn but before even the
+        // selection tap / Delete's capture. Every displayed field is equal.
+        replace("A", &b, b"replacement blue");
+        let actual = ArtworkStore::for_reading(shown.gallery.store.root()).list(None);
+        assert_eq!(actual.iter().find(|e| entry_dir(e) == dir).unwrap(), &displayed);
+        shown.click(cell(&shown));
+        assert!(Arc::ptr_eq(&receipt, &shown.gallery.delete_picks[&dir]));
+        shown.gallery.refresh();
+        assert_eq!(row(&shown), displayed);
+        assert!(Arc::ptr_eq(&receipt, &shown.gallery.delete_picks[&dir]), "refresh does not renew consent");
+        shown.gallery.act(SelectAction::Delete);
+        assert!(!shown.gallery.alert.is_open());
+        assert!(shown.gallery.elsewhere_alert.is_open() && shown.gallery.delete_offer.is_empty());
+        assert_eq!(calls.get(), 0);
+        assert_eq!(fs::read_to_string(&doc).unwrap(), b);
+        assert_eq!(fs::read_to_string(outside.join("A/artwork.json")).unwrap(), a);
+        assert_eq!(fs::read(outside.join("A/visible-pixels")).unwrap(), b"original red");
+        assert_eq!(fs::read(path.join("visible-pixels")).unwrap(), b"replacement blue");
+
+        // Fresh explicitly reviewed B can reach the genuine confirmation.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
+        shown.click(cell(&shown));
+        shown.gallery.act(SelectAction::Delete);
+        assert!(shown.gallery.alert.is_open() && shown.gallery.delete_offer.len() == 1);
+        replace("B", &c, b"third green");
+        shown.gallery.alert = crate::alert::Alert::default();
+        let offer = std::mem::take(&mut shown.gallery.delete_offer);
+        shown.gallery.delete_doomed(offer);
+        shown.gallery.end_selecting();
+        assert_eq!(calls.get(), 0);
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(fs::read_to_string(&doc).unwrap(), c);
+        assert_eq!(fs::read_to_string(outside.join("B/artwork.json")).unwrap(), b);
+
+        // A fresh C selection remains valid through an ordinary refresh and
+        // its exact approval, not a blanket refusal of identical titles.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.gallery.begin_selecting();
+        shown.frame(Vec::new());
+        shown.click(cell(&shown));
+        shown.gallery.refresh();
+        shown.gallery.act(SelectAction::Delete);
+        assert!(shown.gallery.alert.is_open());
+        shown.gallery.alert = crate::alert::Alert::default();
+        let offer = std::mem::take(&mut shown.gallery.delete_offer);
+        shown.gallery.delete_doomed(offer);
+        assert_eq!(calls.get(), 1);
+        assert!(shown.gallery.refused.is_empty() && shown.gallery.asked_for_good.is_empty());
+        assert_eq!(fs::read(path.join("visible-pixels")).unwrap(), b"third green");
+        assert_eq!(fs::read(outside.join("B/visible-pixels")).unwrap(), b"replacement blue");
+        drop(shown);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_swipe_delete_keeps_original_stack_members_through_refresh() {
+        use std::{fs, path::Path};
+        let (mut shown, stack, root) = with_a_stack("delete-swiped-previous-stack");
+        let outside = root.with_extension("old-member");
+        shown.frame(Vec::new());
+        let cell_of = |shown: &Shown| *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == stack).unwrap().1;
+        let open_swipe = |shown: &mut Shown| {
+            shown.drag(cell_of(shown).center(), vec2(-120.0, 0.0));
+            shown.settle();
+            assert_eq!(shown.gallery.swiped.as_deref(), Some(stack.as_str()));
+        };
+        let delete_at = |shown: &Shown| {
+            let cell = cell_of(shown);
+            let frame = Gallery::thumb_box(cell);
+            let left = cell.center().x - (SWIPE_PILL.0 * 3.0 + 6.0) / 2.0;
+            pos2(left + (SWIPE_PILL.0 + 3.0) * 2.0 + SWIPE_PILL.0 / 2.0, frame.center().y)
+        };
+        let children = shown.gallery.store.list(Some(stack.clone()));
+        let child = Path::new(entry_dir(&children[0]));
+        let doc = child.join("artwork.json");
+        let bytes = fs::read(&doc).unwrap();
+        let stamp = fs::metadata(&doc).unwrap().modified().unwrap();
+        open_swipe(&mut shown);
+        let displayed = shown.gallery.entries.as_ref().clone();
+        let old_review = Arc::clone(&shown.gallery.swipe_delete_review.as_ref().unwrap().1);
+        fs::rename(child, &outside).unwrap();
+        fs::create_dir(child).unwrap();
+        fs::write(&doc, &bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&doc)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(stamp))
+            .unwrap();
+        fs::write(child.join("foreign-pixels"), b"new stack member").unwrap();
+        shown.gallery.refresh();
+        assert_eq!(shown.gallery.entries.as_ref(), &displayed);
+        assert!(Arc::ptr_eq(&old_review, &shown.gallery.swipe_delete_review.as_ref().unwrap().1));
+        shown.frame(Vec::new());
+        shown.click(delete_at(&shown));
+        assert!(!shown.gallery.alert.is_open() && shown.gallery.delete_offer.is_empty());
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        assert!(shown.gallery.swiped.is_none());
+        assert_eq!(fs::read(outside.join("artwork.json")).unwrap(), bytes);
+        assert_eq!(fs::read(child.join("foreign-pixels")).unwrap(), b"new stack member");
+
+        // The same stack can be freshly swiped and explicitly consented after review.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
+        open_swipe(&mut shown);
+        shown.click(delete_at(&shown));
+        assert!(shown.gallery.alert.is_open() && shown.gallery.delete_offer.len() == 1);
+        drop(shown);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     /// Deletes go to the system's trash (see `trash.rs`), so Select's Delete says that, not that it
@@ -7253,7 +7535,12 @@ mod tests {
         shown.gallery.selecting = true;
         shown.frame(Vec::new());
         let asked = |shown: &mut Shown, picked: &[&String]| {
-            shown.gallery.picked = picked.iter().map(|d| (*d).clone()).collect();
+            shown.gallery.picked.clear();
+            shown.gallery.delete_picks.clear();
+            let rows = Arc::clone(&shown.gallery.entries);
+            for dir in picked {
+                shown.gallery.toggle_pick(rows.iter().find(|e| entry_dir(e) == dir.as_str()).unwrap());
+            }
             shown.gallery.act(SelectAction::Delete);
             let asked = shown.gallery.alert.asking().expect("Delete asks").clone();
             shown.gallery.alert = crate::alert::Alert::default();

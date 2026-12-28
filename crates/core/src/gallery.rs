@@ -3921,12 +3921,17 @@ impl ArtworkStore {
     }
 
     /// (Stack projection, complete direct child listing, name actually pruned).
-    fn read_stack(&self, dir: &Path, maintain: bool) -> (Option<GalleryEntry>, bool, bool) {
+    fn read_stack(
+        &self,
+        dir: &Path,
+        maintain: bool,
+        observe: &mut dyn FnMut(&Path, bool, Option<&GalleryEntry>),
+    ) -> (Option<GalleryEntry>, bool, bool) {
         let file = dir.join(STACK_FILE);
         if !self.owns_listing(dir) {
             return (None, false, false);
         }
-        let (entries, complete) = self.entries(dir, maintain);
+        let (entries, complete) = self.entries_observed(dir, maintain, observe);
         let artworks: Vec<GalleryArtwork> = entries
             .into_iter()
             .filter_map(|e| match e {
@@ -3951,6 +3956,15 @@ impl ArtworkStore {
     /// enumeration can normalize order or publish previously interrupted first saves/stacks.
     /// Recent artwork and lists on the reading store have no filesystem mutation path.
     fn entries(&self, at: &Path, allow_maintenance: bool) -> (Vec<GalleryEntry>, bool) {
+        self.entries_observed(at, allow_maintenance, &mut |_, _, _| {})
+    }
+
+    fn entries_observed(
+        &self,
+        at: &Path,
+        allow_maintenance: bool,
+        observe: &mut dyn FnMut(&Path, bool, Option<&GalleryEntry>),
+    ) -> (Vec<GalleryEntry>, bool) {
         if !self.owns_listing(at) {
             return (Vec::new(), false);
         }
@@ -3979,9 +3993,12 @@ impl ArtworkStore {
                 continue;
             };
             if artwork_file {
+                observe(dir, false, None);
                 match read_artwork_checked(dir) {
                     Ok(Some(artwork)) => {
-                        read.push(GalleryEntry::Artwork { artwork });
+                        let entry = GalleryEntry::Artwork { artwork };
+                        observe(dir, false, Some(&entry));
+                        read.push(entry);
                         continue;
                     }
                     Ok(None) => (),
@@ -3993,8 +4010,12 @@ impl ArtworkStore {
             }
             if stack_file {
                 if top && !artwork_file && !being_made(dir) {
-                    let (stack, child_complete, removed) = self.read_stack(dir, maintain);
+                    observe(dir, true, None);
+                    let (stack, child_complete, removed) = self.read_stack(dir, maintain, observe);
                     complete &= child_complete;
+                    if let Some(entry) = &stack {
+                        observe(dir, true, Some(entry));
+                    }
                     read.extend(stack);
                     if removed {
                         pruned.insert(dir.clone());
@@ -4011,8 +4032,13 @@ impl ArtworkStore {
             }
             match finish_first_save(dir) {
                 Ok(true) => {
+                    observe(dir, false, None);
                     match read_artwork_checked(dir) {
-                        Ok(Some(artwork)) => read.push(GalleryEntry::Artwork { artwork }),
+                        Ok(Some(artwork)) => {
+                            let entry = GalleryEntry::Artwork { artwork };
+                            observe(dir, false, Some(&entry));
+                            read.push(entry);
+                        }
                         Ok(None) => (),
                         Err(_) => complete = false,
                     }
@@ -4034,8 +4060,12 @@ impl ArtworkStore {
                     })
                 });
             if named {
-                let (stack, child_complete, removed) = self.read_stack(dir, true);
+                observe(dir, true, None);
+                let (stack, child_complete, removed) = self.read_stack(dir, true, observe);
                 complete &= child_complete;
+                if let Some(entry) = &stack {
+                    observe(dir, true, Some(entry));
+                }
                 read.extend(stack);
                 if removed {
                     pruned.insert(dir.clone());
@@ -4058,6 +4088,19 @@ impl ArtworkStore {
             }
         }
         (ordered_entries(read, &order), complete)
+    }
+
+    /// Native desktop's optional source observation brackets the actual listing header
+    /// read (including stack members and a newly recovered first save). The callback is
+    /// observational: None starts that row, Some is the projected row. An unfinished
+    /// observation is not authorization to mutate. The exported mobile list is unchanged.
+    pub fn list_observed(
+        &self,
+        folder: Option<String>,
+        mut observe: impl FnMut(&Path, bool, Option<&GalleryEntry>),
+    ) -> Vec<GalleryEntry> {
+        let _keeping = self.maintain_lists.then(keeping);
+        self.entries_observed(&self.at(folder), self.maintain_lists, &mut observe).0
     }
 
     /// Full, admitted order for an explicit mutation. An interrupted scan is not an empty gallery.

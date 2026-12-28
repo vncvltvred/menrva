@@ -228,27 +228,130 @@ struct DeleteOwner {
     stack_files: Vec<PathBuf>,
 }
 
-impl DeleteOwner {
-    fn capture(root: &Path, dir: &Path, stack: bool) -> std::io::Result<Self> {
-        use std::path::Component::Normal;
-        let relative = dir.strip_prefix(root).map_err(std::io::Error::other)?;
-        let mut parts = relative.components();
-        let nested = match (parts.next(), parts.next(), parts.next()) {
-            (Some(Normal(_)), None, None) if dir.parent() == Some(root) => false,
-            (Some(Normal(_)), Some(Normal(_)), None) if !stack => true,
-            _ => return Err(std::io::Error::other("deletion target is not a local Gallery item")),
-        };
-        let root = DirectoryPin::capture(root)?;
-        let parent = if nested {
-            let path = dir.parent().ok_or_else(|| std::io::Error::other("missing deletion parent"))?;
-            let parent = DirectoryPin::capture(path)?;
-            item_kind(&parent.path, true)?;
-            Some(parent)
+fn deletion_parent<'a>(root: &Path, dir: &'a Path, stack: bool) -> std::io::Result<Option<&'a Path>> {
+    use std::path::Component::Normal;
+    let relative = dir.strip_prefix(root).map_err(std::io::Error::other)?;
+    let mut parts = relative.components();
+    let nested = match (parts.next(), parts.next(), parts.next()) {
+        (Some(Normal(_)), None, None) if dir.parent() == Some(root) => false,
+        (Some(Normal(_)), Some(Normal(_)), None) if !stack => true,
+        _ => return Err(std::io::Error::other("deletion target is not a local Gallery item")),
+    };
+    Ok(if nested { Some(dir.parent().ok_or_else(|| std::io::Error::other("missing deletion parent"))?) } else { None })
+}
+
+fn deletion_location(
+    root: &Path,
+    dir: &Path,
+    stack: bool,
+) -> std::io::Result<(DirectoryPin, Option<DirectoryPin>, DirectoryPin)> {
+    let parent_path = deletion_parent(root, dir, stack)?;
+    let root = DirectoryPin::capture(root)?;
+    let parent = if let Some(path) = parent_path {
+        let parent = DirectoryPin::capture(path)?;
+        item_kind(&parent.path, true)?;
+        Some(parent)
+    } else {
+        None
+    };
+    let target = DirectoryPin::capture(dir)?;
+    item_kind(dir, stack)?;
+    Ok((root, parent, target))
+}
+
+/// A listing-time witness contains only compact native identities and marker revisions.
+/// Do not pin the whole Gallery's open files, decode thumbnails, read pixels, or retain
+/// handles for every artwork until it is selected. An explicit Delete later upgrades
+/// this witness to the existing held-directory and artwork-lock receipt.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeleteObservation {
+    root: DirectoryKey,
+    parent: Option<DirectoryKey>,
+    target: DirectoryKey,
+    stack: bool,
+    marker: crate::gallery::ThumbnailFileStamp,
+    members: Vec<(PathBuf, DirectoryKey, Option<crate::gallery::ThumbnailFileStamp>)>,
+    stack_files: Vec<PathBuf>,
+}
+
+// A compact snapshot does not need a directory pin. Unix can use a single
+// non-following metadata lookup; Windows uses its existing native file-ID
+// query on a short-lived metadata handle. Actual consent still uses pins.
+#[cfg(unix)]
+fn observed_directory(path: &Path) -> std::io::Result<DirectoryKey> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() || meta.ino() == 0 {
+        return Err(std::io::Error::other("deletion directory identity unavailable")); // i18n: literal — internal custody diagnostic
+    }
+    Ok((meta.dev(), u128::from(meta.ino()).to_le_bytes()))
+}
+
+#[cfg(windows)]
+fn observed_directory(path: &Path) -> std::io::Result<DirectoryKey> {
+    real_directory(path)?;
+    key_of(&open_directory(path)?)
+}
+
+fn observed_marker(path: &Path) -> std::io::Result<Option<crate::gallery::ThumbnailFileStamp>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            #[cfg(unix)]
+            let stamp = crate::gallery::ThumbnailFileStamp::named_metadata(meta);
+            #[cfg(windows)]
+            let stamp = crate::gallery::ThumbnailFileStamp::path(path);
+            stamp.map(Some).ok_or_else(|| std::io::Error::other("deletion marker revision unavailable")) // i18n: literal — internal custody diagnostic
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(_) => Err(std::io::Error::other("deletion marker changed kind")), // i18n: literal — internal custody diagnostic
+    }
+}
+
+impl DeleteObservation {
+    pub(crate) fn capture(root: &Path, dir: &Path, stack: bool) -> Option<Self> {
+        Self::read(root, dir, stack).ok()
+    }
+
+    fn read(root: &Path, dir: &Path, stack: bool) -> std::io::Result<Self> {
+        let parent_path = deletion_parent(root, dir, stack)?;
+        let root = observed_directory(root)?;
+        let parent = if let Some(path) = parent_path {
+            let key = observed_directory(path)?;
+            item_kind(path, true)?;
+            Some(key)
         } else {
             None
         };
-        let target = DirectoryPin::capture(dir)?;
+        let target = observed_directory(dir)?;
         item_kind(dir, stack)?;
+        let marker = observed_marker(&dir.join(if stack { "stack.json" } else { "artwork.json" }))?
+            .ok_or_else(|| std::io::Error::other("deletion marker missing"))?; // i18n: literal — internal custody diagnostic
+        let (dirs, stack_files) = if stack { stack_entries(dir)? } else { (Vec::new(), Vec::new()) };
+        let mut members = Vec::with_capacity(dirs.len());
+        for path in dirs {
+            let key = observed_directory(&path)?;
+            let stamp = observed_marker(&path.join("artwork.json"))?;
+            members.push((path, key, stamp));
+        }
+        Ok(Self { root, parent, target, stack, marker, members, stack_files })
+    }
+
+    fn matches(&self, owner: &DeleteOwner) -> bool {
+        self.root == owner.root.key
+            && self.parent == owner.parent.as_ref().map(|p| p.key)
+            && self.target == owner.target.key
+            && self.stack == owner.stack
+            && self.stack_files == owner.stack_files
+            && self.members.iter().map(|(path, key, _)| (path, *key)).eq(owner.members.iter().map(|p| (&p.path, p.key)))
+            && Self::capture(&owner.root.path, &owner.target.path, owner.stack).as_ref() == Some(self)
+            && owner.verify().is_ok()
+    }
+}
+
+impl DeleteOwner {
+    fn capture(root: &Path, dir: &Path, stack: bool) -> std::io::Result<Self> {
+        let (root, parent, target) = deletion_location(root, dir, stack)?;
         let (dirs, stack_files) = if stack { stack_entries(dir)? } else { (Vec::new(), Vec::new()) };
         let members = dirs.iter().map(|p| DirectoryPin::capture(p)).collect::<std::io::Result<Vec<_>>>()?;
         let owner = Self { root, parent, target, stack, members, stack_files };
@@ -285,6 +388,7 @@ pub struct Doomed {
     pub dir: String,
     pub name: String,
     owner: Option<std::sync::Arc<DeleteOwner>>,
+    review: Option<std::sync::Arc<DeleteObservation>>,
 }
 
 impl PartialEq for Doomed {
@@ -301,16 +405,38 @@ impl PartialEq for Doomed {
 impl Eq for Doomed {}
 
 impl Doomed {
+    #[cfg(test)]
     pub fn capture(root: &Path, dir: String, name: String, stack: bool) -> Self {
         let owner = DeleteOwner::capture(root, Path::new(&dir), stack)
             .inspect_err(|e| log::warn!("not authorizing Gallery deletion: {e}"))
             .ok()
             .map(std::sync::Arc::new);
-        Self { dir, name, owner }
+        Self { dir, name, owner, review: None }
     }
 
-    pub fn unavailable(dir: String) -> Self {
-        Self { dir, name: String::new(), owner: None }
+    /// Upgrade only the row the user originally saw. A later directory or marker
+    /// at the same path (even with identical title, size and millisecond time)
+    /// must not become a new approval by being observed at Delete's button.
+    pub(crate) fn capture_reviewed(
+        root: &Path,
+        dir: String,
+        name: String,
+        stack: bool,
+        review: std::sync::Arc<DeleteObservation>,
+    ) -> Option<Self> {
+        let owner = DeleteOwner::capture(root, Path::new(&dir), stack).ok()?;
+        review.matches(&owner).then_some(Self {
+            dir,
+            name,
+            owner: Some(std::sync::Arc::new(owner)),
+            review: Some(review),
+        })
+    }
+
+    fn owner_current(&self, owner: &DeleteOwner) -> bool {
+        Path::new(&self.dir) == owner.target.path
+            && owner.verify().is_ok()
+            && self.review.as_ref().is_none_or(|r| r.matches(owner))
     }
 
     /// Missing rather than a dangling link or unreadable path: there is nothing left to act on.
@@ -323,7 +449,7 @@ impl Doomed {
     /// this entire authorization on each asynchronous continuation and permanent-delete answer.
     fn lease(&self, locks: &Path) -> Result<Vec<std::fs::File>, Blocked> {
         let owner = self.owner.as_deref().ok_or(Blocked::Changed)?;
-        if Path::new(&self.dir) != owner.target.path || owner.verify().is_err() {
+        if !self.owner_current(owner) {
             return Err(Blocked::Changed);
         }
         let dirs = std::iter::once(Some(self.dir.as_str()))
@@ -334,7 +460,9 @@ impl Doomed {
             crate::held_artwork::DeleteLockFailure::Busy => Blocked::Busy,
             crate::held_artwork::DeleteLockFailure::Unavailable => Blocked::Changed,
         })?;
-        owner.verify().map_err(|_| Blocked::Changed)?;
+        if !self.owner_current(owner) {
+            return Err(Blocked::Changed);
+        }
         Ok(lease)
     }
 }
