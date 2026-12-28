@@ -21,7 +21,7 @@ Path(sys.argv[2]).write_bytes(b'synthetic icon fixture')
 PY
 for arch in aarch64-apple-darwin x86_64-apple-darwin; do
   mkdir -p "$work/target/$arch/release"
-  printf 'synthetic slice\n' >"$work/target/$arch/release/menrva"
+  printf 'synthetic slice %s\n' "$arch" >"$work/target/$arch/release/menrva"
 done
 cat >"$work/release-check" <<'MOCK'
 #!/usr/bin/env bash
@@ -46,7 +46,21 @@ case "$cmd" in
   lipo)
     printf 'lipo:%s\n' "$1" >>"$TRACE"
     if [ "$1" = -create ]; then
-      [ "$2" = -output ]; cp "$CHECK_PROGRAM" "$3"; chmod +x "$3"
+      # The synthetic input markers stand for two distinct Darwin slices.
+      # Do not silently accept missing, duplicate, wrong-platform, or swapped
+      # input content and then manufacture a successful universal executable.
+      [ "$#" = 5 ] && [ "$2" = -output ] || exit 57
+      arm=0; intel=0
+      for slice in "$4" "$5"; do
+        [ -s "$slice" ] || exit 57
+        case "$(cat "$slice")" in
+          'synthetic slice aarch64-apple-darwin') [[ "$slice" == */aarch64-apple-darwin/release/menrva ]] || exit 57; arm=$((arm + 1)) ;;
+          'synthetic slice x86_64-apple-darwin') [[ "$slice" == */x86_64-apple-darwin/release/menrva ]] || exit 57; intel=$((intel + 1)) ;;
+          *) exit 57 ;;
+        esac
+      done
+      [ "$arm" = 1 ] && [ "$intel" = 1 ] || exit 57
+      cp "$CHECK_PROGRAM" "$3"; chmod +x "$3"
     elif [ "$1" = -info ]; then
       [ "$#" = 2 ] && [ -x "$2" ] || exit 57
     else
@@ -77,6 +91,34 @@ esac
 MOCK
 chmod +x "$mocks/dispatch" "$work/release-check"
 for cmd in openssl security lipo strip plutil sleep codesign hdiutil xcrun spctl; do ln -s dispatch "$mocks/$cmd"; done
+# Exercise the creation mock itself independently of package.sh. Each refused
+# invocation must leave the output absent; either valid input order is accepted.
+arm_slice="$work/target/aarch64-apple-darwin/release/menrva"
+intel_slice="$work/target/x86_64-apple-darwin/release/menrva"
+wrong="$work/target/aarch64-apple-ios/release/menrva"
+mkdir -p "$(dirname "$wrong")"
+printf 'synthetic slice aarch64-apple-ios\n' >"$wrong"
+mock_create() {
+  env -i "PATH=$mocks:/usr/bin:/bin" "TRACE=$work/trace" "CHECK_PROGRAM=$work/release-check" \
+    "$mocks/lipo" -create -output "$work/mock-universal" "$@"
+}
+refuse_create() {
+  rm -f "$work/mock-universal"
+  if mock_create "$@" >/dev/null 2>&1; then echo 'invalid mock slices accepted' >&2; exit 1; fi
+  [ ! -e "$work/mock-universal" ]
+}
+refuse_create
+refuse_create "$arm_slice"
+refuse_create "$arm_slice" "$arm_slice"
+refuse_create "$intel_slice" "$intel_slice"
+refuse_create "$arm_slice" "$wrong"
+refuse_create "$arm_slice" "$work/absent"
+refuse_create "$arm_slice" "$intel_slice" "$wrong"
+refuse_create "$arm_slice" "$work/release-check"
+mock_create "$arm_slice" "$intel_slice"; [ -x "$work/mock-universal" ]
+rm -f "$work/mock-universal"
+mock_create "$intel_slice" "$arm_slice"; [ -x "$work/mock-universal" ]
+rm -f "$work/mock-universal"
 # Empty environment prevents accidental real credentials or signing receipt paths.
 common=("PATH=$mocks:/usr/bin:/bin" "HOME=$work/home" "RUNNER_TEMP=$work/temp" "TRACE=$work/trace" "CHECK_PROGRAM=$work/release-check" "GITHUB_ENV=$work/env" "GITHUB_STEP_SUMMARY=$work/summary" "GITHUB_OUTPUT=$work/output")
 cert=("APPLE_CERTIFICATE_P12=Zml4dHVyZQ==" "APPLE_CERTIFICATE_PASSWORD=fixture-password")
@@ -123,6 +165,10 @@ completed() {
   [ -x "$work/target/macos-package/Menrva.app/Contents/MacOS/menrva" ]
   grep -Fqx "lipo:verified both slices" "$work/trace"
 }
+printf 'synthetic slice x86_64-apple-darwin\n' >"$arm_slice"
+reset; if package; then echo 'package accepted substituted synthetic slice' >&2; exit 1; fi
+no_receipt
+printf 'synthetic slice aarch64-apple-darwin\n' >"$arm_slice"
 reset; package; completed app-ad-hoc 'ad hoc app signature; DMG unsigned, not notarized.'
 if grep -q '^dmg-\|^notarytool-\|^stapler-\|^spctl$' "$work/trace"; then echo 'ad hoc path signed/notarized DMG' >&2; exit 1; fi
 reset; package "$identity"; completed developer-id 'Developer ID app and DMG signatures; not notarized.'
@@ -160,4 +206,4 @@ report 123 developer-id-notarized; grep -Fq 'notarization ticket stapled and val
 report 123 ''; grep -Fq 'No recognized completed package signing receipt' "$work/summary"
 report '' developer-id-notarized; grep -Fq 'No universal DMG upload receipt.' "$work/summary"
 if grep -q 'Gatekeeper assessment passed' "$work/summary"; then echo 'claim without upload receipt' >&2; exit 1; fi
-printf 'macOS receipt tests passed: configuration, 3 simulated success modes, 13 package and 4 setup failures, 5 upload-summary cases\n'
+printf 'macOS receipt tests passed: configuration, 3 simulated success modes, 14 package and 4 setup failures, 5 upload-summary cases, 10 creation controls\n'
