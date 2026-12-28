@@ -1,15 +1,8 @@
 package hex.vncvltvred.menrva.canvas
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-
-/** The retained owner's one accepted file: only a refused swatch parse tries the picture route. */
-internal fun <T> launchPaletteFileImport(
-    owner: CoroutineScope,
+/** Only a refused swatch parse tries the picture route, on the exact same captured source. */
+internal suspend fun <T, R : Any> paletteFromSelectedSource(
     source: T,
-    swatches: suspend (T) -> Boolean,
-    picture: suspend (T) -> Unit,
-): Job = owner.launch {
-    if (!swatches(source)) picture(source)
-}
+    swatches: suspend (T) -> R?,
+    picture: suspend (T) -> R?,
+): R? = swatches(source) ?: picture(source)

@@ -104,6 +104,7 @@ class PocketPaletteStore(private val scope: CoroutineScope, app: Application, pr
                 PaletteNotice.FileUnread -> tr("this file isn't one")
                 PaletteNotice.PictureUnread -> tr("this picture can't be read")
                 PaletteNotice.PhotoEmpty -> tr("this photo has no colours")
+                PaletteNotice.TooLarge -> tr("This file is too big for {0} on this device.", tr("Palettes"))
             }
         })
     }

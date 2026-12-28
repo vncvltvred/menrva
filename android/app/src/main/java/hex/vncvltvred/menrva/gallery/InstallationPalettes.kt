@@ -2,22 +2,23 @@ package hex.vncvltvred.menrva.gallery
 
 import android.app.Application
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ColorSpace
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
-import hex.vncvltvred.menrva.canvas.launchPaletteFileImport
+import hex.vncvltvred.menrva.canvas.paletteFromSelectedSource
 import hex.vncvltvred.menrva.core.Palettes
 import hex.vncvltvred.menrva.core.PreparedPalette
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -34,7 +35,10 @@ internal class PaletteInstallations<T> {
 /** The rows and their active index always come from the same Main-thread publication. */
 internal class PaletteSnapshot(val rows: List<Palette>, val active: Int)
 
-internal enum class PaletteNotice { NotKept, FileUnread, PictureUnread, PhotoEmpty }
+internal enum class PaletteNotice { NotKept, FileUnread, PictureUnread, PhotoEmpty, TooLarge }
+
+internal enum class PaletteRead { Added, Unread, TooLarge }
+private enum class PaletteSourceKind { Swatches, Picture, FileOrPicture }
 
 internal enum class PaletteInsertion { None, Front, Append }
 
@@ -145,77 +149,124 @@ internal class InstallationPalettes private constructor(private val app: Applica
     fun swatchesFile(i: Int, was: Palette): ByteArray? =
         publishedPaletteIndex(snapshot.rows, i, was)?.let { store.swatchesFile(it.toUInt()) }
 
-    private suspend fun prepared(first: Boolean, admit: () -> Boolean = { true }, read: () -> PreparedPalette?): Boolean =
+    private suspend fun prepared(first: Boolean, admit: () -> Boolean = { true }, read: suspend () -> PreparedPalette?): PaletteRead =
         preparing.withLock {
-            if (!admit()) return@withLock false
+            if (!admit()) return@withLock PaletteRead.Unread
             var draft: PreparedPalette? = null
+            var tooLarge = false
             try {
-                withContext(Dispatchers.IO) { draft = runCatching { read() }.getOrNull() }
-                val p = draft ?: return@withLock false
+                withContext(Dispatchers.IO) {
+                    draft = try {
+                        read()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: PaletteSourceTooLarge) {
+                        tooLarge = true
+                        null
+                    } catch (_: Throwable) {
+                        null
+                    }
+                }
                 // No suspension from admission to publication. A camera tied to an old canvas
                 // cannot commit after leaving it; ordinary global picker imports have no canvas owner.
-                if (!admit()) return@withLock false
-                publication.change(if (first) PaletteInsertion.Front else PaletteInsertion.Append) {
+                if (!admit()) return@withLock PaletteRead.Unread
+                if (tooLarge) return@withLock PaletteRead.TooLarge
+                val p = draft ?: return@withLock PaletteRead.Unread
+                val added = publication.change(if (first) PaletteInsertion.Front else PaletteInsertion.Append) {
                     if (first) store.commitPreparedFirst(p) else store.commitPreparedAppend(p)
                 }
+                if (added) PaletteRead.Added else PaletteRead.Unread
             } finally {
                 draft?.destroy()
             }
         }
 
-    private suspend fun readFile(uri: Uri, first: Boolean): Boolean = prepared(first) {
-        val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@prepared null
-        val name = runCatching {
-            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
-        }.getOrNull()
-        store.preparePaletteFile(bytes, name)
-    }
-
-    private suspend fun readPicture(uri: Uri, first: Boolean, admit: () -> Boolean = { true }): Boolean = prepared(first, admit) {
-        val resolver = app.contentResolver
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-        val options = BitmapFactory.Options().apply {
-            inSampleSize = paletteSampleSize(bounds.outWidth, bounds.outHeight)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+    private fun fileName(uri: Uri): String? = runCatching {
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
         }
-        val bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return@prepared null
-        try {
+    }.getOrNull()
+
+    private fun picture(source: PaletteSource): PreparedPalette? {
+        val bitmap = source.picture() ?: return null
+        return try {
             store.preparePaletteArgb(paletteArgb(bitmap))
         } finally {
             bitmap.recycle()
         }
     }
 
-    /** Full Gallery's recognized swatch file: the caller can stop awaiting without canceling it. */
-    fun importSwatches(uri: Uri) = publication.scope.async { readFile(uri, first = false) }
+    /** One accepted URI, one provider open; classification and both picture reads use this same stage. */
+    private suspend fun readSource(
+        uri: Uri,
+        first: Boolean,
+        kind: PaletteSourceKind,
+        admit: () -> Boolean = { true },
+    ): PaletteRead = prepared(first, admit) {
+        val context = currentCoroutineContext()
+        val source = PaletteSource.capture(app.cacheDir, { app.contentResolver.openInputStream(uri) }, { context.ensureActive() })
+            ?: return@prepared null
+        source.use {
+            val name = if (kind == PaletteSourceKind.Picture) null else fileName(uri)
+            context.ensureActive()
+            fun swatches(s: PaletteSource): PreparedPalette? =
+                s.swatchesBytes()?.let { bytes -> runCatching { store.preparePaletteFile(bytes, name) }.getOrNull() }
+            when (kind) {
+                PaletteSourceKind.Swatches -> swatches(source)
+                PaletteSourceKind.Picture -> picture(source)
+                PaletteSourceKind.FileOrPicture -> {
+                    if (source.length > PALETTE_SWATCH_FILE_MAX) {
+                        // A large image does not need its encoded file held in JNI memory merely
+                        // to rule out a swatch package. A large non-image is explicitly refused.
+                        picture(source) ?: throw PaletteSourceTooLarge()
+                    } else {
+                        paletteFromSelectedSource(source, { swatches(it) }, { picture(it) })
+                    }
+                }
+            }
+        }
+    }
 
-    /** Full's New from file: only a refused swatch parse tries the image route. */
-    fun fullFromFile(uri: Uri) = launchPaletteFileImport(
-        publication.scope, uri,
-        swatches = { readFile(it, first = false) },
-        picture = { if (!readPicture(it, first = false)) publication.report(PaletteNotice.PictureUnread) },
-    )
+    private fun settled(read: PaletteRead, unread: PaletteNotice, added: () -> Unit = {}) {
+        when (read) {
+            PaletteRead.Added -> added()
+            PaletteRead.Unread -> publication.report(unread)
+            PaletteRead.TooLarge -> publication.report(PaletteNotice.TooLarge)
+        }
+    }
+
+    /** Full Gallery's recognized swatch file: the caller can stop awaiting without canceling it. */
+    fun importSwatches(uri: Uri) = publication.scope.async {
+        val read = readSource(uri, first = false, kind = PaletteSourceKind.Swatches)
+        if (read == PaletteRead.TooLarge) publication.report(PaletteNotice.TooLarge)
+        read == PaletteRead.Added
+    }
+
+    /** Full's New from file: only a refused swatch parse of the captured source tries its image. */
+    fun fullFromFile(uri: Uri) = publication.scope.launch {
+        settled(readSource(uri, first = false, kind = PaletteSourceKind.FileOrPicture), PaletteNotice.PictureUnread)
+    }
 
     /** Mini's New from file: its actual prepared row becomes the first and active palette. */
     fun miniFromFile(uri: Uri, added: () -> Unit) = publication.scope.launch {
-        if (readFile(uri, first = true)) added() else publication.report(PaletteNotice.FileUnread)
+        settled(readSource(uri, first = true, kind = PaletteSourceKind.Swatches), PaletteNotice.FileUnread, added)
     }
 
     fun fromPicture(uri: Uri, first: Boolean, added: () -> Unit = {}) = publication.scope.launch {
-        if (readPicture(uri, first)) added() else publication.report(PaletteNotice.PictureUnread)
+        settled(readSource(uri, first, PaletteSourceKind.Picture), PaletteNotice.PictureUnread, added)
     }
 
     fun fromPhoto(bitmap: Bitmap, added: () -> Unit) = publication.scope.launch {
-        val read = prepared(first = true) { store.preparePaletteArgb(paletteArgb(bitmap)) }
-        if (read) added() else publication.report(PaletteNotice.PhotoEmpty)
+        val read = prepared(first = true) {
+            if (bitmap.width.toLong() * bitmap.height > PALETTE_PICTURE_MOST) throw PaletteSourceTooLarge()
+            store.preparePaletteArgb(paletteArgb(bitmap))
+        }
+        settled(read, PaletteNotice.PhotoEmpty, added)
     }
 
     /** Full camera capture still belongs to its initiating canvas and temporary-file lifetime. */
-    suspend fun cameraPicture(uri: Uri, admit: () -> Boolean): Boolean = readPicture(uri, first = false, admit = admit)
+    suspend fun cameraPicture(uri: Uri, admit: () -> Boolean): PaletteRead =
+        readSource(uri, first = false, kind = PaletteSourceKind.Picture, admit = admit)
 
     companion object {
         private val installations = PaletteInstallations<InstallationPalettes>()

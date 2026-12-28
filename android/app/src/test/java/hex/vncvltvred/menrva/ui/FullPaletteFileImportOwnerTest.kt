@@ -15,9 +15,10 @@ import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
-import hex.vncvltvred.menrva.canvas.launchPaletteFileImport
+import hex.vncvltvred.menrva.canvas.paletteFromSelectedSource
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -52,18 +53,20 @@ class FullPaletteFileImportOwnerTest {
         var fallback = 0
             private set
 
-        fun accept(source: String) = launchPaletteFileImport(
-            viewModelScope, source,
-            swatches = {
-                calls++
-                kept += it
-                committed.complete(Unit)
-                finish.await()
-                visible = kept.toList()
-                true
-            },
-            picture = { fallback++ },
-        )
+        fun accept(source: String) = viewModelScope.launch {
+            paletteFromSelectedSource(
+                source,
+                swatches = {
+                    calls++
+                    kept += it
+                    committed.complete(Unit)
+                    finish.await()
+                    visible = kept.toList()
+                    true
+                },
+                picture = { fallback++; true },
+            )
+        }
     }
 
     @Test
@@ -108,11 +111,11 @@ class FullPaletteFileImportOwnerTest {
         val reads = mutableListOf<String>()
         val pictures = mutableListOf<String>()
         for (source in listOf("swatches", "image", "swatches")) {
-            launchPaletteFileImport(
-                this, source,
-                swatches = { reads += it; it == "swatches" },
-                picture = { pictures += it },
-            ).join()
+            paletteFromSelectedSource(
+                source,
+                swatches = { reads += it; if (it == "swatches") true else null },
+                picture = { pictures += it; true },
+            )
         }
         assertEquals(listOf("swatches", "image", "swatches"), reads)
         assertEquals(listOf("image"), pictures)
@@ -132,8 +135,9 @@ class FullPaletteFileImportOwnerTest {
         val swatches = model.substringAfter("private suspend fun importSwatches(").substringBefore("private fun fileName(")
         assertTrue(swatches.contains("paletteStore.importSwatches(uri).await()"))
         val shared = File("$root/gallery/InstallationPalettes.kt").readText()
-        assertTrue(shared.contains("fun fullFromFile(uri: Uri) = launchPaletteFileImport("))
-        assertTrue(shared.contains("publication.scope, uri,"))
-        assertTrue(shared.contains("swatches = { readFile(it, first = false) }"))
+        assertTrue(shared.contains("fun fullFromFile(uri: Uri) = publication.scope.launch"))
+        assertTrue(shared.contains("readSource(uri, first = false, kind = PaletteSourceKind.FileOrPicture)"))
+        assertTrue(shared.contains("paletteFromSelectedSource(source, { swatches(it) }, { picture(it) })"))
+        assertTrue(shared.contains("PaletteSource.capture(app.cacheDir, { app.contentResolver.openInputStream(uri) }"))
     }
 }

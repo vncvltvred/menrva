@@ -85,6 +85,7 @@ import hex.vncvltvred.menrva.core.TransformKind
 import hex.vncvltvred.menrva.gallery.InstallationPalettes
 import hex.vncvltvred.menrva.gallery.Palette
 import hex.vncvltvred.menrva.gallery.PaletteNotice
+import hex.vncvltvred.menrva.gallery.PaletteRead
 import hex.vncvltvred.menrva.gallery.PaletteSnapshot
 import hex.vncvltvred.menrva.gallery.publishedPaletteIndex
 import hex.vncvltvred.menrva.ui.CameraCaptureCoordinator
@@ -9455,6 +9456,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 PaletteNotice.NotKept -> tr("The palettes couldn't be kept.")
                 PaletteNotice.FileUnread -> tr("This palette can't be read.")
                 PaletteNotice.PictureUnread, PaletteNotice.PhotoEmpty -> tr("This picture can't be read.")
+                PaletteNotice.TooLarge -> tr("This file is too big for {0} on this device.", tr("Palettes"))
             }
         }
     }
@@ -9472,8 +9474,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun paletteFromImageNow(uri: android.net.Uri, camera: CameraCaptureRequest) {
-        val added = paletteStore.cameraPicture(uri) { ownsCameraCapture(camera) }
-        if (!added && ownsCameraCapture(camera)) message = tr("This picture can't be read.")
+        val read = paletteStore.cameraPicture(uri) { ownsCameraCapture(camera) }
+        if (ownsCameraCapture(camera)) when (read) {
+            PaletteRead.Added -> Unit
+            PaletteRead.Unread -> message = tr("This picture can't be read.")
+            PaletteRead.TooLarge -> message = tr("This file is too big for {0} on this device.", tr("Palettes"))
+        }
     }
 
     fun paletteFromFile(uri: android.net.Uri) {
