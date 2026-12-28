@@ -654,7 +654,7 @@ fn native_retained_climate_controls_are_future_drafts_not_partial_pen_or_fresh_s
     assert_eq!(panel.draft, pickup);
     let default_climate = panel.boundary.environment(panel.temperature, panel.humidity, panel.oxygen).unwrap();
     let labels = [tr("Hypothetical temperature °C"), tr("Relative humidity"), tr("Boundary oxygen activity")];
-    let widths = ctx.style().spacing.slider_width;
+    let widths = ctx.global_style().spacing.slider_width;
     // Test-only response rectangles come from the real native Sliders,
     // not invented label offsets. Drive their actual track with input.
     let fractions = [0.79, 0.84, 0.26];
