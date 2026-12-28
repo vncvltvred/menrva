@@ -150,6 +150,31 @@ struct Key {
     settings: Settings,
     pressure_b: u8,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ResponseKey {
+    maps: [Fingerprint; 3],
+    stamp: Fingerprint,
+    settings: Settings,
+}
+impl Key {
+    fn response(self, pressure: u8) -> ResponseKey {
+        ResponseKey { maps: self.maps, stamp: self.stamp, settings: Settings { pressure, ..self.settings } }
+    }
+}
+#[cfg(test)]
+std::thread_local! {
+    // Attempts, and exact cell count of completed numerical responses.
+    static RESPONSE_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+fn study_response(maps: &Maps, stamp: &BrushStamp, settings: Settings) -> Result<Response, Error> {
+    let result = tooth::response(maps, stamp, settings);
+    #[cfg(test)]
+    RESPONSE_WORK.with(|work| {
+        let [calls, cells] = work.get();
+        work.set([calls + 1, cells + result.as_ref().map_or(0, |r| r.surface.len())]);
+    });
+    result
+}
 struct Ready {
     key: Key,
     plate: Plate,
@@ -167,6 +192,7 @@ struct Hits {
     absorption: Option<Rect>,
     uniform: Option<Rect>,
     pressure_zero: Option<Rect>,
+    warm_backing: Option<Rect>,
     absorbed: Option<Rect>,
     map_hash: [Option<egui::Id>; 3],
 }
@@ -240,26 +266,48 @@ impl PaperToothStudio {
             settings: self.settings,
             pressure_b: self.pressure_b,
         };
-        if self.ready.as_ref().is_none_or(|r| r.key != key) {
-            let a = tooth::response(&self.maps, &self.stamp, self.settings)?;
-            let b = tooth::response(&self.maps, &self.stamp, Settings { pressure: self.pressure_b, ..self.settings })?;
-            let ia = plate_image(self.plate, &a, key.paint, key.ground)?;
-            let ib = plate_image(self.plate, &b, key.paint, key.ground)?;
-            let (left, right) = if let Some(mut old) = self.ready.take() {
-                old.left.set(ia, TextureOptions::NEAREST);
-                old.right.set(ib, TextureOptions::NEAREST);
-                (old.left, old.right)
-            } else {
-                (
-                    ctx.load_texture("paper tooth pressure A", ia, TextureOptions::NEAREST),
-                    ctx.load_texture("paper tooth pressure B", ib, TextureOptions::NEAREST),
-                )
-            };
-            self.ready = Some(Ready { key, plate: self.plate, a, b, left, right });
-        } else if let Some(r) = self.ready.as_mut().filter(|r| r.plate != self.plate) {
-            r.left.set(plate_image(self.plate, &r.a, key.paint, key.ground)?, TextureOptions::NEAREST);
-            r.right.set(plate_image(self.plate, &r.b, key.paint, key.ground)?, TextureOptions::NEAREST);
+        let old = self.ready.as_ref();
+        if old.is_some_and(|r| r.key == key && r.plate == self.plate) {
+            return Ok(());
+        }
+        // The admitted numerical response does not consume the paint or
+        // backing RGB, the displayed plate or any source metadata.
+        let response_a = key.response(key.settings.pressure);
+        let response_b = key.response(key.pressure_b);
+        let a = if old.is_none_or(|r| r.key.response(r.key.settings.pressure) != response_a) {
+            Some(study_response(&self.maps, &self.stamp, response_a.settings)?)
+        } else {
+            None
+        };
+        let b = if old.is_none_or(|r| r.key.response(r.key.pressure_b) != response_b) {
+            Some(study_response(&self.maps, &self.stamp, response_b.settings)?)
+        } else {
+            None
+        };
+        let next_a = a.as_ref().or_else(|| old.map(|r| &r.a)).ok_or(Error::Controls)?;
+        let next_b = b.as_ref().or_else(|| old.map(|r| &r.b)).ok_or(Error::Controls)?;
+        // Prepare both plates before touching either installed texture or
+        // numerical owner. Refusal cannot install half the new comparison.
+        let ia = plate_image(self.plate, next_a, key.paint, key.ground)?;
+        let ib = plate_image(self.plate, next_b, key.paint, key.ground)?;
+        if let Some(r) = self.ready.as_mut() {
+            r.left.set(ia, TextureOptions::NEAREST);
+            r.right.set(ib, TextureOptions::NEAREST);
+            if let Some(a) = a {
+                r.a = a;
+            }
+            if let Some(b) = b {
+                r.b = b;
+            }
+            r.key = key;
             r.plate = self.plate;
+        } else {
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(Error::Controls);
+            };
+            let left = ctx.load_texture("paper tooth pressure A", ia, TextureOptions::NEAREST);
+            let right = ctx.load_texture("paper tooth pressure B", ib, TextureOptions::NEAREST);
+            self.ready = Some(Ready { key, plate: self.plate, a, b, left, right });
         }
         Ok(())
     }
@@ -318,6 +366,14 @@ impl PaperToothStudio {
         ui.small(tr("0–255 numerical codes: low/high support, low/high absorption. Fiber code 0 = horizontal, 128 = vertical, 255 approaches horizontal again. Lines show the declared axial field."));
     }
     pub(crate) fn show(&mut self, ui: &mut Ui, session: &CanvasSession) {
+        self.show_with_refresh(ui, session, Self::refresh);
+    }
+    fn show_with_refresh(
+        &mut self,
+        ui: &mut Ui,
+        session: &CanvasSession,
+        refresh: impl FnOnce(&mut Self, &egui::Context) -> Result<(), Error>,
+    ) {
         #[cfg(test)]
         {
             self.hits = Hits::default();
@@ -484,7 +540,12 @@ impl PaperToothStudio {
                 self.ground = 0xffffff;
                 self.ground_note = tr("Explicit study white").into();
             }
-            if ui.button(tr("Warm backing")).clicked() {
+            let warm = ui.button(tr("Warm backing"));
+            #[cfg(test)]
+            {
+                self.hits.warm_backing = Some(warm.rect);
+            }
+            if warm.clicked() {
                 self.ground = 0xf4ecd8;
                 self.ground_note = tr("Explicit study warm RGB").into();
             }
@@ -542,7 +603,7 @@ impl PaperToothStudio {
                 }
             }
         });
-        match self.refresh(ui.ctx()) {
+        match refresh(self, ui.ctx()) {
             Ok(()) => {
                 if let Some(r) = &self.ready {
                     let side = ((ui.available_width() - 12.) / 2.).clamp(64., 250.);
@@ -598,6 +659,293 @@ mod tests {
             Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
         ]
     }
+    fn former_refresh(panel: &mut PaperToothStudio, ctx: &egui::Context) -> Result<(), Error> {
+        let key = Key {
+            maps: Field::ALL.map(|f| panel.maps.get(f).fingerprint()),
+            stamp: panel.stamp.fingerprint(),
+            paint: panel.stamp.paint_rgb(),
+            ground: panel.ground,
+            settings: panel.settings,
+            pressure_b: panel.pressure_b,
+        };
+        if panel.ready.as_ref().is_none_or(|r| r.key != key) {
+            let a = study_response(&panel.maps, &panel.stamp, panel.settings)?;
+            let b =
+                study_response(&panel.maps, &panel.stamp, Settings { pressure: panel.pressure_b, ..panel.settings })?;
+            let ia = plate_image(panel.plate, &a, key.paint, key.ground)?;
+            let ib = plate_image(panel.plate, &b, key.paint, key.ground)?;
+            let (left, right) = if let Some(mut old) = panel.ready.take() {
+                old.left.set(ia, TextureOptions::NEAREST);
+                old.right.set(ib, TextureOptions::NEAREST);
+                (old.left, old.right)
+            } else {
+                (
+                    ctx.load_texture("paper tooth pressure A", ia, TextureOptions::NEAREST),
+                    ctx.load_texture("paper tooth pressure B", ib, TextureOptions::NEAREST),
+                )
+            };
+            panel.ready = Some(Ready { key, plate: panel.plate, a, b, left, right });
+        } else if let Some(r) = panel.ready.as_mut().filter(|r| r.plate != panel.plate) {
+            r.left.set(plate_image(panel.plate, &r.a, key.paint, key.ground)?, TextureOptions::NEAREST);
+            r.right.set(plate_image(panel.plate, &r.b, key.paint, key.ground)?, TextureOptions::NEAREST);
+            r.plate = panel.plate;
+        }
+        Ok(())
+    }
+
+    fn response_work() -> [usize; 2] {
+        RESPONSE_WORK.with(std::cell::Cell::get)
+    }
+    fn reset_response_work() {
+        RESPONSE_WORK.with(|work| work.set([0, 0]));
+    }
+    fn response_pointers(r: &Ready) -> [[*const u8; 4]; 2] {
+        [&r.a, &r.b].map(|r| [r.contact.as_ptr(), r.delivered.as_ptr(), r.absorbed.as_ptr(), r.surface.as_ptr()])
+    }
+    fn texture_ids(r: &Ready) -> [egui::TextureId; 2] {
+        [r.left.id(), r.right.id()]
+    }
+
+    #[test]
+    fn native_paper_tooth_reuses_exact_independent_responses_across_real_pair_frames() {
+        let session = CanvasSession::new(64, 64);
+        let before = session.info();
+        let brush = session.current_brush();
+        let layers = session.layers();
+        let color = session.color();
+        let background = session.background();
+        let contexts = [Context::default(), Context::default()];
+        for ctx in &contexts {
+            crate::look::install_fonts_now(ctx);
+        }
+        let mut panels = [PaperToothStudio::default(), PaperToothStudio::default()];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200., 1800.));
+        let time = std::cell::Cell::new(0.);
+        let draw = |panel: &mut PaperToothStudio, former: bool, events: Vec<Event>| {
+            if former {
+                time.set(time.get() + 1. / 60.);
+            }
+            let ctx = &contexts[usize::from(!former)];
+            reset_response_work();
+            let out = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(time.get()), events, ..Default::default() },
+                |ui| {
+                    if former {
+                        panel.show_with_refresh(ui, &session, former_refresh);
+                    } else {
+                        panel.show(ui, &session);
+                    }
+                },
+            );
+            (out, response_work())
+        };
+        let pair = |panels: &mut [PaperToothStudio; 2], events: Vec<Event>| {
+            let (old, old_work) = draw(&mut panels[0], true, events.clone());
+            let (current, current_work) = draw(&mut panels[1], false, events);
+            assert_eq!(old.shapes, current.shapes);
+            assert_eq!(old.textures_delta, current.textures_delta);
+            let [a, b] = panels.each_ref().map(|p| p.ready.as_ref().unwrap());
+            assert!(a.key == b.key);
+            assert_eq!(a.plate, b.plate);
+            assert_eq!(a.a, b.a);
+            assert_eq!(a.b, b.b);
+            assert_eq!(texture_ids(a), texture_ids(b));
+            for (i, id) in texture_ids(b).into_iter().enumerate() {
+                if let Some(delta) = current.textures_delta.set.get(&id) {
+                    assert_eq!(delta.len(), 1);
+                    assert_eq!(delta[0].options, TextureOptions::NEAREST);
+                    let egui::ImageData::Color(image) = &delta[0].image;
+                    let r = [&b.a, &b.b][i];
+                    assert_eq!(image.as_ref(), &plate_image(b.plate, r, b.key.paint, b.key.ground).unwrap());
+                }
+            }
+            (old_work, current_work)
+        };
+        assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], [2, 2 * tooth::CELLS]));
+        assert_eq!(pair(&mut panels, vec![]), ([0, 0], [0, 0]));
+        let ids = texture_ids(panels[1].ready.as_ref().unwrap());
+        let b_ptr = response_pointers(panels[1].ready.as_ref().unwrap())[1];
+        let mut visits = [0, 0];
+        let mut calls = [0, 0];
+        // 120 consecutive actual draft changes; 101 distinct admissible
+        // pressure codes, so the cycle also exercises returning to a prior
+        // code without accidentally retaining stale historical owners.
+        for i in 1..=120 {
+            let pressure = ((40 + i) % 101) as u8;
+            for p in &mut panels {
+                p.settings.pressure = pressure;
+            }
+            let (old, now) = pair(&mut panels, vec![]);
+            assert_eq!((old, now), ([2, 2 * tooth::CELLS], [1, tooth::CELLS]));
+            assert_eq!(texture_ids(panels[1].ready.as_ref().unwrap()), ids);
+            assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap())[1], b_ptr);
+            calls[0] += old[0];
+            calls[1] += now[0];
+            visits[0] += old[1];
+            visits[1] += now[1];
+        }
+        assert_eq!(calls, [240, 120]);
+        assert_eq!(visits, [3_932_160, 1_966_080]);
+
+        // Actual native A=0 control: the same real response owner follows
+        // the release; B's allocation and all values remain untouched.
+        let at = panels[1].hits.pressure_zero.unwrap().center();
+        pair(&mut panels, pointer(at, true));
+        assert_eq!(pair(&mut panels, pointer(at, false)), ([2, 2 * tooth::CELLS], [1, tooth::CELLS]));
+        assert_eq!(panels[1].ready.as_ref().unwrap().a.totals, Totals::default());
+        assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap())[1], b_ptr);
+        // B-only and shared inputs are deliberately separate.
+        let a_ptr = response_pointers(panels[1].ready.as_ref().unwrap())[0];
+        for p in &mut panels {
+            p.pressure_b = 61;
+        }
+        assert_eq!(pair(&mut panels, vec![Event::PointerGone]), ([2, 2 * tooth::CELLS], [1, tooth::CELLS]));
+        assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap())[0], a_ptr);
+        let both = response_pointers(panels[1].ready.as_ref().unwrap());
+        for ground in [0xf4ecd8, 0x1821a7, 0xffffff] {
+            for p in &mut panels {
+                p.ground = ground;
+            }
+            assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], [0, 0]));
+            assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap()), both);
+            assert_eq!(texture_ids(panels[1].ready.as_ref().unwrap()), ids);
+        }
+        // The native backing button follows the same color-only path.
+        let at = panels[1].hits.warm_backing.unwrap().center();
+        pair(&mut panels, pointer(at, true));
+        assert_eq!(pair(&mut panels, pointer(at, false)), ([2, 2 * tooth::CELLS], [0, 0]));
+        assert!(panels.iter().all(|p| p.ground == 0xf4ecd8));
+        assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap()), both);
+        pair(&mut panels, vec![Event::PointerGone]);
+        // All four actual plate selectors share those numerical responses.
+        for plate in [Plate::Contact, Plate::Delivery, Plate::Absorbed, Plate::Surface] {
+            for p in &mut panels {
+                p.plate = plate;
+            }
+            assert_eq!(pair(&mut panels, vec![]), ([0, 0], [0, 0]));
+            assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap()), both);
+        }
+        for p in &mut panels {
+            p.settings.coverage = 63;
+        }
+        assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], [2, 2 * tooth::CELLS]));
+        for p in &mut panels {
+            p.maps.replace(Field::Height, Map::synthetic(Preset::Uniform, Field::Height)).unwrap();
+        }
+        assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], [2, 2 * tooth::CELLS]));
+
+        // Actual independent native stamp capture with an unchanged mask
+        // despite different source RGB/name/pressure receipt. These controls
+        // are captured metadata unless explicitly copied into Settings.
+        let captured = CanvasSession::new(64, 64);
+        captured.set_color(0.2, 0.4, 0.6);
+        captured.set_brush_pressure(0.62);
+        let former_stamp = panels[1].stamp.fingerprint();
+        for p in &mut panels {
+            p.capture_brush(&captured).unwrap();
+        }
+        assert_ne!(panels[1].stamp.fingerprint(), former_stamp);
+        assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], [2, 2 * tooth::CELLS]));
+        let old_stamp = panels[1].stamp.clone();
+        let old_owners = response_pointers(panels[1].ready.as_ref().unwrap());
+        captured.set_color(0.7, 0.1, 0.3);
+        captured.set_brush_pressure(0.23);
+        assert!(captured.rename_brush_by_id(captured.current_brush().id, "Native fixture receipt changed".into()));
+        for p in &mut panels {
+            p.capture_brush(&captured).unwrap();
+            assert_eq!(p.stamp.mask(), old_stamp.mask());
+            assert_eq!(p.stamp.fingerprint(), old_stamp.fingerprint());
+            assert_ne!(p.stamp.paint_rgb(), old_stamp.paint_rgb());
+            assert_ne!(p.stamp.receipt().unwrap().name, old_stamp.receipt().unwrap().name);
+            assert_ne!(p.stamp.receipt().unwrap().pressure_slider, old_stamp.receipt().unwrap().pressure_slider);
+        }
+        assert_eq!(pair(&mut panels, vec![]), ([2, 2 * tooth::CELLS], [0, 0]));
+        assert_eq!(texture_ids(panels[1].ready.as_ref().unwrap()), ids);
+        assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap()), old_owners);
+        let after = session.info();
+        assert_eq!(
+            (after.revision, after.can_undo, after.can_redo, after.opacity),
+            (before.revision, before.can_undo, before.can_redo, before.opacity)
+        );
+        assert_eq!(session.current_brush(), brush);
+        assert_eq!(session.layers(), layers);
+        assert_eq!(session.color(), color);
+        assert_eq!(session.background(), background);
+        eprintln!(
+            "NATIVE PAPER TOOTH 120 A-ONLY CHANGES EXACT PAIRED PLANES, TOTALS, TEXTURE DELTAS AND RESPONSE OWNERS EXECUTED"
+        );
+    }
+
+    #[test]
+    fn native_paper_tooth_independent_response_or_plate_refusal_cannot_publish_half_pair() {
+        let ctx = Context::default();
+        let mut p = PaperToothStudio::default();
+        p.refresh(&ctx).unwrap();
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        let r = p.ready.as_ref().unwrap();
+        let key = r.key;
+        let ids = texture_ids(r);
+        let pointers = response_pointers(r);
+        let [old_a, old_b] = [r.a.clone(), r.b.clone()];
+        let check = |p: &PaperToothStudio, key: Key, plate: Plate, pointers, a: &Response, b: &Response| {
+            let r = p.ready.as_ref().unwrap();
+            assert!(r.key == key);
+            assert_eq!(r.plate, plate);
+            assert_eq!(texture_ids(r), ids);
+            assert_eq!(response_pointers(r), pointers);
+            assert_eq!((&r.a, &r.b), (a, b));
+            let mut out = ctx.run_ui(RawInput::default(), |_| {});
+            assert!(ids.into_iter().all(|id| !out.textures_delta.set.contains_key(&id)));
+            out.textures_delta.clear();
+        };
+
+        // A candidate may complete before B is refused. Neither the
+        // installed numerical owner nor either plate may be changed.
+        p.settings.pressure = 77;
+        p.pressure_b = 101;
+        reset_response_work();
+        assert!(matches!(p.refresh(&ctx), Err(Error::Controls)));
+        assert_eq!(response_work(), [2, tooth::CELLS]);
+        check(&p, key, Plate::Surface, pointers, &old_a, &old_b);
+        p.settings.pressure = key.settings.pressure;
+        p.pressure_b = key.pressure_b;
+        p.settings.axis_degrees = 180;
+        reset_response_work();
+        assert!(matches!(p.refresh(&ctx), Err(Error::Controls)));
+        assert_eq!(response_work(), [1, 0]);
+        check(&p, key, Plate::Surface, pointers, &old_a, &old_b);
+        p.settings.axis_degrees = key.settings.axis_degrees;
+        p.ground = 0x1000000;
+        reset_response_work();
+        assert!(matches!(p.refresh(&ctx), Err(Error::Controls)));
+        assert_eq!(response_work(), [0, 0]);
+        check(&p, key, Plate::Surface, pointers, &old_a, &old_b);
+
+        // Non-surface plates intentionally ignore RGB validity, just as
+        // the original did. An attempted Surface switch must not advance
+        // either texture or the installed plate key, and can be retried.
+        p.plate = Plate::Contact;
+        p.refresh(&ctx).unwrap();
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        let contact_key = p.ready.as_ref().unwrap().key;
+        p.plate = Plate::Surface;
+        reset_response_work();
+        assert!(matches!(p.refresh(&ctx), Err(Error::Controls)));
+        assert_eq!(response_work(), [0, 0]);
+        check(&p, contact_key, Plate::Contact, pointers, &old_a, &old_b);
+        p.ground = 0xffffff;
+        p.refresh(&ctx).unwrap();
+        let r = p.ready.as_ref().unwrap();
+        assert_eq!(r.plate, Plate::Surface);
+        assert_eq!(texture_ids(r), ids);
+        assert_eq!(response_pointers(r), pointers);
+        assert_eq!((&r.a, &r.b), (&old_a, &old_b));
+        assert_eq!(response_work(), [0, 0]);
+        let mut out = ctx.run_ui(RawInput::default(), |_| {});
+        assert!(ids.into_iter().all(|id| out.textures_delta.set.contains_key(&id)));
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn native_paper_map_scalar_hex_owner_preserves_current_source_tooltip_and_exact_warm_cards() {
         use egui::FullOutput;
