@@ -29,6 +29,7 @@ import hex.vncvltvred.menrva.core.Interpolation
 import hex.vncvltvred.menrva.core.GuideSettings
 import hex.vncvltvred.menrva.core.AnimationSettings
 import hex.vncvltvred.menrva.core.ArtworkStore
+import hex.vncvltvred.menrva.core.GalleryCreationDestination
 import hex.vncvltvred.menrva.core.animationNextDue
 import hex.vncvltvred.menrva.core.animationNextStep
 import hex.vncvltvred.menrva.core.CanvasPreset
@@ -431,8 +432,36 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         beginGalleryListing()?.let { readGalleryListing(it) }
     }
 
-    /** New artworks go in the open stack, as the gallery shows them. */
-    private fun newFolder(): String = store.newFolder(openStack?.dir)
+    /** Called on Main at operation admission, not by a delayed decode or each batch member. */
+    private fun creationDestination(): GalleryCreationDestination? =
+        store.captureNewArtworkDestination(openStack?.dir)
+
+    /** A failed allocation must not leak the newly constructed native session or open a blank path. */
+    private fun reserveNewSession(destination: GalleryCreationDestination, make: () -> CanvasSession): Pair<CanvasSession, String> {
+        val created = make()
+        try {
+            return created to store.reserveNewArtwork(destination)
+        } catch (failure: Exception) {
+            created.close()
+            throw failure
+        }
+    }
+
+    private fun startNew(then: () -> Unit = {}, failed: () -> Unit = { tell(tr("This artwork couldn't be saved.")) }, make: () -> CanvasSession) {
+        if (busy || session != null || earlierCopyBusy) return
+        val destination = creationDestination()
+        if (destination == null) {
+            tell(tr("the folder can't be read"))
+            return
+        }
+        start(then, failed) {
+            try {
+                reserveNewSession(destination, make)
+            } finally {
+                destination.destroy()
+            }
+        }
+    }
 
     /** The open artwork's session, while [screen] is the canvas. */
     var session by mutableStateOf<CanvasSession?>(null)
@@ -560,11 +589,10 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         presetStore.keep(userPresets, p)
         val bg = p.background.toInt()
         val rgb = listOf(((bg shr 16) and 255) / 255f, ((bg shr 8) and 255) / 255f, (bg and 255) / 255f)
-        start(then = { timeLapse.setSettings(hex.vncvltvred.menrva.core.TimeLapseSettings(p.timeLapseResolution, p.timeLapseQuality, p.timeLapseHevc)) }) {
-            val dir = newFolder()
+        startNew(then = { timeLapse.setSettings(hex.vncvltvred.menrva.core.TimeLapseSettings(p.timeLapseResolution, p.timeLapseQuality, p.timeLapseHevc)) }) {
             val s = CanvasSession.newCustomUntitled(presetWidth(p).coerceAtLeast(1u), presetHeight(p).coerceAtLeast(1u), p.dpi, rgb, !p.backgroundHidden)
             s.setNewProfile(p.profile)
-            s to dir
+            s
         }
     }
 
@@ -2226,17 +2254,16 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Makes a new artwork the size of a [screenWidth] × [screenHeight] pixel screen and opens it. */
-    fun newCanvas(screenWidth: Int, screenHeight: Int) = start {
+    fun newCanvas(screenWidth: Int, screenHeight: Int) = startNew {
         val (w, h) = screenCanvas(screenWidth, screenHeight)
-        val dir = newFolder()
-        CanvasSession(w.toUInt(), h.toUInt()) to dir
+        CanvasSession(w.toUInt(), h.toUInt())
     }
 
     /**
      * Makes a new artwork of [kind], a kind a plugin makes (`<id>.<key>`), the size of a [screenWidth] × [screenHeight]
      * pixel screen, and opens it, its plugin drawing it; told if the plugin couldn't make it.
      */
-    fun newKindCanvas(kind: String, screenWidth: Int, screenHeight: Int) = start(failed = { tell(tr("The plugin couldn't make this artwork.")) }) {
+    fun newKindCanvas(kind: String, screenWidth: Int, screenHeight: Int) = startNew(failed = { tell(tr("The plugin couldn't make this artwork.")) }) {
         val (w, h) = screenCanvas(screenWidth, screenHeight)
         val s = CanvasSession(w.toUInt(), h.toUInt())
         val made = plugins.plugins.openCanvas(kind, w.toUInt(), h.toUInt(), null)
@@ -2244,16 +2271,15 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             s.close()
             error("no artwork of kind $kind") // i18n: literal (for the log)
         }
-        s to newFolder()
+        s
     }
 
     /** Makes a new artwork as [preset] says (size, resolution, colour profile) and opens it. */
-    fun newCanvas(preset: CanvasPreset) = start {
-        val dir = newFolder()
+    fun newCanvas(preset: CanvasPreset) = startNew {
         val s = CanvasSession(presetWidth(preset), presetHeight(preset))
         s.setNewProfile(preset.profile)
         s.setDpi(preset.dpi)
-        s to dir
+        s
     }
 
     fun open(item: GalleryItem) = start(failed = { tell(tr("This artwork can't be opened.")) }) {
@@ -2261,9 +2287,9 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Photo: a picture from the phone's photos made a new artwork, and opened. */
-    fun importPhoto(uri: android.net.Uri) = start(failed = { tell(tr("This picture can't be opened.")) }) {
+    fun importPhoto(uri: android.net.Uri) = startNew(failed = { tell(tr("This picture can't be opened.")) }) {
         val image = readPicture(getApplication<Application>(), uri) ?: error(tr("the picture can't be read"))
-        CanvasSession.fromImageUntitled(image) to newFolder()
+        CanvasSession.fromImageUntitled(image)
     }
 
     /**
@@ -2275,37 +2301,52 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun importFiles(uris: List<android.net.Uri>, from: String = "Pocket's Import (picker)", said: (Int) -> Unit) { // i18n: literal (where it came from, for the log)
         val context: Application = getApplication()
+        val destination = creationDestination()
         viewModelScope.launch {
-            val came = mutableListOf<Pair<android.net.Uri, FileKind?>>()
-            for (uri in uris) {
-                var imported: BroughtIn? = null
-                try {
-                    withContext(Dispatchers.IO) {
-                        val work = currentCoroutineContext()
-                        imported = bringIn(context, uri) { work.ensureActive() }
-                    }
-                    val result = imported
-                    if (result?.kind == FileKind.Palette) {
-                        val stage = result.takePalette()
-                        if (stage != null) palettes.importStagedFile(stage, result.name).await()
-                    }
-                    came += uri to result?.kind
-                } catch (_: PaletteSourceTooLarge) {
-                    say(tr("Palettes"), tr("This file is too big for {0} on this device.", tr("Palettes")))
-                    came += uri to FileKind.Palette // the specific refusal was already told
-                } finally {
-                    imported?.close()
-                }
+            try {
+                importFilesCaptured(context, uris, from, said, destination)
+            } finally {
+                destination?.destroy()
             }
-            refreshAfterGalleryMutation()
-            // a plugin is asked about here, on Prefs › Plugins' question
-            came.firstOrNull { it.second == FileKind.Plugin }?.let { (uri, _) -> offerPlugin(uri, from) }
-            if (came.any { it.second == FileKind.Brushes }) {
-                if (session != null) addPendingBrushes() else tell(tr("Brushes will be added to the library when a canvas opens."))
-            }
-            val failed = came.count { it.second == null }
-            if (failed > 0) said(failed)
         }
+    }
+
+    private suspend fun importFilesCaptured(
+        context: Application,
+        uris: List<android.net.Uri>,
+        from: String,
+        said: (Int) -> Unit,
+        destination: GalleryCreationDestination?,
+    ) {
+        val came = mutableListOf<Pair<android.net.Uri, FileKind?>>()
+        for (uri in uris) {
+            var imported: BroughtIn? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val work = currentCoroutineContext()
+                    imported = bringIn(context, uri, destination) { work.ensureActive() }
+                }
+                val result = imported
+                if (result?.kind == FileKind.Palette) {
+                    val stage = result.takePalette()
+                    if (stage != null) palettes.importStagedFile(stage, result.name).await()
+                }
+                came += uri to result?.kind
+            } catch (_: PaletteSourceTooLarge) {
+                say(tr("Palettes"), tr("This file is too big for {0} on this device.", tr("Palettes")))
+                came += uri to FileKind.Palette // the specific refusal was already told
+            } finally {
+                imported?.close()
+            }
+        }
+        refreshAfterGalleryMutation()
+        // a plugin is asked about here, on Prefs › Plugins' question
+        came.firstOrNull { it.second == FileKind.Plugin }?.let { (uri, _) -> offerPlugin(uri, from) }
+        if (came.any { it.second == FileKind.Brushes }) {
+            if (session != null) addPendingBrushes() else tell(tr("Brushes will be added to the library when a canvas opens."))
+        }
+        val failed = came.count { it.second == null }
+        if (failed > 0) said(failed)
     }
 
     /** A classified palette owns its exact admitted stage until the installation takes it. */
@@ -2318,7 +2359,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The file at [uri] classified/imported off Main; a palette carries the exact stage instead of its URI. */
-    private fun bringIn(context: Application, uri: android.net.Uri, check: () -> Unit): BroughtIn? {
+    private fun bringIn(context: Application, uri: android.net.Uri, destination: GalleryCreationDestination?, check: () -> Unit): BroughtIn? {
         val name = providedName(context, uri)
         var requested = GalleryCaptureKind.HeaderOnly
         val selected = try {
@@ -2359,7 +2400,12 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                 hex.vncvltvred.menrva.core.ZipKind.Swatches -> return selected?.takeStage()?.let { BroughtIn(FileKind.Palette, name, it) }
                 else -> {}
             }
-            val dir = newFolder()
+            // Non-artwork imports above do not require a Gallery destination.
+            // Each artwork in this batch uses the single operation-owned receipt.
+            val dir = destination?.let { owner ->
+                runCatching { store.reserveNewArtwork(owner) }
+                    .onFailure { Log.e(TAG, "reserving an imported artwork", it) }.getOrNull()
+            } ?: return null
             val title = name?.substringBeforeLast('.')?.trim()?.ifBlank { null }
             val model = zip != null && hex.vncvltvred.menrva.core.unpackModelArtwork(zip.path, dir)
             val ok = model || when (importKind(name, context.contentResolver.getType(uri), head)) {

@@ -437,10 +437,11 @@ pub use gallery::finder::{
 };
 pub use gallery::{
     ArtworkStore, DELETE_UNDONE, DragRest, GALLERY_MORE_ALONE, GALLERY_SPRING_MS, GalleryAction, GalleryArtwork,
-    GalleryArtworkReceipt, GalleryButton, GalleryDragSource, GalleryDropGap, GalleryEntry, GalleryHeaderFit,
-    GalleryListStatus, GalleryPick, GalleryPickAvailability, GalleryRestoreOutcome, GalleryRestoreReceipt,
-    GalleryStackPick, GalleryStackRename, ZipKind, gallery_columns, gallery_header_fit, gallery_pick,
-    gallery_pick_availability, gallery_pick_ending, gallery_pick_ending_ref, gallery_spring_ms, zip_file_kind,
+    GalleryArtworkReceipt, GalleryButton, GalleryCreationDestination, GalleryDragSource, GalleryDropGap, GalleryEntry,
+    GalleryHeaderFit, GalleryListStatus, GalleryPick, GalleryPickAvailability, GalleryRestoreOutcome,
+    GalleryRestoreReceipt, GalleryStackPick, GalleryStackRename, ZipKind, gallery_columns, gallery_header_fit,
+    gallery_pick, gallery_pick_availability, gallery_pick_ending, gallery_pick_ending_ref, gallery_spring_ms,
+    zip_file_kind,
 };
 pub use gestures::{
     GestureOption, GesturePurpose, GestureSettings, KeptGestures, MAX_DELAY_S, MIN_DELAY_S, ModifyTap, Trigger,

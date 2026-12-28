@@ -2446,6 +2446,189 @@ fn captured_order(dir: &OrderDirectory) -> std::io::Result<Option<OrderFile>> {
     }))
 }
 
+/// Reserve exactly one new artwork child of an already admitted parent. An occupied leaf,
+/// including an empty directory, is never ours; try another generated name instead.
+/// The success receipt includes the written first-save marker in our own new directory.
+#[cfg(unix)]
+fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result<Option<PathBuf>> {
+    use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, unlinkat};
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = parent.pin.path.join(name);
+    parent.verify()?;
+    match mkdirat(&parent.pin._file, name, Mode::from_bits_truncate(0o777)) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::EXIST) => return Ok(None),
+        Err(e) => return Err(crate::storage::noted(e.into())),
+    }
+    let child = fs::File::from(openat(
+        &parent.pin._file,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let same = |a: &fs::Metadata, b: &fs::Metadata| a.dev() == b.dev() && a.ino() != 0 && a.ino() == b.ino();
+    let verify = || -> std::io::Result<()> {
+        parent.verify()?;
+        let real = fs::symlink_metadata(&dir)?;
+        if !real.is_dir() || !same(&real, &child.metadata()?) {
+            return Err(duplicate_error("new Gallery folder changed during reservation"));
+        }
+        parent.verify()
+    };
+    verify()?;
+    let marker = fs::File::from(
+        openat(
+            &child,
+            UNSAVED,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o666),
+        )
+        .map_err(|e| crate::storage::noted(e.into()))?,
+    );
+    let marker_path = dir.join(UNSAVED);
+    let verify_marker = || -> std::io::Result<()> {
+        verify()?;
+        let real = fs::symlink_metadata(&marker_path)?;
+        if !real.is_file() || !same(&real, &marker.metadata()?) {
+            return Err(duplicate_error("new Gallery reservation marker changed"));
+        }
+        Ok(())
+    };
+    let result = crate::storage::write_opened(&marker_path, &marker, std::process::id().to_string().as_bytes())
+        .and_then(|_| verify_marker());
+    if let Err(e) = result {
+        // Clean ONLY the exact incomplete marker and empty directory we opened.
+        // A substituted or unexpectedly nonempty directory is left for inspection.
+        if verify_marker().is_ok() && unlinkat(&child, UNSAVED, AtFlags::empty()).is_ok() && verify().is_ok() {
+            let _ = unlinkat(&parent.pin._file, name, AtFlags::REMOVEDIR);
+        }
+        return Err(e);
+    }
+    Ok(Some(dir))
+}
+
+#[cfg(windows)]
+fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result<Option<PathBuf>> {
+    use std::io::Write as _;
+    let dir = parent.pin.path.join(name);
+    parent.verify()?;
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(e) => return Err(crate::storage::noted(e)),
+    }
+    let child = OrderDirectory::capture(&dir)?;
+    parent.verify()?;
+    child.verify()?;
+    let path = dir.join(UNSAVED);
+    let mut marker = crate::storage::create_new(&path)?;
+    let result = marker
+        .write_all(std::process::id().to_string().as_bytes())
+        .and_then(|_| marker.sync_new(&path))
+        .and_then(|_| parent.verify())
+        .and_then(|_| child.verify())
+        .and_then(|_| marker.owned_path(&path)?.verify());
+    if let Err(e) = result {
+        let owned = marker.owned_path(&path);
+        drop(marker);
+        if parent.verify().is_ok() && child.verify().is_ok() && owned.is_ok_and(|m| m.remove().is_ok()) {
+            // The pinned directory must be released before removing its empty name.
+            let OrderDirectory { pin, _no_delete } = child;
+            drop(_no_delete);
+            if parent.verify().is_ok() && pin.verify().is_ok() {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+        return Err(e);
+    }
+    Ok(Some(dir))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn reserve_artwork_child(_: &OrderDirectory, _: &str) -> std::io::Result<Option<PathBuf>> {
+    Err(duplicate_error("exclusive Gallery reservation is unavailable"))
+}
+
+/// The exact Gallery container chosen before a mobile operation starts decoding.
+/// Holding this receipt does not prevent the user from changing the visible
+/// route. The native owner must be reverified at the actual reservation.
+#[derive(uniffi::Object)]
+pub struct GalleryCreationDestination {
+    root: DuplicateDir,
+    stack: Option<DuplicateDir>,
+}
+
+impl ArtworkStore {
+    fn capture_creation_destination(&self, folder: Option<String>) -> std::io::Result<GalleryCreationDestination> {
+        let _keeping = keeping();
+        if !self.maintain_lists {
+            return Err(duplicate_error("read-only Gallery cannot reserve artwork"));
+        }
+        let root = DuplicateDir::capture(&self.root)?;
+        let stack = match folder {
+            None => None,
+            Some(folder) => {
+                let path = Path::new(&folder);
+                if path == self.root || !self.owns_listing(path) || !listing_stack_named(path) {
+                    return Err(duplicate_error("original Gallery stack is unavailable"));
+                }
+                Some(DuplicateDir::capture(path)?)
+            }
+        };
+        root.verify()?;
+        if let Some(stack) = &stack {
+            stack.verify()?;
+        }
+        Ok(GalleryCreationDestination { root, stack })
+    }
+
+    fn reserve_creation_destination(
+        &self,
+        destination: &GalleryCreationDestination,
+        mut next_name: impl FnMut() -> String,
+    ) -> std::io::Result<PathBuf> {
+        let _keeping = keeping();
+        if !self.maintain_lists || destination.root.path != self.root {
+            return Err(duplicate_error("foreign Gallery creation destination"));
+        }
+        let root = OrderDirectory::capture(&self.root)?;
+        if !destination.root.same_owner(&root.pin) {
+            return Err(duplicate_error("original Gallery root changed"));
+        }
+        let stack = match &destination.stack {
+            None => None,
+            Some(captured) => {
+                let stack = OrderDirectory::capture(&captured.path)?;
+                if !captured.same_owner(&stack.pin)
+                    || !self.owns_listing(&captured.path)
+                    || !listing_stack_named(&captured.path)
+                {
+                    return Err(duplicate_error("original Gallery stack changed"));
+                }
+                Some(stack)
+            }
+        };
+        let parent = stack.as_ref().unwrap_or(&root);
+        for _ in 0..32 {
+            let name = next_name();
+            if !is_fresh_name(&name) {
+                return Err(duplicate_error("invalid fresh Gallery name"));
+            }
+            root.verify()?;
+            parent.verify()?;
+            if stack.is_some() && (!self.owns_listing(&parent.pin.path) || !listing_stack_named(&parent.pin.path)) {
+                return Err(duplicate_error("original Gallery stack changed"));
+            }
+            if let Some(dir) = reserve_artwork_child(parent, &name)? {
+                root.verify()?;
+                parent.verify()?;
+                return Ok(dir);
+            }
+        }
+        Err(duplicate_error("too many occupied Gallery reservation names"))
+    }
+}
+
 // A move is a distinct admission from an order-file update. In particular, replacing an
 // empty directory on Unix is a successful ordinary rename, not a collision error. That
 // directory may be another accepted artwork's new-folder reservation before its marker is
@@ -5625,6 +5808,23 @@ impl ArtworkStore {
             .max_by_key(|a| a.modified_ms)
     }
 
+    /// Capture the actual root or named direct stack at the user's operation
+    /// admission. Unlike the legacy path-only API, none means refusal.
+    pub fn capture_new_artwork_destination(&self, folder: Option<String>) -> Option<Arc<GalleryCreationDestination>> {
+        self.capture_creation_destination(folder).ok().map(Arc::new)
+    }
+
+    /// Reserve exclusively in that very same container. A vanished, damaged
+    /// or replaced stack is an error, not permission to fall back to root.
+    pub fn reserve_new_artwork(
+        &self,
+        destination: Arc<GalleryCreationDestination>,
+    ) -> Result<String, crate::MobileError> {
+        self.reserve_creation_destination(&destination, fresh_name)
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .map_err(|err| crate::MobileError::File { reason: err.to_string() })
+    }
+
     /// A new, empty folder for an artwork in `folder` (a stack's, or none for the gallery). A stack
     /// gone meanwhile (emptied, deleted, the app holding on to it) isn't made again without its
     /// name file, which would hide the artwork: it goes in the gallery.
@@ -7319,6 +7519,63 @@ mod tests {
         assert_eq!(fs::read(second.join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
         assert_eq!(fs::read(inside.join(ARTWORK_FILE)).unwrap().as_slice(), good);
         assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap().as_slice(), order);
+    }
+
+    #[test]
+    fn mobile_creation_destination_reserves_only_the_original_container() {
+        let root = std::env::temp_dir().join(format!("menrva-mobile-destination-{}", fresh_name()));
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let a = artwork(&store, "A", None);
+        let b = artwork(&store, "B", None);
+        let stack = store.stack(vec![a, b]);
+        let first = store.capture_new_artwork_destination(Some(stack.clone())).unwrap();
+        let root_choice = store.capture_new_artwork_destination(None).unwrap();
+        let occupied = Path::new(&stack).join(fresh_name());
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("foreign"), b"untouched").unwrap();
+        let name = fresh_name();
+        let occupied_name = name_of(&occupied);
+        let mut names = [occupied_name, name.clone()].into_iter();
+        let reserved = store.reserve_creation_destination(&first, || names.next().unwrap()).unwrap();
+        assert_eq!(reserved, Path::new(&stack).join(name));
+        assert_eq!(fs::read_to_string(reserved.join(UNSAVED)).unwrap(), std::process::id().to_string());
+        assert_eq!(fs::read(occupied.join("foreign")).unwrap(), b"untouched");
+        assert!(!occupied.join(UNSAVED).exists());
+        let root_new = store.reserve_new_artwork(root_choice.clone()).unwrap();
+        assert_eq!(Path::new(&root_new).parent(), Some(root.as_path()));
+        // A later batch member still belongs to A, not the route now shown.
+        let another = store.reserve_new_artwork(first.clone()).unwrap();
+        assert_eq!(Path::new(&another).parent(), Some(Path::new(&stack)));
+
+        // Marker write failure must not offer an unreserved path or touch an occupied leaf.
+        let failed_name = fresh_name();
+        let full = crate::storage::simulated::FullDisk::at(Path::new(&stack), 0);
+        assert!(store.reserve_creation_destination(&first, || failed_name.clone()).is_err());
+        assert!(full.refused() > 0);
+        drop(full);
+        assert!(!Path::new(&stack).join(failed_name).join(ARTWORK_FILE).exists());
+        assert_eq!(fs::read(occupied.join("foreign")).unwrap(), b"untouched");
+
+        let retired = root.join("retired-stack");
+        fs::rename(&stack, &retired).unwrap();
+        assert!(store.reserve_new_artwork(first.clone()).is_err());
+        fs::create_dir(&stack).unwrap();
+        fs::write(Path::new(&stack).join(STACK_FILE), br#"{"name":"Stack"}"#).unwrap();
+        assert!(store.reserve_new_artwork(first).is_err(), "same pathname is not the admitted container");
+        assert_eq!(fs::read_dir(&stack).unwrap().count(), 1);
+        assert_eq!(fs::read(retired.join(name_of(&occupied)).join("foreign")).unwrap(), b"untouched");
+        let replacement = store.capture_new_artwork_destination(Some(stack.clone())).unwrap();
+        assert!(store.reserve_new_artwork(replacement).unwrap().starts_with(&stack));
+        assert!(
+            store
+                .capture_new_artwork_destination(Some(retired.join("not-a-stack").to_string_lossy().into_owned()))
+                .is_none()
+        );
+        let read_only = ArtworkStore::for_reading(store.root());
+        assert!(read_only.reserve_new_artwork(root_choice).is_err());
+        drop(read_only);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
