@@ -930,8 +930,20 @@ struct Projector {
     material_pipeline: wgpu::RenderPipeline,
     material_layout: wgpu::BindGroupLayout,
     material_uniforms: [wgpu::Buffer; 2],
+    /// Plain roughness and metalness each have their own live uniform.
+    /// A retained group here binds only this Projector's own white texel,
+    /// sampler and that exact uniform, never an external brush source.
+    plain_material_looks: [std::sync::OnceLock<wgpu::BindGroup>; 2],
     source_sampler: wgpu::Sampler,
     white: wgpu::TextureView,
+    #[cfg(test)]
+    former_eager_material_look: bool,
+    #[cfg(test)]
+    material_look_calls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    material_look_creations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    sourced_material_look_creations: std::sync::atomic::AtomicUsize,
     /// What reads a stroke's grain along the model's axes into the texture's space: its pipeline,
     /// the dilation into the grain's own format, its uniform, and the picture it makes (the
     /// texture's size; viewed whole and as an array of one, as a canvas reads grains).
@@ -3111,21 +3123,10 @@ impl MeshView {
             0,
             bytemuck::bytes_of(&MaterialUniform { space, look: [look.amount.clamp(0.0, 1.0), tile, has_source, 0.0] }),
         );
-        let look_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("material look"),
-            layout: &projector.material_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(look.source.unwrap_or(&projector.white)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&projector.source_sampler),
-                },
-            ],
-        });
+        let Some(look_bind) = projector.material_look_bind(gpu, slot, look.source, !gpu.is_lost() && gpu.errors() == 0)
+        else {
+            return;
+        };
         // the part in its texture's space, each texel the amount where the colour has coverage
         {
             let bind = projector.bind(gpu, coverage, None);
@@ -3143,7 +3144,7 @@ impl MeshView {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &bind, &[]);
-            pass.set_bind_group(1, &look_bind, &[]);
+            pass.set_bind_group(1, look_bind.as_ref(), &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             let carry = &projector.material_pipeline;
@@ -4317,6 +4318,15 @@ impl Projector {
             material_pipeline,
             material_layout,
             material_uniforms: [material_uniform(), material_uniform()],
+            plain_material_looks: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            #[cfg(test)]
+            former_eager_material_look: false,
+            #[cfg(test)]
+            material_look_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            material_look_creations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            sourced_material_look_creations: std::sync::atomic::AtomicUsize::new(0),
             source_sampler,
             white,
             grain_pipeline,
@@ -4369,6 +4379,56 @@ impl Projector {
         for part in round {
             scissor(pass, part);
             draw(pass);
+        }
+    }
+
+    /// The plain look's resources are invariant for this slot for the
+    /// Projector's lifetime. Its uniform contents are still written on
+    /// every admitted draw by material_into, exactly as for a sourced look.
+    /// A supplied texture (even a white or same-byte image) is a different
+    /// owner and follows the former temporary binding path.
+    fn material_look_bind<'a>(
+        &'a self,
+        gpu: &Gpu,
+        slot: usize,
+        source: Option<&wgpu::TextureView>,
+        device_healthy: bool,
+    ) -> Option<std::borrow::Cow<'a, wgpu::BindGroup>> {
+        let uniform = self.material_uniforms.get(slot)?;
+        let plain = self.plain_material_looks.get(slot)?;
+        #[cfg(test)]
+        {
+            self.material_look_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        let former = self.former_eager_material_look;
+        #[cfg(not(test))]
+        let former = false;
+        let make = || {
+            #[cfg(test)]
+            {
+                self.material_look_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if source.is_some() {
+                    self.sourced_material_look_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("material look"),
+                layout: &self.material_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(source.unwrap_or(&self.white)),
+                    },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.source_sampler) },
+                ],
+            })
+        };
+        if source.is_some() || former || !device_healthy {
+            Some(std::borrow::Cow::Owned(make()))
+        } else {
+            Some(std::borrow::Cow::Borrowed(plain.get_or_init(make)))
         }
     }
 
@@ -7075,6 +7135,240 @@ mod tests {
         assert_eq!(paired(&mut view), revealed);
         assert_eq!(view.projection_range_work.snapshot_refills, 3);
         assert_eq!(view.projection_range_work.former_flatten_calls * 2, view.projection_range_work.calls);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_plain_material_look_keeps_slot_uniform_and_no_external_source_owner() {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::stroke::Stamp;
+        use std::borrow::Cow;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PLAIN MATERIAL LOOK");
+        };
+        const SIDE: u32 = 32;
+        const SCREEN: u32 = 96;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -2 -1 0\nv -0.1 -1 0\nv -0.1 1 0\nv -2 1 0\n\
+             v 0.1 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.1 1 0\n\
+             vt 0.2 0.2\nvt 0.8 0.2\nvt 0.8 0.8\nvt 0.2 0.8\n\
+             vt 0.3 0.1\nvt 0.9 0.1\nvt 0.9 0.7\nvt 0.3 0.7\n\
+             usemtl A\nf 1/1 2/2 3/3 4/4\nusemtl B\nf 5/5 6/6 7/7 8/8\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mesh.parts.len(), 2);
+        let black = material_source(&gpu, 1, &[0]).unwrap();
+        let white = material_source(&gpu, 1, &[255]).unwrap();
+        let pattern =
+            material_source(&gpu, 4, &[11, 95, 42, 230, 160, 52, 240, 77, 250, 81, 133, 34, 65, 210, 99, 188]).unwrap();
+        // These are distinct external resources, including an exact white
+        // texel that is not the Projector's own white.
+        let sources = [&black, &white, &pattern];
+        let steps = [
+            (0, [Some(0), Some(2)]),
+            (1, [None, Some(2)]),
+            (0, [None, None]),
+            (1, [Some(1), None]),
+            (0, [None, None]),
+            (1, [Some(0), Some(2)]),
+            (0, [None, Some(2)]),
+        ];
+        let count = |p: &Projector| {
+            use std::sync::atomic::Ordering::Relaxed;
+            (
+                p.material_look_calls.load(Relaxed),
+                p.material_look_creations.load(Relaxed),
+                p.sourced_material_look_creations.load(Relaxed),
+            )
+        };
+        let run = |former: bool| {
+            let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+            let mut projector = Projector::new(&gpu);
+            projector.former_eager_material_look = former;
+            // Controlled policy input, not an actual device-loss test: a
+            // known-unhealthy request must not publish a cold plain slot.
+            let cold = projector.material_look_bind(&gpu, 0, None, false).unwrap();
+            assert!(matches!(&cold, Cow::Owned(_)));
+            drop(cold);
+            assert!(projector.plain_material_looks.iter().all(|p| p.get().is_none()));
+            assert_ne!(white, projector.white);
+            let baseline = count(&projector);
+            assert_eq!(baseline, (1, 1, 0));
+            view.projector = Some(projector);
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            view.show_environment(&gpu, false);
+            let mut retained: [Option<wgpu::BindGroup>; 2] = [None, None];
+            let mut results = Vec::new();
+            for (phase, (part, source_ids)) in steps.into_iter().enumerate() {
+                let mut screen_doc = Document::new(SCREEN, SCREEN);
+                let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
+                let color_style = StrokeStyle::new(StrokeTool::Paint, [0.6, 0.3, 0.2], 1.0);
+                screen.begin_stroke(screen_doc.current(), color_style);
+                screen.add_stamps(&[Stamp::round(Vec2::new(48.0, 48.0), 35.0, 1.0)]);
+                screen.render(&gpu, &mut screen_doc, None);
+                let target = |amount| {
+                    let mut doc = Document::new(SIDE, SIDE);
+                    doc.background_visible = false;
+                    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+                    canvas.begin_drawn_stroke(doc.current(), StrokeStyle::new(StrokeTool::Paint, [amount; 3], 1.0));
+                    (doc, canvas)
+                };
+                let (mut color_doc, mut color) = target(0.6);
+                let amounts = [0.2 + phase as f32 * 0.07, 0.8 - phase as f32 * 0.06];
+                let (mut rough_doc, mut rough) = target(amounts[0]);
+                let (mut metal_doc, mut metal) = target(amounts[1]);
+                let mut e = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("native plain material") });
+                let reach = view.project_stroke(
+                    &gpu,
+                    &mut e,
+                    part,
+                    screen.stroke_view(),
+                    IRect::from_size(SCREEN, SCREEN),
+                    SCREEN,
+                    SCREEN,
+                    color.stroke_target(),
+                );
+                assert!(!reach.is_empty());
+                gpu.queue.submit([e.finish()]);
+                let mut e = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("native two exact slots") });
+                for (slot, canvas) in [(0, &rough), (1, &metal)] {
+                    let look = MaterialLook {
+                        amount: amounts[slot],
+                        source: source_ids[slot].map(|id| sources[id]),
+                        tile: 80.0 + 11.0 * phase as f32 + 17.0 * slot as f32,
+                        follows_camera: phase % 2 == slot,
+                    };
+                    if phase % 2 == 0 {
+                        view.project_material(
+                            &gpu,
+                            &mut e,
+                            part,
+                            slot,
+                            color.stroke_view(),
+                            &look,
+                            canvas.stroke_target(),
+                        );
+                    } else {
+                        view.carry_material(
+                            &gpu,
+                            &mut e,
+                            part,
+                            slot,
+                            color.stroke_view(),
+                            &look,
+                            canvas.stroke_target(),
+                            &[IRect::from_size(SIDE, SIDE)],
+                            true,
+                        );
+                    }
+                    let p = view.projector.as_ref().unwrap();
+                    let cached = p.plain_material_looks[slot].get();
+                    if !former && source_ids[slot].is_none() {
+                        let b = cached.unwrap();
+                        if let Some(old) = &retained[slot] {
+                            assert_eq!(b, old);
+                        } else {
+                            retained[slot] = Some(b.clone());
+                        }
+                    } else {
+                        assert_eq!(cached, retained[slot].as_ref(), "external source cannot initialize or replace");
+                    }
+                }
+                // The actual roughness and metalness writes use one submission
+                // but distinct live buffers. Changing slot 1 must not rewrite
+                // slot 0's uniform or redirect the earlier encoded command.
+                gpu.queue.submit([e.finish()]);
+                let finish = |canvas: &mut Canvas, doc: &mut Document| {
+                    canvas.stroke_drawn(reach);
+                    canvas.end_stroke();
+                    canvas.render(&gpu, doc, None);
+                    canvas.read_layer(&gpu, doc.current()).unwrap()
+                };
+                let cp = finish(&mut color, &mut color_doc);
+                let rp = finish(&mut rough, &mut rough_doc);
+                let mp = finish(&mut metal, &mut metal_doc);
+                assert!(cp.chunks_exact(4).any(|p| p[3] > 0));
+                for pixels in [&rp, &mp] {
+                    assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+                }
+                if source_ids[0] == Some(0) {
+                    assert!(rp.chunks_exact(4).all(|p| p[..3] == [0; 3]));
+                } else {
+                    assert!(rp.chunks_exact(4).any(|p| p[0] > 0));
+                }
+                if phase == 2 {
+                    assert_ne!(rp, mp, "the two plain slots really use different live amounts");
+                    assert!(rough.undo_step().is_some());
+                    rough.undo();
+                    rough.render(&gpu, &mut rough_doc, None);
+                    assert!(rough.read_layer(&gpu, rough_doc.current()).unwrap().iter().all(|&v| v == 0));
+                    assert_eq!(metal.read_layer(&gpu, metal_doc.current()).unwrap(), mp);
+                    assert!(rough.redo_step().is_some());
+                    rough.redo();
+                    rough.render(&gpu, &mut rough_doc, None);
+                    assert_eq!(rough.read_layer(&gpu, rough_doc.current()).unwrap(), rp);
+                }
+                view.set_albedo_view(&gpu, part, color.composite_view());
+                view.set_channel_view(&gpu, part, 1, Some(rough.composite_view()));
+                view.set_channel_view(&gpu, part, 2, Some(metal.composite_view()));
+                let pixels = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
+                assert!(pixels.chunks_exact(4).any(|p| p[3] == 255));
+                // Public rejection paths: invalid part and invalid uniform slot
+                // must not create a look binding or record a paint draw.
+                let before = count(view.projector.as_ref().unwrap());
+                let mut invalid = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("native refused material") });
+                let look = MaterialLook { amount: 1.0, source: None, tile: 100.0, follows_camera: false };
+                view.project_material(
+                    &gpu,
+                    &mut invalid,
+                    usize::MAX,
+                    0,
+                    color.stroke_view(),
+                    &look,
+                    rough.stroke_target(),
+                );
+                view.project_material(
+                    &gpu,
+                    &mut invalid,
+                    part,
+                    usize::MAX,
+                    color.stroke_view(),
+                    &look,
+                    metal.stroke_target(),
+                );
+                gpu.queue.submit([invalid.finish()]);
+                assert_eq!(before, count(view.projector.as_ref().unwrap()));
+                results.push((reach, cp, rp, mp, pixels));
+            }
+            let p = view.projector.as_ref().unwrap();
+            if !former {
+                assert!(retained.iter().all(Option::is_some));
+                assert_ne!(retained[0], retained[1], "two material slots cannot alias");
+            }
+            let totals = count(p);
+            let work = (totals.0 - baseline.0, totals.1 - baseline.1, totals.2 - baseline.2);
+            assert!(p.material_look_bind(&gpu, usize::MAX, Some(&white), true).is_none());
+            assert_eq!(count(p), totals);
+            let retry = p.material_look_bind(&gpu, 0, None, false).unwrap();
+            assert!(matches!(retry, Cow::Owned(_)));
+            assert_eq!(p.plain_material_looks[0].get(), retained[0].as_ref());
+            assert_eq!(count(p), (totals.0 + 1, totals.1 + 1, totals.2));
+            (results, work)
+        };
+        let (former, before) = run(true);
+        let (current, after) = run(false);
+        assert_eq!(former, current, "actual color, changing material pixels, coverage and final viewport");
+        assert_eq!(before, (14, 14, 7));
+        assert_eq!(after, (14, 9, 7), "only two retained plain groups; all seven external groups are temporary");
         assert_eq!(gpu.errors(), 0);
     }
 
