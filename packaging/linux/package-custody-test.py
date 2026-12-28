@@ -156,7 +156,7 @@ def deb_invocation_fixtures(base):
         path.write_text(text)
         path.chmod(0o755)
 
-    def attempt(label, component, relative, host_arch, valid=True, malformed_template=False):
+    def attempt(label, component, relative, host_arch, valid=True, malformed_template=False, caller_umask=0o077):
         case = base / label
         checkout = case / ("source " + component if valid else "source")
         linux = checkout / "packaging/linux"
@@ -227,7 +227,7 @@ pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
             "UNEXPECTED_TOOL": str(unexpected),
         }
         result = subprocess.run(["bash", str(linux/"package.sh"), "--skip-build", "--formats", "deb"],
-                                cwd=caller, env=env, capture_output=True, text=True, timeout=20, umask=0o077)
+                                cwd=caller, env=env, capture_output=True, text=True, timeout=20, umask=caller_umask)
         assert not unexpected.exists(), (label, result.stdout, result.stderr)
         assert verify.read_text().splitlines()==[version,version,version+"-mismatch"]
         assert original_app.read_bytes()==binary_before and native.read_bytes()==b"synthetic webview"
@@ -250,6 +250,11 @@ pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
         assert output.is_file()
         assert all(path.stat().st_mode & 0o7777 == 0o755
                    for path in (stage, *stage.rglob("*")) if path.is_dir())
+        assert all(path.stat().st_mode & 0o7777 == 0o644
+                   for path in (stage / "usr/share").rglob("*") if path.is_file())
+        assert all((stage / name).stat().st_mode & 0o7777 == mode for name, mode in (
+            ("usr/bin/menrva", 0o755), ("usr/bin/procraft", 0o755),
+            ("usr/lib/procraft/libprocraft_web_view.so", 0o644)))
         assert record["cwd"] == str(checkout)
         assert record["version"] == record["app_version"] == version
         assert record["target"] == str(target)
@@ -278,10 +283,12 @@ pathlib.Path(os.environ["NFPM_MARKER"]).write_text(json.dumps({
         ("dollar-colon", "${VERSION}: paint # note", False, "arm64"),
     ):
         attempt(label, component, relative, arch)
+    for mask in (0o022, 0o027):
+        attempt(f"umask-{mask:03o}", "ordinary", True, "x86_64", caller_umask=mask)
     attempt("newline", "bad\nname", True, "x86_64", valid=False)
     attempt("carriage", "bad\rname", False, "x86_64", valid=False)
     attempt("malformed-template", "ordinary", True, "x86_64", valid=False, malformed_template=True)
-    print("Actual DEB shell invocation: six literal-path and three pre-nFPM refusal fixtures passed (real fixture DEBs).")
+    print("Actual DEB shell invocation: eight literal-path/umask and three pre-nFPM refusal fixtures passed (real fixture DEBs).")
 
 
 def cargo_artifact_fixtures(base):
@@ -601,8 +608,8 @@ def deb_output_fixtures(base):
             "usr/share/doc/procraft/LICENSE-APACHE": 0o644,
             "usr/share/doc/procraft/NOTICE": 0o644,
             "usr/share/doc/procraft/ATTRIBUTION.md": 0o644,
-            "usr/share/icons/hicolor/32x32/apps/menrva.png": 0o664,
-            "usr/share/extra words/fixture": 0o640,
+            "usr/share/icons/hicolor/32x32/apps/menrva.png": 0o644,
+            "usr/share/extra words/fixture": 0o644,
         }
         for name, mode in paths.items():
             p = stage / name

@@ -82,9 +82,16 @@ def inventory(stage):
                 sha.update(chunk)
                 md5.update(chunk)
         check(size == info.st_size, f"staged Debian member changed: {name}")
-        # The three explicit recipe modes override the source. nFPM's
-        # default umask 0002 applies to regular files in the usr/share tree.
-        mode = RECIPE_MODES.get(name, stat.S_IMODE(info.st_mode) & ~0o002)
+        # The three explicit recipe modes override the source. The public
+        # usr/share tree has already been normalized in the private stage:
+        # do not qualify unreadable or group-writable resources.
+        # https://www.debian.org/doc/debian-policy/ch-files.html#permissions-and-owners
+        if name.startswith("usr/share/"):
+            check(stat.S_IMODE(info.st_mode) == 0o644,
+                  f"wrong staged public resource mode: {name}")
+            mode = 0o644
+        else:
+            mode = RECIPE_MODES.get(name, stat.S_IMODE(info.st_mode) & ~0o002)
         files[name] = (size, sha.hexdigest(), md5.hexdigest(), mode)
     check(REQUIRED <= files.keys(), "missing required staged Debian payload")
     return directories, files
