@@ -342,6 +342,54 @@ struct SlideWidthWork {
     repaints: usize,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SetRowWork {
+    allocated: usize,
+    icons: usize,
+    names: usize,
+    editors: usize,
+}
+
+/// The ordinary label is drawn with the bundled Inter-SemiBold at 14 points, at most two
+/// rows. These printable ranges (and the generated ellipsis) are covered by that face and
+/// do not require system shaping or combining-mark placement. Names outside them retain
+/// the former text path: the renderer could use a fallback with a different ink extent.
+fn bounded_set_label(name: &str) -> bool {
+    name.chars().all(|c| {
+        matches!(c,
+            ' '..='~' | '\u{00a0}'..='\u{00ac}' | '\u{00ae}'..='\u{0148}' | '\u{014a}'..='\u{017f}'
+            | '\u{0391}'..='\u{03a1}' | '\u{03a3}'..='\u{03a9}' | '\u{03b1}'..='\u{03c9}'
+            | '\u{0410}'..='\u{044f}' | '\u{2010}'..='\u{2015}' | '\u{2018}'..='\u{201f}'
+            | '\u{2020}'..='\u{2022}' | '\u{2026}' | '\u{2032}'..='\u{2034}'
+        )
+    })
+}
+
+/// Whether a set row's box/icon, then its name, can contribute visible ink. The extra
+/// row-height halo preserves ordinary glyph overhang and antialiasing at a partial clip;
+/// the edit is always run even offscreen, since focus and its eventual commit belong to it.
+fn set_row_paint(ui: &Ui, outer: Rect, name: &str, renaming: bool) -> (bool, bool) {
+    if renaming {
+        return (true, true);
+    }
+    if !ui.is_visible() {
+        return (false, false);
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let inverse = ui.ctx().layer_transform_from_global(ui.layer_id()).map_or(1.0, |t| t.scaling);
+    if !ppp.is_finite() || ppp <= 0.0 || !inverse.is_finite() || inverse <= 0.0 {
+        return (true, true);
+    }
+    // A pixel in local points, including a scaled floating panel. The fill's antialias
+    // and the icon are kept near the clip even when the row itself is just outside.
+    let pixel = inverse.max(1.0) / ppp;
+    let box_visible = ui.is_rect_visible(outer.expand(2.0 * pixel));
+    let name_visible =
+        box_visible || ui.is_rect_visible(outer.expand(SET_HEIGHT + 4.0 * pixel)) || !bounded_set_label(name);
+    (box_visible, name_visible)
+}
+
 #[derive(Default)]
 pub struct Library {
     /// Floating in a window of its own: what its strips had done to them this frame.
@@ -450,6 +498,10 @@ pub struct Library {
     former_list_rows: bool,
     #[cfg(test)]
     list_row_snapshot_bytes: usize,
+    #[cfg(test)]
+    former_set_rows: bool,
+    #[cfg(test)]
+    set_row_work: SetRowWork,
     /// Where the search's results were last drawn, by brush number (none while it isn't in use).
     result_rects: Vec<(u64, Rect)>,
     /// The brush shown highlighted last frame: the one in use, where it is listed.
@@ -838,6 +890,7 @@ impl Library {
         #[cfg(test)]
         {
             self.list_row_snapshot_bytes = 0;
+            self.set_row_work = SetRowWork::default();
         }
         let library = session.brush_library();
         self.keep_preview_owners(&library);
@@ -2056,13 +2109,36 @@ impl Library {
         let width = ui.available_width();
         let (outer, response) = ui.allocate_exact_size(vec2(width, SET_HEIGHT), Sense::click());
         let rect = outer.shrink2(vec2(12.0, 0.0));
-        ui.painter().rect_filled(rect, 12, fill.unwrap_or_else(|| panel::row_fill(selected, SET_CELL)));
+        // All rows still allocate and return the same click response and full geometry.
+        // A hidden row is not removed from the list: scrolling, set menus and drop
+        // placement use these rectangles, and the separate lifted set paints as before.
+        let renaming = self.renaming_set.as_ref().is_some_and(|(id, _, _)| *id == set.id);
+        let (box_visible, name_visible) = set_row_paint(ui, outer, &set.name, renaming);
+        #[cfg(test)]
+        let (box_visible, name_visible) = {
+            self.set_row_work.allocated += 1;
+            if self.former_set_rows { (true, true) } else { (box_visible, name_visible) }
+        };
+        if !box_visible && !name_visible {
+            return (response, rect);
+        }
         let ink = if selected { Color32::WHITE } else { argb(PANEL_TITLE) };
-        // a 40 frame centred 24 in
-        let icon = icons::SET_ICONS.get(set.icon as usize).unwrap_or(&icons::BRUSH_SET);
-        look.icon(ui, icon, pos2(rect.left() + 24.0, rect.center().y), 40.0, ink);
+        if box_visible {
+            #[cfg(test)]
+            {
+                self.set_row_work.icons += 1;
+            }
+            ui.painter().rect_filled(rect, 12, fill.unwrap_or_else(|| panel::row_fill(selected, SET_CELL)));
+            // a 40 frame centred 24 in
+            let icon = icons::SET_ICONS.get(set.icon as usize).unwrap_or(&icons::BRUSH_SET);
+            look.icon(ui, icon, pos2(rect.left() + 24.0, rect.center().y), 40.0, ink);
+        }
         let left = rect.left() + 4.0 + 40.0 + 1.0;
         if let Some((_, typed, focused)) = self.renaming_set.as_mut().filter(|(id, _, _)| *id == set.id) {
+            #[cfg(test)]
+            {
+                self.set_row_work.editors += 1;
+            }
             let field = Rect::from_min_max(
                 pos2(left, rect.center().y - 10.0),
                 pos2(rect.right() - 8.0, rect.center().y + 10.0),
@@ -2089,6 +2165,13 @@ impl Library {
                 }
             }
             return (response, rect);
+        }
+        if !name_visible {
+            return (response, rect);
+        }
+        #[cfg(test)]
+        {
+            self.set_row_work.names += 1;
         }
         let mut job = LayoutJob::default();
         job.append(&set.name, 0.0, format(14.0, Weight::SemiBold, ink));
@@ -2973,6 +3056,217 @@ mod tests {
             );
             new
         }
+    }
+
+    /// Real large library, not a metadata stand-in: every set has a core runtime ID. Most
+    /// labels use the bundled face, while a few retain the full shaped/fallback path.
+    fn native_many_sets(session: &Arc<CanvasSession>) {
+        const COUNT: usize = 1024;
+        let initial = session.brush_library().len();
+        assert!(initial < COUNT);
+        for _ in initial..COUNT {
+            assert_eq!(session.new_brush_set(), 0);
+        }
+        let all = session.brush_library();
+        assert_eq!(all.len(), COUNT);
+        for (i, set) in all.iter().take(COUNT - initial).enumerate() {
+            let name = if i % 127 == 0 {
+                format!("مجموعة {i:04} 筆")
+            } else if i % 13 == 0 {
+                format!("Crème série {i:04} – long label")
+            } else if i % 11 == 0 {
+                format!("Set {i:04} with a long name that wraps and is cut after its second line")
+            } else {
+                format!("Set {i:04}")
+            };
+            assert!(session.rename_brush_set_by_id(set.id, name));
+            session.set_brush_set_icon_by_id(set.id, (i % icons::SET_ICONS.len()) as u32);
+        }
+    }
+
+    #[test]
+    fn native_library_offscreen_set_rows_preserve_large_list_geometry_and_visible_pixels() {
+        use menrva_gpu::{Gpu, wgpu};
+        const COUNT: usize = 1024;
+        assert!(bounded_set_label("Set — Crème Ελληνικα Русский"));
+        assert!(!bounded_set_label("e\u{0301}"));
+        assert!(!bounded_set_label("مجموعة 筆"));
+        let gpu = Gpu::headless().expect("actual native set-list rendering");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        native_many_sets(&session);
+        let initial_brush = session.current_brush().id;
+        let edits = session.edits();
+        let ctx = egui::Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let library = Library { shown_set: Some(0), ..Library::default() };
+        let size = RowRaster::SIZE;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native set list ink culling parity"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
+        let mut open = RowRaster { ctx, look: Look::default(), library, session, gpu, renderer, target, time: 0.0 };
+
+        // A paired raster, same actual egui context, font/preview owner and geometry. The former
+        // path paints every row but clip/scissor hides almost all. The current path must not.
+        let compare = |open: &mut RowRaster| {
+            for _ in 0..2 {
+                open.frame(false, false);
+            }
+            open.library.former_set_rows = true;
+            let old = open.frame(false, true).unwrap();
+            let old_work = open.library.set_row_work;
+            let rows = open.library.set_rects.clone();
+            let scroll = open.library.lists_spot;
+            let brushes = open.library.brush_rects.clone();
+            assert_eq!(rows.len(), COUNT);
+            assert_eq!(old_work.allocated, COUNT);
+            assert_eq!(old_work.icons, COUNT);
+            assert_eq!(old_work.names, COUNT);
+            assert_eq!(old_work.editors, 0);
+
+            open.library.former_set_rows = false;
+            let new = open.frame(false, true).unwrap();
+            let work = open.library.set_row_work;
+            assert_eq!(work.allocated, COUNT, "every click response and drag rectangle is still allocated");
+            assert_eq!(open.library.set_rects, rows);
+            assert_eq!(open.library.lists_spot, scroll);
+            assert_eq!(open.library.brush_rects, brushes);
+            assert!((1..32).contains(&work.icons), "{work:?}");
+            // The conservative one-row halo and names using other fallback paths are retained.
+            assert!((1..128).contains(&work.names), "{work:?}");
+            assert!(work.names > work.icons);
+            assert_eq!(work.editors, 0);
+            assert!(open.library.wanted.is_empty() && open.library.drawing.is_none());
+            assert_eq!(old.len(), (size.0 * size.1 * 4) as usize);
+            assert!(old.chunks_exact(4).filter(|p| *p != &old[..4]).count() > 10_000);
+            assert!(
+                old == new,
+                "native rendered set-list bytes differ at {:?}",
+                old.iter().zip(&new).position(|(a, b)| a != b)
+            );
+            println!("NATIVE SET ROW PAINT {COUNT}: previous {old_work:?}, clipped {work:?}");
+            rows
+        };
+        let top = compare(&mut open);
+        let stride = top[1].1.top() - top[0].1.top();
+        assert!(stride > SET_HEIGHT);
+        // Native programmatic scroll to an interior point with fractionally clipped rows,
+        // then to the end. In both, old and current must hit the same exact row geometry.
+        let spot = |offset| LibraryScroll {
+            shown_set: 0,
+            sets_first: 0,
+            sets_offset: offset,
+            brushes_first: 0,
+            brushes_offset: 0.0,
+        };
+        open.library.opening = Some(Some(spot(stride * 511.0 + 23.375)));
+        let middle = compare(&mut open);
+        assert!(middle[0].1.bottom() < 0.0 && middle[511].1.center().y > 0.0 && middle[511].1.center().y < 700.0);
+        open.library.opening = Some(Some(spot(stride * 1024.0)));
+        let end = compare(&mut open);
+        assert!(end[0].1.bottom() < 0.0);
+        assert!((0.0..700.0).contains(&end.last().unwrap().1.center().y));
+        assert_eq!(open.session.current_brush().id, initial_brush);
+        assert_eq!(open.session.edits(), edits);
+        assert_eq!(open.gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_library_offscreen_set_rename_and_lift_keep_actual_owner_and_drop_rectangles() {
+        const COUNT: usize = 1024;
+        let session = CanvasSession::new(64, 64);
+        native_many_sets(&session);
+        let ids = session.brush_library();
+        let initial_brush = session.current_brush().id;
+        let ctx = egui::Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let library = Library { shown_set: Some(0), ..Library::default() };
+        let mut f = Finger { ctx, look: Look::default(), library, session, time: 0.0 };
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        let stride = f.library.set_rects[1].1.top() - f.library.set_rects[0].1.top();
+        let hidden = 901;
+        assert!(f.library.set_rects[hidden].1.top() > 700.0);
+        let draft = "R138 offscreen rename";
+        f.library.renaming_set = Some((ids[hidden].id, draft.into(), false));
+        f.frame(Vec::new());
+        assert_eq!(f.library.set_row_work.allocated, COUNT);
+        assert_eq!(f.library.set_row_work.editors, 1, "offscreen editor still executes");
+        assert!(
+            matches!(f.library.renaming_set.as_ref(), Some((id, name, true)) if *id == ids[hidden].id && name == draft)
+        );
+        f.library.keep_typed_name(&f.session);
+        assert_eq!(f.session.brush_library()[hidden].name, draft);
+        assert!(f.library.renaming_set.is_none());
+        f.ctx.memory_mut(|m| m.stop_text_input());
+
+        // Restore the top and lift an actual, short-named set from its native row. Scroll the
+        // full list under the held pointer through the existing programmatic restoration route,
+        // so its original row is no longer painted but its separate floating glyph/icon are.
+        let spot = |offset| LibraryScroll {
+            shown_set: 0,
+            sets_first: 0,
+            sets_offset: offset,
+            brushes_first: 0,
+            brushes_offset: 0.0,
+        };
+        f.library.opening = Some(Some(spot(0.0)));
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        let (from, rect) = f
+            .library
+            .set_rects
+            .iter()
+            .find(|(i, r)| (150.0..500.0).contains(&r.center().y) && ids[*i].name == format!("Set {i:04}"))
+            .map(|(i, r)| (*i, *r))
+            .expect("visible short bundled-face set");
+        let id = ids[from].id;
+        let name = ids[from].name.clone();
+        let at = rect.center();
+        f.down(at);
+        std::thread::sleep(HOLD + Duration::from_millis(50));
+        f.frame(Vec::new());
+        assert!(f.library.set_press.is_some_and(|p| p.lifted && p.id == id));
+        f.library.opening = Some(Some(spot(stride * 500.0 + 17.25)));
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        assert!(f.library.set_press.is_some_and(|p| p.lifted && p.id == id));
+        assert_eq!(f.library.set_rects.len(), COUNT);
+        assert!(f.library.set_rects[from].1.bottom() < 0.0, "lifted source row is clipped");
+        let shapes = f.frame_shapes(Vec::new());
+        fn lifted_label(shape: &egui::Shape, name: &str, at: Pos2) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text() == name && (t.pos.y - at.y).abs() < SET_HEIGHT,
+                egui::Shape::Vec(v) => v.iter().any(|s| lifted_label(s, name, at)),
+                _ => false,
+            }
+        }
+        assert!(shapes.iter().any(|s| lifted_label(&s.shape, &name, at)), "actual lifted label remains painted");
+        assert!((1..32).contains(&f.library.set_row_work.icons));
+        let (to, there) = f
+            .library
+            .set_rects
+            .iter()
+            .find(|(to, r)| *to != from && (250.0..500.0).contains(&r.center().y))
+            .map(|(to, r)| (*to, r.center()))
+            .expect("actual drop rectangle");
+        f.to(there);
+        f.up(there);
+        f.frame(Vec::new());
+        assert!(f.library.set_press.is_none());
+        assert_eq!(f.session.brush_library()[to].id, id);
+        assert_eq!(f.session.current_brush().id, initial_brush);
+        assert_eq!(f.library.set_rects.len(), COUNT);
     }
 
     #[test]
