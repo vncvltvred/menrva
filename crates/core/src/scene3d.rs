@@ -2196,9 +2196,12 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let side = side.clamp(8, 1024);
-        let (Some(gpu), Some(view)) = (st.gpu.as_ref(), st.scene.as_mut().and_then(|s| s.view.as_mut())) else {
-            return None;
-        };
+        let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return None };
+        // An invalid index returns an empty picture, which needs no surface-map work.
+        if scene.mesh.submeshes.get(index as usize).is_some() {
+            scene.tell_view_surface_maps(gpu);
+        }
+        let view = scene.view.as_mut()?;
         match view.submesh_picture(gpu, index as usize, side) {
             Ok(rgba) => Some(crate::layers::ThumbnailImage { width: side, height: side, rgba }),
             Err(e) => {
@@ -2506,9 +2509,10 @@ impl CanvasSession {
         st.finish_stroke();
         st.settle();
         let (w, h) = st.window_size;
-        let (Some(gpu), Some(view)) = (st.gpu.as_ref(), st.scene.as_mut().and_then(|s| s.view.as_mut())) else {
-            return Err(file_error(crate::message!("rendering the model"), crate::tr("the model is not shown yet")));
-        };
+        let not_shown = || file_error(crate::message!("rendering the model"), crate::tr("the model is not shown yet"));
+        let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return Err(not_shown()) };
+        scene.tell_view_surface_maps(gpu);
+        let view = scene.view.as_mut().ok_or_else(not_shown)?;
         let s = crate::SURROUND;
         let clear = if transparent { [0.0; 4] } else { [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0] };
         let rgba = view.picture(gpu, w, h, clear).map_err(|e| file_error(crate::message!("rendering the model"), e))?;
@@ -2569,9 +2573,9 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let (w, h) = (width.max(1), height.max(1));
-        let (Some(gpu), Some(view)) = (st.gpu.as_ref(), st.scene.as_mut().and_then(|s| s.view.as_mut())) else {
-            return None;
-        };
+        let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return None };
+        scene.tell_view_surface_maps(gpu);
+        let view = scene.view.as_mut()?;
         let orbit = turntable.orbit(view, index as f32 / count.max(1) as f32);
         let s = crate::SURROUND;
         let clear = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0];
@@ -8620,6 +8624,175 @@ f 1/1 2/2",
         assert_eq!(maps[0][1].as_deref(), Some(&SURFACE_PICTURE_SHADE.repeat(64 * 64)));
         eprintln!(
             "ACTUAL MODEL SAVED SURFACES NATIVE EXECUTED: both raw maps, thumbnail, unchanged paint and other file"
+        );
+    }
+
+    #[test]
+    fn actual_model_surface_picture_routes_keep_pending_maps_without_a_view() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Surface".into(), 64).unwrap();
+        assert!(s.set_model_texture(0, 3, SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 4, SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+        let turntable = super::Turntable { swing: false, seconds: 1.0, zoom: 0.0, ease: 0.0, environment: false };
+        assert!(s.model_picture(false).is_err());
+        assert!(s.model_turntable_picture(0, 8, turntable, 100, 100, false).is_none());
+        assert!(s.submesh_thumbnail(0, 64).is_none());
+        let st = s.shared.lock();
+        let scene = st.scene.as_ref().unwrap();
+        assert!(scene.view.is_none() && !scene.surface_shown);
+        assert_eq!(scene.surface_maps[0][0].as_deref(), Some(&SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+        assert_eq!(scene.surface_maps[0][1].as_deref(), Some(&SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+    }
+
+    #[test]
+    fn actual_model_export_turntable_and_submesh_use_current_surface_maps_without_a_scene_frame() {
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE DIRECT MODEL SURFACE PICTURES GPU");
+        };
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-direct-surfaces-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("render.png");
+
+        #[derive(Clone, Copy, Debug)]
+        enum Route {
+            Png(bool),
+            Turntable(bool),
+            Submesh,
+        }
+        let turntable = super::Turntable { swing: false, seconds: 1.0, zoom: 0.25, ease: 0.0, environment: false };
+        let routes =
+            [Route::Png(true), Route::Png(false), Route::Turntable(false), Route::Turntable(true), Route::Submesh];
+        let owner = || {
+            let st = s.shared.lock();
+            assert!(st.frame_thread.is_none() && st.lapse_wanted.is_none());
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.orbit().unwrap(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        let before = owner();
+        let capture = |route: Route| {
+            // These are the actual public image export, frame and row-thumbnail routes,
+            // not a call to the new helper on behalf of the test.
+            match route {
+                Route::Png(transparent) => {
+                    s.export_model_render(path.to_string_lossy().into_owned(), transparent).unwrap();
+                    let bytes = std::fs::read(&path).unwrap();
+                    let rgba = crate::project::png_pixels(&bytes, 200, 200).unwrap();
+                    assert_eq!(rgba[3], if transparent { 0 } else { 255 });
+                    assert_eq!(rgba[(100 * 200 + 100) * 4 + 3], 255);
+                    bytes
+                }
+                Route::Turntable(bgra) => {
+                    let picture = s.model_turntable_picture(1, 8, turntable, 120, 100, bgra).unwrap();
+                    assert_eq!((picture.width, picture.height, picture.rgba.len()), (120, 100, 120 * 100 * 4));
+                    assert!(picture.rgba.chunks_exact(4).all(|p| p[3] == 255));
+                    picture.rgba
+                }
+                Route::Submesh => {
+                    let picture = s.submesh_thumbnail(0, 96).unwrap();
+                    assert_eq!((picture.width, picture.height, picture.rgba.len()), (96, 96, 96 * 96 * 4));
+                    assert_eq!(picture.rgba[3], 0);
+                    assert!(picture.rgba.chunks_exact(4).any(|p| p[3] == 255));
+                    picture.rgba
+                }
+            }
+        };
+        let drawn = |route: Route| {
+            // Independent renderer control: first a real ordinary scene frame, then
+            // the view's original capture operation with the same camera and format.
+            frame(&s, 200);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let view = st.scene.as_mut().unwrap().view.as_mut().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let surround = [f64::from(r), f64::from(g), f64::from(b), 1.0];
+            match route {
+                Route::Png(transparent) => {
+                    let clear = if transparent { [0.0; 4] } else { surround };
+                    let rgba = view.picture(gpu, 200, 200, clear).unwrap();
+                    crate::project::rgba_png(200, 200, &rgba)
+                }
+                Route::Turntable(bgra) => {
+                    let orbit = turntable.orbit(view, 1.0 / 8.0);
+                    let mut rgba = view.picture_from(gpu, orbit, 120, 100, surround, false).unwrap();
+                    if bgra {
+                        for p in rgba.as_chunks_mut::<4>().0 {
+                            p.swap(0, 2);
+                            p[3] = 255;
+                        }
+                    }
+                    rgba
+                }
+                Route::Submesh => view.submesh_picture(gpu, 0, 96).unwrap(),
+            }
+        };
+        for route in routes {
+            // Reset material and draw just once before each independent route,
+            // so every following map replacement is genuinely pending on that route.
+            assert!(s.set_model_texture(0, 3, SURFACE_PICTURE_FLAT.repeat(64 * 64)));
+            assert!(s.set_model_texture(0, 4, SURFACE_PICTURE_OPEN.repeat(64 * 64)));
+            frame(&s, 200);
+            let mut previous = capture(route);
+            assert_eq!(previous, drawn(route), "{route:?} baseline");
+            for (channel, value) in [(3u32, SURFACE_PICTURE_LEAN), (4, SURFACE_PICTURE_SHADE)] {
+                let raw = value.repeat(64 * 64);
+                assert!(s.set_model_texture(0, channel, raw.clone()));
+                let (revision, map_owner) = {
+                    let st = s.shared.lock();
+                    let scene = st.scene.as_ref().unwrap();
+                    assert!(!scene.surface_shown);
+                    (st.revision, scene.surface_maps[0][channel as usize - 3].as_ref().unwrap().clone())
+                };
+                if matches!(route, Route::Submesh) {
+                    let absent = s.submesh_thumbnail(u32::MAX, 96).unwrap();
+                    assert!(absent.rgba.iter().all(|&v| v == 0));
+                    assert!(!s.shared.lock().scene.as_ref().unwrap().surface_shown, "invalid row must not upload");
+                }
+                let current = capture(route); // no intervening scene frame or other valid reader
+                assert_ne!(current, previous, "{route:?}, channel {channel} must change the actual picture");
+                {
+                    let st = s.shared.lock();
+                    let scene = st.scene.as_ref().unwrap();
+                    assert!(scene.surface_shown);
+                    let map = scene.surface_maps[0][channel as usize - 3].as_ref().unwrap();
+                    assert!(std::sync::Arc::ptr_eq(map, &map_owner), "capture must keep the exact raw source owner");
+                    assert_eq!(map.as_slice(), raw.as_slice());
+                    assert_eq!(st.revision, revision);
+                }
+                assert_eq!(owner(), before);
+                assert_eq!(current, drawn(route), "{route:?}, channel {channel}: before/after ordinary frame");
+                assert_eq!(capture(route), current, "{route:?}: already-current repeated picture");
+                assert_eq!(owner(), before);
+                previous = current;
+            }
+        }
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        eprintln!(
+            "ACTUAL DIRECT SURFACE PICTURES NATIVE EXECUTED: normal/AO, PNG clear/surround, RGBA/BGRA turntable, mesh rows"
         );
     }
 
