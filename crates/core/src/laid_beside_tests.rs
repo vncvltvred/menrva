@@ -680,9 +680,35 @@ fn a_turned_layer_rasterized_is_laid_first() {
     let mut d = Drawing::new("Dunlin", 24, "rasterized").unwrap();
     d.shown();
     d.transformed(20.0);
-    assert!(d.s.shared.lock().laid_beside.waiting(), "still being laid");
+    let ordinary = {
+        let mut st = d.s.shared.lock();
+        // Freeze the actual render loop at its next state acquisition.
+        // It must not independently advance the replay during this test.
+        st.holding_frames = true;
+        assert!(st.laid_beside.waiting());
+        st.doc.layers().iter().find(|l| l.id != LayerId(d.layer) && !l.drawn_from_data()).unwrap().id
+    };
+    let snapshot = || {
+        let st = d.s.shared.lock();
+        (
+            st.doc.clone(),
+            st.laid_beside.waiting(),
+            st.laid_beside.progress(),
+            st.canvas.as_ref().unwrap().history_at(),
+            st.revision,
+        )
+    };
+    let waiting = snapshot();
+    // A refused stale/ordinary rasterize must not prematurely drain
+    // this real pending vector-layer replay.
+    for id in [ordinary.0, u64::MAX] {
+        assert!(!d.s.rasterize_layer(id));
+        assert_eq!(snapshot(), waiting);
+    }
     assert!(d.s.rasterize_layer(d.layer));
     assert!(!d.s.shared.lock().laid_beside.waiting(), "left as turned");
+    d.s.shared.lock().holding_frames = false;
+    d.s.shared.wake.notify_all();
     as_laid(&d.pixels(), &once, "rasterized");
 }
 

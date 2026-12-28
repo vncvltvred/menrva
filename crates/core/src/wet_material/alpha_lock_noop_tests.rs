@@ -3141,6 +3141,283 @@ fn actual_label_refusal_does_not_close_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+fn rasterize_rows(s: &CanvasSession) -> [LayerId; 3] {
+    use crate::{TextAlignment, TextInfo};
+    use menrva_engine::document::LayerFilter;
+    let owner = s.shared.lock().doc.current();
+    let info = TextInfo {
+        text: "R".to_owned(),
+        font: "sans-serif".to_owned(),
+        style: "Regular".to_owned(), // i18n: literal
+        size: 20.0,
+        kerning: 0.0,
+        tracking: 0.0,
+        leading: 0.0,
+        baseline: 0.0,
+        opacity: 1.0,
+        align: TextAlignment::Left,
+        underline: false,
+        outline: false,
+        vertical: false,
+        all_caps: false,
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        x: 2.0,
+        y: 2.0,
+        width: 0.0,
+        runs: Vec::new(),
+    };
+    let text = LayerId(s.text_begin(None, info).unwrap());
+    // Actual host text-pixel upload, deterministic premultiplied image
+    // receipt, independent of system font availability in tests.
+    let mut rgba = vec![0; 96 * 96 * 4];
+    for y in 3..15 {
+        for x in 4..17 {
+            let at = (y * 96 + x) * 4;
+            rgba[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+        }
+    }
+    assert!(s.put_text_pixels(rgba.clone()));
+    s.text_end(true);
+    // A valid persisted filter-only row whose plugin is unavailable.
+    // It is drawn_from_data, but Document::rasterize does not remove
+    // a filter. Use the real documented metadata owner constructor.
+    let filter = s
+        .change(crate::message!("new layer"), |d| {
+            Some(d.add_filter_layer(LayerFilter::new("org.example.fixture.filter", []), "fixture.filter"))
+        })
+        .unwrap();
+    assert!(s.select_layer(owner.0));
+    let image = actual(s);
+    let text_bytes = image.layers.iter().find(|r| r.0 == text).unwrap();
+    assert_eq!(text_bytes.2, rgba);
+    assert!(image.document.layer(text).unwrap().text.is_some());
+    assert!(image.document.layer(filter).unwrap().drawn_from_data());
+    assert!(image.document.layer(filter).unwrap().filter.is_some());
+    [owner, text, filter]
+}
+
+fn refused_rasterize_calls(s: &CanvasSession, ids: [LayerId; 3], unchanged: impl Fn()) {
+    let [owner, _, filter] = ids;
+    let before = s.shared.lock().doc.clone();
+    for id in [owner, filter, LayerId(u64::MAX), owner] {
+        let mut trial = before.clone();
+        assert!(!trial.rasterize(id));
+        assert_eq!(trial, before);
+        assert!(!s.rasterize_layer(id.0));
+        unchanged();
+    }
+}
+
+fn rasterize_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native rasterize refusal and material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let rows = rasterize_rows(&s);
+    let [owner, text, filter] = rows;
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    refused_rasterize_calls(&s, rows, || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    });
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Genuine rasterization of an independent text layer still uses
+    // the old pen settlement boundary, removes only text metadata and
+    // keeps all actual text bytes and the untouched wet-material owner.
+    activate();
+    let before_raster = actual(&s);
+    let mut expected = before_raster.document.clone();
+    assert!(expected.rasterize(text));
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert!(s.rasterize_layer(text.0));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let rasterized = actual(&s);
+    assert_eq!(rasterized.document, expected);
+    assert!(s.layer_text(text.0).is_none());
+    assert!(rasterized.document.layer(filter).unwrap().filter.is_some());
+    assert_eq!(rasterized.document.current(), owner);
+    assert_eq!(rasterized.history.0, before_raster.history.0 + 1);
+    row_bytes_equal(&rasterized, &painted);
+
+    // Actual now-rasterized text is precisely the stale row that used
+    // to be eligible. A later request must not close a new Wet pen.
+    activate();
+    let before_stale = actual(&s);
+    let p = points(76., 1500.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let captured = pending();
+    assert!(!s.rasterize_layer(text.0));
+    assert!(actual(&s) == before_stale);
+    assert!(pending() == captured);
+    s.stroke_cancel();
+    assert!(actual(&s) == before_stale);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    assert_eq!(undone.document, before_raster.document);
+    assert!(s.layer_text(text.0).is_some());
+    row_bytes_equal(&undone, &before_raster);
+    assert!(s.redo().is_some());
+    let redone = actual(&s);
+    assert_eq!(redone.document, rasterized.document);
+    assert!(s.layer_text(text.0).is_none());
+    row_bytes_equal(&redone, &rasterized);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_rasterize_refusal_preserves_legacy_wet_pen_and_text_raster() {
+    rasterize_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_rasterize_refusal_preserves_aged_wet_pen_and_text_raster() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    rasterize_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_rasterize_refusal_does_not_close_ordinary_pen() {
+    let g = gpu().expect("native ordinary pen and rasterize admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let rows = rasterize_rows(&s);
+    let [owner, text, _] = rows;
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.9, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    refused_rasterize_calls(&s, rows, || {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let find = |p: &Actual, id: LayerId| p.layers.iter().position(|r| r.0 == id).unwrap();
+    assert_ne!(painted.layers[find(&painted, owner)].2, blank.layers[find(&blank, owner)].2);
+
+    // Genuine rasterization still closes the real ordinary ink and
+    // creates a separate edit without changing the text pixels.
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1], p[2]]);
+    assert!(s.shared.lock().stroke.is_some());
+    let mut expected = painted.document.clone();
+    assert!(expected.rasterize(text));
+    assert!(s.rasterize_layer(text.0));
+    assert!(s.shared.lock().stroke.is_none());
+    let rasterized = actual(&s);
+    assert_eq!(rasterized.document, expected);
+    assert_eq!(rasterized.history.0, painted.history.0 + 2);
+    assert_ne!(rasterized.layers[find(&rasterized, owner)].2, painted.layers[find(&painted, owner)].2);
+    assert_eq!(rasterized.layers[find(&rasterized, text)].2, painted.layers[find(&painted, text)].2);
+    s.stroke_end(vec![p[3]]);
+    assert_eq!(actual(&s), rasterized);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    assert_eq!(undone.document, painted.document);
+    row_bytes_equal(&undone, &rasterized);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &painted);
+    assert_eq!(g.errors(), 0);
+}
+
 fn delete_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
     let g = gpu().expect("native delete admission material custody requires GPU"); // i18n: literal
     let s = new_canvas(&g, 96, 96);

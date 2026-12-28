@@ -841,11 +841,27 @@ impl CanvasSession {
         vec![m.a, m.b, m.c, m.d, m.e, m.f]
     }
 
-    /// Makes text layer `id` an ordinary layer, its pixels kept, as one undo step.
+    /// Makes text or plugin layer `id` an ordinary layer, its pixels kept, as one undo step.
     pub fn rasterize_layer(&self, id: u64) -> bool {
-        // (a plugin's layer has no items after: laid as they draw it first)
-        let Ok(()) = self.shared.lay_beside_with(|| Ok::<_, std::convert::Infallible>(self.shared.lock()));
-        self.change(crate::message!("rasterize"), |d| d.rasterize(LayerId(id)).then_some(())).is_some()
+        let id = LayerId(id);
+        // Exactly Document::rasterize's admission: a filter alone is
+        // also drawn from data, but this action cannot rasterize it.
+        let needed = |st: &State| st.doc.layer(id).is_some_and(|l| l.text.is_some() || l.plugin.is_some());
+        // A stale row must not lay unrelated plugin work or finish a
+        // pen. A genuine plugin layer still has to be drawn before its
+        // data is removed; recheck the actual target at each lock.
+        if self
+            .shared
+            .lay_beside_with(|| {
+                let guard = self.shared.lock();
+                if needed(&guard) { Ok(guard) } else { Err(()) }
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.change_noted_if_state(crate::message!("rasterize"), None, Some(&needed), |d| d.rasterize(id).then_some(()))
+            .is_some()
     }
 }
 
