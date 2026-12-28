@@ -1060,18 +1060,7 @@ impl CanvasSession {
     /// waiting for its turn when a newer comes gives up (none), so the strokes drawn never pile up
     /// behind the slider (on a slow GPU they took the frames' place, then its memory).
     pub fn studio_preview(&self, width: u32, height: u32) -> Option<ThumbnailImage> {
-        use std::sync::atomic::Ordering::SeqCst;
-        let ask = self.shared.studio_previews.fetch_add(1, SeqCst).wrapping_add(1);
-        let _turn = STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.shared.studio_previews.load(SeqCst) != ask {
-            return None;
-        }
-        let brush = {
-            let st = self.shared.lock();
-            let (set, index) = st.studio.as_ref()?.0;
-            st.library.get(set)?.brushes.get(index)?.clone()
-        };
-        self.sample_stroke(brush, width, height, false, None)
+        self.studio_preview_with_cancel(width, height, None)
     }
 
     /// The same of the first or `second` part alone of the dual brush open in the studio, the
@@ -1111,6 +1100,50 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// Native Studio owns this optional combined request. Retire it before
+    /// either serialized drawing turn, without interrupting a sample that
+    /// was already admitted to its independent native renderer.
+    #[doc(hidden)]
+    pub fn studio_preview_cancellable(
+        &self,
+        width: u32,
+        height: u32,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Option<ThumbnailImage> {
+        self.studio_preview_with_cancel(width, height, Some(cancelled))
+    }
+
+    fn studio_preview_with_cancel(
+        &self,
+        width: u32,
+        height: u32,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<ThumbnailImage> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let retired = || cancelled.is_some_and(|c| c.load(SeqCst));
+        if retired() {
+            return None;
+        }
+        let ask = self.shared.studio_previews.fetch_add(1, SeqCst).wrapping_add(1);
+        let _turn = STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if retired() || self.shared.studio_previews.load(SeqCst) != ask {
+            return None;
+        }
+        let brush = {
+            let st = self.shared.lock();
+            if retired() {
+                return None;
+            }
+            let (set, index) = st.studio.as_ref()?.0;
+            st.library.get(set)?.brushes.get(index)?.clone()
+        };
+        if retired() {
+            return None;
+        }
+        let image = self.sample_stroke_with(brush, width, height, false, None, None, cancelled);
+        if retired() { None } else { image }
+    }
+
     /// Native Studio owners can retire one optional component request before its turn.
     /// A token belongs to just one job and is never reset. No already-admitted sample
     /// stroke is interrupted: its independent renderer may finish safely.
@@ -1425,7 +1458,7 @@ impl CanvasSession {
         keep: bool,
         at: Option<(u32, u32)>,
     ) -> Option<ThumbnailImage> {
-        self.sample_stroke_with(brush, width, height, keep, at, None)
+        self.sample_stroke_with(brush, width, height, keep, at, None, None)
     }
 
     /// Compare the studio's opened and current ordinary native brush on one
@@ -1461,10 +1494,12 @@ impl CanvasSession {
         let b = stroke_lab::trace(current.clone(), scenario, diameter, stroke_lab::SEED)?;
         let same_final_stamps = a.stamps == b.stamps;
         let (w, h) = stroke_lab::PREVIEW_SIZE;
-        let first =
-            self.sample_stroke_with(original, w, h, false, None, Some(&a.stamps)).ok_or(Error::PreviewUnavailable)?;
-        let second =
-            self.sample_stroke_with(current, w, h, false, None, Some(&b.stamps)).ok_or(Error::PreviewUnavailable)?;
+        let first = self
+            .sample_stroke_with(original, w, h, false, None, Some(&a.stamps), None)
+            .ok_or(Error::PreviewUnavailable)?;
+        let second = self
+            .sample_stroke_with(current, w, h, false, None, Some(&b.stamps), None)
+            .ok_or(Error::PreviewUnavailable)?;
         Ok(Report {
             name,
             scenario,
@@ -1476,6 +1511,7 @@ impl CanvasSession {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sample_stroke_with(
         &self,
         brush: menrva_engine::brush::Brush,
@@ -1484,10 +1520,15 @@ impl CanvasSession {
         keep: bool,
         at: Option<(u32, u32)>,
         scripted: Option<&[Stamp]>,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Option<ThumbnailImage> {
         use crate::drawn_previews::{disk_key, keep_on_disk_soon, look_key, packed, read_on_disk, unpacked};
-        use std::sync::Arc;
+        use std::sync::{Arc, atomic::Ordering::SeqCst};
 
+        let retired = || cancelled.is_some_and(|c| c.load(SeqCst));
+        if retired() {
+            return None;
+        }
         let (w, h) = (width.clamp(16, 2048), height.clamp(16, 1024));
         let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
         if scripted.is_none()
@@ -1500,6 +1541,9 @@ impl CanvasSession {
         // folder keeps the strokes drawn between runs, and the GPU draws them
         let (hooks, brushes, gpu) = {
             let st = self.shared.lock();
+            if retired() {
+                return None;
+            }
             let hooks = st
                 .hooks
                 .clone()
@@ -1523,6 +1567,9 @@ impl CanvasSession {
         // restart does. Scripted comparison strokes have no cache key.
         let renderer_key = scripted.is_none().then(|| disk_key(key, &gpu));
         let kept_stroke = || {
+            if retired() {
+                return None;
+            }
             let key = renderer_key?;
             let png = {
                 let mut st = self.shared.lock();
@@ -1538,7 +1585,7 @@ impl CanvasSession {
         if let Some(kept) = kept_stroke() {
             return Some(kept);
         }
-        if !preview_device_is_current(&self.shared.lock(), &gpu) {
+        if retired() || !preview_device_is_current(&self.shared.lock(), &gpu) {
             return None;
         }
         // drawn in an earlier run (or by another session) on this GPU: kept on disk, and from now
@@ -1573,10 +1620,16 @@ impl CanvasSession {
         // one at a time, on the canvas kept for them: drawn side by side, each took a canvas of its
         // own, its shape and grain arrays made again with it (a library's card asks for a dozen
         // strokes at once); the canvas staying while it waits
+        if retired() {
+            return None;
+        }
         let _pending = PreviewPending::new(&self.shared);
         #[cfg(test)]
         preview_owner_point(PreviewOwnerPoint::Waiting);
         let _drawing = PREVIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if retired() {
+            return None;
+        }
         // (drawn meanwhile, by an ask for it made before this one)
         if let Some(kept) = kept_stroke() {
             return Some(kept);
@@ -1585,7 +1638,9 @@ impl CanvasSession {
         // cannot substitute its new device or take that new device's preview canvas.
         let kept = {
             let mut st = self.shared.lock();
-            if !preview_device_is_current(&st, &gpu) {
+            // This is actual new renderer admission. A cancelled waiter
+            // cannot claim a miss or take the reusable preview canvas.
+            if retired() || !preview_device_is_current(&st, &gpu) {
                 return None;
             }
             if scripted.is_none() {
@@ -2424,6 +2479,118 @@ mod tests {
         assert_eq!(gpu.errors(), 0);
         owner_cleanup(&s, &dir);
         println!("NATIVE STUDIO FULL SIZE RGBA OWNERSHIP FROM DRAW MEMORY DISK EXECUTED");
+    }
+
+    #[test]
+    fn native_studio_combined_preview_cancelled_at_both_real_turns_never_claims_renderer() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+        let gpu = menrva_gpu::Gpu::headless().expect("actual Studio combined GPU required");
+        let s = CanvasSession::new(64, 64);
+        s.use_gpu(gpu.clone());
+        s.show_in(200, 200);
+        let layer = s.layers()[0].id;
+        s.set_color(0.72, 0.31, 0.13);
+        assert!(s.fill_layer(layer));
+        let committed = s.copy_layer_contents(layer).unwrap();
+        let set = s.brush_library().last().unwrap().id;
+        let brush = s.new_brush_by_id(set).unwrap();
+        assert!(s.select_brush_by_id(brush));
+        s.studio_begin();
+        s.set_studio_setting("preview_stamp".into(), 1.);
+        s.set_studio_setting("max_size".into(), 0.30);
+        s.set_studio_setting("preview_size".into(), 0.21);
+        let library = s.saved_brush_library();
+        let edits = s.edits();
+        let undo = s.info().can_undo;
+        let misses = s.shared.lock().drawn_previews.missed;
+        let asks = s.shared.studio_previews.load(SeqCst);
+        let retired = AtomicBool::new(true);
+        assert!(s.studio_preview_cancellable(96, 32, &retired).is_none());
+        assert_eq!(s.shared.studio_previews.load(SeqCst), asks);
+
+        // Hold the actual Studio turn. Register A normally, retire before
+        // it can capture any current brush or enter the sample renderer.
+        let studio_turn = super::STUDIO_PREVIEW_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let waiting = {
+            let s = Arc::clone(&s);
+            let token = Arc::clone(&cancelled);
+            std::thread::spawn(move || s.studio_preview_cancellable(96, 32, &token))
+        };
+        let until = Instant::now() + Duration::from_secs(10);
+        while s.shared.studio_previews.load(SeqCst) == asks && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(s.shared.studio_previews.load(SeqCst), asks.wrapping_add(1));
+        cancelled.store(true, SeqCst);
+        drop(studio_turn);
+        assert!(waiting.join().unwrap().is_none());
+        assert_eq!(s.shared.lock().drawn_previews.missed, misses);
+        assert_eq!(s.shared.previews_pending.load(SeqCst), 0);
+
+        // A distinct native turn sits inside sample_stroke_with. Start the
+        // real worker first and pause at its existing PREVIEWS waiting
+        // point, so the test cannot deadlock against another Studio owner.
+        let held_sample = |point| {
+            let (reached, ready) = std::sync::mpsc::channel();
+            let (resume, go) = std::sync::mpsc::channel();
+            let token = Arc::new(AtomicBool::new(false));
+            let worker = {
+                let s = Arc::clone(&s);
+                let token = Arc::clone(&token);
+                std::thread::spawn(move || {
+                    let mut held = false;
+                    super::PREVIEW_OWNER_PROBE.with(|probe| {
+                        *probe.borrow_mut() = Some(Box::new(move |at| {
+                            if at == point && !held {
+                                held = true;
+                                reached.send(()).unwrap();
+                                go.recv_timeout(Duration::from_secs(60)).unwrap();
+                            }
+                        }))
+                    });
+                    let image = s.studio_preview_cancellable(96, 32, &token);
+                    super::PREVIEW_OWNER_PROBE.with(|probe| *probe.borrow_mut() = None);
+                    image
+                })
+            };
+            (token, worker, ready, resume)
+        };
+        let (token, worker, ready, resume) = held_sample(super::PreviewOwnerPoint::Waiting);
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(s.shared.previews_pending.load(SeqCst), 1);
+        let native_turn = super::PREVIEWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        resume.send(()).unwrap();
+        token.store(true, SeqCst);
+        drop(native_turn);
+        assert!(worker.join().unwrap().is_none());
+        assert_eq!(s.shared.lock().drawn_previews.missed, misses, "retired renderer waiter claimed no native miss");
+        assert_eq!(s.shared.previews_pending.load(SeqCst), 0);
+
+        // A previously admitted renderer may safely settle its own native
+        // work, but none of its pixels can return after token retirement.
+        let (token, worker, ready, resume) = held_sample(super::PreviewOwnerPoint::Drawn);
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(s.shared.lock().drawn_previews.missed, misses + 1);
+        token.store(true, SeqCst);
+        resume.send(()).unwrap();
+        assert!(worker.join().unwrap().is_none());
+        assert_eq!(s.shared.previews_pending.load(SeqCst), 0);
+
+        s.set_studio_setting("preview_size".into(), 0.46);
+        let live = AtomicBool::new(false);
+        let current = s.studio_preview_cancellable(96, 32, &live).expect("actual current combined sample");
+        let legacy = s.studio_preview(96, 32).expect("ordinary native combined sample");
+        assert_eq!((current.width, current.height, current.rgba), (legacy.width, legacy.height, legacy.rgba));
+        assert_eq!(s.shared.lock().drawn_previews.missed, misses + 3);
+        s.studio_end(false);
+        assert_eq!(s.saved_brush_library(), library);
+        assert_eq!(s.edits(), edits);
+        assert_eq!(s.info().can_undo, undo);
+        assert_eq!(s.copy_layer_contents(layer).unwrap().rgba, committed.rgba);
+        assert_eq!(gpu.errors(), 0);
+        println!("NATIVE STUDIO COMBINED RETIRED AT BOTH SERIALIZED TURNS EXECUTED");
     }
 
     #[test]

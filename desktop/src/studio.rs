@@ -912,6 +912,22 @@ impl PartPaint {
     }
 }
 
+/// One combined preview job. Cancellation is one-way for this generation;
+/// the receiver still owns the sole worker slot until the worker finishes.
+struct CombinedPreviewJob {
+    generation: u64,
+    cancelled: Arc<AtomicBool>,
+    result: std::sync::mpsc::Receiver<Option<egui::ColorImage>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CombinedPreviewPoint {
+    BeforeNative,
+    AfterNative,
+}
+#[cfg(test)]
+type CombinedPreviewProbe = Box<dyn FnMut(CombinedPreviewPoint, Option<&menrva_core::ThumbnailImage>) + Send>;
+
 /// One dual preview job. Keep its receiver until the worker actually finishes, even
 /// after cancelling it, so a new owner cannot stack more preview work behind it.
 struct PartPreviewJob {
@@ -972,12 +988,14 @@ pub struct Studio {
     /// own (a plugin's brush engine may take seconds over a brush's first).
     preview: Option<TextureHandle>,
     preview_due: Option<Instant>,
-    preview_drawing: Option<(u64, std::sync::mpsc::Receiver<Option<egui::ColorImage>>)>,
+    preview_drawing: Option<CombinedPreviewJob>,
     preview_generation: u64,
     /// Initial admission and bounded retries of this combined generation.
     preview_attempts: u8,
     #[cfg(test)]
     preview_fault: Option<CombinedPreviewFault>,
+    #[cfg(test)]
+    preview_probe: Option<CombinedPreviewProbe>,
     #[cfg(test)]
     preview_presented: Option<u64>,
     parts_drawing: Option<PartPreviewJob>,
@@ -1033,7 +1051,7 @@ impl Studio {
     /// Opens the studio on the current tool's brush (`new`: one just made, which Cancel throws
     /// away).
     pub fn begin(&mut self, ctx: &egui::Context, session: &CanvasSession, new: Option<u64>) {
-        self.cancel_part_previews();
+        self.cancel_previews();
         self.preview = None;
         self.part_previews = [None, None];
         self.parts_presented = None;
@@ -1133,9 +1151,12 @@ impl Studio {
         }
     }
 
-    /// Retire optional dual-preview work as soon as its owner changes. A native
-    /// sample already drawing finishes; the independently drawn next part need not.
-    fn cancel_part_previews(&self) {
+    /// Retire optional preview work as soon as its owner changes. A native
+    /// sample already drawing finishes; a queued sample or next part need not.
+    fn cancel_previews(&self) {
+        if let Some(job) = &self.preview_drawing {
+            job.cancelled.store(true, Ordering::SeqCst);
+        }
         if let Some(job) = &self.parts_drawing {
             job.cancelled.store(true, Ordering::SeqCst);
         }
@@ -1144,7 +1165,7 @@ impl Studio {
     /// All sample textures are secondary views of the current studio brush. They never
     /// block the window, compete with an active pad redraw, or publish an old generation.
     fn mark_previews(&mut self, due: Instant) {
-        self.cancel_part_previews();
+        self.cancel_previews();
         self.preview_generation = self.preview_generation.wrapping_add(1);
         // The installed combined texture is a result of its previous revision too.
         // Worker acceptance alone cannot make that old image fit the new controls.
@@ -1181,14 +1202,15 @@ impl Studio {
 
     fn read_previews(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
         use std::sync::mpsc::TryRecvError;
-        if let Some((generation, rx)) = &self.preview_drawing {
-            let receipt = rx.try_recv();
+        if let Some(job) = &self.preview_drawing {
+            let receipt = job.result.try_recv();
             if matches!(&receipt, Err(TryRecvError::Empty)) {
                 ctx.request_repaint_after(Duration::from_millis(50));
             } else {
-                let generation = *generation;
+                let generation = job.generation;
+                let current = generation == self.preview_generation && !job.cancelled.load(Ordering::SeqCst);
                 self.preview_drawing = None;
-                if generation == self.preview_generation {
+                if current {
                     if let Ok(Some(i)) = receipt {
                         self.preview = Some(ctx.load_texture("studio preview", i, egui::TextureOptions::LINEAR));
                         #[cfg(test)]
@@ -1258,18 +1280,25 @@ impl Studio {
             self.preview_due = None;
             self.preview_attempts += 1;
             #[cfg(not(test))]
-            let job = brush_preview(session);
+            let job = brush_preview(session, self.preview_generation);
             #[cfg(test)]
             let job = match self.preview_fault.take() {
                 Some(CombinedPreviewFault::SpawnRejected) => None,
                 Some(CombinedPreviewFault::Disconnected) => {
                     let (sender, result) = std::sync::mpsc::channel();
                     drop(sender);
-                    Some(result)
+                    Some(CombinedPreviewJob {
+                        generation: self.preview_generation,
+                        cancelled: Arc::new(AtomicBool::new(false)),
+                        result,
+                    })
                 }
-                None => brush_preview(session),
+                None => match self.preview_probe.take() {
+                    Some(probe) => brush_preview_observed(session, self.preview_generation, probe),
+                    None => brush_preview(session, self.preview_generation),
+                },
             };
-            self.preview_drawing = job.map(|rx| (self.preview_generation, rx));
+            self.preview_drawing = job;
             if self.preview_drawing.is_none() {
                 self.combined_preview_failed();
                 // This branch is admitted only on the visible Preview page.
@@ -1498,7 +1527,7 @@ impl Studio {
     /// Closes the studio: `keep` keeps the edits, otherwise the brush goes back to how it opened
     /// (a new brush cancelled goes).
     pub fn close(&mut self, session: &CanvasSession, keep: bool) {
-        self.cancel_part_previews();
+        self.cancel_previews();
         session.studio_end(keep);
         if !keep && let Some(brush) = self.new_brush {
             session.delete_brush_by_id(brush);
@@ -2696,19 +2725,33 @@ fn control_height(c: &Control, width: f32) -> f32 {
 
 /// The brush's sample stroke for the Preview page's card, drawn on a thread of its own: the
 /// interface never waits on it (a plugin's brush engine may take seconds over a brush's first).
-fn brush_preview(session: &Arc<CanvasSession>) -> Option<std::sync::mpsc::Receiver<Option<egui::ColorImage>>> {
-    let (done, drawing) = std::sync::mpsc::channel();
+fn brush_preview(session: &Arc<CanvasSession>, generation: u64) -> Option<CombinedPreviewJob> {
+    brush_preview_observed(session, generation, |_, _| {})
+}
+
+fn brush_preview_observed(
+    session: &Arc<CanvasSession>,
+    generation: u64,
+    mut observe: impl FnMut(CombinedPreviewPoint, Option<&menrva_core::ThumbnailImage>) + Send + 'static,
+) -> Option<CombinedPreviewJob> {
+    let (done, result) = std::sync::mpsc::channel();
     let session = Arc::clone(session);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let worker_cancelled = Arc::clone(&cancelled);
     let thread = std::thread::Builder::new().name("studio preview".into());
     let started = thread.spawn(move || {
         // The open studio brush's exact current settings, not the library's potentially
         // imported/cached thumbnail or a brush selected after this worker was launched.
-        let image = session
-            .studio_preview(1060, 324)
+        observe(CombinedPreviewPoint::BeforeNative, None);
+        let native = session.studio_preview_cancellable(1060, 324, &worker_cancelled);
+        observe(CombinedPreviewPoint::AfterNative, native.as_ref());
+        let retired = || worker_cancelled.load(Ordering::SeqCst);
+        let image = native
+            .filter(|_| !retired())
             .map(|t| egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba));
-        let _ = done.send(image);
+        let _ = done.send(image.filter(|_| !retired()));
     });
-    started.ok().map(|_| drawing)
+    started.ok().map(|_| CombinedPreviewJob { generation, cancelled, result })
 }
 
 fn part_previews(session: &Arc<CanvasSession>, generation: u64) -> Option<PartPreviewJob> {
@@ -4932,6 +4975,148 @@ mod tests {
     }
 
     #[test]
+    fn native_studio_combined_retired_worker_drains_before_latest_exact_publication() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native combined owner GPU required");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        session.show_in(180, 180);
+        let plain =
+            session.brush_library().into_iter().flat_map(|s| s.brushes).find(|b| b.name == "Round Pen").unwrap();
+        assert!(session.select_brush_by_id(plain.id));
+        let layer = session.layers()[0].id;
+        session.set_color(0.72, 0.31, 0.13);
+        assert!(session.fill_layer(layer));
+        let original = session.copy_layer_contents(layer).unwrap();
+        let edits = session.edits();
+        let undo = session.info().can_undo;
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut studio = Studio::default();
+        studio.begin(&ctx, &session, None);
+        let saved = session.saved_brush_library();
+        let page = PAGES.iter().position(|p| p.name == "Preview").unwrap();
+        studio.tab = page;
+        let time = std::cell::Cell::new(0.);
+        let tick = |studio: &mut Studio| {
+            time.set(time.get() + 1. / 60.);
+            ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 700.))),
+                    time: Some(time.get()),
+                    ..Default::default()
+                },
+                |ui| studio.read_previews(ui.ctx(), &session),
+            )
+        };
+        let hold = |studio: &mut Studio| {
+            let (event, events) = std::sync::mpsc::channel();
+            let (release, go) = std::sync::mpsc::channel();
+            studio.preview_probe = Some(Box::new(move |point, image| {
+                event.send((point, image.is_some())).unwrap();
+                if point == CombinedPreviewPoint::BeforeNative {
+                    go.recv_timeout(Duration::from_secs(60)).unwrap();
+                }
+            }));
+            (release, events)
+        };
+        let drain = |studio: &mut Studio| {
+            let until = Instant::now() + Duration::from_secs(60);
+            loop {
+                let output = tick(studio);
+                if studio.preview_drawing.is_none() {
+                    return output;
+                }
+                assert!(Instant::now() < until, "retained worker did not drain");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (release, events) = hold(&mut studio);
+        studio.preview_due = Some(Instant::now() - Duration::from_secs(1));
+        tick(&mut studio);
+        let old = studio.preview_generation;
+        let old_job = studio.preview_drawing.as_ref().unwrap();
+        assert_eq!(old_job.generation, old);
+        let token = Arc::clone(&old_job.cancelled);
+        assert_eq!(events.recv_timeout(Duration::from_secs(60)).unwrap(), (CombinedPreviewPoint::BeforeNative, false));
+        assert_eq!(studio.preview_attempts, 1);
+        assert!(!token.load(Ordering::SeqCst));
+
+        // A genuine accepted edit retires A while it holds the only slot.
+        let prior = studio.value("preview_size");
+        studio.set(&session, "preview_size", if prior > 0.5 { prior - 0.1 } else { prior + 0.1 });
+        let latest = studio.preview_generation;
+        assert_ne!(latest, old);
+        assert!(token.load(Ordering::SeqCst));
+        assert_eq!(studio.preview_attempts, 0);
+        tick(&mut studio);
+        assert_eq!(studio.preview_drawing.as_ref().unwrap().generation, old);
+        assert_eq!(studio.preview_attempts, 0);
+        assert!(studio.preview.is_none());
+
+        // Continue to retain exactly A until completion; the real core
+        // cancellable request refuses before queueing. The separate core
+        // lock fixture proves the same behavior once it is already waiting.
+        let deferred = Instant::now() + Duration::from_secs(30);
+        studio.preview_due = Some(deferred);
+        release.send(()).unwrap();
+        assert_eq!(events.recv_timeout(Duration::from_secs(60)).unwrap(), (CombinedPreviewPoint::AfterNative, false));
+        drain(&mut studio);
+        assert_eq!(studio.preview_due, Some(deferred));
+        assert_eq!(studio.preview_attempts, 0);
+        assert!(studio.preview.is_none() && studio.preview_presented.is_none());
+        studio.preview_due = Some(Instant::now() - Duration::from_secs(1));
+        let first = tick(&mut studio);
+        let output = if studio.preview_drawing.is_some() { drain(&mut studio) } else { first };
+        assert_eq!(studio.preview_generation, latest);
+        assert_eq!(studio.preview_attempts, 1);
+        assert_eq!(studio.preview_presented, Some(latest));
+        assert!(studio.preview_due.is_none() && studio.preview_drawing.is_none());
+        let texture = studio.preview.as_ref().unwrap();
+        let deltas = output.textures_delta.set.get(&texture.id()).unwrap();
+        assert_eq!(deltas.len(), 1);
+        let egui::ImageData::Color(image) = &deltas[0].image;
+        let current = session.studio_preview(1060, 324).unwrap();
+        let exact =
+            egui::ColorImage::from_rgba_premultiplied([current.width as usize, current.height as usize], &current.rgba);
+        assert_eq!((image.size, &image.pixels), (exact.size, &exact.pixels));
+
+        // Close/Begin is a different owner even before the old worker
+        // completes. No overlapping replacement or old texture publication.
+        let (release, events) = hold(&mut studio);
+        let prior = studio.value("preview_size");
+        studio.set(&session, "preview_size", if prior > 0.5 { prior - 0.1 } else { prior + 0.1 });
+        studio.preview_due = Some(Instant::now() - Duration::from_secs(1));
+        tick(&mut studio);
+        let closing = studio.preview_drawing.as_ref().unwrap();
+        let closing_generation = closing.generation;
+        let token = Arc::clone(&closing.cancelled);
+        assert_eq!(events.recv_timeout(Duration::from_secs(60)).unwrap(), (CombinedPreviewPoint::BeforeNative, false));
+        studio.close(&session, false);
+        assert!(token.load(Ordering::SeqCst));
+        studio.begin(&ctx, &session, None);
+        studio.tab = page;
+        let reopened = studio.preview_generation;
+        assert_ne!(reopened, closing_generation);
+        tick(&mut studio);
+        assert_eq!(studio.preview_drawing.as_ref().unwrap().generation, closing_generation);
+        assert_eq!(studio.preview_attempts, 0);
+        studio.preview_due = Some(Instant::now() + Duration::from_secs(30));
+        release.send(()).unwrap();
+        assert_eq!(events.recv_timeout(Duration::from_secs(60)).unwrap(), (CombinedPreviewPoint::AfterNative, false));
+        drain(&mut studio);
+        assert!(studio.preview.is_none() && studio.preview_presented.is_none());
+        assert_eq!(studio.preview_attempts, 0);
+        studio.close(&session, false);
+        assert!(studio.preview_due.is_none());
+        assert_eq!(session.saved_brush_library(), saved);
+        assert_eq!(session.edits(), edits);
+        assert_eq!(session.info().can_undo, undo);
+        assert_eq!(session.copy_layer_contents(layer).unwrap().rgba, original.rgba);
+        assert_eq!(gpu.errors(), 0);
+        println!("NATIVE STUDIO COMBINED RETIRED WORKER LATEST EXACT PUBLICATION EXECUTED");
+    }
+
+    #[test]
     fn native_studio_combined_preview_current_failures_retry_with_bounded_visible_demand() {
         let gpu = menrva_gpu::Gpu::headless().expect("native combined preview GPU");
         let session = CanvasSession::new(64, 64);
@@ -5034,7 +5219,7 @@ mod tests {
         studio.preview_fault = Some(CombinedPreviewFault::Disconnected);
         tick(&mut studio);
         assert_eq!(studio.preview_attempts, 2);
-        assert_eq!(studio.preview_drawing.as_ref().map(|(g, _)| *g), Some(generation));
+        assert_eq!(studio.preview_drawing.as_ref().map(|job| job.generation), Some(generation));
         studio.tab = hidden;
         let (_, requested) = settle(&mut studio);
         assert!(requested.is_empty(), "a current failure received on a hidden page requested a wake");
@@ -5091,7 +5276,7 @@ mod tests {
         studio.preview_due = Some(Instant::now() - Duration::from_secs(1));
         studio.preview_fault = Some(CombinedPreviewFault::Disconnected);
         tick(&mut studio);
-        assert_eq!(studio.preview_drawing.as_ref().map(|(g, _)| *g), Some(obsolete));
+        assert_eq!(studio.preview_drawing.as_ref().map(|job| job.generation), Some(obsolete));
         let prior = studio.value("preview_size");
         studio.set(&session, "preview_size", if prior > 0.5 { prior - 0.1 } else { prior + 0.1 });
         let latest = studio.preview_generation;
@@ -5170,7 +5355,7 @@ mod tests {
         open.studio.tab = PAGES.iter().position(|p| p.name == "Preview").unwrap();
         open.frame(Vec::new());
         let old = open.studio.preview_generation;
-        assert_eq!(open.studio.preview_drawing.as_ref().map(|(g, _)| *g), Some(old));
+        assert_eq!(open.studio.preview_drawing.as_ref().map(|job| job.generation), Some(old));
         // A real Studio edit occurs before the window receives the old result.
         let spacing = open.studio.value("spacing");
         open.studio.set(&open.session, "spacing", if spacing > 0.5 { spacing - 0.1 } else { spacing + 0.1 });
@@ -5600,7 +5785,11 @@ mod tests {
         let image = egui::ColorImage::from_rgba_premultiplied([old.width as usize, old.height as usize], &old.rgba);
         let (done, rx) = std::sync::mpsc::channel();
         done.send(Some(image)).unwrap();
-        open.studio.preview_drawing = Some((old_generation, rx));
+        open.studio.preview_drawing = Some(CombinedPreviewJob {
+            generation: old_generation,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            result: rx,
+        });
         let next = point + vec2(if previous > 0.5 { -25.0 } else { 25.0 }, 0.0);
         let edited = open.frame(vec![Event::PointerMoved(next)]);
         assert_ne!(open.studio.value("preview_size").to_bits(), previous.to_bits(), "actual pointer caused edit");
