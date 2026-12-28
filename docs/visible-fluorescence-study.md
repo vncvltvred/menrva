@@ -161,3 +161,5 @@ Native selectors:
 `native_visible_fluorescence_passive_parent_current_source_and_stale_refusal`
 and `native_visible_fluorescence_exact_cie_direct_power_and_clear`
 (same original paths).
+
+For an independent authored temporal comparison, see [Three equal fluorescence gates](fluorescence-lifetime-gate-study.md). It neither modifies nor derives a lifetime from this steady-state spectral-power budget.

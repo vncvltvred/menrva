@@ -22,6 +22,7 @@ mod backing_layers;
 mod coherent_film;
 mod conditioning;
 mod fluorescence;
+mod fluorescence_lifetime;
 
 const SLOTS: usize = 4;
 const MODEL_MEDIUM: &str = "Authored virtual common medium (fixed state)";
@@ -159,6 +160,7 @@ pub(crate) struct PigmentPanel {
     status: Option<String>,
     conditioning: conditioning::ConditioningPanel,
     fluorescence: fluorescence::FluorescencePanel,
+    lifetime: fluorescence_lifetime::LifetimePanel,
     #[cfg(test)]
     conditioning_rect: Option<Rect>,
     #[cfg(test)]
@@ -207,6 +209,7 @@ impl Default for PigmentPanel {
             status: None,
             conditioning: Default::default(),
             fluorescence: Default::default(),
+            lifetime: Default::default(),
             #[cfg(test)]
             conditioning_rect: None,
             light_bytes: None,
@@ -819,6 +822,7 @@ impl PigmentPanel {
             self.light.as_ref(),
             self.observer.as_ref(),
         );
+        self.lifetime.show(ui);
         let Some(report) = &self.report else {
             return None;
         };
@@ -963,6 +967,36 @@ mod tests {
         let _ = frame(ctx, p, allow, vec![]);
         result
     }
+
+    #[test]
+    fn native_lifetime_gate_route_preserves_spectral_pigment_owner() {
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut p = PigmentPanel::default();
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        let r = p.calculate_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, r).0, None);
+        let slots = p.pigments.clone();
+        let protocol = p.protocol.clone();
+        let weights = p.weights;
+        let film = p.report.as_ref().unwrap().film.clone();
+        assert!(p.fluorescence.evidence().0.is_none());
+        let r = p.lifetime.fixture_enable_rect().unwrap();
+        assert_eq!(click(&ctx, &mut p, true, r).0, None);
+        for _ in 0..4 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        assert_eq!(p.lifetime.fixture_report(), mix::fluorescence_lifetime::evaluate(Default::default()).unwrap());
+        assert_eq!(p.pigments, slots);
+        assert_eq!(p.protocol, protocol);
+        assert_eq!(p.weights, weights);
+        assert_eq!(p.report.as_ref().unwrap().film, film);
+        assert!(p.prepared_palette().is_none());
+        assert!(p.fluorescence.evidence().0.is_none());
+    }
+
     #[test]
     fn native_inverse_conditioning_collapsed_route_preserves_pigment_owner() {
         let ctx = Context::default();
