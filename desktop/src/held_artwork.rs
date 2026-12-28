@@ -34,6 +34,27 @@ impl Held {
         true
     }
 
+    /// A saved-source Share must hold the real lock before it becomes an edit
+    /// session. Unlike the ordinary opener, an earlier fail-open receipt is
+    /// not authority to read or save the reviewed source.
+    pub(crate) fn take_strict(&mut self, dir: &str, locks: &Path) -> Result<(), DeleteLockFailure> {
+        if self.holds_strict(dir) {
+            return Ok(());
+        }
+        let mut acquired = hold_for_delete(std::iter::once(dir), locks)?;
+        let file = acquired.pop().ok_or(DeleteLockFailure::Unavailable)?;
+        if let Some((_, lock)) = self.0.iter_mut().find(|(held, _)| held.as_str() == dir) {
+            *lock = Some(file);
+        } else {
+            self.0.push((dir.to_owned(), Some(file)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn holds_strict(&self, dir: &str) -> bool {
+        self.0.iter().any(|(held, file)| held == dir && file.is_some())
+    }
+
     /// Lets go of every artwork but those in `open`.
     pub fn keep_only(&mut self, open: &[&str]) {
         self.0.retain(|(dir, _)| open.contains(&dir.as_str()));
@@ -267,6 +288,34 @@ mod tests {
         assert!(other.take(dir, &root));
         other.keep_only(&[]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_animated_open_cannot_reuse_an_ordinary_fail_open_receipt() {
+        let root = std::env::temp_dir().join(format!("menrva-reviewed-animation-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let unavailable = root.join("not-a-folder");
+        std::fs::write(&unavailable, b"previous file").unwrap();
+        let locks = root.join("locks");
+        let dir = "g/artwork/a";
+        let mut held = Held::default();
+        assert!(held.take(dir, &unavailable));
+        assert!(!held.holds_strict(dir));
+        assert!(matches!(held.take_strict(dir, &unavailable), Err(DeleteLockFailure::Unavailable)));
+        assert!(!held.holds_strict(dir));
+        let mut other = Held::default();
+        assert!(other.take(dir, &locks));
+        assert!(matches!(held.take_strict(dir, &locks), Err(DeleteLockFailure::Busy)));
+        other.keep_only(&[]);
+        assert!(held.take_strict(dir, &locks).is_ok());
+        assert!(held.holds_strict(dir) && !other.take(dir, &locks));
+        assert!(held.take_strict(dir, &locks).is_ok(), "its own actual lock");
+        held.keep_only(&[]);
+        assert!(other.take(dir, &locks));
+        drop(other);
+        assert_eq!(std::fs::read(&unavailable).unwrap(), b"previous file");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A second run (its own locks on the same files) can't take an artwork the first has open, may

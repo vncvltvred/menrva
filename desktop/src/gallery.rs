@@ -202,7 +202,7 @@ pub enum Asked {
     /// its own, several as one with a page each, first named as given.
     SharePdf(ReviewedShare, u8, String),
     /// The artwork opened to be shared as this animation, the gallery back after.
-    ShareAnimated(GalleryArtwork, Animated),
+    ShareAnimated(ReviewedArtwork, Animated),
     /// A separate exact saved-project archive, from one closed artwork.
     NativeBackup(GalleryArtwork),
     /// The artwork lifted and dragged out of the window: handed to the system as a file.
@@ -272,7 +272,7 @@ impl Sharing {
     }
 }
 
-/// The still-image/PDF share operation, together with the actual source observations.
+/// The share operation, together with the actual source observations.
 /// Move this through file dialogs and workers. A destination choice grants no authority to
 /// reread a newer artwork from a reusable source path.
 pub struct ReviewedShare {
@@ -303,7 +303,7 @@ impl ReviewedShare {
 }
 
 /// A single immutable association between one visible Gallery row and its reviewed source.
-pub(crate) struct ReviewedArtwork {
+pub struct ReviewedArtwork {
     artwork: GalleryArtwork,
     source: ShareSourceReceipt,
 }
@@ -3232,9 +3232,11 @@ impl Gallery {
                 let Sharing { artworks, sources, .. } = share;
                 Some(Asked::Share(ReviewedShare { artworks, sources }, format))
             }
-            // an animation is made from the first of them
+            // An animation is made from the first of them. Keep the exact
+            // reviewed row through Open Anyway and opening its edit session.
             ShareRow::Animated(format) => {
-                let first = share.artworks.into_iter().next()?;
+                let Sharing { artworks, sources, .. } = share;
+                let first = ReviewedShare { artworks, sources }.into_artworks().next()?;
                 self.end_selecting();
                 Some(Asked::ShareAnimated(first, format))
             }
@@ -8578,6 +8580,22 @@ mod tests {
         // still hold the original model classification and source revision.
         std::fs::write(&marker, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
         assert!(!artworks.still_current());
+        std::fs::remove_file(&marker).unwrap();
+
+        // The actual animated format row, like a still/PDF row, keeps its
+        // original receipt rather than refreshing it when the editor opens.
+        let row = SHARE_ROWS.iter().position(|r| matches!(r, ShareRow::Animated(Animated::Gif))).unwrap();
+        let at_gif = pos2(centre, 69.0 + 55.0 + (row_height + 1.0) * row as f32 + row_height * 0.5);
+        shown.gallery.begin_share(vec![original.clone()], None, "Animated".into());
+        let checks = SHARE_SOURCE_CHECKS.with(|work| work.get());
+        let Some(Asked::ShareAnimated(source, Animated::Gif)) = choose(&mut shown, at_gif) else {
+            panic!("current animation source refused")
+        };
+        assert_eq!(SHARE_SOURCE_CHECKS.with(|work| work.get()), checks + 1, "dispatch must move the receipt");
+        assert_eq!(source.artwork(), &original);
+        assert!(source.still_current());
+        std::fs::write(&marker, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        assert!(!source.still_current());
         std::fs::remove_file(&marker).unwrap();
 
         // Preserve both normal quality result and cancellation on the same
