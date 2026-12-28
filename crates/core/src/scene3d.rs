@@ -5575,7 +5575,7 @@ fn stroke_grain(
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D grain") });
     let grain = view
         .project_grain(gpu, &mut encoder, scene.current, &look)
-        .ok_or_else(|| menrva_gpu::GpuError::Readback("could not project the admitted grain".into()))?;
+        .ok_or_else(|| menrva_gpu::GpuError::Readback("could not project the admitted grain".into()))?; // i18n: literal (internal log diagnostic)
     // The projector deliberately reuses an R8 texture. A failed
     // submission must not bind its previous pattern to a new stroke.
     #[cfg(test)]
@@ -12028,7 +12028,7 @@ map_Kd blue.png
         );
     }
 
-    fn model_with_shared_delete_targets() -> Arc<CanvasSession> {
+    fn model_with_shared_delete_targets() -> std::sync::Arc<CanvasSession> {
         let obj = format!(
             "{}v -1 2 0\nv 1 2 0\nv 0 3 0\no Spare\nusemtl Spare material\nf 9/1 10/2 11/3\n",
             TWO_MESHES.replacen("o Left", "usemtl Shared\no Left", 1)
