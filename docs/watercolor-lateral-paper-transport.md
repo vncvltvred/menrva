@@ -100,7 +100,10 @@ label diffusion. No pigment dispersion, adsorption or chemistry is modeled.
   Directional pair (b+offset,b-offset) or its swap is compared with
   isotropic (b,b). The total rate is identical, not faster by design.
   Absorption can nevertheless differ as local headroom histories diverge,
-  so both actual admitted and remaining stocks are shown.
+  so both actual admitted and remaining stocks are shown. The loaded
+  shared per-cell/per-pulse absorption cap is labelled separately beside
+  the actual face rates, never inferred from cumulative absorption or
+  the mutable draft.
 - Real native diagrams show pore occupancy relative to capacity, labelled
   pore stock per cell, pore capacity, or a display-only wetness mask.
   The mask uses nonzero pore stock and occupancy ≥ the selected threshold;
@@ -114,6 +117,14 @@ label diffusion. No pigment dispersion, adsorption or chemistry is modeled.
   doubled-coordinate square moments (handles half-cell centers); zero
   labelled pore water means undefined. Displayed wet extent can include
   prewet background; it is threshold-dependent, not a sharp physical front.
+- **Copy loaded paper chart data (TSV)** exports the exact admitted
+  active setup, pulse count, shared absorption cap, actual directional/control
+  face rates, each seed/current/control cell's integer water and label
+  stocks, inventories, cumulative actual transfers, exact displacement
+  moments and numerical displacement. The separate display-only map and
+  wetness threshold identify how the chart's wet-cell metrics were
+  obtained. This is chart data, not a full pulse-history archive or
+  measured accuracy.
 - Explicit load/replay, forward, rewind and loaded reset. Draft changes
   cannot mutate either loaded trial. Map/threshold edits do not advance.
   No hidden animation clock, save, artwork access, automatic renewal or
