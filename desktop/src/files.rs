@@ -2299,16 +2299,256 @@ fn write_artwork_open(
 /// format ([`crate::prefs::DRAG_FORMATS`]).
 pub const DRAG_FORMATS: [Format; 5] = [Format::Procraft, Format::Psd, Format::Jpeg, Format::Png, Format::Tiff];
 
-/// An artwork lifted out of the gallery (the folder `dir`, named `name`) written as `format` into
-/// the system's temporary folder for dragging; its path.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn drag_file(a: &menrva_core::GalleryArtwork, format: Format) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("ProCraft drags");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+/// Exact local identity of a drag's reserved directory or completed file. Keep handles alive
+/// until cancellation or hand-off so their underlying identifiers cannot be recycled meanwhile.
+#[derive(PartialEq, Eq)]
+struct DragStamp {
+    key: (u64, [u8; 16]),
+    changed: (i64, i64),
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+fn drag_metadata(meta: &std::fs::Metadata, directory: bool) -> std::io::Result<()> {
+    if (directory && !meta.file_type().is_dir()) || (!directory && !meta.file_type().is_file()) {
+        return Err(std::io::Error::other("drag owner has the wrong file type")); // i18n: literal — internal custody diagnostic
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("drag owner is a reparse point")); // i18n: literal — internal custody diagnostic
+        }
+    }
+    Ok(())
+}
+
+fn open_drag_owner(path: &Path, directory: bool) -> std::io::Result<std::fs::File> {
+    let before = std::fs::symlink_metadata(path)?;
+    drag_metadata(&before, directory)?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | if directory { libc::O_DIRECTORY } else { 0 });
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT.0 | if directory { FILE_FLAG_BACKUP_SEMANTICS.0 } else { 0 };
+        options
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(flags);
+    }
+    let file = options.open(path)?;
+    drag_metadata(&file.metadata()?, directory)?;
+    Ok(file)
+}
+
+impl DragStamp {
+    fn opened(file: &std::fs::File, directory: bool) -> std::io::Result<Self> {
+        let meta = file.metadata()?;
+        drag_metadata(&meta, directory)?;
+        let (key, changed) = drag_key(file)?;
+        Ok(Self { key, changed, modified: meta.modified()?, len: meta.len() })
+    }
+}
+
+#[cfg(unix)]
+fn drag_key(file: &std::fs::File) -> std::io::Result<((u64, [u8; 16]), (i64, i64))> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    if meta.ino() == 0 {
+        return Err(std::io::Error::other("drag identity unavailable")); // i18n: literal — internal custody diagnostic
+    }
+    Ok(((meta.dev(), u128::from(meta.ino()).to_le_bytes()), (meta.ctime(), meta.ctime_nsec())))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn drag_key(file: &std::fs::File) -> std::io::Result<((u64, [u8; 16]), (i64, i64))> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let mut id = FILE_ID_INFO::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the original File keeps its handle live; the two records are writable,
+    // initialized, and each call has that record's exact size.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            (&mut id as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    }
+    if id.FileId.Identifier == [0; 16] {
+        return Err(std::io::Error::other("drag identity unavailable")); // i18n: literal — internal custody diagnostic
+    }
+    Ok(((id.VolumeSerialNumber, id.FileId.Identifier), (basic.ChangeTime, 0)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn drag_key(_: &std::fs::File) -> std::io::Result<((u64, [u8; 16]), (i64, i64))> {
+    Err(std::io::Error::other("drag identity unavailable")) // i18n: literal — internal custody diagnostic
+}
+
+struct DragOwner {
+    path: PathBuf,
+    file: std::fs::File,
+    stamp: DragStamp,
+    directory: bool,
+}
+
+impl DragOwner {
+    fn capture(path: PathBuf, directory: bool) -> std::io::Result<Self> {
+        let file = open_drag_owner(&path, directory)?;
+        let owner = Self { stamp: DragStamp::opened(&file, directory)?, path, file, directory };
+        owner.verify()?;
+        Ok(owner)
+    }
+
+    fn verify(&self) -> std::io::Result<()> {
+        let expected = |observed: DragStamp| {
+            if self.directory { observed.key == self.stamp.key } else { observed == self.stamp }
+        };
+        let held = DragStamp::opened(&self.file, self.directory)?;
+        let named = DragStamp::opened(&open_drag_owner(&self.path, self.directory)?, self.directory)?;
+        if !expected(held) || !expected(named) {
+            return Err(std::io::Error::other("drag file or folder changed")); // i18n: literal — internal custody diagnostic
+        }
+        Ok(())
+    }
+}
+
+/// A private new directory is reserved per operation. We never remove a subtree of a
+/// handed-out drag or recursively clean this directory, even when the writer failed.
+struct DragDirectory {
+    owner: DragOwner,
+    handed_off: bool,
+}
+
+impl DragDirectory {
+    fn reserve(parent: &Path) -> std::io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // The native drag API requires absolute paths. Resolve the existing temp parent only.
+        let parent = std::fs::canonicalize(parent)?;
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        for _ in 0..128 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = parent.join(format!("menrva-drag-{}-{}-{n}", std::process::id(), seed()));
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { owner: DragOwner::capture(path, true)?, handed_off: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "drag directory namespace exhausted")) // i18n: literal — internal custody diagnostic
+    }
+}
+
+impl Drop for DragDirectory {
+    fn drop(&mut self) {
+        if !self.handed_off && self.owner.verify().is_ok() {
+            // Only an empty, still-owned directory. Unknown contents never follow a failed drag.
+            let _ = std::fs::remove_dir(&self.owner.path);
+        }
+    }
+}
+
+/// Completed immutable drag output until the native path is handed to the system.
+/// Drop before hand-off cancels just this owned file. Drop after hand-off never
+/// removes a recipient's backing path, even if that recipient reads it later.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) struct DraggedFile {
+    // Drop the file handle before the enclosing directory attempts empty removal on Windows.
+    file: DragOwner,
+    directory: DragDirectory,
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+impl DraggedFile {
+    pub(crate) fn hand_off(mut self) -> std::io::Result<PathBuf> {
+        self.directory.owner.verify()?;
+        self.file.verify()?;
+        self.directory.handed_off = true;
+        Ok(self.file.path.clone())
+    }
+}
+
+impl Drop for DraggedFile {
+    fn drop(&mut self) {
+        if self.directory.handed_off {
+            return;
+        }
+        if self.directory.owner.verify().is_ok() && self.file.verify().is_ok() {
+            let _ = std::fs::remove_file(&self.file.path);
+        } else {
+            log::warn!("leaving unverified drag output alone");
+        }
+    }
+}
+
+fn prepare_drag_file(
+    parent: &Path,
+    name: &str,
+    write: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<DraggedFile, String> {
+    let mut components = Path::new(name).components();
+    if !matches!((components.next(), components.next()), (Some(std::path::Component::Normal(_)), None)) {
+        return Err("invalid drag file name".to_owned()); // i18n: literal — internal custody diagnostic
+    }
+    let directory = DragDirectory::reserve(parent).map_err(|e| e.to_string())?;
+    let path = directory.owner.path.join(name);
+    // Use the same exclusive no-clobber publication as Gallery exports. The nested staging
+    // directory owns only its writer's incomplete files, not this final drag directory.
+    let staged = StagedExport::single(ExportTarget { path: path.clone(), replace: None }).map_err(|e| e.to_string())?;
+    write(staged.single_path().map_err(|e| e.to_string())?)?;
+    directory.owner.verify().map_err(|e| e.to_string())?;
+    staged.publish().map_err(|e| e.to_string())?;
+    // Hard-link fallback can change the file's ctime when its staging link goes away.
+    // Capture the completed named file only after that cleanup is finished.
+    drop(staged);
+    directory.owner.verify().map_err(|e| e.to_string())?;
+    let file = DragOwner::capture(path, false).map_err(|e| e.to_string())?;
+    directory.owner.verify().map_err(|e| e.to_string())?;
+    Ok(DraggedFile { file, directory })
+}
+
+fn drag_file_in(a: &menrva_core::GalleryArtwork, format: Format, parent: &Path) -> Result<DraggedFile, String> {
     let name = export_file_name(a.name.clone(), false);
-    let path = dir.join(format!("{name}.{}", format.extension()));
-    write_artwork(a, format, &path.to_string_lossy(), 100)?;
-    Ok(path)
+    prepare_drag_file(parent, &format!("{name}.{}", format.extension()), |path| {
+        let path = path.to_str().ok_or_else(|| "drag destination name is not UTF-8".to_owned())?; // i18n: literal — internal custody diagnostic
+        write_artwork(a, format, path, 100)
+    })
+}
+
+/// An artwork lifted out of the Gallery. Two artworks may share names; two native drag
+/// operations must never share the same path, while keeping the correct filename at the leaf.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) fn drag_file(a: &menrva_core::GalleryArtwork, format: Format) -> Result<DraggedFile, String> {
+    drag_file_in(a, format, &std::env::temp_dir())
 }
 
 /// A dragged artwork's picture: its thumbnail fitted in `side` pixels, on white, as a PNG.
@@ -3112,6 +3352,128 @@ the run before's line
         publish_new_export(&source, &fresh).unwrap();
         assert_eq!(std::fs::read(&fresh).unwrap(), b"new pixels");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gallery_drag_equal_titles_have_independent_immutable_files_until_handoff() {
+        let root = folder("native-drag-custody");
+        let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let temp = root.join("temporary");
+        std::fs::create_dir(&temp).unwrap();
+        // An old flat drag path may still be in use by a native recipient.
+        let legacy = temp.join("ProCraft drags");
+        std::fs::create_dir(&legacy).unwrap();
+        let old = legacy.join("Same.png");
+        std::fs::write(&old, b"older handed-off bytes").unwrap();
+
+        let colors = [("red", [255u8, 0, 0, 255]), ("blue", [0u8, 0, 255, 255])];
+        let mut artworks = Vec::new();
+        for (sub, rgba) in colors {
+            let input = root.join(sub);
+            std::fs::create_dir(&input).unwrap();
+            let source = input.join("Same.png");
+            image::RgbaImage::from_pixel(32, 32, image::Rgba(rgba)).save(&source).unwrap();
+            let (session, _) = open_artwork_files(vec![source]).expect("actual Gallery PNG import");
+            assert!(session.prepare_offscreen(), "actual native offscreen device required");
+            let dir = store.new_folder(None);
+            session.save(dir.clone()).unwrap();
+            drop(session);
+            let artwork = store.published_artwork_at(&dir).expect("actual saved Gallery artwork");
+            assert_eq!(artwork.name, "Same"); // i18n: literal — fixture title
+            artworks.push(artwork);
+        }
+        let first = drag_file_in(&artworks[0], Format::Png, &temp).unwrap().hand_off().unwrap();
+        let first_bytes = std::fs::read(&first).unwrap();
+        let cancelled = drag_file_in(&artworks[1], Format::Png, &temp).unwrap();
+        let pending = cancelled.file.path.clone();
+        let pending_directory = cancelled.directory.owner.path.clone();
+        assert_ne!(first, pending);
+        assert_eq!(first.file_name(), pending.file_name());
+        assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
+        drop(cancelled); // Native mouse released before the file was handed to the OS.
+        assert!(!pending.exists());
+        assert!(!pending_directory.exists());
+        assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
+        let second = drag_file_in(&artworks[1], Format::Png, &temp).unwrap().hand_off().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.file_name(), second.file_name());
+        assert_eq!(first.file_name().unwrap().to_str(), Some("Same.png"));
+        for (path, rgba) in [(&first, colors[0].1), (&second, colors[1].1)] {
+            let image = image::open(path).unwrap().to_rgba8();
+            assert_eq!(image.dimensions(), (32, 32));
+            assert!(image.pixels().all(|p| p.0 == rgba));
+        }
+        assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
+        assert_eq!(std::fs::read(&old).unwrap(), b"older handed-off bytes");
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn drag_writer_refusal_and_cancel_preserve_only_verified_owned_paths() {
+        let root = folder("drag-writer-custody");
+        let name = "Same.png";
+        // A failed actual staging operation never leaves a handed-off file.
+        let failed = prepare_drag_file(&root, name, |stage| {
+            std::fs::write(stage, b"incomplete output").unwrap();
+            Err("encoder refused".into()) // i18n: literal — synthetic encoder failure
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+        // Another writer occupies the destination while the producer makes its private bytes.
+        // The existing exclusive publisher refuses; the foreign file must not be swept.
+        let mut occupied = None;
+        let collision = prepare_drag_file(&root, name, |stage| {
+            let target = stage.parent().unwrap().parent().unwrap().join(name);
+            std::fs::write(stage, b"our completed bytes").unwrap();
+            std::fs::write(&target, b"foreign completed bytes").unwrap();
+            occupied = Some(target);
+            Ok(())
+        });
+        assert!(collision.is_err());
+        let occupied = occupied.unwrap();
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"foreign completed bytes");
+        assert_eq!(std::fs::read_dir(occupied.parent().unwrap()).unwrap().count(), 1);
+
+        // A valid same-byte substitute cannot take over an old cancellation or hand-off.
+        let pending =
+            prepare_drag_file(&root, name, |stage| std::fs::write(stage, b"ours").map_err(|e| e.to_string())).unwrap();
+        let path = pending.file.path.clone();
+        let kept = path.with_file_name("kept-owner.png");
+        std::fs::rename(&path, &kept).unwrap();
+        std::fs::write(&path, b"ours").unwrap();
+        assert!(pending.hand_off().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"ours");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"ours");
+
+        let pending =
+            prepare_drag_file(&root, name, |stage| std::fs::write(stage, b"cancel me").map_err(|e| e.to_string()))
+                .unwrap();
+        let directory = pending.directory.owner.path.clone();
+        let foreign = directory.join("unrelated.txt");
+        std::fs::write(&foreign, b"never owned by the drag").unwrap();
+        let path = pending.file.path.clone();
+        drop(pending);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"never owned by the drag");
+        assert!(directory.is_dir(), "unknown sibling prevents empty-folder cleanup");
+
+        // The operation directory itself may have been moved. A new directory at the old
+        // name cannot become the old operation's cleanup owner, even with the same filename.
+        let pending = prepare_drag_file(&root, name, |stage| {
+            std::fs::write(stage, b"original ready bytes").map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let owned_directory = pending.directory.owner.path.clone();
+        let retained_directory = root.join("retained-drag-directory");
+        std::fs::rename(&owned_directory, &retained_directory).unwrap();
+        std::fs::create_dir(&owned_directory).unwrap();
+        std::fs::write(owned_directory.join(name), b"new directory bytes").unwrap();
+        drop(pending);
+        assert_eq!(std::fs::read(owned_directory.join(name)).unwrap(), b"new directory bytes");
+        assert_eq!(std::fs::read(retained_directory.join(name)).unwrap(), b"original ready bytes");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Actual Gallery PNG import/saved owner and offscreen native encoder, exercising the

@@ -657,7 +657,7 @@ struct App {
     last_frame: Instant,
     again: Option<Instant>,
     /// An artwork dragged out of the window being written as a file, to go on being dragged as that.
-    dragging_out: Option<(String, std::thread::JoinHandle<Result<std::path::PathBuf, String>>)>,
+    dragging_out: Option<(String, std::thread::JoinHandle<Result<files::DraggedFile, String>>)>,
     /// Input came that wants a frame sooner than the screen shows another after the last (see
     /// [`frame_gap`]): drawn once it does. And that gap, as the last frame found it.
     input_frame: bool,
@@ -2134,8 +2134,8 @@ impl App {
         };
         let written = writing.join().unwrap_or_else(|_| Err(tr("Can't drag it out").to_owned()));
         let Some(screen) = self.screen.as_mut() else { return };
-        let path = match written {
-            Ok(path) => path,
+        let file = match written {
+            Ok(file) => file,
             Err(e) => {
                 files::tell(tr("Can't drag it out"), &e);
                 return;
@@ -2143,10 +2143,19 @@ impl App {
         };
         if !screen.egui.egui_ctx().input(|i| i.pointer.any_down()) {
             log::info!("an artwork dragged out was let go of before its file was written");
-            let _ = std::fs::remove_file(&path);
+            // Dropping the unhanded result cleans only its exact owned output.
             return;
         }
         let image = drag::Image::Raw(files::drag_picture(&dir, 256).unwrap_or_default());
+        let path = match file.hand_off() {
+            Ok(path) => path,
+            Err(e) => {
+                files::tell(tr("Can't drag it out"), &e.to_string());
+                return;
+            }
+        };
+        // The platform's path-backed provider can outlive this call, especially on macOS.
+        // Keep the completed unique file rather than deleting a recipient's backing path.
         let item = drag::DragItem::Files(vec![path]);
         if let Err(e) = drag::start_drag(&*screen.window, item, image, |_, _| {}, drag::Options::default()) {
             log::warn!("dragging an artwork out: {e}");
