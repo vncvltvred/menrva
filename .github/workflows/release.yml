@@ -609,46 +609,76 @@ jobs:
           if-no-files-found: error
 
       - name: Sign iPad IPA for testers
+        id: sign_ipad
         if: ${{ github.event_name == 'workflow_dispatch' && steps.build_ipad.outcome == 'success' }}
         continue-on-error: true
         env:
-          SIGNED_DIST: ${{ github.workspace }}/signed-ipad
+          SIGNED_DIST: ${{ github.workspace }}/signed-ipad-${{ github.run_id }}-${{ github.run_attempt }}
           IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
           IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
           IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
           IOS_WIDGET_PROVISIONING_PROFILE: ${{ secrets.IOS_WIDGET_PROVISIONING_PROFILE }}
-        run: bash ios/sign-ipa.sh --edition ipad
+        run: |
+          test ! -e "$SIGNED_DIST" && test ! -L "$SIGNED_DIST" || exit 1
+          bash ios/sign-ipa.sh --edition ipad
 
       - name: Sign iPhone Mini IPA for testers
+        id: sign_mini
         if: ${{ github.event_name == 'workflow_dispatch' && steps.build_mini.outcome == 'success' }}
         continue-on-error: true
         env:
-          SIGNED_DIST: ${{ github.workspace }}/signed-mini
+          SIGNED_DIST: ${{ github.workspace }}/signed-mini-${{ github.run_id }}-${{ github.run_attempt }}
           IOS_MINI_CERTIFICATE_P12: ${{ secrets.IOS_MINI_CERTIFICATE_P12 }}
           IOS_MINI_CERTIFICATE_PASSWORD: ${{ secrets.IOS_MINI_CERTIFICATE_PASSWORD }}
           IOS_MINI_PROVISIONING_PROFILE: ${{ secrets.IOS_MINI_PROVISIONING_PROFILE }}
-        run: bash ios/sign-ipa.sh --edition mini
+        run: |
+          test ! -e "$SIGNED_DIST" && test ! -L "$SIGNED_DIST" || exit 1
+          bash ios/sign-ipa.sh --edition mini
 
       # Tester packages with device provisioning profiles never enter
       # release-* inputs, even on manual runs with both editions.
+      - name: Verify signed ipados tester artifact
+        id: verify_signed_ipad
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.sign_ipad.outcome == 'success' && steps.sign_ipad.outputs.signed_sha256 != '' }}
+        continue-on-error: true
+        env:
+          EXPECTED_SHA256: ${{ steps.sign_ipad.outputs.signed_sha256 }}
+          IPA: ${{ github.workspace }}/signed-ipad-${{ github.run_id }}-${{ github.run_attempt }}/menrva-${{ needs.resolve-release.outputs.version }}-ipados.ipa
+        run: |
+          test -f "$IPA" && test ! -L "$IPA" || exit 1
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(shasum -a 256 "$IPA" | cut -d ' ' -f 1)" = "$EXPECTED_SHA256"
+
       - uses: actions/upload-artifact@v4
-        if: ${{ github.event_name == 'workflow_dispatch' && steps.build_ipad.outcome == 'success' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.verify_signed_ipad.outcome == 'success' }}
         continue-on-error: true
         with:
           name: ipados-signed-for-testers
-          path: signed-ipad/menrva-${{ needs.resolve-release.outputs.version }}-ipados.ipa
+          path: signed-ipad-${{ github.run_id }}-${{ github.run_attempt }}/menrva-${{ needs.resolve-release.outputs.version }}-ipados.ipa
           compression-level: 1
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 3
 
+      - name: Verify signed iphoneos tester artifact
+        id: verify_signed_mini
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.sign_mini.outcome == 'success' && steps.sign_mini.outputs.signed_sha256 != '' }}
+        continue-on-error: true
+        env:
+          EXPECTED_SHA256: ${{ steps.sign_mini.outputs.signed_sha256 }}
+          IPA: ${{ github.workspace }}/signed-mini-${{ github.run_id }}-${{ github.run_attempt }}/menrva-mini-${{ needs.resolve-release.outputs.mini_version }}-iphoneos.ipa
+        run: |
+          test -f "$IPA" && test ! -L "$IPA" || exit 1
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(shasum -a 256 "$IPA" | cut -d ' ' -f 1)" = "$EXPECTED_SHA256"
+
       - uses: actions/upload-artifact@v4
-        if: ${{ github.event_name == 'workflow_dispatch' && steps.build_mini.outcome == 'success' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && steps.verify_signed_mini.outcome == 'success' }}
         continue-on-error: true
         with:
           name: iphone-mini-signed-for-testers
-          path: signed-mini/menrva-mini-${{ needs.resolve-release.outputs.mini_version }}-iphoneos.ipa
+          path: signed-mini-${{ github.run_id }}-${{ github.run_attempt }}/menrva-mini-${{ needs.resolve-release.outputs.mini_version }}-iphoneos.ipa
           compression-level: 1
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 3
 
       - name: Check selected Apple mobile receipts

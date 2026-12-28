@@ -141,7 +141,14 @@ codesign --verify --deep --strict "$APP"
 staging="$(mktemp -d "$SIGNED_DIST/.menrva-signed.XXXXXX")"
 (cd "$WORK/ipa" && zip -qry "$staging/package.ipa" Payload)
 python3 "$ROOT/ios/package-identity.py" ipa "$staging/package.ipa" "$EDITION" "$VERSION" "$BUILD"
-publish_ipa "$staging/package.ipa" "$SIGNED"
+# Every fallible profile read and digest must finish before publishing the package.
 DEVICES="$(plist 'Print :ProvisionedDevices' "$WORK/profile.plist" 2>/dev/null | grep -c '^ ' || true)"
 EXPIRES="$(plist 'Print :ExpirationDate' "$WORK/profile.plist")"
+SIGNED_SHA256="$(shasum -a 256 "$staging/package.ipa" | cut -d ' ' -f 1)"
+[[ "$SIGNED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+publish_ipa "$staging/package.ipa" "$SIGNED"
+# No output is emitted for an unsigned-only skip or any failure before publication.
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'signed_sha256=%s\n' "$SIGNED_SHA256" >>"$GITHUB_OUTPUT"
+fi
 echo "wrote $SIGNED (team $TEAM, $DEVICES device(s) in the profile, which expires $EXPIRES)"
