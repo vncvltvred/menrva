@@ -800,9 +800,12 @@ class PocketPluginsTest {
         assertTrue(layers.contains("MenuItem(label) { vm.addFilterLayer(id) }"))
         val vm = File("$dir/PocketViewModel.kt").readText()
         val add = vm.substringAfter("fun addFilterLayer(id: String) {").substringBefore("\n    }\n")
-        assertTrue(add.contains("s.addFilterLayer(id)") && add.contains("if (added) openFilterLayerSettings()"))
-        val open = vm.substringAfter("fun openFilterLayerSettings(layer: ULong? = null) {").substringBefore("\n    }\n")
-        assertTrue(open.indexOf("s.selectLayer(layer)") in 0 until open.indexOf("filterLayerAsked = true") && open.contains("open(Panel.Adjustments)"))
+        assertTrue(add.contains("s.addFilterLayer(id)") && add.contains("openFilterLayerSettings(added, choose = false)"))
+        val open = vm.substringAfter("fun openFilterLayerSettings(layer: ULong? = null, choose: Boolean = layer != null) {").substringBefore("\n    }\n") // i18n: literal — source assertion
+        assertTrue(open.indexOf("s.captureFilterLayerSettings(layer, choose)") in 0 until open.indexOf("filterLayerAsked = request"))
+        assertTrue(open.contains("retireFilterLayerSettingsRequest()") && open.contains("open(Panel.Adjustments)"))
+        assertTrue(!open.contains("s.selectLayer"))
+        assertTrue(vm.contains("retired?.destroy()") && vm.contains("if (p != Panel.Adjustments) retireFilterLayerSettingsRequest()"))
     }
 
     @Test
@@ -810,7 +813,8 @@ class PocketPluginsTest {
         val sheet = File("src/main/java/hex/vncvltvred/menrva/mini/PocketTools.kt").readText()
             .substringAfter("fun AdjustmentsSheet(").substringBefore("\n}\n")
         val asked = sheet.substringAfter("LaunchedEffect(vm.filterLayerAsked) {").substringBefore("\n    }\n")
-        assertTrue(asked.contains("vm.filterLayerAsked = false") && asked.contains("if (open != null || !session.filterLayerSettings()) return@LaunchedEffect"))
+        assertTrue(asked.contains("vm.filterLayerAsked = null") && asked.contains("if (open != null || !session.openFilterLayerSettings(request)) return@LaunchedEffect"))
+        assertTrue(asked.contains("finally {") && asked.contains("request.destroy()"))
         assertTrue(asked.contains("filterLayerOpened(shown.adjustment, shown.plugin?.name)") && asked.contains("open = opened"))
     }
 

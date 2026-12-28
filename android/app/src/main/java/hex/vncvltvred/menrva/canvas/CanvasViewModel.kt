@@ -10008,7 +10008,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     )
 
     /** [button] pressed: the modes it leaves behind end first (keeping what they made), as the core says; true if it goes on to do what it does. */
-    private fun switchModes(button: ModeButton): Boolean {
+    private fun switchModes(button: ModeButton, endOpenAdjustment: Boolean = true): Boolean {
         val open = openModes()
         val change = modeSwitch(button, open)
         val end = change.end
@@ -10020,7 +10020,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (end.layerOpacity) endLayerOpacity()
         if (end.transform) endTransform(true)
         if (end.selection) closeSelecting()
-        if (end.adjustment) endAdjustment(true)
+        if (end.adjustment && endOpenAdjustment) endAdjustment(true)
         return change.goesOn
     }
 
@@ -11901,26 +11901,40 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** A new filter layer running [id] above the current layer, its settings opened at once. */
     fun addFilterLayer(id: String) {
-        var added = false
+        val owner = session ?: return
+        var added = 0uL
         layerChange {
-            added = it.addFilterLayer(id) != 0uL
-            if (!added) message = noRoom()
+            added = it.addFilterLayer(id)
+            if (added == 0uL) message = noRoom()
         }
-        if (added) startFilterLayerSettings()
+        if (added != 0uL && session === owner) startFilterLayerSettings(added = added)
     }
 
     /** The current filter layer's settings ([l]'s, made current, if given) in its filter's panel, as an adjustment is open. */
-    fun startFilterLayerSettings(l: LayerInfo? = null) {
+    fun startFilterLayerSettings(l: LayerInfo? = null, added: ULong? = null) {
         val s = session ?: return
-        if (l != null) s.selectLayer(l.id)
-        switchModes(ModeButton.Adjustment)
-        if (panel == Panel.ADJUSTMENTS) panelFading = true
-        panel = Panel.NONE
-        if (!s.filterLayerSettings()) return
-        adjustModesOpen = false
-        liquifyPopup = 0
-        readAdjust()
-        refresh()
+        val request = s.captureFilterLayerSettings(l?.id ?: added, l != null) ?: return
+        try {
+            if (!s.filterLayerSettingsRequestValid(request)) return
+            val painted = adjustPencil
+            // Only the actual admitted core owner may commit the old editor.
+            switchModes(ModeButton.Adjustment, endOpenAdjustment = false)
+            if (!s.openFilterLayerSettings(request)) return
+            if (gradientEditing != null) endGradientEdit()
+            adjustMenuAt = null
+            liquifyRingAt = null
+            clonePuck = null
+            perspectivePuck = null
+            if (panel == Panel.ADJUSTMENTS) panelFading = true
+            panel = Panel.NONE
+            adjustModesOpen = false
+            liquifyPopup = 0
+            readAdjust()
+            if (painted) readSliders()
+            refresh()
+        } finally {
+            request.destroy()
+        }
     }
 
     // no layer's pixels change, so the thumbnails stay (an artwork's hundreds would load again)

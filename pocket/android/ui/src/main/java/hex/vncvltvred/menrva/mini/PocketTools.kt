@@ -143,18 +143,22 @@ fun AdjustmentsSheet(vm: PocketViewModel, session: CanvasSession) {
     }
     // a filter layer's settings asked for (just added, or Filter Settings): the card the core opens for them, at once
     LaunchedEffect(vm.filterLayerAsked) {
-        if (!vm.filterLayerAsked) return@LaunchedEffect
-        vm.filterLayerAsked = false
-        if (open != null || !session.filterLayerSettings()) return@LaunchedEffect
-        val shown = session.adjustmentShown()
-        val opened = filterLayerOpened(shown.adjustment, shown.plugin?.name)
-        if (opened == null) {
-            session.adjustmentEnd(false)
-            return@LaunchedEffect
+        val request = vm.filterLayerAsked ?: return@LaunchedEffect
+        vm.filterLayerAsked = null
+        try {
+            if (open != null || !session.openFilterLayerSettings(request)) return@LaunchedEffect
+            val shown = session.adjustmentShown()
+            val opened = filterLayerOpened(shown.adjustment, shown.plugin?.name)
+            if (opened == null) {
+                session.adjustmentEnd(false)
+                return@LaunchedEffect
+            }
+            ended = false
+            open = opened
+            vm.changed()
+        } finally {
+            request.destroy()
         }
-        ended = false
-        open = opened
-        vm.changed()
     }
     // a plugin's filter that stopped was closed by the core: its card goes, and why is told
     LaunchedEffect(open) {

@@ -1543,7 +1543,7 @@ final class CanvasModel {
 
     /// `button` pressed: the modes it leaves behind end first (keeping what they made), as the
     /// core says; true if it goes on to do what it does.
-    private func switchModes(_ button: ModeButton) -> Bool {
+    private func switchModes(_ button: ModeButton, endOpenAdjustment: Bool = true) -> Bool {
         let open = openModes()
         let change = modeSwitch(button: button, open: open)
         // the Selection button closing the selection tool lets go of the selection too (with
@@ -1557,7 +1557,7 @@ final class CanvasModel {
         if change.end.layerOpacity { endLayerOpacity() }
         if change.end.transform { endTransform(commit: true) }
         if change.end.selection { closeSelecting() }
-        if change.end.adjustment { endAdjustment(commit: true) }
+        if change.end.adjustment && endOpenAdjustment { endAdjustment(commit: true) }
         return change.goesOn
     }
 
@@ -1767,16 +1767,22 @@ final class CanvasModel {
 
     /// The current filter layer's settings (`l`'s, made current, if given) in its filter's panel,
     /// as an adjustment is open (interface 17).
-    func startFilterLayerSettings(_ l: LayerInfo? = nil) {
-        if let l {
-            selectLayer(l.id)
-        }
-        _ = switchModes(.adjustment)
+    func startFilterLayerSettings(_ l: LayerInfo? = nil, added: UInt64? = nil) {
+        guard let request = session.captureFilterLayerSettings(layer: l?.id ?? added, choose: l != nil),
+              session.filterLayerSettingsRequestValid(request: request) else { return }
+        let painted = adjustShown?.pencil == true
+        let wasGradient = adjustment == .gradientMap
+        // The actual admitted core owner ends any previous adjustment.
+        _ = switchModes(.adjustment, endOpenAdjustment: false)
+        guard session.openFilterLayerSettings(request: request) else { return }
+        if wasGradient { gradientMap.endEdit() }
+        adjustMenuAt = nil
+        liquifyRing = nil
         closeForAdjustment()
-        guard session.filterLayerSettings() else { return }
         adjustModesOpen = false
         liquifyPopup = 0
         readAdjust()
+        if painted { readSliders() }
         refresh()
     }
 

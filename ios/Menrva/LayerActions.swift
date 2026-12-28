@@ -252,13 +252,14 @@ extension CanvasModel {
 
     /// A new filter layer running filter `id` over the current layer, its settings opened at once.
     func addFilterLayer(_ id: String) {
-        if session.addFilterLayer(id: id) == 0 {
+        let added = session.addFilterLayer(id: id)
+        guard added != 0 else {
             noRoomForLayers()
             refresh()
             return
         }
         refresh()
-        startFilterLayerSettings()
+        startFilterLayerSettings(added: added)
     }
 
     // MARK: the picked layers

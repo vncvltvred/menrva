@@ -30,6 +30,7 @@ import hex.vncvltvred.menrva.core.GuideSettings
 import hex.vncvltvred.menrva.core.AnimationSettings
 import hex.vncvltvred.menrva.core.ArtworkStore
 import hex.vncvltvred.menrva.core.GalleryCreationDestination
+import hex.vncvltvred.menrva.core.FilterLayerSettingsRequest
 import hex.vncvltvred.menrva.core.GalleryEntry
 import hex.vncvltvred.menrva.core.GalleryMobileDragRow
 import hex.vncvltvred.menrva.core.GalleryMobileEarlierCopy
@@ -907,21 +908,28 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      * The current filter layer's settings asked for (it was just added, or its Filter Settings
      * tapped): the Adjustments panel opens them at once, as the core opens them ([filterLayerOpened]).
      */
-    var filterLayerAsked by mutableStateOf(false)
+    var filterLayerAsked by mutableStateOf<FilterLayerSettingsRequest?>(null)
+
+    private fun retireFilterLayerSettingsRequest() {
+        val retired = filterLayerAsked
+        filterLayerAsked = null
+        retired?.destroy()
+    }
 
     /** A filter layer running plugin filter [id] added above the current layer, its settings opened at once. */
     fun addFilterLayer(id: String) {
         val s = session ?: return
-        val added = runCatching { s.addFilterLayer(id) }.getOrDefault(0uL) != 0uL
+        val added = runCatching { s.addFilterLayer(id) }.getOrDefault(0uL)
         changed()
-        if (added) openFilterLayerSettings()
+        if (added != 0uL && session === s) openFilterLayerSettings(added, choose = false)
     }
 
     /** The settings of filter layer [layer] (made current), or of the current layer, opened in Adjustments. */
-    fun openFilterLayerSettings(layer: ULong? = null) {
+    fun openFilterLayerSettings(layer: ULong? = null, choose: Boolean = layer != null) {
         val s = session ?: return
-        if (layer != null) s.selectLayer(layer)
-        filterLayerAsked = true
+        val request = s.captureFilterLayerSettings(layer, choose) ?: return
+        retireFilterLayerSettingsRequest()
+        filterLayerAsked = request
         open(Panel.Adjustments)
     }
 
@@ -1134,6 +1142,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun open(p: Panel?) {
+        if (p != Panel.Adjustments) retireFilterLayerSettingsRequest()
         // text being edited is kept as another panel opens (Colours stays beside it: the letters chosen take its colour)
         if (p != null && textEndsFor(p)) text.end(true)
         if (p == Panel.Studio) {
@@ -3149,6 +3158,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      * saved there or left without saving: its brushes kept, its memory let go.
      */
     private fun leaveCanvas(canvas: PocketScreen.Canvas, s: CanvasSession?, after: (() -> Unit)? = null) {
+        retireFilterLayerSettingsRequest()
         retireGuideSliders()
         // A session leaving underneath the studio has not approved its typed draft.
         studioVisits.current(s)?.let { finishStudioVisit(it, StudioExit.Teardown) }
@@ -3247,6 +3257,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var canvasTouching: () -> Boolean = { false }
 
     override fun onCleared() {
+        retireFilterLayerSettingsRequest()
         closeGallerySwipePopup(gallerySwipeOwner.shown)
         palettePicks.abandon()
         cameraCaptures.abandon()
