@@ -29,19 +29,40 @@ main="${pair[0]}"
 web="${pair[1]}"
 test -f "$main" && test -f "$web"
 pacman -U --noconfirm "$main"
-if pacman -Q menrva-webview-bin; then echo 'optional webview installed without request' >&2; exit 1; fi
+installed="$(pacman -Qq)"
+if grep -Fxq menrva-webview-bin <<<"$installed"; then echo 'optional webview installed without request' >&2; exit 1; fi
 menrva --verify-release "$version"
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
-test ! -e /usr/bin/procraft
+[[ ! -e /usr/bin/procraft && ! -L /usr/bin/procraft ]]
 pacman -U --noconfirm "$web"
 test -f /usr/lib/menrva/libprocraft_web_view.so
 ldd /usr/lib/menrva/libprocraft_web_view.so >"$out/webview-dependencies.txt"
 if grep -q 'not found' "$out/webview-dependencies.txt"; then exit 1; fi
 menrva --verify-release "$version"
 pacman -Qk menrva-bin menrva-webview-bin
+# Capture actual installed ownership while both exact packages are present.
+# Common directories may survive removal; every owned non-directory pathname
+# must disappear, including dangling symbolic links. No unrelated path is removed.
+owned_paths="$(pacman -Qlq menrva-bin menrva-webview-bin)"
+grep -Fxq /usr/bin/menrva <<<"$owned_paths"
+grep -Fxq /usr/lib/menrva/libprocraft_web_view.so <<<"$owned_paths"
+owned_files=()
+while IFS= read -r path; do
+  [[ "$path" == /* ]] || { echo 'invalid ownership path' >&2; exit 1; }
+  if [[ "$path" == / ]]; then continue; fi
+  path="${path%/}"
+  [[ -n "$path" && ( -e "$path" || -L "$path" ) ]] || { echo "missing installed ownership path: $path" >&2; exit 1; }
+  if [[ -d "$path" && ! -L "$path" ]]; then continue; fi
+  owned_files+=("$path")
+done <<<"$owned_paths"
 pacman -R --noconfirm menrva-webview-bin menrva-bin
-test ! -e /usr/bin/menrva
-test ! -e /usr/lib/menrva/libprocraft_web_view.so
+installed="$(pacman -Qq)"
+if grep -Fxq -e menrva-bin -e menrva-webview-bin <<<"$installed"; then
+  echo 'package database still lists an owned package' >&2; exit 1
+fi
+for path in "${owned_files[@]}"; do
+  [[ ! -e "$path" && ! -L "$path" ]] || { echo "owned path remains after removal: $path" >&2; exit 1; }
+done
 cp -- "$main" "$web" "$out/"
 (cd "$out" && sha256sum -- "$(basename -- "$main")" "$(basename -- "$web")" >SHA256SUMS.txt)
 {

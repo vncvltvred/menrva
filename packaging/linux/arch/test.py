@@ -233,3 +233,66 @@ with tempfile.TemporaryDirectory(prefix="menrva-arch-output-") as td:
     cases += 1
 print(f"Arch output admission: {cases} actual pre-install gate cases (stub makepkg/pacman), "
       "exact selected names, version/release, architecture and filename.")
+
+# Run the actual post-install ownership and removal shell gate within an
+# isolated fixture namespace. Fake pacman handles only its explicit commands.
+removal_gate = script[script.index("pacman -Qk menrva-bin menrva-webview-bin"):script.index('\ncp -- "$main" "$web"')]
+with tempfile.TemporaryDirectory(prefix="menrva-arch-removal-") as td:
+    root = Path(td)
+    count = 0
+    for mode in ("clean", "legacy-preserved", "exec-file", "library-link", "desktop-file", "icon-link",
+                 "database-main", "database-web", "database-failed", "query-failed", "query-missing",
+                 "query-relative", "remove-failed"):
+        work = root / mode
+        work.mkdir()
+        bin_dir = work / "mock"; bin_dir.mkdir()
+        owned = [work / "usr/bin/menrva", work / "usr/lib/menrva/libprocraft_web_view.so",
+                 work / "usr/share/applications/hex.vncvltvred.menrva.desktop",
+                 work / "usr/share/icons/hicolor/48x48/apps/menrva.png"]
+        for f in owned:
+            f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(b"fixture")
+        foreign = work / "usr/bin/procraft"
+        foreign.write_bytes(b"foreign")
+        env = dict(os.environ, PATH=str(bin_dir) + ":" + os.environ["PATH"], MOCK_MODE=mode,
+                   MOCK_OWNED=json.dumps([str(f) for f in owned]), MOCK_MARKER=str(work / "removed"))
+        executable(bin_dir / "pacman", """#!/usr/bin/env python3
+import sys,os,json
+from pathlib import Path
+args=sys.argv[1:]
+mode=os.environ['MOCK_MODE']
+owned=[Path(p) for p in json.loads(os.environ['MOCK_OWNED'])]
+marker=Path(os.environ['MOCK_MARKER'])
+if args==['-Qk','menrva-bin','menrva-webview-bin']: sys.exit(0)
+if args==['-Qlq','menrva-bin','menrva-webview-bin']:
+    if mode=='query-failed': sys.exit(1)
+    if mode=='query-missing': owned=owned[1:]
+    for p in owned: print(str(p.parent)+'/'); print(p)
+    if mode=='query-relative': print('relative')
+    sys.exit(0)
+if args==['-R','--noconfirm','menrva-webview-bin','menrva-bin']:
+    if mode=='remove-failed': sys.exit(1)
+    marker.touch()
+    for p in owned: p.unlink()
+    if mode=='exec-file': owned[0].write_bytes(b'remaining')
+    if mode=='library-link': owned[1].symlink_to('absent')
+    if mode=='desktop-file': owned[2].write_bytes(b'remaining')
+    if mode=='icon-link': owned[3].symlink_to('absent')
+    sys.exit(0)
+if args==['-Qq']:
+    if mode=='database-failed': sys.exit(1)
+    print('foreign')
+    if mode=='database-main': print('menrva-bin')
+    if mode=='database-web': print('menrva-webview-bin')
+    sys.exit(0)
+sys.exit(97)
+""")
+        gate = removal_gate.replace("/usr/bin/menrva", str(owned[0])).replace(
+            "/usr/lib/menrva/libprocraft_web_view.so", str(owned[1]))
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", gate], env=env,
+                                capture_output=True, text=True)
+        assert (result.returncode == 0) == (mode in {"clean", "legacy-preserved"}), (mode, result.stderr)
+        assert foreign.read_bytes() == b"foreign"
+        if mode in {"query-failed", "query-relative", "query-missing"}:
+            assert not (work / "removed").exists(), mode
+        count += 1
+print(f"Arch installed ownership and removal: {count} actual post-install gate controls (stub pacman).")
