@@ -6,7 +6,8 @@ PALETTES={
  "Papirus-Dark":dict(bg="#813b49",gold="#ffdb9e",ruby="#eda0a6",teal="#81f2dc",eye="#ffe5bc"),
 }
 def svg(n,theme):
- p=PALETTES[theme];m=SIZES[n];e=n-2*m
+ p=PALETTES[theme];m=max(SIZES[n],round(n*.11));e=n-2*m
+ tile="#36111C" if theme=="Papirus-Light" else "#4A1929"
  def q(v): return f'{round((m+e*v/512)*2)/2:g}'
  def xy(x,y):return f'{q(x)} {q(y)}'
  def pol(points,col):return '<path d="M'+' L'.join(xy(x,y) for x,y in points)+f' Z" fill="{col}"/>'
@@ -24,12 +25,9 @@ def svg(n,theme):
   if r>=.5:
    parts.append(f'<circle cx="{q(256)}" cy="{q(344)}" r="{r:g}" fill="{p["bg"]}"/>')
    parts.append(f'<path d="M{xy(256,355)} L{xy(256,397)}" stroke="{p["bg"]}" stroke-width="{max(.5,round(e/512*7*2)/2):g}"/>')
- return f'<svg xmlns="http://www.w3.org/2000/svg" width="{n}" height="{n}" viewBox="0 0 {n} {n}"><title>Menrva Sentinel Nib — {theme}</title><path d="{face}" fill="#000" opacity=".2" transform="translate(0 {min(1,m)})"/><path d="{face}" fill="{p["bg"]}"/>{hi}{"".join(parts)}</svg>\n'
+ return f'<svg xmlns="http://www.w3.org/2000/svg" width="{n}" height="{n}" viewBox="0 0 {n} {n}"><title>Menrva Sentinel Nib — {theme}</title><rect x=".5" y=".5" width="{n-1}" height="{n-1}" rx="{round(n*.195,1)}" fill="{tile}"/><path d="{face}" fill="{p["bg"]}"/>{hi}{"".join(parts)}</svg>\n'
 if __name__=="__main__":
  root=Path(__file__).resolve().parents[2]/"assets/app-icon/papirus"
  for theme in PALETTES:
   for n in SIZES:
    f=root/theme/f"{n}x{n}"/"apps/menrva.svg";f.parent.mkdir(parents=True,exist_ok=True);f.write_text(svg(n,theme))
-  # Papirus explicitly declares logical 32px at scale 2; use the selected
-  # higher-density 64px original without resampling or changing its design.
-  f=root/theme/"32x32@2x"/"apps/menrva.svg";f.parent.mkdir(parents=True,exist_ok=True);f.write_text(svg(64,theme))

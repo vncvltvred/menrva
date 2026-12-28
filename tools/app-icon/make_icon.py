@@ -65,6 +65,8 @@ def main():
                 assert actual.ico.getimage((n, n)).convert("RGBA").tobytes() == expected.tobytes(), n
         for im in ico:
             im.close()
+        # Rounded presentation image for documentation; platform icon stays opaque.
+        shutil.copyfile(images[1024], ASSETS / "menrva-ios-preview-1024.png")
         # iOS applies its own rounded mask. Its source must have no alpha.
         p = scratch / "square.png"
         render(svg(KEY, True, True), p, 1024, renderer, scratch)
