@@ -292,7 +292,25 @@ fn ratio(ui: &mut Ui, label: &str, r: Option<lab::Ratio>) {
 fn number(ui: &mut Ui, label: &str, value: f64) {
     ui.monospace(format!("{label} · {value:.6e}"));
 }
+#[cfg(test)]
+std::thread_local! {
+    // Temporary vector constructions, path-point transformations and all
+    // point transformations (including the marker) in actual paint.
+    static RAYLEIGH_PLOT_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
 fn spectrum_plot(ui: &mut Ui, c: &Comparison, inspect: usize, label: &str, quantity: impl Fn(Band) -> f64) {
+    spectrum_plot_with_visibility(ui, c, inspect, label, quantity, Ui::is_rect_visible);
+}
+
+fn spectrum_plot_with_visibility(
+    ui: &mut Ui,
+    c: &Comparison,
+    inspect: usize,
+    label: &str,
+    quantity: impl Fn(Band) -> f64,
+    visible: impl FnOnce(&Ui, Rect) -> bool,
+) {
     ui.strong(label);
     let max = quantity(c.rows[0].bands[0]).max(quantity(c.rows[1].bands[0]));
     let scale = if max > 0. { max } else { 1. };
@@ -301,19 +319,41 @@ fn spectrum_plot(ui: &mut Ui, c: &Comparison, inspect: usize, label: &str, quant
     if !r.is_positive() {
         return;
     }
-    let p = ui.painter().with_clip_rect(outer);
-    let point = |k: usize, v: f64| {
-        pos2(r.left() + k as f32 / (lab::BANDS - 1) as f32 * r.width(), r.bottom() - (v / scale) as f32 * r.height())
-    };
-    let reference = ui.visuals().widgets.noninteractive.fg_stroke;
-    p.line_segment([r.left_top(), r.left_bottom()], reference);
-    p.line_segment([r.left_bottom(), r.right_bottom()], reference);
-    let x = point(inspect, 0.).x;
-    p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1., ui.visuals().weak_text_color()));
-    for (j, row) in c.rows.iter().enumerate() {
-        let points = row.bands.iter().enumerate().map(|(k, b)| point(k, quantity(*b))).collect::<Vec<_>>();
-        p.add(Shape::line(points, Stroke::new(2., COLORS[j])));
-        p.circle_filled(point(inspect, quantity(row.bands[inspect])), 3., COLORS[j]);
+    // Retain the allocated graph, surrounding labels and zero-scale
+    // explanation even when scrolled wholly out of view. The native
+    // painter's exact clip source alone decides whether geometry is useful;
+    // any partial visibility follows the same full-resolution path.
+    if visible(ui, outer) {
+        let p = ui.painter().with_clip_rect(outer);
+        let point = |k: usize, v: f64| {
+            #[cfg(test)]
+            RAYLEIGH_PLOT_WORK.with(|work| {
+                let mut counts = work.get();
+                counts[2] += 1;
+                work.set(counts);
+            });
+            pos2(
+                r.left() + k as f32 / (lab::BANDS - 1) as f32 * r.width(),
+                r.bottom() - (v / scale) as f32 * r.height(),
+            )
+        };
+        let reference = ui.visuals().widgets.noninteractive.fg_stroke;
+        p.line_segment([r.left_top(), r.left_bottom()], reference);
+        p.line_segment([r.left_bottom(), r.right_bottom()], reference);
+        let x = point(inspect, 0.).x;
+        p.line_segment([pos2(x, r.top()), pos2(x, r.bottom())], Stroke::new(1., ui.visuals().weak_text_color()));
+        for (j, row) in c.rows.iter().enumerate() {
+            let points = row.bands.iter().enumerate().map(|(k, b)| point(k, quantity(*b))).collect::<Vec<_>>();
+            #[cfg(test)]
+            RAYLEIGH_PLOT_WORK.with(|work| {
+                let mut counts = work.get();
+                counts[0] += 1;
+                counts[1] += points.len();
+                work.set(counts);
+            });
+            p.add(Shape::line(points, Stroke::new(2., COLORS[j])));
+            p.circle_filled(point(inspect, quantity(row.bands[inspect])), 3., COLORS[j]);
+        }
     }
     ui.monospace(format!("{} 380 – 780 nm · {} 0 – {scale:.6e}", tr("Vacuum wavelength"), tr("Vertical scale")));
     if max == 0. {
@@ -449,6 +489,170 @@ mod tests {
         assert!(
             copy.platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyText(t) if t == &p.receipt()))
         );
+    }
+
+    #[test]
+    fn native_rayleigh_wholly_clipped_plots_skip_only_geometry_keep_layout_access_and_exact_visible_paths() {
+        use egui::{Context, FullOutput, RawInput, epaint::Primitive};
+        struct Draw {
+            output: FullOutput,
+            outer: [Rect; 2],
+            extent: Rect,
+            work: [usize; 3],
+            passes: usize,
+        }
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1000., 800.));
+        let make_context = || {
+            let ctx = Context::default();
+            ctx.enable_accesskit();
+            ctx
+        };
+        let contexts = [make_context(), make_context()];
+        let time = std::cell::Cell::new(0.);
+        let draw = |c: &Comparison, inspect: usize, clip: Rect, former: bool| {
+            if former {
+                time.set(time.get() + 1. / 60.);
+            }
+            let ctx = &contexts[usize::from(!former)];
+            let mut outer = [Rect::NOTHING; 2];
+            let mut extent = Rect::NOTHING;
+            let mut passes = 0;
+            RAYLEIGH_PLOT_WORK.with(|work| work.set([0; 3]));
+            let mut output = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(time.get()), ..Default::default() },
+                |ui| {
+                    passes += 1;
+                    ui.shrink_clip_rect(clip);
+                    spectrum_plot_with_visibility(
+                        ui,
+                        c,
+                        inspect,
+                        tr("Single-sphere scattering cross section (nm²)"),
+                        |b| b.cross_section_nm2,
+                        |ui, rect| {
+                            outer[0] = rect;
+                            former || ui.is_rect_visible(rect)
+                        },
+                    );
+                    spectrum_plot_with_visibility(
+                        ui,
+                        c,
+                        inspect,
+                        tr("Independent bulk scattering coefficient (m⁻¹)"),
+                        |b| b.independent_bulk_per_m,
+                        |ui, rect| {
+                            outer[1] = rect;
+                            former || ui.is_rect_visible(rect)
+                        },
+                    );
+                    extent = ui.min_rect();
+                },
+            );
+            output.textures_delta.clear();
+            Draw { output, outer, extent, work: RAYLEIGH_PLOT_WORK.with(std::cell::Cell::get), passes }
+        };
+        let compare_visible = |a: &Draw, b: &Draw, tessellate: bool| {
+            assert_eq!(a.outer, b.outer);
+            assert_eq!(a.extent, b.extent);
+            assert_eq!(a.output.platform_output.accesskit_update, b.output.platform_output.accesskit_update);
+            let visible =
+                |out: &FullOutput| out.shapes.iter().filter(|s| s.clip_rect.is_positive()).cloned().collect::<Vec<_>>();
+            let former = visible(&a.output);
+            let current = visible(&b.output);
+            assert_eq!(former, current);
+            if tessellate {
+                // The former wholly disjoint clip rectangles cannot
+                // contribute pixels. Compare exact meshes of the
+                // actually drawable shapes (same clip and all vertices).
+                let x = contexts[0].tessellate(former, a.output.pixels_per_point);
+                let y = contexts[1].tessellate(current, b.output.pixels_per_point);
+                assert_eq!(x.len(), y.len());
+                for (a, b) in x.iter().zip(&y) {
+                    assert_eq!(a.clip_rect, b.clip_rect);
+                    let (Primitive::Mesh(a), Primitive::Mesh(b)) = (&a.primitive, &b.primitive) else {
+                        panic!("native plots should use ordinary meshes");
+                    };
+                    assert_eq!(a.texture_id, b.texture_id);
+                    assert_eq!(a.vertices, b.vertices);
+                    assert_eq!(a.indices, b.indices);
+                }
+            }
+        };
+        let normal = lab::compare(Input::default()).unwrap();
+        let matched = lab::compare(Input { particle: normal.input.medium, ..normal.input }).unwrap();
+        let measure = draw(&normal, 34, screen, true);
+        let full = draw(&normal, 34, screen, false);
+        compare_visible(&measure, &full, true);
+        assert_eq!(
+            measure.work,
+            [4 * measure.passes, 4 * lab::BANDS * measure.passes, (4 * lab::BANDS + 6) * measure.passes]
+        );
+        assert_eq!(full.work, measure.work);
+
+        let matched_measure = draw(&matched, 34, screen, true);
+        let matched_full = draw(&matched, 34, screen, false);
+        compare_visible(&matched_measure, &matched_full, true);
+        let hidden =
+            Rect::from_min_max(pos2(0., full.outer[1].bottom().max(matched_full.outer[1].bottom()) + 2.), screen.max);
+        for (c, measured) in [(&normal, &full), (&matched, &matched_full)] {
+            let partial = Rect::from_min_max(
+                pos2(0., measured.outer[0].center().y),
+                pos2(screen.right(), measured.outer[1].center().y),
+            );
+            assert!(measured.outer.iter().all(|r| r.intersects(partial) && !r.intersects(hidden)));
+            for (clip, visible) in [(screen, true), (partial, true), (hidden, false)] {
+                for inspect in [0, 34, 80] {
+                    let old = draw(c, inspect, clip, true);
+                    let new = draw(c, inspect, clip, false);
+                    compare_visible(&old, &new, true);
+                    if visible {
+                        assert_eq!(old.output.shapes, new.output.shapes);
+                        assert_eq!(old.work, new.work);
+                    } else {
+                        assert_eq!(new.work, [0, 0, 0]);
+                        assert!(old.work[0] >= 4 && old.work[1] >= 4 * lab::BANDS);
+                        assert_eq!(old.extent, new.extent);
+                    }
+                }
+            }
+        }
+
+        // One complete 120-frame paired warm count block. Vary selected
+        // endpoint without changing exact evaluated populations.
+        let mut totals = [0; 3];
+        let mut old_passes = 0;
+        for i in 0..120 {
+            let c = if i % 2 == 0 { &normal } else { &matched };
+            let old = draw(c, i % lab::BANDS, hidden, true);
+            let new = draw(c, i % lab::BANDS, hidden, false);
+            compare_visible(&old, &new, false);
+            assert_eq!(new.work, [0, 0, 0]);
+            old_passes += old.passes;
+            for (sum, amount) in totals.iter_mut().zip(old.work) {
+                *sum += amount;
+            }
+        }
+        assert!(old_passes >= 120);
+        assert_eq!(totals, [4 * old_passes, 4 * lab::BANDS * old_passes, (4 * lab::BANDS + 6) * old_passes]);
+
+        // Actual panel uses the same native visibility guard, including a
+        // refused draft evaluation retaining receipt and source.
+        let mut panel = RayleighParticlesPanel::default();
+        let receipt = panel.receipt();
+        panel.draft.radii[1] = lab::MAX_RADIUS;
+        panel.evaluate();
+        assert_eq!(panel.notice, Some(Error::RayleighDomain));
+        assert_eq!(panel.evaluated, normal);
+        let ctx = make_context();
+        RAYLEIGH_PLOT_WORK.with(|work| work.set([0; 3]));
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.shrink_clip_rect(Rect::from_min_size(pos2(0., 0.), vec2(screen.width(), 1.)));
+            panel.show(ui);
+        });
+        out.textures_delta.clear();
+        assert_eq!(RAYLEIGH_PLOT_WORK.with(std::cell::Cell::get), [0, 0, 0]);
+        assert_eq!(panel.receipt(), receipt);
+        assert!(panel.hits.copy.is_some());
     }
 
     #[test]
