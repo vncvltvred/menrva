@@ -1302,6 +1302,28 @@ impl DuplicateDir {
         self.verify_at(&self.path)
     }
 
+    /// Open an existing file through this directory's retained identity when supported.
+    fn regular(&self, name: &str) -> std::io::Result<fs::File> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, openat};
+            Ok(fs::File::from(openat(
+                &self._file,
+                name,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            self.verify()?;
+            fs::File::options().read(true).custom_flags(0x0020_0000).open(self.path.join(name))
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(duplicate_error("ordering folder identity unavailable"))
+    }
+
     fn same_owner(&self, other: &Self) -> bool {
         self.path == other.path && self.same_directory(other)
     }
@@ -1338,6 +1360,50 @@ impl DuplicateDir {
             }
         }
         Ok(())
+    }
+}
+
+/// A plugin import's newly saved document, captured before its import marker is cleared. The
+/// revision alone is a change count, not a unique document identity. Keep the actual Gallery
+/// root, parent and artwork identities and the opened artwork file's state until the response.
+pub(crate) struct ImportPublication {
+    root: DuplicateDir,
+    parent: Option<DuplicateDir>,
+    member: DuplicateDir,
+    saved: crate::storage::OwnedPath,
+    revision: String,
+}
+
+impl ImportPublication {
+    fn identity_matches(&self, store: &ArtworkStore) -> bool {
+        store.root == self.root.path
+            && self.root.verify().is_ok()
+            && self.parent.as_ref().is_none_or(|p| p.verify().is_ok())
+            && self.member.verify().is_ok()
+            && self.member.path.parent().is_some_and(|p| store.owns_listing(p))
+            && listing_controls(&self.member.path) == Some((true, false))
+            && self.saved.verify().is_ok()
+            && self.member.verify().is_ok()
+            && self.parent.as_ref().is_none_or(|p| p.verify().is_ok())
+            && self.root.verify().is_ok()
+    }
+
+    /// Check the still-published member, rather than a different document at the same pathname.
+    pub(crate) fn published(&self, store: &ArtworkStore) -> bool {
+        !being_made(&self.member.path)
+            && !crate::project::being_saved(&self.member.path)
+            && self.identity_matches(store)
+    }
+
+    pub(crate) fn matches_revision(&self, revision: &str) -> bool {
+        self.revision == revision
+    }
+
+    /// Before replacing any other artwork, verify the incoming document is still the one saved.
+    pub(crate) fn still_expected(&self, store: &ArtworkStore) -> bool {
+        self.published(store)
+            && crate::folders::revision_of(&self.member.path).is_some_and(|r| self.matches_revision(&r))
+            && self.published(store)
     }
 }
 
@@ -2259,24 +2325,7 @@ impl OrderDirectory {
     }
 
     fn regular(&self, name: &str) -> std::io::Result<fs::File> {
-        #[cfg(unix)]
-        {
-            use rustix::fs::{Mode, OFlags, openat};
-            Ok(fs::File::from(openat(
-                &self.pin._file,
-                name,
-                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?))
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            self.verify()?;
-            fs::File::options().read(true).custom_flags(0x0020_0000).open(self.pin.path.join(name))
-        }
-        #[cfg(not(any(unix, windows)))]
-        Err(duplicate_error("ordering folder identity unavailable"))
+        self.pin.regular(name)
     }
 
     // On Unix advisory lock is on the root directory inode itself, never a replaced order file.
@@ -3395,6 +3444,35 @@ impl ArtworkStore {
             && !is_deleted(at)
             && listing_controls(at).is_some_and(|(artwork, stack)| !artwork && stack)
             && !being_made(at)
+    }
+
+    /// Capture the saved artwork just before an import makes it visible. In particular, do not
+    /// acquire the identity by looking up the path after handing the artwork to the Gallery.
+    pub(crate) fn capture_import_publication(&self, dir: &Path) -> Option<ImportPublication> {
+        let _keeping = keeping();
+        let parent = dir.parent()?;
+        if !self.owns_listing(parent) || listing_controls(dir) != Some((true, false)) {
+            return None;
+        }
+        let root = DuplicateDir::capture(&self.root).ok()?;
+        let parent = if parent == self.root.as_path() { None } else { Some(DuplicateDir::capture(parent).ok()?) };
+        let member = DuplicateDir::capture(dir).ok()?;
+        let path = dir.join(ARTWORK_FILE);
+        let file = member.regular(ARTWORK_FILE).ok()?;
+        // The no-follow opened file must be regular, not a special file/reparse point.
+        if DuplicateStamp::from(file.metadata().ok()?).ok()?.directory {
+            return None;
+        }
+        let saved = crate::storage::OwnedPath::from_open_file(&path, &file).ok()?;
+        #[derive(serde::Deserialize)]
+        struct Revision {
+            changes: u64,
+        }
+        // A freshly imported artwork uses the current saved format, with a change count.
+        // Read that count from the actual opened metadata file rather than a second path lookup.
+        let revision = serde_json::from_reader::<_, Revision>(std::io::BufReader::new(file)).ok()?.changes.to_string();
+        let publication = ImportPublication { root, parent, member, saved, revision };
+        publication.identity_matches(self).then_some(publication)
     }
 
     /// Observe the exact current saved artwork at a direct Gallery location.

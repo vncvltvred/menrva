@@ -1445,16 +1445,17 @@ pub(crate) fn put_over(store: &ArtworkStore, old: &Path, new: &Path) -> Option<(
     put_over_if(store, old, new, || true)
 }
 
-/// Check the plugin's expected saved revision under the same in-use lock that guards replacing
-/// the original, rather than between a revision check and admission of a new editor.
+/// Check the plugin's expected saved revision and incoming publication under the same in-use
+/// lock that guards replacing the original. If the incoming owner changed during Gallery order
+/// preparation or publication, preserve the original rather than retiring it for a different copy.
 pub(crate) fn put_over_if(
     store: &ArtworkStore,
     old: &Path,
     new: &Path,
-    still_expected: impl FnOnce() -> bool,
+    still_expected: impl Fn() -> bool,
 ) -> Option<()> {
     unless_in_use(old, || {
-        if !still_expected() || !store.put_in_place_of(old, new) {
+        if !still_expected() || !store.put_in_place_of(old, new) || !still_expected() {
             return None;
         }
         let _ = std::fs::remove_dir_all(old);
@@ -1468,23 +1469,36 @@ pub(crate) fn put_over_if(
 /// folder, or why not (none then left half made).
 fn bring_package(store: &ArtworkStore, source: &Path, into: &Path, copy: Option<&str>) -> Result<PathBuf, String> {
     let naming = copy.map_or(Naming::AsItCame, Naming::Suffixed);
-    bring_package_named(store, source, into, naming)
+    bring_package_inner(store, source, into, naming, false).map(|(dir, _)| dir)
 }
 
-/// The package at `source` brought in as [`bring_package`] brings it, named so.
+/// The package at `source` brought in as [`bring_package`] brings it, named so. The optional
+/// publication receipt identifies the actual saved artwork before it is made visible to the
+/// Gallery. If unavailable, a plugin must not return a successful document association.
 pub(crate) fn bring_package_named(
     store: &ArtworkStore,
     source: &Path,
     into: &Path,
     naming: Naming<'_>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Option<crate::gallery::ImportPublication>), String> {
+    bring_package_inner(store, source, into, naming, true)
+}
+
+fn bring_package_inner(
+    store: &ArtworkStore,
+    source: &Path,
+    into: &Path,
+    naming: Naming<'_>,
+    receipt: bool,
+) -> Result<(PathBuf, Option<crate::gallery::ImportPublication>), String> {
     let folder = (into != Path::new(&store.root())).then(|| into.to_string_lossy().into_owned());
     let dir = PathBuf::from(store.new_folder(folder));
     let importing = crate::gallery::Importing::begin(&dir);
     match import_package(source, &dir, naming) {
         Ok(()) => {
+            let publication = receipt.then(|| store.capture_import_publication(&dir)).flatten();
             importing.done();
-            Ok(dir)
+            Ok((dir, publication))
         }
         Err(e) => {
             // (its note let go first: one held open isn't taken away at once everywhere)

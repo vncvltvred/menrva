@@ -82,8 +82,11 @@ import hex.vncvltvred.menrva.core.TransformAction
 import hex.vncvltvred.menrva.core.TransformBox
 import hex.vncvltvred.menrva.core.TransformHandle
 import hex.vncvltvred.menrva.core.TransformKind
-import hex.vncvltvred.menrva.gallery.PALETTE_SLOTS
+import hex.vncvltvred.menrva.gallery.InstallationPalettes
 import hex.vncvltvred.menrva.gallery.Palette
+import hex.vncvltvred.menrva.gallery.PaletteNotice
+import hex.vncvltvred.menrva.gallery.PaletteSnapshot
+import hex.vncvltvred.menrva.gallery.publishedPaletteIndex
 import hex.vncvltvred.menrva.ui.CameraCaptureCoordinator
 import hex.vncvltvred.menrva.ui.CameraCaptureRequest
 import hex.vncvltvred.menrva.ui.CameraPurpose
@@ -1841,16 +1844,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
 
     // the palettes, kept by the shared core
-    private val paletteStore = hex.vncvltvred.menrva.core.Palettes.open(File(app.filesDir, "palettes.json").path)
-    var palettes by mutableStateOf<List<Palette>>(emptyList())
-        private set
+    private val paletteStore = InstallationPalettes.forApp(app)
+    internal val paletteSnapshot: PaletteSnapshot get() = paletteStore.snapshot
+    val palettes: List<Palette> get() = paletteSnapshot.rows
 
     /** The palette shown under the history in the other colour modes. */
-    var defaultPalette by mutableStateOf(0)
-        private set
+    val defaultPalette: Int get() = paletteSnapshot.active
 
     init {
-        refreshPalettes()
         // colour profiles the user imported
         hex.vncvltvred.menrva.core.setProfileFolder(File(app.filesDir, "icc").path)
         // artworks being opened, noted until they show: one the app ended while opening is asked
@@ -9448,83 +9449,39 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- palettes ----
 
-    /** The palettes as the core keeps them now. */
-    private fun refreshPalettes() {
-        palettes = paletteStore.list().map { p -> Palette(p.name, p.colors.map { it?.toInt() }) }
-        // a change that couldn't be written out (the storage full, say) told, once until one is
-        if (paletteStore.takeFailure() != null) message = tr("The palettes couldn't be kept.")
-        defaultPalette = paletteStore.defaultPalette().toInt()
+    internal fun presentPalettes(owner: Any) = paletteStore.present(owner) { notices ->
+        message = notices.joinToString("\n") {
+            when (it) {
+                PaletteNotice.NotKept -> tr("The palettes couldn't be kept.")
+                PaletteNotice.FileUnread -> tr("This palette can't be read.")
+                PaletteNotice.PictureUnread, PaletteNotice.PhotoEmpty -> tr("This picture can't be read.")
+            }
+        }
     }
 
-    fun addPalette() {
-        paletteStore.add()
-        refreshPalettes()
-    }
+    internal fun dismissPalettes(owner: Any) = paletteStore.dismiss(owner)
+
+    fun addPalette() = paletteStore.add()
 
     /** Our example palettes back, those missing added at the end. */
-    fun restoreExamplePalettes() {
-        paletteStore.restoreExamples()
-        refreshPalettes()
-    }
+    fun restoreExamplePalettes() = paletteStore.restoreExamples()
 
-    /**
-     * A palette of the colours in the picture at [uri], by hue, added at the end: a picture of few
-     * colours gives exactly its own (the shared core's palette.rs).
-     */
+    /** A global palette import is retained by the installation, not its originating canvas. */
     fun paletteFromImage(uri: android.net.Uri) {
-        viewModelScope.launch { paletteFromImageNow(uri) }
+        paletteStore.fromPicture(uri, first = false)
     }
 
-    private suspend fun paletteFromImageNow(uri: android.net.Uri, camera: CameraCaptureRequest? = null) {
-        if (camera != null && !ownsCameraCapture(camera)) return
-        val resolver = getApplication<Application>().contentResolver
-        val added = withContext(Dispatchers.IO) {
-            runCatching {
-                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
-                // read whole, its colours as they are (read small, neighbouring colours were
-                // skipped or, a JPEG, blended), in sRGB
-                val options = android.graphics.BitmapFactory.Options().apply {
-                    inSampleSize = hex.vncvltvred.menrva.gallery.paletteSampleSize(bounds.outWidth, bounds.outHeight)
-                    inPreferredConfig = Bitmap.Config.ARGB_8888
-                    inPreferredColorSpace = android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
-                }
-                val bitmap = resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, options) }
-                    ?: return@runCatching false
-                try {
-                    val pixels = hex.vncvltvred.menrva.gallery.paletteArgb(bitmap)
-                    if (camera != null && session !== camera.origin) return@runCatching false
-                    paletteStore.addFromArgb(pixels)
-                } finally {
-                    bitmap.recycle()
-                }
-            }.getOrNull() == true
-        }
-        settlePalettePicture(added, camera == null || ownsCameraCapture(camera), ::refreshPalettes) {
-            message = tr("This picture can't be read.")
-        }
+    private suspend fun paletteFromImageNow(uri: android.net.Uri, camera: CameraCaptureRequest) {
+        val added = paletteStore.cameraPicture(uri) { ownsCameraCapture(camera) }
+        if (!added && ownsCameraCapture(camera)) message = tr("This picture can't be read.")
     }
 
-    /** An accepted New from file belongs to this retained model, not the palette panel. */
     fun paletteFromFile(uri: android.net.Uri) {
-        launchPaletteFileImport(viewModelScope, uri, ::importSwatches) { paletteFromImageNow(it) }
+        paletteStore.fullFromFile(uri)
     }
 
-    /**
-     * Reads a palette file at [uri] (ours, or another program's colour swatch or swatch exchange
-     * file) into a new palette at the end; false if it isn't one.
-     */
-    private suspend fun importSwatches(uri: android.net.Uri): Boolean {
-        val resolver = getApplication<Application>().contentResolver
-        val added = withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching false
-                paletteStore.importFile(bytes, fileName(uri))
-            }.getOrNull() == true
-        }
-        if (added) refreshPalettes()
-        return added
-    }
+    /** The accepted palette operation remains with the installation if Gallery stops awaiting. */
+    private suspend fun importSwatches(uri: android.net.Uri): Boolean = paletteStore.importSwatches(uri).await()
 
     /** The name of the file at [uri], if its provider says. */
     private fun fileName(uri: android.net.Uri): String? = runCatching {
@@ -9534,42 +9491,31 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }.getOrNull()
 
     /** Palette [i] as a swatches file in the cache, to share. */
-    suspend fun paletteFile(i: Int): File? {
-        val p = palettes.getOrNull(i) ?: return null
+    suspend fun paletteFile(i: Int, was: Palette): File? {
+        val bytes = paletteStore.swatchesFile(i, was) ?: return null
         return withContext(Dispatchers.IO) {
             runCatching {
-                val bytes = paletteStore.swatchesFile(i.toUInt()) ?: return@runCatching null
-                val base = p.name.filter { it.isLetterOrDigit() || it in " _-" }.trim().ifEmpty { "Palette" }
+                val base = was.name.filter { it.isLetterOrDigit() || it in " _-" }.trim().ifEmpty { "Palette" }
                 File(File(getApplication<Application>().cacheDir, "exports").apply { mkdirs() }, "$base.swatches").also { it.writeBytes(bytes) }
             }.onFailure { AppLog.e(TAG, "sharing a palette", it) }.getOrNull()
         }
     }
 
-    fun renamePalette(i: Int, name: String) {
-        paletteStore.rename(i.toUInt(), name)
-        refreshPalettes()
+    /** An old menu or name field may not act on the index now occupied by a different row. */
+    private fun onPalette(i: Int, was: Palette, change: (Int) -> Unit) {
+        publishedPaletteIndex(palettes, i, was)?.let(change)
     }
 
-    fun duplicatePalette(i: Int) {
-        paletteStore.duplicate(i.toUInt())
-        refreshPalettes()
-    }
+    fun renamePalette(i: Int, was: Palette, name: String) = onPalette(i, was) { paletteStore.rename(it, name) }
 
-    fun deletePalette(i: Int) {
-        paletteStore.delete(i.toUInt())
-        refreshPalettes()
-    }
+    fun duplicatePalette(i: Int, was: Palette) = onPalette(i, was) { paletteStore.duplicate(it) }
 
-    fun chooseDefaultPalette(i: Int) {
-        paletteStore.chooseDefault(i.toUInt())
-        refreshPalettes()
-    }
+    fun deletePalette(i: Int, was: Palette) = onPalette(i, was) { paletteStore.delete(it) }
+
+    fun chooseDefaultPalette(i: Int, was: Palette) = onPalette(i, was) { paletteStore.chooseDefault(it) }
 
     /** Puts [rgb] in a palette's [slot], or empties it when null. */
-    fun setSwatch(i: Int, slot: Int, rgb: Int?) {
-        paletteStore.setSwatch(i.toUInt(), slot.toUInt(), rgb?.toUInt())
-        refreshPalettes()
-    }
+    fun setSwatch(i: Int, was: Palette, slot: Int, rgb: Int?) = onPalette(i, was) { paletteStore.setSwatch(it, slot, rgb) }
 
     private fun applyColor() {
         val c = colorRgb()

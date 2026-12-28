@@ -32,13 +32,19 @@ fun PocketRoot(vm: PocketViewModel = viewModel(), shareLog: (() -> Unit)? = null
     if (!view.isInEditMode) SideEffect { systemBarIcons(view, light) }
     // the app coming to the front or going away: the open artwork's canvas follows, saved as it goes
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle) {
+    DisposableEffect(lifecycle, vm) {
+        val palettePresenter = Any()
         val watch = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) vm.appInFront(true)
+            if (event == Lifecycle.Event.ON_RESUME) vm.palettes.present(palettePresenter)
+            if (event == Lifecycle.Event.ON_PAUSE) vm.palettes.dismiss(palettePresenter)
             if (event == Lifecycle.Event.ON_STOP) vm.appInFront(false)
         }
         lifecycle.addObserver(watch)
-        onDispose { lifecycle.removeObserver(watch) }
+        onDispose {
+            vm.palettes.dismiss(palettePresenter)
+            lifecycle.removeObserver(watch)
+        }
     }
     PocketTheme(light = vm.lightInterface) {
         CompositionLocalProvider(LocalInterfaceSwitch provides switchInterface, LocalShareLog provides shareLog) {

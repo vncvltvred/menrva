@@ -4,10 +4,7 @@ import hex.vncvltvred.menrva.tr
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.ColorSpace
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,9 +32,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,17 +54,18 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import hex.vncvltvred.menrva.core.Palettes
-import hex.vncvltvred.menrva.core.PreparedPalette
-import hex.vncvltvred.menrva.gallery.PALETTE_SLOTS
+import hex.vncvltvred.menrva.gallery.InstallationPalettes
 import hex.vncvltvred.menrva.gallery.Palette
-import hex.vncvltvred.menrva.gallery.paletteArgb
-import hex.vncvltvred.menrva.gallery.paletteSampleSize
+import hex.vncvltvred.menrva.gallery.PaletteNotice
+import hex.vncvltvred.menrva.gallery.PaletteSnapshot
+import hex.vncvltvred.menrva.gallery.publishedPaletteIndex
 import hex.vncvltvred.menrva.core.colourName
 import hex.vncvltvred.menrva.ui.PcIcons
 import java.io.File
+import java.lang.ref.WeakReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -75,34 +73,42 @@ import kotlinx.coroutines.withContext
  * The palettes, kept by the shared core in the app's files, each change written at once; the
  * active one is checked. [say] tells what couldn't be done in the message bar.
  */
-class PocketPaletteStore(private val scope: CoroutineScope, private val app: Application, private val say: (String, String) -> Unit) {
-    private val store = Palettes.open(File(app.filesDir, "palettes.json").path)
+class PocketPaletteStore(private val scope: CoroutineScope, app: Application, private val say: (String, String) -> Unit) {
+    private val store = InstallationPalettes.forApp(app)
+    internal val snapshot: PaletteSnapshot get() = store.snapshot
 
-    var palettes by mutableStateOf<List<Palette>>(emptyList())
-        private set
+    val palettes: List<Palette> get() = snapshot.rows
 
     /** The active palette: checked, and where Create new and the like go. */
-    var active by mutableIntStateOf(0)
-        private set
+    val active: Int get() = snapshot.active
 
     /** Shown as Cards (else Compact, as the phone starts). */
     var cards by mutableStateOf(false)
 
-    /** A palette just added, for the list to bring into view once. */
-    var added by mutableStateOf<Int?>(null)
+    /** The actual palette just added, for the list to bring into view once. */
+    private var addedRow by mutableStateOf<Palette?>(null, referentialEqualityPolicy())
+    var added: Int?
+        get() = publishedPaletteIndex(palettes, -1, addedRow)
+        set(value) { addedRow = value?.let { palettes.getOrNull(it) } }
 
-    /** The palette whose name was tapped to rename it: the sheet stands at its full height meanwhile. */
-    var renaming by mutableStateOf<Int?>(null)
+    /** A name field belongs to the exact displayed row, never just a row number. */
+    private var renameVisit by mutableStateOf<Palette?>(null, referentialEqualityPolicy())
+    var renaming: Int?
+        get() = publishedPaletteIndex(palettes, -1, renameVisit)
+        set(value) { renameVisit = value?.let { palettes.getOrNull(it) } }
 
-    init {
-        refresh()
+    internal fun present(owner: Any) = store.present(owner) { notices ->
+        say(tr("Palettes"), notices.joinToString("\n") {
+            when (it) {
+                PaletteNotice.NotKept -> tr("couldn't be kept")
+                PaletteNotice.FileUnread -> tr("this file isn't one")
+                PaletteNotice.PictureUnread -> tr("this picture can't be read")
+                PaletteNotice.PhotoEmpty -> tr("this photo has no colours")
+            }
+        })
     }
 
-    private fun refresh() {
-        palettes = store.list().map { p -> Palette(p.name, List(PALETTE_SLOTS) { i -> p.colors.getOrNull(i)?.toInt() }) }
-        active = store.defaultPalette().toInt()
-        if (store.takeFailure() != null) say(tr("Palettes"), tr("couldn't be kept"))
-    }
+    internal fun dismiss(owner: Any) = store.dismiss(owner)
 
     /** What to tell, once, of palettes that couldn't be read as the app started. */
     fun takeUnread(): String? = store.takeUnread()
@@ -117,113 +123,54 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
         renaming = null
         val n = name.trim()
         if (n.isEmpty() || i !in palettes.indices) return
-        store.rename(i.toUInt(), n)
-        refresh()
+        store.rename(i, n)
     }
 
-    fun restoreExamples() {
-        store.restoreExamples()
-        refresh()
-    }
+    fun restoreExamples() = store.restoreExamples()
+    fun makeActive(i: Int) = store.chooseDefault(i)
+    fun duplicate(i: Int) = store.duplicate(i)
+    fun delete(i: Int) = store.delete(i)
 
-    fun makeActive(i: Int) {
-        store.chooseDefault(i.toUInt())
-        refresh()
-    }
-
-    fun duplicate(i: Int) {
-        store.duplicate(i.toUInt())
-        refresh()
-    }
-
-    fun delete(i: Int) {
-        store.delete(i.toUInt())
-        refresh()
-    }
-
-    /**
-     * [change] done to the palette that stood [i]th as [was] when it was asked for (from a menu, a
-     * question, a name being typed), where it stands now: a palette read from a file or a photo
-     * meanwhile joins at the top and moves every other down one. Nothing if it is there no more.
-     */
+    /** A menu or name field may act only on its exact published row, not a matching-looking copy. */
     fun onPalette(i: Int, was: Palette?, change: (Int) -> Unit) {
         paletteNow(palettes, i, was)?.let(change)
     }
 
     /** Puts 0xRRGGBB in palette [i]'s [slot], or empties it when null. */
-    fun setSwatch(i: Int, slot: Int, rgb: Int?) {
-        store.setSwatch(i.toUInt(), slot.toUInt(), rgb?.toUInt())
-        refresh()
-    }
+    fun setSwatch(i: Int, slot: Int, rgb: Int?) = store.setSwatch(i, slot, rgb)
 
-    /** Only preparation runs on IO. The exact one-shot row is inserted and selected on Main
-     * with its refresh; nothing unseen changes the palette indices under another UI action. */
-    private suspend fun addPreparedFirst(read: () -> PreparedPalette?): Boolean {
-        var draft: PreparedPalette? = null
-        try {
-            withContext(Dispatchers.IO) { draft = runCatching { read() }.getOrNull() }
-            val p = draft ?: return false
-            if (!store.commitPreparedFirst(p)) return false
-            madeFirst()
-            return true
-        } finally {
-            draft?.destroy()
-        }
+    /** The process-owned decoder need not retain a finished interface merely to scroll its list. */
+    private fun addedCallback(): () -> Unit {
+        val owner = WeakReference(this)
+        return { owner.get()?.let { if (it.scope.isActive) it.madeFirst() } }
     }
 
     /** New from file: a palette file (ours, or another program's swatches) as a new palette. */
-    fun importFile(uri: Uri) = scope.launch {
-        val read = addPreparedFirst {
-            val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@addPreparedFirst null
-            store.preparePaletteFile(bytes, fileName(app, uri))
-        }
-        if (!read) say(tr("Palette"), tr("this file isn't one"))
-    }
+    fun importFile(uri: Uri) = store.miniFromFile(uri, addedCallback())
 
     /** New from photos: a palette of the picture's main colours. */
-    fun fromPicture(uri: Uri) = scope.launch {
-        val read = addPreparedFirst {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-            val options = BitmapFactory.Options().apply {
-                inSampleSize = paletteSampleSize(bounds.outWidth, bounds.outHeight)
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-                inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
-            }
-            val bitmap = app.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return@addPreparedFirst null
-            try {
-                store.preparePaletteArgb(paletteArgb(bitmap))
-            } finally {
-                bitmap.recycle()
-            }
-        }
-        if (!read) say(tr("Palette"), tr("this picture can't be read"))
-    }
+    fun fromPicture(uri: Uri) = store.fromPicture(uri, first = true, added = addedCallback())
 
     /** Create palette from camera: a palette of the photo's main colours. */
-    fun fromPhoto(bitmap: Bitmap) = scope.launch {
-        val read = addPreparedFirst { store.preparePaletteArgb(paletteArgb(bitmap)) }
-        if (!read) say(tr("Palette"), tr("this photo has no colours"))
-    }
+    fun fromPhoto(bitmap: Bitmap) = store.fromPhoto(bitmap, addedCallback())
 
     /** Palette [i] as a swatches file, handed to the app the user picks. */
-    fun share(context: Context, i: Int) = scope.launch {
-        val name = palettes.getOrNull(i)?.name ?: return@launch
-        val file = withContext(Dispatchers.IO) {
-            runCatching {
-                val bytes = store.swatchesFile(i.toUInt()) ?: return@runCatching null
-                File(freshShareFolder(context, "palette"), shareFileName(name, "swatches")).also { it.writeBytes(bytes) }
-            }.getOrNull()
+    fun share(context: Context, i: Int) {
+        val p = palettes.getOrNull(i) ?: return
+        val bytes = store.swatchesFile(i, p) ?: return
+        scope.launch {
+            val file = withContext(Dispatchers.IO) {
+                runCatching {
+                    File(freshShareFolder(context, "palette"), shareFileName(p.name, "swatches")).also { it.writeBytes(bytes) }
+                }.getOrNull()
+            }
+            if (file != null) shareFiles(context, listOf(file)) else say(tr("Palette"), tr("couldn't be shared"))
         }
-        if (file != null) shareFiles(context, listOf(file)) else say(tr("Palette"), tr("couldn't be shared"))
     }
 
     /** The exact new palette is already first and active; the list brings it into view. */
     private fun madeFirst() {
         added = NEW_PALETTE_PLACE
-        // the palette whose name is being typed moved down with the others
-        renaming = renaming?.plus(1)
-        refresh()
     }
 }
 
@@ -231,21 +178,14 @@ class PocketPaletteStore(private val scope: CoroutineScope, private val app: App
 const val NEW_PALETTE_PLACE = 0
 
 /** Where the palette that stood [i]th as [was] stands in [palettes] now; none if it is there no more. */
-fun paletteNow(palettes: List<Palette>, i: Int, was: Palette?): Int? = when {
-    was == null -> null
-    palettes.getOrNull(i) == was -> i
-    else -> palettes.indexOf(was).takeIf { it >= 0 }
-}
+fun paletteNow(palettes: List<Palette>, i: Int, was: Palette?): Int? =
+    publishedPaletteIndex(palettes, i, was)
 
 /** What a new palette is called. */
 val NEW_PALETTE_NAME get() = tr("Untitled")
 
 /** A file name for [name] (letters, digits, spaces, _ and - kept) with [extension]. */
 fun shareFileName(name: String, extension: String): String = name.filter { it.isLetterOrDigit() || it in " _-" }.trim().ifEmpty { tr("Untitled") } + "." + extension
-
-private fun fileName(context: Context, uri: Uri): String? = runCatching {
-    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
-}.getOrNull()
 
 /** The Palettes page's sizes, as measured on the phone: from the sheet's top-left (the sheet 8 in from the screen's left). */
 object PaletteSize {
@@ -493,16 +433,16 @@ private fun PaletteCard(vm: PocketViewModel, i: Int, p: Palette, active: Boolean
             PaletteNameField(p.name, k, nameAt) { typed -> store.onPalette(i, p) { store.rename(it, typed) } }
         } else {
             Text(
-                p.name, nameAt.clickable { store.renaming = i }, color = k.name,
+                p.name, nameAt.clickable { store.onPalette(i, p) { store.renaming = it } }, color = k.name,
                 fontSize = s.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
         // "…": a 36 × 40 touch round its dots; its menu opens 3.3 under their middle, or 5.5 over it
         Canvas(
-            Modifier.offset(stretched(s.DotsCentreX, extra) - s.DotsTouch / 2, s.HeaderCentreY - 20.dp).size(s.DotsTouch, 40.dp).anchored(dotsAt, density).pointerInput(i, active) {
+            Modifier.offset(stretched(s.DotsCentreX, extra) - s.DotsTouch / 2, s.HeaderCentreY - 20.dp).size(s.DotsTouch, 40.dp).anchored(dotsAt, density).pointerInput(i, active, store.snapshot) {
                 detectTapGestures {
                     val b = dotsAt.at ?: return@detectTapGestures
-                    vm.menu = glassMenu(paletteMenu(vm, context, i, active), dotsAnchor(b), screenHeight)
+                    vm.menu = glassMenu(paletteMenu(vm, context, i, p, active), dotsAnchor(b), screenHeight)
                 }
             },
         ) {
@@ -552,9 +492,8 @@ private fun PaletteNameField(old: String, k: PaletteColors, modifier: Modifier, 
 }
 
 /** The "…" menu: Set as active (unless it is), Rename, Duplicate, Share | Delete, which asks first. */
-private fun paletteMenu(vm: PocketViewModel, context: Context, i: Int, active: Boolean): List<List<MenuItem>> {
+private fun paletteMenu(vm: PocketViewModel, context: Context, i: Int, was: Palette, active: Boolean): List<List<MenuItem>> {
     val store = vm.palettes
-    val was = store.palettes.getOrNull(i)
     val first = buildList {
         if (!active) add(MenuItem(tr("Set as active"), PcIcons.MenuCheckCircle) { store.onPalette(i, was) { store.makeActive(it) } })
         add(MenuItem(tr("Rename"), PcIcons.MenuRename) { store.onPalette(i, was) { store.renaming = it } })
@@ -576,7 +515,7 @@ private fun CompactGrid(vm: PocketViewModel, i: Int, p: Palette, k: PaletteColor
     val gridAt = remember { AnchorBox() }
     val pick = LocalSwatchPick.current ?: vm::useColour
     Canvas(
-        modifier.clip(SmoothCornerShape(s.GridCorner)).anchored(gridAt, density).pointerInput(i, p) {
+        modifier.clip(SmoothCornerShape(s.GridCorner)).anchored(gridAt, density).pointerInput(i, p, vm.palettes.snapshot) {
             fun slotAt(o: Offset): Int? {
                 val pitch = s.CellPitch.toPx()
                 val col = (o.x / paletteCellPitchX(extra).toPx()).toInt()
@@ -587,7 +526,7 @@ private fun CompactGrid(vm: PocketViewModel, i: Int, p: Palette, k: PaletteColor
                 onTap = { o ->
                     val slot = slotAt(o) ?: return@detectTapGestures
                     val rgb = p.colors[slot]
-                    if (rgb != null) pick(rgb) else vm.session?.let { ss -> vm.palettes.setSwatch(i, slot, rgbOf(ss.color())) }
+                    if (rgb != null) pick(rgb) else vm.session?.let { ss -> vm.palettes.onPalette(i, p) { vm.palettes.setSwatch(it, slot, rgbOf(ss.color())) } }
                 },
                 onLongPress = { o ->
                     val slot = slotAt(o) ?: return@detectTapGestures
@@ -636,13 +575,13 @@ private fun CardsGrid(vm: PocketViewModel, i: Int, p: Palette, k: PaletteColors,
     val cell = cardsCell(extra)
     Box(modifier.size(cell * s.CARD_COLUMNS, cell * cardsRows(slots.size))) {
         if (slots.isEmpty()) {
-            Box(Modifier.size(cell).background(k.empty).clickable { vm.session?.let { ss -> vm.palettes.setSwatch(i, 0, rgbOf(ss.color())) } })
+            Box(Modifier.size(cell).background(k.empty).clickable { vm.session?.let { ss -> vm.palettes.onPalette(i, p) { vm.palettes.setSwatch(it, 0, rgbOf(ss.color())) } } })
         }
         slots.forEachIndexed { n, slot ->
             val rgb = p.colors[slot] ?: return@forEachIndexed
             val at = remember { AnchorBox() }
             Box(
-                Modifier.offset(cell * (n % s.CARD_COLUMNS), cell * (n / s.CARD_COLUMNS)).size(cell).anchored(at, density).background(rgbColour(rgb)).pointerInput(i, p, slot) {
+                Modifier.offset(cell * (n % s.CARD_COLUMNS), cell * (n / s.CARD_COLUMNS)).size(cell).anchored(at, density).background(rgbColour(rgb)).pointerInput(i, p, slot, vm.palettes.snapshot) {
                     detectTapGestures(
                         onTap = { pick(rgb) },
                         onLongPress = {

@@ -139,14 +139,20 @@ impl DocumentAccess for AppDocuments<'_> {
                 (old.parent().map_or_else(|| root.clone(), Path::to_path_buf), Some((old, held)))
             }
         };
-        let new = folders::bring_package_named(&store, from, &into, naming).map_err(DocumentError::Failed)?;
+        let (new, publication) =
+            folders::bring_package_named(&store, from, &into, naming).map_err(DocumentError::Failed)?;
         #[cfg(test)]
         brought_hook::brought(&new);
         match (&old, placing) {
             (Some((old, held)), _) => {
                 // (nor one opened while the package was read, which takes seconds with a big one, or
                 // painted on and shut again meanwhile)
-                if folders::put_over_if(&store, old, &new, || revision_of(old).as_ref() == Some(held)).is_none() {
+                if folders::put_over_if(&store, old, &new, || {
+                    publication.as_ref().is_some_and(|p| p.still_expected(&store))
+                        && revision_of(old).as_ref() == Some(held)
+                })
+                .is_none()
+                {
                     // bring_package_named has already published this artwork. Another Gallery or
                     // editor may own it now, even if it was closed again. Refusal is not authority
                     // to remove it, or to remove whatever now occupies that path.
@@ -154,7 +160,7 @@ impl DocumentAccess for AppDocuments<'_> {
                     return Err(retained(
                         &new,
                         // i18n: literal — plugin protocol diagnostic for its author
-                        "replacement refused: the original changed, is open, or its Gallery place could not be updated",
+                        "replacement refused: the original or incoming artwork changed, is open, or its Gallery place could not be updated",
                     ));
                 }
                 self.folders.note_brought(|b| b.updated += 1);
@@ -164,14 +170,19 @@ impl DocumentAccess for AppDocuments<'_> {
         }
         #[cfg(test)]
         brought_hook::before_receipt(&new);
-        let stack = (into != root).then_some(into.as_path());
-        // A user may have moved the published document to another stack (or otherwise changed
-        // its old path). Failure to read the response is not a failed import, nor permission to
-        // repeat publication or remove anything. The recorded Gallery counts remain truthful.
-        entry(&new, stack).ok_or_else(|| {
+        let unconfirmed = || {
             // i18n: literal — plugin protocol diagnostic for its author
-            retained(&new, "the imported artwork's current Gallery entry could not be read")
-        })
+            retained(&new, "the imported artwork's current Gallery owner or saved revision could not be confirmed")
+        };
+        let publication = publication.as_ref().filter(|p| p.published(&store)).ok_or_else(unconfirmed)?;
+        // The actual saved folder, not a requested stack that may have vanished during import.
+        let stack = new.parent().filter(|parent| *parent != root.as_path());
+        // Another valid artwork can occupy the old path, even with the same revision counter.
+        // Do not return it as the imported document. The recorded Gallery counts remain truthful.
+        let placed = entry(&new, stack).ok_or_else(unconfirmed)?;
+        (publication.matches_revision(&placed.revision) && publication.published(&store))
+            .then_some(placed)
+            .ok_or_else(unconfirmed)
     }
 }
 

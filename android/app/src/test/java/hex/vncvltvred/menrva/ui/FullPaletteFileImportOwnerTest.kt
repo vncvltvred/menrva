@@ -127,9 +127,13 @@ class FullPaletteFileImportOwnerTest {
         assertFalse(panel.contains("rememberCoroutineScope"))
         assertFalse(panel.contains("importSwatches("))
         val accepted = model.substringAfter("fun paletteFromFile(").substringBefore("private suspend fun importSwatches(")
-        assertTrue(accepted.contains("launchPaletteFileImport(viewModelScope, uri, ::importSwatches)"))
-        assertTrue(accepted.contains("paletteFromImageNow(it)"))
+        assertTrue(accepted.contains("paletteStore.fullFromFile(uri)"))
+        assertFalse(accepted.contains("viewModelScope"))
         val swatches = model.substringAfter("private suspend fun importSwatches(").substringBefore("private fun fileName(")
-        assertTrue(swatches.indexOf("paletteStore.importFile(bytes, fileName(uri))") in 0 until swatches.indexOf("if (added) refreshPalettes()"))
+        assertTrue(swatches.contains("paletteStore.importSwatches(uri).await()"))
+        val shared = File("$root/gallery/InstallationPalettes.kt").readText()
+        assertTrue(shared.contains("fun fullFromFile(uri: Uri) = launchPaletteFileImport("))
+        assertTrue(shared.contains("publication.scope, uri,"))
+        assertTrue(shared.contains("swatches = { readFile(it, first = false) }"))
     }
 }

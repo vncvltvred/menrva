@@ -1012,13 +1012,9 @@ fn a_plugins_import_with_refused_gallery_order_keeps_both_published_artworks() {
     let documents = crate::documents::AppDocuments { folders: &folders, open: None };
     let root = PathBuf::from(app.store.root());
     let id = folder_name(&original);
-    let edited_package = app.root.join("Edited.procraft");
-    std::fs::write(&edited_package, package_bytes("Edited", [91, 92, 93, 255])).unwrap();
+    // Keep this incoming artwork unmodified: the order admission itself must refuse.
     crate::documents::brought_hook::on_brought(Box::new(move |new| {
         assert_eq!(artwork_colour(new), [81, 82, 83, 255]);
-        let session = CanvasSession::open_package(edited_package.to_string_lossy().into_owned()).unwrap();
-        session.save(new.to_string_lossy().into_owned()).unwrap();
-        drop(session);
         assert_eq!(unless_in_use(new, || ()), Some(()));
     }));
     let error = crate::gallery::listing_hook::with_missing(&root, original.file_name().unwrap(), || {
@@ -1028,10 +1024,11 @@ fn a_plugins_import_with_refused_gallery_order_keeps_both_published_artworks() {
     assert!(matches!(&error, DocumentError::Retained(_)));
     let gallery = app.gallery();
     assert_eq!(gallery.len(), 2);
-    let (_, incoming) = gallery.iter().find(|(name, _)| name == "Edited").unwrap();
+    // i18n: literal — synthetic fixture title.
+    let (_, incoming) = gallery.iter().find(|(name, _)| name == "Incoming").unwrap();
     assert!(error.to_api().message.contains(&folder_name(incoming)));
     assert_eq!(artwork_colour(&original), [4, 5, 6, 255]);
-    assert_eq!(artwork_colour(incoming), [91, 92, 93, 255]);
+    assert_eq!(artwork_colour(incoming), [81, 82, 83, 255]);
     assert_eq!(std::fs::read(package).unwrap(), bytes);
     assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
 }
@@ -1098,6 +1095,197 @@ fn a_plugins_import_with_moved_published_artwork_returns_retained_receipt() {
         };
         assert_eq!(folders.take_brought(), expected);
     }
+}
+
+/// The exact old pathname may now contain a different, perfectly valid saved document, even
+/// with the same change count. A completed publication is not an association with that occupant.
+#[test]
+fn a_plugins_import_with_substituted_published_artwork_returns_retained_receipt() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Placing};
+    EDITION.set(Edition::V2);
+    for (mode, before_placement) in [("new", false), ("beside", false), ("replace", false), ("replace", true)] {
+        let app = App::new(&format!("import-substituted-{mode}-{before_placement}"), &[]);
+        // i18n: literal — synthetic fixture content.
+        let original = app.artwork("Original", [4, 5, 6, 255]);
+        let original_header = std::fs::read(original.join("artwork.json")).unwrap();
+        // i18n: literal — synthetic fixture content.
+        let foreign = app.artwork("Foreign", [12, 13, 14, 255]);
+        let foreign_header = std::fs::read(foreign.join("artwork.json")).unwrap();
+        // i18n: literal — synthetic fixture content.
+        let sentinel = b"foreign bytes outside the import";
+        std::fs::write(foreign.join("foreign.keep"), sentinel).unwrap();
+        // i18n: literal — synthetic fixture content.
+        let anchor = app.artwork("Stack anchor", [7, 8, 9, 255]);
+        let stack = app.store.stack(vec![anchor.to_string_lossy().into_owned()]);
+        assert!(!stack.is_empty());
+        let package = app.root.join("Incoming.procraft");
+        // i18n: literal — synthetic fixture content.
+        let bytes = package_bytes("Incoming", [81, 82, 83, 255]);
+        std::fs::write(&package, &bytes).unwrap();
+        let id = folder_name(&original);
+        let placing = match mode {
+            "new" => Placing::New,
+            "beside" => Placing::Beside(&id),
+            "replace" => Placing::Replace(&id),
+            _ => unreachable!(),
+        };
+        let folders = app.folders();
+        let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+        let moved = Arc::new(Mutex::new(None));
+        let (captured, store, into) = (Arc::clone(&moved), Arc::clone(&app.store), stack.clone());
+        let hook = Box::new(move |new: &Path| {
+            assert_eq!(artwork_colour(new), [81, 82, 83, 255]);
+            // Both freshly saved packages have the same first-save change count.
+            assert_eq!(revision_of(new).as_deref(), Some("0"));
+            assert_eq!(revision_of(&foreign), revision_of(new));
+            let dest = Path::new(&into).join(new.file_name().unwrap());
+            let incoming_header = std::fs::read(new.join("artwork.json")).unwrap();
+            store.move_entry(new.to_string_lossy().into_owned(), 0, Some(into));
+            assert!(!new.exists(), "the actual Gallery move vacates the published pathname");
+            // A different document taking that name is visible and readable, not an I/O error.
+            std::fs::rename(&foreign, new).unwrap();
+            assert_eq!(artwork_name(new), "Foreign");
+            assert_eq!(revision_of(new), revision_of(&dest));
+            *captured.lock().unwrap() = Some((dest, new.to_path_buf(), incoming_header));
+        });
+        if before_placement {
+            crate::documents::brought_hook::on_brought(hook);
+        } else {
+            crate::documents::brought_hook::on_before_receipt(hook);
+        }
+        let error = documents.import(&package, "Incoming.procraft", placing, Naming::AsItCame).unwrap_err();
+        assert!(matches!(&error, DocumentError::Retained(_)));
+        let (dest, occupant, incoming_header) = moved.lock().unwrap().take().unwrap();
+        let api = error.to_api();
+        assert_eq!(api.code, "retained");
+        assert!(api.message.contains(&folder_name(&dest)));
+        assert_eq!(std::fs::read(dest.join("artwork.json")).unwrap(), incoming_header);
+        assert_eq!(std::fs::read(occupant.join("artwork.json")).unwrap(), foreign_header);
+        assert_eq!(std::fs::read(occupant.join("foreign.keep")).unwrap().as_slice(), sentinel);
+        assert_eq!(artwork_colour(&dest), [81, 82, 83, 255]);
+        assert_eq!(artwork_colour(&occupant), [12, 13, 14, 255]);
+        assert_eq!(original.exists(), mode != "replace" || before_placement);
+        if original.exists() {
+            assert_eq!(std::fs::read(original.join("artwork.json")).unwrap(), original_header);
+            assert_eq!(artwork_colour(&original), [4, 5, 6, 255]);
+        }
+        assert_eq!(std::fs::read(package).unwrap(), bytes);
+        let expected = match (mode, before_placement) {
+            ("new", _) => FolderBroughtIn { added: 1, ..FolderBroughtIn::default() },
+            ("beside", _) | ("replace", true) => FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() },
+            ("replace", false) => FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() },
+            _ => unreachable!(),
+        };
+        assert_eq!(folders.take_brought(), expected);
+    }
+}
+
+/// A save to the same incoming directory is also a different receipt, even without a move.
+#[test]
+fn a_plugins_replacement_with_edited_incoming_returns_retained_receipt() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Placing};
+    EDITION.set(Edition::V2);
+    for before_placement in [false, true] {
+        let app = App::new(&format!("import-edited-incoming-{before_placement}"), &[]);
+        // i18n: literal — synthetic fixture content.
+        let original = app.artwork("Original", [4, 5, 6, 255]);
+        let original_header = std::fs::read(original.join("artwork.json")).unwrap();
+        let package = app.root.join("Incoming.procraft");
+        // i18n: literal — synthetic fixture content.
+        let bytes = package_bytes("Incoming", [81, 82, 83, 255]);
+        std::fs::write(&package, &bytes).unwrap();
+        let edited = app.root.join("Edited.procraft");
+        // i18n: literal — synthetic fixture content.
+        std::fs::write(&edited, package_bytes("Edited", [91, 92, 93, 255])).unwrap();
+        let folders = app.folders();
+        let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+        let kept = Arc::new(Mutex::new(None));
+        let captured = Arc::clone(&kept);
+        let hook = Box::new(move |new: &Path| {
+            let before = revision_of(new).unwrap();
+            let session = CanvasSession::open_package(edited.to_string_lossy().into_owned()).unwrap();
+            session.save(new.to_string_lossy().into_owned()).unwrap();
+            drop(session);
+            assert_ne!(revision_of(new).unwrap(), before);
+            *captured.lock().unwrap() = Some(new.to_path_buf());
+        });
+        if before_placement {
+            crate::documents::brought_hook::on_brought(hook);
+        } else {
+            crate::documents::brought_hook::on_before_receipt(hook);
+        }
+        let id = folder_name(&original);
+        let error =
+            documents.import(&package, "Incoming.procraft", Placing::Replace(&id), Naming::AsItCame).unwrap_err();
+        assert!(matches!(&error, DocumentError::Retained(_)));
+        let kept = kept.lock().unwrap().take().unwrap();
+        assert!(error.to_api().message.contains(&folder_name(&kept)));
+        assert_eq!(artwork_name(&kept), "Edited");
+        assert_eq!(artwork_colour(&kept), [91, 92, 93, 255]);
+        assert_eq!(original.exists(), before_placement);
+        if before_placement {
+            assert_eq!(std::fs::read(original.join("artwork.json")).unwrap(), original_header);
+            assert_eq!(artwork_colour(&original), [4, 5, 6, 255]);
+        }
+        assert_eq!(std::fs::read(package).unwrap(), bytes);
+        let expected = if before_placement {
+            FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() }
+        } else {
+            FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() }
+        };
+        assert_eq!(folders.take_brought(), expected);
+    }
+}
+
+/// The order file may be staged while the incoming document changes. The order's directory
+/// membership can still be correct; do not retire the original after that change.
+#[cfg(unix)]
+#[test]
+fn a_plugins_replacement_rechecks_incoming_after_order_publication() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Placing};
+    EDITION.set(Edition::V2);
+    let app = App::new("import-order-incoming-changed", &[]);
+    // i18n: literal — synthetic fixture content.
+    let original = app.artwork("Original", [4, 5, 6, 255]);
+    let original_header = std::fs::read(original.join("artwork.json")).unwrap();
+    let package = app.root.join("Incoming.procraft");
+    // i18n: literal — synthetic fixture content.
+    let bytes = package_bytes("Incoming", [81, 82, 83, 255]);
+    std::fs::write(&package, &bytes).unwrap();
+    let held = Arc::new(Mutex::new(None::<PathBuf>));
+    let captured = Arc::clone(&held);
+    crate::documents::brought_hook::on_brought(Box::new(move |new| {
+        *captured.lock().unwrap() = Some(new.to_path_buf());
+    }));
+    let captured = Arc::clone(&held);
+    let root = PathBuf::from(app.store.root());
+    let folders = app.folders();
+    let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+    let id = folder_name(&original);
+    let error = crate::gallery::listing_hook::after_order_stage(
+        &root,
+        move || {
+            let dir = captured.lock().unwrap().clone().unwrap();
+            // An external valid metadata update while the same order's members are admitted.
+            let file = dir.join("artwork.json");
+            let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            // i18n: literal — synthetic fixture content.
+            metadata["name"] = json!("Edited during order");
+            metadata["changes"] = json!(metadata["changes"].as_u64().unwrap() + 1);
+            std::fs::write(file, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        },
+        || documents.import(&package, "Incoming.procraft", Placing::Replace(&id), Naming::AsItCame),
+    )
+    .unwrap_err();
+    assert!(matches!(&error, DocumentError::Retained(_)));
+    let incoming = held.lock().unwrap().take().unwrap();
+    assert!(error.to_api().message.contains(&folder_name(&incoming)));
+    assert_eq!(artwork_name(&incoming), "Edited during order");
+    assert_eq!(artwork_colour(&incoming), [81, 82, 83, 255]);
+    assert_eq!(std::fs::read(original.join("artwork.json")).unwrap(), original_header);
+    assert_eq!(artwork_colour(&original), [4, 5, 6, 255]);
+    assert_eq!(std::fs::read(package).unwrap(), bytes);
+    assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
 }
 
 #[test]

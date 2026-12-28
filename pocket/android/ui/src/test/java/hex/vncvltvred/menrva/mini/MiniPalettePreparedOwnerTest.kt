@@ -5,26 +5,29 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The Mini host must prepare without mutation, then commit the exact token next to its UI refresh. */
+/** Mini and Full must prepare without mutation, then commit the exact token on their shared owner. */
 class MiniPalettePreparedOwnerTest {
     @Test
     fun everyNewPaletteRouteUsesTheExactAtomicFrontTransaction() {
         val source = File("src/main/java/hex/vncvltvred/menrva/mini/PocketPalettes.kt").readText()
         val owner = source.substringAfter("class PocketPaletteStore(").substringBefore("const val NEW_PALETTE_PLACE")
-        val preparing = owner.substringAfter("private suspend fun addPreparedFirst(").substringBefore("fun importFile(")
-        val prepare = preparing.indexOf("withContext(Dispatchers.IO) { draft = runCatching { read() }.getOrNull() }")
-        val commit = preparing.indexOf("store.commitPreparedFirst(p)")
-        val refresh = preparing.indexOf("madeFirst()")
-        val destroy = preparing.indexOf("draft?.destroy()")
-        assertTrue(prepare >= 0 && commit > prepare && refresh > commit && destroy > refresh)
+        assertTrue(owner.contains("InstallationPalettes.forApp(app)"))
         assertTrue(owner.contains("if (store.addNamedFirst(NEW_PALETTE_NAME)) madeFirst()"))
-        assertTrue(owner.substringAfter("fun importFile(").substringBefore("fun fromPicture(").contains("store.preparePaletteFile("))
-        assertTrue(owner.substringAfter("fun fromPicture(").substringBefore("fun fromPhoto(").contains("store.preparePaletteArgb("))
-        assertTrue(owner.substringAfter("fun fromPhoto(").substringBefore("fun share(").contains("store.preparePaletteArgb("))
+        assertTrue(owner.contains("store.miniFromFile(uri, addedCallback())"))
+        assertTrue(owner.contains("store.fromPicture(uri, first = true, added = addedCallback())"))
+        assertTrue(owner.contains("store.fromPhoto(bitmap, addedCallback())"))
+        assertFalse(owner.contains("Palettes.open("))
         assertFalse(owner.contains("store.movePalette("))
         assertFalse(owner.contains("store.list().size - 1"))
-        assertFalse(owner.contains("store.importFile("))
-        assertFalse(owner.contains("store.addFromArgb("))
+        val shared = File("../../../android/app/src/main/java/hex/vncvltvred/menrva/gallery/InstallationPalettes.kt").readText()
+        val preparing = shared.substringAfter("private suspend fun prepared(").substringBefore("private suspend fun readFile(")
+        val prepare = preparing.indexOf("withContext(Dispatchers.IO)")
+        val commit = preparing.indexOf("store.commitPreparedFirst(p)")
+        val cleanup = preparing.indexOf("draft?.destroy()")
+        assertTrue(prepare >= 0 && commit > prepare && cleanup > commit)
+        assertTrue(shared.contains("if (readFile(uri, first = true)) added()"))
+        assertTrue(shared.contains("val read = prepared(first = true) { store.preparePaletteArgb(paletteArgb(bitmap)) }"))
+        assertTrue(shared.contains("store.preparePaletteFile(bytes, name)"))
         val vm = File("src/main/java/hex/vncvltvred/menrva/mini/PocketViewModel.kt").readText()
         assertTrue(vm.contains("PocketPaletteStore(viewModelScope, app)"))
     }

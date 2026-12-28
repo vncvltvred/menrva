@@ -197,6 +197,16 @@ class MainActivity : ComponentActivity() {
         if (!handedOn) language.backInSight()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!handedOn) vm.presentPalettes(this)
+    }
+
+    override fun onPause() {
+        if (!handedOn) vm.dismissPalettes(this)
+        super.onPause()
+    }
+
     override fun onStart() {
         super.onStart()
         AppStart.inFront(this)

@@ -606,7 +606,7 @@ internal fun FloatingClose(modifier: Modifier, onClose: () -> Unit) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
-    var renaming by remember { mutableStateOf<Int?>(null) }
+    var renaming by remember(vm.paletteSnapshot) { mutableStateOf<Int?>(null) }
     Row(Modifier.padding(start = 10.dp, end = 10.dp, top = 4.dp).fillMaxWidth().height(36.dp).clip(RoundedCornerShape(9.dp)).background(FloatingGroup)) {
         for ((i, label) in listOf(tr("Compact"), tr("Cards")).withIndex()) {
             val on = vm.paletteCards == (i == 1)
@@ -626,9 +626,9 @@ private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
         overscrollEffect = rememberScrollEdges(),
     ) {
         itemsIndexed(vm.palettes) { i, p ->
-            val held = remember { HeldSwatch() }
+            val held = remember(vm.paletteSnapshot) { HeldSwatch() }
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(FloatingGroup)) {
-                PaletteHeader(p.name, i == vm.defaultPalette, floating = true, renaming == i, { renaming = i }, { vm.renamePalette(i, it); renaming = null }) { PaletteMenu(vm, i) { renaming = i } }
+                PaletteHeader(p.name, i == vm.defaultPalette, floating = true, renaming == i, { renaming = i }, { vm.renamePalette(i, p, it); renaming = null }) { PaletteMenu(vm, i, p) { renaming = i } }
                 if (vm.paletteCards) {
                     // as measured: the tiles' block with its top corners rounded
                     PaletteTiles(vm, c, i, p, across = 2, modifier = Modifier.clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp)))
@@ -641,7 +641,7 @@ private fun FloatingPalettes(vm: CanvasViewModel, c: ColorPick) {
                                 Modifier.weight(1f).height(40.dp).background(if (rgb != null) rgbColor(rgb) else Pc.EmptySlot)
                                     .then(if (rgb != null) Modifier.combinedClickable(onClick = { c.setRgb(rgb) }, onLongClick = { held.hold(slot) }) else Modifier),
                             ) {
-                                SwatchMenu(held, slot, onSet = { vm.setSwatch(i, slot, c.rgb()) }, onClear = { vm.setSwatch(i, slot, null) })
+                                SwatchMenu(held, slot, onSet = { vm.setSwatch(i, p, slot, c.rgb()) }, onClear = { vm.setSwatch(i, p, slot, null) })
                             }
                         }
                     }
@@ -1485,7 +1485,7 @@ private fun Harmony(vm: CanvasViewModel, c: ColorPick, compact: Boolean = false,
 /** All palettes as compact cards: the default one ticked, each with its menu and its swatches. */
 @Composable
 private fun Palettes(vm: CanvasViewModel, c: ColorPick, listHeight: Dp) {
-    var renaming by remember { mutableStateOf<Int?>(null) }
+    var renaming by remember(vm.paletteSnapshot) { mutableStateOf<Int?>(null) }
     val cards = vm.paletteCards
     Row(Modifier.padding(horizontal = 8.5.dp).fillMaxWidth().height(36.dp).clip(RoundedCornerShape(9.dp)).background(Pc.SetCell).padding(2.dp)) {
         for ((on, icon, key) in listOf(Triple(!cards, PcIcons.CardCompact, "Compact"), Triple(cards, PcIcons.CardStack, "Cards"))) {
@@ -1512,7 +1512,7 @@ private fun Palettes(vm: CanvasViewModel, c: ColorPick, listHeight: Dp) {
     ) {
         itemsIndexed(vm.palettes) { i, p ->
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Pc.SetCell)) {
-                PaletteHeader(p.name, i == vm.defaultPalette, floating = false, renaming == i, { renaming = i }, { vm.renamePalette(i, it); renaming = null }) { PaletteMenu(vm, i) { renaming = i } }
+                PaletteHeader(p.name, i == vm.defaultPalette, floating = false, renaming == i, { renaming = i }, { vm.renamePalette(i, p, it); renaming = null }) { PaletteMenu(vm, i, p) { renaming = i } }
                 if (cards) PaletteTiles(vm, c, i, p) else SwatchGrid(vm, c, i, p, Modifier, droppable = false)
             }
         }
@@ -1524,8 +1524,8 @@ private fun Palettes(vm: CanvasViewModel, c: ColorPick, listHeight: Dp) {
  * Delete.
  */
 @Composable
-private fun PaletteMenu(vm: CanvasViewModel, i: Int, onRename: () -> Unit) {
-    var open by remember { mutableStateOf(false) }
+private fun PaletteMenu(vm: CanvasViewModel, i: Int, p: Palette, onRename: () -> Unit) {
+    var open by remember(vm.paletteSnapshot) { mutableStateOf(false) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     // the menu's right edge 5 left of the button, its top 25 below the button's (2.5 below its middle)
@@ -1536,7 +1536,7 @@ private fun PaletteMenu(vm: CanvasViewModel, i: Int, onRename: () -> Unit) {
             if (vm.defaultPalette != i) {
                 MenuItem(PcIcons.MenuCheckCircle, tr("Set as active")) {
                     open = false
-                    vm.chooseDefaultPalette(i)
+                    vm.chooseDefaultPalette(i, p)
                 }
             }
             MenuItem(PcIcons.MenuRename, tr("Rename")) {
@@ -1545,17 +1545,17 @@ private fun PaletteMenu(vm: CanvasViewModel, i: Int, onRename: () -> Unit) {
             }
             MenuItem(PcIcons.MenuDuplicate, tr("Duplicate")) {
                 open = false
-                vm.duplicatePalette(i)
+                vm.duplicatePalette(i, p)
             }
             MenuItem(PcIcons.MenuShare, tr("Share")) {
                 open = false
-                scope.launch { vm.paletteFile(i)?.let { shareFile(context, it, "application/octet-stream") } }
+                scope.launch { vm.paletteFile(i, p)?.let { shareFile(context, it, "application/octet-stream") } }
             }
             if (vm.palettes.size > 1) {
                 MenuDivider()
                 MenuItem(PcIcons.MenuTrash, tr("Delete"), Pc.MenuDanger) {
                     open = false
-                    vm.deletePalette(i)
+                    vm.deletePalette(i, p)
                 }
             }
         }
@@ -1612,7 +1612,7 @@ private fun NewPaletteButton(vm: CanvasViewModel) {
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SwatchGrid(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette, modifier: Modifier, droppable: Boolean = true) {
-    val held = remember { HeldSwatch() }
+    val held = remember(vm.paletteSnapshot) { HeldSwatch() }
     Column(modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))) {
         for (row in 0 until 3) {
             Row {
@@ -1623,12 +1623,12 @@ private fun SwatchGrid(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette
                         Modifier.dropSource(vm, swatch = { rgb }, onHold = { held.hold(slot) }) { c.setRgb(rgb) }
                     } else {
                         Modifier.combinedClickable(
-                            onClick = { if (rgb != null) c.setRgb(rgb) else vm.setSwatch(index, slot, c.rgb()) },
+                            onClick = { if (rgb != null) c.setRgb(rgb) else vm.setSwatch(index, p, slot, c.rgb()) },
                             onLongClick = { if (rgb != null) held.hold(slot) },
                         )
                     }
                     Box(Modifier.weight(1f).height(36.dp).pressScale().background(if (rgb != null) rgbColor(rgb) else Pc.EmptySlot).then(touch)) {
-                        SwatchMenu(held, slot, onSet = { vm.setSwatch(index, slot, c.rgb()) }, onClear = { vm.setSwatch(index, slot, null) })
+                        SwatchMenu(held, slot, onSet = { vm.setSwatch(index, p, slot, c.rgb()) }, onClear = { vm.setSwatch(index, p, slot, null) })
                     }
                 }
             }
@@ -1644,7 +1644,7 @@ private fun SwatchGrid(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette
 @Composable
 private fun PaletteTiles(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palette, across: Int = 3, modifier: Modifier = Modifier) {
     val filled = p.colors.withIndex().mapNotNull { (slot, rgb) -> rgb?.let { slot to it } }
-    val held = remember { HeldSwatch() }
+    val held = remember(vm.paletteSnapshot) { HeldSwatch() }
     Column(modifier) {
         for (row in filled.chunked(across)) {
             Row {
@@ -1665,7 +1665,7 @@ private fun PaletteTiles(vm: CanvasViewModel, c: ColorPick, index: Int, p: Palet
                             lineHeight = 17.sp,
                             modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
                         )
-                        SwatchMenu(held, slot, onSet = { vm.setSwatch(index, slot, c.rgb()) }, onClear = { vm.setSwatch(index, slot, null) })
+                        SwatchMenu(held, slot, onSet = { vm.setSwatch(index, p, slot, c.rgb()) }, onClear = { vm.setSwatch(index, p, slot, null) })
                     }
                 }
             }

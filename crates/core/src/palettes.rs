@@ -603,13 +603,16 @@ impl Palettes {
     /// Commit the actual prepared row at the front and choose it, without a later index lookup.
     /// False for a token from another owner, or one already consumed, with neither list changed.
     pub fn commit_prepared_first(&self, prepared: Arc<PreparedPalette>) -> bool {
-        if !Arc::ptr_eq(&self.preparation_owner, &prepared.owner) {
-            return false;
-        }
-        let Some(palette) = prepared.palette.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return false;
-        };
+        let Some(palette) = self.take_prepared(&prepared) else { return false };
         self.insert_first(palette);
+        true
+    }
+
+    /// Commit the same one-shot prepared row at the end, keeping the current default.
+    /// Full and Mini can prepare concurrently without either mutating the shared store on a worker.
+    pub fn commit_prepared_append(&self, prepared: Arc<PreparedPalette>) -> bool {
+        let Some(palette) = self.take_prepared(&prepared) else { return false };
+        self.change(|list, _| list.push(palette));
         true
     }
 
@@ -913,6 +916,13 @@ impl Palettes {
 
     fn prepare(&self, palette: Palette) -> Arc<PreparedPalette> {
         Arc::new(PreparedPalette { owner: Arc::clone(&self.preparation_owner), palette: Mutex::new(Some(palette)) })
+    }
+
+    fn take_prepared(&self, prepared: &PreparedPalette) -> Option<Palette> {
+        if !Arc::ptr_eq(&self.preparation_owner, &prepared.owner) {
+            return None;
+        }
+        prepared.palette.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn insert_first(&self, palette: Palette) {
@@ -1346,6 +1356,40 @@ mod tests {
         assert!(owner.commit_prepared_first(visible));
         assert_eq!(owner.list()[0].colors[0], Some(0x113355));
         assert_eq!(owner.default_palette(), 0);
+    }
+
+    #[test]
+    fn native_android_shared_palette_owner_commits_prepared_front_and_append_once() {
+        let dir = palette_test_path("android-shared");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let owner = Palettes::open(file.to_string_lossy().into_owned());
+        let start = owner.list();
+        let full = owner.prepare_palette_file(miniature_swatches("Full", 0xA21355), None).unwrap();
+        let mini = owner.prepare_palette_file(miniature_swatches("Mini", 0x112233), None).unwrap();
+        let other = Palettes::in_memory();
+        assert!(!other.commit_prepared_append(Arc::clone(&full)));
+        assert_eq!(owner.list(), start);
+        assert!(owner.commit_prepared_first(Arc::clone(&mini)));
+        assert!(owner.commit_prepared_append(Arc::clone(&full)));
+        assert!(!owner.commit_prepared_first(full));
+        assert!(!owner.commit_prepared_append(mini));
+        // A deliberate repeat is a separate prepared row, not a deduplicated retry.
+        let duplicate = owner.prepare_palette_file(miniature_swatches("Full", 0xA21355), None).unwrap();
+        assert!(owner.commit_prepared_append(duplicate));
+        let kept = owner.list();
+        assert_eq!(kept[0].name, "Mini");
+        assert_eq!(owner.default_palette(), 0);
+        assert_eq!(&kept[1..1 + start.len()], &start);
+        assert_eq!(kept.len(), start.len() + 3);
+        assert_eq!(kept[kept.len() - 2], kept[kept.len() - 1]);
+        assert!(owner.take_failure().is_none());
+        drop(owner);
+        let reopened = Palettes::open(file.to_string_lossy().into_owned());
+        assert_eq!(reopened.list(), kept);
+        assert_eq!(reopened.default_palette(), 0);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

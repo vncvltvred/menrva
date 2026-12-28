@@ -1,0 +1,228 @@
+package hex.vncvltvred.menrva.gallery
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ColorSpace
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.runtime.setValue
+import hex.vncvltvred.menrva.canvas.launchPaletteFileImport
+import hex.vncvltvred.menrva.core.Palettes
+import hex.vncvltvred.menrva.core.PreparedPalette
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/** One process owner per installation's file, not per Activity or ViewModel. */
+internal class PaletteInstallations<T> {
+    private val owners = mutableMapOf<String, T>()
+
+    @Synchronized
+    fun forFile(path: String, open: () -> T): T = owners.getOrPut(path, open)
+}
+
+/** The rows and their active index always come from the same Main-thread publication. */
+internal class PaletteSnapshot(val rows: List<Palette>, val active: Int)
+
+internal enum class PaletteNotice { NotKept, FileUnread, PictureUnread, PhotoEmpty }
+
+internal enum class PaletteInsertion { None, Front, Append }
+
+/** Resolve only the actual published row; equal swatches can be separate deliberate imports. */
+internal fun publishedPaletteIndex(rows: List<Palette>, preferred: Int, was: Palette?): Int? = when {
+    was == null -> null
+    rows.getOrNull(preferred) === was -> preferred
+    else -> rows.indexOfFirst { it === was }.takeIf { it >= 0 }
+}
+
+/**
+ * The retained UI publication and its process-lifetime work. Only Main may change or present it.
+ * No Activity is retained after it leaves; a warning that meets neither interface waits for one.
+ */
+internal class PalettePublication(
+    val scope: CoroutineScope,
+    private val read: () -> PaletteSnapshot,
+    private val failed: () -> Boolean,
+) {
+    var snapshot by mutableStateOf(read(), referentialEqualityPolicy())
+        private set
+    private val presenters = linkedMapOf<Any, (List<PaletteNotice>) -> Unit>()
+    private val notices = linkedSetOf<PaletteNotice>()
+
+    fun refresh(changed: Boolean = false, insertion: PaletteInsertion = PaletteInsertion.None) {
+        val previous = snapshot
+        var next = read()
+        // Only a known insertion may carry exact prior row objects to a new position. Never
+        // infer identity by searching equal-looking palettes (deliberate duplicate imports).
+        if (insertion == PaletteInsertion.Front && next.rows.size == previous.rows.size + 1 &&
+            next.rows.drop(1) == previous.rows
+        ) {
+            next = PaletteSnapshot(listOf(next.rows.first()) + previous.rows, next.active)
+        } else if (insertion == PaletteInsertion.Append && next.rows.size > previous.rows.size &&
+            next.rows.take(previous.rows.size) == previous.rows
+        ) {
+            next = PaletteSnapshot(previous.rows + next.rows.drop(previous.rows.size), next.active)
+        }
+        if (changed || next.rows != previous.rows || next.active != previous.active) snapshot = next
+        if (failed()) report(PaletteNotice.NotKept)
+    }
+
+    fun <T> change(insertion: PaletteInsertion = PaletteInsertion.None, write: () -> T): T {
+        val result = write()
+        refresh(changed = true, insertion = insertion)
+        return result
+    }
+
+    fun present(owner: Any, show: (List<PaletteNotice>) -> Unit) {
+        presenters.remove(owner)
+        presenters[owner] = show
+        refresh()
+        deliver()
+    }
+
+    fun dismiss(owner: Any) {
+        presenters.remove(owner)
+        deliver()
+    }
+
+    fun report(notice: PaletteNotice) {
+        notices += notice
+        deliver()
+    }
+
+    private fun deliver() {
+        val show = presenters.values.lastOrNull() ?: return
+        if (notices.isEmpty()) return
+        val pending = notices.toList()
+        notices.clear()
+        show(pending)
+    }
+}
+
+/**
+ * The shared palette library in this installed app. Full and Mini switch Activities, not files.
+ * Decode on IO, then serialize the short native mutation and the list/default publication on Main.
+ * An accepted global import does not belong to the ViewModel that happened to pick its source.
+ */
+internal class InstallationPalettes private constructor(private val app: Application, path: String) {
+    private val store = Palettes.open(path)
+    private val publication = PalettePublication(
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+        read = {
+            val rows = store.list().map { p -> Palette(p.name, List(PALETTE_SLOTS) { i -> p.colors.getOrNull(i)?.toInt() }) }
+            PaletteSnapshot(rows, store.defaultPalette().toInt())
+        },
+        failed = { store.takeFailure() != null },
+    )
+    private val preparing = Mutex()
+
+    val snapshot: PaletteSnapshot get() = publication.snapshot
+
+    fun present(owner: Any, show: (List<PaletteNotice>) -> Unit) = publication.present(owner, show)
+    fun dismiss(owner: Any) = publication.dismiss(owner)
+    fun takeUnread(): String? = store.takeUnread()
+
+    fun add() = publication.change(PaletteInsertion.Append) { store.add() }
+    fun addNamedFirst(name: String): Boolean = publication.change(PaletteInsertion.Front) { store.addNamedFirst(name) }
+    fun restoreExamples() = publication.change(PaletteInsertion.Append) { store.restoreExamples() }
+    fun rename(i: Int, name: String) = publication.change { store.rename(i.toUInt(), name) }
+    fun duplicate(i: Int) = publication.change { store.duplicate(i.toUInt()) }
+    fun delete(i: Int) = publication.change { store.delete(i.toUInt()) }
+    fun chooseDefault(i: Int) = publication.change { store.chooseDefault(i.toUInt()) }
+    fun setSwatch(i: Int, slot: Int, rgb: Int?) = publication.change { store.setSwatch(i.toUInt(), slot.toUInt(), rgb?.toUInt()) }
+
+    /** Resolve the small swatches payload before the sharing coroutine can suspend or its index move. */
+    fun swatchesFile(i: Int, was: Palette): ByteArray? =
+        publishedPaletteIndex(snapshot.rows, i, was)?.let { store.swatchesFile(it.toUInt()) }
+
+    private suspend fun prepared(first: Boolean, admit: () -> Boolean = { true }, read: () -> PreparedPalette?): Boolean =
+        preparing.withLock {
+            if (!admit()) return@withLock false
+            var draft: PreparedPalette? = null
+            try {
+                withContext(Dispatchers.IO) { draft = runCatching { read() }.getOrNull() }
+                val p = draft ?: return@withLock false
+                // No suspension from admission to publication. A camera tied to an old canvas
+                // cannot commit after leaving it; ordinary global picker imports have no canvas owner.
+                if (!admit()) return@withLock false
+                publication.change(if (first) PaletteInsertion.Front else PaletteInsertion.Append) {
+                    if (first) store.commitPreparedFirst(p) else store.commitPreparedAppend(p)
+                }
+            } finally {
+                draft?.destroy()
+            }
+        }
+
+    private suspend fun readFile(uri: Uri, first: Boolean): Boolean = prepared(first) {
+        val bytes = app.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@prepared null
+        val name = runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+        store.preparePaletteFile(bytes, name)
+    }
+
+    private suspend fun readPicture(uri: Uri, first: Boolean, admit: () -> Boolean = { true }): Boolean = prepared(first, admit) {
+        val resolver = app.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        val options = BitmapFactory.Options().apply {
+            inSampleSize = paletteSampleSize(bounds.outWidth, bounds.outHeight)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+        }
+        val bitmap = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return@prepared null
+        try {
+            store.preparePaletteArgb(paletteArgb(bitmap))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /** Full Gallery's recognized swatch file: the caller can stop awaiting without canceling it. */
+    fun importSwatches(uri: Uri) = publication.scope.async { readFile(uri, first = false) }
+
+    /** Full's New from file: only a refused swatch parse tries the image route. */
+    fun fullFromFile(uri: Uri) = launchPaletteFileImport(
+        publication.scope, uri,
+        swatches = { readFile(it, first = false) },
+        picture = { if (!readPicture(it, first = false)) publication.report(PaletteNotice.PictureUnread) },
+    )
+
+    /** Mini's New from file: its actual prepared row becomes the first and active palette. */
+    fun miniFromFile(uri: Uri, added: () -> Unit) = publication.scope.launch {
+        if (readFile(uri, first = true)) added() else publication.report(PaletteNotice.FileUnread)
+    }
+
+    fun fromPicture(uri: Uri, first: Boolean, added: () -> Unit = {}) = publication.scope.launch {
+        if (readPicture(uri, first)) added() else publication.report(PaletteNotice.PictureUnread)
+    }
+
+    fun fromPhoto(bitmap: Bitmap, added: () -> Unit) = publication.scope.launch {
+        val read = prepared(first = true) { store.preparePaletteArgb(paletteArgb(bitmap)) }
+        if (read) added() else publication.report(PaletteNotice.PhotoEmpty)
+    }
+
+    /** Full camera capture still belongs to its initiating canvas and temporary-file lifetime. */
+    suspend fun cameraPicture(uri: Uri, admit: () -> Boolean): Boolean = readPicture(uri, first = false, admit = admit)
+
+    companion object {
+        private val installations = PaletteInstallations<InstallationPalettes>()
+
+        fun forApp(app: Application): InstallationPalettes {
+            val path = File(app.filesDir, "palettes.json").absolutePath
+            return installations.forFile(path) { InstallationPalettes(app, path) }
+        }
+    }
+}

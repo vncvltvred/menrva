@@ -56,6 +56,8 @@ val sharedFromApp = listOf(
     "hex/vncvltvred/menrva/canvas/PickReads.kt",
     "hex/vncvltvred/menrva/canvas/PendingBrushes.kt",
     "hex/vncvltvred/menrva/gallery/Palette.kt",
+    "hex/vncvltvred/menrva/gallery/InstallationPalettes.kt",
+    "hex/vncvltvred/menrva/canvas/PaletteFileImport.kt",
     // the one plugin store both interfaces use, and how plugins reach the system (files, folders, the network)
     "hex/vncvltvred/menrva/canvas/Plugins.kt",
     "hex/vncvltvred/menrva/canvas/SystemFolders.kt",
