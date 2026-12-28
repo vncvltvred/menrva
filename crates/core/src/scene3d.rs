@@ -1164,6 +1164,8 @@ pub(crate) struct Scene {
     refuse_seen_baseline: bool,
     #[cfg(test)]
     former_deferred_drawn_cancel: bool,
+    #[cfg(test)]
+    refuse_projected_grain: bool,
     /// A stroke is being carried onto the model each frame; `ending`: once more, then it ends.
     pub(crate) stroking: bool,
     ending: bool,
@@ -1541,6 +1543,8 @@ impl Scene {
             refuse_seen_baseline: false,
             #[cfg(test)]
             former_deferred_drawn_cancel: false,
+            #[cfg(test)]
+            refuse_projected_grain: false,
             stroking: false,
             ending: false,
             material_paint: None,
@@ -4890,7 +4894,19 @@ impl State {
         }
         // a grain fixed to the canvas is read along the model's three axes (moving grain stays in
         // the stamps drawn on the screen), and shows in the colour's coverage alone
-        let grain = stroke_grain(gpu, scene, &brush, style.grain_scale);
+        let laid = style.in_place();
+        // A laid stroke works on the screen with its own brush images;
+        // the projected fixed grain is never bound to its Laid target.
+        let grain = if laid {
+            None
+        } else {
+            match stroke_grain(gpu, scene, &brush, style.grain_scale) {
+                Ok(grain) => grain,
+                // A requested, admitted projection which could not be
+                // proved is not a plain brush or the last brush's grain.
+                Err(e) => return log::warn!("projected grain was not proved: {e}"),
+            }
+        };
         let mut canvas_style = style;
         if grain.is_some() {
             canvas_style.grain = Some(0);
@@ -4899,7 +4915,6 @@ impl State {
             canvas_style.grain = None;
         }
         // a stroke changing what's under it works on the layer as the camera sees it, there
-        let laid = style.in_place();
         scene.laying = None;
         if laid {
             let Some(canvas) = self.canvas.as_mut() else { return };
@@ -5494,28 +5509,42 @@ fn stroke_grain(
     scene: &mut Scene,
     brush: &menrva_engine::brush::Brush,
     tile: f32,
-) -> Option<wgpu::TextureView> {
+) -> Result<Option<wgpu::TextureView>, menrva_gpu::GpuError> {
     let g = &brush.grain;
     if g.mode != menrva_engine::brush::GrainMode::Texturized || g.depth <= 0.0 {
-        return None;
+        return Ok(None);
     }
-    let key = g.source.as_ref().map(|s| s.id).or_else(|| g.image.map(|i| (1 << 63) | u64::from(i)))?;
+    let Some(key) = g.source.as_ref().map(|s| s.id).or_else(|| g.image.map(|i| (1 << 63) | u64::from(i))) else {
+        return Ok(None);
+    };
     if scene.grain_source.as_ref().map(|(k, _)| *k) != Some(key) {
-        let pixels = crate::brush_files::grain_pixels(brush)?;
+        let Some(pixels) = crate::brush_files::grain_pixels(brush) else { return Ok(None) };
         let made = menrva_gpu::material_source(gpu, menrva_engine::textures::TEXTURE_SIZE as u32, &pixels);
         scene.grain_source = made.map(|v| (key, v));
     }
-    let source = scene.grain_source.as_ref().map(|(_, v)| v)?;
+    let Some(source) = scene.grain_source.as_ref().map(|(_, v)| v) else { return Ok(None) };
     let look = menrva_gpu::GrainLook {
         source,
         tile: tile.max(1.0),
         follows_camera: brush.setting("grain_follows_camera") >= 0.5,
     };
-    let view = scene.view.as_mut()?;
+    let Some(view) = scene.view.as_mut() else { return Ok(None) };
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D grain") });
-    let grain = view.project_grain(gpu, &mut encoder, scene.current, &look);
-    gpu.queue.submit([encoder.finish()]);
-    grain
+    let grain = view
+        .project_grain(gpu, &mut encoder, scene.current, &look)
+        .ok_or_else(|| menrva_gpu::GpuError::Readback("could not project the admitted grain".into()))?;
+    // The projector deliberately reuses an R8 texture. A failed
+    // submission must not bind its previous pattern to a new stroke.
+    #[cfg(test)]
+    if scene.refuse_projected_grain {
+        gpu.refuse_work(true);
+    }
+    let proved = gpu.submit_proved(encoder);
+    #[cfg(test)]
+    if scene.refuse_projected_grain {
+        gpu.refuse_work(false);
+    }
+    proved.map(|()| Some(grain))
 }
 
 /// Input as window pixels (3D strokes are built on the screen).
@@ -9704,6 +9733,194 @@ mod tests {
         assert!(grey.abs_diff(128) <= 2, "{grey}");
         s.set_model_channel(1);
         assert_eq!(covered_grey(&s), Some(0));
+    }
+
+    #[test]
+    fn native_refused_projected_grain_never_adopts_previous_pattern() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROJECTED GRAIN PROOF");
+        };
+        const SIDE: u32 = 64;
+        let setup = || {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), SIDE).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            s.set_model_channel(1);
+            s.set_model_channel(2);
+            s.set_model_channel(0);
+            frame(&s, 200);
+            s
+        };
+        let pattern = |vertical: bool| {
+            let n = crate::studio::source_size() as usize;
+            (0..n * n)
+                .map(|i| {
+                    let along = if vertical { i % n } else { i / n };
+                    if (along / (n / 8)).is_multiple_of(2) { 0 } else { 255 }
+                })
+                .collect::<Vec<_>>()
+        };
+        let install = |s: &CanvasSession, vertical: bool| {
+            s.studio_begin();
+            let kind = crate::studio::SourceKind::Grain;
+            let bytes = pattern(vertical);
+            if s.studio_source_picture(kind) != bytes {
+                assert!(s.set_studio_source(kind, bytes));
+            }
+            s.set_studio_setting("grain_behavior".into(), 1.0);
+            s.set_studio_setting("grain_depth".into(), 1.0);
+            s.set_studio_setting("grain_scale".into(), 0.5);
+            s.set_studio_setting("roughness_amount".into(), 0.4);
+            s.set_studio_setting("metallic_amount".into(), 0.6);
+            s.studio_end(true);
+            s.set_color(0.15, 0.25, 0.9);
+        };
+        let warm = |s: &CanvasSession| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let zoom = super::View::fit((st.doc.width(), st.doc.height()), st.window_size).zoom();
+            let (brush, style, _) = st.stroke_brush_scaled(st.tool, st.doc.current(), zoom);
+            super::stroke_grain(&gpu, st.scene.as_mut().unwrap(), &brush, style.grain_scale).unwrap().unwrap()
+        };
+        let read_grain = |view: &wgpu::TextureView| {
+            let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let texture = view.texture();
+            assert_eq!(texture.format(), wgpu::TextureFormat::R8Unorm);
+            assert_eq!((texture.width(), texture.height()), (SIDE, SIDE));
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actual projected grain receipt"),
+                size: u64::from(row * SIDE),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("actual projected grain pixels"),
+            });
+            e.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(SIDE),
+                    },
+                },
+                wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit([e.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            menrva_gpu::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.try_recv().unwrap().unwrap();
+            let mapped = buffer.slice(..).get_mapped_range().unwrap();
+            let result =
+                mapped.chunks_exact(row as usize).flat_map(|r| r[..SIDE as usize].iter().copied()).collect::<Vec<_>>();
+            drop(mapped);
+            buffer.unmap();
+            result
+        };
+        let pixels = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let pair = &scene.channels[scene.current];
+            let mut result =
+                [st.canvas.as_ref().unwrap().read_layer(&gpu, st.doc.current()).unwrap(), Vec::new(), Vec::new()];
+            for (k, set) in pair.iter().enumerate() {
+                let set = set.as_ref().unwrap();
+                result[k + 1] = set.canvas.as_ref().unwrap().read_layer(&gpu, set.doc.current()).unwrap();
+            }
+            result
+        };
+        let history = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let pair = &scene.channels[scene.current];
+            let c = [
+                st.canvas.as_ref().unwrap().as_ref(),
+                pair[0].as_ref().unwrap().canvas.as_ref().unwrap().as_ref(),
+                pair[1].as_ref().unwrap().canvas.as_ref().unwrap().as_ref(),
+            ];
+            (c.map(|c| (c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended())), st.strokes, st.info.strokes)
+        };
+        let begin = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            st.strokes = 100;
+            st.scene_stroke_begin(PointerKind::Stylus, &[sample(60.0, 60.0, 1000.0)]);
+        };
+        let finish = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            let at = |i: u32| 60.0 + 80.0 * i as f32 / 20.0;
+            let path: Vec<_> = (1..20).map(|i| sample(at(i), at(i), 1000.0 + f64::from(i) * 8.0)).collect();
+            st.scene_stroke_add(&path, false);
+            st.scene_stroke_add(&[sample(140.0, 140.0, 1170.0)], true);
+        };
+
+        let clean = setup();
+        install(&clean, false);
+        let clean_grain = warm(&clean);
+        let expected_b = read_grain(&clean_grain);
+        assert!(expected_b.iter().any(|&p| p < 64) && expected_b.iter().any(|&p| p > 192));
+        let initial = pixels(&clean);
+        begin(&clean);
+        finish(&clean);
+        let expected = pixels(&clean);
+        let changes = |before: &[u8], after: &[u8]| {
+            before.chunks_exact(4).zip(after.chunks_exact(4)).filter(|(a, b)| a != b).count()
+        };
+        let counts = std::array::from_fn::<_, 3, _>(|k| changes(&initial[k], &expected[k]));
+        assert!(
+            counts[0] > 0 && counts[1] > counts[0] && counts[2] > counts[0],
+            "fixed grain restricts actual Color, not its linked roughness/metalness coverage: {counts:?}"
+        );
+
+        let s = setup();
+        install(&s, true);
+        let retained = warm(&s);
+        let a = read_grain(&retained);
+        assert_ne!(a, expected_b, "actual vertical and horizontal projected grains differ");
+        assert_eq!(pixels(&s), initial);
+        install(&s, false);
+        {
+            let mut st = s.shared.lock();
+            st.strokes = 100;
+            st.scene.as_mut().unwrap().refuse_projected_grain = true;
+        }
+        let before = history(&s);
+        begin(&s);
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(st.stroke.is_none() && !scene.stroking && scene.material_paint.is_none());
+            assert!(!st.canvas.as_ref().unwrap().has_stroke());
+        }
+        finish(&s);
+        assert_eq!(history(&s), before, "refused B grain accepts no stroke, undo or material step");
+        assert_eq!(pixels(&s), initial);
+        assert_eq!(read_grain(&retained), a, "the actual reused grain texture still contains A");
+
+        s.shared.lock().scene.as_mut().unwrap().refuse_projected_grain = false;
+        begin(&s);
+        assert!(s.shared.lock().scene.as_ref().unwrap().stroking);
+        assert_eq!(read_grain(&retained), expected_b, "same retained native view now holds exact proved B");
+        finish(&s);
+        assert_eq!(pixels(&s), expected, "no A-pattern contamination in any actual channel");
+        let ended = history(&s);
+        for k in 0..3 {
+            assert_eq!((ended.0[k].0, ended.0[k].3), (before.0[k].0 + 1, before.0[k].3 + 1));
+        }
+        assert_eq!((ended.1, ended.2), (before.1.wrapping_add(1), before.2.saturating_add(1)));
+        assert!(s.undo().is_some());
+        assert_eq!(pixels(&s), initial);
+        assert!(s.redo().is_some());
+        assert_eq!(pixels(&s), expected);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]

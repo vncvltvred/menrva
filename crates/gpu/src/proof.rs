@@ -88,6 +88,19 @@ impl Gpu {
         if marked <= self.device.limits().max_buffer_size { marked } else { size }
     }
 
+    /// Submits an already encoded producer and proves that its own
+    /// commands ran before allowing a caller to adopt their output.
+    /// Reads only its eight-byte marker, not the produced texture.
+    /// A later successful submission by itself cannot prove this one.
+    pub fn submit_proved(&self, mut encoder: wgpu::CommandEncoder) -> Result<(), crate::GpuError> {
+        let buffer = self.readback_buffer(0);
+        let mark = self
+            .mark(&mut encoder, &buffer, 0)
+            .ok_or_else(|| crate::GpuError::Readback("no room for the production proof".into()))?;
+        self.queue.submit([encoder.finish()]);
+        crate::canvas::Readback::started(self, buffer, 0, 0, 1, Some(mark)).pixels().map(|_| ())
+    }
+
     /// Whether the GPU does the work it is sent, found by sending it some and waiting for it: to be
     /// asked before work whose loss would lose someone's (a save lays what strokes have left).
     pub fn takes_work(&self) -> Result<(), crate::GpuError> {
