@@ -22219,6 +22219,81 @@ fn a_blend_mode_inside_a_group_blends_with_what_is_below_the_group() {
 }
 
 #[test]
+fn actual_picked_merge_reads_unselected_clipping_base_mask_without_changing_either_source() {
+    use crate::history_size_tests::{gpu, new_canvas};
+    use crate::selection::SelectionJoin;
+    use menrva_engine::document::LayerId;
+    let gpu = gpu().expect("native external clip mask merge requires GPU"); // i18n: literal
+    for case in 0..3 {
+        let s = new_canvas(&gpu, 32, 32);
+        let receiver = s.shared.lock().doc.current();
+        s.set_color(1., 0., 0.);
+        assert!(s.fill_layer(receiver.0));
+        let base = LayerId(s.add_layer());
+        s.set_color(0., 0., 1.);
+        assert!(s.fill_layer(base.0));
+        let mask = LayerId(s.add_mask(base.0).unwrap());
+        s.select_shape(false, 0., 0., 16., 32., SelectionJoin::Add);
+        s.set_color(0., 0., 0.);
+        assert!(s.fill_layer(mask.0));
+        s.select_none();
+        if case == 1 {
+            assert!(s.set_layer_visible(mask.0, false));
+        }
+        if case == 2 {
+            assert!(s.set_layer_visible(base.0, false));
+        }
+        assert!(s.select_layer(base.0));
+        let upper = LayerId(s.add_layer());
+        s.set_color(0., 0., 1.);
+        assert!(s.fill_layer(upper.0));
+        assert!(s.set_layer_clipped(upper.0, true));
+        assert!(s.pick_layer(receiver.0));
+        let snap = || {
+            let mut st = s.shared.lock();
+            st.flush();
+            let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            (
+                st.doc.clone(),
+                c.history_at().0,
+                c.read_layer(g, receiver).unwrap(),
+                c.read_layer(g, base).unwrap(),
+                c.read_layer(g, mask).unwrap(),
+                c.read_composite(g).unwrap(),
+            )
+        };
+        let before = snap();
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let expected = match case {
+            0 => [red, blue],
+            1 => [blue, blue],
+            _ => [red, red],
+        };
+        assert_eq!([pixel(&s, 8, 16), pixel(&s, 24, 16)], expected);
+        assert!(s.merge_picked());
+        let merged = snap();
+        let px = |x: usize| 4 * (16 * 32 + x);
+        assert_eq!(&merged.2[px(8)..px(8) + 4], expected[0]);
+        assert_eq!(&merged.2[px(24)..px(24) + 4], expected[1]);
+        assert_eq!(merged.2, before.5, "the raw receiver contains only admitted clipping coverage");
+        assert_eq!((&merged.3, &merged.4, &merged.5), (&before.3, &before.4, &before.5));
+        assert_eq!(merged.0.mask_of(base), Some(mask));
+        assert!(merged.0.layer(upper).is_none());
+        assert_eq!(merged.1, before.1 + 1);
+        assert!(s.undo().is_some());
+        let restored = snap();
+        assert_eq!(restored.0, before.0);
+        assert_eq!((&restored.2, &restored.3, &restored.4, &restored.5), (&before.2, &before.3, &before.4, &before.5));
+        assert!(s.redo().is_some());
+        let redone = snap();
+        assert_eq!(redone.0, merged.0);
+        assert_eq!((&redone.2, &redone.3, &redone.4, &redone.5), (&merged.2, &merged.3, &merged.4, &merged.5));
+        assert_eq!(gpu.errors(), 0);
+    }
+}
+
+#[test]
 fn actual_hidden_masks_consumed_by_merge_down_and_picked_keep_visible_pixels_and_undo() {
     use crate::history_size_tests::{gpu, new_canvas};
     use crate::selection::SelectionJoin;

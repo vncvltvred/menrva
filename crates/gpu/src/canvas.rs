@@ -10576,12 +10576,16 @@ impl Canvas {
                 }
                 Op::MergeDown { upper, lower, before, masks, .. } => {
                     read.extend(contents(before, *upper));
+                    read.extend(merge_external_clip_reads(before, *upper, *lower));
                     read.extend(masks.iter().map(|(_, m)| *m));
                     written.extend(masks.iter().map(|(l, _)| *l));
                     written.push(*lower);
                 }
                 Op::MergeMany { uppers, lower, before, masks, .. } => {
                     read.extend(uppers.iter().flat_map(|u| contents(before, *u)));
+                    // An unconsumed clipping base and its visible mask
+                    // are read-only dependencies, also when parked.
+                    read.extend(uppers.iter().flat_map(|&u| merge_external_clip_reads(before, u, *lower)));
                     read.extend(masks.iter().map(|(_, m)| *m));
                     written.extend(masks.iter().map(|(l, _)| *l));
                     written.push(*lower);
@@ -14984,26 +14988,39 @@ impl Canvas {
         lower: LayerId,
     ) -> Option<()> {
         let settings = doc.layer(upper)?;
-        let base = doc.clip_base(upper);
-        let clipped = match base {
-            None => CLIP_NONE,
-            Some(b) if b == lower => CLIP_ATOP,
-            Some(b) if doc.clip_base(lower) == Some(b) => CLIP_NONE,
-            Some(_) => CLIP_BY_BASE,
-        };
+        let (clipped, external) = merge_clip_role(doc, upper, lower);
         // a filter layer: its filter run over the layer below alone, and that into it
         if settings.filter.is_some() {
             return self.filter_into(gpu, encoder, uniforms, doc, settings, lower, clipped);
         }
-        let clip = base.filter(|_| clipped == CLIP_BY_BASE).and_then(|id| self.layers.get(&id));
+        let (clip, clip_mask) = if let Some(id) = external {
+            let clip = &self.layers.get(&id)?.view;
+            let clip_mask = match visible_external_clip_mask(doc, Some(id)) {
+                Some(mask) => Some(&self.layers.get(&mask)?.view),
+                None => None,
+            };
+            (Some(clip), clip_mask)
+        } else {
+            (None, None)
+        };
+        let clip_visible = external.is_none_or(|id| doc.layer(id).is_some_and(|l| l.visible));
         let up = self.layers.get(&upper)?;
         let uniform = LayerUniform {
-            opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
+            opacity: if settings.visible && clip_visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
             blend: settings.blend.id(),
             clipped,
+            clip_masked: if clip_mask.is_some() { 1.0 } else { 0.0 },
             ..Default::default()
         };
-        self.blend_down(gpu, encoder, uniforms, &up.view, clip.map(|c| &c.view), uniform, lower)
+        self.blend_down(
+            gpu,
+            encoder,
+            uniforms,
+            &up.view,
+            clip.map(|v| (v, clip_mask.unwrap_or(&self.stroke_view))),
+            uniform,
+            lower,
+        )
     }
 
     /// The clipping group of `base` of `doc` and the layers clipped to it (`clipped`, their masks
@@ -15109,13 +15126,14 @@ impl Canvas {
         encoder: &mut wgpu::CommandEncoder,
         uniforms: &mut UniformData,
         upper: &wgpu::TextureView,
-        clip: Option<&wgpu::TextureView>,
+        clip: Option<(&wgpu::TextureView, &wgpu::TextureView)>,
         uniform: LayerUniform,
         lower: LayerId,
     ) -> Option<()> {
         let low = self.layers.get(&lower)?;
         let offset = uniforms.push(&uniform);
-        let bind = self.quad(gpu, [upper, &self.stroke_view, clip.unwrap_or(&self.stroke_view), &low.view]);
+        let (clip, clip_mask) = clip.unwrap_or((&self.stroke_view, &self.stroke_view));
+        let bind = self.quad_masked(gpu, [upper, &self.stroke_view, clip, &low.view], &self.stroke_view, clip_mask);
         let (scratch, scratch_view) = self.scratch.get(gpu);
         let mut pass = render_pass(encoder, "merge", scratch_view, wgpu::LoadOp::Load);
         pass.set_pipeline(&self.pipelines.blend);
@@ -22665,6 +22683,26 @@ fn paper_texture(clears: &ClearedTogether<'_>) -> wgpu::Texture {
     })
 }
 
+/// The destructive blend role and actual base it still reads outside the
+/// destination. Shared by queue read admission and the blend's bindings.
+fn merge_clip_role(doc: &Document, upper: LayerId, lower: LayerId) -> (u32, Option<LayerId>) {
+    match doc.clip_base(upper) {
+        None => (CLIP_NONE, None),
+        Some(base) if base == lower => (CLIP_ATOP, None),
+        Some(base) if doc.clip_base(lower) == Some(base) => (CLIP_NONE, None),
+        Some(base) => (CLIP_BY_BASE, Some(base)),
+    }
+}
+
+fn visible_external_clip_mask(doc: &Document, base: Option<LayerId>) -> Option<LayerId> {
+    base.and_then(|id| doc.mask_of(id)).filter(|mask| doc.layer(*mask).is_some_and(|l| l.visible))
+}
+
+fn merge_external_clip_reads(doc: &Document, upper: LayerId, lower: LayerId) -> impl Iterator<Item = LayerId> {
+    let (_, base) = merge_clip_role(doc, upper, lower);
+    base.into_iter().chain(visible_external_clip_mask(doc, base))
+}
+
 /// The layer `first` is clipped to, and that layer's mask: what compositing it reads.
 fn clip_base_and_mask(doc: &Document, first: LayerId) -> impl Iterator<Item = LayerId> {
     let base = doc.clip_base(first);
@@ -23768,6 +23806,38 @@ fn start_reading_part_in(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn external_clip_base_and_visible_mask_are_queued_read_dependencies_not_writes() {
+        use super::Canvas;
+        use crate::Gpu;
+        use menrva_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else { return };
+        for hidden in [false, true] {
+            for many in [false, true] {
+                let mut doc = Document::new(16, 16);
+                let receiver = doc.current();
+                let base = doc.add_layer();
+                let mask = doc.add_mask(base).unwrap();
+                assert!(doc.set_visible(mask, !hidden));
+                assert!(doc.set_current(base));
+                let upper = doc.add_layer();
+                assert!(doc.set_clipped(upper, true));
+                let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+                if many {
+                    canvas.merge_layers(vec![upper], receiver, doc, None);
+                } else {
+                    canvas.merge_down(upper, receiver, doc, None);
+                }
+                let (read, written) = canvas.ops_layers(true);
+                assert!(read.contains(&upper) && read.contains(&base));
+                assert_eq!(read.contains(&mask), !hidden);
+                assert!(written.contains(&receiver));
+                assert!(!written.contains(&base) && !written.contains(&mask));
+            }
+        }
+        assert_eq!(gpu.errors(), 0);
+    }
+
     #[test]
     fn rendered_readback_strip_admission_keeps_proof_inside_device_limit() {
         use super::{READ_STRIP_BYTES, padded_row, rendered_strip_rows, strip_rows};

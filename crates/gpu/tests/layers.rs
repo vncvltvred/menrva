@@ -527,6 +527,98 @@ fn a_multiply_layer_clipped_to_a_soft_base_multiplies_the_base_alone() {
 }
 
 #[test]
+fn external_clip_base_visible_mask_gates_raw_merge_receiver_and_read_only_parked_sources() {
+    let Some((gpu, _, _)) = setup() else { return };
+    let count = (W * W) as usize;
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let mask_bytes: Vec<u8> = (0..W * W).flat_map(|i| if i % W < W / 2 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    for parked in [false, true] {
+        for case in 0..3 {
+            let mut doc = Document::new(W, W);
+            let receiver = doc.current();
+            let base = doc.add_layer();
+            let mask = doc.add_mask(base).unwrap();
+            assert!(doc.set_visible(mask, case != 1));
+            assert!(doc.set_visible(base, case != 2));
+            assert!(doc.set_current(base));
+            let upper = doc.add_layer();
+            assert!(doc.set_clipped(upper, true));
+            // Far later live item makes this external base and its mask
+            // genuinely resident-budget candidates, not mock placeholders.
+            let parking_rows: Vec<LayerId> = if parked {
+                (0..10)
+                    .map(|i| {
+                        let id = doc.add_layer();
+                        if i < 9 {
+                            assert!(doc.set_visible(id, false));
+                        }
+                        id
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+            canvas.put_layer(receiver, red.repeat(count));
+            canvas.put_layer(base, blue.repeat(count));
+            canvas.put_layer(mask, mask_bytes.clone());
+            canvas.put_layer(upper, blue.repeat(count));
+            for (i, id) in parking_rows.into_iter().enumerate() {
+                canvas.put_layer(id, if i == 9 { vec![0; 4 * count] } else { [12, 45, 78, 255].repeat(count) });
+            }
+            if parked {
+                canvas.set_resident_budget(u64::from(W * W * 4));
+            }
+            let render = |doc: &mut Document, canvas: &mut Canvas| {
+                for _ in 0..128 {
+                    canvas.render(&gpu, doc, None);
+                    if !canvas.wants_frame() {
+                        break;
+                    }
+                }
+                assert!(!canvas.wants_frame());
+            };
+            render(&mut doc, &mut canvas);
+            if parked {
+                assert!(!canvas.layer_on_gpu(base), "actual external base must be parked");
+                assert!(!canvas.layer_on_gpu(mask), "actual external mask must be parked");
+            }
+            let before = doc.clone();
+            let image = canvas.read_composite(&gpu).unwrap();
+            let wanted: Vec<u8> =
+                (0..W * W).flat_map(|i| if case == 2 || (case == 0 && i % W < W / 2) { red } else { blue }).collect();
+            assert_eq!(image, wanted);
+            canvas.merge_layers(vec![upper], receiver, before.clone(), None);
+            assert!(doc.finish_merge_chosen(receiver, &[upper]));
+            render(&mut doc, &mut canvas);
+            assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), wanted);
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), wanted);
+            assert_eq!(canvas.read_layer(&gpu, base).unwrap(), blue.repeat(count));
+            assert_eq!(canvas.read_layer(&gpu, mask).unwrap(), mask_bytes);
+            assert_eq!(doc.mask_of(base), Some(mask));
+            assert!(doc.layer(upper).is_none());
+
+            canvas.undo();
+            render(&mut doc, &mut canvas);
+            assert_eq!(doc, before);
+            assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), red.repeat(count));
+            assert_eq!(canvas.read_layer(&gpu, upper).unwrap(), blue.repeat(count));
+            assert_eq!(canvas.read_layer(&gpu, base).unwrap(), blue.repeat(count));
+            assert_eq!(canvas.read_layer(&gpu, mask).unwrap(), mask_bytes);
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+            canvas.redo();
+            render(&mut doc, &mut canvas);
+            assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), wanted);
+            assert_eq!(canvas.read_layer(&gpu, base).unwrap(), blue.repeat(count));
+            assert_eq!(canvas.read_layer(&gpu, mask).unwrap(), mask_bytes);
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), wanted);
+            assert_eq!(gpu.errors(), 0);
+        }
+    }
+}
+
+#[test]
 fn merging_layers_clipped_to_a_soft_base_keeps_the_picture() {
     let Some((gpu, mut doc, mut canvas)) = setup() else { return };
     doc.background = TEAL;
