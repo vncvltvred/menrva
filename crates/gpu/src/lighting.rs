@@ -25,6 +25,40 @@ const TABLE_SAMPLES: u32 = 256;
 /// Panoramas are prefiltered from at most this wide.
 const PANORAMA_WIDTH: u32 = 1024;
 
+/// The fixed split-sum integration is only a function of N·V, roughness
+/// and the constants above, not the panorama or a GPU. Keep the exact
+/// former half-word conversion once per process (16 KiB); every device
+/// still owns and uploads its own texture. No GPU resource is shared here.
+fn brdf_half_words_in(cache: &std::sync::OnceLock<Box<[u16]>>) -> &[u16] {
+    cache.get_or_init(|| {
+        let words: Vec<u16> =
+            brdf_table(TABLE_SIDE, TABLE_SAMPLES).iter().flat_map(|v| [to_half(v[0]), to_half(v[1])]).collect();
+        words.into_boxed_slice()
+    })
+}
+
+fn brdf_half_table() -> &'static [u16] {
+    static WORDS: std::sync::OnceLock<Box<[u16]>> = std::sync::OnceLock::new();
+    brdf_half_words_in(&WORDS)
+}
+
+fn brdf_texture(gpu: &Gpu, words: &[u16]) -> wgpu::Texture {
+    let side = TABLE_SIDE as u32;
+    gpu.texture_with_data(
+        &wgpu::TextureDescriptor {
+            label: Some("brdf table"),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        bytemuck::cast_slice(words),
+    )
+}
+
 /// An environment ready to light with.
 pub struct Lighting {
     pub(crate) cube_view: wgpu::TextureView,
@@ -238,22 +272,7 @@ impl Lighting {
         });
 
         // the split-sum table: scale and bias by n.v across and roughness down
-        let table_data: Vec<u16> =
-            brdf_table(TABLE_SIDE, TABLE_SAMPLES).iter().flat_map(|v| [to_half(v[0]), to_half(v[1])]).collect();
-        let side = TABLE_SIDE as u32;
-        let table = gpu.texture_with_data(
-            &wgpu::TextureDescriptor {
-                label: Some("brdf table"),
-                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            bytemuck::cast_slice(&table_data),
-        );
+        let table = brdf_texture(gpu, brdf_half_table());
         let table_view = table.create_view(&wgpu::TextureViewDescriptor::default());
         Lighting { cube_view, _cube: cube, table_view, _table: table, sh }
     }
@@ -262,6 +281,116 @@ impl Lighting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_brdf_half_table_matches_every_former_word_and_reuses_immutable_owner() {
+        // Former exact CPU producer, deliberately not using the cached helper.
+        let former: Vec<u16> =
+            brdf_table(TABLE_SIDE, TABLE_SAMPLES).iter().flat_map(|v| [to_half(v[0]), to_half(v[1])]).collect();
+        assert_eq!(former.len(), TABLE_SIDE * TABLE_SIDE * 2);
+        let shared = brdf_half_table();
+        assert_eq!(shared, former.as_slice());
+        assert!(std::ptr::eq(shared, brdf_half_table()));
+        assert_eq!(std::mem::size_of_val(shared), 16 * 1024);
+
+        // Cold independent slot, with the actual producer and OnceLock
+        // admission used by production. Multiple concurrent first callers
+        // receive one immutable allocation, not separate computed tables.
+        let cold = std::sync::OnceLock::new();
+        let first = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..8 {
+                let slot = &cold;
+                workers.push(scope.spawn(move || {
+                    let bytes = brdf_half_words_in(slot);
+                    assert_eq!(bytes.len(), TABLE_SIDE * TABLE_SIDE * 2);
+                    bytes.as_ptr() as usize
+                }));
+            }
+            let ids: Vec<_> = workers.into_iter().map(|task| task.join().unwrap()).collect();
+            assert!(ids.iter().all(|id| *id == ids[0]));
+            ids[0]
+        });
+        assert_eq!(brdf_half_words_in(&cold).as_ptr() as usize, first);
+        assert_eq!(brdf_half_words_in(&cold), former.as_slice());
+    }
+
+    #[test]
+    fn cached_split_sum_table_preserves_actual_model_prefilter_lighting_pixels() {
+        use crate::{MeshView, Orbit};
+        let former: Vec<u16> =
+            brdf_table(TABLE_SIDE, TABLE_SAMPLES).iter().flat_map(|v| [to_half(v[0]), to_half(v[1])]).collect();
+        assert_eq!(brdf_half_table(), former.as_slice());
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE CACHED BRDF GPU (all exact half words checked)");
+        };
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n",
+            None,
+        )
+        .unwrap();
+        // The actual production model constructor makes its default
+        // environment and requests the fixed lookup as usual.
+        let mut view = MeshView::with_samples(&gpu, &mesh, 32, wgpu::TextureFormat::Rgba8Unorm, 1);
+        view.set_base(&gpu, 0, [0.8, 0.55, 0.25]);
+        view.lights.clear();
+        view.show_environment(&gpu, false);
+        // Real, nonuniform panorama. Its SH coefficients and prefiltered
+        // radiance cube are not cached or changed by the lookup optimization.
+        let panorama = Equirect {
+            width: 8,
+            height: 4,
+            pixels: (0..32)
+                .map(|i| {
+                    let x = (i % 8) as f32;
+                    let y = (i / 8) as f32;
+                    [0.2 + x * 0.15, 0.3 + y * 0.3, 0.47 + (x + y) * 0.07]
+                })
+                .collect(),
+        };
+        let actual = Lighting::new(&gpu, &panorama);
+        let old_table = brdf_texture(&gpu, &former);
+        let old_view = old_table.create_view(&wgpu::TextureViewDescriptor::default());
+        let zeros = vec![0u16; former.len()];
+        let zero_table = brdf_texture(&gpu, &zeros);
+        let zero_view = zero_table.create_view(&wgpu::TextureViewDescriptor::default());
+        // The exact same real prefiltered cube/SH, camera, sampler and
+        // renderer; exclusively choose the actual cached half-word upload,
+        // or a fresh texture uploaded from the former CPU formula.
+        let with_table = |table: &wgpu::Texture, table_view: &wgpu::TextureView| Lighting {
+            cube_view: actual.cube_view.clone(),
+            _cube: actual._cube.clone(),
+            table_view: table_view.clone(),
+            _table: table.clone(),
+            sh: actual.sh,
+        };
+        let clear = [0.12, 0.18, 0.22, 0.0];
+        for roughness in [0.045, 0.15, 0.35, 0.68, 1.0] {
+            for metallic in [0.0, 0.65, 1.0] {
+                view.set_material(&gpu, 0, roughness, metallic);
+                for (yaw, pitch, w, h) in [(0.0, 0.0, 81, 65), (0.63, 0.29, 97, 71)] {
+                    view.orbit = view.upright_orbit(yaw, pitch, 6.0);
+                    view.set_lighting(&gpu, with_table(&old_table, &old_view));
+                    let former = view.picture(&gpu, w, h, clear).unwrap();
+                    view.set_lighting(&gpu, with_table(&actual._table, &actual.table_view));
+                    let cached = view.picture(&gpu, w, h, clear).unwrap();
+                    assert_eq!(former, cached, "full actual RGBA {roughness}/{metallic}/{yaw}");
+                    assert!(cached.chunks_exact(4).any(|p| p[3] == 255), "real shaded geometry");
+                }
+            }
+        }
+        // A deliberately empty lookup, same actual cube/SH, must visibly
+        // alter a metal surface lit by the environment. Not a vacuous
+        // comparison of a backdrop or a branch that never reads the table.
+        view.orbit = Orbit { target: [0.0; 3], rotation: Orbit::rotation_of(0.0, 0.0), distance: 6.0, fov: 0.9 };
+        view.set_material(&gpu, 0, 0.35, 1.0);
+        view.set_lighting(&gpu, with_table(&actual._table, &actual.table_view));
+        let lit = view.picture(&gpu, 81, 65, clear).unwrap();
+        view.set_lighting(&gpu, with_table(&zero_table, &zero_view));
+        let missing = view.picture(&gpu, 81, 65, clear).unwrap();
+        assert_ne!(lit, missing, "native specular environment lookup actually contributes");
+        assert_eq!(gpu.errors(), 0);
+    }
 
     /// Independent angular GGX PDF (Walter et al. eq. 33) and the existing
     /// filtered-importance-sampling footprint, against a diagnostic panorama
