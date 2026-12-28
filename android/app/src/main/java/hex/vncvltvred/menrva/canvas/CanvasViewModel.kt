@@ -23,6 +23,8 @@ import androidx.lifecycle.viewModelScope
 import hex.vncvltvred.menrva.gallery.Artwork
 import hex.vncvltvred.menrva.gallery.ArtworkStore
 import hex.vncvltvred.menrva.gallery.CanvasPreset
+import hex.vncvltvred.menrva.gallery.GallerySelectionListing
+import hex.vncvltvred.menrva.gallery.GallerySelectionRequest
 import hex.vncvltvred.menrva.core.BackgroundInfo
 import hex.vncvltvred.menrva.core.BlendModeInfo
 import hex.vncvltvred.menrva.ui.GradientPreset
@@ -303,8 +305,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** What the gallery shows: artworks and stacks (in the stack open, only its artworks). */
-    var galleryEntries by mutableStateOf<List<hex.vncvltvred.menrva.gallery.GalleryEntry>>(emptyList())
+    internal var gallerySelectionListing by mutableStateOf(GallerySelectionListing(emptyList()))
         private set
+    val galleryEntries: List<hex.vncvltvred.menrva.gallery.GalleryEntry> get() = gallerySelectionListing.entries
 
     /** The stack open in the gallery, if any. */
     var openStack by mutableStateOf<hex.vncvltvred.menrva.gallery.Stack?>(null)
@@ -336,6 +339,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val artwork: Artwork,
         val then: (() -> Unit)?,
         val end: hex.vncvltvred.menrva.core.RunEnd = hex.vncvltvred.menrva.core.RunEnd.UNKNOWN,
+        val selectionValid: (() -> Boolean)? = null,
     )
 
     /** The artwork picked whose opening ended the app last time, while the gallery asks whether to open it anyway. */
@@ -2977,7 +2981,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun publishGalleryEntries(entries: List<hex.vncvltvred.menrva.gallery.GalleryEntry>) {
-        galleryEntries = entries
+        // A newly admitted list is a new selection owner, even if all of its values compare
+        // equal to the previous list (a replaced folder can look exactly the same).
+        gallerySelectionListing = GallerySelectionListing(entries)
         artworks = entries.filterIsInstance<Artwork>()
     }
 
@@ -3037,10 +3043,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * Select's picked [entries] (artworks and stacks) put together in one stack where the first
      * was: the first stack picked takes in the rest; with none picked, a new stack.
      */
-    fun stackPicked(entries: List<hex.vncvltvred.menrva.gallery.GalleryEntry>) {
-        if (entries.size < 2 || openStack != null) return
+    private fun stillGallerySelection(request: GallerySelectionRequest): Boolean =
+        screen == Screen.GALLERY && session == null && request.matches(gallerySelectionListing)
+
+    internal fun acceptsGallerySelection(request: GallerySelectionRequest): Boolean = !opening && stillGallerySelection(request)
+
+    internal fun gallerySelectionChanged() {
+        message = tr("The selected artworks changed. Select them again.")
+    }
+
+    internal fun stackPicked(request: GallerySelectionRequest) {
+        if (request.entries.size < 2 || openStack != null || !acceptsGallerySelection(request)) {
+            gallerySelectionChanged()
+            return
+        }
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { store.stackPicked(entries) }
+            if (!acceptsGallerySelection(request)) { gallerySelectionChanged(); return@launch }
+            withContext(Dispatchers.IO) { store.stackPicked(request.entries) }
             refreshGallery()
         }
     }
@@ -3084,10 +3103,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Each of [entries] duplicated right after itself (a stack with a copy of each of its artworks), one after another. */
-    fun duplicateEntries(entries: List<hex.vncvltvred.menrva.gallery.GalleryEntry>) {
+    internal fun duplicateEntries(request: GallerySelectionRequest) {
+        if (!acceptsGallerySelection(request)) { gallerySelectionChanged(); return }
         viewModelScope.launch {
+            if (!acceptsGallerySelection(request)) { gallerySelectionChanged(); return@launch }
             withContext(Dispatchers.IO) {
-                for (e in entries) {
+                for (e in request.entries) {
                     when (e) {
                         is Artwork -> store.duplicate(e)
                         is hex.vncvltvred.menrva.gallery.Stack -> store.duplicateStack(e)
@@ -3099,8 +3120,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** [entries] deleted, a stack with every artwork in it (Delete asks first); any that couldn't be stay, told of once. */
-    fun deleteEntries(entries: List<hex.vncvltvred.menrva.gallery.GalleryEntry>) {
+    internal fun deleteSelected(request: GallerySelectionRequest) = deleteEntries(request.entries, request)
+
+    private fun deleteEntries(entries: List<hex.vncvltvred.menrva.gallery.GalleryEntry>, selected: GallerySelectionRequest? = null) {
+        if (selected != null && !acceptsGallerySelection(selected)) { gallerySelectionChanged(); return }
         viewModelScope.launch {
+            if (selected != null && !acceptsGallerySelection(selected)) { gallerySelectionChanged(); return@launch }
             withContext(Dispatchers.IO) { store.delete(entries) }?.let { message = it }
             refreshGallery()
         }
@@ -4480,18 +4505,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * app last time (stopped for memory, or crashed) is asked about first ([openingEndedApp]) unless
      * opened [anyway], so it can't take the app down each time it is picked.
      */
-    fun openArtwork(a: Artwork, anyway: Boolean = false, then: (() -> Unit)? = null) {
+    fun openArtwork(a: Artwork, anyway: Boolean = false, selectionValid: (() -> Boolean)? = null, then: (() -> Unit)? = null) {
         // one artwork open at a time: a second session on it would leave the screen on the first
         if (opening || session != null || earlierCopyBusy) return
+        if (selectionValid?.invoke() == false) { gallerySelectionChanged(); return }
         opening = true
         val cell = thumbAt[a.dir.name]
         viewModelScope.launch {
             if (!anyway && withContext(Dispatchers.IO) { hex.vncvltvred.menrva.core.openingEndedApp(a.dir.path) }) {
                 val end = withContext(Dispatchers.IO) { howOpeningEnded(a.dir) }
                 opening = false
-                openingEndedApp = OpeningEndedApp(a, then, end)
+                if (selectionValid?.invoke() == false) { gallerySelectionChanged(); return@launch }
+                openingEndedApp = OpeningEndedApp(a, then, end, selectionValid)
                 return@launch
             }
+            if (selectionValid?.invoke() == false) { opening = false; gallerySelectionChanged(); return@launch }
             val s = withContext(Dispatchers.IO) {
                 runCatching {
                     CanvasSession.open(a.dir.path).let {
@@ -4562,6 +4590,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * pie filling as each artwork is written; its Cancel stops the one being written. Null if
      * cancelled or none could be written (that is told); some left out are told too.
      */
+    internal suspend fun shareSelectedFromGallery(request: GallerySelectionRequest, format: String, pdfQuality: Int = 100, group: String = GROUP_NAME): Pair<List<File>, String>? {
+        if (!acceptsGallerySelection(request)) { gallerySelectionChanged(); return null }
+        return shareFromGallery(request.artworks, format, pdfQuality, group)
+    }
+
     suspend fun shareFromGallery(list: List<Artwork>, format: String, pdfQuality: Int = 100, group: String = GROUP_NAME): Pair<List<File>, String>? {
         galleryShared = 0
         val missed = java.util.Collections.synchronizedList(mutableListOf<String>())
@@ -4710,8 +4743,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * Opens artwork [a] to set up its animated export as [kind], going back to the gallery after;
      * the export shows once the canvas is made, as its frames and file are read from it.
      */
-    fun openForAnimatedExport(a: Artwork, kind: Animated) {
-        openArtwork(a) {
+    internal fun openSelectedForAnimatedExport(request: GallerySelectionRequest, kind: Animated) {
+        if (!acceptsGallerySelection(request)) { gallerySelectionChanged(); return }
+        request.artworks.firstOrNull()?.let { openForAnimatedExport(it, kind) { stillGallerySelection(request) } }
+    }
+
+    fun openForAnimatedExport(a: Artwork, kind: Animated, selectionValid: (() -> Boolean)? = null) {
+        openArtwork(a, selectionValid = selectionValid) {
             exportingFromGallery = true
             val s = session ?: return@openArtwork
             viewModelScope.launch {

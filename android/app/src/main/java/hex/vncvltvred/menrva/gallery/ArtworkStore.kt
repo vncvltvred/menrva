@@ -134,13 +134,16 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
      */
     fun stackPicked(entries: List<GalleryEntry>): File = File(core.stackPicked(entries.map { it.dir.path }))
 
-    /** Of the [entries] shown (in a stack's if [inStack]), those whose folders are named in [picked], as Select's actions take them. */
-    fun pick(entries: List<GalleryEntry>, picked: Collection<String>, inStack: Boolean): Pick {
-        val chosen = entries.filter { it.dir.name in picked }
-        val p = hex.vncvltvred.menrva.core.galleryPick(entries.map(::core), chosen.map { it.dir.path }, inStack)
+    /** Materialize the native labels/rules for the exact reviewed rows, never a new path match. */
+    internal fun pick(request: GallerySelectionRequest, listing: GallerySelectionListing, inStack: Boolean): Pick? {
+        if (!request.matches(listing)) return null
+        val chosen = request.entries
+        val dirs = chosen.map { it.dir.path }
+        val p = hex.vncvltvred.menrva.core.galleryPick(listing.entries.map(::core), dirs, inStack)
+        if (p.dirs != dirs) return null
         return Pick(
-            entries = p.dirs.mapNotNull { d -> chosen.firstOrNull { it.dir.path == d } },
-            artworks = p.artworks.map(::artwork),
+            entries = chosen,
+            artworks = request.artworks,
             canStack = p.canStack,
             deleteTitle = p.deleteTitle,
             deleteMessage = p.deleteMessage,

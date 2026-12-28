@@ -7,7 +7,6 @@ import hex.vncvltvred.menrva.tr
 import androidx.compose.animation.togetherWith
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -98,6 +97,9 @@ import hex.vncvltvred.menrva.canvas.Screen
 import hex.vncvltvred.menrva.gallery.Artwork
 import hex.vncvltvred.menrva.gallery.GalleryEntry
 import hex.vncvltvred.menrva.gallery.CanvasPreset
+import hex.vncvltvred.menrva.gallery.GallerySelectionListing
+import hex.vncvltvred.menrva.gallery.GallerySelectionOwner
+import hex.vncvltvred.menrva.gallery.GallerySelectionRequest
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -167,9 +169,11 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
     var dropOnto by remember { mutableStateOf<String?>(null) }
     val dropPlaces = remember { DropPlaces() }
     var backLit by remember { mutableStateOf(false) }
-    // Select: the artworks and stacks picked, by folder
+    // Select: the exact artworks and stacks in the accepted Gallery listing.
     var selecting by remember { mutableStateOf(false) }
-    val selected = remember { mutableStateListOf<String>() }
+    val selection = remember { GallerySelectionOwner() }
+    val listing = vm.gallerySelectionListing
+    val selectedVisit = selection.visit
     // Share's formats, open for these artworks
     var sharing by remember { mutableStateOf<GalleryShare?>(null) }
     // artworks waiting for their PDF's quality (several go into one, named as the share says)
@@ -177,23 +181,82 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
     // a stack swiped to, asked about deleting
     var deletingStack by remember { mutableStateOf<hex.vncvltvred.menrva.gallery.Stack?>(null) }
     // what Select's Delete is asking about
-    var deletingSelected by remember { mutableStateOf<hex.vncvltvred.menrva.gallery.Pick?>(null) }
+    var deletingSelected by remember { mutableStateOf<GallerySelectedPick?>(null) }
     var previewing by remember { mutableStateOf<List<Artwork>?>(null) }
+    var previewSelection by remember { mutableStateOf<GallerySelectionRequest?>(null) }
     // which of them Preview starts on
     var previewFrom by remember { mutableIntStateOf(0) }
     // an artwork two fingers are spreading open into Preview
     var opening by remember { mutableStateOf<PinchOpening?>(null) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    // what Select's actions act on now (the shared core's rules)
-    fun picked() = vm.store.pick(vm.galleryEntries, selected, vm.openStack != null)
+    // Materialize only the explicitly picked rows of this accepted listing, in the core's order.
+    val reviewed = remember(listing, selection.revision, selecting, vm.openStack != null) {
+        if (!selecting) null else selection.capture(listing)?.let { request ->
+            vm.store.pick(request, listing, vm.openStack != null)?.let { GallerySelectedPick(request, it) }
+        }
+    }
+    fun currentSelection(request: GallerySelectionRequest) =
+        selection.accepts(request, vm.gallerySelectionListing) && vm.acceptsGallerySelection(request)
+    fun checked(pick: GallerySelectedPick?): GallerySelectedPick? {
+        if (pick == null || !currentSelection(pick.request)) {
+            vm.gallerySelectionChanged()
+            return null
+        }
+        return pick
+    }
 
     // several shared as one PDF are named after the stack open, or the one stack picked alone
     fun shareName(p: hex.vncvltvred.menrva.gallery.Pick) =
         (p.entries.singleOrNull() as? hex.vncvltvred.menrva.gallery.Stack)?.name ?: galleryShareName(vm.openStack?.name)
+    fun startSelecting() {
+        if (listing !== vm.gallerySelectionListing) return
+        selection.begin(listing)
+        selecting = true
+    }
     fun endSelecting() {
         selecting = false
-        selected.clear()
+        selection.end()
+    }
+    fun toggleSelection(shown: GallerySelectionListing, entry: GalleryEntry, visit: Any?) {
+        if (!selection.toggle(shown, entry, visit, vm.gallerySelectionListing)) vm.gallerySelectionChanged()
+    }
+    fun stackSelected(pick: GallerySelectedPick?) {
+        checked(pick)?.takeIf { it.pick.canStack }?.let {
+            vm.stackPicked(it.request)
+            endSelecting()
+        }
+    }
+    fun previewSelected(pick: GallerySelectedPick?) {
+        checked(pick)?.let {
+            previewFrom = 0
+            previewSelection = it.request
+            previewing = it.pick.artworks
+        }
+    }
+    fun shareSelected(pick: GallerySelectedPick?) {
+        checked(pick)?.let { sharing = GalleryShare(it.pick.artworks, null, shareName(it.pick), it.request) }
+    }
+    fun duplicateSelected(pick: GallerySelectedPick?) {
+        checked(pick)?.let {
+            vm.duplicateEntries(it.request)
+            endSelecting()
+        }
+    }
+    fun deleteSelected(pick: GallerySelectedPick?) {
+        checked(pick)?.let { deletingSelected = it }
+    }
+    LaunchedEffect(listing) {
+        if (vm.gallerySelectionListing !== listing) return@LaunchedEffect
+        val changed = selection.reconcile(listing)
+        if (deletingSelected?.request?.let { !it.matches(listing) } == true) deletingSelected = null
+        if (sharing?.selection?.let { !it.matches(listing) } == true) sharing = null
+        if (pdfFor?.selection?.let { !it.matches(listing) } == true) pdfFor = null
+        if (previewSelection?.let { !it.matches(listing) } == true) {
+            previewSelection = null
+            previewing = null
+        }
+        if (changed) vm.gallerySelectionChanged()
     }
     // several at once, as a model's material file and images come with it
     val importFile = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -285,27 +348,18 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
             ).padding(top = headerDrop),
         ) {
             if (selecting) {
-                val pick = picked()
+                val pick = reviewed?.pick
                 SelectHeader(
                     title = vm.openStack?.name ?: APP_BRAND,
                     fit = fit,
                     titleHeight = titleHeight,
-                    count = pick.entries.size,
-                    canStack = pick.canStack,
-                    onStack = {
-                        vm.stackPicked(picked().entries)
-                        endSelecting()
-                    },
-                    onPreview = {
-                        previewFrom = 0
-                        previewing = picked().artworks
-                    },
-                    onShare = { picked().let { p -> sharing = GalleryShare(p.artworks, null, shareName(p)) } },
-                    onDuplicate = {
-                        vm.duplicateEntries(picked().entries)
-                        endSelecting()
-                    },
-                    onDelete = { deletingSelected = picked() },
+                    count = pick?.entries?.size ?: 0,
+                    canStack = pick?.canStack == true,
+                    onStack = { stackSelected(reviewed) },
+                    onPreview = { previewSelected(reviewed) },
+                    onShare = { shareSelected(reviewed) },
+                    onDuplicate = { duplicateSelected(reviewed) },
+                    onDelete = { deleteSelected(reviewed) },
                     onMore = { moreOwner.toggle(currentMore()) },
                     onDone = ::endSelecting,
                 )
@@ -319,7 +373,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                     onBackPlaced = { dropPlaces.back = it },
                     onBack = { vm.showStack(null) },
                     onAbout = { about = true },
-                    onSelect = { selecting = true },
+                    onSelect = ::startSelecting,
                     onNew = { newCanvas = !newCanvas },
                     onImport = { importFile.launch(arrayOf("*/*")) },
                     onPhoto = { photo.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -329,7 +383,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
             // their places; back out, they fly back into it as the gallery grows back into place
             // under them, fading in
             androidx.compose.animation.AnimatedContent(
-                targetState = vm.openStack to vm.galleryEntries,
+                targetState = vm.openStack to listing,
                 contentKey = { it.first?.dir?.path },
                 transitionSpec = {
                     if (targetState.first != null && initialState.first == null) {
@@ -346,7 +400,9 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                     }
                 },
                 label = "stack",
-            ) { (stack, entries) ->
+            ) { (stack, shown) ->
+                val entries = shown.entries
+                val selectionKey = if (selecting) shown to selectedVisit else null
                 // where the stack's cell was, for its artworks to fly out of (and back into)
                 val stackFrom = remember(stack) { stack?.let { stackCellAt[it.dir.name] } }
                 val leaving = transition.targetState == androidx.compose.animation.EnterExitState.PostExit
@@ -393,10 +449,10 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                                     if (swiped == entry.dir.name) 1f else 0f, Motion.swipeActions(), label = "swipe",
                                 ).value
                                 // selecting, a tap picks it (or lets it go), as an artwork's
-                                val stackChosen = entry.dir.name in selected
+                                val stackChosen = shown === listing && selection.chosen(shown, entry)
                                 Box(Modifier.animateItem(fadeInSpec = null, fadeOutSpec = null)) {
                                     StackCell(
-                                        entry, vm.galleryVersion, chosen = if (selecting) stackChosen else null, wash = dropOnto == entry.dir.name,
+                                        entry, vm.galleryVersion, chosen = if (selecting) stackChosen else null, selectionKey = selectionKey, wash = dropOnto == entry.dir.name,
                                         modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = faint.value * (1f - SWIPED_FADE * open.coerceIn(0f, 1f)) },
                                         onPlaced = { stackCellAt[entry.dir.name] = it },
                                         onSwipe = { dx, dy -> swipeOpens(dx, dy, selecting)?.let { opens -> swiped = if (opens) entry.dir.name else null } },
@@ -425,16 +481,14 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                                             when {
                                                 swiped != null -> swiped = null
                                                 !selecting -> renamingStack = entry
-                                                stackChosen -> selected.remove(entry.dir.name)
-                                                else -> selected.add(entry.dir.name)
+                                                else -> toggleSelection(shown, entry, selectedVisit)
                                             }
                                         },
                                     ) {
                                         when {
                                             swiped != null -> swiped = null
                                             !selecting -> vm.showStack(entry)
-                                            stackChosen -> selected.remove(entry.dir.name)
-                                            else -> selected.add(entry.dir.name)
+                                            else -> toggleSelection(shown, entry, selectedVisit)
                                         }
                                     }
                                     if (open > 0f) {
@@ -457,7 +511,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                                 return@items
                             }
                             val a = entry as Artwork
-                            val chosen = a.dir.name in selected
+                            val chosen = shown === listing && selection.chosen(shown, a)
                             val view = LocalView.current
                             // swiped open, it fades back and its actions grow in over it
                             val open = androidx.compose.animation.core.animateFloatAsState(
@@ -478,7 +532,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                                     Modifier.fillMaxWidth().height(cell.pitch).onGloballyPositioned { cellAt[0] = it.positionInWindow() }.graphicsLayer {
                                         alpha = (1f - SWIPED_FADE * open.coerceIn(0f, 1f)) * faint.value *
                                             (if (opening?.artwork?.dir?.name == a.dir.name) 0f else 1f)
-                                    }.pointerInput(a, selecting, chosen) {
+                                    }.pointerInput(a, selecting, chosen, selectionKey) {
                                         // a tap opens it (or picks it), and on its name renames it; swiped left, its
                                         // actions show (right, they go); held and moved, it is dragged: within the
                                         // gallery to move it or stack it, or out to other apps; two fingers spread
@@ -544,8 +598,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                                                             swiped != null -> swiped = null
                                                             !selecting && it.position.y > (39.dp + cell.thumb + 8.dp).toPx() -> renaming = a
                                                             !selecting -> vm.openArtwork(a)
-                                                            chosen -> selected.remove(a.dir.name)
-                                                            else -> selected.add(a.dir.name)
+                                                            else -> toggleSelection(shown, a, selectedVisit)
                                                         }
                                                     }
                                                     return@awaitEachGesture
@@ -682,8 +735,8 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
             moreOwner, moreAvailable(), ::currentMore,
             Modifier.offset(x = morePlace.left, y = 60.dp + headerDrop), morePlace.arrowX,
         ) {
-            val pick = picked()
-            val any = pick.entries.isNotEmpty()
+            val pick = reviewed?.pick
+            val any = pick?.entries?.isNotEmpty() == true
             val rows = fit.more.map { action ->
                 val label = when (action) {
                     GalleryAction.SELECT -> tr("Select")
@@ -698,28 +751,19 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                 }
                 val enabled = when (action) {
                     GalleryAction.SELECT, GalleryAction.IMPORT, GalleryAction.PHOTO -> true
-                    GalleryAction.STACK -> pick.canStack
+                    GalleryAction.STACK -> pick?.canStack == true
                     else -> any
                 }
                 MoreRow(label, enabled) {
                     when (action) {
-                        GalleryAction.SELECT -> selecting = true
+                        GalleryAction.SELECT -> startSelecting()
                         GalleryAction.IMPORT -> importFile.launch(arrayOf("*/*"))
                         GalleryAction.PHOTO -> photo.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        GalleryAction.STACK -> {
-                            vm.stackPicked(picked().entries)
-                            endSelecting()
-                        }
-                        GalleryAction.PREVIEW -> {
-                            previewFrom = 0
-                            previewing = picked().artworks
-                        }
-                        GalleryAction.SHARE -> picked().let { p -> sharing = GalleryShare(p.artworks, null, shareName(p)) }
-                        GalleryAction.DUPLICATE -> {
-                            vm.duplicateEntries(picked().entries)
-                            endSelecting()
-                        }
-                        GalleryAction.DELETE -> deletingSelected = picked()
+                        GalleryAction.STACK -> stackSelected(reviewed)
+                        GalleryAction.PREVIEW -> previewSelected(reviewed)
+                        GalleryAction.SHARE -> shareSelected(reviewed)
+                        GalleryAction.DUPLICATE -> duplicateSelected(reviewed)
+                        GalleryAction.DELETE -> deleteSelected(reviewed)
                         GalleryAction.MORE -> {}
                     }
                 }
@@ -742,28 +786,44 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                 // (under Select's Share, down with the title row; beside a swiped artwork, where it is)
                 val down = if (from == null) headerDrop else 0.dp
                 ImageFormats(Modifier.offset(x = place.left, y = place.top + down).heightIn(max = formatsMost(maxHeight, place.top + down)).then(look), place.side, place.arrowAt, off) { format ->
+                    if (sharing !== share) return@ImageFormats
                     sharing = null
+                    val request = share.selection
+                    if (request != null && !currentSelection(request)) {
+                        vm.gallerySelectionChanged()
+                        return@ImageFormats
+                    }
                     swiped = null
                     val animated = CanvasViewModel.Animated.entries.firstOrNull { it.title == format }
                     if (animated != null) {
-                        share.artworks.firstOrNull()?.let { vm.openForAnimatedExport(it, animated) }
+                        if (request != null) vm.openSelectedForAnimatedExport(request, animated)
+                        else share.artworks.firstOrNull()?.let { vm.openForAnimatedExport(it, animated) }
                         if (selecting) endSelecting()
                     } else if (format == "PDF") {
                         pdfFor = share
                     } else {
                         // with the export card; a failure is told, a cancel shares nothing
                         vm.viewModelScope.launch {
-                            vm.shareFromGallery(share.artworks, format)?.let { (files, mime) -> offerToShare(vm, context, files, mime) }
+                            val made = if (request != null) vm.shareSelectedFromGallery(request, format) else vm.shareFromGallery(share.artworks, format)
+                            made?.let { (files, mime) -> offerToShare(vm, context, files, mime) }
                         }
                     }
                 }
             }
         }
-        PdfQualityAlert(pdfFor != null, onCancel = { pdfFor = null }) { quality ->
-            val share = pdfFor ?: return@PdfQualityAlert
+        val askedPdf = pdfFor
+        PdfQualityAlert(askedPdf != null, onCancel = { if (pdfFor === askedPdf) pdfFor = null }) { quality ->
+            val share = askedPdf?.takeIf { pdfFor === it } ?: return@PdfQualityAlert
             pdfFor = null
+            val request = share.selection
+            if (request != null && !currentSelection(request)) {
+                vm.gallerySelectionChanged()
+                return@PdfQualityAlert
+            }
             vm.viewModelScope.launch {
-                vm.shareFromGallery(share.artworks, "PDF", quality.jpeg, share.group)?.let { (files, mime) -> offerToShare(vm, context, files, mime) }
+                val made = if (request != null) vm.shareSelectedFromGallery(request, "PDF", quality.jpeg, share.group)
+                    else vm.shareFromGallery(share.artworks, "PDF", quality.jpeg, share.group)
+                made?.let { (files, mime) -> offerToShare(vm, context, files, mime) }
             }
         }
         opening?.let { o ->
@@ -771,12 +831,18 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                 if (opened) {
                     val all = vm.artworks
                     previewFrom = all.indexOfFirst { it.dir.name == o.artwork.dir.name }.coerceAtLeast(0)
+                    previewSelection = null
                     previewing = all
                 }
                 opening = null
             }
         }
-        previewing?.let { list -> ArtworkPreview(list, vm.galleryVersion, previewFrom, playing = vm.inFront) { previewing = null } }
+        previewing?.takeIf { previewSelection?.let(::currentSelection) != false }?.let { list ->
+            ArtworkPreview(list, vm.galleryVersion, previewFrom, playing = vm.inFront) {
+                previewSelection = null
+                previewing = null
+            }
+        }
         // a sheet sliding up over the gallery, and back down
         androidx.compose.animation.AnimatedVisibility(
             vm.customCanvasOpen,
@@ -875,15 +941,19 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
     // deleting what Select picked (a stack with its artworks), or one swiped to
     Alert(
         deletingSelected,
-        title = { p -> p.deleteTitle },
-        message = { p -> p.deleteMessage },
+        title = { p -> p.pick.deleteTitle },
+        message = { p -> p.pick.deleteMessage },
         action = tr("Delete"),
         icon = PcIcons.Trash,
         onCancel = { deletingSelected = null },
         onAction = { p ->
-            vm.deleteEntries(p.entries)
-            deletingSelected = null
-            endSelecting()
+            if (deletingSelected === p) {
+                deletingSelected = null
+                checked(p)?.let {
+                    vm.deleteSelected(it.request)
+                    endSelecting()
+                }
+            }
         },
     )
     Alert(
@@ -926,7 +996,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
         onCancel = { vm.openingEndedApp = null },
         onAction = { o ->
             vm.openingEndedApp = null
-            vm.openArtwork(o.artwork, anyway = true, then = o.then)
+            vm.openArtwork(o.artwork, anyway = true, selectionValid = o.selectionValid, then = o.then)
         },
     )
 }
@@ -1454,11 +1524,15 @@ internal fun SwipeActions(open: Float, modifier: Modifier, onShare: (androidx.co
     }
 }
 
+private class GallerySelectedPick(val request: GallerySelectionRequest, val pick: hex.vncvltvred.menrva.gallery.Pick)
+
 /**
  * Artworks to share, the swiped Share button's place (window pixels; none from Select), and what
  * several of them shared as one PDF are named.
  */
-private class GalleryShare(val artworks: List<Artwork>, val from: androidx.compose.ui.geometry.Rect?, val group: String)
+private class GalleryShare(
+    val artworks: List<Artwork>, val from: androidx.compose.ui.geometry.Rect?, val group: String, val selection: GallerySelectionRequest? = null,
+)
 
 private val FormatsWidth = 260.dp
 private val FormatsTitleHeight = 55.dp
@@ -1531,6 +1605,7 @@ private fun StackCell(
     s: hex.vncvltvred.menrva.gallery.Stack,
     version: Int,
     chosen: Boolean?,
+    selectionKey: Any?,
     wash: Boolean,
     modifier: Modifier,
     onPlaced: (androidx.compose.ui.geometry.Rect) -> Unit,
@@ -1548,7 +1623,7 @@ private fun StackCell(
         modifier.height(cell.pitch).onGloballyPositioned {
             onPlaced(it.boundsInWindow())
             cellAt[0] = it.positionInWindow()
-        }.pointerInput(s, chosen) {
+        }.pointerInput(s, chosen, selectionKey) {
             // a tap opens it (on its name, renames it); moved across, it is swiped ([onSwipe], how
             // far across and down); held and moved, it is dragged ([onDrag], with the finger's
             // place in the window)
