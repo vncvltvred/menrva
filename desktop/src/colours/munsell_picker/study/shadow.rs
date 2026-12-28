@@ -2,6 +2,8 @@
 //! palette edit. Inputs are actual selected atlas references; the preview is
 //! a hypothetical signal, not a newly admitted Munsell chip.
 use egui::{Color32, Rect, Sense, Ui, vec2};
+
+use super::notation_edit;
 use menrva_core::{
     munsell::{chips, lookup_notation, notation, shadow},
     tr,
@@ -36,12 +38,17 @@ pub(super) struct ShadowState {
     anchor_lit: u8,
     anchor_dark: u8,
     second: String,
+    second_refusal: Option<notation_edit::Refusal>,
     value: u8,
     plan: Option<Plan>,
     #[cfg(test)]
     pub(super) calculate: Option<Rect>,
     #[cfg(test)]
     pub(super) copy: Option<Rect>,
+    #[cfg(test)]
+    second_rect: Option<Rect>,
+    #[cfg(test)]
+    second_id: Option<egui::Id>,
 }
 impl Default for ShadowState {
     fn default() -> Self {
@@ -51,12 +58,17 @@ impl Default for ShadowState {
             anchor_lit: 8,
             anchor_dark: 5,
             second: String::new(),
+            second_refusal: None,
             value: 40,
             plan: None,
             #[cfg(test)]
             calculate: None,
             #[cfg(test)]
             copy: None,
+            #[cfg(test)]
+            second_rect: None,
+            #[cfg(test)]
+            second_id: None,
         }
     }
 }
@@ -137,6 +149,9 @@ fn tsv(plan: &Plan) -> String {
 }
 impl ShadowState {
     fn key(&self, first: usize) -> Result<Key, String> {
+        if let Some(reason) = self.second_refusal {
+            return Err(reason.message());
+        }
         let (ratio, origin) = match self.mode {
             RatioMode::Direct => (f64::from(self.percent) / 100., RatioOrigin::Direct(self.percent)),
             RatioMode::Anchor => {
@@ -177,13 +192,16 @@ impl ShadowState {
         {
             self.calculate = None;
             self.copy = None;
+            self.second_rect = None;
+            self.second_id = None;
         }
         let Some(source) = chips().get(first) else {
             ui.label(tr("No exact light reference."));
             return;
         };
         ui.heading(tr("Shadow & value planning"));
-        let clicked = ui.button(tr("Calculate shadow references"));
+        let clicked =
+            ui.add_enabled(self.second_refusal.is_none(), egui::Button::new(tr("Calculate shadow references")));
         #[cfg(test)]
         {
             self.calculate = Some(clicked.rect);
@@ -208,7 +226,15 @@ impl ShadowState {
             }
         }
         ui.label(tr("Optional second lit reference · exact notation"));
-        ui.add(egui::TextEdit::singleline(&mut self.second).hint_text("5R 6/8").char_limit(64));
+        let id = ui.make_persistent_id("shadow second notation"); // i18n: literal — stable widget identity.
+        let second =
+            notation_edit::edit(ui, notation_edit::Layout::Shadow, id, &mut self.second, &mut self.second_refusal);
+        #[cfg(test)]
+        {
+            self.second_rect = Some(second.rect);
+            self.second_id = Some(id);
+        }
+        second.on_hover_text(tr("Exact full notation; edit the retained text after a refused input."));
         ui.separator();
         ui.label(tr("Independent artist V/C line"));
         ui.small(tr("Approximate same-hue path toward virtual V=−1, C=0 (not an actual chip); real shadow hue can shift. Value-first table choice."));
@@ -366,5 +392,108 @@ mod tests {
         state.second = "".into();
         run(&mut state, vec![]);
         assert!(state.copy.is_none(), "changed valid inputs also require actual calculation");
+    }
+
+    #[test]
+    fn native_shadow_second_light_complete_notation_and_refusal_preserves_plan() {
+        let mut state = ShadowState::default();
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let first = lookup_notation("10B 7/12").unwrap();
+        let old_second = lookup_notation("5R 6/8").unwrap();
+        let next_second = lookup_notation("5R 5/2").unwrap();
+        state.second = "5R 6/8".into();
+        let mut turn = 0;
+        let mut frame = |state: &mut ShadowState, events| {
+            turn += 1;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 1600.))),
+                    time: Some(f64::from(turn) / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |ui| state.show(ui, first),
+            )
+        };
+        let pointer = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let select_all = || {
+            vec![
+                Event::Key {
+                    key: egui::Key::A,
+                    physical_key: Some(egui::Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl,
+                },
+                Event::Key {
+                    key: egui::Key::A,
+                    physical_key: Some(egui::Key::A),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: ctrl,
+                },
+            ]
+        };
+        macro_rules! click {
+            ($field:ident) => {{
+                let at = state.$field.unwrap().center();
+                let _ = frame(&mut state, pointer(at, true));
+                frame(&mut state, pointer(at, false))
+            }};
+        }
+        let _ = frame(&mut state, vec![]);
+        let _ = frame(&mut state, vec![]);
+        let _ = click!(calculate);
+        let initial = state.plan.as_ref().unwrap().key;
+        let initial_report = tsv(state.plan.as_ref().unwrap());
+        assert_eq!(initial.second, Some(old_second));
+        let _ = click!(second_rect);
+        let _ = frame(&mut state, select_all());
+        let _ = frame(&mut state, vec![Event::Paste("5GY 5/4".into())]);
+        assert_eq!(state.second, "5GY 5/4");
+        assert!(state.copy.is_none());
+        let _ = frame(&mut state, select_all());
+        let selected = egui::TextEdit::load_state(&ctx, state.second_id.unwrap()).unwrap().cursor.char_range().unwrap();
+        assert!(!selected.is_empty());
+        let valid = format!("5R 5/2{}", " ".repeat(58));
+        let malformed = format!("{valid}!");
+        assert_eq!(lookup_notation(&valid), Some(next_second));
+        assert!(lookup_notation(&malformed).is_none());
+        let _ = frame(&mut state, vec![Event::Paste(malformed)]);
+        assert_eq!(state.second_refusal, Some(super::super::notation_edit::Refusal::Length(65)));
+        assert_eq!(state.second, "5GY 5/4");
+        assert_eq!(
+            egui::TextEdit::load_state(&ctx, state.second_id.unwrap()).unwrap().cursor.char_range(),
+            Some(selected)
+        );
+        assert!(state.copy.is_none());
+        let _ = click!(calculate);
+        assert_eq!(state.plan.as_ref().unwrap().key, initial);
+        assert_eq!(tsv(state.plan.as_ref().unwrap()), initial_report);
+        assert!(state.copy.is_none());
+        let _ = click!(second_rect);
+        let _ = frame(&mut state, select_all());
+        let _ = frame(&mut state, vec![Event::Paste(valid)]);
+        assert!(state.second_refusal.is_none());
+        assert_eq!(state.second.len(), 64);
+        assert!(state.copy.is_none(), "corrected new exact source still requires Calculate");
+        let _ = click!(calculate);
+        let p = state.plan.as_ref().unwrap();
+        assert_eq!(p.key.second, Some(next_second));
+        assert_eq!(p.ratio.iter().map(|r| r.light).collect::<Vec<_>>(), [first, next_second]);
+        let receipt = tsv(p);
+        assert!(receipt.contains("5R 5/2"));
+        let out = click!(copy);
+        assert!(
+            out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &receipt))
+        );
+        eprintln!("NATIVE SHADOW SECOND LIGHT COMPLETE INPUT, REFUSED STALE PLAN AND EXACT COPY EXECUTED");
     }
 }

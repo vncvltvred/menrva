@@ -440,11 +440,14 @@ fn numeric_prefix(s: &str) -> Option<(&str, &str)> {
     }
     Some((s.get(..end)?, s.get(end..)?))
 }
+/// Maximum complete exact-notation input in bytes, shared with native editors.
+pub const NOTATION_MAX_BYTES: usize = 64;
+
 /// Exact atlas lookup; not a general continuous Munsell converter.
 /// H V/C, N V[/0], compact N5, case and spacing variants, and 0BG=10G
 /// boundary aliases. Valid but untabulated notations intentionally return None.
 pub fn lookup_notation(input: &str) -> Option<usize> {
-    if input.len() > 64 || !input.is_ascii() {
+    if input.len() > NOTATION_MAX_BYTES || !input.is_ascii() {
         return None;
     }
     let upper = input.trim().to_ascii_uppercase();

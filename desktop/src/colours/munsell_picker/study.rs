@@ -20,6 +20,7 @@ mod estimate;
 mod hue_paths;
 mod lab;
 mod measurement;
+mod notation_edit;
 mod path;
 mod shadow;
 
@@ -112,6 +113,7 @@ pub(super) struct StudyState {
     pub(super) open: bool,
     view: StudyView,
     query: String,
+    notation_refusal: Option<notation_edit::Refusal>,
     invalid: bool,
     backing: Backing,
     receipt: Option<String>,
@@ -129,12 +131,17 @@ pub(super) struct StudyState {
     save_rect: Option<Rect>,
     #[cfg(test)]
     find_rect: Option<Rect>,
+    #[cfg(test)]
+    query_rect: Option<Rect>,
+    #[cfg(test)]
+    query_id: Option<Id>,
 }
 
 impl StudyState {
     pub(super) fn candidate_changed(&mut self, index: Option<usize>) {
         self.query = index.and_then(|i| chips().get(i)).map(notation).unwrap_or_default();
         self.invalid = false;
+        self.notation_refusal = None;
         self.receipt = None;
         self.references = None;
         self.alternatives = None;
@@ -249,6 +256,9 @@ impl MunsellPicker {
     }
 
     fn lookup(&mut self) {
+        if self.study.notation_refusal.is_some() {
+            return;
+        }
         if let Some(index) = lookup_notation(&self.study.query) {
             self.study_jump(index);
         } else {
@@ -271,29 +281,34 @@ impl MunsellPicker {
             return None;
         }
         let enter = ui.input(|i| i.key_pressed(Key::Enter));
-        let edit = ui.put(
-            query,
-            egui::TextEdit::singleline(&mut self.study.query)
-                .id(base.with("notation"))
-                .font(Weight::Regular.font(12.0))
-                .text_color(argb(PANEL_TITLE))
-                .hint_text(tr("Munsell notation"))
-                .desired_width(query.width() - 8.0)
-                .char_limit(64),
+        let query_id = base.with("notation");
+        let edit = notation_edit::edit(
+            ui,
+            notation_edit::Layout::Find(query),
+            query_id,
+            &mut self.study.query,
+            &mut self.study.notation_refusal,
         );
-        if edit.changed() {
+        let admitted = self.study.notation_refusal.is_none();
+        if edit.changed() && admitted {
             self.study.invalid = false;
         }
         #[cfg(test)]
         {
             self.study.find_rect = Some(find);
+            self.study.query_rect = Some(query);
+            self.study.query_id = Some(query_id);
         }
-        if control(ui, find, base.with("find"), tr("Find"), false, true).clicked()
-            || enter && (edit.has_focus() || edit.lost_focus())
+        if control(ui, find, base.with("find"), tr("Find"), false, admitted).clicked()
+            || admitted && enter && (edit.has_focus() || edit.lost_focus())
         {
             self.lookup();
         }
-        edit.on_hover_text(tr("Exact notation, for example 5R 4/6 or N 5/."));
+        edit.on_hover_text(if admitted {
+            tr("Exact notation, for example 5R 4/6 or N 5/.")
+        } else {
+            tr("Complete edit refused. Replace or edit the retained text to retry.")
+        });
         let w = rect.width() / 4.0;
         for (i, view) in
             [StudyView::Compare, StudyView::Value, StudyView::Chroma, StudyView::Hue].into_iter().enumerate()
@@ -323,10 +338,14 @@ impl MunsellPicker {
                 self.study.receipt = None;
             }
         }
-        let status_height = if self.study.invalid { 20.0 } else { 0.0 };
-        if self.study.invalid {
+        let status =
+            self.study.notation_refusal.map(notation_edit::Refusal::message).or_else(|| {
+                self.study.invalid.then(|| tr("No exact chip in this atlas; candidate unchanged.").to_owned())
+            });
+        let status_height = if status.is_some() { 20.0 } else { 0.0 };
+        if let Some(message) = status {
             let r = Rect::from_min_size(pos2(rect.left(), rect.top() + 109.0), vec2(rect.width(), 20.0));
-            label(ui, r, tr("No exact chip in this atlas; candidate unchanged."), 11.0, Weight::Medium);
+            label(ui, r, &message, 11.0, Weight::Medium);
         }
         let top = rect.top() + 110.0 + status_height;
         let body =
@@ -779,6 +798,130 @@ mod tests {
             Event::PointerMoved(at),
             Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
         ]
+    }
+
+    #[test]
+    fn munsell_native_exact_find_complete_paste_and_sticky_refusal() {
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let session = CanvasSession::new(32, 32);
+        let mut colours = Colours::default();
+        colours.mode = Mode::Munsell;
+        let current = 0x35547B;
+        colours.set_rgb(&session, current);
+        session.set_brush_opacity(0.37);
+        let palettes = colours.palettes.clone();
+        let before = (session.color(), session.info().opacity, colours.history.colours(), palettes.list());
+        colours.munsell.sync(current);
+        colours.munsell.open_study();
+        let initial = lookup_notation("5R 5/4").unwrap();
+        colours.munsell.study_jump(initial);
+        let mut turn = 0;
+        let mut frame = |colours: &mut Colours, events| {
+            turn += 1;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 1000.))),
+                    time: Some(f64::from(turn) / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = colours.munsell.show_study(
+                        ui,
+                        Rect::from_min_size(pos2(20., 20.), vec2(320., 800.)),
+                        current,
+                        &palettes,
+                    );
+                },
+            )
+        };
+        let key =
+            |k, pressed, modifiers| Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let select_all = || vec![key(Key::A, true, ctrl), key(Key::A, false, ctrl)];
+        macro_rules! click {
+            ($field:ident) => {{
+                let at = colours.munsell.study.$field.unwrap().center();
+                let _ = frame(&mut colours, pointer(at, true));
+                frame(&mut colours, pointer(at, false))
+            }};
+        }
+        let _ = frame(&mut colours, vec![]);
+        let _ = frame(&mut colours, vec![]);
+        let _ = click!(query_rect);
+        let _ = frame(&mut colours, select_all());
+        let _ = frame(&mut colours, vec![Event::Paste("N 5/".into())]);
+        assert_eq!(colours.munsell.study.query, "N 5/");
+        assert_eq!(colours.munsell.candidate, Some(initial));
+        let _ = frame(&mut colours, select_all());
+        let id = colours.munsell.study.query_id.unwrap();
+        let selection = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(!selection.is_empty());
+        let valid = format!("5R 5/2{}", " ".repeat(58));
+        let malformed = format!("{valid}!");
+        assert_eq!(valid.len(), menrva_core::munsell::NOTATION_MAX_BYTES);
+        assert_eq!(malformed.len(), 65);
+        let wanted = lookup_notation("5R 5/2").unwrap();
+        assert_eq!(lookup_notation(&valid), Some(wanted));
+        assert!(lookup_notation(&malformed).is_none());
+        // Old char_limit(64) yielded the accepted prefix rather than the
+        // complete invalid offer. The actual native edit must refuse it.
+        let _ = frame(&mut colours, vec![Event::Paste(malformed)]);
+        assert_eq!(colours.munsell.study.notation_refusal, Some(notation_edit::Refusal::Length(65)));
+        assert_eq!(colours.munsell.study.query, "N 5/");
+        assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selection));
+        let _ =
+            frame(&mut colours, vec![key(Key::Enter, true, Modifiers::NONE), key(Key::Enter, false, Modifiers::NONE)]);
+        assert_eq!(colours.munsell.candidate, Some(initial), "Enter must not stage previous draft after a refusal");
+        let _ = click!(find_rect);
+        assert_eq!(colours.munsell.candidate, Some(initial), "Find must not stage a stale or truncated draft");
+        let _ = click!(query_rect);
+        let _ = frame(&mut colours, select_all());
+        let _ = frame(&mut colours, vec![Event::Paste("é".repeat(33))]);
+        assert_eq!(colours.munsell.study.notation_refusal, Some(notation_edit::Refusal::Length(66)));
+        let _ = frame(&mut colours, vec![Event::Paste("N5/é".into())]);
+        assert_eq!(colours.munsell.study.notation_refusal, Some(notation_edit::Refusal::NonAscii));
+        let _ = frame(&mut colours, vec![Event::Paste("N\n5/".into())]);
+        assert_eq!(colours.munsell.study.notation_refusal, Some(notation_edit::Refusal::Control));
+        assert_eq!(colours.munsell.study.query, "N 5/");
+        let _ = frame(&mut colours, vec![Event::Paste(valid.clone())]);
+        assert_eq!(colours.munsell.study.query, valid);
+        assert!(colours.munsell.study.notation_refusal.is_none());
+
+        // A one-byte insertion in the middle of an already exact-limit
+        // draft must refuse without deleting any previous characters.
+        for k in [Key::Home, Key::ArrowRight, Key::ArrowRight] {
+            let _ = frame(&mut colours, vec![key(k, true, Modifiers::NONE), key(k, false, Modifiers::NONE)]);
+        }
+        let caret = egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(caret.is_empty() && caret.primary.index.0 > 0 && caret.primary.index.0 < valid.len());
+        let _ = frame(&mut colours, vec![Event::Paste("1".into())]);
+        assert_eq!(colours.munsell.study.notation_refusal, Some(notation_edit::Refusal::Length(65)));
+        assert_eq!(colours.munsell.study.query, valid);
+        assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(caret));
+        let _ = frame(&mut colours, select_all());
+        // A complete identical replacement is an explicit corrective edit.
+        let _ = frame(&mut colours, vec![Event::Paste(valid.clone())]);
+        assert!(colours.munsell.study.notation_refusal.is_none());
+        let _ = click!(find_rect);
+        assert_eq!(colours.munsell.candidate, Some(wanted));
+        assert_eq!(colours.munsell.study.query, "5R 5/2");
+        let _ = click!(query_rect);
+        let _ = frame(&mut colours, select_all());
+        let _ = frame(&mut colours, vec![Event::Paste(" 0bg 5 / 2 ".into())]);
+        assert!(colours.munsell.study.notation_refusal.is_none());
+        let _ = click!(find_rect);
+        assert_eq!(colours.munsell.candidate, lookup_notation("10G 5/2"));
+        let _ = click!(query_rect);
+        let _ = frame(&mut colours, select_all());
+        let _ = frame(&mut colours, vec![Event::Paste("5R 5.5/2".into())]);
+        let _ = click!(find_rect);
+        assert!(colours.munsell.study.invalid);
+        assert_eq!(colours.munsell.candidate, lookup_notation("10G 5/2"));
+        assert_eq!(colours.munsell.current, Some(current));
+        assert_eq!((session.color(), session.info().opacity, colours.history.colours(), palettes.list()), before);
+        eprintln!("NATIVE MUNSELL EXACT FIND COMPLETE PASTE, STICKY REFUSAL AND NONCOMMIT EXECUTED");
     }
 
     #[test]
