@@ -924,6 +924,9 @@ pub(crate) struct Scene {
     /// Each part's normal and occlusion maps from the model's file (RGBA8, the texture size
     /// square), shown as they are; and whether the view has them as they are now.
     surface_maps: Vec<[Option<Arc<Vec<u8>>>; 2]>,
+    /// Effective raw Normal/AO replacements, independently by immutable model part.
+    /// The opening model owner distinguishes the freshly imported/reopened baseline.
+    surface_revisions: Arc<Vec<u64>>,
     surface_shown: bool,
     /// The exact immutable source of each map installed on the current view.
     /// A weak receipt cannot keep a replaced map's raw pixel bytes alive;
@@ -1222,6 +1225,7 @@ impl Scene {
         mut waiting: Vec<Option<TextureSet>>,
     ) -> Scene {
         let current = current.min(mesh.parts.len().saturating_sub(1));
+        let surface_revisions = Arc::new(vec![0; mesh.parts.len()]);
         let sets = (0..mesh.parts.len())
             .map(|i| {
                 (i != current).then(|| {
@@ -1273,6 +1277,7 @@ impl Scene {
             channel_shown: Vec::new(),
             picked: Vec::new(),
             surface_maps: Vec::new(),
+            surface_revisions,
             surface_shown: false,
             surface_uploaded: Vec::new(),
             #[cfg(test)]
@@ -1590,6 +1595,15 @@ impl CanvasSession {
 pub struct ModelSubmeshThumbnailPose {
     owner: Weak<ModelSource>,
     orbit: Orbit,
+    surface_revisions: Arc<Vec<u64>>,
+}
+
+impl ModelSubmeshThumbnailPose {
+    /// The current model-info snapshot's exact raw Normal/AO revision for a part,
+    /// independently of the retained opening camera.
+    pub fn surface_revision(&self, part: u32) -> Option<u64> {
+        self.surface_revisions.get(part as usize).copied()
+    }
 }
 
 impl CanvasSession {
@@ -1606,16 +1620,26 @@ impl CanvasSession {
         // The same model snapshot already needed for the panel supplies owner
         // and pose under one lock, not an additional per-frame session read.
         let model = Some(ModelInfo::of(scene));
-        if kept.as_ref().is_some_and(|pose| pose.owner.as_ptr() == Arc::as_ptr(&scene.source)) {
+        if let Some(pose) = kept.as_mut().filter(|pose| pose.owner.as_ptr() == Arc::as_ptr(&scene.source)) {
+            // Keep the opening camera and current raw revisions. The immutable
+            // per-part receipt is shared: no scan, copy or clone on unchanged frames.
+            if !Arc::ptr_eq(&pose.surface_revisions, &scene.surface_revisions) {
+                pose.surface_revisions = scene.surface_revisions.clone();
+            }
             return (model, false);
         }
         let replaced = kept.is_some();
-        *kept = scene.orbit().map(|orbit| ModelSubmeshThumbnailPose { owner: Arc::downgrade(&scene.source), orbit });
+        *kept = scene.orbit().map(|orbit| ModelSubmeshThumbnailPose {
+            owner: Arc::downgrade(&scene.source),
+            orbit,
+            surface_revisions: scene.surface_revisions.clone(),
+        });
         (model, replaced || kept.is_some())
     }
 
-    /// A desktop row from the panel's retained pose, still using the exact current
-    /// material on the same model. Never render with a different source's pose.
+    /// A desktop row from the retained pose and admitted raw Normal/AO revision.
+    /// Refuse stale source snapshots rather than label newer pixels with old owners.
+    /// Other paint and lighting are still those actually present at capture.
     pub fn desktop_submesh_thumbnail(
         &self,
         index: u32,
@@ -1639,8 +1663,26 @@ impl CanvasSession {
             return None;
         }
         // An invalid index returns an empty picture, which needs no surface-map work.
-        if scene.mesh.submeshes.get(index as usize).is_some() {
+        if let Some(part) = scene.set_of(index as usize) {
+            if pose.is_some_and(|pose| pose.surface_revisions.get(part) != scene.surface_revisions.get(part)) {
+                return None;
+            }
             scene.tell_view_surface_maps(gpu);
+            // The existing upload path keeps a weak exact source receipt, but
+            // clears it on a known GPU fault. Do not publish a current desktop
+            // row for an unadmitted raw map.
+            if pose.is_some()
+                && let Some(maps) = scene.surface_maps.get(part)
+            {
+                let uploaded = scene.surface_uploaded.get(part);
+                for (k, map) in maps.iter().enumerate() {
+                    match (map, uploaded.and_then(|pair| pair[k].as_ref())) {
+                        (None, None) => {}
+                        (Some(raw), Some(receipt)) if Arc::as_ptr(raw) == receipt.as_ptr() => {}
+                        _ => return None,
+                    }
+                }
+            }
         }
         let view = scene.view.as_mut()?;
         let picture = match pose {
@@ -2228,6 +2270,11 @@ impl CanvasSession {
                 // Keep the exact immutable owner and its saved file on a redundant assignment.
                 return true;
             }
+            let Some(next) = scene.surface_revisions.get(set).and_then(|revision| revision.checked_add(1)) else {
+                return false;
+            };
+            // Copy on write only if a prior panel snapshot still owns these revisions.
+            Arc::make_mut(&mut scene.surface_revisions)[set] = next;
             *slot = Some(Arc::new(rgba));
             scene.surface_shown = false;
             // The map is not an undo step, but replacing it is an artwork edit.
@@ -10646,6 +10693,132 @@ f 1/1 2/2",
         assert_eq!(owner(), before);
         eprintln!(
             "NATIVE DESKTOP SUBMESH POSE EXECUTED: actual old/current rasters, owner refusal, exact retained state"
+        );
+    }
+
+    #[test]
+    fn actual_raw_surface_revisions_are_part_local_and_equal_assignments_keep_the_snapshot() {
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\no One\nusemtl First\nf 1/1 2/2 3/3\no Two\nusemtl Second\nf 1/1 2/2 3/3\n";
+        let s = CanvasSession::open_model(obj.to_vec(), "owners.obj".into(), Vec::new(), "Owners".into(), 64).unwrap();
+        let versions = || s.shared.lock().scene.as_ref().unwrap().surface_revisions.clone();
+        let initial = versions();
+        assert_eq!(initial.as_slice(), [0, 0]);
+        let normal = SURFACE_PICTURE_FLAT.repeat(64 * 64);
+        assert!(s.set_model_texture(0, 3, normal.clone()));
+        let first = versions();
+        assert_eq!(initial.as_slice(), [0, 0]);
+        assert_eq!(first.as_slice(), [1, 0]);
+        assert!(!std::sync::Arc::ptr_eq(&initial, &first));
+        assert!(s.set_model_texture(0, 3, normal.clone()));
+        assert!(std::sync::Arc::ptr_eq(&versions(), &first));
+        assert!(!s.set_model_texture(0, 4, vec![]));
+        assert!(std::sync::Arc::ptr_eq(&versions(), &first));
+        assert!(s.set_model_texture(1, 3, normal));
+        let both = versions();
+        assert_eq!(first.as_slice(), [1, 0]);
+        assert_eq!(both.as_slice(), [1, 1]);
+        assert!(s.set_model_texture(0, 4, SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+        assert_eq!(versions().as_slice(), [2, 1]);
+        // An exhausted counter cannot change a map or pretend the old receipt is current.
+        let old = {
+            let mut st = s.shared.lock();
+            let scene = st.scene.as_mut().unwrap();
+            std::sync::Arc::make_mut(&mut scene.surface_revisions)[1] = u64::MAX;
+            scene.surface_maps[1][0].as_ref().unwrap().clone()
+        };
+        let held = versions();
+        assert!(!s.set_model_texture(1, 3, SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+        assert!(std::sync::Arc::ptr_eq(&versions(), &held));
+        assert!(std::sync::Arc::ptr_eq(
+            s.shared.lock().scene.as_ref().unwrap().surface_maps[1][0].as_ref().unwrap(),
+            &old
+        ));
+    }
+
+    #[test]
+    fn actual_desktop_submesh_surface_revisions_refuse_stale_reads_and_keep_frozen_camera() {
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE DESKTOP RAW SURFACE REVISION GPU");
+        };
+        frame(&s, 200);
+        let mut kept = None;
+        let (_, changed) = s.desktop_model_info_with_submesh_pose(&mut kept);
+        assert!(changed);
+        let initial = kept.as_ref().unwrap().surface_revision(0).unwrap();
+        let frozen = kept.as_ref().unwrap().orbit;
+        let old = s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).unwrap().rgba;
+        let paint = s.model_pixels().unwrap().pixels;
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.orbit().unwrap(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        let before = owner();
+        let normal = SURFACE_PICTURE_LEAN.repeat(64 * 64);
+        assert!(s.set_model_texture(0, 3, normal.clone()));
+        assert!(
+            s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).is_none(),
+            "stale owner cannot start a read"
+        );
+        assert!(!s.shared.lock().scene.as_ref().unwrap().surface_shown, "stale read cannot consume pending upload");
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut kept).1);
+        assert_eq!(kept.as_ref().unwrap().surface_revision(0), Some(initial + 1));
+        let fresh = s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).unwrap().rgba;
+        assert_ne!(fresh, old);
+        assert_eq!(fresh, s.submesh_thumbnail(0, 96).unwrap().rgba);
+        let raw_owner = s.shared.lock().scene.as_ref().unwrap().surface_maps[0][0].as_ref().unwrap().clone();
+        assert!(s.set_model_texture(0, 3, normal));
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut kept).1);
+        assert_eq!(kept.as_ref().unwrap().surface_revision(0), Some(initial + 1));
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(scene.surface_shown);
+            assert!(std::sync::Arc::ptr_eq(scene.surface_maps[0][0].as_ref().unwrap(), &raw_owner));
+        }
+        assert_eq!(owner(), before);
+
+        // The next map change after a real live turn still uses the frozen camera.
+        s.turn_model(21.0, 9.0);
+        frame(&s, 200);
+        let turned = owner();
+        assert_ne!(turned.4, frozen);
+        assert!(s.set_model_texture(0, 4, SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+        assert!(s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).is_none());
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut kept).1);
+        assert_eq!(kept.as_ref().unwrap().surface_revision(0), Some(initial + 2));
+        assert_eq!(kept.as_ref().unwrap().orbit, frozen);
+        let actual = s.desktop_submesh_thumbnail(0, 96, kept.as_ref().unwrap()).unwrap().rgba;
+        assert_ne!(actual, fresh);
+        // Independent direct original row route with the test-only camera applied.
+        let expected = {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let gpu = st.gpu.as_ref().unwrap();
+            let view = st.scene.as_mut().unwrap().view.as_mut().unwrap();
+            let retained = view.orbit;
+            view.orbit = frozen;
+            let image = view.submesh_picture(gpu, 0, 96).unwrap();
+            view.orbit = retained;
+            image
+        };
+        assert_eq!(actual, expected);
+        assert_ne!(actual, s.submesh_thumbnail(0, 96).unwrap().rgba);
+        assert_eq!(owner(), turned);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        eprintln!(
+            "NATIVE DESKTOP RAW SURFACE REVISION EXECUTED: stale refusal, both exact map replacements, unchanged owner, frozen camera"
         );
     }
 
