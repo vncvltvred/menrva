@@ -2473,7 +2473,8 @@ impl CanvasSession {
     /// Puts `rgba` (the texture size square) into texture set `texture_set`'s
     /// Base Layer in `channel` (0 colour, 1 roughness, 2 metalness), as premultiplied
     /// RGBA8 with no undo step; or, as channel 3 or 4, installs its already prepared
-    /// RGBA8 normal or occlusion data as supplied. No source-material tint is
+    /// RGBA8 normal or occlusion data as supplied. A raster installation still
+    /// counts as an artwork edit for saving. No source-material tint is
     /// applied here. False if it doesn't fit.
     pub fn set_model_texture(&self, texture_set: u32, channel: u32, rgba: Vec<u8>) -> bool {
         let mut guard = self.shared.lock();
@@ -2542,6 +2543,12 @@ impl CanvasSession {
                 }
             }
         }
+        // Put has no undo step, and pending or waiting canvas pixels cannot
+        // advance the active canvas's steps. Count the admitted raw install
+        // here, before a saver can acknowledge the previous artwork revision.
+        // The existing render/upload path still owns the actual layer bytes
+        // and dirty-version receipt.
+        st.revision += 1;
         self.shared.frame(st);
         true
     }
@@ -11009,6 +11016,239 @@ f 1/1 2/2",
         s.stroke_begin(PointerKind::Stylus, vec![sample(90.0, 100.0, 0.0)]);
         s.stroke_end(vec![sample(110.0, 100.0, 50.0)]);
         frame(s, 200);
+    }
+
+    /// The stored base-layer path for this fixture's current Color set 0 and
+    /// every waiting Color/Roughness/Metallic owner.
+    fn raster_install_path(
+        dir: &std::path::Path,
+        part: usize,
+        channel: usize,
+        id: menrva_engine::document::LayerId,
+    ) -> std::path::PathBuf {
+        if (part, channel) == (0, 0) {
+            return crate::project::layer_path(dir, id);
+        }
+        let folder = dir.join("sets").join(part.to_string());
+        let folder = if channel == 0 { folder } else { folder.join(format!("c{channel}")) };
+        folder.join(format!("{}.png", id.0))
+    }
+
+    fn raster_install_pattern(part: usize, channel: usize, generation: usize) -> Vec<u8> {
+        let v = (23 + 61 * part + 17 * channel + 7 * generation) as u8;
+        let px = if channel == 0 { [v, 231 - v, 19 + v / 2, 255] } else { [v, v, v, 255] };
+        px.repeat(64 * 64)
+    }
+
+    /// Read every actual saved owner, then verify the real reopen's pending
+    /// files, rather than inferring the result from its revision receipt.
+    fn assert_raster_install_reopened(
+        path: &std::path::Path,
+        expected: &[[Vec<u8>; 3]; 2],
+        id: menrva_engine::document::LayerId,
+    ) {
+        for (part, channels) in expected.iter().enumerate() {
+            for (channel, want) in channels.iter().enumerate() {
+                assert_eq!(
+                    &crate::project::read_png(&raster_install_path(path, part, channel, id), 64, 64).unwrap(),
+                    want,
+                    "actual saved base part {part} channel {channel}"
+                );
+            }
+        }
+        let again = CanvasSession::open(path.to_string_lossy().into_owned()).unwrap();
+        let st = again.shared.lock();
+        let scene = st.scene.as_ref().unwrap();
+        assert_eq!((scene.current, scene.channel), (0, 0));
+        assert!(st.gpu.is_none());
+        for (part, channels) in expected.iter().enumerate() {
+            for (channel, want) in channels.iter().enumerate() {
+                let pending = if (part, channel) == (0, 0) {
+                    st.pending_pixels.clone()
+                } else if channel == 0 {
+                    scene.sets[part].as_ref().unwrap().pending_with_fill()
+                } else {
+                    scene.channels[part][channel - 1].as_ref().unwrap().pending_with_fill()
+                };
+                let (_, opened) = pending.into_iter().find(|(layer, _)| *layer == id).unwrap();
+                assert_eq!(&opened.pixels(64, 64).unwrap(), want, "real reopened part {part} channel {channel}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_model_raster_imports_count_and_autosave_pending_active_and_waiting_owners() {
+        use std::time::{Duration, Instant};
+        let s = CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Imports".into(), 64).unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets.len(), 2);
+        let id = super::base_layer();
+        let mut expected: [[Vec<u8>; 3]; 2] =
+            std::array::from_fn(|part| std::array::from_fn(|channel| raster_install_pattern(part, channel, 0)));
+        for (part, channels) in expected.iter().enumerate() {
+            for (channel, rgba) in channels.iter().enumerate() {
+                let before = s.edits();
+                assert!(s.set_model_texture(part as u32, channel as u32, rgba.clone()));
+                assert_eq!(s.edits(), before + 1);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-raw-pending-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::sync::Arc<CanvasSession>, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.stop_autosave();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(s.clone(), dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        let kept = s.edits();
+        assert_eq!(s.edits_saved(), Some(kept));
+        assert_raster_install_reopened(&dir, &expected, id);
+        s.clone().keep_saved_since(path, Duration::from_millis(20), Duration::from_millis(5), kept);
+        let mut revision = kept;
+        // Each of the actual current Color and parked scalar/other-part
+        // pending owners is an isolated post-save edit, without a GPU or
+        // fresh stroke to accidentally make autosave discover it.
+        for part in 0..2 {
+            for channel in 0..3 {
+                expected[part][channel] = raster_install_pattern(part, channel, 1);
+                assert!(s.set_model_texture(part as u32, channel as u32, expected[part][channel].clone()));
+                revision += 1;
+                assert_eq!(s.edits(), revision, "the accepted raw raster install itself is an edit");
+                let until = Instant::now() + Duration::from_secs(20);
+                while s.edits_saved() != Some(revision) && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(s.edits_saved(), Some(revision), "a clean autosaver must publish this owner alone");
+                assert_eq!(s.steps_ahead(), (0, 0));
+                assert_eq!((s.texture_set(), s.model_channel()), (0, 0));
+                assert!(s.shared.lock().gpu.is_none());
+                for (p, channels) in expected.iter().enumerate() {
+                    for (k, want) in channels.iter().enumerate() {
+                        assert_eq!(
+                            &crate::project::read_png(&raster_install_path(&dir, p, k, id), 64, 64).unwrap(),
+                            want
+                        );
+                    }
+                }
+            }
+        }
+        assert!(!s.set_model_texture(2, 0, expected[0][0].clone()));
+        assert!(!s.set_model_texture(0, 5, expected[0][0].clone()));
+        assert!(!s.set_model_texture(0, 1, vec![0; 4]));
+        assert_eq!((s.edits(), s.edits_saved()), (revision, Some(revision)));
+        s.stop_autosave();
+        assert_raster_install_reopened(&dir, &expected, id);
+        eprintln!(
+            "NATIVE RAW PENDING MODEL INSTALL AUTOSAVE EXECUTED: six actual owners, no other edit or GPU, exact disk/reopen"
+        );
+    }
+
+    #[test]
+    fn raw_model_raster_imports_count_resident_gpu_owners_without_an_undo_step() {
+        use std::time::{Duration, Instant};
+        let s = CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Resident imports".into(), 64)
+            .unwrap();
+        let id = super::base_layer();
+        let mut expected: [[Vec<u8>; 3]; 2] =
+            std::array::from_fn(|part| std::array::from_fn(|channel| raster_install_pattern(part, channel, 0)));
+        for (part, channels) in expected.iter().enumerate() {
+            for (channel, rgba) in channels.iter().enumerate() {
+                assert!(s.set_model_texture(part as u32, channel as u32, rgba.clone()));
+            }
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE RAW RESIDENT MODEL INSTALL GPU");
+        }
+        frame(&s, 200);
+        // Make Roughness, not Color, the resident session's active owner, and
+        // give it real existing history whose custody the imports must retain.
+        s.set_model_channel(1);
+        frame(&s, 200);
+        assert!(s.set_layer_opacity(id.0, 0.75, true));
+        assert!(s.set_layer_opacity(id.0, 1.0, true));
+        frame(&s, 200);
+        assert!(s.info().can_undo);
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-raw-resident-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::sync::Arc<CanvasSession>, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.stop_autosave();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(s.clone(), dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        let kept = s.edits();
+        assert_eq!(s.edits_saved(), Some(kept));
+
+        // Inspect the actual six distinct Canvas identities and local
+        // histories without changing the material set/channel being painted.
+        let snapshot = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let gpu = st.gpu.as_ref().unwrap();
+            let mut histories = Vec::new();
+            let mut raw = Vec::new();
+            for part in 0..2 {
+                for channel in 0..3 {
+                    let c = if (part, channel) == (scene.current, scene.channel) {
+                        st.canvas.as_ref().unwrap()
+                    } else if channel == 0 {
+                        scene.sets[part].as_ref().unwrap().canvas.as_ref().unwrap()
+                    } else {
+                        scene.channels[part][channel - 1].as_ref().unwrap().canvas.as_ref().unwrap()
+                    };
+                    histories.push((c.id(), c.steps_made(), c.undo_step(), c.redo_step(), c.steps_ahead()));
+                    raw.push(c.read_layer(gpu, id).unwrap());
+                }
+            }
+            ((scene.current, scene.channel, scene.tile_chosen, st.doc.clone(), histories), raw)
+        };
+        let (owners, raw) = snapshot();
+        assert_eq!((owners.0, owners.1), (0, 1));
+        assert_eq!(owners.4.iter().map(|h| h.0).collect::<std::collections::HashSet<_>>().len(), 6);
+        assert_eq!(raw, expected.iter().flatten().cloned().collect::<Vec<_>>());
+        assert_raster_install_reopened(&dir, &expected, id);
+        s.clone().keep_saved_since(path, Duration::from_millis(20), Duration::from_millis(5), kept);
+        let mut revision = kept;
+        for part in 0..2 {
+            for channel in 0..3 {
+                expected[part][channel] = raster_install_pattern(part, channel, 2);
+                assert!(s.set_model_texture(part as u32, channel as u32, expected[part][channel].clone()));
+                revision += 1;
+                // A queued Put has no EndStroke or recorded undo step;
+                // revision must be visible even before it is rendered.
+                assert_eq!(s.edits(), revision);
+                frame(&s, 200);
+                assert_eq!(s.edits(), revision, "render must not invent an undo step for the import");
+                let (now, raw) = snapshot();
+                assert_eq!(now, owners);
+                assert_eq!(raw, expected.iter().flatten().cloned().collect::<Vec<_>>());
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while s.edits_saved() != Some(revision) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.edits_saved(), Some(revision));
+        s.stop_autosave();
+        assert_eq!(snapshot().0, owners, "save's temporary Color visit must not change the active raster history");
+        assert_raster_install_reopened(&dir, &expected, id);
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+        eprintln!(
+            "NATIVE RAW RESIDENT MODEL INSTALL AUTOSAVE EXECUTED: exact six resident owners, histories, queued revisions and disk/reopen"
+        );
     }
 
     /// The model maps are allowed to change after publication. Exercise the same
