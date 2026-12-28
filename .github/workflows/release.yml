@@ -120,6 +120,7 @@ jobs:
           python3 -B packaging/android-signing-test.py
           python3 -I packaging/release-inventory.py --self-test
           python3 -I packaging/release-download.py --self-test
+          python3 -I packaging/release-tag.py --self-test
           bash packaging/native-reuse-test.sh
           python3 packaging/linux/appimage-update.py --self-test
       - id: v
@@ -951,9 +952,11 @@ jobs:
             # a nightly: a pre-release, never the latest, its notes the one line linking to the
             # commits since the tag before it
             bash packaging/nightly-notes.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" >"$RUNNER_TEMP/notes.md"
+            python3 -I packaging/release-tag.py
             gh release create "$GITHUB_REF_NAME" --draft --prerelease --latest=false --verify-tag --title "$TITLE" --notes-file "$RUNNER_TEMP/notes.md" -- dist/*
             echo "Draft pre-release **$GITHUB_REF_NAME** is ready, its notes written: publish it." >>"$GITHUB_STEP_SUMMARY"
           else
+            python3 -I packaging/release-tag.py
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$TITLE" --notes "## What's Changed" -- dist/*
             echo "Draft **$GITHUB_REF_NAME** is ready: fill in What's Changed and publish it." >>"$GITHUB_STEP_SUMMARY"
           fi
