@@ -575,10 +575,10 @@ pub use scroll::{
 };
 pub use selection::{SelectionDisplay, SelectionJoin};
 
-/// Rust-only camera receipt for deferred desktop submesh pictures.
-pub use scene3d::ModelSubmeshThumbnailPose;
 /// Rust-only selected normal-map study and its immutable source receipt.
 pub use scene3d::{ModelNormalMapStudy, ModelNormalMapStudyError};
+/// Rust-only camera receipt for deferred desktop submesh pictures.
+pub use scene3d::{ModelSubmeshThumbnailPose, ModelSubmeshThumbnailVersion};
 
 pub use side_bar::{
     SideBarDrag, SideBarDragState, SideBarFit, SideBarShown, side_bar_centre_key, side_bar_first_centre, side_bar_fit,

@@ -19,9 +19,9 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, pos2, vec2};
 use menrva_core::{
     BlendModeInfo, CanvasSession, LayerInfo, LayerOption, LayerOptionRow, LayerType, ModelChannelThumbnailSource,
-    ModelChannelThumbnailVersion, ModelInfo, ModelSubmeshThumbnailPose, NoticeKind, RowDragNow, RowDragging, RowDrop,
-    ScrollMotion, ShownRow, ThumbnailImage, blend_centred, blend_coast, blend_coast_at, blend_pull_for, blend_pulled,
-    blend_tap, blend_tap_at, scroll_drag_velocity,
+    ModelChannelThumbnailVersion, ModelInfo, ModelSubmeshThumbnailPose, ModelSubmeshThumbnailVersion, NoticeKind,
+    RowDragNow, RowDragging, RowDrop, ScrollMotion, ShownRow, ThumbnailImage, blend_centred, blend_coast,
+    blend_coast_at, blend_pull_for, blend_pulled, blend_tap, blend_tap_at, scroll_drag_velocity,
 };
 use resvg::tiny_skia;
 
@@ -154,7 +154,7 @@ struct ClosedContentsWork {
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum ThumbKey {
     Layer(u64, u64),
-    Mesh(usize, u64),
+    Mesh(usize, ModelSubmeshThumbnailVersion),
     Channel(u32, u64, ModelChannelThumbnailSource),
 }
 const THUMB_MISSING_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
@@ -410,8 +410,8 @@ pub struct Layers {
     channel_colours: [Option<[f32; 3]>; 3],
     /// All lazy rows in one opening use the same admitted camera orientation.
     mesh_pose: Option<ModelSubmeshThumbnailPose>,
-    /// Each isolated view's exact part's raw Normal/AO source revision.
-    mesh_pictures: HashMap<usize, (u64, TextureHandle)>,
+    /// The isolated row's raw Normal/AO and actually rendered composite owners.
+    mesh_pictures: HashMap<usize, (ModelSubmeshThumbnailVersion, TextureHandle)>,
     /// Each tile is labelled by its own actual rendered canvas and layer version.
     channel_pictures: HashMap<(u32, u64), (ModelChannelThumbnailVersion, TextureHandle)>,
     last_frame: u64,
@@ -993,17 +993,17 @@ impl Layers {
                                     continue;
                                 }
                                 Item::Mesh { index, name, open, corners } => {
-                                    let surface_revision = model
+                                    let appearance_version = model
                                         .as_ref()
                                         .and_then(|m| m.submeshes.get(*index))
-                                        .and_then(|m| self.mesh_pose.as_ref()?.surface_revision(m.texture_set));
+                                        .and_then(|m| self.mesh_pose.as_ref()?.appearance_version(m.texture_set));
                                     self.submesh_row(
                                         ui,
                                         look,
                                         session,
                                         colours,
                                         *index,
-                                        surface_revision,
+                                        appearance_version,
                                         name.as_str(),
                                         *open,
                                         *corners,
@@ -1433,7 +1433,7 @@ impl Layers {
         session: &CanvasSession,
         colours: &mut Colours,
         index: usize,
-        surface_revision: Option<u64>,
+        appearance_version: Option<ModelSubmeshThumbnailVersion>,
         name: &str,
         open: bool,
         (t, b): (f32, f32),
@@ -1505,10 +1505,10 @@ impl Layers {
         let (tw, th) = thumb_size(ui.ctx(), false);
         let tile = Rect::from_center_size(pos2(row.left() + 4.0 + tw / 2.0, row.center().y), vec2(tw, th));
         ui.painter().rect_filled(tile, 4, argb(SUBMESH_TILE));
-        if self.mesh_pictures.get(&index).is_some_and(|(kept, _)| Some(*kept) != surface_revision) {
+        if self.mesh_pictures.get(&index).is_some_and(|(kept, _)| Some(*kept) != appearance_version) {
             self.mesh_pictures.remove(&index);
         }
-        if let Some(revision) = surface_revision
+        if let Some(revision) = appearance_version
             && !self.mesh_pictures.contains_key(&index)
             && ui.is_rect_visible(tile)
             && self.admit_thumbnail(ui.ctx(), session, ThumbKey::Mesh(index, revision))
@@ -5456,7 +5456,7 @@ mod tests {
             assert_eq!(run.layers.thumb_frame.attempted, wanted);
             for i in 0..3 {
                 if info.submeshes[i].texture_set == part {
-                    assert_eq!(now[i].0, past[i].0 + 1);
+                    assert_eq!(now[i].0.surface, past[i].0.surface + 1);
                     assert_ne!(now[i].1, past[i].1);
                     assert_ne!(changed[&i], images[&i], "changed actual map must affect row {i}");
                     assert_eq!(changed[&i], direct(i));
@@ -5493,6 +5493,169 @@ mod tests {
         assert_eq!(gpu.errors(), 0);
         eprintln!(
             "NATIVE SUBMESH RAW SURFACE REFRESH EXECUTED: 2 shared rows/1 unrelated, Normal/AO, no equal-map reads, frozen pose"
+        );
+    }
+
+    #[test]
+    fn native_submesh_painted_composites_refresh_only_the_exact_shared_part_after_pen() {
+        use menrva_gpu::wgpu;
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE SUBMESH COMPOSITE REFRESH GPU");
+        };
+        let obj = b"v -3 -1 0\nv -1 -1 0\nv -1 1 0\nv -3 1 0\n\
+                    v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+                    v 1 -1 0\nv 3 -1 0\nv 3 1 0\nv 1 1 0\n\
+                    vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\n\
+                    o Left\nusemtl Shared\nf 1/1/1 2/2/1 3/3/1 4/4/1\n\
+                    o Middle\nf 5/1/1 6/2/1 7/3/1 8/4/1\n\
+                    o Right\nusemtl Other\nf 9/1/1 10/2/1 11/3/1 12/4/1\n";
+        let session =
+            CanvasSession::open_model(obj.to_vec(), "rows.obj".into(), Vec::new(), "Rows".into(), 64).unwrap();
+        let info = session.model_info().unwrap();
+        assert_eq!(info.submeshes.iter().map(|m| m.texture_set).collect::<Vec<_>>(), [0, 0, 1]);
+        for part in 0..2 {
+            assert!(session.set_model_texture(part, 0, [182u8, 120, 65, 255].repeat(64 * 64)));
+            assert!(session.set_model_texture(part, 1, [95u8, 95, 95, 255].repeat(64 * 64)));
+            assert!(session.set_model_texture(part, 2, [0u8, 0, 0, 255].repeat(64 * 64)));
+        }
+        session.set_model_lights(vec![menrva_core::ModelLight {
+            x: 0.0,
+            y: 0.0,
+            z: 4.0,
+            hue: 0.0,
+            saturation: 0.0,
+            intensity: 0.6,
+        }]);
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native painted submesh composite owner"),
+            size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let draw = || {
+            session.draw(&view, format, (200, 200), menrva_engine::profile::Profile::Srgb, Instant::now());
+            gpu.flush();
+        };
+        draw();
+        let mut run = PanelRun::unshown(std::sync::Arc::clone(&session));
+        let collect = |run: &mut PanelRun, images: &mut HashMap<usize, ThumbnailTexels>| {
+            let mut out = run.frame_output(Vec::new());
+            assert!(run.layers.thumb_frame.attempted <= THUMBS_A_FRAME);
+            for (&i, (_, texture)) in &run.layers.mesh_pictures {
+                let Some(deltas) = out.textures_delta.set.get(&texture.id()) else { continue };
+                assert_eq!(deltas.len(), 1);
+                assert!(deltas[0].is_whole());
+                assert_eq!(deltas[0].options, TextureOptions::LINEAR);
+                let egui::ImageData::Color(image) = &deltas[0].image;
+                images.insert(i, (image.size, image.pixels.clone()));
+            }
+            out.textures_delta.clear();
+        };
+        let direct = |i: usize| {
+            let t = session.submesh_thumbnail(i as u32, THUMB_SIDE).unwrap();
+            let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
+            (image.size, image.pixels)
+        };
+        let mut original = HashMap::new();
+        for _ in 0..12 {
+            collect(&mut run, &mut original);
+        }
+        assert_eq!(original.len(), 3);
+        assert!((0..3).all(|i| original[&i] == direct(i)));
+        let receipt = |run: &PanelRun| {
+            std::array::from_fn::<_, 3, _>(|i| {
+                let (v, pic) = &run.layers.mesh_pictures[&i];
+                (*v, pic.id())
+            })
+        };
+        let first = receipt(&run);
+        session.set_color(0.0, 1.0, 0.0);
+        session.set_brush_size(0.45);
+        let pen = |x, t| menrva_core::PenSample {
+            x,
+            y: 100.0,
+            pressure: 1.0,
+            tilt: 0.0,
+            orientation: 0.0,
+            roll: 0.0,
+            time_ms: t,
+        };
+        assert_eq!(session.submesh_at(100.0, 100.0), Some(1));
+        session.stroke_begin(menrva_core::PointerKind::Stylus, vec![pen(94.0, 0.0)]);
+        session.stroke_add(vec![pen(100.0, 8.0)]);
+        draw();
+        assert!(!session.desktop_thumbnail_work_allowed());
+        let mut during = HashMap::new();
+        collect(&mut run, &mut during);
+        assert!(during.is_empty());
+        assert_eq!(run.layers.thumb_frame.attempted, 0);
+        assert_eq!(receipt(&run), first, "paint must not create mesh read or replacement work while pen is active");
+        session.stroke_end(vec![pen(106.0, 16.0)]);
+        draw();
+        let mut changed = HashMap::new();
+        collect(&mut run, &mut changed);
+        let painted = receipt(&run);
+        assert_eq!(run.layers.thumb_frame.attempted, 2);
+        assert_eq!(changed.len(), 2);
+        assert_eq!(painted[2], first[2]);
+        for i in 0..2 {
+            assert_eq!(painted[i].0.surface, first[i].0.surface);
+            assert_ne!(painted[i].0, first[i].0);
+            assert_ne!(painted[i].1, first[i].1);
+            assert_ne!(changed[&i], original[&i]);
+            assert_eq!(changed[&i], direct(i));
+        }
+        let painted_images = changed.clone();
+        assert!(session.undo().is_some());
+        draw();
+        changed.clear();
+        collect(&mut run, &mut changed);
+        assert_eq!(changed.len(), 2);
+        assert_eq!(receipt(&run)[2], first[2]);
+        assert!((0..2).all(|i| changed[&i] == original[&i]));
+        assert!(session.redo().is_some());
+        draw();
+        changed.clear();
+        collect(&mut run, &mut changed);
+        assert_eq!(changed, painted_images);
+        assert_eq!(receipt(&run)[2], first[2]);
+
+        // Each independently painted channel belongs to the same part, even
+        // when Color remains selected. Publish the real composite first.
+        for (channel, grey) in [(1u32, 18u8), (2, 215)] {
+            let previous = receipt(&run);
+            let before = [direct(0), direct(1)];
+            assert!(session.set_model_texture(0, channel, [grey, grey, grey, 255].repeat(64 * 64)));
+            draw();
+            changed.clear();
+            collect(&mut run, &mut changed);
+            assert_eq!(changed.len(), 2);
+            assert_eq!(run.layers.thumb_frame.attempted, 2);
+            assert_eq!(receipt(&run)[2], previous[2]);
+            for i in 0..2 {
+                assert_ne!(receipt(&run)[i].0, previous[i].0);
+                assert_ne!(changed[&i], before[i]);
+                assert_eq!(changed[&i], direct(i));
+            }
+        }
+        let kept = receipt(&run);
+        session.turn_model(21.0, 9.0);
+        draw();
+        run.frame(Vec::new());
+        assert_eq!(run.layers.thumb_frame.attempted, 0);
+        assert_eq!(receipt(&run), kept, "same material sources and frozen original camera");
+        assert_eq!((session.texture_set(), session.model_channel()), (0, 0));
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE MESH COMPOSITE REFRESH EXECUTED: actual pen/undo/redo, inactive material, shared rows and unchanged owner"
         );
     }
 

@@ -838,6 +838,50 @@ fn extension_of(name: &str) -> String {
     name.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase()
 }
 
+/// The actual composite texture belongs to a particular Canvas, not its
+/// active/waiting position. Its redraw count is meaningful only on that owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ModelRenderedComposite {
+    canvas: u64,
+    redraws: u64,
+}
+
+impl ModelRenderedComposite {
+    fn of(c: &Canvas) -> Self {
+        Self { canvas: c.id(), redraws: c.composites() }
+    }
+}
+
+/// Keep the renderer's existing active/waiting rebind rules independent
+/// of whether the actual rendered material source changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelCompositeBinding {
+    source: ModelRenderedComposite,
+    session_own: bool,
+}
+
+impl ModelCompositeBinding {
+    fn of(c: &Canvas, session_own: bool) -> Self {
+        Self { source: ModelRenderedComposite::of(c), session_own }
+    }
+}
+
+type ModelCompositeBindings = [Option<ModelCompositeBinding>; 3];
+
+/// A native mesh row's exact authored Normal/AO and already rendered
+/// Color/Roughness/Metallic receipt. Role-only changes are not image changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModelSubmeshThumbnailVersion {
+    pub surface: u64,
+    rendered: [Option<ModelRenderedComposite>; 3],
+}
+
+impl ModelSubmeshThumbnailVersion {
+    fn of(surface: u64, bindings: &ModelCompositeBindings) -> Self {
+        Self { surface, rendered: bindings.map(|b| b.map(|b| b.source)) }
+    }
+}
+
 pub(crate) struct Scene {
     mesh: Mesh,
     source: Arc<ModelSource>,
@@ -855,9 +899,10 @@ pub(crate) struct Scene {
     /// The redraws of the screen's canvas there had been when the stroke was last carried onto the
     /// model; none before its first time.
     carried_at: Option<u64>,
-    /// Each set's picture as last shown on the model: its canvas's composite count, and whether
-    /// it was the session's canvas then (its levels are made again when either changes).
-    filtered: Vec<Option<(u64, bool)>>,
+    /// Exact bindings most recently published to this view, by immutable part and
+    /// Color/Roughness/Metallic. Desktop copies this immutable receipt without
+    /// scanning or retaining any of the GPU textures themselves.
+    composites_shown: Arc<Vec<ModelCompositeBindings>>,
     /// Strokes reach every surface under them, not only the nearest.
     paint_through: bool,
     /// The current texture set is shown flat, as a canvas, in place of the model.
@@ -917,8 +962,7 @@ pub(crate) struct Scene {
     /// The tiles chosen (and rows chosen again), each an undo step in the channels it was made
     /// between.
     tile_steps: Vec<TileStep>,
-    /// Each part's channel maps as last given to the view (as [`Scene::filtered`]).
-    channel_shown: Vec<[Option<(u64, bool)>; 2]>,
+
     /// The images picked with an OBJ, until its materials' maps have been taken from them.
     picked: Vec<ModelFile>,
     /// Each part's normal and occlusion maps from the model's file (RGBA8, the texture size
@@ -1228,6 +1272,7 @@ impl Scene {
     ) -> Scene {
         let current = current.min(mesh.parts.len().saturating_sub(1));
         let surface_revisions = Arc::new(vec![0; mesh.parts.len()]);
+        let composites_shown = Arc::new(vec![[None; 3]; mesh.parts.len()]);
         let sets = (0..mesh.parts.len())
             .map(|i| {
                 (i != current).then(|| {
@@ -1246,7 +1291,7 @@ impl Scene {
             screen: None,
             bounds: IRect::EMPTY,
             carried_at: None,
-            filtered: Vec::new(),
+            composites_shown,
             paint_through: false,
             flat: false,
             environment: None,
@@ -1276,7 +1321,6 @@ impl Scene {
             channel: 0,
             tile_chosen: false,
             tile_steps: Vec::new(),
-            channel_shown: Vec::new(),
             picked: Vec::new(),
             surface_maps: Vec::new(),
             surface_revisions,
@@ -1598,6 +1642,7 @@ pub struct ModelSubmeshThumbnailPose {
     owner: Weak<ModelSource>,
     orbit: Orbit,
     surface_revisions: Arc<Vec<u64>>,
+    composites_shown: Arc<Vec<ModelCompositeBindings>>,
 }
 
 impl ModelSubmeshThumbnailPose {
@@ -1605,6 +1650,12 @@ impl ModelSubmeshThumbnailPose {
     /// independently of the retained opening camera.
     pub fn surface_revision(&self, part: u32) -> Option<u64> {
         self.surface_revisions.get(part as usize).copied()
+    }
+
+    /// Exact raw and already rendered material ownership of one part, for
+    /// this panel snapshot, independently of its retained opening camera.
+    pub fn appearance_version(&self, part: u32) -> Option<ModelSubmeshThumbnailVersion> {
+        Some(ModelSubmeshThumbnailVersion::of(self.surface_revision(part)?, self.composites_shown.get(part as usize)?))
     }
 }
 
@@ -1628,6 +1679,12 @@ impl CanvasSession {
             if !Arc::ptr_eq(&pose.surface_revisions, &scene.surface_revisions) {
                 pose.surface_revisions = scene.surface_revisions.clone();
             }
+            // During a pen/placement the existing rows keep their last exact
+            // rendered snapshot. Subsequent scene frames can update their own
+            // receipt without copying it every pen frame or reading thumbnails.
+            if st.model_thumbnail_idle() && !Arc::ptr_eq(&pose.composites_shown, &scene.composites_shown) {
+                pose.composites_shown = scene.composites_shown.clone();
+            }
             return (model, false);
         }
         let replaced = kept.is_some();
@@ -1635,13 +1692,14 @@ impl CanvasSession {
             owner: Arc::downgrade(&scene.source),
             orbit,
             surface_revisions: scene.surface_revisions.clone(),
+            composites_shown: scene.composites_shown.clone(),
         });
         (model, replaced || kept.is_some())
     }
 
-    /// A desktop row from the retained pose and admitted raw Normal/AO revision.
-    /// Refuse stale source snapshots rather than label newer pixels with old owners.
-    /// Other paint and lighting are still those actually present at capture.
+    /// A desktop row from the retained pose and exact material source receipt.
+    /// Refuse a changed or still-unpublished composite instead of calling stale
+    /// or newer pixels the admitted version. Lighting remains live at capture.
     pub fn desktop_submesh_thumbnail(
         &self,
         index: u32,
@@ -1660,15 +1718,27 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let side = side.clamp(8, 1024);
+        if let Some(pose) = pose {
+            let scene = st.scene.as_deref()?;
+            if pose.owner.as_ptr() != Arc::as_ptr(&scene.source) || !st.model_thumbnail_idle() {
+                return None;
+            }
+            if let Some(part) = scene.set_of(index as usize) {
+                let actual = ModelSubmeshThumbnailVersion::of(
+                    *scene.surface_revisions.get(part)?,
+                    scene.composites_shown.get(part)?,
+                );
+                if pose.appearance_version(part as u32) != Some(actual) || !st.model_bound_composites_current(part) {
+                    return None;
+                }
+            }
+        }
         let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return None };
-        if pose.is_some_and(|pose| pose.owner.as_ptr() != Arc::as_ptr(&scene.source)) {
+        if pose.is_some() && (gpu.is_lost() || gpu.errors() != 0) {
             return None;
         }
         // An invalid index returns an empty picture, which needs no surface-map work.
         if let Some(part) = scene.set_of(index as usize) {
-            if pose.is_some_and(|pose| pose.surface_revisions.get(part) != scene.surface_revisions.get(part)) {
-                return None;
-            }
             scene.tell_view_surface_maps(gpu);
             // The existing upload path keeps a weak exact source receipt, but
             // clears it on a known GPU fault. Do not publish a current desktop
@@ -1692,6 +1762,7 @@ impl CanvasSession {
             None => view.submesh_picture(gpu, index as usize, side),
         };
         match picture {
+            Ok(_) if pose.is_some() && (gpu.is_lost() || gpu.errors() != 0) => None,
             Ok(rgba) => Some(crate::layers::ThumbnailImage { width: side, height: side, rgba }),
             Err(e) => {
                 log::warn!("submesh picture: {e}");
@@ -3146,6 +3217,30 @@ impl State {
 }
 
 impl State {
+    /// A composite texture's owner can have rendered in place before the next
+    /// scene frame (for example a parked material tile read). Do not certify
+    /// that newly written texture, nor an older copied Color mip chain, as the
+    /// previous published version. This is only three cheap queries on an
+    /// admitted row read; no rendering or additional all-part frame scan.
+    fn model_bound_composites_current(&self, part: usize) -> bool {
+        let Some(scene) = self.scene.as_deref() else { return false };
+        let Some(bindings) = scene.composites_shown.get(part) else { return false };
+        (0..3).all(|channel| {
+            let canvas = if part == scene.current && channel == scene.channel {
+                self.canvas.as_deref()
+            } else if channel == 0 {
+                scene.sets.get(part).and_then(Option::as_ref).and_then(|set| set.canvas.as_deref())
+            } else {
+                scene
+                    .channels
+                    .get(part)
+                    .and_then(|pair| pair[channel - 1].as_ref())
+                    .and_then(|set| set.canvas.as_deref())
+            };
+            canvas.map(ModelRenderedComposite::of) == bindings[channel].map(|b| b.source)
+        })
+    }
+
     fn active_model_thumbnail(&self, part: u32, channel: u32) -> bool {
         self.scene.as_ref().is_some_and(|scene| scene.current == part as usize && scene.channel == channel as usize)
     }
@@ -4939,6 +5034,8 @@ impl State {
                 // the surround behind the model until an environment comes
                 view.show_environment(gpu, false);
                 scene.view = Some(view);
+                // A new view has no resident Color or scalar map bindings.
+                Arc::make_mut(&mut scene.composites_shown).fill([None; 3]);
                 scene.surface_uploaded.clear();
                 scene.surface_shown = false;
             }
@@ -5019,27 +5116,29 @@ impl State {
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D view") });
         // each set's texture, its smaller levels made again when its picture has changed (the
         // current part's colour is the session's own unless a channel is painted on)
-        scene.filtered.resize(scene.sets.len(), None);
         let painting_colour = scene.channel == 0;
-        for (i, (set, filtered)) in scene.sets.iter().zip(scene.filtered.iter_mut()).enumerate() {
+        for (i, set) in scene.sets.iter().enumerate() {
             let canvas = if i == scene.current && painting_colour {
                 self.canvas.as_ref()
             } else {
                 set.as_ref().and_then(|s| s.canvas.as_ref())
             };
-            if let Some(c) = canvas
-                && *filtered != Some((c.composites(), i == scene.current))
-            {
-                // (only where it has changed since, on the same canvas)
-                let changed = filtered
-                    .filter(|(_, own)| *own == (i == scene.current))
-                    .and_then(|(count, _)| c.composited_since(count));
-                view.set_albedo_filtered(gpu, &mut encoder, i, c.composite_view(), changed.as_deref());
-                *filtered = Some((c.composites(), i == scene.current));
+            if let Some(c) = canvas {
+                let key = ModelCompositeBinding::of(c, i == scene.current);
+                let filtered = scene.composites_shown[i][0];
+                if filtered != Some(key) {
+                    // Dirty rectangles belong to this exact Canvas and the existing
+                    // same-role policy. An equal count on a replacement owner is not
+                    // evidence that its previous mip chain contains the new paint.
+                    let changed = filtered
+                        .filter(|old| old.source.canvas == key.source.canvas && old.session_own == key.session_own)
+                        .and_then(|old| c.composited_since(old.source.redraws));
+                    view.set_albedo_filtered(gpu, &mut encoder, i, c.composite_view(), changed.as_deref());
+                    Arc::make_mut(&mut scene.composites_shown)[i][0] = Some(key);
+                }
             }
         }
         // each set's roughness and metalness, as painted
-        scene.channel_shown.resize(scene.mesh.parts.len(), [None, None]);
         for part in 0..scene.mesh.parts.len() {
             for k in 1..=2usize {
                 let session_own = part == scene.current && scene.channel == k;
@@ -5053,11 +5152,10 @@ impl State {
                         .and_then(|s| s.as_ref())
                         .and_then(|s| s.canvas.as_deref())
                 };
-                let key = canvas.map(|c| (c.composites(), session_own));
-                let Some(shown) = scene.channel_shown.get_mut(part).and_then(|c| c.get_mut(k - 1)) else { continue };
-                if *shown != key {
+                let key = canvas.map(|c| ModelCompositeBinding::of(c, session_own));
+                if scene.composites_shown[part][k] != key {
                     view.set_channel_view(gpu, part, k, canvas.map(Canvas::composite_view));
-                    *shown = key;
+                    Arc::make_mut(&mut scene.composites_shown)[part][k] = key;
                 }
             }
         }
@@ -10895,6 +10993,103 @@ f 1/1 2/2",
             s.shared.lock().scene.as_ref().unwrap().surface_maps[1][0].as_ref().unwrap(),
             &old
         ));
+    }
+
+    #[test]
+    fn actual_mesh_composite_receipt_refuses_in_place_unpublished_pixels_and_equal_count_replacement() {
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE MODEL COMPOSITE OWNER GPU");
+        };
+        frame(&s, 200);
+        let mut pose = None;
+        assert!(s.desktop_model_info_with_submesh_pose(&mut pose).1);
+        let version =
+            |pose: &Option<super::ModelSubmeshThumbnailPose>| pose.as_ref().unwrap().appearance_version(0).unwrap();
+        let old = version(&pose);
+        let baseline = s.desktop_submesh_thumbnail(0, 96, pose.as_ref().unwrap()).unwrap().rgba;
+        // A pure role change preserves the image source, but retains the old
+        // renderer's full rebind policy for a different role.
+        let role = {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let mut pair = scene.composites_shown[0];
+            let original = pair[1].unwrap();
+            pair[1] = Some(super::ModelCompositeBinding { session_own: !original.session_own, ..original });
+            assert_ne!(pair, scene.composites_shown[0]);
+            super::ModelSubmeshThumbnailVersion::of(old.surface, &pair)
+        };
+        assert_eq!(role, old);
+
+        // Actual parked Metallic canvas: its existing bound texture has been
+        // rendered in place by another legitimate read route but the scene
+        // has not published a different receipt yet.
+        assert!(s.set_model_texture(0, 2, [210u8, 210, 210, 255].repeat(64 * 64)));
+        {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            let set = scene.channels[0][1].as_mut().unwrap();
+            let c = set.canvas.as_mut().unwrap();
+            c.render_finished(gpu, &mut set.doc);
+            let now = super::ModelRenderedComposite::of(c);
+            assert_ne!(Some(now), old.rendered[2]);
+        }
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut pose).1);
+        assert_eq!(version(&pose), old, "nothing published a new view receipt");
+        assert!(s.desktop_submesh_thumbnail(0, 96, pose.as_ref().unwrap()).is_none());
+        frame(&s, 200);
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut pose).1);
+        let metal = version(&pose);
+        assert_eq!(metal.surface, old.surface);
+        assert_eq!(&metal.rendered[..2], &old.rendered[..2]);
+        assert_ne!(metal.rendered[2], old.rendered[2]);
+        let metal_picture = s.desktop_submesh_thumbnail(0, 96, pose.as_ref().unwrap()).unwrap().rgba;
+        assert_ne!(metal_picture, baseline);
+        assert_eq!(metal_picture, s.submesh_thumbnail(0, 96).unwrap().rgba);
+
+        // Test-only replacement with real rendered canvas pixels, deliberately
+        // equal composite counts and active role. It must rebind the actual
+        // texture owner, rather than treating another canvas's count as ours.
+        let (old_id, count, new_id) = {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let gpu = st.gpu.as_ref().unwrap();
+            let old = st.canvas.as_ref().unwrap();
+            let (old_id, count) = (old.id(), old.composites());
+            let mut replacement = Box::new(menrva_gpu::Canvas::new(gpu, &st.doc).unwrap());
+            replacement.upload_layer(gpu, st.doc.current(), &[4u8, 4, 4, 255].repeat(64 * 64)).unwrap();
+            replacement.render_finished(gpu, &mut st.doc);
+            assert!(replacement.composites() <= count);
+            while replacement.composites() < count {
+                let before = replacement.composites();
+                replacement.invalidate();
+                replacement.render_finished(gpu, &mut st.doc);
+                assert!(replacement.composites() > before && replacement.composites() <= count);
+            }
+            assert_eq!(replacement.composites(), count);
+            let new_id = replacement.id();
+            assert_ne!(new_id, old_id);
+            st.canvas = Some(replacement);
+            (old_id, count, new_id)
+        };
+        assert!(s.desktop_submesh_thumbnail(0, 96, pose.as_ref().unwrap()).is_none());
+        frame(&s, 200);
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut pose).1);
+        let replaced = version(&pose);
+        assert_eq!(metal.rendered[1], Some(super::ModelRenderedComposite { canvas: old_id, redraws: count }));
+        assert_eq!(replaced.rendered[1], Some(super::ModelRenderedComposite { canvas: new_id, redraws: count }));
+        assert_eq!(metal.rendered[0], replaced.rendered[0]);
+        assert_eq!(metal.rendered[2], replaced.rendered[2]);
+        let pixels = s.desktop_submesh_thumbnail(0, 96, pose.as_ref().unwrap()).unwrap().rgba;
+        assert_ne!(pixels, metal_picture);
+        assert_eq!(pixels, s.submesh_thumbnail(0, 96).unwrap().rgba);
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut pose).1);
+        assert_eq!(version(&pose), replaced);
+        assert_eq!((s.texture_set(), s.model_channel()), (0, 1));
+        eprintln!(
+            "NATIVE MODEL COMPOSITE OWNER EXECUTED: in-place stale refusal, exact role distinction and equal-count replacement"
+        );
     }
 
     #[test]
