@@ -4,9 +4,7 @@
 //! settings, artwork, existing paper plugin, palette or history.
 mod surface_partition;
 
-#[cfg(test)]
-use egui::Rect;
-use egui::{Color32, ColorImage, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2};
+use egui::{Color32, ColorImage, Rect, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use menrva_core::{
     CanvasSession,
     paper_tooth::{
@@ -147,6 +145,63 @@ fn update_map(ctx: &egui::Context, slot: &mut Option<MapTexture>, map: &Map) {
         });
     }
 }
+// Fixed sparse sample centres, expressed in the scalar map's own
+// coordinates. Store only unit directions; native layout and width are
+// deliberately not part of this bounded source owner.
+const FIBER_FIRST: usize = 8;
+const FIBER_STEP: usize = 16;
+const FIBER_GRID: usize = (tooth::SIDE - FIBER_FIRST).div_ceil(FIBER_STEP);
+const FIBER_COUNT: usize = FIBER_GRID * FIBER_GRID;
+struct FiberDirections {
+    source: Fingerprint,
+    units: [egui::Vec2; FIBER_COUNT],
+}
+fn fiber_xy(i: usize) -> (usize, usize) {
+    (FIBER_FIRST + FIBER_STEP * (i % FIBER_GRID), FIBER_FIRST + FIBER_STEP * (i / FIBER_GRID))
+}
+#[cfg(test)]
+std::thread_local! {
+    static FIBER_DIRECTION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn fiber_unit(code: u8) -> egui::Vec2 {
+    #[cfg(test)]
+    FIBER_DIRECTION_BUILDS.with(|n| n.set(n.get() + 1));
+    let axis = tooth::axis_degrees(code).to_radians();
+    vec2(axis.cos() as f32, axis.sin() as f32)
+}
+fn fiber_vectors<'a>(slot: &'a mut Option<FiberDirections>, map: &Map) -> Option<&'a [egui::Vec2; FIBER_COUNT]> {
+    if map.field() != Field::Fiber || map.pixels().len() != tooth::CELLS {
+        return None;
+    }
+    let source = map.fingerprint();
+    if slot.as_ref().is_none_or(|owner| owner.source != source) {
+        let units = std::array::from_fn(|i| {
+            let (x, y) = fiber_xy(i);
+            fiber_unit(map.pixels()[y * tooth::SIDE + x])
+        });
+        *slot = Some(FiberDirections { source, units });
+    }
+    slot.as_ref().map(|owner| &owner.units)
+}
+fn paint_fiber(ui: &Ui, r: Rect, width: f32, x: usize, y: usize, unit: egui::Vec2) {
+    let center = pos2(
+        r.left() + r.width() * (x as f32 + 0.5) / tooth::SIDE as f32,
+        r.top() + r.height() * (y as f32 + 0.5) / tooth::SIDE as f32,
+    );
+    let d = unit * width * 0.019;
+    ui.painter().line_segment([center - d, center + d], Stroke::new(2., Color32::BLACK));
+    ui.painter().line_segment([center - d, center + d], Stroke::new(1., Color32::WHITE));
+}
+fn draw_cached_fibers(ui: &Ui, r: Rect, width: f32, map: &Map, owner: &mut Option<FiberDirections>) {
+    let Some(units) = fiber_vectors(owner, map) else {
+        return;
+    };
+    for (i, &unit) in units.iter().enumerate() {
+        let (x, y) = fiber_xy(i);
+        paint_fiber(ui, r, width, x, y, unit);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     maps: [Fingerprint; 3],
@@ -231,6 +286,7 @@ pub(crate) struct PaperToothStudio {
     ground_note: String,
     plate: Plate,
     textures: [Option<MapTexture>; 3],
+    fiber_directions: Option<FiberDirections>,
     ready: Option<Ready>,
     partition: surface_partition::SurfacePartitionPanel,
     notice: Option<String>,
@@ -251,6 +307,7 @@ impl Default for PaperToothStudio {
             ground_note: tr("Explicit study white").into(),
             plate: Plate::Surface,
             textures: [None, None, None],
+            fiber_directions: None,
             ready: None,
             partition: Default::default(),
             notice: None,
@@ -354,6 +411,14 @@ impl PaperToothStudio {
         });
     }
     fn map_fields_with_text(&mut self, ui: &mut Ui, card_text: impl Fn(&Map, &MapTexture) -> (String, String)) {
+        self.map_fields_with_fibers(ui, card_text, draw_cached_fibers);
+    }
+    fn map_fields_with_fibers(
+        &mut self,
+        ui: &mut Ui,
+        card_text: impl Fn(&Map, &MapTexture) -> (String, String),
+        draw_fibers: impl Fn(&Ui, Rect, f32, &Map, &mut Option<FiberDirections>),
+    ) {
         let width = ((ui.available_width() - 16.) / 3.).clamp(64., 168.);
         ui.horizontal_wrapped(|ui| {
             for f in Field::ALL {
@@ -371,21 +436,7 @@ impl PaperToothStudio {
                     if f == Field::Fiber {
                         // Sparse real axial glyphs on the scalar code
                         // map. No intensity-derived fiber inference.
-                        for y in (8..tooth::SIDE).step_by(16) {
-                            for x in (8..tooth::SIDE).step_by(16) {
-                                let Some(&v) = map.pixels().get(y * tooth::SIDE + x) else {
-                                    continue;
-                                };
-                                let axis = tooth::axis_degrees(v).to_radians();
-                                let center = pos2(
-                                    r.left() + r.width() * (x as f32 + 0.5) / tooth::SIDE as f32,
-                                    r.top() + r.height() * (y as f32 + 0.5) / tooth::SIDE as f32,
-                                );
-                                let d = vec2(axis.cos() as f32, axis.sin() as f32) * width * 0.019;
-                                ui.painter().line_segment([center - d, center + d], Stroke::new(2., Color32::BLACK));
-                                ui.painter().line_segment([center - d, center + d], Stroke::new(1., Color32::WHITE));
-                            }
-                        }
+                        draw_fibers(ui, r, width, map, &mut self.fiber_directions);
                     }
                     ui.small(origin_label(map));
                     // The immutable scalar display follows the texture;
@@ -1664,6 +1715,227 @@ mod tests {
         stamp.textures_delta.clear();
         eprintln!(
             "NATIVE PAPER MAP ACTUAL CAPTURE/REFUSAL/IMPORT/CANCEL/RESET RELEASES KEEP CARDS, SOURCES, ACCESSIBILITY, BOTH RESPONSES AND PARTITION COHERENT"
+        );
+    }
+
+    #[test]
+    fn native_paper_fiber_directions_follow_exact_scalar_owner_and_current_width() {
+        use egui::{FullOutput, Shape};
+        // Exact previous evaluation order: compute each axial direction
+        // during each native card render, then form the same local stroke.
+        fn former_fibers(ui: &Ui, r: Rect, width: f32, map: &Map, _: &mut Option<FiberDirections>) {
+            for y in (8..tooth::SIDE).step_by(16) {
+                for x in (8..tooth::SIDE).step_by(16) {
+                    let Some(&v) = map.pixels().get(y * tooth::SIDE + x) else {
+                        continue;
+                    };
+                    paint_fiber(ui, r, width, x, y, fiber_unit(v));
+                }
+            }
+        }
+        fn line_bits(shape: &Shape, lines: &mut Vec<([u32; 4], u32, Color32)>) {
+            match shape {
+                Shape::LineSegment { points, stroke }
+                    if *stroke == Stroke::new(2., Color32::BLACK) || *stroke == Stroke::new(1., Color32::WHITE) =>
+                {
+                    lines.push((
+                        [points[0].x.to_bits(), points[0].y.to_bits(), points[1].x.to_bits(), points[1].y.to_bits()],
+                        stroke.width.to_bits(),
+                        stroke.color,
+                    ));
+                }
+                Shape::Vec(children) => children.iter().for_each(|s| line_bits(s, lines)),
+                _ => {}
+            }
+        }
+        fn lines(out: &FullOutput) -> Vec<([u32; 4], u32, Color32)> {
+            let mut result = Vec::new();
+            for s in &out.shapes {
+                line_bits(&s.shape, &mut result);
+            }
+            result
+        }
+        let contexts = [Context::default(), Context::default()];
+        for ctx in &contexts {
+            crate::look::install_fonts_now(ctx);
+            ctx.enable_accesskit();
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        }
+        let mut panels = [PaperToothStudio::default(), PaperToothStudio::default()];
+        let time = std::cell::Cell::new(0.);
+        let pair = |panels: &mut [PaperToothStudio; 2], width: f32| {
+            time.set(time.get() + 1. / 60.);
+            let output: [(FullOutput, usize); 2] = std::array::from_fn(|i| {
+                FIBER_DIRECTION_BUILDS.with(|n| n.set(0));
+                let out = contexts[i].run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1800.))),
+                        time: Some(time.get()),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if i == 0 {
+                            panels[i].map_fields_with_fibers(
+                                ui,
+                                |map, texture| {
+                                    (
+                                        format!("SHA-256 {}…", &texture.scalar_hex[..12]),
+                                        origin_receipt(map, &texture.scalar_hex),
+                                    )
+                                },
+                                former_fibers,
+                            );
+                        } else {
+                            panels[i].map_fields(ui);
+                        }
+                    },
+                );
+                (out, FIBER_DIRECTION_BUILDS.with(std::cell::Cell::get))
+            });
+            let [(old, a), (now, b)] = output;
+            assert_eq!(old.shapes, now.shapes);
+            assert_eq!(old.textures_delta, now.textures_delta);
+            let old_lines = lines(&old);
+            let now_lines = lines(&now);
+            assert_eq!(old_lines, now_lines);
+            assert_eq!(now_lines.len(), 128);
+            let f = field_index(Field::Fiber);
+            let map = panels[1].maps.get(Field::Fiber);
+            let owner = panels[1].fiber_directions.as_ref().unwrap();
+            assert_eq!(owner.source, map.fingerprint());
+            for (i, unit) in owner.units.iter().enumerate() {
+                // Independent direct former formula, not the cached
+                // producer or a comparison of approximate coordinates.
+                let x = 8 + 16 * (i % 8);
+                let y = 8 + 16 * (i / 8);
+                let axis = tooth::axis_degrees(map.pixels()[y * tooth::SIDE + x]).to_radians();
+                assert_eq!(
+                    [unit.x.to_bits(), unit.y.to_bits()],
+                    [(axis.cos() as f32).to_bits(), (axis.sin() as f32).to_bits()]
+                );
+            }
+            let slot = panels[1].textures[f].as_ref().unwrap();
+            let receipt = origin_receipt(map, &slot.scalar_hex);
+            let acc = [&old, &now].map(|out| out.platform_output.accesskit_update.as_ref().unwrap());
+            let [old_id, new_id] = panels.each_ref().map(|p| p.hits.map_hash[f].unwrap().accesskit_id());
+            let old_node = &acc[0].nodes.iter().find(|(node, _)| *node == old_id).unwrap().1;
+            let new_node = &acc[1].nodes.iter().find(|(node, _)| *node == new_id).unwrap().1;
+            assert_eq!(old_node, new_node);
+            assert_eq!(new_node.description(), Some(receipt.as_str()));
+            let uploaded = now.textures_delta.set.contains_key(&slot.texture.id());
+            ([a, b], now_lines, slot.texture.id(), uploaded)
+        };
+        assert_eq!(FIBER_COUNT, 64);
+        let (work, initial, id, uploaded) = pair(&mut panels, 1200.);
+        assert_eq!(work, [64, 64]);
+        assert!(uploaded);
+        let (work, _, _, _) = pair(&mut panels, 1200.);
+        assert_eq!(work, [64, 0]);
+        let mut total = [0, 0];
+        for _ in 0..120 {
+            let (work, glyphs, owner, uploaded) = pair(&mut panels, 1200.);
+            assert_eq!(work, [64, 0]);
+            assert_eq!(glyphs, initial);
+            assert_eq!(owner, id);
+            assert!(!uploaded);
+            total[0] += work[0];
+            total[1] += work[1];
+        }
+        assert_eq!(total, [7680, 0]);
+        // Real different card widths leave the exact source vectors
+        // reusable while changing actual native stroke positions/scales.
+        let mut previous = initial;
+        for w in [380., 220., 1200.] {
+            let (work, glyphs, owner, uploaded) = pair(&mut panels, w);
+            assert_eq!(work, [64, 0]);
+            assert_ne!(glyphs, previous);
+            assert_eq!(owner, id);
+            assert!(!uploaded);
+            previous = glyphs;
+        }
+
+        let encode = |pixels: &[u8], alternative: bool| {
+            let mut bytes = vec![];
+            {
+                let mut enc = png::Encoder::new(&mut bytes, tooth::SIDE as u32, tooth::SIDE as u32);
+                enc.set_color(png::ColorType::Grayscale);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_compression(if alternative {
+                    png::Compression::Balanced
+                } else {
+                    png::Compression::NoCompression
+                });
+                if alternative {
+                    enc.add_text_chunk("Comment".into(), "Exact same scalar field, separate source receipt".into())
+                        .unwrap();
+                }
+                let mut writer = enc.write_header().unwrap();
+                writer.write_image_data(pixels).unwrap();
+                writer.finish().unwrap();
+            }
+            bytes
+        };
+        let f = Field::Fiber;
+        let old_map = panels[1].maps.get(f).clone();
+        let old_source = panels[1].fiber_directions.as_ref().unwrap().source;
+        let units_before = panels[1].fiber_directions.as_ref().unwrap().units.map(|v| [v.x.to_bits(), v.y.to_bits()]);
+        let a = encode(old_map.pixels(), false);
+        let b = encode(old_map.pixels(), true);
+        let a_map = Map::declared_png(f, &a).unwrap();
+        let b_map = Map::declared_png(f, &b).unwrap();
+        assert_ne!(a_map.origin(), b_map.origin());
+        assert_eq!(a_map.fingerprint(), old_source);
+        assert_eq!(b_map.fingerprint(), old_source);
+        for map in [a_map, b_map] {
+            for p in &mut panels {
+                p.maps.replace(f, map.clone()).unwrap();
+            }
+            let (work, glyphs, owner, uploaded) = pair(&mut panels, 1200.);
+            assert_eq!(work, [64, 0]);
+            // Metadata can legitimately affect label layout; instead of
+            // constraining absolute placement across different receipts,
+            // prove exact vectors and same-source native former parity.
+            assert_eq!(
+                panels[1].fiber_directions.as_ref().unwrap().units.map(|v| [v.x.to_bits(), v.y.to_bits()]),
+                units_before
+            );
+            previous = glyphs;
+            assert_eq!(owner, id);
+            assert!(!uploaded);
+        }
+
+        // One real changed sample invalidates the one admitted bounded
+        // source owner, updating exactly the original glyph geometry.
+        let mut modified = old_map.pixels().to_vec();
+        modified[8 * tooth::SIDE + 8] = modified[8 * tooth::SIDE + 8].wrapping_add(65);
+        let target = Map::declared_png(f, &encode(&modified, true)).unwrap();
+        assert_ne!(target.fingerprint(), old_source);
+        for p in &mut panels {
+            p.maps.replace(f, target.clone()).unwrap();
+        }
+        let (work, new_lines, owner, uploaded) = pair(&mut panels, 1200.);
+        assert_eq!(work, [64, 64]);
+        assert_ne!(new_lines[..2], previous[..2]);
+        let changed_units = panels[1].fiber_directions.as_ref().unwrap().units.map(|v| [v.x.to_bits(), v.y.to_bits()]);
+        assert_ne!(changed_units[0], units_before[0]);
+        assert_eq!(changed_units[1..], units_before[1..]);
+        assert_eq!(owner, id);
+        assert!(uploaded);
+        let wrong = Map::declared_png(Field::Height, &encode(&modified, true)).unwrap();
+        assert_eq!(wrong.fingerprint(), target.fingerprint());
+        FIBER_DIRECTION_BUILDS.with(|n| n.set(0));
+        assert!(fiber_vectors(&mut panels[1].fiber_directions, &wrong).is_none());
+        assert_eq!(FIBER_DIRECTION_BUILDS.with(std::cell::Cell::get), 0);
+        assert_eq!(panels[1].fiber_directions.as_ref().unwrap().source, target.fingerprint());
+        assert!(panels[1].maps.replace(f, wrong).is_err());
+        assert!(Map::declared_png(f, b"not a scalar PNG").is_err());
+        let (work, glyphs, owner, uploaded) = pair(&mut panels, 1200.);
+        assert_eq!(work, [64, 0]);
+        assert_eq!(glyphs, new_lines);
+        assert_eq!(owner, id);
+        assert!(!uploaded);
+        eprintln!(
+            "NATIVE PAPER FIBER EXACT WARM SOURCE DIRECTIONS, CURRENT WIDTH, PROVENANCE AND CHANGED-ONLY GLYPHS EXECUTED"
         );
     }
 
