@@ -172,6 +172,9 @@ x11rb = { version = "0.13", features = ["xinput"] }
 # A pen on Wayland, which winit leaves to the compositor's mouse: the tablet protocol read on
 # winit's own connection (the versions winit already brings in)
 [target.'cfg(target_os = "linux")'.dependencies]
+# Finder's shortened parent captions keep whole Unicode grapheme clusters.
+# This version is already locked and used by the core and egui.
+unicode-segmentation = "1"
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }

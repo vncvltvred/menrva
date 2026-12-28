@@ -9,8 +9,14 @@ use menrva_core::{
     FinderError, FinderIndex, FinderPrepareError, FinderPrintSize, FinderPublicPreview, FinderSelection, FinderSort,
     FinderWorker, tr, trf,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 const ROW_HEIGHT: f32 = 44.0;
+const DETAIL_TOP: f32 = 24.0;
+const DETAIL_SIZE: f32 = 13.0;
+/// No more than this many suffix graphemes enter the native layout search.
+/// Longer names remain available whole in the row's accessible name and tip.
+const MAX_PARENT_TAIL_GRAPHEMES: usize = 128;
 /// Retain complete ordinary dimension edits (including whitespace and
 /// leading zeros), but never keep an unbounded pasted/IME/accessibility value.
 const MAX_DIMENSION_BYTES: usize = 128;
@@ -273,6 +279,83 @@ impl Default for FinderSearch {
             refresh_control: None,
         }
     }
+}
+
+/// Full details retain the existing font/layout. Only a parent that doesn't
+/// fit gets a leading ellipsis and a fitting logical suffix, instead of an
+/// identical long prefix on every same-named artwork. The full metadata is
+/// still used for accessibility and the row tip, never this visible caption.
+fn row_detail_layout(
+    ui: &Ui,
+    detail: &str,
+    dimensions: &str,
+    parent: Option<&str>,
+    ink: egui::Color32,
+    width: f32,
+) -> (crate::look::TextLayout, bool) {
+    use crate::look::{TextLayout, Weight};
+    let layout = |caption: &str, width| super::one_line(ui, caption, DETAIL_SIZE, Weight::Regular, ink, width);
+    let fits = |words: &TextLayout| {
+        words.size().x <= width
+            && words.size().y <= ROW_HEIGHT - DETAIL_TOP
+            && match words {
+                TextLayout::Galley(galley) => !galley.elided,
+                TextLayout::Shaped { .. } => true,
+            }
+    };
+    let full = layout(detail, width);
+    let Some(parent) = parent else { return (full, false) };
+    // Ordinary egui galleys report elision directly. The native shaped
+    // layout instead reports only its rendered size; its one-line natural
+    // layout is the fit test (its native rasterizer already bounds pictures).
+    let whole_fits = !parent.contains(['\r', '\n'])
+        && match &full {
+            TextLayout::Galley(_) => fits(&full),
+            TextLayout::Shaped { .. } => fits(&layout(detail, f32::INFINITY)),
+        };
+    if whole_fits {
+        return (full, false);
+    }
+    // A multiline name also has a useful final part. Whitespace here is
+    // presentation only: the authored value, search keys and receipt stay
+    // byte-for-byte intact.
+    let tail = if parent.contains(['\r', '\n']) {
+        std::borrow::Cow::Owned(parent.replace(['\r', '\n'], " "))
+    } else {
+        std::borrow::Cow::Borrowed(parent)
+    };
+    let mut starts = [0; MAX_PARENT_TAIL_GRAPHEMES];
+    let mut count = 0;
+    for (index, _) in tail.grapheme_indices(true).rev().take(MAX_PARENT_TAIL_GRAPHEMES) {
+        if index == 0 {
+            break;
+        }
+        starts[count] = index;
+        count += 1;
+    }
+    let candidate = |keep: usize| {
+        let caption = format!("{dimensions}   ·   …{}", &tail[starts[keep - 1]..]);
+        let words = layout(&caption, f32::INFINITY);
+        fits(&words).then_some(words)
+    };
+    if count == 0 {
+        return (full, true);
+    }
+    let Some(mut selected) = candidate(1) else { return (full, true) };
+    // Test an actual fitting suffix, then try larger ones at bounded cost.
+    // Typography need not be strictly monotone under added graphemes;
+    // only a native layout that independently fits can become selected.
+    let (mut kept, mut limit) = (1, count + 1);
+    while kept + 1 < limit {
+        let next = kept + (limit - kept) / 2;
+        if let Some(words) = candidate(next) {
+            kept = next;
+            selected = words;
+        } else {
+            limit = next;
+        }
+    }
+    (selected, true)
 }
 
 fn row_id(generation: Option<u64>, revision: u64, row: usize) -> Id {
@@ -1318,8 +1401,13 @@ impl FinderSearch {
                                     for at in range {
                                         let row = &index.rows()[self.rows[at]];
                                         let (width, height) = if self.print_enabled { row.saved_dimensions() } else { (row.width, row.height) };
-                                        let detail = format!("{} × {}{}", width, height,
-                                            row.stack_title().map_or(String::new(), |name| format!("   ·   {name}")));
+                                        let mut detail = format!("{width} × {height}");
+                                        let dimensions_end = detail.len();
+                                        let parent = row.stack_title();
+                                        if let Some(name) = parent {
+                                            detail.push_str("   ·   ");
+                                            detail.push_str(name);
+                                        }
                                         let (rect, _) = ui.allocate_exact_size(
                                             egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::hover());
                                         let response = ui.interact(rect, row_id(self.generation, self.revision, self.rows[at]), egui::Sense::click());
@@ -1331,12 +1419,20 @@ impl FinderSearch {
                                         let ink = ui.visuals().text_color();
                                         let left = rect.left() + 8.0;
                                         let width = (rect.width() - 16.0).max(1.0);
-                                        for (caption, size, top) in [(&*row.title, 16.0, 3.0), (&*detail, 13.0, 24.0)] {
-                                            let text = super::one_line(ui, caption, size, crate::look::Weight::Regular, ink, width);
-                                            crate::look::draw_layout(ui.painter(), egui::pos2(left, rect.top() + top), text, ink);
-                                        }
-                                        response.widget_info(|| egui::WidgetInfo::labeled(
-                                            egui::Role::Button, true, format!("{} — {}", row.title, detail)));
+                                        let title = super::one_line(ui, &row.title, 16.0, crate::look::Weight::Regular, ink, width);
+                                        crate::look::draw_layout(ui.painter(), egui::pos2(left, rect.top() + 3.0), title, ink);
+                                        let (details, shortened) = row_detail_layout(ui, &detail, &detail[..dimensions_end], parent, ink, width);
+                                        crate::look::draw_layout(ui.painter(), egui::pos2(left, rect.top() + DETAIL_TOP), details, ink);
+                                        let label = || format!("{} — {}", row.title, detail);
+                                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label()));
+                                        // The accessible name is already complete. Build the
+                                        // same complete visual tip only when actually hovered.
+                                        let response = if shortened {
+                                            response.on_hover_ui(|ui| {
+                                                ui.set_max_width(ui.spacing().tooltip_width);
+                                                ui.label(label());
+                                            })
+                                        } else { response };
                                         if response.clicked() {
                                             chosen = Some(at);
                                             ui.ctx().memory_mut(|memory| memory.request_focus(query_id()));
@@ -2724,6 +2820,196 @@ mod tests {
         assert_eq!(search.status, Status::Ready, "unsupported preview cannot hide useful search metadata");
         search.close();
         assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+        assert_eq!(contents(&root.0), before);
+    }
+
+    #[test]
+    fn native_finder_same_title_rows_keep_distinct_parent_suffix_and_exact_accessible_owner() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        let root = Scratch::new("same-name-stack-parent-detail");
+        let common = "Archive of shared long collection notes ".repeat(24);
+        let parents = [
+            ("east", format!("{common}e\u{301} EAST")),
+            ("west", format!("{common}e\u{301} WEST")),
+            ("short", "Compact stack".to_owned()),
+        ];
+        for (directory, parent) in &parents {
+            root.artwork(&format!("{directory}/painting"), "Study", 32);
+            fs::write(
+                root.0.join(directory).join("stack.json"),
+                serde_json::to_vec(&serde_json::json!({"name": parent})).unwrap(),
+            )
+            .unwrap();
+        }
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 3);
+        let index = search.index.as_ref().unwrap().clone();
+        let rows = search.rows.clone();
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        ctx.enable_accesskit();
+        let comparison_ctx = Context::default();
+        crate::look::install_fonts_now(&comparison_ctx);
+        let frame = |search: &mut FinderSearch, events, screen_width| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screen_width, 650.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), 0))
+        };
+        let title_of = |at: usize| index.rows()[rows[at]].stack_title().unwrap();
+        let east = rows.iter().position(|&i| index.rows()[i].stack_title().unwrap().ends_with("EAST")).unwrap();
+        let west = rows.iter().position(|&i| index.rows()[i].stack_title().unwrap().ends_with("WEST")).unwrap();
+        let short = rows.iter().position(|&i| index.rows()[i].stack_title() == Some("Compact stack")).unwrap();
+        let id = |s: &FinderSearch, at| row_id(s.generation, s.revision, rows[at]);
+        // Read the actual characters in the painted galley's visible row,
+        // not its original LayoutJob string (which includes elided text).
+        fn detail_galley<'a>(shape: &'a egui::Shape, at: egui::Pos2) -> Option<&'a egui::Galley> {
+            match shape {
+                egui::Shape::Text(text) if text.pos == at => Some(&text.galley),
+                egui::Shape::Vec(all) => all.iter().find_map(|shape| detail_galley(shape, at)),
+                _ => None,
+            }
+        }
+        for screen_width in [480.0, 760.0] {
+            for _ in 0..2 {
+                frame(&mut search, vec![], screen_width).textures_delta.clear();
+            }
+            let mut output = frame(&mut search, vec![], screen_width);
+            let access = output.platform_output.accesskit_update.as_ref().unwrap();
+            let mut shown = Vec::new();
+            for at in 0..rows.len() {
+                let owner = id(&search, at);
+                let rect = ctx.read_response(owner).unwrap().rect;
+                assert_eq!(rect.height(), ROW_HEIGHT);
+                let position = egui::pos2(rect.left() + 8.0, rect.top() + DETAIL_TOP);
+                let galley = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| detail_galley(&shape.shape, position))
+                    .expect("visible detail");
+                assert_eq!(galley.rows.len(), 1);
+                assert!(!galley.elided);
+                assert!(galley.size().x <= rect.width() - 16.0);
+                shown.push(galley.rows[0].row.text());
+                let (_, node) = access.nodes.iter().find(|(node, _)| *node == owner.accesskit_id()).unwrap();
+                let expected = format!("Study — 32 × 32   ·   {}", title_of(at));
+                assert_eq!(node.label(), Some(expected.as_str()));
+                assert_eq!(node.role(), egui::accesskit::Role::Button);
+            }
+            for (at, last) in [(east, "EAST"), (west, "WEST")] {
+                let tail = shown[at].strip_prefix("32 × 32   ·   …").unwrap();
+                assert!(tail.ends_with(last), "parent's identifying end is visible: {tail}");
+                let parent = title_of(at);
+                assert!(parent.ends_with(tail));
+                let start = parent.len() - tail.len();
+                assert!(parent.grapheme_indices(true).any(|(index, _)| index == start));
+            }
+            assert_ne!(shown[east], shown[west]);
+            assert_eq!(shown[short], "32 × 32   ·   Compact stack");
+            // Measure the literal former end-eliding detail at the actual
+            // row's same font, width and density. Its visible parent text
+            // really did collide despite the two distinct immutable titles.
+            let room = ctx.read_response(id(&search, east)).unwrap().rect.width() - 16.0;
+            let mut former = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(screen_width, 650.0))),
+                ..Default::default()
+            };
+            let mut comparison = comparison_ctx.clone().run_ui(raw, |ui| {
+                former.clear();
+                for at in [east, west] {
+                    let full = format!("32 × 32   ·   {}", title_of(at));
+                    let old = super::super::one_line(
+                        ui,
+                        &full,
+                        DETAIL_SIZE,
+                        crate::look::Weight::Regular,
+                        ui.visuals().text_color(),
+                        room,
+                    );
+                    let crate::look::TextLayout::Galley(old) = old else { panic!("ordinary font path") };
+                    assert!(old.elided);
+                    former.push(old.rows[0].row.text());
+                }
+            });
+            comparison.textures_delta.clear();
+            assert_eq!(former.len(), 2);
+            assert_eq!(former[0], former[1]);
+            output.textures_delta.clear();
+        }
+
+        // A narrow actual row that only has room for the last combining
+        // sequence must keep it whole; an infinitely small room falls back
+        // to the normal one-line geometry with the full tooltip available.
+        // Also exercise the same native shaped path used for non-Latin
+        // captions instead of assuming egui glyph widths describe it.
+        let mut exact = comparison_ctx.clone().run_ui(egui::RawInput::default(), |ui| {
+            let ink = ui.visuals().text_color();
+            let dimensions = "32 × 32";
+            let parent = format!("{}e\u{301}", "Long parent ".repeat(40));
+            let full = format!("{dimensions}   ·   {parent}");
+            let last = format!("{dimensions}   ·   …e\u{301}");
+            let room = super::super::one_line(ui, &last, DETAIL_SIZE, crate::look::Weight::Regular, ink, f32::INFINITY)
+                .size()
+                .x;
+            let (layout, shortened) = row_detail_layout(ui, &full, dimensions, Some(&parent), ink, room);
+            assert!(shortened && layout.size().x <= room);
+            let crate::look::TextLayout::Galley(layout) = layout else { panic!("ordinary font path") };
+            assert!(layout.text().ends_with("e\u{301}"));
+            let suffix = layout.text().strip_prefix("32 × 32   ·   …").unwrap();
+            assert!(parent.ends_with(suffix));
+            assert!(parent.grapheme_indices(true).any(|(at, _)| at == parent.len() - suffix.len()));
+            let (_, shortened) = row_detail_layout(ui, &full, dimensions, Some(&parent), ink, 1.0);
+            assert!(shortened);
+
+            let parent = format!("{}خاتمة", "مجموعة طويلة ".repeat(40));
+            let full = format!("{dimensions}   ·   {parent}");
+            let (layout, shortened) = row_detail_layout(ui, &full, dimensions, Some(&parent), ink, 320.0);
+            assert!(shortened && layout.size().x <= 320.0);
+            let caption = match layout {
+                crate::look::TextLayout::Galley(galley) => galley.text().to_owned(),
+                crate::look::TextLayout::Shaped { texture, .. } => {
+                    let (words, ink) = crate::look::shaped_words(texture.id()).unwrap();
+                    assert!(ink.is_positive());
+                    words
+                }
+            };
+            let suffix = caption.strip_prefix("32 × 32   ·   …").unwrap();
+            assert!(suffix.ends_with("خاتمة") && parent.ends_with(suffix));
+            assert!(parent.grapheme_indices(true).any(|(at, _)| at == parent.len() - suffix.len()));
+        });
+        exact.textures_delta.clear();
+
+        // Both visible rows still own their real indexed identities. An
+        // accessible activation must choose the corresponding parent,
+        // without introducing a new identity/open path or changing order.
+        for at in [east, west] {
+            let target_node = id(&search, at).accesskit_id();
+            let mut output = frame(
+                &mut search,
+                vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node,
+                    data: None,
+                })],
+                760.0,
+            );
+            output.textures_delta.clear();
+            assert_eq!(search.selected, Some(at));
+            assert_eq!(search.index.as_ref().unwrap().rows()[search.rows[at]].stack_title(), Some(title_of(at)));
+            search.verify();
+            wait(&mut search, |s| s.verification.is_some());
+            assert_eq!(search.verification, Some(Ok(())));
+        }
+        assert_eq!(search.rows, rows);
+        assert_eq!(index.query("EAST", None, FinderSort::GalleryOrder).unwrap(), [rows[east]]);
+        assert_eq!(index.query("WEST", None, FinderSort::GalleryOrder).unwrap(), [rows[west]]);
         assert_eq!(contents(&root.0), before);
     }
 

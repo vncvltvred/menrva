@@ -2910,6 +2910,7 @@ dependencies = [
  "rustix 1.1.5",
  "serde_json",
  "swash",
+ "unicode-segmentation",
  "wayland-backend",
  "wayland-client",
  "wayland-protocols",
