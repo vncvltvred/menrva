@@ -95,9 +95,17 @@ pub(crate) const TOLD: &[PluginEvent] = &[
     PluginEvent::ViewChange,
 ];
 
+/// A registration is not a name. Allocate a process-unique receipt, separate from timers and
+/// requests, never reused even when the identical registration is made again.
+pub(crate) fn callback_registration() -> Option<u64> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()
+}
+
 /// A command a plugin added (`commands.register`): run by name, `<plugin id>:<name>`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct OwnCommand {
+    pub registration: u64,
     pub name: String,
     pub label: String,
     pub group: String,
@@ -107,6 +115,7 @@ pub(crate) struct OwnCommand {
 /// actions are, and tapping it runs `command`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MenuItem {
+    pub registration: u64,
     pub action: PluginAction,
     pub command: String,
 }

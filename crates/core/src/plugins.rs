@@ -53,8 +53,8 @@ use craft_plugin_host::trust::Shipped;
 pub use drawn::{DrawnAlign, DrawnOp, DrawnPanel, DrawnPointer, DrawnRect};
 pub use sizing::SizeDrag;
 pub use v2::{
-    FULL_ACCESS_WARNING, PickedFile, PluginHeader, PluginPick, PluginPickFrom, PluginPlatform, PluginRequest,
-    PluginResponse, SafeModeOffer,
+    FULL_ACCESS_WARNING, OwnedMenuAction, PickedFile, PlacedPluginAction, PluginHeader, PluginPick, PluginPickFrom,
+    PluginPlatform, PluginRequest, PluginResponse, SafeModeOffer,
 };
 pub(crate) use v2::{HostPlatform, short_key};
 pub use web::{WEB_PANEL_SCHEME, WebAnswer, WebPanel};
@@ -1673,6 +1673,13 @@ impl Plugins {
         self.note_live();
     }
 
+    /// The manifest action rows in the same order used by the exported actions_in.
+    fn manifest_actions_in(&self, place: PluginPlace) -> Vec<PluginAction> {
+        let list = self.listed();
+        let on = list.files.iter().filter(|p| p.on && p.problem.is_none()).map(|p| list.shown(p));
+        on.flat_map(|p| p.actions.into_iter().filter(|a| a.place == place)).collect()
+    }
+
     fn open_panel(&self) -> MutexGuard<'_, Option<OpenPanel>> {
         self.panel.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -2755,11 +2762,7 @@ impl Plugins {
 
     /// The actions listed in `place` now, of the plugins that are on.
     pub fn actions_in(&self, place: PluginPlace) -> Vec<PluginAction> {
-        let mut actions: Vec<PluginAction> = {
-            let list = self.listed();
-            let on = list.files.iter().filter(|p| p.on && p.problem.is_none()).map(|p| list.shown(p));
-            on.flat_map(|p| p.actions.into_iter().filter(|a| a.place == place)).collect()
-        };
+        let mut actions = self.manifest_actions_in(place);
         actions.extend(self.v2_actions_in(place));
         actions
     }

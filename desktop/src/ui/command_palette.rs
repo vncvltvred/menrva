@@ -200,7 +200,7 @@ impl Interface {
         ] {
             add("Files", name, k, Target::File(t))
         }
-        let mut showing = self.action_showing(session);
+        let mut showing = self.action_showing(session, false);
         // No index-based plugin controls, exports, or plugins' transient actions.
         showing.plugin_actions.clear();
         showing.plugin_controls.clear();

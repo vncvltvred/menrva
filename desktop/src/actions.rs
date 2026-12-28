@@ -16,9 +16,9 @@ use egui::{
     Align2, Color32, ColorImage, Id, Order, Painter, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use menrva_core::{
-    CanvasSession, ColourWheelSide, PanelRow, PluginAction, PluginColour, PluginControl, PluginInfo, PluginPanel,
-    PluginSlider, PluginSource, Plugins, SizeDrag, colour_wheel_place, plugin_colour_rgb, plugin_colour_within,
-    plugin_slider_on_knob,
+    CanvasSession, ColourWheelSide, OwnedMenuAction, PanelRow, PlacedPluginAction, PluginColour, PluginControl,
+    PluginInfo, PluginPanel, PluginSlider, PluginSource, Plugins, SizeDrag, colour_wheel_place, plugin_colour_rgb,
+    plugin_colour_within, plugin_slider_on_knob,
 };
 
 use crate::alert::{Alert, Answer};
@@ -358,7 +358,7 @@ pub struct Showing {
     pub plugin_exports: Vec<String>,
     /// The controls and actions plugins put in the Canvas tab, after its own rows.
     pub plugin_controls: Vec<PluginControl>,
-    pub plugin_actions: Vec<PluginAction>,
+    pub plugin_actions: Vec<PlacedPluginAction>,
     /// A plugin lets the bars move: Edit Layout follows those rows.
     pub edit_layout: bool,
 }
@@ -384,7 +384,8 @@ fn plugin_placed_rows(showing: &Showing) -> Vec<Row> {
         PluginControl::Folder { control } => Row::Button(kept_label(&control.label), None, None),
         PluginControl::Colour { control } => Row::Button(kept_label(&control.label), None, None),
     });
-    let actions = showing.plugin_actions.iter().map(|action| Row::Button(kept_label(&action.label), None, None));
+    let actions =
+        showing.plugin_actions.iter().map(|action| Row::Button(kept_label(&action.action().label), None, None));
     // each by its place, as far as a number counts
     controls
         .chain(actions)
@@ -761,6 +762,8 @@ pub struct Actions {
     plugin_moved: Option<(String, f32)>,
     /// The key of a plugin's action tapped, for the app to run.
     plugin_action: Option<String>,
+    /// A registered Canvas-tab action, not just its public key.
+    owned_plugin_action: Option<OwnedMenuAction>,
     /// Pen buttons: the button whose choices are listed (true: the second), or none.
     pen_picking: Option<bool>,
     /// A plugin's choice menu, and the setting it picks for.
@@ -1226,7 +1229,16 @@ impl Actions {
         let i = usize::from(i);
         let Some(control) = showing.plugin_controls.get(i) else {
             let action = showing.plugin_actions.get(i.checked_sub(showing.plugin_controls.len())?)?;
-            self.plugin_action = Some(action.key.clone());
+            match action {
+                PlacedPluginAction::Manifest(action) => {
+                    self.owned_plugin_action = None;
+                    self.plugin_action = Some(action.key.clone());
+                }
+                PlacedPluginAction::Registered(action) => {
+                    self.plugin_action = None;
+                    self.owned_plugin_action = Some(action.clone());
+                }
+            }
             return Some(Act::PluginAction);
         };
         let changed = match control {
@@ -1248,6 +1260,10 @@ impl Actions {
     /// The key of the plugin action last tapped, once ([`Act::PluginAction`]).
     pub fn take_plugin_action(&mut self) -> Option<String> {
         self.plugin_action.take()
+    }
+
+    pub fn take_owned_plugin_action(&mut self) -> Option<OwnedMenuAction> {
+        self.owned_plugin_action.take()
     }
 
     /// The key of the texture control whose row was last clicked, once: its Textures sheet opens.
@@ -1698,6 +1714,7 @@ impl Actions {
         self.curve.close();
         self.swipes.clear();
         self.card_press = None;
+        self.owned_plugin_action = None;
     }
 
     /// The tabs page: the title, the tabs, and the open tab's groups (the Plugins tab's: its list,
@@ -1795,7 +1812,7 @@ impl Actions {
                         if g > 0 {
                             ui.add_space(GROUP_GAP);
                         }
-                        let (t, cells) = group_view(ui, group, g, &mut self.swipes);
+                        let (t, cells) = group_view_placed(ui, group, g, &mut self.swipes, Some(showing));
                         tapped = tapped.or(t);
                         // Brush scaling's menu hangs beside its row
                         if let Some(at) = group
@@ -3559,6 +3576,16 @@ fn choice_group(ui: &Ui, rect: Rect, labels: &[&str], chosen: usize, g: usize) -
 /// faint lines between them (none between sliders). Returns what was tapped, and where each row
 /// is.
 fn group_view(ui: &mut Ui, rows: &[Row], g: usize, swipes: &mut Swipes) -> (Option<Tapped>, Vec<Rect>) {
+    group_view_placed(ui, rows, g, swipes, None)
+}
+
+fn group_view_placed(
+    ui: &mut Ui,
+    rows: &[Row],
+    g: usize,
+    swipes: &mut Swipes,
+    showing: Option<&Showing>,
+) -> (Option<Tapped>, Vec<Rect>) {
     let width = ui.available_width();
     let mut rows = rows.iter().peekable();
     if let Some(Row::Heading(label)) = rows.peek() {
@@ -3600,7 +3627,20 @@ fn group_view(ui: &mut Ui, rows: &[Row], g: usize, swipes: &mut Swipes) -> (Opti
         let switch_at = pos2(cell.right() - 8.0 - 63.0, cell.center().y - 14.0);
         match row {
             Row::Button(label, value, act) => {
-                let response = ui.interact(cell, ui.scope_id().with(("row", g, i)), Sense::click());
+                // egui admits a press using the previous pass's widget. A different registration
+                // in the same row (even with identical text and key) cannot accept its release.
+                let owned = match (act, showing) {
+                    (Some(Act::PluginPlaced(at)), Some(showing)) => usize::from(*at)
+                        .checked_sub(showing.plugin_controls.len())
+                        .and_then(|i| showing.plugin_actions.get(i))
+                        .and_then(PlacedPluginAction::callback_identity),
+                    _ => None,
+                };
+                let id = owned.map_or_else(
+                    || ui.scope_id().with(("row", g, i)),
+                    |receipt| ui.scope_id().with(("registered plugin action", receipt)), // i18n: literal
+                );
+                let response = ui.interact(cell, id, Sense::click());
                 button_row(ui, &response, cell, corners, label, *value, act.is_some());
                 if response.clicked() {
                     tapped = act.map(Tapped::Act);
@@ -4835,6 +4875,108 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn native_canvas_registered_action_press_rejects_same_name_readded_menu_row() {
+        let dir = std::env::temp_dir().join(format!("menrva-registered-canvas-action-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        assert!(plugins.set_restricted(false));
+        let id = "io.github.artcraftandroid.krita-brushes";
+        assert!(plugins.set_on(id.into(), true));
+        let Some(gpu) = menrva_gpu::Gpu::headless().ok() else { return };
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        session.show_in(400, 240);
+        session.use_plugins(Arc::clone(&plugins));
+        let wait = |what: &str, ready: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !ready() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "waited for {what}");
+                session.use_plugins(Arc::clone(&plugins));
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let switch = format!("{id}.references");
+        wait("the installed reference switch", &|| plugins.set_switch(switch.clone(), true));
+        let key = format!("{id}.references");
+        let showing = || {
+            let rows: Vec<_> = plugins
+                .placed_actions_in(menrva_core::PluginPlace::Canvas)
+                .into_iter()
+                .filter(|a| a.action().key == key)
+                .collect();
+            Showing { plugin_actions: rows, ..Default::default() }
+        };
+        wait("the registered Canvas row", &|| showing().plugin_actions.len() == 1);
+        let first = showing();
+        let first_identity = first.plugin_actions[0].callback_identity().unwrap();
+        let PlacedPluginAction::Registered(stale_worker) = first.plugin_actions[0].clone() else {
+            panic!("registered row")
+        };
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut time = 0.0;
+        let mut swipes = Swipes::new();
+        let mut frame = |showing: &Showing, events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 240.0))),
+                time: Some(time),
+                events,
+                ..RawInput::default()
+            };
+            let mut result = None;
+            let mut cells = Vec::new();
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                let rows = plugin_placed_rows(showing);
+                (result, cells) = group_view_placed(ui, &rows, 1, &mut swipes, Some(showing));
+            });
+            output.textures_delta.clear();
+            (result, cells)
+        };
+        let _ = frame(&first, Vec::new());
+        let at = frame(&first, Vec::new()).1[0].center();
+        assert!(frame(&first, vec![Event::PointerMoved(at)]).0.is_none());
+        assert!(frame(&first, vec![press(at, true)]).0.is_none());
+
+        // The real plugin removes its Canvas row on disabling the reference feature and
+        // re-registers the same command/menu ids and words when enabled again.
+        assert!(plugins.set_switch(switch.clone(), false));
+        wait("the real row removed", &|| showing().plugin_actions.is_empty());
+        assert!(plugins.set_switch(switch, true));
+        wait("the same displayed row re-registered", &|| showing().plugin_actions.len() == 1);
+        let replacement = showing();
+        assert_eq!(first.plugin_actions[0].action(), replacement.plugin_actions[0].action());
+        assert_ne!(first_identity, replacement.plugin_actions[0].callback_identity().unwrap());
+        let (stale, cells) = frame(&replacement, vec![press(at, false)]);
+        assert_eq!(cells[0].center(), at, "exact same row location and label");
+        assert!(stale.is_none(), "a held old row is not a click on its successor");
+        assert!(!plugins.run_owned_menu_action(stale_worker, Arc::clone(&session)));
+        assert!(plugins.panel().is_none() && !session.arranging_pictures());
+
+        // A fresh real click follows the normal production row-selection owner and callback path.
+        let _ = frame(&replacement, vec![Event::PointerMoved(at)]);
+        assert!(frame(&replacement, vec![press(at, true)]).0.is_none());
+        let event = frame(&replacement, vec![press(at, false)]).0;
+        let Some(Tapped::Act(Act::PluginPlaced(index))) = event else { panic!("fresh row did not activate") };
+        let mut actions = Actions::default();
+        let mut prefs = Prefs { plugins: Arc::clone(&plugins), ..Default::default() };
+        assert_eq!(actions.plugin_placed(&replacement, &mut prefs, index), Some(Act::PluginAction));
+        assert!(actions.take_plugin_action().is_none(), "never fall back to the current name");
+        let receipt = actions.take_owned_plugin_action().unwrap();
+        assert!(plugins.run_owned_menu_action(receipt, Arc::clone(&session)));
+        wait("the actual reference plugin processing the fresh click", &|| {
+            plugins.panel().is_some_and(|p| p.title == "Reference pictures")
+        });
+        assert!(session.arranging_pictures());
+        assert_eq!(gpu.errors(), 0);
+        plugins.close_panel();
+        assert!(plugins.set_on(id.into(), false));
+        drop((actions, prefs, session, plugins));
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("NATIVE REGISTERED CANVAS ROW SAME POSITION REPLACEMENT REFUSAL AND FRESH CALLBACK EXECUTED");
     }
 
     #[test]

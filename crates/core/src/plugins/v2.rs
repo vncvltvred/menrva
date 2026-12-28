@@ -26,6 +26,70 @@ use crate::commands::{AppCommand, CommandInfo};
 use crate::plugin_host::{FolderPickAnswer, HostShared, PluginEvent};
 use crate::plugin_run::Stop;
 
+/// One live action on a Rust interface's list. Manifest actions keep their existing named API;
+/// a running plugin's registered row carries exactly the callback it displayed.
+#[derive(Clone, Debug)]
+pub enum PlacedPluginAction {
+    Manifest(super::PluginAction),
+    Registered(OwnedMenuAction),
+}
+
+impl PlacedPluginAction {
+    pub fn action(&self) -> &super::PluginAction {
+        match self {
+            Self::Manifest(action) => action,
+            Self::Registered(owned) => &owned.action,
+        }
+    }
+
+    /// A widget id component unique to both the menu and its target command registration.
+    pub fn callback_identity(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Manifest(_) => None,
+            Self::Registered(owned) => Some(owned.callback_identity()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MenuTarget {
+    App,
+    Registered { host: std::sync::Weak<HostShared>, registration: u64 },
+    Missing,
+}
+
+/// Rust-only receipt for a displayed menu callback. It never keeps a stopped plugin alive.
+#[derive(Clone, Debug)]
+pub struct OwnedMenuAction {
+    pub action: super::PluginAction,
+    host: std::sync::Weak<HostShared>,
+    registration: u64,
+    command: String,
+    target: MenuTarget,
+}
+
+impl OwnedMenuAction {
+    fn callback_identity(&self) -> (u64, u64) {
+        let target = match &self.target {
+            MenuTarget::Registered { registration, .. } => *registration,
+            _ => 0,
+        };
+        (self.registration, target)
+    }
+
+    fn menu_is_live(&self, host: &HostShared, registry: &crate::plugin_host::Registry) -> bool {
+        !host.stopping()
+            && registry
+                .menu_items
+                .iter()
+                .any(|m| m.registration == self.registration && m.action == self.action && m.command == self.command)
+    }
+
+    fn target_is_live(&self, host: &HostShared, registry: &crate::plugin_host::Registry, registration: u64) -> bool {
+        !host.stopping() && registry.commands.iter().any(|c| c.registration == registration && c.name == self.command)
+    }
+}
+
 /// The app's way to do what plugins ask that only the platform can: woken to read what a plugin
 /// changed, a request made, a file picked. Called from plugins' threads, never the interface's.
 #[uniffi::export(with_foreign)]
@@ -1107,6 +1171,99 @@ impl Plugins {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// The actual displayed actions, keeping a runtime registration receipt rather than just a
+    /// name for dynamic menus. No changes to the platforms' existing PluginAction record.
+    pub fn placed_actions_in(&self, place: PluginPlace) -> Vec<PlacedPluginAction> {
+        let mut actions: Vec<_> =
+            self.manifest_actions_in(place).into_iter().map(PlacedPluginAction::Manifest).collect();
+        let hosts = self.hooks.v2_hosts();
+        for host in &hosts {
+            let menus: Vec<_> =
+                host.registry().menu_items.iter().filter(|m| m.action.place == place).cloned().collect();
+            for menu in menus {
+                let target = if menu.command.contains(':') {
+                    hosts
+                        .iter()
+                        .find_map(|target| {
+                            let registry = target.registry();
+                            registry.commands.iter().find(|c| c.name == menu.command).map(|c| MenuTarget::Registered {
+                                host: Arc::downgrade(target),
+                                registration: c.registration,
+                            })
+                        })
+                        .unwrap_or(MenuTarget::Missing)
+                } else {
+                    MenuTarget::App
+                };
+                actions.push(PlacedPluginAction::Registered(OwnedMenuAction {
+                    action: menu.action,
+                    host: Arc::downgrade(host),
+                    registration: menu.registration,
+                    command: menu.command,
+                    target,
+                }));
+            }
+        }
+        actions
+    }
+
+    /// Run exactly the registered menu callback displayed on the captured artwork. A removed
+    /// and re-added row or command with the very same name is a different registration.
+    pub fn run_owned_menu_action(&self, menu: OwnedMenuAction, session: Arc<crate::CanvasSession>) -> bool {
+        if session.shared.lock().editor_open() || self.open_artwork().is_none_or(|open| !Arc::ptr_eq(&open, &session)) {
+            return false;
+        }
+        let current = |owner: &std::sync::Weak<HostShared>| {
+            let host = owner.upgrade()?;
+            self.hooks.v2_host(&host.id).filter(|live| Arc::ptr_eq(live, &host) && !live.stopping())
+        };
+        let Some(host) = current(&menu.host) else { return false };
+        let ran = match &menu.target {
+            MenuTarget::Missing => false,
+            MenuTarget::App => {
+                let mut source = host.registry();
+                if !menu.menu_is_live(&host, &source) {
+                    return false;
+                }
+                source.at = None;
+                drop(source);
+                self.run_app_command(&menu.command, &Value::Null)
+            }
+            MenuTarget::Registered { host: command_owner, registration } => {
+                let Some(target) = current(command_owner) else { return false };
+                let event = || json!({ "type": "command", "command": menu.command, "args": Value::Null });
+                if Arc::ptr_eq(&host, &target) {
+                    let mut registry = host.registry();
+                    if !menu.menu_is_live(&host, &registry) || !menu.target_is_live(&target, &registry, *registration) {
+                        return false;
+                    }
+                    registry.at = None;
+                    target.post(event());
+                } else {
+                    // Two registries, always in the same id order. Keep both receipts admitted
+                    // through queueing; never resolve a second time by a user-visible name.
+                    let (mut source, destination) = if host.id < target.id {
+                        (host.registry(), target.registry())
+                    } else {
+                        let destination = target.registry();
+                        (host.registry(), destination)
+                    };
+                    if !menu.menu_is_live(&host, &source) || !menu.target_is_live(&target, &destination, *registration)
+                    {
+                        return false;
+                    }
+                    source.at = None;
+                    target.post(event());
+                }
+                true
+            }
+        };
+        if ran {
+            self.wake();
+        }
+        ran
     }
 
     // ---- panels

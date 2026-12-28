@@ -1579,6 +1579,103 @@ fn package_with_page(manifest: &Value, module: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn native_owned_registered_canvas_action_refuses_identical_replacement_callbacks() {
+    use crate::plugin_api::call;
+    use crate::plugin_host::HostShared;
+    let dir = store("owned-menu-action");
+    let plugins = Plugins::with_store(dir.clone());
+    let session = crate::CanvasSession::new(10, 10);
+    session.use_plugins(Arc::clone(&plugins));
+    let host =
+        |id: &str| HostShared::new(id.into(), "1.0.0".into(), None, Arc::downgrade(&plugins), Default::default());
+    let source = host(HELLO);
+    plugins.hooks.put_on_v2(Arc::clone(&source));
+    let mut state = crate::plugin_host::tests::state_of(Arc::clone(&source));
+    let register = json!({ "name": "go", "label": "Go" }); // i18n: literal
+    let item = json!({ "id": "same", "label": "Same", "command": "go", "place": "canvas" }); // i18n: literal
+    let name = format!("{HELLO}:go");
+    let key = format!("{HELLO}.same");
+    assert_eq!(call(&mut state, "commands.register", register.clone()), Ok(json!({ "name": name })));
+    assert_eq!(call(&mut state, "ui.menu_item", item.clone()), Ok(json!({ "key": key })));
+    let obtain = || {
+        let place = PluginPlace::Canvas;
+        let owned = plugins.placed_actions_in(place);
+        let former = plugins.actions_in(place);
+        let shown: Vec<_> = owned.iter().map(|a| a.action().clone()).collect();
+        assert_eq!(shown, former, "the foreign-platform display API stays the same");
+        let row = owned.into_iter().find(|a| a.action().key == key).expect("registered row"); // i18n: literal
+        let identity = row.callback_identity().unwrap();
+        let PlacedPluginAction::Registered(action) = row else { panic!("not a registration") };
+        (identity, action)
+    };
+    let (first, old) = obtain();
+    assert_eq!(call(&mut state, "commands.register", register.clone()), Ok(json!({ "name": name })));
+    let (second, fresh) = obtain();
+    assert_eq!(first.0, second.0, "the row itself was not registered again");
+    assert_ne!(first.1, second.1, "identical command registered again is a new callback owner");
+    assert!(!plugins.run_owned_menu_action(old, Arc::clone(&session)));
+    assert!(source.take_waiting().is_empty());
+    assert!(plugins.run_owned_menu_action(fresh.clone(), Arc::clone(&session)));
+    assert_eq!(source.take_waiting(), [json!({ "type": "command", "command": name, "args": null })]);
+
+    assert_eq!(call(&mut state, "ui.remove_menu_item", json!({ "id": "same" })), Ok(json!({ "removed": true })));
+    assert!(!plugins.run_owned_menu_action(fresh.clone(), Arc::clone(&session)));
+    assert!(source.take_waiting().is_empty());
+    assert_eq!(call(&mut state, "ui.menu_item", item.clone()), Ok(json!({ "key": key })));
+    let (third, now) = obtain();
+    assert_ne!(second.0, third.0);
+    assert_eq!(second.1, third.1);
+    assert!(!plugins.run_owned_menu_action(fresh, Arc::clone(&session)));
+    assert!(source.take_waiting().is_empty());
+    assert!(plugins.run_owned_menu_action(now.clone(), Arc::clone(&session)));
+    assert_eq!(source.take_waiting(), [json!({ "type": "command", "command": name, "args": null })]);
+
+    // A new host with the same plugin id, command name and row has neither old registration.
+    let replacement = host(HELLO);
+    plugins.hooks.put_on_v2(Arc::clone(&replacement));
+    let mut replace_state = crate::plugin_host::tests::state_of(Arc::clone(&replacement));
+    assert_eq!(call(&mut replace_state, "commands.register", register.clone()), Ok(json!({ "name": name })));
+    assert_eq!(call(&mut replace_state, "ui.menu_item", item), Ok(json!({ "key": key })));
+    let (fourth, current) = obtain();
+    assert_ne!(third, fourth);
+    assert!(!plugins.run_owned_menu_action(now, Arc::clone(&session)));
+    assert!(replacement.take_waiting().is_empty());
+    assert!(source.take_waiting().is_empty());
+
+    let another = crate::CanvasSession::new(10, 10);
+    another.use_plugins(Arc::clone(&plugins));
+    assert!(!plugins.run_owned_menu_action(current.clone(), Arc::clone(&session)));
+    assert!(replacement.take_waiting().is_empty());
+    assert!(plugins.run_owned_menu_action(current, Arc::clone(&another)));
+    assert_eq!(replacement.take_waiting(), [json!({ "type": "command", "command": name, "args": null })]);
+
+    // A menu can name another running plugin's command; use that exact host and registration
+    // rather than looking it up a second time after admitting the menu.
+    let target_id = "jane.other";
+    let target = host(target_id);
+    plugins.hooks.put_on_v2(Arc::clone(&target));
+    let mut target_state = crate::plugin_host::tests::state_of(Arc::clone(&target));
+    let target_name = format!("{target_id}:go");
+    assert_eq!(call(&mut target_state, "commands.register", register.clone()), Ok(json!({ "name": target_name })));
+    let cross = json!({ "id": "same", "label": "Same", "command": target_name, "place": "canvas" }); // i18n: literal
+    assert_eq!(call(&mut replace_state, "ui.menu_item", cross), Ok(json!({ "key": key })));
+    let (cross_identity, cross_old) = obtain();
+    assert_eq!(call(&mut target_state, "commands.register", register), Ok(json!({ "name": target_name })));
+    let (cross_new, valid) = obtain();
+    assert_ne!(cross_identity, cross_new);
+    assert!(!plugins.run_owned_menu_action(cross_old, Arc::clone(&another)));
+    assert!(replacement.take_waiting().is_empty() && target.take_waiting().is_empty());
+    assert!(plugins.run_owned_menu_action(valid, Arc::clone(&another)));
+    assert!(replacement.take_waiting().is_empty());
+    assert_eq!(target.take_waiting(), [json!({ "type": "command", "command": target_name, "args": null })]);
+    target.stop();
+    replacement.stop();
+    drop((target_state, replace_state, state, another, session, replacement, target, source, plugins));
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("NATIVE REGISTERED CANVAS ACTION EXACT MENU COMMAND HOST AND SESSION CUSTODY EXECUTED");
+}
+
+#[test]
 fn native_plugin_panel_status_matches_full_records_and_preserves_live_callbacks() {
     use crate::plugin_api::call;
     use crate::plugin_host::HostShared;

@@ -4085,7 +4085,7 @@ impl Interface {
         button: Rect,
         backdrops: &mut Vec<f32>,
     ) -> Rect {
-        let showing = self.action_showing(session);
+        let showing = self.action_showing(session, true);
         let (shown, act) = self.actions_panel.show(ctx, &mut self.look, button, &showing, &mut self.prefs, backdrops);
         // a live slider held: what it sets shows as it goes, and is kept as it is let go
         if let Some(keep) = self.actions_panel.hold_slider(ctx, &self.prefs, Some(session)) {
@@ -4103,7 +4103,7 @@ impl Interface {
         shown
     }
 
-    fn action_showing(&self, session: &CanvasSession) -> crate::actions::Showing {
+    fn action_showing(&self, session: &CanvasSession, placed_actions: bool) -> crate::actions::Showing {
         let assist = session.animation_settings();
         crate::actions::Showing {
             can_paste: self.can_paste(),
@@ -4123,7 +4123,11 @@ impl Interface {
             svg: session.exports_svg(),
             plugin_exports: session.plugin_exports().into_iter().map(|e| e.label).collect(),
             plugin_controls: self.prefs.plugins.controls_in(menrva_core::PluginPlace::Canvas),
-            plugin_actions: self.prefs.plugins.actions_in(menrva_core::PluginPlace::Canvas),
+            plugin_actions: if placed_actions {
+                self.prefs.plugins.placed_actions_in(menrva_core::PluginPlace::Canvas)
+            } else {
+                Vec::new()
+            },
             edit_layout: self.floating.layout.look().edit,
         }
     }
@@ -4137,7 +4141,14 @@ impl Interface {
                 }
             }
             Some(Act::PluginAction) => {
-                if let Some(key) = self.actions_panel.take_plugin_action() {
+                if let Some(owned) = self.actions_panel.take_owned_plugin_action() {
+                    self.open = None;
+                    let (plugins, session, ctx) = (Arc::clone(&self.prefs.plugins), Arc::clone(session), ctx.clone());
+                    std::thread::spawn(move || {
+                        plugins.run_owned_menu_action(owned, session);
+                        ctx.request_repaint();
+                    });
+                } else if let Some(key) = self.actions_panel.take_plugin_action() {
                     self.run_plugin_action(ctx, session, key);
                 }
             }

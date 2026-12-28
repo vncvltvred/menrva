@@ -858,10 +858,12 @@ fn commands_register(state: &HostState, args: &Value) -> Answer {
         None => crate::tr("Plugins").to_owned(),
     };
     let full = format!("{}:{name}", state.shared.id);
+    let registration = crate::plugin_host::callback_registration()
+        .ok_or_else(|| ApiError::refused("no command registration numbers remain"))?; // i18n: literal
     {
         let mut registry = state.shared.registry();
         registry.commands.retain(|c| c.name != full);
-        registry.commands.push(OwnCommand { name: full.clone(), label, group });
+        registry.commands.push(OwnCommand { registration, name: full.clone(), label, group });
     }
     mark(state);
     Ok(json!({ "name": full }))
@@ -1016,9 +1018,11 @@ fn ui_menu_item(state: &HostState, args: &Value) -> Answer {
     } else {
         format!("{}:{command}", state.shared.id)
     };
+    let registration = crate::plugin_host::callback_registration()
+        .ok_or_else(|| ApiError::refused("no menu registration numbers remain"))?; // i18n: literal
     {
         let mut registry = state.shared.registry();
-        let item = MenuItem { action: PluginAction { key: key.clone(), label, place }, command };
+        let item = MenuItem { registration, action: PluginAction { key: key.clone(), label, place }, command };
         match registry.menu_items.iter_mut().find(|m| m.action.key == key) {
             Some(was) => *was = item,
             None => registry.menu_items.push(item),
