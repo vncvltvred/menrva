@@ -31,7 +31,7 @@
 mod notes;
 
 use procraft_plugin::files::{FolderFile, Place};
-use procraft_plugin::gallery::{self, Document, Placing};
+use procraft_plugin::gallery::{self, Document};
 use procraft_plugin::serde_json::{Map, Value, json};
 use procraft_plugin::{Error, LogLevel, Plugin, call, events, files, timers, ui};
 
@@ -379,23 +379,30 @@ impl StorageFolder {
             let local = record.artwork.as_deref().and_then(|id| documents.iter().find(|d| d.document == id));
             // the gallery's copy, if it is as it was when the two were the same (what it holds, not
             // its being saved since), and isn't open
-            let unchanged = local.is_some_and(|d| record.revision.as_deref() == Some(d.revision.as_str()) && !d.open);
+            let unchanged = local.is_some_and(|d| {
+                !d.revision.is_empty() && record.revision.as_deref() == Some(d.revision.as_str()) && !d.open
+            });
             let from = Place::Folder(FOLDER.to_owned(), entry.name.clone());
             // changed on both sides: both kept, what came as a copy beside the gallery's
             let beside = |old: &Document| {
-                import_fingerprinted(entry, &from, Placing::Beside(&old.document), Some(COPY_NAMED))
+                import_fingerprinted(entry, &from, FolderImport::Beside(&old.document), Some(COPY_NAMED))
                     .map(|(_, sha256)| Record { stamp: Some(Stamp::of(entry)), sha256, ..record.clone() })
             };
             let made = match (local, unchanged) {
                 // newer there, the same here: it comes in over the gallery's copy, in its place;
                 // opened or changed as the file was read (a big one takes a while), both are kept
-                (Some(old), true) => match import_fingerprinted(entry, &from, Placing::Replace(&old.document), None) {
-                    Err(e) if e.code == "busy" => beside(old),
+                (Some(old), true) => match import_fingerprinted(
+                    entry,
+                    &from,
+                    FolderImport::Replace { document: &old.document, expected_revision: &old.revision },
+                    None,
+                ) {
+                    Err(e) if checked_refusal_can_keep_beside(&e) => beside(old),
                     made => made.map(|(new, sha256)| brought_record(entry, &new, sha256)),
                 },
                 (Some(old), false) => beside(old),
                 // one the gallery doesn't have
-                (None, _) => import_fingerprinted(entry, &from, Placing::New, None)
+                (None, _) => import_fingerprinted(entry, &from, FolderImport::New, None)
                     .map(|(new, sha256)| brought_record(entry, &new, sha256)),
             };
             match made {
@@ -429,19 +436,48 @@ fn export_fingerprinted(id: &str, to: &Place) -> procraft_plugin::Result<(procra
     Ok((exported, sha256))
 }
 
-fn import_fingerprinted(
-    entry: &FolderFile, from: &Place, placing: Placing<'_>, suffix: Option<&str>,
-) -> procraft_plugin::Result<(Document, Option<String>)> {
+/// Unlike the old SDK's general placement, destructive replacement always includes the revision
+/// actually used to decide that the local artwork was unchanged.
+enum FolderImport<'a> {
+    New,
+    Beside(&'a str),
+    Replace { document: &'a str, expected_revision: &'a str },
+}
+
+fn import_request(from: &Place, placing: FolderImport<'_>, suffix: Option<&str>) -> (&'static str, Value) {
     let mut args = from.to_json();
-    match placing {
-        Placing::New => {}
-        Placing::Beside(id) => args["beside"] = json!(id),
-        Placing::Replace(id) => args["replace"] = json!(id),
-    }
+    let method = match placing {
+        FolderImport::New => "gallery.import",
+        FolderImport::Beside(id) => {
+            args["beside"] = json!(id);
+            "gallery.import"
+        }
+        FolderImport::Replace { document, expected_revision } => {
+            args["replace"] = json!(document);
+            args["expected_revision"] = json!(expected_revision);
+            "gallery.import_checked"
+        }
+    };
     if let Some(suffix) = suffix {
         args["suffix"] = json!(suffix);
     }
-    let reply = call("gallery.import", &args)?;
+    (method, args)
+}
+
+/// A busy original before publication, or an older host without the checked method, is safe to
+/// preserve as a sibling copy. A retained or otherwise uncertain outcome is not safe to retry.
+fn checked_refusal_can_keep_beside(error: &Error) -> bool {
+    matches!(error.code.as_str(), "busy" | "unknown_method")
+}
+
+fn import_fingerprinted(
+    entry: &FolderFile,
+    from: &Place,
+    placing: FolderImport<'_>,
+    suffix: Option<&str>,
+) -> procraft_plugin::Result<(Document, Option<String>)> {
+    let (method, args) = import_request(from, placing, suffix);
+    let reply = call(method, &args)?;
     let sha256 = if reply.get("source_size").and_then(Value::as_u64) == Some(entry.size) {
         reply.get("source_sha256").and_then(Value::as_str).filter(|s| notes::valid_sha256(s)).map(str::to_owned)
     } else {
@@ -504,3 +540,48 @@ impl Plugin for StorageFolder {
 }
 
 procraft_plugin::export!(StorageFolder);
+
+#[cfg(test)]
+mod checked_import_tests {
+    use super::*;
+
+    #[test]
+    fn checked_replacement_request_always_names_the_observed_revision() {
+        let from = Place::Folder("picked".into(), "Source.doc".into());
+        let (method, args) =
+            import_request(&from, FolderImport::Replace { document: "a1", expected_revision: "opaque-old:7" }, None);
+        assert_eq!(method, "gallery.import_checked");
+        assert_eq!(
+            args,
+            json!({
+                "folder": "picked", "path": "Source.doc", "replace": "a1", "expected_revision": "opaque-old:7"
+            })
+        );
+        let (method, args) = import_request(&from, FolderImport::Beside("a1"), Some(COPY_NAMED));
+        assert_eq!(method, "gallery.import");
+        assert_eq!(
+            args,
+            json!({
+                "folder": "picked", "path": "Source.doc", "beside": "a1", "suffix": COPY_NAMED
+            })
+        );
+        let (method, args) = import_request(&from, FolderImport::New, None);
+        assert_eq!(method, "gallery.import");
+        assert_eq!(args, from.to_json());
+    }
+
+    #[test]
+    fn only_known_prepublication_checked_refusals_may_fall_back_to_a_copy() {
+        for (code, allowed) in [
+            ("busy", true),
+            ("unknown_method", true),
+            ("retained", false),
+            ("refused", false),
+            ("unsupported", false),
+            ("not_found", false),
+            ("bad_reply", false),
+        ] {
+            assert_eq!(checked_refusal_can_keep_beside(&Error { code: code.into(), message: String::new() }), allowed);
+        }
+    }
+}

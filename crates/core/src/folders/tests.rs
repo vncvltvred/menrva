@@ -876,6 +876,54 @@ fn newer_there_comes_in_over_the_gallerys_copy_in_its_place() {
     });
 }
 
+/// The V2 plugin has already listed the Gallery when verifying a different file's exact rename
+/// receipt. A local edit then changes the revision before it asks the host for a replacement.
+#[test]
+fn v2_checked_replacement_keeps_an_edit_after_gallery_snapshot_before_host_read() {
+    on_both(|edition| {
+        if edition != Edition::V2 {
+            return; // V1 has its separate existing synchronization contract.
+        }
+        let app = App::new("checked-snapshot", &["keep_artworks", "bring_in"]);
+        // i18n: literal — synthetic artwork.
+        let original = app.artwork("Dragon", [2, 2, 2, 255]);
+        // i18n: literal — synthetic artwork.
+        let other = app.artwork("Bird", [31, 32, 33, 255]);
+        app.saved(&original);
+        app.saved(&other);
+        let expected = revision_of(&original).unwrap();
+        // A real uniquely identified rename forces the V2 plugin's synchronous fingerprint read
+        // after its Gallery list and before any replacement plan runs.
+        std::fs::rename(app.folder.join("Bird.procraft"), app.folder.join("Kite.procraft")).unwrap();
+        // i18n: literal — synthetic artwork.
+        let incoming = package_bytes("Dragon", [40, 50, 60, 255]);
+        app.written_elsewhere("Dragon.procraft", &incoming);
+        let paints = app.painter(&original, [11, 12, 13, 255]);
+        let fired = Arc::new(AtomicBool::new(false));
+        let did_paint = Arc::clone(&fired);
+        let before_reads = app.access.reads.load(Ordering::Relaxed);
+        *app.access.while_reading.lock().unwrap() = Some(Box::new(move || {
+            if !did_paint.swap(true, Ordering::Relaxed) {
+                paints();
+            }
+        }));
+        let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+        *app.access.while_reading.lock().unwrap() = None;
+        assert!(fired.load(Ordering::Relaxed), "the pre-replacement fingerprint did not run");
+        assert_eq!(app.access.reads.load(Ordering::Relaxed) - before_reads, 2);
+        assert_eq!((brought.added, brought.updated, brought.copies), (0, 0, 1));
+        assert_ne!(revision_of(&original).unwrap(), expected);
+        assert_eq!(artwork_colour(&original), [11, 12, 13, 255]);
+        assert_eq!(artwork_colour(&other), [31, 32, 33, 255]);
+        assert_eq!(std::fs::read(app.folder.join("Dragon.procraft")).unwrap(), incoming);
+        let gallery = app.gallery();
+        assert_eq!(gallery.len(), 3);
+        let copy = gallery.iter().find(|(_, dir)| *dir != original && *dir != other).unwrap();
+        assert_eq!(artwork_colour(&copy.1), [40, 50, 60, 255]);
+        assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+    });
+}
+
 #[test]
 fn checked_app_document_import_never_captures_a_newer_original_revision_as_intent() {
     use craft_plugin_host::documents::{DocumentAccess, DocumentError, Naming};
