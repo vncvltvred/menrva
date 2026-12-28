@@ -807,6 +807,68 @@ fn a_gallery_an_earlier_version_worked_in_keeps_every_artwork_and_tells_what_it_
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn expired_import_sweep_retains_whole_artwork_when_either_completion_read_refuses() {
+    use crate::project::recovery_read_hook::with_error;
+    use std::io::ErrorKind;
+
+    for note in ["making.run", "import.run"] {
+        let root = self::root(&format!("import-unavailable-{note}"));
+        let store = open(&root);
+        let path = store.new_folder(None);
+        let source = PathBuf::from(&path);
+        let name = "Retain imported picture"; // i18n: literal — native fixture title
+        let picture = painted(name, 80);
+        picture.save(path).unwrap();
+        drop(picture);
+        let actual = files_in(&source);
+        assert!(source.join("artwork.json").is_file());
+        assert!(source.join("layers").is_dir());
+        fs::write(source.join(note), "0").unwrap();
+        let held = files_in(&source);
+
+        // The other old import has no final document and should expire
+        // normally; a present but unverified document is not its equivalent.
+        let absent = PathBuf::from(store.new_folder(None));
+        fs::create_dir_all(absent.join("layers")).unwrap();
+        fs::write(absent.join("layers/1.png"), b"partial import").unwrap(); // i18n: literal — native fixture
+        fs::write(absent.join(note), "0").unwrap();
+        let malformed = PathBuf::from(store.new_folder(None));
+        fs::write(malformed.join("artwork.json"), b"{\"name\":").unwrap();
+        fs::write(malformed.join(note), "0").unwrap();
+        let malformed_bytes = files_in(&malformed);
+        drop(store);
+
+        // First fail the actual completion read. Then let it succeed once
+        // and refuse the publication recheck. At startup both the complete
+        // artwork payload and its original journal must survive unchanged.
+        for after in [0, 1] {
+            with_error(&source.join("artwork.json"), after, ErrorKind::PermissionDenied, || {
+                let restarted = open_later(&root);
+                assert!(source.is_dir());
+                assert_eq!(files_in(&source), held);
+                assert!(source.join(note).is_file());
+                assert!(!absent.exists(), "genuinely absent abandoned import still expired");
+                assert_eq!(files_in(&malformed), malformed_bytes);
+                let detached = ArtworkStore::for_reading(restarted.root());
+                assert!(all_shown(&detached).is_empty());
+            });
+            assert_eq!(files_in(&source), held);
+        }
+
+        // A fresh startup with readable completion now actually publishes
+        // the original artwork; no layer/document/thumbnail bytes change.
+        let reopened = open_later(&root);
+        assert_eq!(all_shown(&reopened), [name]);
+        assert!(!source.join(note).exists());
+        assert_eq!(files_in(&source), actual);
+        assert_eq!(files_in(&malformed), malformed_bytes);
+        assert!(!absent.exists());
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// An artwork file as early versions shared it (a zip of its folder, its document first in it),
 /// unpacked with the app stopped after each file in turn, then started again: in the gallery whole
 /// (every layer there) or not at all. Its document is unpacked last, so a folder whose document is

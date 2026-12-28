@@ -64,11 +64,6 @@ const STACK: &str = "Stack";
 /// The stack the gallery's recovery puts what it finds in.
 const RECOVERED: &str = "Recovered Artworks";
 
-/// The run of the app noted as making the folder `dir` (see [`MAKING`]), if one is.
-fn making_run(dir: &Path) -> Option<String> {
-    [MAKING, IMPORTING].iter().find_map(|note| fs::read_to_string(dir.join(note)).ok())
-}
-
 /// Whether the folder `dir` is noted as being made (see [`MAKING`]).
 fn being_made(dir: &Path) -> bool {
     [MAKING, IMPORTING]
@@ -699,38 +694,139 @@ impl Importing {
     }
 }
 
-/// Takes away the folders of imports a run of the app that has ended left half made (it was stopped
-/// during them): in the gallery and in its stacks. One made whole (see [`made_whole`]) is kept, its
-/// note taken away: the import or copy got to its end and its note stayed (something else held the
-/// file a moment, or the app ended just then), or an earlier version, which knows no notes, showed
-/// the artwork and it was worked on there. Taken away, a whole artwork was lost.
+/// An observed actual import journal. Unknown/unreadable or newly
+/// substituted notes never authorize sweeping an import subtree.
+struct SweepImportNote {
+    name: &'static str,
+    run: String,
+    mark: crate::storage::OwnedPath,
+    _opened: fs::File,
+}
+
+fn sweep_import_notes(dir: &DuplicateDir) -> std::io::Result<Vec<SweepImportNote>> {
+    use std::io::Read as _;
+    dir.verify()?;
+    let mut notes = Vec::new();
+    for name in [MAKING, IMPORTING] {
+        let path = dir.path.join(name);
+        match listing_control(&path) {
+            Some(false) => continue,
+            Some(true) => (),
+            None => return Err(duplicate_error("unavailable import journal")), // i18n: literal — internal sweep diagnostic
+        }
+        let mut f = dir.regular(name)?;
+        let mark = crate::storage::OwnedPath::from_open_file(&path, &f)?;
+        // A journal is a process identifier (or our dedicated restore
+        // value), not an arbitrary document. An unusual journal is kept.
+        let mut run = String::new();
+        (&mut f).take(1025).read_to_string(&mut run)?;
+        if run.len() > 1024 {
+            return Err(duplicate_error("unavailable import journal")); // i18n: literal — internal sweep diagnostic
+        }
+        mark.verify()?;
+        notes.push(SweepImportNote { name, run, mark, _opened: f });
+    }
+    dir.verify()?;
+    Ok(notes)
+}
+
+fn verify_sweep_import_notes(dir: &DuplicateDir, notes: &[SweepImportNote]) -> std::io::Result<()> {
+    dir.verify()?;
+    for name in [MAKING, IMPORTING] {
+        if let Some(note) = notes.iter().find(|note| note.name == name) {
+            note.mark.verify()?;
+        } else if !duplicate_missing(&dir.path.join(name)) {
+            return Err(duplicate_error("import journal changed during sweep")); // i18n: literal — internal sweep diagnostic
+        }
+    }
+    dir.verify()
+}
+
+fn abandoned_import_still_observed(dir: &DuplicateDir, notes: &[SweepImportNote]) -> bool {
+    verify_sweep_import_notes(dir, notes).is_ok()
+        && !note_held(&dir.path)
+        && verify_sweep_import_notes(dir, notes).is_ok()
+}
+
+/// Takes away the absent-document imports a run of the app that ended left half made. A complete
+/// import (see [`import_completion_checked`]) is kept and its own journal removed. A present but
+/// unreadable/unverified final document is retained; it is not proof of an abandoned partial import.
 ///
-/// An import whose note a run of the app holds ([`note_held`]: another window of it on a computer,
-/// importing now) is left alone, and one half made goes only once nothing in it has changed for
-/// [`IMPORT_KEPT`] before `now`: where a note can't be held (an earlier version's, a storage that
-/// keeps no holds, a copy synced from another computer) that is what tells its run has ended. A
-/// link is never followed.
+/// An import whose note a run of the app holds ([`note_held`]: another window importing now) is
+/// left alone. Where a note can't be held (an earlier version's, a storage that keeps no holds)
+/// an absent-document import goes only once nothing in it has changed for [`IMPORT_KEPT`].
+/// A link is never followed.
 fn sweep_imports(root: &Path, now: SystemTime) {
     let own = std::process::id().to_string();
     for dir in gallery_folders(root) {
-        if let Some(run) = making_run(&dir)
-            && run.trim() != own
-            && run != NATIVE_BACKUP_RESTORE
-            && !is_link(&dir)
-            && !note_held(&dir)
-        {
-            if made_whole(&dir) {
-                log::warn!("an artwork noted as being made by a run that has ended is whole, kept: {}", dir.display());
-                for note in [MAKING, IMPORTING].map(|n| dir.join(n)).iter().filter(|n| n.exists()) {
-                    if let Err(e) = fs::remove_file(note) {
-                        log::warn!("an import's note: {e}");
-                    }
-                }
-            } else if last_change(&dir).is_some_and(|at| now.duration_since(at).is_ok_and(|since| since >= IMPORT_KEPT))
-            {
-                log::warn!("an import cut short by the app stopping, taken away: {}", dir.display());
-                let _ = fs::remove_dir_all(&dir);
+        if !being_made(&dir) || is_link(&dir) {
+            continue;
+        }
+        let Ok(owner) = DuplicateDir::capture(&dir) else { continue };
+        let notes = match sweep_import_notes(&owner) {
+            Ok(notes) => notes,
+            Err(e) => {
+                log::warn!("import sweep retained {}: {e}", dir.display());
+                continue;
             }
+        };
+        if notes.is_empty()
+            || notes.iter().any(|n| n.run.trim() == own || n.run == NATIVE_BACKUP_RESTORE)
+            || !abandoned_import_still_observed(&owner, &notes)
+        {
+            continue;
+        }
+
+        match import_completion_checked(&dir) {
+            Ok(ImportCompletion::Whole) => {
+                // Re-observe the actual document before retiring the
+                // originally admitted notes. Unavailability keeps it hidden.
+                if let Err(e) = verify_sweep_import_notes(&owner, &notes) {
+                    log::warn!("import sweep retained {}: {e}", dir.display());
+                    continue;
+                }
+                match import_completion_checked(&dir) {
+                    Ok(ImportCompletion::Whole) if abandoned_import_still_observed(&owner, &notes) => {
+                        log::warn!(
+                            "an artwork noted as being made by a run that has ended is whole, kept: {}",
+                            dir.display()
+                        );
+                        for note in notes {
+                            if let Err(e) = owner.verify().and_then(|()| note.mark.remove()) {
+                                log::warn!("an import's note retained: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => log::warn!("import sweep retained {}: {e}", dir.display()),
+                    _ => (),
+                }
+            }
+            Ok(ImportCompletion::Absent)
+                if last_change(&dir)
+                    .is_some_and(|at| now.duration_since(at).is_ok_and(|since| since >= IMPORT_KEPT)) =>
+            {
+                // Age alone tells nothing about whether a final document
+                // could be read. Check again after the recursive age walk.
+                if !abandoned_import_still_observed(&owner, &notes) {
+                    continue;
+                }
+                match import_completion_checked(&dir) {
+                    Ok(ImportCompletion::Absent) if abandoned_import_still_observed(&owner, &notes) => {
+                        log::warn!("an import cut short by the app stopping, taken away: {}", dir.display());
+                        if let Err(e) = fs::remove_dir_all(&dir) {
+                            log::warn!("an incomplete import retained at {}: {e}", dir.display());
+                        }
+                    }
+                    Err(e) => log::warn!("import sweep retained {}: {e}", dir.display()),
+                    _ => (),
+                }
+            }
+            Ok(ImportCompletion::Unverified) => {
+                log::warn!("unverified import document retained at {}", dir.display());
+            }
+            Err(e) => log::warn!("import sweep retained {}: {e}", dir.display()),
+            _ => (),
         }
     }
 }
@@ -1016,11 +1112,31 @@ pub(crate) fn is_fresh_name(name: &str) -> bool {
         && matches!(b.get(19).copied(), Some(b'8' | b'9' | b'a' | b'b'))
 }
 
-/// Whether the folder `dir`, noted as being made, got to its end: its last file is there, the
-/// artwork's document (whole: it reads) or a stack's name file. Every import and copy writes that
-/// file last (see [`copy_artwork`], [`unpack_artwork_file`], `CanvasSession::save`).
-fn made_whole(dir: &Path) -> bool {
-    dir.join(STACK_FILE).is_file() || crate::project::whole_document(&dir.join(ARTWORK_FILE))
+enum ImportCompletion {
+    Whole,
+    /// Both final markers genuinely absent; older partial imports may expire.
+    Absent,
+    /// The final document exists but could not be verified as a whole artwork.
+    Unverified,
+}
+
+/// Whether a noted import/write actually finished. A stack's regular name
+/// marker is its final publication as before. For an artwork document,
+/// distinguish its genuine absence, a successful incomplete read, and I/O
+/// refusal. Only genuine absence authorizes the aged-import cleanup.
+fn import_completion_checked(dir: &Path) -> std::io::Result<ImportCompletion> {
+    match listing_control(&dir.join(STACK_FILE)) {
+        Some(true) => return Ok(ImportCompletion::Whole),
+        Some(false) => (),
+        None => return Err(duplicate_error("unavailable imported stack marker")), // i18n: literal — internal sweep diagnostic
+    }
+    let document = dir.join(ARTWORK_FILE);
+    match listing_control(&document) {
+        Some(false) => Ok(ImportCompletion::Absent),
+        Some(true) => crate::project::whole_document_checked(&document)
+            .map(|whole| if whole { ImportCompletion::Whole } else { ImportCompletion::Unverified }),
+        None => Err(duplicate_error("unavailable imported artwork document")), // i18n: literal — internal sweep diagnostic
+    }
 }
 
 /// The folders in `at`, but those deleted (see [`DELETED`]).
