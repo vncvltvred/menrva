@@ -322,6 +322,20 @@ impl CanvasSession {
         let scene = st.scene.as_ref()?;
         Some(menrva_engine::mesh::uv_diagnostic::report(&scene.mesh, scene.current, scene.texture_size))
     }
+
+    /// A discrete point-light list edit, already admitted by its caller. Lights are
+    /// CPU-side view inputs, so a picture can use the new list without a window
+    /// frame. As a saved model setting, it also retires the old save/loupe receipt.
+    fn point_lights_changed(&self, st: &mut State) {
+        let Some(scene) = st.scene.as_mut() else { return };
+        if let Some(view) = scene.view.as_mut() {
+            view.lights.clear();
+            view.lights.extend(scene.lights.iter().map(|light| light.to_gpu()));
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+    }
+
     /// Moves the picture being placed as `change` says.
     fn change_picture(&self, change: impl FnOnce(&mut PicturePlace)) {
         let mut guard = self.shared.lock();
@@ -1805,16 +1819,24 @@ impl CanvasSession {
     pub fn set_model_lights(&self, lights: Vec<ModelLight>) {
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return };
-        scene.lights = lights.into_iter().take(MOST_LIGHTS).map(ModelLight::sane).collect();
-        self.shared.frame(&mut st);
+        let lights: Vec<_> = lights.into_iter().take(MOST_LIGHTS).map(ModelLight::sane).collect();
+        if scene.lights == lights {
+            return;
+        }
+        scene.lights = lights;
+        self.point_lights_changed(&mut st);
     }
 
     /// Changes light `index` to `light` (its place, colour and intensity).
     pub fn set_model_light(&self, index: u32, light: ModelLight) {
         let mut st = self.shared.lock();
         let Some(slot) = st.scene.as_mut().and_then(|s| s.lights.get_mut(index as usize)) else { return };
-        *slot = light.sane();
-        self.shared.frame(&mut st);
+        let light = light.sane();
+        if *slot == light {
+            return;
+        }
+        *slot = light;
+        self.point_lights_changed(&mut st);
     }
 
     /// Adds a white light above and behind the model; false when it has as many as it can take.
@@ -1826,7 +1848,7 @@ impl CanvasSession {
         }
         let [x, y, z] = NEW_LIGHT;
         scene.lights.push(ModelLight { x, y, z, hue: 0.0, saturation: 0.0, intensity: DEFAULT_INTENSITY });
-        self.shared.frame(&mut st);
+        self.point_lights_changed(&mut st);
         true
     }
 
@@ -1839,18 +1861,21 @@ impl CanvasSession {
             return false;
         }
         let [dx, dy, dz] = DUPLICATE_OFFSET;
-        scene.lights.push(ModelLight { x: light.x + dx, y: light.y + dy, z: light.z + dz, ..light });
-        self.shared.frame(&mut st);
+        // The offset is kept within the same admitted coordinates as a directly
+        // set light, so duplicating at that limit cannot change on reopen.
+        scene.lights.push(ModelLight { x: light.x + dx, y: light.y + dy, z: light.z + dz, ..light }.sane());
+        self.point_lights_changed(&mut st);
         true
     }
 
     pub fn delete_model_light(&self, index: u32) {
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return };
-        if (index as usize) < scene.lights.len() {
-            scene.lights.remove(index as usize);
+        if index as usize >= scene.lights.len() {
+            return;
         }
-        self.shared.frame(&mut st);
+        scene.lights.remove(index as usize);
+        self.point_lights_changed(&mut st);
     }
 
     /// The channel painted on: 0 colour, 1 roughness, 2 metalness.
@@ -6327,6 +6352,289 @@ mod tests {
         s.turn_model(50.0, 0.0);
         frame(&s, 200);
         assert_eq!(painted(&s), flat);
+    }
+
+    #[test]
+    fn actual_model_discrete_point_lights_are_durable_edits_with_exact_effective_list_owners() {
+        use std::time::{Duration, Instant};
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Lights".into(), 64).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-point-light-autosave-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::sync::Arc<CanvasSession>, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.stop_autosave();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(s.clone(), dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let saved = || -> super::SavedModel {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("artwork.json")).unwrap()).unwrap();
+            serde_json::from_value(value["model"].clone()).unwrap()
+        };
+        s.save(path.clone()).unwrap();
+        let original = s.edits();
+        let initial = s.model_lights();
+        assert_eq!(initial.len(), 2);
+        assert_eq!(saved().lights.as_ref(), Some(&initial));
+        let history = s.steps_ahead();
+        s.set_model_lights(initial.clone());
+        s.set_model_light(0, initial[0]);
+        s.set_model_light(u32::MAX, initial[0]);
+        s.delete_model_light(u32::MAX);
+        assert!(!s.duplicate_model_light(u32::MAX));
+        assert_eq!(s.edits(), original);
+        s.clone().keep_saved_since(path.clone(), Duration::from_millis(20), Duration::from_millis(5), original);
+        let wait = |expected: &[super::ModelLight], edits| {
+            assert_eq!(s.model_lights().as_slice(), expected);
+            assert_eq!(s.edits(), edits);
+            let until = Instant::now() + Duration::from_secs(20);
+            while s.edits_saved() != Some(edits) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(s.edits_saved(), Some(edits), "the actual autosaver must publish a point-light-only edit");
+            assert_eq!(saved().lights.as_deref(), Some(expected));
+            assert_eq!(s.steps_ahead(), history);
+        };
+        let mut generation = original;
+        let front = super::ModelLight { x: 0.0, y: 0.0, z: 4.0, hue: 0.0, saturation: 0.0, intensity: 0.45 };
+        let mut expected = vec![front];
+        s.set_model_lights(expected.clone());
+        generation += 1;
+        wait(&expected, generation);
+
+        // A directly set light must use the existing finite/range admission,
+        // and a differently encoded request with the same admitted value is not an edit.
+        let over = super::ModelLight { x: 10010.0, hue: -0.5, saturation: 2.0, intensity: 2.0, ..front };
+        let admitted = super::ModelLight { x: 10000.0, hue: 0.0, saturation: 1.0, intensity: 1.0, ..front };
+        s.set_model_light(0, over);
+        expected[0] = admitted;
+        generation += 1;
+        s.set_model_light(0, over);
+        wait(&expected, generation);
+
+        let added = super::ModelLight { x: 0.8, y: 2.6, z: -0.6, hue: 0.0, saturation: 0.0, intensity: 0.35 };
+        assert!(s.add_model_light());
+        expected.push(added);
+        generation += 1;
+        wait(&expected, generation);
+
+        // The real duplicate offset at x=10000 used to create x=10001, which
+        // its saved file changed back to x=10000 on reopen. Keep exact custody.
+        assert!(s.duplicate_model_light(0));
+        expected.push(admitted);
+        generation += 1;
+        wait(&expected, generation);
+        let opened = CanvasSession::open_to_read(path.clone()).unwrap();
+        assert_eq!(opened.model_lights(), expected);
+        drop(opened);
+
+        assert!(s.add_model_light());
+        expected.push(added);
+        generation += 1;
+        assert!(!s.add_model_light() && !s.duplicate_model_light(0));
+        let mut extra = expected.clone();
+        extra.push(front);
+        s.set_model_lights(extra);
+        wait(&expected, generation);
+
+        s.delete_model_light(1);
+        expected.remove(1);
+        generation += 1;
+        s.delete_model_light(u32::MAX);
+        wait(&expected, generation);
+
+        // This is also the whole-list route used by the studio's Cancel.
+        s.set_model_lights(initial.clone());
+        generation += 1;
+        wait(&initial, generation);
+        s.stop_autosave();
+        assert_eq!(CanvasSession::open(path).unwrap().model_lights(), initial);
+        eprintln!(
+            "ACTUAL POINT LIGHT LIST AUTOSAVE EXECUTED: whole, single, add, duplicate, delete, restore, bounded no-ops"
+        );
+    }
+
+    #[test]
+    fn actual_model_discrete_point_light_pictures_use_current_lists_without_waiting_for_a_window_frame() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Lights".into(), 64).unwrap();
+        assert!(s.set_model_texture(0, 0, [170u8, 100, 60, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 1, [95u8, 95, 95, 255].repeat(64 * 64)));
+        s.set_model_lights(Vec::new());
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE DISCRETE POINT LIGHT PICTURE GPU");
+        }
+        frame(&s, 200);
+        s.choose_channel_tile(1);
+        frame(&s, 200);
+        s.set_color(1.0, 1.0, 1.0);
+        dab(&s);
+        assert!(s.info().can_undo);
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            assert!(st.frame_thread.is_none() && st.lapse_wanted.is_none());
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.orbit().unwrap(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+                scene.light_turn,
+                scene.environment_name.clone(),
+                scene.exposure,
+            )
+        };
+        let before = owner();
+        let exact_view = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let want: Vec<_> = scene.lights.iter().map(|l| l.to_gpu()).collect();
+            let actual = scene.view.as_ref().unwrap().lights.clone();
+            assert_eq!(actual, want, "the retained renderer must have the newly authored list before a window frame");
+            actual
+        };
+        let side = 13;
+        let capture = || {
+            let p = s.pick(100.0, 100.0, side).unwrap();
+            assert!(p.rgb.is_some() && !p.from_layer);
+            assert_eq!(owner(), before);
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let seen = scene.seen.as_ref().unwrap();
+            assert_eq!((seen.revision, seen.size), (st.revision, (200, 200)));
+            (p, seen.pixels.as_ptr() as usize, seen.revision)
+        };
+        let control = |p: &crate::pick::Pick| {
+            frame(&s, 200);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let pixels = scene
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(gpu, 200, 200, [f64::from(r), f64::from(g), f64::from(b), 1.0])
+                .unwrap();
+            assert_eq!(scene.seen.as_ref().unwrap().pixels, pixels);
+            assert_eq!(p.pixels, super::window_round(&pixels, (200, 200), (100.0, 100.0), side));
+        };
+        let baseline = capture();
+        assert!(exact_view().is_empty());
+        let edits = s.edits();
+        let front = super::ModelLight { x: 0.0, y: 0.0, z: 4.0, hue: 0.0, saturation: 0.0, intensity: 0.6 };
+        s.set_model_lights(vec![front]);
+        assert_eq!(s.edits(), edits + 1);
+        assert_eq!(exact_view(), [menrva_gpu::Light { place: [0.0, 0.0, 4.0], color: [1.0; 3], intensity: 0.6 }]);
+        let white = capture();
+        assert_ne!(white.0.pixels, baseline.0.pixels);
+        assert_eq!(white.0.rgb, baseline.0.rgb);
+        assert_ne!(white.2, baseline.2);
+        control(&white.0);
+
+        let red = super::ModelLight { hue: 0.0, saturation: 1.0, intensity: 0.8, ..front };
+        s.set_model_light(0, red);
+        assert_eq!(s.edits(), edits + 2);
+        assert_eq!(
+            exact_view(),
+            [menrva_gpu::Light { place: [0.0, 0.0, 4.0], color: [1.0, 0.0, 0.0], intensity: 0.8 }]
+        );
+        // Save the new light without any loupe or window frame in between.
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-point-light-picture-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        assert_eq!(s.edits_saved(), Some(s.edits()));
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("artwork.json")).unwrap()).unwrap();
+        let saved: super::SavedModel = serde_json::from_value(value["model"].clone()).unwrap();
+        assert_eq!(saved.lights, Some(vec![red]));
+        let n = super::THUMBNAIL_SIDE;
+        let actual = crate::project::read_png(&dir.join("thumbnail.png"), n, n).unwrap();
+        frame(&s, 200);
+        let want = {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let pixels = st
+                .scene
+                .as_mut()
+                .unwrap()
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(gpu, n, n, [f64::from(r), f64::from(g), f64::from(b), 1.0])
+                .unwrap();
+            crate::project::thumbnail(&pixels, n, n, n).2
+        };
+        assert_eq!(actual, want);
+        assert_eq!(CanvasSession::open(path).unwrap().model_lights(), [red]);
+        let tinted = capture();
+        assert_ne!(tinted.0.pixels, white.0.pixels);
+        assert_eq!(tinted.0.rgb, baseline.0.rgb);
+        assert_ne!(tinted.2, white.2);
+        control(&tinted.0);
+
+        // The other discrete list actions must also publish their list before a
+        // window frame. A light behind the surface need not change that surface's pixels.
+        assert!(s.add_model_light());
+        assert_eq!(exact_view().len(), 2);
+        assert_eq!(s.edits(), edits + 3);
+        let added = capture();
+        assert_ne!(added.2, tinted.2);
+        control(&added.0);
+        assert!(s.duplicate_model_light(0));
+        let copied = exact_view();
+        assert_eq!(copied.len(), 3);
+        assert_eq!(copied[2], menrva_gpu::Light { place: [1.0, 0.0, 4.0], color: [1.0, 0.0, 0.0], intensity: 0.8 });
+        assert_eq!(s.edits(), edits + 4);
+        let duplicated = capture();
+        assert_ne!(duplicated.2, added.2);
+        control(&duplicated.0);
+        s.delete_model_light(0);
+        assert_eq!(exact_view().as_slice(), &copied[1..]);
+        assert_eq!(s.edits(), edits + 5);
+        let deleted = capture();
+        assert_ne!(deleted.2, duplicated.2);
+        control(&deleted.0);
+        let current = s.model_lights();
+        s.set_model_lights(current.clone());
+        s.set_model_light(0, current[0]);
+        s.delete_model_light(u32::MAX);
+        assert!(!s.duplicate_model_light(u32::MAX));
+        let again = capture();
+        assert_eq!((again.1, again.2, s.edits()), (deleted.1, deleted.2, edits + 5));
+        assert_eq!(again.0.pixels, deleted.0.pixels);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        eprintln!(
+            "ACTUAL DISCRETE POINT LIGHT PICTURES NATIVE EXECUTED: exact lists, loupe, saved picture, no paint change"
+        );
     }
 
     #[test]
