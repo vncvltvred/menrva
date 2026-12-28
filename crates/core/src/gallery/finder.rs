@@ -33,6 +33,7 @@ const MAX_STACK: usize = 64 * 1024;
 const MAX_TITLE: usize = 4096;
 const MAX_QUERY: usize = 1024;
 const MAX_QUERY_TERMS: usize = 32;
+const _: () = assert!(MAX_QUERY_TERMS <= u32::BITS as usize);
 /// Check ownership before each fixed block of rows, never take the worker's
 /// owner lock for every individual title comparison.
 const QUERY_CANCEL_ROWS: usize = 64;
@@ -322,6 +323,10 @@ impl FinderRow {
     fn sort_title(&self) -> &str {
         &self.searchable[..self.sort_title_end]
     }
+
+    fn saved_name_alias(&self) -> Option<&str> {
+        self.searchable.get(self.sort_title_end..)?.strip_prefix(' ')
+    }
 }
 
 /// Minimum source-pixel dimensions for a requested physical size and image
@@ -392,6 +397,58 @@ pub enum FinderSort {
 pub struct FinderSelection {
     owner: Arc<()>,
     row: usize,
+}
+
+/// The ordinary ordered query result, with optional, row-exact explanations.
+/// Only the richer native UI query requests saved-name witnesses.
+pub struct FinderQueryResult {
+    rows: Vec<usize>,
+    saved_names: Option<FinderSavedNameMatches>,
+}
+
+impl FinderQueryResult {
+    pub fn rows(&self) -> &[usize] {
+        &self.rows
+    }
+
+    pub fn into_parts(self) -> (Vec<usize>, Option<FinderSavedNameMatches>) {
+        (self.rows, self.saved_names)
+    }
+}
+
+/// One accepted query's exclusive saved-name witnesses, keyed by the
+/// original immutable row index and bound to its exact index owner.
+/// Share normalized words across rows; at most 32 bits per matching row.
+pub struct FinderSavedNameMatches {
+    owner: Arc<()>,
+    words: Vec<String>,
+    masks: Vec<(usize, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct FinderSavedNameTerms<'a> {
+    words: &'a [String],
+    mask: u32,
+}
+
+impl<'a> FinderSavedNameTerms<'a> {
+    pub fn iter(self) -> impl Iterator<Item = &'a str> {
+        self.words
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, word)| (self.mask & (1u32 << i) != 0).then_some(word.as_str()))
+    }
+}
+
+impl FinderSavedNameMatches {
+    /// Never explain a neighboring, foreign, or retired index row.
+    pub fn terms(&self, index: &FinderIndex, row: usize) -> Option<FinderSavedNameTerms<'_>> {
+        if !Arc::ptr_eq(&self.owner, &index.token) || !index.is_current() {
+            return None;
+        }
+        let at = self.masks.binary_search_by_key(&row, |&(i, _)| i).ok()?;
+        Some(FinderSavedNameTerms { words: &self.words, mask: self.masks[at].1 })
+    }
 }
 
 /// Immutable snapshot with row-index based queries/selections.
@@ -721,6 +778,31 @@ impl FinderIndex {
         sort: FinderSort,
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<usize>, FinderError> {
+        self.query_filtered_inner(text, dimensions, minimum_print, sort, false, cancelled).map(|result| result.rows)
+    }
+
+    /// Same result membership, sorting, filters and cancellation. Include
+    /// only words for which the saved-name alias was actually necessary.
+    pub fn query_filtered_with_saved_names_cancellable(
+        &self,
+        text: &str,
+        dimensions: Option<(u32, u32)>,
+        minimum_print: Option<FinderPrintSize>,
+        sort: FinderSort,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<FinderQueryResult, FinderError> {
+        self.query_filtered_inner(text, dimensions, minimum_print, sort, true, cancelled)
+    }
+
+    fn query_filtered_inner(
+        &self,
+        text: &str,
+        dimensions: Option<(u32, u32)>,
+        minimum_print: Option<FinderPrintSize>,
+        sort: FinderSort,
+        explain_saved_names: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<FinderQueryResult, FinderError> {
         if text.len() > MAX_QUERY {
             return Err(FinderError::QueryTooLong);
         }
@@ -747,6 +829,7 @@ impl FinderIndex {
         };
         check()?;
         let mut matches = Vec::new();
+        let mut alias_masks = Vec::new();
         for (index, row) in self.rows.iter().enumerate() {
             if index != 0 && index.is_multiple_of(QUERY_CANCEL_ROWS) {
                 check()?;
@@ -762,6 +845,20 @@ impl FinderIndex {
                 && words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word))
             {
                 matches.push(index);
+                if explain_saved_names && let Some(alias) = row.saved_name_alias() {
+                    // The original match above is authoritative. A normalized word is
+                    // exclusive only if neither displayed title nor full parent supplies it.
+                    let mask = words.iter().enumerate().fold(0u32, |mask, (i, &word)| {
+                        if !row.sort_title().contains(word) && !stack.contains(word) && alias.contains(word) {
+                            mask | (1u32 << i)
+                        } else {
+                            mask
+                        }
+                    });
+                    if mask != 0 {
+                        alias_masks.push((index, mask));
+                    }
+                }
             }
         }
         check()?;
@@ -781,8 +878,14 @@ impl FinderIndex {
         }
         // The sort is bounded by MAX_ROWS, and remains stable. If ownership
         // changed during it, discard the entire result rather than publishing it.
+        let saved_names = (!alias_masks.is_empty()).then(|| FinderSavedNameMatches {
+            owner: self.token.clone(),
+            words: words.into_iter().map(str::to_owned).collect(),
+            masks: alias_masks,
+        });
+        // Masks stay ordered by immutable row index, independent of display sort.
         check()?;
-        Ok(matches)
+        Ok(FinderQueryResult { rows: matches, saved_names })
     }
 
     pub fn select(&self, row: usize) -> Option<FinderSelection> {
@@ -1154,6 +1257,112 @@ mod tests {
         assert_eq!(row(144).sort_title_end, 2);
         assert_eq!(row(144).searchable, "\u{01F0} café");
         assert_eq!(row(160).title, "Witness:\u{0344}");
+        assert_eq!(tree(&f.0), before);
+    }
+
+    #[test]
+    fn native_finder_saved_name_explanation_requires_an_exclusive_normalized_query_word() {
+        let f = Fixture::new();
+        let en = crate::DEFAULT_NAME;
+        let catalog = crate::i18n::messages_for(&["fr".into()]);
+        let fr = catalog[en];
+        assert_eq!(fr, "Création sans titre");
+        let generated = |dir: &str, raw: &str, width: u32| {
+            f.write(
+                &format!("{dir}/artwork.json"),
+                &serde_json::to_vec(&serde_json::json!({
+                    "name": raw, "generated_untitled_name": raw, "document": {"width": width, "height":32}
+                }))
+                .unwrap(),
+            );
+        };
+        generated("generated-en", en, 16);
+        generated("en-stack/leaf", en, 32);
+        f.write("en-stack/stack.json", br#"{"name":"Untitled Caf\u00e9"}"#);
+        f.artwork("authored-en", en, 48);
+        generated("accent-raw", "CAFE\u{0301}", 64);
+        generated("accent-stack/leaf", "CAFE\u{0301}", 80);
+        f.write("accent-stack/stack.json", br#"{"name":"Caf\u00e9 stack"}"#);
+        f.artwork("accent-display", "Café", 96);
+        f.write("order.txt", b"generated-en\nen-stack\nauthored-en\naccent-raw\naccent-stack\naccent-display\n");
+        let before = tree(&f.0);
+        let index = FinderIndex::capture_with_untitled(f.0.clone(), || false, fr).unwrap();
+        let foreign = FinderIndex::capture_with_untitled(f.0.clone(), || false, fr).unwrap();
+        let row = |width| index.rows().iter().position(|row| row.width == width).unwrap();
+        let check = |query: &str, expected: &[(u32, &[&str])]| {
+            for sort in [FinderSort::GalleryOrder, FinderSort::MostRecent, FinderSort::Title] {
+                let result =
+                    index.query_filtered_with_saved_names_cancellable(query, None, None, sort, || false).unwrap();
+                assert_eq!(result.rows(), index.query(query, None, sort).unwrap().as_slice());
+                let (rows, saved) = result.into_parts();
+                let mut widths = rows.iter().map(|&i| index.rows()[i].width).collect::<Vec<_>>();
+                widths.sort_unstable();
+                let mut expected_widths = expected.iter().map(|&(width, _)| width).collect::<Vec<_>>();
+                expected_widths.sort_unstable();
+                assert_eq!(widths, expected_widths);
+                for &(width, terms) in expected {
+                    let at = row(width);
+                    let found = saved
+                        .as_ref()
+                        .and_then(|m| m.terms(&index, at))
+                        .map(|m| m.iter().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    assert_eq!(found, terms, "query {query}, width {width}");
+                    assert!(saved.as_ref().and_then(|m| m.terms(&foreign, at)).is_none());
+                }
+                for at in 0..index.rows().len() {
+                    if !rows.contains(&at) {
+                        assert!(saved.as_ref().and_then(|m| m.terms(&index, at)).is_none());
+                    }
+                }
+            }
+        };
+        check("UNTITLED", &[(16, &["untitled"]), (32, &[]), (48, &[])]);
+        check("ARTWORK untitled ARTWORK", &[(16, &["artwork", "untitled"]), (32, &["artwork"]), (48, &[])]);
+        check("CRE\u{0301}ATION", &[(16, &[]), (32, &[]), (64, &[]), (80, &[])]);
+        check("CAFÉ", &[(32, &[]), (64, &["café"]), (80, &[]), (96, &[])]);
+        check("CAFE\u{0301}", &[(32, &[]), (64, &["café"]), (80, &[]), (96, &[])]);
+        check("CRE\u{0301}ATION artwork", &[(16, &["artwork"]), (32, &["artwork"])]);
+        check("not-present", &[]);
+        let result = index
+            .query_filtered_with_saved_names_cancellable(
+                "untitled artwork",
+                Some((32, 32)),
+                FinderPrintSize::from_hundredths_mm(2540, 2540, 32),
+                FinderSort::GalleryOrder,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(result.rows(), &[row(32)]);
+        let (_, saved) = result.into_parts();
+        let saved = saved.unwrap();
+        assert_eq!(saved.terms(&index, row(32)).unwrap().iter().collect::<Vec<_>>(), ["artwork"]);
+        assert!(saved.terms(&index, row(16)).is_none());
+
+        // When the actual captured locale already displays the saved name,
+        // neither a generated nor an authored English title needs an alias.
+        let same = FinderIndex::capture_with_untitled(f.0.clone(), || false, en).unwrap();
+        let (_, matches) = same
+            .query_filtered_with_saved_names_cancellable("untitled artwork", None, None, FinderSort::Title, || false)
+            .unwrap()
+            .into_parts();
+        assert!(matches.is_none());
+        let mut retired = FinderIndex::capture_with_untitled(f.0.clone(), || false, fr).unwrap();
+        let epoch = Arc::new(AtomicU64::new(8));
+        retired.epoch = Some((epoch.clone(), 8));
+        let (_, matches) = retired
+            .query_filtered_with_saved_names_cancellable("artwork", None, None, FinderSort::Title, || false)
+            .unwrap()
+            .into_parts();
+        let at = retired.rows().iter().position(|row| row.width == 16).unwrap();
+        let matches = matches.unwrap();
+        assert!(matches.terms(&retired, at).is_some());
+        epoch.store(9, Ordering::Release);
+        assert!(matches.terms(&retired, at).is_none());
+        assert!(matches!(
+            retired.query_filtered_with_saved_names_cancellable("artwork", None, None, FinderSort::Title, || true),
+            Err(FinderError::Cancelled)
+        ));
         assert_eq!(tree(&f.0), before);
     }
 

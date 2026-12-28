@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use egui::{Context, Id, Key, Modifiers, Ui};
 use menrva_core::{
-    FinderError, FinderIndex, FinderPrepareError, FinderPrintSize, FinderPublicPreview, FinderSelection, FinderSort,
-    FinderWorker, tr, trf,
+    FinderError, FinderIndex, FinderPrepareError, FinderPrintSize, FinderPublicPreview, FinderQueryResult,
+    FinderSavedNameMatches, FinderSelection, FinderSort, FinderWorker, tr, trf,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -36,7 +36,7 @@ enum Request {
 }
 
 enum Answer {
-    Rows(Result<Vec<usize>, FinderError>),
+    Rows(Result<FinderQueryResult, FinderError>),
     Verified(Result<(), FinderError>),
     Preview(Result<FinderPublicPreview, FinderPrepareError>),
 }
@@ -99,7 +99,13 @@ impl SearchWorker {
                             let slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
                             slots.stopped || slots.current != Some(job.owner)
                         };
-                        Answer::Rows(job.index.query_filtered_cancellable(&text, size, minimum_print, sort, cancelled))
+                        Answer::Rows(job.index.query_filtered_with_saved_names_cancellable(
+                            &text,
+                            size,
+                            minimum_print,
+                            sort,
+                            cancelled,
+                        ))
                     }
                     Request::Verify(selection) => Answer::Verified(job.index.validate(&selection).map(|_| ())),
                     Request::Preview(selection) => {
@@ -234,6 +240,7 @@ pub(super) struct FinderSearch {
     print_refused: [bool; 3],
     sort: FinderSort,
     rows: Vec<usize>,
+    saved_name_matches: Option<FinderSavedNameMatches>,
     selected: Option<usize>,
     verification: Option<Result<(), FinderError>>,
     preview_in_flight: bool,
@@ -281,6 +288,7 @@ impl Default for FinderSearch {
             print_refused: [false; 3],
             sort: FinderSort::GalleryOrder,
             rows: Vec::new(),
+            saved_name_matches: None,
             selected: None,
             verification: None,
             preview_in_flight: false,
@@ -823,6 +831,7 @@ impl FinderSearch {
         }
         self.pending = None;
         self.rows.clear();
+        self.saved_name_matches = None;
         self.selected = None;
         self.verification = None;
         self.clear_preview();
@@ -999,8 +1008,8 @@ impl FinderSearch {
         self.pending = None;
         self.preview_in_flight = false;
         match answer {
-            Answer::Rows(Ok(rows)) => {
-                self.rows = rows;
+            Answer::Rows(Ok(result)) => {
+                (self.rows, self.saved_name_matches) = result.into_parts();
                 self.status = Status::Ready;
             }
             Answer::Rows(Err(error)) => self.status = Status::Failed(error),
@@ -1465,15 +1474,39 @@ impl FinderSearch {
                                         let ink = ui.visuals().text_color();
                                         let left = rect.left() + 8.0;
                                         let width = (rect.width() - 16.0).max(1.0);
-                                        let title = super::one_line(ui, &row.title, 16.0, crate::look::Weight::Regular, ink, width);
+                                        let saved_note = self.saved_name_matches.as_ref().and_then(|matches| matches.terms(index, self.rows[at])).map(|terms| {
+                                            let mut words = String::new();
+                                            for word in terms.iter() {
+                                                if !words.is_empty() { words.push(' '); }
+                                                words.push_str(word);
+                                            }
+                                            trf("Matched saved name: {terms}", &[("terms", &words)])
+                                        });
+                                        // Keep title and parent details distinct; explain only the admitted row's
+                                        // exclusive alias, within the original two-line row geometry.
+                                        let title_width = if let Some(note) = &saved_note {
+                                            let badge = super::one_line(ui, note, DETAIL_SIZE, crate::look::Weight::SemiBold, ink, width * 0.5);
+                                            let badge_width = badge.size().x.min(width * 0.5);
+                                            let painter = ui.painter().with_clip_rect(rect);
+                                            crate::look::draw_layout(&painter, egui::pos2(left + width - badge_width, rect.top() + 5.0), badge, ink);
+                                            (width - badge_width - 8.0).max(1.0)
+                                        } else { width };
+                                        let title = super::one_line(ui, &row.title, 16.0, crate::look::Weight::Regular, ink, title_width);
                                         crate::look::draw_layout(ui.painter(), egui::pos2(left, rect.top() + 3.0), title, ink);
                                         let (details, shortened) = row_detail_layout(ui, &detail, &detail[..dimensions_end], parent, ink, width);
                                         crate::look::draw_layout(ui.painter(), egui::pos2(left, rect.top() + DETAIL_TOP), details, ink);
-                                        let label = || format!("{} — {}", row.title, detail);
+                                        let label = || {
+                                            let mut label = format!("{} — {}", row.title, detail);
+                                            if let Some(note) = &saved_note {
+                                                label.push_str(" — ");
+                                                label.push_str(note);
+                                            }
+                                            label
+                                        };
                                         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label()));
                                         // The accessible name is already complete. Build the
                                         // same complete visual tip only when actually hovered.
-                                        let response = if shortened {
+                                        let response = if shortened || saved_note.is_some() {
                                             response.on_hover_ui(|ui| {
                                                 ui.set_max_width(ui.spacing().tooltip_width);
                                                 ui.label(label());
@@ -2615,7 +2648,10 @@ mod tests {
             row_id(Some(old_query.generation), old_query.revision, 0),
             row_id(Some(new_query.generation), new_query.revision, 0)
         );
-        search.accept(old_query, Answer::Rows(Ok(vec![0])));
+        let obsolete = old_index
+            .query_filtered_with_saved_names_cancellable("Alpha", None, None, FinderSort::GalleryOrder, || false)
+            .unwrap();
+        search.accept(old_query, Answer::Rows(Ok(obsolete)));
         assert_eq!(search.pending, Some(new_query));
         assert!(search.rows.is_empty());
         wait(&mut search, |s| s.status == Status::Ready);
@@ -2867,6 +2903,158 @@ mod tests {
         assert_eq!(search.status, Status::Ready, "unsupported preview cannot hide useful search metadata");
         search.close();
         assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+        assert_eq!(contents(&root.0), before);
+    }
+
+    #[test]
+    fn native_finder_explains_only_accepted_exclusive_saved_name_and_keeps_row_focus() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+        let root = Scratch::new("saved-name-explanation");
+        for (tag, raw, parent, widths) in [
+            ("en", "Untitled Artwork", "Artwork collection", [16, 32, 48]),
+            ("fr", "Création sans titre", "Création collection", [64, 80, 96]),
+        ] {
+            let generated = |dir: &str, width| {
+                let path = root.artwork(dir, raw, width);
+                fs::write(
+                    path,
+                    serde_json::to_vec(&serde_json::json!({
+                        "name":raw, "generated_untitled_name":raw, "document":{"width":width,"height":32}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            };
+            generated(&format!("{tag}-generated"), widths[0]);
+            generated(&format!("{tag}-stack/leaf"), widths[1]);
+            fs::write(
+                root.0.join(format!("{tag}-stack/stack.json")),
+                serde_json::to_vec(&serde_json::json!({"name": parent})).unwrap(),
+            )
+            .unwrap();
+            root.artwork(&format!("{tag}-authored"), raw, widths[2]);
+        }
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let index = search.index.as_ref().unwrap().clone();
+        let actual_display = index.rows().iter().find(|r| r.width == 16).unwrap().title.to_lowercase();
+        // Use a real alternative saved title to the captured locale; do not
+        // mutate process-global language just for this UI test. Core covers
+        // both canonical-equivalent French and English saved-title locales.
+        let (query, word, widths) = if actual_display.contains("artwork") {
+            ("CRE\u{0301}ATION", "création", [64, 80, 96])
+        } else {
+            ("ARTWORK", "artwork", [16, 32, 48])
+        };
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        ctx.enable_accesskit();
+        let mut tick = 0.;
+        let mut frame = |search: &mut FinderSearch, events| {
+            tick += 1. / 60.;
+            ctx.clone().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 650.))),
+                    events,
+                    time: Some(tick),
+                    ..Default::default()
+                },
+                |ui| search.show(ui.ctx(), root.root(), 0),
+            )
+        };
+        for _ in 0..2 {
+            frame(&mut search, vec![]).textures_delta.clear();
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        frame(&mut search, vec![egui::Event::Text(query.into())]).textures_delta.clear();
+        let query_owner =
+            Owner { generation: search.generation.unwrap(), revision: search.revision, ticket: search.ticket };
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows, index.query(query, None, FinderSort::GalleryOrder).unwrap());
+        assert_eq!(search.rows.len(), 3);
+        let accepted = search.rows.clone();
+        let output = frame(&mut search, vec![]);
+        let access = output.platform_output.accesskit_update.as_ref().unwrap();
+        fn badge(shape: &egui::Shape, rect: egui::Rect, note: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => rect.contains(text.pos) && text.galley.text() == note,
+                egui::Shape::Vec(all) => all.iter().any(|shape| badge(shape, rect, note)),
+                _ => false,
+            }
+        }
+        let note = trf("Matched saved name: {terms}", &[("terms", &word)]);
+        let mut positive_at = None;
+        for (at, &row_index) in accepted.iter().enumerate() {
+            let row = &index.rows()[row_index];
+            let owner = row_id(search.generation, search.revision, row_index);
+            let response = ctx.read_response(owner).unwrap();
+            assert_eq!(response.rect.height(), ROW_HEIGHT);
+            let (_, node) = access.nodes.iter().find(|(id, _)| *id == owner.accesskit_id()).unwrap();
+            let mut expected = format!("{} — {} × {}", row.title, row.width, row.height);
+            if let Some(parent) = row.stack_title() {
+                expected.push_str("   ·   ");
+                expected.push_str(parent);
+            }
+            let terms = search.saved_name_matches.as_ref().and_then(|m| m.terms(&index, row_index));
+            if row.width == widths[0] {
+                positive_at = Some(at);
+                assert_eq!(terms.unwrap().iter().collect::<Vec<_>>(), [word]);
+                expected.push_str(" — ");
+                expected.push_str(&note);
+                assert!(
+                    output.shapes.iter().any(|shape| badge(&shape.shape, response.rect, &note)),
+                    "actual presented saved-name badge"
+                );
+            } else {
+                assert!(widths[1..].contains(&row.width));
+                assert!(terms.is_none(), "display or parent already supplied the normalized word");
+                assert!(
+                    !output.shapes.iter().any(|shape| badge(&shape.shape, response.rect, &note)),
+                    "no misleading badge on a displayed or parent match"
+                );
+            }
+            assert_eq!(node.label(), Some(expected.as_str()));
+        }
+        let at = positive_at.unwrap();
+        let row_index = accepted[at];
+        let id = row_id(search.generation, search.revision, row_index);
+        frame(
+            &mut search,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: id.accesskit_id(),
+                data: None,
+            })],
+        )
+        .textures_delta
+        .clear();
+        assert_eq!(search.selected, Some(at));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        search.verify();
+        wait(&mut search, |s| s.verification.is_some());
+        assert_eq!(search.verification, Some(Ok(())));
+        assert_eq!(search.rows, accepted);
+
+        // An actual dimension change retires the accepted query witness.
+        // A delayed real old-row answer cannot reattach its alias badge.
+        let obsolete = index
+            .query_filtered_with_saved_names_cancellable(query, None, None, FinderSort::GalleryOrder, || false)
+            .unwrap();
+        ctx.memory_mut(|m| m.request_focus(dimension_id(true)));
+        frame(&mut search, vec![egui::Event::Text(widths[1].to_string())]).textures_delta.clear();
+        assert_eq!(search.status, Status::InvalidDimensions);
+        assert!(search.saved_name_matches.is_none() && search.rows.is_empty());
+        search.accept(query_owner, Answer::Rows(Ok(obsolete)));
+        assert!(search.saved_name_matches.is_none() && search.rows.is_empty());
+        ctx.memory_mut(|m| m.request_focus(dimension_id(false)));
+        frame(&mut search, vec![egui::Event::Text("32".into())]).textures_delta.clear();
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(index.rows()[search.rows[0]].width, widths[1]);
+        assert!(search.saved_name_matches.is_none(), "remaining parent match has no alias-only word");
         assert_eq!(contents(&root.0), before);
     }
 
