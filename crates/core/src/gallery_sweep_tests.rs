@@ -838,6 +838,224 @@ fn partial_root_or_stack_enumeration_never_prunes_repairs_or_rewrites_order() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// A newer interrupted save can be completely valid but temporarily unreadable.
+/// A failed read is not a malformed document and may not authorize an older promotion.
+#[test]
+fn interrupted_first_save_read_refusal_preserves_all_candidates_notes_and_order() {
+    use crate::project::recovery_read_hook::with_error;
+    use std::io::ErrorKind;
+    let root = root("first-save-read-refusal");
+    let app = open(&root);
+    let visible = PathBuf::from(app.new_folder(None));
+    put(&visible, "artwork.json", doc("Already saved").as_bytes()); // i18n: literal — native fixture
+    let stack = PathBuf::from(app.stack(vec![visible.to_string_lossy().into_owned()]));
+    // Establish the ordinary persistent Windows order leases before the
+    // byte-for-byte refusal snapshot (the order content below is deliberate).
+    app.list(None);
+    app.list(Some(stack.to_string_lossy().into_owned()));
+    let empty = PathBuf::from(app.stack(Vec::new()));
+    let cut = PathBuf::from(app.new_folder(Some(stack.to_string_lossy().into_owned())));
+    let older_doc = doc("Older complete"); // i18n: literal — native fixture
+    let newer_doc = doc("Newest complete"); // i18n: literal — native fixture
+    let old_layer = crate::project::png_of(2, 1, &[255, 0, 0, 255, 255, 0, 0, 255]).unwrap();
+    let new_layer = crate::project::png_of(2, 1, &[0, 0, 255, 255, 0, 0, 255, 255]).unwrap();
+    put(&cut, "layers/1.png.2.tmp", &old_layer);
+    put(&cut, "artwork.json.3.tmp", older_doc.as_bytes());
+    put(&cut, "layers/1.png.8.tmp", &new_layer);
+    put(&cut, "artwork.json.9.tmp", newer_doc.as_bytes());
+    put(&root, "order.txt", b"old-root-order\n");
+    put(&stack, "order.txt", b"old-stack-order\n");
+    let newest = cut.join("artwork.json.9.tmp");
+    let before = tree(&root);
+    let shown = |entries: Vec<GalleryEntry>| {
+        entries.iter().any(|e| {
+            matches!(e, GalleryEntry::Artwork { artwork }
+            if Path::new(&artwork.dir) == cut.as_path())
+        })
+    };
+    // Same regular file and complete directory enumeration. Only the
+    // real candidate read returns a synthetic native PermissionDenied,
+    // independently of the test account's privileges.
+    with_error(&newest, 0, ErrorKind::PermissionDenied, || {
+        assert!(!shown(app.list(Some(stack.to_string_lossy().into_owned()))));
+        app.list(None);
+        assert_eq!(app.recover_lost_artworks(), 0);
+    });
+    assert_eq!(tree(&root), before);
+    assert!(empty.is_dir() && cut.join(UNSAVED).is_file() && !cut.join("artwork.json").exists());
+
+    // A refusal arriving only after the observational maintenance preflight
+    // also cannot authorize an older document or that stack's order write.
+    with_error(&newest, 1, ErrorKind::Other, || {
+        assert!(!shown(app.list(Some(stack.to_string_lossy().into_owned()))));
+    });
+    assert_eq!(tree(&root), before);
+    // The actual read succeeded on retry: the exact newer save, including
+    // its corresponding staged layer, becomes visible and the note goes.
+    assert!(shown(app.list(Some(stack.to_string_lossy().into_owned()))));
+    assert_eq!(fs::read(cut.join("artwork.json")).unwrap(), newer_doc.as_bytes());
+    assert_eq!(fs::read(cut.join("layers/1.png")).unwrap(), new_layer);
+    assert_eq!(fs::read(cut.join("artwork.json.3.tmp")).unwrap(), older_doc.as_bytes());
+    assert_eq!(fs::read(cut.join("layers/1.png.2.tmp")).unwrap(), old_layer);
+    assert!(!cut.join(UNSAVED).exists());
+
+    // Positive malformed fallback: a positively read but broken newer
+    // record may be skipped, and only the older save's files published.
+    let fallback = PathBuf::from(app.new_folder(Some(stack.to_string_lossy().into_owned())));
+    put(&fallback, "artwork.json.3.tmp", older_doc.as_bytes());
+    put(&fallback, "layers/1.png.2.tmp", &old_layer);
+    put(&fallback, "artwork.json.9.tmp", b"{\"name\":");
+    put(&fallback, "layers/1.png.8.tmp", &new_layer);
+    let entries = app.list(Some(stack.to_string_lossy().into_owned()));
+    assert!(entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork }
+        if Path::new(&artwork.dir) == fallback.as_path() && artwork.name == "Older complete"))); // i18n: literal — native fixture
+    assert_eq!(fs::read(fallback.join("artwork.json")).unwrap(), older_doc.as_bytes());
+    assert_eq!(fs::read(fallback.join("layers/1.png")).unwrap(), old_layer);
+    assert_eq!(fs::read(fallback.join("artwork.json.9.tmp")).unwrap(), b"{\"name\":");
+    assert_eq!(fs::read(fallback.join("layers/1.png.8.tmp")).unwrap(), new_layer);
+
+    // An unavailable *older* candidate does not block a known complete
+    // newer numeric record. The legacy singleton, with no layers folder,
+    // still repairs only after an actual successful read.
+    let older_unavailable = PathBuf::from(app.new_folder(Some(stack.to_string_lossy().into_owned())));
+    put(&older_unavailable, "artwork.json.3.tmp", older_doc.as_bytes());
+    put(&older_unavailable, "artwork.json.9.tmp", newer_doc.as_bytes());
+    with_error(&older_unavailable.join("artwork.json.3.tmp"), 0, ErrorKind::PermissionDenied, || {
+        app.list(Some(stack.to_string_lossy().into_owned()));
+    });
+    assert_eq!(fs::read(older_unavailable.join("artwork.json")).unwrap(), newer_doc.as_bytes());
+    let legacy = PathBuf::from(app.new_folder(None));
+    put(&legacy, "artwork.7.tmp", doc("Legacy singleton").as_bytes()); // i18n: literal — native fixture
+    let before = tree(&root);
+    with_error(&legacy.join("artwork.7.tmp"), 0, ErrorKind::PermissionDenied, || {
+        app.list(None);
+        assert_eq!(app.recover_lost_artworks(), 0);
+    });
+    assert_eq!(tree(&root), before);
+    assert!(!legacy.join("artwork.json").exists() && legacy.join(UNSAVED).is_file());
+    app.list(None);
+    assert_eq!(fs::read(legacy.join("artwork.json")).unwrap(), doc("Legacy singleton").as_bytes()); // i18n: literal — native fixture
+    assert!(!legacy.join(UNSAVED).exists());
+
+    // The actual project owner also distinguishes an existing invalid
+    // layers location from the legitimate absent directory above.
+    let blocked = PathBuf::from(app.new_folder(None));
+    put(&blocked, "artwork.json.3.tmp", older_doc.as_bytes());
+    put(&blocked, "layers", b"not an empty layers directory"); // i18n: literal — fixture bytes
+    let before = tree(&blocked);
+    assert!(crate::project::first_save_available(&blocked).is_err());
+    assert!(crate::project::finish_first_save(&blocked).is_err());
+    assert_eq!(tree(&blocked), before);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn explicit_recovery_only_mends_a_read_damaged_document_and_checks_newest_fallback() {
+    use crate::project::recovery_read_hook::with_error;
+    use std::io::ErrorKind;
+    let root = root("recovery-read-refusal");
+    let app = open(&root);
+    let source = PathBuf::from(app.new_folder(None));
+    let current = source.join("artwork.json");
+    let older = source.join("artwork.json.3.tmp");
+    let newest = source.join("artwork.json.9.tmp");
+    let original = doc("Current saved"); // i18n: literal — native fixture
+    let prior = doc("Recover older"); // i18n: literal — native fixture
+    let later = doc("Recover later"); // i18n: literal — native fixture
+    put(&source, "artwork.json", original.as_bytes());
+    app.list(None);
+    put(&source, "artwork.json.3.tmp", prior.as_bytes());
+    put(&source, "artwork.json.9.tmp", later.as_bytes());
+    let now = SystemTime::now();
+    set_changed(&older, now - 2 * DAY);
+    set_changed(&newest, now - DAY);
+    put(&root, "order.txt", b"old-root-order\n");
+    let before = tree(&root);
+    with_error(&current, 0, ErrorKind::PermissionDenied, || {
+        app.list(None);
+        assert_eq!(app.recover_lost_artworks(), 0);
+    });
+    assert_eq!(tree(&root), before);
+    assert!(!source.join("artwork.json.damaged").exists());
+
+    // Now the current bytes really are damaged, but a valid newest fallback
+    // cannot be opened. Preserve even the damaged current file exactly.
+    let damaged = b"{\"name\":";
+    fs::write(&current, damaged).unwrap();
+    let before = tree(&root);
+    with_error(&newest, 0, ErrorKind::PermissionDenied, || {
+        assert_eq!(app.recover_lost_artworks(), 0);
+    });
+    assert_eq!(tree(&root), before);
+    // The same error after successful observational inventory must not
+    // turn into a fallback or create a persistent empty Recovered stack.
+    with_error(&newest, 1, ErrorKind::Other, || {
+        assert_eq!(app.recover_lost_artworks(), 0);
+    });
+    assert_eq!(tree(&root), before);
+
+    // Successfully reading malformed newest bytes permits the existing
+    // mtime-based fallback. The genuinely damaged current document is
+    // retained separately, with the old valid one in the recovered artwork.
+    let torn = b"{\"document\":";
+    fs::write(&newest, torn).unwrap();
+    set_changed(&newest, now);
+    assert_eq!(app.recover_lost_artworks(), 1);
+    let restored = app
+        .list(None)
+        .into_iter()
+        .find_map(|e| match e {
+            GalleryEntry::Stack { artworks, .. } => artworks.into_iter().find(|a| a.name == "Recover older"), // i18n: literal — native fixture
+            _ => None,
+        })
+        .expect("the actual recovered artwork"); // i18n: literal — native fixture
+    let restored = PathBuf::from(restored.dir);
+    assert_eq!(fs::read(restored.join("artwork.json")).unwrap(), prior.as_bytes());
+    assert_eq!(fs::read(restored.join("artwork.json.damaged")).unwrap(), damaged);
+    assert_eq!(fs::read(restored.join("artwork.json.9.tmp")).unwrap(), torn);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn recovery_late_read_refusal_keeps_prior_success_without_normalizing_order() {
+    use crate::project::recovery_read_hook::with_error;
+    let root = root("recovery-late-partial");
+    let app = open(&root);
+    let mut sources = [PathBuf::from(app.new_folder(None)), PathBuf::from(app.new_folder(None))];
+    // The actual recovery inventory sorts local members by path.
+    sources.sort();
+    let [first, second] = sources;
+    let torn = b"{\"name\":";
+    let first_doc = doc("First repaired"); // i18n: literal — native fixture
+    let second_doc = doc("Second pending"); // i18n: literal — native fixture
+    for (source, document) in [(&first, &first_doc), (&second, &second_doc)] {
+        put(source, "artwork.json", torn);
+        put(source, "artwork.json.3.tmp", document.as_bytes());
+    }
+    let original_order = b"do-not-normalize-after-partial-recovery\n";
+    put(&root, "order.txt", original_order);
+    let second_before = tree(&second);
+    // Discovery reads the second candidate successfully once; mutation
+    // sees a refusal after one independent artwork has already moved.
+    let moved =
+        with_error(&second.join("artwork.json.3.tmp"), 1, std::io::ErrorKind::Other, || app.recover_lost_artworks());
+    assert_eq!(moved, 1);
+    assert_eq!(fs::read(root.join("order.txt")).unwrap(), original_order);
+    assert_eq!(tree(&second), second_before);
+    assert!(!first.exists());
+    // Observe the actual moved source without a new maintaining list.
+    let recovered = fs::read_dir(&root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.join("stack.json").is_file())
+        .unwrap()
+        .join(first.file_name().unwrap());
+    assert_eq!(fs::read(recovered.join("artwork.json")).unwrap(), first_doc.as_bytes());
+    assert_eq!(fs::read(recovered.join("artwork.json.damaged")).unwrap(), torn);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// A caller-supplied folder is not permission to recover/normalize arbitrary external files; nor
 /// may a symlink inside the actual Gallery become a stack or artwork entry.
 #[test]

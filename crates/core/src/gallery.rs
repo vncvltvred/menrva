@@ -1227,7 +1227,8 @@ fn listing_inputs_complete(at: &Path, listed: &ListingFolders, top: bool) -> boo
             if stack {
                 return true; // nested stacks are not listed/repaired as artworks
             }
-            if !listing_repair_possible(dir) {
+            if !listing_repair_possible(dir) || (!being_made(dir) && crate::project::first_save_available(dir).is_err())
+            {
                 return false;
             }
             // A missing name file can be repaired on a complete direct container. If it does hold
@@ -2041,15 +2042,25 @@ impl<'de> serde::Deserialize<'de> for GalleryDimensions {
 }
 
 fn read_artwork(dir: &Path) -> Option<GalleryArtwork> {
+    read_artwork_checked(dir).ok().flatten()
+}
+
+fn read_artwork_checked(dir: &Path) -> std::io::Result<Option<GalleryArtwork>> {
     // still being imported
     if being_made(dir) {
-        return None;
+        return Ok(None);
     }
-    read_artwork_header(dir)
+    read_artwork_header_checked(dir)
 }
 
 /// Verify the header inside a held duplicate journal, without granting Gallery visibility.
 fn read_artwork_header(dir: &Path) -> Option<GalleryArtwork> {
+    read_artwork_header_checked(dir).ok().flatten()
+}
+
+/// Ordinary projection still omits damaged headers. Recovery must also be
+/// able to tell an unreadable saved file from a successfully read invalid one.
+fn read_artwork_header_checked(dir: &Path) -> std::io::Result<Option<GalleryArtwork>> {
     let file = dir.join(ARTWORK_FILE);
     #[derive(serde::Deserialize)]
     struct Header {
@@ -2061,12 +2072,18 @@ fn read_artwork_header(dir: &Path) -> Option<GalleryArtwork> {
         #[serde(default)]
         turns: serde_json::Value,
     }
-    let input = std::io::BufReader::new(fs::File::open(&file).ok()?);
-    let json: Header = serde_json::from_reader(input).ok()?;
+    #[cfg(test)]
+    crate::project::recovery_read_hook::reading(&file)?;
+    let input = std::io::BufReader::new(fs::File::open(&file)?);
+    let json: Header = match serde_json::from_reader(input) {
+        Ok(header) => header,
+        Err(e) if e.is_io() => return Err(e.into()),
+        Err(_) => return Ok(None),
+    };
     let raw = json.name.as_str();
     let generated_untitled =
         raw.is_some_and(|name| crate::artwork_title::generated(name, json.generated_untitled_name.as_deref()));
-    Some(GalleryArtwork {
+    Ok(Some(GalleryArtwork {
         dir: dir.to_string_lossy().into_owned(),
         name: raw.unwrap_or(crate::tr(UNTITLED)).to_owned(),
         generated_untitled,
@@ -2074,18 +2091,18 @@ fn read_artwork_header(dir: &Path) -> Option<GalleryArtwork> {
         height: json.document.height,
         modified_ms: modified(&file),
         turns: json.turns.as_u64().map_or(0, |t| (t % 4) as u32),
-    })
+    }))
 }
 
 /// A first save of the artwork in `dir` cut short once all of it was written, put in place (see
 /// `project::finish_first_save`): not one being imported. True if it was.
-fn finish_first_save(dir: &Path) -> bool {
+fn finish_first_save(dir: &Path) -> std::io::Result<bool> {
     let _keeping = keeping();
-    let finished = !being_made(dir) && crate::project::finish_first_save(dir);
+    let finished = !being_made(dir) && crate::project::finish_first_save(dir)?;
     if finished {
         artwork_made(dir);
     }
-    finished
+    Ok(finished)
 }
 
 /// Recovery may not enter an import/copy/save subtree, including individually complete children
@@ -2215,16 +2232,20 @@ impl RecoveryTarget {
     }
 }
 
-/// Eligible evidence, read without promoting a save, renaming a file or inventing a stack name.
-/// Unknown entries or a failed read of a candidate inventory never authorize recovery.
-fn recovery_candidate(dir: &Path) -> std::io::Result<bool> {
-    if !listing_repair_possible(dir) {
-        return Err(duplicate_error("incomplete repair inventory"));
+/// A genuinely missing published document differs from one that cannot
+/// be opened now, including an I/O failure while streaming its header.
+fn recovery_artwork(dir: &Path) -> std::io::Result<Option<GalleryArtwork>> {
+    match listing_control(&dir.join(ARTWORK_FILE)) {
+        Some(false) => Ok(None),
+        Some(true) => read_artwork_checked(dir),
+        None => Err(duplicate_error("unavailable recovery document")), // i18n: literal — internal repair diagnostic
     }
-    if read_artwork(dir).is_some() {
-        return Ok(true);
-    }
-    let mut possible = false;
+}
+
+/// The existing damaged-document fallback uses the newest whole staged
+/// document by modification time. Unavailable newer evidence is not damage.
+fn newest_mend_document(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut candidates = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -2233,10 +2254,28 @@ fn recovery_candidate(dir: &Path) -> std::io::Result<bool> {
             if !entry.file_type()?.is_file() {
                 return Err(duplicate_error("foreign repair file"));
             }
-            possible |= crate::project::whole_document(&entry.path());
+            candidates.push((millis(entry.metadata()?.modified()?), entry.path()));
         }
     }
-    Ok(possible)
+    candidates.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in candidates.into_iter().rev() {
+        if crate::project::whole_document_checked(&path)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// Eligible evidence, read without promoting a save, renaming a file or inventing a stack name.
+/// Unknown entries or a failed read of a candidate inventory never authorize recovery.
+fn recovery_candidate(dir: &Path) -> std::io::Result<bool> {
+    if !listing_repair_possible(dir) {
+        return Err(duplicate_error("incomplete repair inventory")); // i18n: literal — internal repair diagnostic
+    }
+    if recovery_artwork(dir)?.is_some() || crate::project::first_save_available(dir)? {
+        return Ok(true);
+    }
+    Ok(newest_mend_document(dir)?.is_some())
 }
 
 /// A valid direct artwork or a member of a real named direct stack is visible; an interrupted
@@ -2249,56 +2288,50 @@ fn recovery_visible_location(root: &Path, dir: &Path) -> bool {
         || (parent.parent() == Some(root) && listing_controls(parent) == Some((false, true)) && !being_made(parent))
 }
 
-/// Mends an artwork folder whose artwork file is gone or unreadable from a whole copy a save cut
-/// short left beside it (`artwork.<n>.tmp`, the newest that reads), the unreadable one kept as
-/// `artwork.json.damaged`. True if it reads now.
-fn mend_artwork(dir: &Path) -> bool {
-    if being_made(dir)
-        || crate::project::being_saved(dir)
-        || crate::folders::is_open(dir)
-        || !listing_repair_possible(dir)
-    {
-        return false;
+/// Mends an artwork folder whose artwork file is gone or successfully
+/// read as damaged from a whole staged copy, retaining the damaged file.
+/// A temporary read error never grants authority to put that file aside.
+fn mend_artwork(dir: &Path) -> std::io::Result<bool> {
+    if being_made(dir) || crate::project::being_saved(dir) || crate::folders::is_open(dir) {
+        return Ok(false);
     }
-    if read_artwork(dir).is_some() || (finish_first_save(dir) && read_artwork(dir).is_some()) {
-        return true;
+    if !listing_repair_possible(dir) {
+        return Err(duplicate_error("incomplete repair inventory")); // i18n: literal — internal repair diagnostic
     }
-    let whole = |p: &Path| {
-        fs::read(p)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|j| j.get("document").is_some())
-    };
-    let left: Option<PathBuf> = fs::read_dir(dir)
-        .and_then(|entries| entries.map(|entry| entry.map(|e| e.path())).collect::<std::io::Result<Vec<_>>>())
-        .ok()
-        .and_then(|entries| {
-            entries
-                .into_iter()
-                .filter(|p| {
-                    let name = name_of(p);
-                    name.starts_with("artwork.") && name.ends_with(".tmp") && regular_duplicate_file(p) && whole(p)
-                })
-                .max_by_key(|p| modified(p))
-        });
-    let Some(left) = left else { return false };
+    if recovery_artwork(dir)?.is_some() || (finish_first_save(dir)? && recovery_artwork(dir)?.is_some()) {
+        return Ok(true);
+    }
+    let Some(left) = newest_mend_document(dir)? else { return Ok(false) };
+    // Do not displace a now-readable or temporarily unavailable current
+    // document merely because an earlier observation found invalid bytes.
+    if recovery_artwork(dir)?.is_some() {
+        return Ok(true);
+    }
     let file = dir.join(ARTWORK_FILE);
     let damaged = dir.join(format!("{ARTWORK_FILE}.damaged"));
-    let moved_aside = if file.exists() {
-        if !regular_duplicate_file(&file) || !duplicate_missing(&damaged) || fs::rename(&file, &damaged).is_err() {
-            return false;
+    let moved_aside = match listing_control(&file) {
+        Some(true) => {
+            if !regular_duplicate_file(&file) || !duplicate_missing(&damaged) {
+                return Ok(false);
+            }
+            fs::rename(&file, &damaged)?;
+            true
         }
-        true
-    } else {
-        false
+        Some(false) => false,
+        None => return Err(duplicate_error("unavailable recovery document")), // i18n: literal — internal repair diagnostic
     };
-    if !duplicate_missing(&file) || fs::rename(&left, &file).is_err() {
+    let promoted = if duplicate_missing(&file) {
+        fs::rename(&left, &file)
+    } else {
+        Err(duplicate_error("recovery document changed")) // i18n: literal — internal repair diagnostic
+    };
+    if let Err(e) = promoted {
         if moved_aside && duplicate_missing(&file) {
             let _ = fs::rename(&damaged, &file);
         }
-        return false;
+        return Err(e);
     }
-    read_artwork(dir).is_some()
+    Ok(recovery_artwork(dir)?.is_some())
 }
 
 // A maintained ordering is a transaction of its admitted directory, not its reusable name.
@@ -3631,15 +3664,22 @@ impl ArtworkStore {
         let mut read = Vec::new();
         let mut pruned = std::collections::HashSet::new();
         for dir in &listed.dirs {
-            let maintain = maintain && admission.as_ref().is_some_and(|a| a.verify().is_ok());
+            let maintain = maintain && complete && admission.as_ref().is_some_and(|a| a.verify().is_ok());
             let Some((artwork_file, stack_file)) = listing_controls(dir) else {
                 complete = false;
                 continue;
             };
             if artwork_file {
-                if let Some(artwork) = read_artwork(dir) {
-                    read.push(GalleryEntry::Artwork { artwork });
-                    continue;
+                match read_artwork_checked(dir) {
+                    Ok(Some(artwork)) => {
+                        read.push(GalleryEntry::Artwork { artwork });
+                        continue;
+                    }
+                    Ok(None) => (),
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
                 }
             }
             if stack_file {
@@ -3660,11 +3700,21 @@ impl ArtworkStore {
                 complete = false;
                 continue;
             }
-            if finish_first_save(dir)
-                && let Some(artwork) = read_artwork(dir)
-            {
-                read.push(GalleryEntry::Artwork { artwork });
-                continue;
+            match finish_first_save(dir) {
+                Ok(true) => {
+                    match read_artwork_checked(dir) {
+                        Ok(Some(artwork)) => read.push(GalleryEntry::Artwork { artwork }),
+                        Ok(None) => (),
+                        Err(_) => complete = false,
+                    }
+                    continue;
+                }
+                Ok(false) => (),
+                Err(e) => {
+                    complete = false;
+                    log::warn!("first-save repair deferred: {e}");
+                    continue;
+                }
             }
             let named = top
                 && admission.as_ref().is_some_and(|admission| {
@@ -5234,8 +5284,12 @@ impl ArtworkStore {
             }
         }
         for target in in_place {
-            if root.verify().is_ok() && target.verify(&self.root) {
-                let _ = mend_artwork(target.path());
+            if root.verify().is_ok()
+                && target.verify(&self.root)
+                && let Err(e) = mend_artwork(target.path())
+            {
+                log::warn!("recovery repair deferred: {e}");
+                return 0;
             }
         }
         if lost.is_empty() {
@@ -5255,27 +5309,37 @@ impl ArtworkStore {
             }
             return 0;
         }
-        let moved_count = lost
-            .iter()
-            .filter(|a| {
-                let source = a.path();
-                let into = stack.join(name_of(source));
-                if root.verify().is_err()
-                    || destination.verify().is_err()
-                    || !a.verify(&self.root)
-                    || (read_artwork(source).is_some() && recovery_visible_location(&self.root, source))
-                    || !duplicate_missing(&into)
-                {
-                    return false;
+        let mut moved_count = 0usize;
+        let mut complete = true;
+        for a in &lost {
+            let source = a.path();
+            let into = stack.join(name_of(source));
+            if root.verify().is_err()
+                || destination.verify().is_err()
+                || !a.verify(&self.root)
+                || (read_artwork(source).is_some() && recovery_visible_location(&self.root, source))
+                || !duplicate_missing(&into)
+            {
+                continue;
+            }
+            let mended = match mend_artwork(source) {
+                Ok(mended) => mended,
+                Err(e) => {
+                    log::warn!("recovery repair deferred: {e}");
+                    complete = false;
+                    break;
                 }
-                mend_artwork(source)
-                    && root.verify().is_ok()
-                    && destination.verify().is_ok()
-                    && a.verify(&self.root)
-                    && duplicate_missing(&into)
-                    && fs::rename(source, into).is_ok()
-            })
-            .count();
+            };
+            if mended
+                && root.verify().is_ok()
+                && destination.verify().is_ok()
+                && a.verify(&self.root)
+                && duplicate_missing(&into)
+                && fs::rename(source, into).is_ok()
+            {
+                moved_count += 1;
+            }
+        }
         if moved_count == 0 {
             // If still a verified, empty owned stack, the existing nonrecursive prune is safe.
             if destination.verify().is_ok() {
@@ -5283,8 +5347,9 @@ impl ArtworkStore {
             }
             return 0;
         }
-        // first in the gallery
-        if let Some(snapshot) = self.order(&self.root) {
+        // first in the gallery, only after a complete recovery. A late
+        // read refusal never authorizes normalizing the remaining order.
+        if complete && let Some(snapshot) = self.order(&self.root) {
             snapshot.commit(&moved(&snapshot.names, &name_of(&stack), 0), None);
         }
         moved_count as u32

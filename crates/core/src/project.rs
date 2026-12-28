@@ -4522,41 +4522,101 @@ pub(crate) fn saving_into(dir: &Path) -> impl Sized {
     SavingInto::begin(dir)
 }
 
-/// Whether the file at `path` holds an artwork's document whole.
+/// Whether the file at `path` holds an artwork's document whole. Sweeps
+/// use this conservative projection only; recovery must distinguish a read
+/// refusal from bytes that were actually read and found malformed.
 pub(crate) fn whole_document(path: &Path) -> bool {
-    fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|j| j.get("document").is_some())
+    whole_document_checked(path).unwrap_or(false)
 }
 
-/// Finishes the first save of an artwork into `dir` that the app being ended cut short once all
-/// of it was written beside its place, before the document was put there: what it wrote put in
-/// place as that save would have, the document last, so the artwork is in the gallery whole. Only
-/// a folder with no document yet and no save being written into it now; the document written
-/// beside must be whole (written last, it means everything before it was). An earlier version's
-/// save, whose names don't tell where each file goes, is finished only when its document is all
-/// it left. True if it was finished.
-pub(crate) fn finish_first_save(dir: &Path) -> bool {
-    let doc = dir.join("artwork.json");
-    if doc.exists() || being_saved(dir) {
-        return false;
-    }
-    let left_in = |at: &Path| -> Vec<(PathBuf, String)> {
-        fs::read_dir(at).map_or_else(
-            |_| Vec::new(),
-            |entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                    .map(|e| (e.path(), e.file_name().to_string_lossy().into_owned()))
-                    .filter(|(_, name)| name.ends_with(".tmp"))
-                    .collect()
-            },
-        )
+pub(crate) fn whole_document_checked(path: &Path) -> std::io::Result<bool> {
+    #[cfg(test)]
+    recovery_read_hook::reading(path)?;
+    let bytes = fs::read(path)?;
+    Ok(serde_json::from_slice::<serde_json::Value>(&bytes).ok().is_some_and(|j| j.get("document").is_some()))
+}
+
+#[cfg(test)]
+pub(crate) mod recovery_read_hook {
+    use std::{
+        cell::RefCell,
+        io,
+        path::{Path, PathBuf},
     };
-    let mut left = left_in(dir);
-    left.extend(left_in(&dir.join("layers")));
+
+    thread_local! {
+        static REFUSAL: RefCell<Option<(PathBuf, usize, io::ErrorKind)>> = const { RefCell::new(None) };
+    }
+
+    /// Deterministic actual read-error path, without chmod/root dependence.
+    /// `after` successful observations of this file before reads refuse.
+    pub(crate) fn with_error<T>(path: &Path, after: usize, kind: io::ErrorKind, run: impl FnOnce() -> T) -> T {
+        struct Clear(Option<(PathBuf, usize, io::ErrorKind)>);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                REFUSAL.with(|r| *r.borrow_mut() = self.0.take());
+            }
+        }
+        let old = REFUSAL.with(|r| r.replace(Some((path.to_path_buf(), after, kind))));
+        let _clear = Clear(old);
+        run()
+    }
+
+    pub(crate) fn reading(path: &Path) -> io::Result<()> {
+        REFUSAL.with(|r| {
+            if let Some((file, after, kind)) = r.borrow_mut().as_mut()
+                && file.as_path() == path
+            {
+                if *after == 0 {
+                    return Err((*kind).into());
+                }
+                *after -= 1;
+            }
+            Ok(())
+        })
+    }
+}
+
+struct FirstSavePlan {
+    document: PathBuf,
+    files: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Read the first-save evidence without renaming anything. A missing layers
+/// folder is legitimate, but an incomplete inventory cannot choose a save.
+fn first_save_plan(dir: &Path) -> std::io::Result<Option<FirstSavePlan>> {
+    let doc = dir.join("artwork.json");
+    if being_saved(dir) {
+        return Ok(None);
+    }
+    match fs::symlink_metadata(&doc) {
+        Ok(_) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let left_in = |at: &Path| -> std::io::Result<Vec<(PathBuf, String)>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(at)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if at == dir && name.starts_with("artwork.") && name.ends_with(".tmp") && !kind.is_file() {
+                return Err(std::io::Error::other("first-save document is not a regular file")); // i18n: literal — internal repair diagnostic
+            }
+            if kind.is_file() && name.ends_with(".tmp") {
+                found.push((entry.path(), name));
+            }
+        }
+        Ok(found)
+    };
+    let mut left = left_in(dir)?;
+    let layers = dir.join("layers");
+    match fs::symlink_metadata(&layers) {
+        Ok(meta) if meta.file_type().is_dir() => left.extend(left_in(&layers)?),
+        Ok(_) => return Err(std::io::Error::other("first-save layers are not a directory")), // i18n: literal — internal repair diagnostic
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
     let staged: Vec<(&PathBuf, PathBuf, u64)> = left
         .iter()
         .filter_map(|(tmp, name)| {
@@ -4564,16 +4624,27 @@ pub(crate) fn finish_first_save(dir: &Path) -> bool {
             Some((tmp, tmp.with_file_name(to), n))
         })
         .collect();
-    let newest_doc =
-        staged.iter().filter(|(tmp, to, _)| *to == doc && whole_document(tmp)).max_by_key(|(_, _, n)| *n).cloned();
-    let Some((doc_tmp, _, last)) = newest_doc else {
-        // an earlier version's: its document alone left, whole
-        return match left.as_slice() {
-            [(tmp, name)] if name.starts_with("artwork.") && staged_for(name).is_none() && whole_document(tmp) => {
-                fs::rename(tmp, &doc).is_ok()
-            }
-            _ => false,
-        };
+    let mut candidates: Vec<_> = staged.iter().filter(|(_, to, _)| *to == doc).collect();
+    candidates.sort_by_key(|(_, _, n)| *n);
+    let mut newest_doc = None;
+    for (tmp, _, n) in candidates.into_iter().rev() {
+        // Only a successfully read malformed document permits trying an
+        // older save. An unavailable newest record may be complete.
+        if whole_document_checked(tmp)? {
+            newest_doc = Some((tmp.to_path_buf(), *n));
+            break;
+        }
+    }
+    let Some((doc_tmp, last)) = newest_doc else {
+        // An earlier version's: its document alone left, whole.
+        if let [(tmp, name)] = left.as_slice()
+            && name.starts_with("artwork.")
+            && staged_for(name).is_none()
+            && whole_document_checked(tmp)?
+        {
+            return Ok(Some(FirstSavePlan { document: tmp.to_path_buf(), files: Vec::new() }));
+        }
+        return Ok(None);
     };
     // the rest of that save (written before its document), the latest for each place
     let mut rest: Vec<(&PathBuf, &PathBuf, u64)> = Vec::new();
@@ -4587,7 +4658,28 @@ pub(crate) fn finish_first_save(dir: &Path) -> bool {
             None => rest.push((tmp, to, *n)),
         }
     }
-    rest.iter().all(|(tmp, to, _)| fs::rename(tmp, to).is_ok()) && fs::rename(doc_tmp, &doc).is_ok()
+    Ok(Some(FirstSavePlan {
+        document: doc_tmp,
+        files: rest.into_iter().map(|(tmp, to, _)| (tmp.to_path_buf(), to.to_path_buf())).collect(),
+    }))
+}
+
+/// Preflight Gallery maintenance while it is still entirely observational.
+pub(crate) fn first_save_available(dir: &Path) -> std::io::Result<bool> {
+    Ok(first_save_plan(dir)?.is_some())
+}
+
+/// Finishes the first save of an artwork into `dir` that the app being ended cut short once all
+/// of it was written beside its place, before the document was put there: what it wrote put in
+/// place as that save would have, the document last, so the artwork is in the gallery whole.
+/// False means no eligible save; an I/O refusal means that could not be told or done.
+pub(crate) fn finish_first_save(dir: &Path) -> std::io::Result<bool> {
+    let Some(plan) = first_save_plan(dir)? else { return Ok(false) };
+    for (tmp, to) in plan.files {
+        fs::rename(tmp, to)?;
+    }
+    fs::rename(plan.document, dir.join("artwork.json"))?;
+    Ok(true)
 }
 
 /// Tests end a save (or a copy in the gallery) part way, as the app being ended would: after so
