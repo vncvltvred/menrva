@@ -23,6 +23,8 @@ mod fresnel_polarization;
 use fresnel_polarization::AngularInterfacePanel;
 mod drying_skin;
 use drying_skin::DryingSkinPanel;
+mod hygroelastic;
+use hygroelastic::HygroelasticPanel;
 mod kendall_peel;
 use kendall_peel::KendallPeelPanel;
 mod lateral_paper;
@@ -72,9 +74,10 @@ enum Page {
     ChannelEnergy,
     Counterflow,
     ContactLine,
+    Hygroelastic,
 }
 impl Page {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -98,6 +101,7 @@ impl Page {
         Self::ChannelEnergy,
         Self::Counterflow,
         Self::ContactLine,
+        Self::Hygroelastic,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -124,6 +128,7 @@ impl Page {
             Self::Flocculation => tr("Pigment clusters"),
             Self::Counterflow => tr("Evaporation counterflow"),
             Self::ContactLine => tr("Contact-line geometry"),
+            Self::Hygroelastic => tr("Anisotropic moisture restraint"),
         }
     }
 }
@@ -159,6 +164,7 @@ pub(crate) struct FilmPanel {
     flocculation: FlocculationPanel,
     counterflow: CounterflowPanel,
     contact_line: ContactLinePanel,
+    hygroelastic: HygroelasticPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -198,6 +204,7 @@ impl Default for FilmPanel {
             flocculation: FlocculationPanel::default(),
             counterflow: CounterflowPanel::default(),
             contact_line: ContactLinePanel::default(),
+            hygroelastic: HygroelasticPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -272,6 +279,7 @@ impl FilmPanel {
             Page::Flocculation => self.flocculation.show(ui),
             Page::Counterflow => self.counterflow.show(ui),
             Page::ContactLine => self.contact_line.show(ui),
+            Page::Hygroelastic => self.hygroelastic.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -522,6 +530,7 @@ mod tests {
         let population_before = panel.flocculation.evidence().clone();
         let counterflow_before = panel.counterflow.evidence();
         let contact_line_before = panel.contact_line.evidence();
+        let hygroelastic_before = panel.hygroelastic.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
         let shrinkage_before = panel.shrinkage.evidence();
@@ -548,6 +557,7 @@ mod tests {
             Page::ChannelEnergy,
             Page::Counterflow,
             Page::ContactLine,
+            Page::Hygroelastic,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -563,6 +573,11 @@ mod tests {
             assert!(!output.shapes.is_empty());
             assert_eq!(panel.page, target);
             assert_eq!(panel.film, before, "navigation does not rewrite virtual sample");
+            assert_eq!(
+                panel.hygroelastic.evidence(),
+                hygroelastic_before,
+                "navigation does not evaluate anisotropic restraint"
+            );
             assert_eq!(panel.contact_line.evidence(), contact_line_before, "navigation does not evaluate cap geometry");
             assert_eq!(
                 panel.counterflow.evidence(),

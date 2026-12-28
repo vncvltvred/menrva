@@ -22,6 +22,8 @@ pub mod drying_skin;
 pub mod flocculation;
 /// Detached angular smooth dielectric reflection and ideal analyzer study.
 pub mod fresnel_polarization;
+/// Detached flat aligned orthotropic moisture-strain restraint trial.
+pub mod hygroelastic;
 /// Detached dimensional thin flexible-strip energy balance.
 pub mod kendall_peel;
 /// Detached finite surface admission and anisotropic lateral paper-pore transport.

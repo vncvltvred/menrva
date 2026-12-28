@@ -129,6 +129,11 @@ loop. It predicts neither a Marangoni velocity nor a final ring deposit.
 idealized spherical-cap profiles at equal prescribed volume, including a
 single declared pinned-to-receding switch. It does not compute drying
 time, wetting forces, flow or final pigment deposition.
+[Anisotropic moisture restraint](anisotropic-moisture-restraint-study.md)
+compares a prescribed uniform moisture change in four flat aligned
+normal-plane-stress restraint conditions. Reciprocal normal compliance
+and exact small-strain bounds are admitted independently; no actual
+uptake, material response or buckling is inferred.
 
 **Paper / Tooth** uses independent bounded height, absorption and axial fiber
 fields. It can import explicitly declared numeric maps, or read the actual

@@ -48,14 +48,14 @@ The original authorship, licenses and assets remain credited in [NOTICE](NOTICE)
 
 ## Contents
 
-- [Why Menrva?](#why-menrva) and [A desktop atelier](#a-desktop-atelier)
+- [So... Menrva?](#so-menrva) and [A desktop atelier](#a-desktop-atelier)
 - [Painting](#painting), [Layers and composition](#layers-composition-and-transformation), [Workspaces](#ten-desktop-workspaces)
 - [Munsell colour](#munsell-colour-atlas) and [Scientific Atelier](#scientific-atelier)
 - [Oil Studio and live material](#oil-studio-and-native-material-painting), [Gallery](#gallery-and-artwork-library), [Reference](#reference-windows-and-navigation), [3D painting](#painting-on-a-three-dimensional-surface)
 - [Animation](#animation-pages-and-time-lapse), [Plugins](#an-extensible-studio), [Coming from ProCraft](#coming-from-procraft)
 - [Downloads](#downloading-menrva), [Engineering](#engineering-philosophy), [Building](#building-from-source), [Credits](#credits-and-licence)
 
-## Why Menrva?
+## So... Menrva?
 
 The name comes from **Menrva**, the Etruscan goddess conventionally associated with the Roman **Minerva** and the Greek **Athena**. These are closely related figures across distinct religious traditions in the ancient Mediterranean, not three interchangeable names for a single uniform cult. In Etruscan art her name is attested on inscribed bronze mirrors; a bronze tripod from Vulci also depicts her alongside Hercle, the Etruscan counterpart of Herakles. Roman Minerva and Greek Athena were associated with practical intelligence and skilled work as well as wisdom, the arts and strategic thought. Athena's owl is among the most recognizable emblems of that tradition.
 
