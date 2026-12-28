@@ -1214,16 +1214,22 @@ impl FinderSearch {
                         // was shown. Revoke a remaining candidate before
                         // capture completion or a new dimensions/sort query.
                         self.settle_query_ime_focus(ui.ctx());
-                        if changed {
-                            // Retire the previous selection and work before
-                            // reading any worker completion or drawing rows.
-                            // Do not dispatch even a transient old Verify
-                            // when text, dimensions, print size or sort changed.
-                            self.query_changed();
-                        } else if !refresh_pressed && !close_pressed
-                            && let Some(intent) = keyboard
-                        {
-                            self.apply_keyboard(intent);
+                        if !close_pressed {
+                            if refresh_pressed {
+                                // The latest committed controls now belong to
+                                // the replacement capture, not the old index.
+                                // Retire it before any old query, row or
+                                // preview can be dispatched in this pass.
+                                self.reindex(self.root.clone(), self.refresh);
+                            } else if changed {
+                                // Retire the previous selection and work before
+                                // reading any worker completion or drawing rows.
+                                // Do not dispatch even a transient old Verify
+                                // when text, dimensions, print size or sort changed.
+                                self.query_changed();
+                            } else if let Some(intent) = keyboard {
+                                self.apply_keyboard(intent);
+                            }
                         }
                         if !refresh_pressed && !close_pressed && !self.preview_in_flight {
                             self.poll();
@@ -1348,16 +1354,16 @@ impl FinderSearch {
             self.close();
             ctx.memory_mut(|memory| memory.surrender_focus(query_id()));
             ctx.request_repaint();
-        } else if refresh_pressed {
-            self.reindex(self.root.clone(), self.refresh);
-        } else if let Some(at) = chosen {
-            self.choose(at, false);
-        } else if preview_cancel_pressed {
-            self.cancel_preview();
-        } else if preview_pressed {
-            self.request_preview();
-        } else if verify_pressed {
-            self.verify();
+        } else if !refresh_pressed {
+            if let Some(at) = chosen {
+                self.choose(at, false);
+            } else if preview_cancel_pressed {
+                self.cancel_preview();
+            } else if preview_pressed {
+                self.request_preview();
+            } else if verify_pressed {
+                self.verify();
+            }
         }
         if self.waiting() {
             ctx.request_repaint_after(Duration::from_millis(30));
@@ -2149,6 +2155,145 @@ mod tests {
         assert_eq!(search.selected, Some(0));
         assert_eq!(search.verification, Some(Ok(())));
         assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        assert_eq!(contents(&root.0), before);
+    }
+
+    #[test]
+    fn native_finder_same_pass_refresh_and_committed_edit_only_query_replacement_capture() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        let root = Scratch::new("same-pass-refresh-committed-controls");
+        root.artwork("alpha", "Alpha", 32);
+        root.artwork("beta", "Beta", 48);
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let ctx = Context::default();
+        let time = std::cell::Cell::new(0.0);
+        let frame = |search: &mut FinderSearch, events| {
+            time.set(time.get() + 1.0 / 60.0);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                time: Some(time.get()),
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), 0));
+            output.textures_delta.clear();
+        };
+        let action = |id: Id, action, data| {
+            egui::Event::AccessKitActionRequest(ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node: id.accesskit_id(),
+                data,
+            })
+        };
+        let set = |id, value: &str| action(id, Action::SetValue, Some(ActionData::Value(value.into())));
+        let click = |id| action(id, Action::Click, None);
+        let pointer = |at, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let matched = |search: &mut FinderSearch, title: &str| {
+            wait(search, |s| s.status == Status::Ready);
+            assert_eq!(search.rows.len(), 1);
+            assert_eq!(search.index.as_ref().unwrap().rows()[search.rows[0]].title, title);
+        };
+        frame(&mut search, vec![]);
+        frame(&mut search, vec![]);
+        frame(&mut search, vec![set(query_id(), "Alpha")]);
+        matched(&mut search, "Alpha");
+
+        // Actual TextEdit supports native whole-value accessibility updates
+        // regardless of text focus. They can arrive in a frame with a
+        // pointer Refresh release or with an accessible Refresh activation.
+        for (title, pointer_refresh) in [("Beta", true), ("Alpha", false)] {
+            search.choose(0, false);
+            let old_index = search.index.as_ref().unwrap().clone();
+            let generation = search.generation.unwrap();
+            let ticket = search.ticket;
+            let revision = search.revision;
+            let refresh = search.refresh_control.unwrap();
+            let edit = set(query_id(), title);
+            let events = if pointer_refresh {
+                let at = ctx.read_response(refresh).unwrap().rect.center();
+                frame(&mut search, vec![egui::Event::PointerMoved(at)]);
+                frame(&mut search, vec![pointer(at, true)]);
+                assert!(ctx.read_response(refresh).unwrap().is_pointer_button_down_on());
+                assert_eq!(search.generation, Some(generation));
+                vec![edit, pointer(at, false)]
+            } else {
+                vec![click(refresh), edit]
+            };
+            frame(&mut search, events);
+            assert_eq!(search.committed_query(), title);
+            assert!(!old_index.is_current());
+            assert_ne!(search.generation, Some(generation));
+            // Ordinarily the activation is one pass. A real extra layout
+            // pass may already have adopted the replacement capture; only
+            // that new generation may have submitted a query.
+            if search.capture == Capture::Pending {
+                assert_eq!(search.status, Status::Indexing);
+                assert_eq!(search.ticket, ticket, "no obsolete old-index query ticket");
+                assert_eq!(search.revision, revision, "capture owns the next query revision");
+                assert!(search.index.is_none() && search.pending.is_none() && search.rows.is_empty());
+            } else {
+                assert_eq!(search.capture, Capture::Ready);
+                assert_eq!(search.ticket, ticket + 1);
+                assert_eq!(search.revision, revision + 1);
+                assert!(matches!(search.status, Status::Searching | Status::Ready));
+            }
+            assert!(search.selected.is_none() && search.verification.is_none());
+            assert!(!search.preview_in_flight && search.preview_pixels.is_none() && search.preview_texture.is_none());
+            // Even when the replaced worker never begins scanning, an
+            // unnecessary old dispatch would already increment this ticket.
+            matched(&mut search, title);
+            assert_eq!(search.ticket, ticket + 1, "one query for the replacement capture");
+            assert_eq!(search.revision, revision + 1);
+            assert!(search.pending.is_none() && search.selected.is_none());
+        }
+
+        // A retained invalid filter belongs to the new capture too, without
+        // submitting a broad or truncated old query. The later valid field
+        // uses the newly captured index and current committed title.
+        let ticket = search.ticket;
+        let refresh = search.refresh_control.unwrap();
+        frame(&mut search, vec![set(dimension_id(true), "32"), click(refresh)]);
+        assert_eq!(search.width, "32");
+        assert!(search.height.is_empty());
+        assert_eq!(search.status, Status::InvalidDimensions);
+        wait(&mut search, |s| s.capture == Capture::Ready);
+        assert_eq!(search.ticket, ticket);
+        assert_eq!(search.status, Status::InvalidDimensions);
+        assert!(!search.waiting() && search.rows.is_empty());
+        frame(&mut search, vec![set(dimension_id(false), "32")]);
+        matched(&mut search, "Alpha");
+        assert_eq!(search.ticket, ticket + 1);
+
+        // Close (Escape outside the sort popup) still dominates Refresh and
+        // committed edits; it may not launch even one transient query.
+        let ticket = search.ticket;
+        let refresh = search.refresh_control.unwrap();
+        frame(
+            &mut search,
+            vec![
+                click(refresh),
+                set(query_id(), "Beta"),
+                egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!search.open && search.index.is_none() && search.generation.is_none());
+        assert_eq!(search.ticket, ticket);
+        assert!(!search.waiting() && search.pending.is_none());
         assert_eq!(contents(&root.0), before);
     }
 
