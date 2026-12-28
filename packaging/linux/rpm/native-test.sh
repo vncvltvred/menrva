@@ -9,6 +9,7 @@ fi
 version="$1"; arch="$2"; archive="$3"; sums="$4"; out="$5"
 here="$(cd "$(dirname "$0")" && pwd)"
 inventory(){ python3 -B "$here/removal-inventory.py" "$@"; }
+. "$here/identity.sh"
 . /etc/os-release
 case "$ID" in
   fedora)
@@ -44,7 +45,7 @@ inventory absent "$out/main-owned.tsv"
 inventory absent "$out/webview-owned.tsv"
 install_native "$main"
 inventory installed "$out/main-owned.tsv" menrva
-test "$(rpm -q --qf "$identity" menrva)" = "$main_id"
+rpm_identity_matches menrva "$main_id" "$identity"
 inventory database-absent menrva-webview
 inventory absent "$out/webview-owned.tsv"
 . "$(dirname "$0")/../verify-installed-release.sh"
@@ -56,7 +57,7 @@ test ! -L /usr/bin/procraft
 install_native "$web"
 inventory installed "$out/webview-owned.tsv" menrva-webview
 inventory installed "$out/main-owned.tsv" menrva
-test "$(rpm -q --qf "$identity" menrva-webview)" = "$web_id"
+rpm_identity_matches menrva-webview "$web_id" "$identity"
 library="$(rpm -ql menrva-webview | grep -E '/lib(64)?/menrva/libprocraft_web_view[.]so$')"
 test -f "$library"
 ldd "$library" >"$out/webview-dependencies.txt"
@@ -71,8 +72,8 @@ if LC_ALL=C rpm -e menrva >"$out/main-erase-while-webview.txt" 2>&1; then
 fi
 grep -F 'Failed dependencies:' "$out/main-erase-while-webview.txt"
 grep -F 'menrva-webview' "$out/main-erase-while-webview.txt"
-test "$(rpm -q --qf "$identity" menrva)" = "$main_id"
-test "$(rpm -q --qf "$identity" menrva-webview)" = "$web_id"
+rpm_identity_matches menrva "$main_id" "$identity"
+rpm_identity_matches menrva-webview "$web_id" "$identity"
 test -f "$library"
 rpm -V menrva menrva-webview
 /usr/bin/menrva --verify-release "$version"
@@ -83,7 +84,7 @@ inventory absent "$out/webview-owned.tsv"
 inventory installed "$out/main-owned.tsv" menrva
 test ! -e "$library"
 test ! -L "$library"
-test "$(rpm -q --qf "$identity" menrva)" = "$main_id"
+rpm_identity_matches menrva "$main_id" "$identity"
 rpm -V menrva
 /usr/bin/menrva --verify-release "$version"
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop

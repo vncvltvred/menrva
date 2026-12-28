@@ -201,3 +201,33 @@ with tempfile.TemporaryDirectory() as temp:
     print(f"RPM output admission: {cases} mocked producer/receipt cases and aarch64 query/name controls passed.")
 
 subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("removal-inventory-test.py"))], check=True)
+
+# Exercise the actual installed-identity shell helper with isolated RPM
+# subprocesses. Matching stdout alone cannot authenticate a failed query.
+with tempfile.TemporaryDirectory(prefix="menrva-rpm-identity-") as td:
+    import os
+    base = Path(td)
+    stub = base / "rpm"
+    stub.write_text("""#!/bin/sh
+test "$#" -eq 4 && test "$1" = -q && test "$2" = --qf || exit 96
+test "$4" = "$FIXTURE_NAME" || exit 97
+if [ "$MODE" = wrong ]; then
+    printf 'different header\n'
+else
+    printf '%s\n' "$FIXTURE_HEADER"
+fi
+[ "$MODE" != failed ] || exit 2
+""")
+    stub.chmod(0o755)
+    helper = Path(__file__).with_name("identity.sh")
+    for name in ("menrva", "menrva-webview"):
+        receipt = f"{name} 0 1.2.3 1.fc43 x86_64"
+        for mode in ("exact", "wrong", "failed"):
+            env = dict(os.environ, PATH=str(base)+os.pathsep+os.environ["PATH"],
+                       MODE=mode, FIXTURE_NAME=name, FIXTURE_HEADER=receipt)
+            result = subprocess.run(
+                ["bash", "-c", 'set -e; . "$1"; rpm_identity_matches "$2" "$3" "$4"',
+                 "fixture", str(helper), name, receipt, r"%{NAME} %{EPOCHNUM} %{VERSION} %{RELEASE} %{ARCH}\n"],
+                env=env, capture_output=True, text=True)
+            assert (result.returncode == 0) == (mode == "exact"), (name, mode, result.stderr)
+    print("RPM installed identity: both exact headers accepted; matching-but-failed and wrong-header queries refused.")
