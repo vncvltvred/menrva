@@ -25,6 +25,7 @@ mod concentration_basis;
 mod conditioning;
 mod fluorescence;
 mod fluorescence_lifetime;
+mod hiding_contrast;
 
 const SLOTS: usize = 4;
 const PALETTE_DEPTH_BYTES: usize = 32;
@@ -70,12 +71,12 @@ enum GroundMode {
 
 /// Frozen import provenance, aligned with the evaluated positive-volume
 /// constituents, not reconstructed from a later draft or numeric equality.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct EvaluatedSource {
     slot: usize,
     kind: EvaluatedSourceKind,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum EvaluatedSourceKind {
     Csv { bytes: usize, sha256: String },
     VirtualSnapshotV1 { profile: u8 },
@@ -279,6 +280,7 @@ pub(crate) struct PigmentPanel {
     fluorescence: fluorescence::FluorescencePanel,
     lifetime: fluorescence_lifetime::LifetimePanel,
     basis: concentration_basis::BasisPanel,
+    hiding: hiding_contrast::HidingPanel,
     #[cfg(test)]
     ground_header_rect: Option<Rect>,
     #[cfg(test)]
@@ -344,6 +346,7 @@ impl Default for PigmentPanel {
             fluorescence: Default::default(),
             lifetime: Default::default(),
             basis: Default::default(),
+            hiding: Default::default(),
             #[cfg(test)]
             ground_header_rect: None,
             #[cfg(test)]
@@ -1175,6 +1178,7 @@ impl PigmentPanel {
         self.lifetime.show(ui);
         let basis_admitted = self.protocol_current();
         self.basis.show(ui, basis_admitted, &self.pigments);
+        self.hiding.show(ui, self.report.as_ref(), self.light.as_ref(), self.observer.as_ref());
         let Some(report) = &self.report else {
             return None;
         };
@@ -1320,6 +1324,125 @@ mod tests {
         let result = frame(ctx, p, allow, events(false));
         let _ = frame(ctx, p, allow, vec![]);
         result
+    }
+
+    #[test]
+    fn native_hiding_contrast_opt_in_preserves_calculated_mixture() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        for _ in 0..3 {
+            let _ = frame(&ctx, &mut p, true, vec![]);
+        }
+        let at = p.calculate_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let mixture = p.report.as_ref().unwrap().mixture.clone();
+        let film = p.report.as_ref().unwrap().film.clone();
+        let slots = p.pigments.clone();
+        let weights = p.weights;
+        let at = p.hiding.fixture_enable_rect().unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert!(
+            matches!(p.hiding.fixture_study().reach,mix::hiding_contrast::Reach::Bracket{first,..} if first.depth_milli==24500)
+        );
+        assert_eq!(p.report.as_ref().unwrap().mixture, mixture);
+        assert_eq!(p.report.as_ref().unwrap().film, film);
+        assert_eq!(p.pigments, slots);
+        assert_eq!(p.weights, weights);
+        assert!(p.prepared_palette().is_none());
+    }
+
+    #[test]
+    #[ignore = "needs original local CIE D65 and 1931 2° files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+    fn native_hiding_contrast_real_cie_source_and_frozen_replacement() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        let l = std::env::var_os("PROCRAFT_PIGMENT_D65_CSV").unwrap();
+        let o = std::env::var_os("PROCRAFT_PIGMENT_CMF_CSV").unwrap();
+        p.fixture_original_pair(std::path::Path::new(&l), std::path::Path::new(&o)).unwrap();
+        let mut csv = String::from("wavelength_nm,k_virtual,s_virtual\n");
+        for nm in mix::wavelengths() {
+            csv.push_str(&format!("{nm},0,2\n"));
+        }
+        p.import_coefficients(0, "Uniform scattering fixture.csv", csv.as_bytes()).unwrap();
+        p.weights = [1., 0., 0., 0.];
+        p.changed();
+        // This panel can be tall with verified-source descriptions open;
+        // use a real sufficiently tall harness viewport.
+        let run = |p: &mut PigmentPanel, events: Vec<Event>| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 4200.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| assert_eq!(p.show(ui, true), None),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click = |p: &mut PigmentPanel, r: Rect| {
+            let at = r.center();
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let _ = run(p, pointer(true));
+            let out = run(p, pointer(false));
+            let _ = run(p, vec![]);
+            out
+        };
+        for _ in 0..3 {
+            let _ = run(&mut p, vec![]);
+        }
+        let at = p.calculate_rect.unwrap();
+        click(&mut p, at);
+        let source = p.report.as_ref().unwrap().mixture.clone();
+        let at = p.hiding.fixture_enable_rect().unwrap();
+        click(&mut p, at);
+        let at = p.hiding.fixture_current_rect().unwrap();
+        click(&mut p, at);
+        let at = p.hiding.fixture_evaluate_rect().unwrap();
+        click(&mut p, at);
+        let s = p.hiding.fixture_study().clone();
+        let mix::hiding_contrast::Reach::Bracket { below, first } = s.reach else {
+            panic!("actual source hiding bracket");
+        };
+        assert_eq!(first.depth_milli, below.depth_milli + 1);
+        assert!((24500..=24501).contains(&first.depth_milli));
+        assert!(first.meets && !below.meets && first.exact.is_none());
+        assert_eq!(p.report.as_ref().unwrap().mixture, source);
+        let copy = |p: &mut PigmentPanel| {
+            let at = p.hiding.fixture_copy_rect().unwrap();
+            click(p, at)
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|c| match c {
+                    OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let receipt = copy(&mut p);
+        assert!(receipt.contains("Uniform scattering fixture.csv"));
+        assert!(receipt.contains(p.light.as_ref().unwrap().receipt().sha256()));
+        assert!(receipt.contains(p.observer.as_ref().unwrap().receipt().sha256()));
+        p.import_coefficients(0, "Changed current source.csv", csv.as_bytes()).unwrap();
+        assert!(p.report.is_none());
+        let _ = run(&mut p, vec![]);
+        let at = p.hiding.fixture_evaluate_rect().unwrap();
+        click(&mut p, at);
+        assert_eq!(p.hiding.fixture_study(), &s);
+        assert_eq!(copy(&mut p), receipt);
     }
 
     #[test]

@@ -29,7 +29,12 @@ Zero-volume slots do not get listed as constituents. The independent
 [Mass versus volume basis study](pigment-concentration-basis-study.md)
 compares the direct mass-number proxy and an exact ratio of density-converted
 volumes, using the same model, declared bulk densities and shared film/backing;
-no measured model accuracy is inferred. Failed source replacement
+no measured model accuracy is inferred. The independent
+[98% hiding-contrast study](pigment-hiding-contrast-study.md) compares
+model film thicknesses on contrasting opaque supports: exact uniform
+pure-scattering control or actual verified-source spectral mixture on
+ideal black and a brighter support. It does not infer physical hiding
+power, visibility or a calibrated spreading rate. Failed source replacement
 preserves the existing admitted slot and result. A successful replacement
 of an occupied zero-volume slot keeps it inactive and retains the calculated
 positive-volume mixture, while the separate four-slot material preparation

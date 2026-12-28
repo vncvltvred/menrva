@@ -21,6 +21,7 @@ pub mod concentration_basis;
 pub mod conditioning;
 pub mod fluorescence;
 pub mod fluorescence_lifetime;
+pub mod hiding_contrast;
 
 pub const N: usize = 81;
 pub const FIRST_NM: u16 = 380;
