@@ -202,6 +202,15 @@ struct Slot {
     numeric_refusals: [Option<NumericRefusal>; 5],
     setup_refusal: Option<SetupRefusal>,
 }
+impl Slot {
+    fn numeric_refused(&self) -> bool {
+        // White fields are part of the declaration only on the explicit
+        // Declared White route. Retain their edits/refusals when hidden,
+        // without blocking an independent, currently valid Atlas C/2 record.
+        let count = if self.draft.basis == Some(Basis::DeclaredWhite) { 5 } else { 3 };
+        self.numeric_refusals[..count].iter().any(Option::is_some)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AtlasReport {
     slot: usize,
@@ -243,6 +252,7 @@ struct Hits {
     a: Option<egui::Rect>,
     b: Option<egui::Rect>,
     declared: Option<egui::Rect>,
+    atlas_basis: Option<egui::Rect>,
 }
 
 fn field(ui: &mut Ui, name: &str, v: &mut String, limit: usize) -> egui::Response {
@@ -593,9 +603,9 @@ impl MeasurementState {
             ui.separator();
             ui.label("Explicit white basis");
             ui.horizontal_wrapped(|ui|{
-                ui.selectable_value(&mut d.basis,Some(Basis::AtlasC2),"Atlas C / 2°");
-                let r=ui.selectable_value(&mut d.basis,Some(Basis::DeclaredWhite),"Declared white");
-                #[cfg(test)]{self.hits.declared=Some(r.rect);}
+                let _atlas=ui.selectable_value(&mut d.basis,Some(Basis::AtlasC2),"Atlas C / 2°");
+                let _declared=ui.selectable_value(&mut d.basis,Some(Basis::DeclaredWhite),"Declared white");
+                #[cfg(test)]{self.hits.declared=Some(_declared.rect);self.hits.atlas_basis=Some(_atlas.rect);}
             });
             match d.basis{
                 Some(Basis::AtlasC2)=>{
@@ -628,10 +638,9 @@ impl MeasurementState {
             if *d!=before{
                 slot.record=None;slot.error=None;self.report=None;
             }
-            let active_refusal_count=if d.basis==Some(Basis::DeclaredWhite){5}else{3};
-            let refused=slot.numeric_refusals[..active_refusal_count].iter().any(Option::is_some);
+            let refused=slot.numeric_refused();
             if refused{
-                ui.label("Correct the rejected numeric field before recording. Any recorded values below are the previous admitted sample.");
+                ui.label(menrva_core::tr("Correct the rejected numeric field before recording or copying. Any recorded values below are the previous admitted sample."));
             }
             if slot.setup_refusal.is_some(){
                 ui.label(menrva_core::tr("Correct the rejected setup ID before recording. Any recorded values below belong to the previous admitted sample."));
@@ -639,7 +648,7 @@ impl MeasurementState {
             let record=ui.add_enabled(!refused&&slot.setup_refusal.is_none(),egui::Button::new("Record numeric values"));
             #[cfg(test)]{self.hits.record=Some(record.rect);}
             if record.clicked(){
-                match d.record(){
+                match slot.draft.record(){
                     Ok(m)=>{slot.record=Some(m);slot.error=None;}
                     Err(e)=>{slot.record=None;slot.error=Some(e);}
                 }
@@ -649,17 +658,26 @@ impl MeasurementState {
             if let Some(m)=&slot.record{
                 ui.label("Recorded locally in this study only.");
                 ui.label(m.receipt());
-                let copy=ui.add_enabled(slot.setup_refusal.is_none(),egui::Button::new("Copy recorded coordinates"));
+                let copy=ui.add_enabled(!refused&&slot.setup_refusal.is_none(),egui::Button::new("Copy recorded coordinates"));
                 #[cfg(test)]{self.hits.record_copy=Some(copy.rect);}
                 if copy.clicked(){ui.ctx().copy_text(m.receipt());}
             }else{ui.label("No current admitted sample.");}
         });
         ui.separator();
         ui.strong("A/B difference — same declared condition only");
+        let numeric_refused = self.slots.iter().any(Slot::numeric_refused);
         let setup_refused = self.slots.iter().any(|slot| slot.setup_refusal.is_some());
-        match (setup_refused, &self.slots[0].record, &self.slots[1].record) {
+        match (numeric_refused || setup_refused, &self.slots[0].record, &self.slots[1].record) {
             (true, _, _) => {
-                ui.label(menrva_core::tr("Correct the rejected setup ID before comparing or copying A/B. Previous admitted samples and declarations are retained."));
+                // Refused edits keep the last exact records; do not treat
+                // those records or their detached supplements as current.
+                // An identical complete correction can restore the pair.
+                if numeric_refused {
+                    ui.label(menrva_core::tr("Correct the rejected numeric field in A or B before comparing or copying A/B and its supplements. Previous admitted samples and declarations are retained."));
+                }
+                if setup_refused {
+                    ui.label(menrva_core::tr("Correct the rejected setup ID before comparing or copying A/B. Previous admitted samples and declarations are retained."));
+                }
             }
             (false, Some(a), Some(b)) => match compare(a, b) {
                 Ok(d) => {
@@ -726,7 +744,9 @@ impl MeasurementState {
         ui.separator();
         ui.strong("Unadapted C / 1931 atlas comparison");
         ui.label("The atlas reference is an estimated numerical target (or ideal neutral), not a measured modern card. Selected and nearest results include outside-sRGB references. Signed differences are target minus sample.");
-        if self.slots[i].setup_refusal.is_some() {
+        if self.slots[i].numeric_refused() {
+            ui.label(menrva_core::tr("Correct the rejected numeric field before comparing or copying this numerical atlas report. Previous admitted results are retained."));
+        } else if self.slots[i].setup_refusal.is_some() {
             ui.label(menrva_core::tr("Correct the rejected setup ID before comparing or copying this numerical atlas report. Previous admitted results are retained."));
         } else if let Some(m) = &self.slots[i].record {
             if let Some(c) = chips().get(candidate) {
@@ -1619,6 +1639,178 @@ mod tests {
         assert_eq!(compare(new_a, &admitted_b), Err(Error::IncompatibleMethod));
         assert!(s.hits.pair_copy.is_none());
         eprintln!("NATIVE MEASUREMENT COMPLETE SETUP EDIT, PRIOR RECORD CUSTODY AND EXACT DISTINCT PROTOCOL EXECUTED");
+    }
+
+    #[test]
+    fn measurement_numeric_refusal_exact_basis_and_slot_admission() {
+        for basis in [None, Some(Basis::AtlasC2), Some(Basis::DeclaredWhite)] {
+            for mask in 0..(1 << 5) {
+                let mut slot = Slot::default();
+                slot.draft.basis = basis;
+                for j in 0..5 {
+                    slot.numeric_refusals[j] = (mask & (1 << j) != 0).then_some(NumericRefusal::Control);
+                }
+                let expected = mask & 0b00111 != 0 || (basis == Some(Basis::DeclaredWhite) && mask & 0b11000 != 0);
+                assert_eq!(slot.numeric_refused(), expected, "basis {basis:?}, mask {mask:05b}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_measurement_numeric_refusal_declared_white_active_only() {
+        use egui::{FullOutput, Key, OutputCommand};
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut s = MeasurementState::default();
+        for i in 0..2 {
+            s.slots[i].draft = Draft {
+                basis: Some(Basis::DeclaredWhite),
+                white: ["96.42", "82.52"].map(str::to_owned),
+                ..Draft::example(i)
+            };
+        }
+        let mut time = 0.;
+        let mut frame = |s: &mut MeasurementState, events| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 3000.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click = |s: &mut MeasurementState,
+                     at: Pos2,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            let _ = frame(s, pointer(at, true));
+            let out = frame(s, pointer(at, false));
+            let _ = frame(s, vec![]);
+            out
+        };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let entry = |s: &mut MeasurementState,
+                     at: Pos2,
+                     token: &str,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            let _ = click(s, at, frame);
+            let _ = frame(
+                s,
+                vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Paste(token.to_owned()),
+                ],
+            );
+            let _ = frame(s, vec![]);
+        };
+        let copied = |out: FullOutput| {
+            out.platform_output.commands.into_iter().find_map(|cmd| match cmd {
+                OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+        };
+        macro_rules! hit {
+            ($field:ident) => {{
+                let at = s.hits.$field.expect(stringify!($field)).center();
+                click(&mut s, at, &mut frame)
+            }};
+        }
+        let _ = frame(&mut s, vec![]);
+        let _ = frame(&mut s, vec![]);
+        hit!(record);
+        hit!(b);
+        hit!(record);
+        let a = s.slots[0].record.clone().unwrap();
+        let b = s.slots[1].record.clone().unwrap();
+        assert_eq!(b.condition().white(), [96.42, 100., 82.52]);
+        let expected = format!("A: {}\n\nB: {}\n\n{}", a.receipt(), b.receipt(), compare(&a, &b).unwrap().receipt());
+        assert_eq!(copied(hit!(pair_copy)).unwrap(), expected);
+
+        // Both whites are actually active. Each native complete-edit
+        // refusal retains the original reported white, but not its
+        // authority to publish the previous numeric sample.
+        let too_long = "1".repeat(NUMERIC_BYTES + 1);
+        for j in 0..2 {
+            let at = s.hits.white[j].unwrap().center();
+            entry(&mut s, at, &too_long, &mut frame);
+            assert_eq!(s.slots[1].numeric_refusals[j + 3], Some(NumericRefusal::Length(NUMERIC_BYTES + 1)));
+            assert_eq!(s.slots[1].record.as_ref(), Some(&b));
+            assert!(s.slots[1].numeric_refused() && s.hits.pair_copy.is_none());
+            assert_eq!(copied(hit!(record_copy)), None);
+            hit!(record);
+            assert_eq!(s.slots[1].record.as_ref(), Some(&b));
+        }
+        assert_eq!(s.slots[0].record.as_ref(), Some(&a));
+
+        // An explicit move to Atlas C/2 is a new declaration requiring a
+        // new Record. The now-inactive white edits do not block that route.
+        hit!(atlas_basis);
+        assert!(s.slots[1].record.is_none());
+        assert!(!s.slots[1].numeric_refused());
+        assert_eq!(s.slots[1].numeric_refusals[3..], [Some(NumericRefusal::Length(NUMERIC_BYTES + 1)); 2]);
+        hit!(record);
+        let atlas_b = s.slots[1].record.clone().unwrap();
+        assert!(atlas_b.condition().is_atlas_basis());
+        assert_eq!(copied(hit!(record_copy)).unwrap(), atlas_b.receipt());
+        hit!(a);
+        hit!(atlas_basis);
+        hit!(record);
+        let atlas_a = s.slots[0].record.clone().unwrap();
+        assert_eq!(
+            copied(hit!(pair_copy)).unwrap(),
+            format!(
+                "A: {}\n\nB: {}\n\n{}",
+                atlas_a.receipt(),
+                atlas_b.receipt(),
+                compare(&atlas_a, &atlas_b).unwrap().receipt()
+            )
+        );
+
+        // The hidden refusal is not forgotten or mistaken for a corrected
+        // white upon returning to the declaration. Each field must recover.
+        hit!(b);
+        hit!(declared);
+        assert!(s.slots[1].record.is_none());
+        assert!(s.slots[1].numeric_refused());
+        hit!(record);
+        assert!(s.slots[1].record.is_none() && s.hits.pair_copy.is_none());
+        for (j, value) in ["96.42", "82.52"].into_iter().enumerate() {
+            let at = s.hits.white[j].unwrap().center();
+            entry(&mut s, at, value, &mut frame);
+            assert!(s.slots[1].numeric_refusals[j + 3].is_none());
+            assert_eq!(s.slots[1].numeric_refused(), j == 0);
+            if j == 0 {
+                hit!(record);
+                assert!(s.slots[1].record.is_none());
+            }
+        }
+        hit!(record);
+        assert_eq!(s.slots[1].record.as_ref(), Some(&b));
+        hit!(a);
+        hit!(declared);
+        hit!(record);
+        assert_eq!(s.slots[0].record.as_ref(), Some(&a));
+        assert_eq!(copied(hit!(pair_copy)).unwrap(), expected);
+        eprintln!(
+            "NATIVE MEASUREMENT DECLARED WHITE ACTIVE REFUSAL, INACTIVE ATLAS ROUTE AND EXPLICIT RECOVERY EXECUTED"
+        );
     }
 
     #[test]

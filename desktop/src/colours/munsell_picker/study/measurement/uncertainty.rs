@@ -157,6 +157,212 @@ mod tests {
             _ => None,
         }
     }
+
+    #[test]
+    fn measurement_native_refused_coordinates_suspend_exact_pair_publication_and_supplements() {
+        use super::super::{Draft, Format, NUMERIC_BYTES};
+        use menrva_core::munsell::measurement::compare_hyab;
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut state = MeasurementState::default();
+        for (i, values) in [["30", "40", "20"], ["31", "45", "21"]].into_iter().enumerate() {
+            state.slots[i].draft =
+                Draft { format: Format::Xyz, values: values.map(str::to_owned), ..Draft::example(i) };
+        }
+        let mut time = 0.;
+        let mut frame = |s: &mut MeasurementState, events| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 4600.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let pointer = |p, pressed| {
+            vec![
+                Event::PointerMoved(p),
+                Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let click = |s: &mut MeasurementState,
+                     at: Pos2,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            let _ = frame(s, pointer(at, true));
+            let out = frame(s, pointer(at, false));
+            let _ = frame(s, vec![]);
+            out
+        };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let entry = |s: &mut MeasurementState,
+                     at: Pos2,
+                     token: &str,
+                     frame: &mut dyn FnMut(&mut MeasurementState, Vec<Event>) -> FullOutput| {
+            let _ = click(s, at, frame);
+            let _ = frame(
+                s,
+                vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Paste(token.to_owned()),
+                ],
+            );
+            let _ = frame(s, vec![]);
+        };
+        let find = |out: &FullOutput, label: &str| {
+            out.shapes.iter().find_map(|p| text_at(&p.shape, label).filter(|at| p.clip_rect.contains(*at)))
+        };
+        let copied = |out: FullOutput| {
+            out.platform_output.commands.into_iter().find_map(|cmd| match cmd {
+                OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+        };
+        macro_rules! hit {
+            ($field:ident) => {{
+                let at = state.hits.$field.expect(stringify!($field)).center();
+                click(&mut state, at, &mut frame)
+            }};
+        }
+        macro_rules! label {
+            ($label:expr) => {{
+                let out = frame(&mut state, vec![]);
+                let at = find(&out, $label).expect($label);
+                click(&mut state, at, &mut frame)
+            }};
+        }
+        let _ = frame(&mut state, vec![]);
+        let _ = frame(&mut state, vec![]);
+        hit!(record);
+        hit!(b);
+        hit!(record);
+        let a = state.slots[0].record.clone().unwrap();
+        let b = state.slots[1].record.clone().unwrap();
+        let normal = format!("A: {}\n\nB: {}\n\n{}", a.receipt(), b.receipt(), compare(&a, &b).unwrap().receipt());
+        assert_eq!(copied(hit!(pair_copy)).unwrap(), normal);
+        hit!(hyab);
+        let at = state.uncertainty.hits.open.unwrap().center();
+        click(&mut state, at, &mut frame);
+        for (i, token) in ["3", "4", "0"].into_iter().enumerate() {
+            let at = state.uncertainty.hits.fields[i].unwrap().center();
+            entry(&mut state, at, token, &mut frame);
+        }
+        let scalar = state.uncertainty.result(&a, &b).unwrap().unwrap();
+        assert!((scalar.standard - 5.).abs() < 1e-12);
+        let expected_pair = format!("{normal}\n\n{}\n\n{}", compare_hyab(&a, &b).unwrap().receipt(), scalar.receipt());
+        assert_eq!(copied(hit!(pair_copy)).unwrap(), expected_pair);
+
+        // Both detached same-pair studies actually expose independent
+        // clipboard actions after declaring their explicit assumptions.
+        // Their unknown-remainder receipts still contain the exact A/B
+        // records and therefore must also be hidden on a refused edit.
+        label!("Propagate declared Y uncertainty to L* (optional)");
+        label!("Assume the common normalized Yn=100 is fixed for this calculation");
+        let y_copy = copied(label!("Copy Y → L* uncertainty study")).unwrap();
+        assert!(y_copy.contains(&a.receipt()) && y_copy.contains(&b.receipt()));
+        assert!(y_copy.contains("unknown"));
+        label!("Paired scalar repeatability (optional Type A study)");
+        label!(
+            "Each row is a matched A/B run; the runs are independent under the stated sample condition and protocol"
+        );
+        let repeat_copy = copied(label!("Copy paired repeatability study")).unwrap();
+        assert!(repeat_copy.contains(&a.receipt()) && repeat_copy.contains(&b.receipt()));
+        assert!(repeat_copy.contains("unknown"));
+        hit!(atlas);
+        let atlas = state.report.unwrap();
+        let atlas_copy = copied(label!("Copy numerical atlas report")).unwrap();
+        let check_hidden = |out: &FullOutput| {
+            for label in [
+                "Copy same-condition A/B report",
+                "Optional HyAB large-difference metric",
+                "Declare scalar standard uncertainty (optional)",
+                "Propagate declared Y uncertainty to L* (optional)",
+                "Copy Y → L* uncertainty study",
+                "Paired scalar repeatability (optional Type A study)",
+                "Copy paired repeatability study",
+            ] {
+                assert!(find(out, label).is_none(), "inactive pair leaked {label}");
+            }
+        };
+
+        // Refusal intentionally preserves the complete old draft and
+        // admitted samples. Former copy/compare routes tested only setup.
+        let at = state.hits.first_value.unwrap().center();
+        entry(&mut state, at, &"1".repeat(NUMERIC_BYTES + 1), &mut frame);
+        assert_eq!(state.slots[1].draft.values[0], "31");
+        assert_eq!(state.slots[1].numeric_refusals[0], Some(NumericRefusal::Length(NUMERIC_BYTES + 1)));
+        assert!(state.slots[1].setup_refusal.is_none());
+        assert_eq!(state.slots[0].record.as_ref(), Some(&a));
+        assert_eq!(state.slots[1].record.as_ref(), Some(&b));
+        assert_eq!(state.report, Some(atlas));
+        let out = frame(&mut state, vec![]);
+        assert!(find(&out, "Copy numerical atlas report").is_none());
+        assert!(state.hits.pair_copy.is_none() && state.hits.hyab.is_none() && state.hits.atlas.is_none());
+        check_hidden(&out);
+        assert_eq!(copied(hit!(record_copy)), None, "actual refused B Copy cannot publish old coordinates");
+        hit!(record);
+        assert_eq!(state.slots[1].record.as_ref(), Some(&b));
+        assert_eq!(state.report, Some(atlas));
+
+        // Replacing with exactly the already admitted token is explicit
+        // recovery, not a new numerical sample. Its atlas and detached
+        // receipts are restored without erasing declarations or assumptions.
+        let at = state.hits.first_value.unwrap().center();
+        entry(&mut state, at, "31", &mut frame);
+        assert!(!state.slots[1].numeric_refused());
+        assert_eq!(state.report, Some(atlas));
+        assert_eq!(copied(label!("Copy numerical atlas report")).unwrap(), atlas_copy);
+        assert_eq!(copied(hit!(pair_copy)).unwrap(), expected_pair);
+        assert_eq!(copied(label!("Copy Y → L* uncertainty study")).unwrap(), y_copy);
+        assert_eq!(copied(label!("Copy paired repeatability study")).unwrap(), repeat_copy);
+
+        // Hidden B refusal must continue to suspend the pair, but not
+        // interfere with A's independently valid individual publication.
+        let at = state.hits.first_value.unwrap().center();
+        entry(&mut state, at, "31\n", &mut frame);
+        assert_eq!(state.slots[1].numeric_refusals[0], Some(NumericRefusal::Control));
+        hit!(a);
+        assert!(!state.slots[0].numeric_refused() && state.slots[1].numeric_refused());
+        assert_eq!(copied(hit!(record_copy)).unwrap(), a.receipt());
+        hit!(atlas);
+        assert!(
+            copied(label!("Copy numerical atlas report")).unwrap().starts_with(&format!("Sample: {}", a.receipt()))
+        );
+        let out = frame(&mut state, vec![]);
+        check_hidden(&out);
+        assert!(state.hits.pair_copy.is_none() && state.hits.hyab.is_none());
+        hit!(b);
+        assert_eq!(copied(hit!(record_copy)), None);
+        let at = state.hits.first_value.unwrap().center();
+        entry(&mut state, at, "31", &mut frame);
+        assert_eq!(state.slots[0].record.as_ref(), Some(&a));
+        assert_eq!(state.slots[1].record.as_ref(), Some(&b));
+        assert_eq!(state.uncertainty.result(&a, &b), Ok(Some(scalar)));
+        assert_eq!(copied(hit!(pair_copy)).unwrap(), expected_pair);
+        assert_eq!(copied(label!("Copy Y → L* uncertainty study")).unwrap(), y_copy);
+        assert_eq!(copied(label!("Copy paired repeatability study")).unwrap(), repeat_copy);
+        eprintln!(
+            "NATIVE MEASUREMENT REFUSED COORDINATE PUBLICATION, INDEPENDENT SAMPLE AND ALL PAIR SUPPLEMENTS EXECUTED"
+        );
+    }
+
     #[test]
     fn measurement_native_scalar_uncertainty_exact_entry_copy_and_pair_ownership() {
         let ctx = Context::default();
