@@ -1,5 +1,7 @@
 package hex.vncvltvred.menrva.mini
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import hex.vncvltvred.menrva.tr
 import hex.vncvltvred.menrva.core.GalleryArtwork
 import hex.vncvltvred.menrva.core.GalleryEntry
@@ -32,6 +34,10 @@ data class GalleryItem(
     val stack: Boolean = false,
     val generatedUntitled: Boolean = false,
 ) {
+    // Exact native projection, assigned only while constructing a published
+    // UI row. It is not part of the visual data-class equality contract.
+    internal var nativeEntry: GalleryEntry? = null
+
     val displayName: String get() = if (!isStack && generatedUntitled) tr("Untitled Artwork") else name
 
     val thumbnail: File get() = File(dir, "thumbnail.png")
@@ -93,11 +99,48 @@ fun galleryItems(entries: List<GalleryEntry>): List<GalleryItem> = entries.map {
         is GalleryEntry.Stack -> e.artworks.map(::item).let { inside ->
             val top = inside.firstOrNull()
             GalleryItem(e.dir, e.name, top?.width ?: 1, top?.height ?: 1, inside.maxOfOrNull { it.modifiedMs } ?: 0L, inside, stack = true)
+                .also { it.nativeEntry = e }
         }
     }
 }
 
 private fun item(a: GalleryArtwork) = GalleryItem(a.dir, a.name, a.width.toInt(), a.height.toInt(), a.modifiedMs, generatedUntitled = a.generatedUntitled)
+    .also { it.nativeEntry = GalleryEntry.Artwork(a) }
+
+internal data class PocketGalleryPicked<T>(val item: GalleryItem, val native: T)
+
+/** Selection is owned by one exact listing. Pending native reviews cannot
+ * add a row after it was toggled again, Select closed, or the list retired. */
+internal class PocketGallerySelection<T>(private val discard: (T) -> Unit) {
+    var picks by androidx.compose.runtime.mutableStateOf<List<PocketGalleryPicked<T>>>(emptyList())
+        private set
+    private val pending = mutableMapOf<String, Any>()
+
+    fun toggle(item: GalleryItem, review: ((T?) -> Unit) -> Unit) {
+        if (pending.remove(item.dir) != null) return
+        if (picks.any { it.item === item }) {
+            picks = picks.filterNot { it.item === item }
+            return
+        }
+        val ticket = Any()
+        pending[item.dir] = ticket
+        review { native ->
+            if (pending[item.dir] !== ticket) {
+                native?.let(discard)
+            } else {
+                pending.remove(item.dir)
+                if (native != null) picks = picks + PocketGalleryPicked(item, native)
+            }
+        }
+    }
+
+    fun owns(chosen: List<PocketGalleryPicked<T>>): Boolean = picks === chosen
+
+    fun clear() {
+        pending.clear()
+        picks = emptyList()
+    }
+}
 
 /** A stack's line under its name, as the phone writes it: "2 artworks". */
 fun stackCount(n: Int): String = if (n == 1) "1 artwork" else tr("{0} artworks", n)

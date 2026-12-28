@@ -4555,6 +4555,61 @@ impl GalleryStackPick {
     }
 }
 
+/// Exact native row and membership accepted on a mobile selection tap.
+/// Paths are labels for the retained identities, not authority to recapture
+/// a new owner during a deferred confirmation or worker.
+#[derive(uniffi::Object)]
+pub struct GalleryMobilePick {
+    entry: GalleryEntry,
+    source: GalleryDragSource,
+    stack: Option<GalleryStackPick>,
+    artworks: Vec<GalleryArtworkReceipt>,
+}
+
+impl GalleryMobilePick {
+    // Unlike full membership, the stack title/identity must remain valid
+    // while the reviewed native merge intentionally moves children out.
+    fn target_current(&self, store: &ArtworkStore) -> bool {
+        if !store.maintain_lists || !self.source.still_current(store) {
+            return false;
+        }
+        match &self.entry {
+            GalleryEntry::Artwork { .. } => true,
+            GalleryEntry::Stack { dir, name, .. } => fs::read(Path::new(dir).join(STACK_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|json| json.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str())),
+        }
+    }
+
+    fn row_current(&self, store: &ArtworkStore) -> bool {
+        self.target_current(store) && self.artworks.iter().all(|artwork| artwork.still_current(store))
+    }
+
+    fn current(&self, store: &ArtworkStore) -> bool {
+        if !self.row_current(store) {
+            return false;
+        }
+        if let Some(stack) = &self.stack {
+            // Avoid a second order admission while the reviewed native merge
+            // owns its root/stack lock. This is observation, never maintenance.
+            let listed = listing_folders(&stack.stack.path);
+            if !listed.complete
+                || listed.dirs.len() != stack.members.len()
+                || !listed.dirs.iter().all(|path| {
+                    stack
+                        .members
+                        .get(&name_of(path))
+                        .is_some_and(|member| member.path == *path && member.verify().is_ok())
+                })
+            {
+                return false;
+            }
+        }
+        self.row_current(store)
+    }
+}
+
 impl ArtworkStore {
     /// The exact stack as displayed when the user selected it. A partial or
     /// physically newer set cannot be silently authorized by the old tile.
@@ -5839,6 +5894,104 @@ impl ArtworkStore {
             log::warn!("noting a new artwork's folder: {e}");
         }
         dir.to_string_lossy().into_owned()
+    }
+
+    /// Pin the displayed row, including every exact stack member. A partial
+    /// projection or a newer physical child is not a valid selection.
+    pub fn capture_mobile_gallery_pick(&self, entry: GalleryEntry) -> Option<Arc<GalleryMobilePick>> {
+        let _keeping = keeping();
+        if !self.maintain_lists {
+            return None;
+        }
+        let source = self.capture_gallery_drag(&entry)?;
+        let shown = match &entry {
+            GalleryEntry::Artwork { artwork } => std::slice::from_ref(artwork),
+            GalleryEntry::Stack { artworks, .. } => artworks,
+        };
+        let artworks: Option<Vec<_>> = shown
+            .iter()
+            .map(|artwork| {
+                let receipt = self.capture_published_artwork_receipt(&artwork.dir)?;
+                (receipt.artwork(self).as_ref() == Some(artwork)).then_some(receipt)
+            })
+            .collect();
+        let stack = match &entry {
+            GalleryEntry::Stack { .. } => Some(self.capture_stack_pick(&entry)?),
+            GalleryEntry::Artwork { .. } => None,
+        };
+        let pick = GalleryMobilePick { entry, source, stack, artworks: artworks? };
+        pick.current(self).then(|| Arc::new(pick))
+    }
+
+    pub fn mobile_gallery_pick_current(&self, pick: Arc<GalleryMobilePick>) -> bool {
+        let _keeping = keeping();
+        pick.current(self)
+    }
+
+    /// One exact chosen artwork of an already admitted share row. Recheck
+    /// each actual member immediately before its existing export reader.
+    pub fn mobile_gallery_pick_artwork_current(&self, pick: Arc<GalleryMobilePick>, dir: String) -> bool {
+        let _keeping = keeping();
+        self.maintain_lists && pick.artworks.iter().any(|artwork| artwork.path() == dir && artwork.still_current(self))
+    }
+
+    pub fn duplicate_mobile_gallery_pick(&self, pick: Arc<GalleryMobilePick>) -> bool {
+        self.duplicate_reviewed(pick.entry.dir().to_owned(), || pick.current(self)).is_some()
+    }
+
+    /// Reuse the existing reviewed native merge and its actual admitted
+    /// physical snapshots. Do not reconstruct stack membership from strings.
+    pub fn stack_mobile_gallery_picks(&self, picks: Vec<Arc<GalleryMobilePick>>) -> bool {
+        let _keeping = keeping();
+        let all = || picks.iter().all(|pick| pick.current(self));
+        if picks.len() < 2 || !all() {
+            return false;
+        }
+        let dirs = picks.iter().map(|pick| pick.entry.dir().to_owned()).collect();
+        let stacks: Vec<_> = picks.iter().filter_map(|pick| pick.stack.as_ref()).collect();
+        let member = |path: &Path| {
+            picks
+                .iter()
+                .flat_map(|pick| &pick.artworks)
+                .any(|receipt| Path::new(receipt.path()) == path && receipt.still_current(self))
+        };
+        let target =
+            |path: &Path| picks.iter().any(|pick| Path::new(pick.entry.dir()) == path && pick.target_current(self));
+        self.stack_picked_reviewed_sources(dirs, &stacks, all, member, target).is_some()
+    }
+
+    /// Move only the reviewed row into a fresh hidden deletion name. The
+    /// normal long removal happens after releasing the Gallery order lock.
+    pub fn delete_mobile_gallery_pick(&self, pick: Arc<GalleryMobilePick>) -> bool {
+        let gone = self.root.join(format!(".{}{DELETED}", fresh_name()));
+        let moved = (|| -> std::io::Result<()> {
+            let _keeping = keeping();
+            if !pick.current(self) {
+                return Err(duplicate_error("reviewed mobile deletion changed"));
+            }
+            let source =
+                pick.source.current(self).ok_or_else(|| duplicate_error("reviewed mobile deletion source changed"))?;
+            let root = OrderDirectory::capture(&self.root)?;
+            if !pick.source.root.same_owner(&root.pin) || !pick.current(self) {
+                return Err(duplicate_error("reviewed mobile deletion root or members changed"));
+            }
+            let leaf = source.member.path.file_name().ok_or_else(|| duplicate_error("missing deletion source name"))?;
+            let hidden = gone.file_name().ok_or_else(|| duplicate_error("missing deletion destination name"))?;
+            exclusive_gallery_rename(&source.parent, leaf, &root, hidden)?;
+            source.member.verify_at(&gone)?;
+            root.verify()
+        })();
+        if let Err(err) = moved {
+            log::warn!("reviewed mobile deletion refused: {err}");
+            return false;
+        }
+        crate::project::cut_short::step();
+        if pick.source.root.verify().is_err() || pick.source.member.verify_at(&gone).is_err() {
+            log::warn!("reviewed mobile deletion destination changed; leaving uncertain contents alone");
+            return false;
+        }
+        remove_deleted(&gone);
+        true
     }
 
     /// Deletes the artwork or stack in `dir`, giving back whether it went. It is taken out of sight
@@ -8625,6 +8778,54 @@ mod tests {
         assert_eq!(store.list(Some(made.clone())).len(), 3);
         assert_eq!(fs::read(into.join(name_of(Path::new(&c))).join(ARTWORK_FILE)).unwrap(), c_bytes);
         drop(target);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mobile_reviewed_gallery_picks_refuse_new_stack_members_and_reused_artwork_paths() {
+        let (root, store, dirs) = mixed_gallery();
+        let one = dirs["One"].clone();
+        let two = dirs["Two"].clone();
+        let capture = |dir: &str| {
+            let entry = store.list(None).into_iter().find(|entry| entry.dir() == dir).unwrap();
+            store.capture_mobile_gallery_pick(entry).expect("current exact mobile pick")
+        };
+        let picked_one = capture(&one);
+        let picked_two = capture(&two);
+        let extra = artwork(&store, "Fresh undisplayed child", Some(two.clone()));
+        let root_order = fs::read(root.join(ORDER_FILE)).unwrap();
+        let extra_bytes = fs::read(Path::new(&extra).join(ARTWORK_FILE)).unwrap();
+        let visible = store.list(None);
+        let root_order = fs::read(root.join(ORDER_FILE)).unwrap_or(root_order);
+        assert!(!store.mobile_gallery_pick_current(picked_two.clone()));
+        assert!(!store.duplicate_mobile_gallery_pick(picked_two.clone()));
+        assert!(!store.delete_mobile_gallery_pick(picked_two.clone()));
+        assert!(!store.stack_mobile_gallery_picks(vec![picked_one.clone(), picked_two]));
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), root_order);
+        assert_eq!(store.list(None), visible);
+        assert_eq!(fs::read(Path::new(&extra).join(ARTWORK_FILE)).unwrap(), extra_bytes);
+        let fresh_two = capture(&two);
+        assert!(store.stack_mobile_gallery_picks(vec![picked_one, fresh_two]));
+        assert!(
+            Path::new(&one).join(name_of(Path::new(&extra))).join(ARTWORK_FILE).is_file()
+                || Path::new(&two).join(name_of(Path::new(&extra))).join(ARTWORK_FILE).is_file()
+        );
+
+        let loose = artwork(&store, "Loose original", None);
+        let old = capture(&loose);
+        let relocated = root.join("retired-loose");
+        fs::rename(&loose, &relocated).unwrap();
+        fs::create_dir(&loose).unwrap();
+        let new_bytes = fs::read(relocated.join(ARTWORK_FILE)).unwrap();
+        fs::write(Path::new(&loose).join(ARTWORK_FILE), &new_bytes).unwrap();
+        assert!(!store.mobile_gallery_pick_artwork_current(old.clone(), loose.clone()));
+        assert!(!store.delete_mobile_gallery_pick(old.clone()));
+        assert!(!store.duplicate_mobile_gallery_pick(old));
+        assert_eq!(fs::read(Path::new(&loose).join(ARTWORK_FILE)).unwrap(), new_bytes);
+        assert_eq!(fs::read(relocated.join(ARTWORK_FILE)).unwrap(), new_bytes);
+        let fresh = capture(&loose);
+        assert!(store.delete_mobile_gallery_pick(fresh));
+        assert!(!Path::new(&loose).exists() && relocated.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

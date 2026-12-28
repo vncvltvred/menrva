@@ -72,6 +72,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.CanvasPreset
+import hex.vncvltvred.menrva.core.GalleryMobilePick
 import hex.vncvltvred.menrva.core.presetLabel
 import hex.vncvltvred.menrva.core.profileChip
 import hex.vncvltvred.menrva.core.standardPresets
@@ -87,18 +88,19 @@ fun PocketGallery(vm: PocketViewModel) {
     val visit = vm.galleryVisit
     val rowsOwner = vm.galleryRowsOwner
     var selecting by remember(visit) { mutableStateOf(false) }
-    var picked by remember(visit) { mutableStateOf(emptySet<String>()) }
-    // As the admitted artworks change, picks that went drop out. A pending
-    // navigation or an incomplete inventory isn't a confirmed last deletion.
+    val selection = remember(rowsOwner) { PocketGallerySelection<GalleryMobilePick> { it.destroy() } }
+    val picked = selection.picks
+    // An accepted listing, even one with identical paths and titles, owns
+    // new rows. Select mode itself stays until the verified last item went.
+    DisposableEffect(selection) { onDispose { selection.clear() } }
     var had by remember(visit) { mutableIntStateOf(vm.items.size) }
     LaunchedEffect(rowsOwner, vm.galleryListingPending, vm.galleryListingIncomplete) {
         if (vm.galleryListingPending) return@LaunchedEffect
-        val (still, left) = selectionAfterListing(
-            selecting, picked, had, vm.items.map { it.dir }, inStack = vm.openStack != null,
+        val (still, _) = selectionAfterListing(
+            selecting, emptySet(), had, vm.items.map { it.dir }, inStack = vm.openStack != null,
             incomplete = vm.galleryListingIncomplete,
         )
         selecting = still
-        picked = left
         if (!vm.galleryListingIncomplete) had = vm.items.size
     }
     val context = LocalContext.current
@@ -143,7 +145,25 @@ fun PocketGallery(vm: PocketViewModel) {
     val shareAt = remember { AnchorBox() }
     val toolAt = remember { List(5) { AnchorBox() } }
     fun tell(what: String) = android.widget.Toast.makeText(context, what, android.widget.Toast.LENGTH_SHORT).show()
-    fun ownsVisit(): Boolean = vm.galleryVisit === visit && vm.screen == PocketScreen.Gallery
+    fun ownsSelection(chosen: List<PocketGalleryPicked<GalleryMobilePick>>): Boolean =
+        selection.owns(chosen) && vm.ownsGalleryPicks(rowsOwner, chosen)
+
+    var swipeReview by remember(rowsOwner) { mutableStateOf<Any?>(null) }
+    DisposableEffect(rowsOwner) { onDispose { swipeReview = null } }
+    val selectionOpen by rememberUpdatedState(selecting)
+    fun reviewSwipe(item: GalleryItem, accepted: (List<PocketGalleryPicked<GalleryMobilePick>>) -> Unit) {
+        val ticket = Any()
+        swipeReview = ticket
+        vm.reviewGalleryRow(rowsOwner, item) { receipt ->
+            if (receipt != null && swipeReview === ticket && !selectionOpen &&
+                vm.menu == null && vm.alert == null && vm.ownsGalleryRow(rowsOwner, item)) {
+                swipeReview = null
+                accepted(listOf(PocketGalleryPicked(item, receipt)))
+            } else {
+                receipt?.destroy()
+            }
+        }
+    }
     val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u -> u?.let { vm.importPhoto(it) } }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us ->
         if (us.isNotEmpty()) vm.importFiles(us) { n -> tell(if (n == 1) tr("A file couldn't be imported.") else tr("{0} files couldn't be imported.", n)) }
@@ -165,7 +185,7 @@ fun PocketGallery(vm: PocketViewModel) {
             GalleryBack.CellMenu -> swiped = null
             GalleryBack.Select -> {
                 selecting = false
-                picked = emptySet()
+                selection.clear()
             }
             GalleryBack.Stack -> vm.closeStack()
             // the Deleting card: the artworks go on going, and the app stays until they have
@@ -244,7 +264,7 @@ fun PocketGallery(vm: PocketViewModel) {
                         }
                     }
                     GalleryCell(
-                        item, rowsOwner, grid, selecting, item.dir in picked,
+                        item, rowsOwner, grid, selecting, picked.any { it.item === item },
                         CellLook(ghost = drag?.let { it.moved && it.dir == item.dir } == true, hovered = tinted == item.dir, menu = swiped == item.dir),
                         onThumb = { thumbs[item.dir] = it },
                         onCell = { cells[item.dir] = it },
@@ -252,7 +272,9 @@ fun PocketGallery(vm: PocketViewModel) {
                             if (vm.ownsGalleryRow(rowsOwner, item)) {
                                 when {
                                     swiped != null -> swiped = null
-                                    selecting -> picked = if (item.dir in picked) picked - item.dir else picked + item.dir
+                                    selecting -> selection.toggle(item) { accepted ->
+                                        vm.reviewGalleryRow(rowsOwner, item, accepted)
+                                    }
                                     item.isStack -> vm.showStack(item)
                                     !vm.busy -> vm.open(item)
                                 }
@@ -263,32 +285,37 @@ fun PocketGallery(vm: PocketViewModel) {
                                 drag = GalleryDrag(item, at, grab, size, moved = false)
                             }
                         },
-                        onSwipe = { open -> if (vm.ownsGalleryRow(rowsOwner, item)) swiped = if (open) item.dir else null },
+                        onSwipe = { open ->
+                            if (vm.ownsGalleryRow(rowsOwner, item)) {
+                                swipeReview = null
+                                swiped = if (open) item.dir else null
+                            }
+                        },
                         swipeActions = listOf(
                             {
                                 if (vm.ownsGalleryRow(rowsOwner, item)) {
-                                    val dirs = artworksOf(vm.items, listOf(item.dir)).map { it.dir }
-                                    shareAt.at?.let { at ->
+                                    val anchor = shareAt.at
+                                    swiped = null
+                                    if (anchor != null) reviewSwipe(item) { chosen ->
                                         vm.menu = glassMenu(listOf(GALLERY_SHARE_FORMATS.map { f ->
                                             MenuItem(brandFormatLabel(f)) {
-                                                if (vm.ownsGalleryRow(rowsOwner, item)) vm.shareArtworks(context, dirs, f) { tell(tr("The artwork couldn't be shared.")) }
+                                                vm.shareArtworks(context, rowsOwner, chosen, f) { tell(tr("The artwork couldn't be shared.")) }
                                             }
-                                        }), at, screenHeight)
+                                        }), anchor, screenHeight)
                                     }
-                                    swiped = null
-                                }
-                            },
-                            {
-                                if (vm.ownsGalleryRow(rowsOwner, item)) {
-                                    vm.duplicateArtworks(listOf(item.dir))
-                                    swiped = null
                                 }
                             },
                             {
                                 if (vm.ownsGalleryRow(rowsOwner, item)) {
                                     swiped = null
-                                    vm.alert = cellDeleteAlert(item.isStack) {
-                                        if (vm.ownsGalleryRow(rowsOwner, item)) vm.deleteArtworks(listOf(item.dir))
+                                    reviewSwipe(item) { chosen -> vm.duplicateArtworks(rowsOwner, chosen) }
+                                }
+                            },
+                            {
+                                if (vm.ownsGalleryRow(rowsOwner, item)) {
+                                    swiped = null
+                                    reviewSwipe(item) { chosen ->
+                                        vm.alert = cellDeleteAlert(item.isStack) { vm.deleteArtworks(rowsOwner, chosen) }
                                     }
                                 }
                             },
@@ -331,15 +358,26 @@ fun PocketGallery(vm: PocketViewModel) {
                 )
             } else {
                 listOfNotNull(
-                    if (inStack) null else PcIcons.CardStack to { if (ownsVisit()) { vm.stackArtworks(picked); picked = emptySet() }; Unit },
-                    PcIcons.Preview to { if (ownsVisit()) artworksOf(vm.items, picked).takeIf { it.isNotEmpty() }?.let { previewing = it }; Unit },
+                    if (inStack) null else PcIcons.CardStack to {
+                        if (ownsSelection(picked) && picked.size > 1) { vm.stackArtworks(rowsOwner, picked); selection.clear() }
+                        Unit
+                    },
+                    PcIcons.Preview to {
+                        if (ownsSelection(picked)) {
+                            val chosen = picked
+                            vm.previewGalleryArtworks(rowsOwner, chosen) { rows ->
+                                if (ownsSelection(chosen)) rows.takeIf { it.isNotEmpty() }?.let { previewing = it }
+                            }
+                        }
+                        Unit
+                    },
                     PcIcons.ShareOut to {
-                        val chosen = if (ownsVisit()) artworksOf(vm.items, picked).map { it.dir } else emptyList()
-                        toolAt[shareSlot].at?.takeIf { chosen.isNotEmpty() }?.let { at ->
+                        val chosen = picked
+                        toolAt[shareSlot].at?.takeIf { ownsSelection(chosen) }?.let { at ->
                             vm.menu = glassMenu(
                                 listOf(GALLERY_SHARE_FORMATS.map { f ->
                                     MenuItem(brandFormatLabel(f)) {
-                                        if (ownsVisit()) vm.shareArtworks(context, chosen, f) { tell(tr("The artworks couldn't be shared.")) }
+                                        if (ownsSelection(chosen)) vm.shareArtworks(context, rowsOwner, chosen, f) { tell(tr("The artworks couldn't be shared.")) }
                                     }
                                 }),
                                 at, screenHeight,
@@ -347,14 +385,17 @@ fun PocketGallery(vm: PocketViewModel) {
                         }
                         Unit
                     },
-                    PcIcons.Duplicate to { if (ownsVisit()) { vm.duplicateArtworks(picked); picked = emptySet() }; Unit },
+                    PcIcons.Duplicate to {
+                        if (ownsSelection(picked)) { vm.duplicateArtworks(rowsOwner, picked); selection.clear() }
+                        Unit
+                    },
                     PcIcons.Trash to {
                         val chosen = picked
-                        if (chosen.isNotEmpty() && ownsVisit()) {
+                        if (ownsSelection(chosen)) {
                             vm.alert = deleteAlert(if (chosen.size == 1) tr("Delete this artwork?") else tr("Delete these artworks?"), tr("You can't undo this.")) {
-                                if (ownsVisit()) {
-                                    vm.deleteArtworks(chosen)
-                                    picked = emptySet()
+                                if (ownsSelection(chosen)) {
+                                    vm.deleteArtworks(rowsOwner, chosen)
+                                    selection.clear()
                                 }
                             }
                         }
@@ -377,7 +418,7 @@ fun PocketGallery(vm: PocketViewModel) {
                     .clickable {
                         if (selecting) {
                             selecting = false
-                            picked = emptySet()
+                            selection.clear()
                         } else {
                             vm.newCanvasOpen = true
                         }

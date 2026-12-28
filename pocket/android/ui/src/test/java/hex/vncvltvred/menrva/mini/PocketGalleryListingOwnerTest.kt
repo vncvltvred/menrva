@@ -120,7 +120,7 @@ class PocketGalleryListingOwnerTest {
         assertEquals(1, Regex("store\\.listWithStatus\\(request\\.folder\\)").findAll(vm).count())
         assertFalse(vm.contains("private fun listed()"))
         assertFalse(vm.contains("File(stack.dir).isDirectory"))
-        assertEquals(4, Regex("refreshAfterGalleryMutation\\(\\)").findAll(vm).count()) // definition + import, delete, shared mutations
+        assertEquals(7, Regex("refreshAfterGalleryMutation\\(\\)").findAll(vm).count()) // definition, import, each reviewed mutation and refusal, drag
         assertTrue(vm.contains("val request = beginGalleryListing() ?: return\n        viewModelScope.launch { readGalleryListing(request) }"))
         assertTrue(vm.contains("invalidateGalleryListing()\n            galleryVisit = Any()\n            session = made.first"))
         assertTrue(vm.contains("publishGalleryItems(stack?.artworks.orEmpty())"))
