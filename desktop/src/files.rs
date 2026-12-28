@@ -442,8 +442,9 @@ pub fn save_file(bytes: &[u8], name: &str, extension: &str, kind: &str) {
     else {
         return;
     };
-    // a file there already is replaced only once this one is written whole
-    if let Err(e) = write_whole(&path, bytes) {
+    // The exact path chosen in this picker, without changing its suffix. No other
+    // byte export (including one with the same stem) owns this operation's stage.
+    if let Err(e) = stage_selected_byte_export(ExportTarget::chosen(path), bytes).and_then(StagedByteExport::publish) {
         tell(tr("Can't share"), &e.to_string());
     }
 }
@@ -1721,6 +1722,28 @@ impl StagedExport {
     }
 }
 
+/// A complete byte export retained separately from its final picked path. The actual core
+/// opened-file receipt shares the private stage's lifetime. It drops before stage cleanup.
+struct StagedByteExport {
+    receipt: menrva_core::NewExportBytes,
+    stage: StagedExport,
+}
+
+impl StagedByteExport {
+    fn publish(self) -> std::io::Result<()> {
+        self.receipt.verify()?;
+        self.stage.publish()
+    }
+}
+
+fn stage_selected_byte_export(target: ExportTarget, bytes: &[u8]) -> std::io::Result<StagedByteExport> {
+    let stage = StagedExport::single(target)?;
+    // This path is a newly named leaf inside an exclusive directory. The core writes
+    // directly through its own create_new handle, never through a shared ".next" name.
+    let receipt = menrva_core::write_new_export_bytes(stage.single_path()?, bytes)?;
+    Ok(StagedByteExport { receipt, stage })
+}
+
 /// Explicit reference-study output, not ordinary artwork or a project backup.
 /// The first capsule format is intentionally create-only: even a file chosen
 /// in the save dialog is not overwritten. Reuse native staging and exclusive
@@ -2730,6 +2753,142 @@ mod tests {
     }
 
     /// Several artworks shared into a folder leave the files there alone, and each other's.
+    #[test]
+    fn native_brush_set_and_brush_byte_exports_same_stem_preserve_existing_sibling_and_exact_readback() {
+        let root = folder("brush-set-byte-export");
+        let session = CanvasSession::new(48, 48);
+        assert!(session.prepare_offscreen(), "actual native brush renderer required");
+        let i = session.new_brush_set();
+        let set = session.brush_library()[i as usize].id;
+        assert!(session.rename_brush_set_by_id(set, "Export study".to_owned())); // i18n: literal — synthetic set name
+        let brush = session.new_brush_by_id(set).unwrap();
+        assert!(session.rename_brush_by_id(brush, "Selected brush".to_owned())); // i18n: literal — synthetic brush name
+        let set_bytes = session.brush_set_as_file_by_id(set).expect("actual brush set exporter");
+        let brush_bytes = session.brush_as_file_by_id(brush).expect("actual brush exporter");
+        assert_ne!(set_bytes, brush_bytes);
+        session.release_canvas();
+        drop(session);
+
+        // Both are legitimate chosen paths. The historical write_whole called with_extension
+        // ("next") on either, thereby truncating the same unrelated Study.next.
+        let set_path = root.join("Study.brushset");
+        let brush_path = root.join("Study.brush");
+        let sibling = root.join("Study.next");
+        std::fs::write(&set_path, b"previous chosen brush set").unwrap();
+        std::fs::write(&brush_path, b"previous chosen brush").unwrap();
+        std::fs::write(&sibling, b"unrelated same-stem sibling").unwrap();
+
+        // Stage two operations on independent threads, with both complete reservations kept
+        // alive before either publishing. Confirm there is no shared staging path.
+        let (set_out, brush_out) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| stage_selected_byte_export(ExportTarget::chosen(set_path.clone()), &set_bytes));
+            let b = scope.spawn(|| stage_selected_byte_export(ExportTarget::chosen(brush_path.clone()), &brush_bytes));
+            (a.join().unwrap().unwrap(), b.join().unwrap().unwrap())
+        });
+        assert_ne!(set_out.stage.single_path().unwrap(), brush_out.stage.single_path().unwrap());
+        assert_eq!(std::fs::read(set_out.stage.single_path().unwrap()).unwrap(), set_bytes);
+        assert_eq!(std::fs::read(brush_out.stage.single_path().unwrap()).unwrap(), brush_bytes);
+        assert_eq!(std::fs::read(&set_path).unwrap(), b"previous chosen brush set");
+        assert_eq!(std::fs::read(&brush_path).unwrap(), b"previous chosen brush");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"unrelated same-stem sibling");
+        std::thread::scope(|scope| {
+            let a = scope.spawn(move || set_out.publish());
+            let b = scope.spawn(move || brush_out.publish());
+            a.join().unwrap().unwrap();
+            b.join().unwrap().unwrap();
+        });
+        assert_eq!(std::fs::read(&set_path).unwrap(), set_bytes);
+        assert_eq!(std::fs::read(&brush_path).unwrap(), brush_bytes);
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"unrelated same-stem sibling");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+
+        // The actual saved set is accepted by the native brush importer, with its
+        // authored set and brush titles, not merely a plausible file extension.
+        let reopened = CanvasSession::new(16, 16);
+        let imported = reopened.import_brushes(std::fs::read(&set_path).unwrap()).expect("native set readback");
+        let library = reopened.brush_library();
+        let study = &library[imported as usize];
+        assert_eq!(study.name, "Export study"); // i18n: literal — synthetic set name
+        assert_eq!(study.brushes.len(), 1);
+        assert_eq!(study.brushes[0].name, "Selected brush"); // i18n: literal — synthetic brush name
+        reopened.release_canvas();
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn selected_byte_export_drop_and_destination_refusal_leave_real_old_files() {
+        let root = folder("selected-byte-export-refusal");
+        let chosen = root.join("Study.brushset");
+        let sibling = root.join("Study.next");
+        std::fs::write(&chosen, b"previous chosen file").unwrap();
+        std::fs::write(&sibling, b"unrelated sibling").unwrap();
+
+        // The native picker cancel never creates a stage. Dropping any uncommitted
+        // result also leaves both old files and no staging directory.
+        let declined = stage_selected_byte_export(ExportTarget::chosen(chosen.clone()), b"new encoded data").unwrap();
+        let staged_path = declined.stage.single_path().unwrap().to_path_buf();
+        assert_eq!(std::fs::read(&staged_path).unwrap(), b"new encoded data");
+        drop(declined);
+        assert!(!staged_path.exists());
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"previous chosen file");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"unrelated sibling");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+
+        // The file picker approved this particular existing file. A new writer at the
+        // chosen name after staging isn't that approved file, and must remain whole.
+        let old = stage_selected_byte_export(ExportTarget::chosen(chosen.clone()), b"our complete bytes").unwrap();
+        std::fs::write(&chosen, b"new unrelated destination").unwrap();
+        assert!(old.publish().is_err());
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"new unrelated destination");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"unrelated sibling");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+
+        // Absent destination collision is independently create-only. Both exporters
+        // choose it while absent, but only one completed file can be published.
+        let absent = root.join("Untitled.brushset");
+        let first = stage_selected_byte_export(ExportTarget::chosen(absent.clone()), b"first bytes").unwrap();
+        let second = stage_selected_byte_export(ExportTarget::chosen(absent.clone()), b"second bytes").unwrap();
+        std::thread::scope(|scope| {
+            let a = scope.spawn(move || first.publish());
+            let b = scope.spawn(move || second.publish());
+            let (a, b) = (a.join().unwrap(), b.join().unwrap());
+            assert_ne!(a.is_ok(), b.is_ok());
+            assert_eq!(
+                std::fs::read(&absent).unwrap(),
+                if a.is_ok() { b"first bytes".as_slice() } else { b"second bytes".as_slice() }
+            );
+        });
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
+
+        // Exact picker semantics: a user may choose a filename ending in .next or no
+        // extension. Don't append, replace its suffix, or touch another same-stem file.
+        let typed = root.join("Exact.next");
+        std::fs::write(&typed, b"approved exact file").unwrap();
+        stage_selected_byte_export(ExportTarget::chosen(typed.clone()), b"exact selected bytes")
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(std::fs::read(&typed).unwrap(), b"exact selected bytes");
+        let plain = root.join("Exact");
+        stage_selected_byte_export(ExportTarget::chosen(plain.clone()), b"plain selected bytes")
+            .unwrap()
+            .publish()
+            .unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), b"plain selected bytes");
+        assert_eq!(std::fs::read(&typed).unwrap(), b"exact selected bytes");
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"unrelated sibling");
+
+        // The ordinary directory error is also a refusal; do not recreate ancestors
+        // or touch an unrelated same-stem file in the existing root.
+        let missing_parent = root.join("absent-folder").join("Study.brushset");
+        assert!(stage_selected_byte_export(ExportTarget::chosen(missing_parent), b"no directory").is_err());
+        assert!(!root.join("absent-folder").exists());
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"unrelated sibling");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 5);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn files_shared_into_a_folder_replace_none_there() {
         let dir = std::env::temp_dir().join(format!("procraft-desk-names-{}", std::process::id()));

@@ -199,6 +199,39 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
+/// A newly made byte-export payload. The caller still owns its private publication stage;
+/// retain the actual file receipt and opened handle until that stage is published or declined.
+pub struct NewExportBytes {
+    owner: OwnedPath,
+    _file: File,
+}
+
+impl NewExportBytes {
+    pub fn verify(&self) -> io::Result<()> {
+        self.owner.verify()
+    }
+}
+
+/// Write an absent leaf of an exclusively reserved export area. Unlike write_whole, do not
+/// create or reuse any sibling name. The returned receipt is for a complete strictly flushed
+/// file. A caller's destination replacement is a separate publication decision.
+pub fn write_new_export_bytes(path: &Path, bytes: &[u8]) -> io::Result<NewExportBytes> {
+    let mut file = create_new(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_new(path));
+    let owner = file.owned_path(path);
+    if let Err(e) = written {
+        if let Ok(owner) = owner
+            && let Err(cleanup) = owner.remove()
+        {
+            log::warn!("leaving refused new export payload alone: {cleanup}");
+        }
+        return Err(e);
+    }
+    let owner = owner?;
+    owner.verify()?;
+    Ok(NewExportBytes { owner, _file: file })
+}
+
 /// Takes away the file at `path`, as `std::fs::remove_file` does: its room is free for what is
 /// written next.
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
@@ -698,6 +731,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn new_export_bytes_preserves_existing_leaf_and_cleans_only_its_own_refused_reservation() {
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        simulated::fresh();
+        let dir = folder("new-export-bytes");
+        let occupied = dir.join("Study.next");
+        std::fs::write(&occupied, b"unrelated existing file").unwrap();
+        let e = write_new_export_bytes(&occupied, b"new bytes").err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"unrelated existing file");
+
+        let file = dir.join("exclusive-payload");
+        FLUSHED.take();
+        let receipt = write_new_export_bytes(&file, b"complete exported bytes").unwrap();
+        assert!(receipt.verify().is_ok());
+        assert_eq!(FLUSHED.take(), [file.clone()]);
+        assert_eq!(std::fs::read(&file).unwrap(), b"complete exported bytes");
+        drop(receipt);
+
+        // A real partial write on the instrumented full disk leaves no new payload.
+        let partial = dir.join("partial-payload");
+        let full = FullDisk::at(&dir, 3);
+        full.say(true);
+        let before = full_writes();
+        let e = write_new_export_bytes(&partial, b"too many bytes").err().unwrap();
+        assert!(is_full(&e));
+        assert!(full.refused() > 0 && full_writes() > before);
+        assert_eq!(free_at(&dir), Some(3), "own partial bytes reclaimed");
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"complete exported bytes");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"unrelated existing file");
+        drop(full);
+
+        // Late ENOSPC from the actual opened-file sync is a failed export, not success.
+        let late = dir.join("late-sync");
+        let full = FullDisk::at(&dir, 64);
+        full.say(true);
+        full.refuse_next_sync();
+        let before = full_writes();
+        let e = write_new_export_bytes(&late, b"accepted before late refusal").err().unwrap();
+        assert!(is_full(&e) && full_writes() > before);
+        assert!(full.refused() > 0);
+        assert_eq!(free_at(&dir), Some(64), "own late-write bytes reclaimed");
+        assert!(!late.exists());
+        drop(full);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        FLUSHED.take();
+        simulated::fresh();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A small file kept whole is on the disk itself before it takes the last one's place, and one the

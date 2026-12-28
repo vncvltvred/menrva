@@ -582,7 +582,8 @@ pub use side_slider::{
     side_slider_lift, side_slider_shown_percent, side_slider_tap, side_thumb_shadow,
 };
 pub use storage::{
-    NO_ROOM, save_failure_to_tell, set_unreadable_aside, storage_full_writes, storage_was_full, write_whole,
+    NO_ROOM, NewExportBytes, save_failure_to_tell, set_unreadable_aside, storage_full_writes, storage_was_full,
+    write_new_export_bytes, write_whole,
 };
 pub use studio::{
     NativeTipOwner, SliderExtrasInfo, SourceImage, SourceKind, StudioAbout, curve_samples, repeatable_source,
