@@ -601,6 +601,16 @@ struct DrawRangeWork {
     snapshot_source_visits: usize,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct ProjectionRangeWork {
+    calls: usize,
+    former_flatten_calls: usize,
+    snapshot_refills: usize,
+    snapshot_source_visits: usize,
+    locked_painted_scans: usize,
+}
+
 /// A model on the GPU, ready to draw.
 pub struct MeshView {
     vertices: wgpu::Buffer,
@@ -651,6 +661,10 @@ pub struct MeshView {
     former_corner_clip: bool,
     #[cfg(test)]
     corner_clip_work: CornerClipWork,
+    #[cfg(test)]
+    former_projection_ranges: bool,
+    #[cfg(test)]
+    projection_range_work: ProjectionRangeWork,
     /// Strokes are carried on whole each time, and an albedo's levels all made again: for tests
     /// comparing the two.
     carries_whole: bool,
@@ -1221,6 +1235,10 @@ impl MeshView {
             former_corner_clip: false,
             #[cfg(test)]
             corner_clip_work: CornerClipWork::default(),
+            #[cfg(test)]
+            former_projection_ranges: false,
+            #[cfg(test)]
+            projection_range_work: ProjectionRangeWork::default(),
             carries_whole: false,
             texels_drawn: 0,
             mipper: None,
@@ -1743,12 +1761,10 @@ impl MeshView {
         }
     }
 
-    /// The runs of indices of part `part` that take strokes: what's shown of it, less the
-    /// submeshes set not to.
-    fn painted_ranges(&self, part: usize) -> Vec<std::ops::Range<u32>> {
-        if !self.unpainted.iter().any(|u| *u) {
-            return self.shown_ranges(part);
-        }
+    /// The runs of a part that take strokes when at least one submesh in
+    /// the model is unpaintable. Keep this separate from shown ranges: a
+    /// visible locked surface must still hide the surfaces behind it.
+    fn painted_ranges_with_locks(&self, part: usize) -> Vec<std::ops::Range<u32>> {
         let shown = |k: usize| !self.hidden.get(k).copied().unwrap_or(false);
         let takes = |k: usize| !self.unpainted.get(k).copied().unwrap_or(false);
         let mine = self.submeshes.iter().enumerate().filter(|(_, (at, _, _))| *at == part);
@@ -1764,6 +1780,33 @@ impl MeshView {
             return std::iter::once(p.first..p.first + p.count).collect();
         }
         mine().filter(|(_, h)| !**h).map(|((_, first, count), _)| *first..*first + *count).collect()
+    }
+
+    /// Current ordered painted and shown runs. Use the same exact flat
+    /// visibility snapshot as the viewport, but copy the values into each
+    /// landing/seen receipt so later visibility changes cannot change it.
+    fn projection_ranges(&mut self, part: usize) -> (Vec<std::ops::Range<u32>>, Vec<std::ops::Range<u32>>) {
+        let locked = self.unpainted.iter().any(|u| *u);
+        #[cfg(test)]
+        {
+            self.projection_range_work.calls += 1;
+            self.projection_range_work.locked_painted_scans += usize::from(locked);
+            if self.former_projection_ranges {
+                self.projection_range_work.former_flatten_calls += 1;
+                let painted = if locked { self.painted_ranges_with_locks(part) } else { self.shown_ranges(part) };
+                let shown = (0..self.parts.len()).flat_map(|i| self.shown_ranges(i)).collect();
+                return (painted, shown);
+            }
+        }
+        let _refilled =
+            self.draw_ranges.ensure(self.parts.iter().map(|p| (p.first, p.count)), &self.submeshes, &self.hidden);
+        #[cfg(test)]
+        {
+            self.projection_range_work.snapshot_refills += usize::from(_refilled);
+            self.projection_range_work.snapshot_source_visits += self.draw_ranges.source_visits;
+        }
+        let painted = if locked { self.painted_ranges_with_locks(part) } else { self.draw_ranges.part(part).to_vec() };
+        (painted, self.draw_ranges.runs.clone())
     }
 
     /// The studio's camera as it first opens: the model from in front, high up and far back.
@@ -2435,12 +2478,9 @@ impl MeshView {
     ) {
         let (width, height) = (width.max(1), height.max(1));
         let view_proj = self.orbit.view_proj(width as f32 / height as f32);
-        let painted = self.painted_ranges(part);
-        // what hides it: every shown surface that isn't it
-        let mut hiding: Vec<std::ops::Range<u32>> = Vec::new();
-        for i in 0..self.parts.len() {
-            hiding.extend(self.shown_ranges(i).into_iter().flat_map(|r| without(r, &painted)));
-        }
+        let (painted, shown) = self.projection_ranges(part);
+        // what hides it: every shown surface that isn't it, in the same order
+        let hiding: Vec<std::ops::Range<u32>> = shown.into_iter().flat_map(|r| without(r, &painted)).collect();
         let depth = gpu.texture(&wgpu::TextureDescriptor {
             label: Some("seen depth"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -2516,15 +2556,9 @@ impl MeshView {
         let carried = carry.was.map_or(Carried::Stroke, Carried::Laid);
         let part = carry.part;
         let view_proj = self.orbit.view_proj(size.0 as f32 / size.1 as f32);
-        let landing = Landing {
-            view_proj,
-            size,
-            part,
-            painted: self.painted_ranges(part),
-            shown: (0..self.parts.len()).flat_map(|i| self.shown_ranges(i)).collect(),
-            through: self.paint_through,
-            within: self.within.clone(),
-        };
+        let (painted, shown) = self.projection_ranges(part);
+        let landing =
+            Landing { view_proj, size, part, painted, shown, through: self.paint_through, within: self.within.clone() };
         let before = self.carried.take().filter(|_| carry.fresh.is_some());
         if self.carries_whole {
             let reach = self.carry_whole(gpu, encoder, part, carry.stroke, carry.bounds, size, target, carried);
@@ -2821,9 +2855,8 @@ impl MeshView {
             return false;
         }
         let view_proj = self.orbit.view_proj(width as f32 / height as f32);
-        // what's shown of each part, worked out before the projector is borrowed
-        let shown: Vec<std::ops::Range<u32>> = (0..self.parts.len()).flat_map(|i| self.shown_ranges(i)).collect();
-        let painted = self.painted_ranges(part);
+        // what's shown of each part, copied into a receipt before the projector is borrowed
+        let (painted, shown) = self.projection_ranges(part);
         let drawn = only.map(|only| self.drawn_parts(only.parts, &painted));
         self.count_drawn(drawn.as_deref());
         let projector = self.projector.get_or_insert_with(|| Projector::new(gpu));
@@ -6754,9 +6787,10 @@ mod tests {
             });
         }
         mesh.parts.push(Part { material: "dense paint".into(), first: 0, count: mesh.triangles.len() });
-        let run = |former: bool| {
+        let run = |former: bool, former_ranges: bool| {
             let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, wgpu::TextureFormat::Rgba8Unorm, 1);
             view.former_corner_clip = former;
+            view.former_projection_ranges = former_ranges;
             view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
             let mut screen_doc = Document::new(SCREEN, SCREEN);
             let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
@@ -6839,17 +6873,143 @@ mod tests {
             view.show_environment(&gpu, false);
             let picture = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
             assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
-            ((phases, laid, picture), view.corner_clip_work)
+            ((phases, laid, picture), view.corner_clip_work, view.projection_range_work)
         };
-        let (former, a) = run(true);
-        let (current, b) = run(false);
+        let (former, a, _) = run(true, false);
+        let (current, b, ranges) = run(false, false);
         assert_eq!(former, current, "actual projected regions, footprints, committed bytes and viewport");
+        let (former_ranges, _, old_ranges) = run(false, true);
+        assert_eq!(
+            former_ranges, current,
+            "former projection scans preserve actual sparse carry, paint, history and view"
+        );
+        assert!(old_ranges.calls >= 6, "actual landing and screen-distance preparation for each carry");
+        assert_eq!(old_ranges.former_flatten_calls, old_ranges.calls);
+        assert_eq!(ranges.calls, old_ranges.calls);
+        assert_eq!(ranges.former_flatten_calls, 0);
+        assert_eq!(ranges.snapshot_refills, 1, "camera and paintability changes keep the same shown mask");
+        assert_eq!(ranges.snapshot_source_visits, mesh.submeshes.len() * mesh.parts.len());
+        assert!(ranges.locked_painted_scans > 0);
+        assert_eq!(ranges.locked_painted_scans, old_ranges.locked_painted_scans);
         assert_eq!((a.whole, a.partial), (b.whole, b.partial));
         assert!(a.whole > 0 && a.partial > 0, "actual dense screen geometry exercises both clipping branches");
         assert_eq!(a.former_fresh_vecs, a.whole + 6 * a.partial);
         assert_eq!(a.scratch_growth, 0);
         assert_eq!(b.former_fresh_vecs, 0);
         assert!(b.scratch_growth > 0 && b.scratch_growth < a.former_fresh_vecs);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_projected_visibility_snapshot_respects_actual_occlusion_lock_and_restored_row() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROJECTED VISIBILITY SNAPSHOT");
+        };
+        let mut mesh = Mesh::default();
+        // Two back submeshes in one material, and a distinct material
+        // in front of the right one. The left/back and right/back
+        // surfaces are separately lockable while the front may hide them.
+        for (index, (left, right, z, part)) in
+            [(-2.0, 0.0, 0.0, 0), (0.0, 2.0, 0.0, 0), (0.0, 2.0, 0.6, 1)].into_iter().enumerate()
+        {
+            let base = mesh.vertices.len() as u32;
+            for (position, uv) in [
+                ([left, -1.0, z], [0.0, 0.0]),
+                ([right, -1.0, z], [1.0, 0.0]),
+                ([right, 1.0, z], [1.0, 1.0]),
+                ([left, 1.0, z], [0.0, 1.0]),
+            ] {
+                mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+            }
+            mesh.submeshes.push(Submesh {
+                name: format!("surface {index}"),
+                part,
+                first: mesh.triangles.len(),
+                count: 2,
+            });
+            mesh.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+        }
+        mesh.parts.push(Part { material: "back".into(), first: 0, count: 4 });
+        mesh.parts.push(Part { material: "front".into(), first: 4, count: 2 });
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut view = MeshView::with_samples(&gpu, &mesh, 16, format, 1);
+        view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+        let source = gpu.texture_with_data(
+            &wgpu::TextureDescriptor {
+                label: Some("projected layer owner"),
+                size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            &[117u8, 52, 203, 255].repeat(16 * 16),
+        );
+        let layer = source.create_view(&Default::default());
+        const W: u32 = 96;
+        const H: u32 = 80;
+        let target = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("actual seen layer"),
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let output = target.create_view(&Default::default());
+        let draw = |view: &mut MeshView, former: bool| {
+            view.former_projection_ranges = former;
+            let mut encoder =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("exact seen ranges") });
+            view.draw_seen(&gpu, &mut encoder, 0, &layer, &output, W, H);
+            gpu.queue.submit([encoder.finish()]);
+            read_texture(&gpu, &target, W, H).unwrap()
+        };
+        let paired = |view: &mut MeshView| {
+            let former = draw(view, true);
+            let current = draw(view, false);
+            assert_eq!(former, current, "actual same-device seen RGBA");
+            current
+        };
+        let alpha = |p: &[u8], x: u32| p[((H / 2 * W + x) * 4 + 3) as usize];
+        let initial = paired(&mut view);
+        assert_eq!(alpha(&initial, 38), 255);
+        assert_eq!(alpha(&initial, 58), 0, "different visible material actually occludes right back");
+        assert_eq!(view.projection_range_work.snapshot_refills, 1);
+        assert_eq!(view.projection_range_work.snapshot_source_visits, 6);
+        assert_eq!(paired(&mut view), initial);
+        assert_eq!(view.projection_range_work.snapshot_refills, 1);
+
+        view.set_hidden(2, true);
+        let revealed = paired(&mut view);
+        assert_eq!(alpha(&revealed, 38), 255);
+        assert_eq!(alpha(&revealed, 58), 255, "hidden front no longer occludes");
+        assert_eq!(view.projection_range_work.snapshot_refills, 2);
+
+        view.set_painted(1, false);
+        let locked = paired(&mut view);
+        assert_eq!(alpha(&locked, 38), 255);
+        assert_eq!(alpha(&locked, 58), 0, "visible but locked right back cannot enter editable seen layer");
+        assert_eq!(view.projection_range_work.snapshot_refills, 2, "lock does not change shown flags");
+        view.set_painted(1, true);
+        assert_eq!(paired(&mut view), revealed);
+        assert_eq!(view.projection_range_work.snapshot_refills, 2);
+
+        // A real temporary row picture changes the cache to isolation, but
+        // the restored live visibility must be used on the next projection.
+        let row = view.submesh_picture(&gpu, 0, 64).unwrap();
+        assert!(row.chunks_exact(4).any(|p| p[3] == 255));
+        assert_ne!(view.draw_ranges.visibility.as_deref(), Some(view.hidden.as_slice()));
+        assert_eq!(paired(&mut view), revealed);
+        assert_eq!(view.projection_range_work.snapshot_refills, 3);
+        assert_eq!(paired(&mut view), revealed);
+        assert_eq!(view.projection_range_work.snapshot_refills, 3);
+        assert_eq!(view.projection_range_work.former_flatten_calls * 2, view.projection_range_work.calls);
         assert_eq!(gpu.errors(), 0);
     }
 
