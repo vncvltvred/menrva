@@ -157,15 +157,33 @@ fn read_file(file: &std::path::Path) -> Result<(Vec<Palette>, usize), Unread> {
     palette::read_store(&storage::read_text(file)?).ok_or(Unread::Damaged)
 }
 
-/// `ours`, the palettes as this run has them now, as they are written to `file`: with what another run
-/// changed there since this one `held` it (see [`merged_lists`]). Not while the file can't be read just
-/// now: written over, what it holds would be gone.
+/// A user choice that must survive an unsuccessful write and a later retry.
+/// The ordinary inferred default policy remains for edits that did not choose one.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DefaultPreference {
+    #[default]
+    Inferred,
+    Chosen,
+    Front,
+}
+
+#[derive(Clone, Copy)]
+enum DefaultChange {
+    Retain,
+    Choose(usize),
+    InsertFirst,
+    Delete(usize),
+}
+
+/// The actual snapshot to write and retain: with what another run changed there since this one
+/// `held` it. Not while the file can't be read, or if conflicting last-row deletions leave no
+/// valid palette store. Neither failure authorizes replacing the existing file.
 fn with_other_runs(
-    file: &std::path::Path,
+    file: &Path,
     held: &(Vec<Palette>, usize),
     ours: &(Vec<Palette>, usize),
-    front: bool,
-) -> std::io::Result<String> {
+    preference: DefaultPreference,
+) -> io::Result<(Vec<Palette>, usize)> {
     let theirs = match storage::read_soon(|| read_file(file)) {
         Ok(theirs) => theirs,
         Err(Unread::NotNow) => return Err(io::ErrorKind::PermissionDenied.into()),
@@ -173,50 +191,87 @@ fn with_other_runs(
             if why == Unread::Damaged {
                 keep_damaged_aside(file)?;
             }
-            return Ok(palette::write_store(&ours.0, ours.1));
+            return Ok(ours.clone());
         }
     };
-    if front {
-        // Merge unrelated changes in the preceding list before inserting this exact new row.
-        // Matching by value after merging could select a different intentional duplicate.
-        let Some((created, tail)) = ours.0.split_first() else {
-            return Err(io::Error::other("missing newly inserted palette")); // i18n: literal — private I/O diagnosis.
-        };
-        if &theirs == held {
-            return Ok(palette::write_store(&ours.0, 0));
-        }
-        let (mut merged, _) = merge_palette_lists(held, &(tail.to_vec(), 0), &theirs);
-        merged.insert(0, created.clone());
-        return Ok(palette::write_store(&merged, 0));
+    let merged = merge_palette_lists(held, ours, &theirs, preference);
+    if merged.0.is_empty() {
+        return Err(io::Error::other("concurrent palette deletions leave no palette")); // i18n: literal — private I/O diagnosis.
     }
-    let (all, default) = merge_palette_lists(held, ours, &theirs);
-    Ok(palette::write_store(&all, default))
+    Ok(merged)
 }
 
-/// Also used when a temporarily unreadable store becomes available while
-/// an explicit study export is pending, without forgetting its artist edits.
+/// Source tags travel with each occurrence through the existing multiset merge. Equality still
+/// compares only the palette data, retaining its established list policy. No persistent palette
+/// identifiers are inferred from matching names or colours.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MergeOrigin {
+    Baseline,
+    Local(usize),
+    File(usize),
+}
+
+#[derive(Clone, Copy)]
+struct MergeRow<'a> {
+    palette: &'a Palette,
+    origin: MergeOrigin,
+}
+
+impl PartialEq for MergeRow<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.palette == other.palette
+    }
+}
+
+/// Also used when a temporarily unreadable store becomes available while an explicit study
+/// export or user selection is pending, without forgetting the retained artist edits.
 fn merge_palette_lists(
     held: &(Vec<Palette>, usize),
     ours: &(Vec<Palette>, usize),
     theirs: &(Vec<Palette>, usize),
+    preference: DefaultPreference,
 ) -> (Vec<Palette>, usize) {
     if theirs == held {
         return ours.clone();
     }
-    let mut all = merged_lists(&held.0, &ours.0, &theirs.0);
+    if preference == DefaultPreference::Front
+        && ours.1 == 0
+        && let Some((created, tail)) = ours.0.split_first()
+    {
+        // Merge unrelated changes before putting the exact pending front row back in front.
+        // Even an identical independently imported palette must not replace this selected row.
+        let (mut merged, _) = merge_palette_lists(held, &(tail.to_vec(), 0), theirs, DefaultPreference::Inferred);
+        merged.insert(0, created.clone());
+        return (merged, 0);
+    }
+    let baseline = held.0.iter().map(|palette| MergeRow { palette, origin: MergeOrigin::Baseline }).collect::<Vec<_>>();
+    let local = ours
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, palette)| MergeRow { palette, origin: MergeOrigin::Local(i) })
+        .collect::<Vec<_>>();
+    let external = theirs
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, palette)| MergeRow { palette, origin: MergeOrigin::File(i) })
+        .collect::<Vec<_>>();
+    let mut all = merged_lists(&baseline, &local, &external);
     // Concurrent exact generated exports of a previously absent page
     // need one record, even across locales. Do not collapse old rows,
     // explicit duplicates, renamed/annotated variations or different RGBs.
-    for page in ours.0.iter().filter(|p| {
+    let coalesced = |p: &Palette| {
         p.munsell_study.as_ref().is_some_and(|s| s.generated_title)
             && !held.0.iter().any(|old| {
                 old.munsell_study.as_ref().zip(p.munsell_study.as_ref()).is_some_and(|(a, b)| a.identity == b.identity)
             })
             && theirs.0.contains(p)
-    }) {
+    };
+    for page in ours.0.iter().filter(|p| coalesced(p)) {
         let mut kept = false;
-        all.retain(|p| {
-            if p != page {
+        all.retain(|row| {
+            if row.palette != page {
                 return true;
             }
             let first = !kept;
@@ -225,12 +280,25 @@ fn merge_palette_lists(
         });
     }
     let default_of = |(list, at): &(Vec<Palette>, usize)| list.get(*at).cloned();
-    let place = |of: Option<Palette>| of.and_then(|of| all.iter().position(|p| *p == of));
-    // the default chosen there, unless another was here
-    let chosen_here = ours.1 != held.1 && default_of(ours) != default_of(held);
-    let theirs = if chosen_here { None } else { place(default_of(theirs)) };
-    let default = theirs.or_else(|| place(default_of(ours))).unwrap_or(0);
-    (all, default)
+    let place = |of: Option<Palette>| of.and_then(|of| all.iter().position(|row| *row.palette == of));
+    let exact_local = all
+        .iter()
+        .position(|row| row.origin == MergeOrigin::Local(ours.1))
+        .or_else(|| ours.0.get(ours.1).filter(|p| coalesced(p)).and_then(|p| place(Some((*p).clone()))));
+    let file_default =
+        all.iter().position(|row| row.origin == MergeOrigin::File(theirs.1)).or_else(|| place(default_of(theirs)));
+    // An explicit selection wins even at the same index/value as the earlier default.
+    // If that actual local occurrence was removed by the merge, do not guess another duplicate.
+    let default = if preference == DefaultPreference::Chosen {
+        exact_local.or(file_default)
+    } else {
+        // Retain the established ordinary inferred-choice precedence.
+        let chosen_here = ours.1 != held.1 && default_of(ours) != default_of(held);
+        let theirs = if chosen_here { None } else { file_default };
+        theirs.or(exact_local).or_else(|| place(default_of(ours)))
+    }
+    .unwrap_or(0);
+    (all.into_iter().map(|row| (*row.palette).clone()).collect(), default)
 }
 
 /// Only move damaged bytes while holding this store's writer lock. If the
@@ -373,6 +441,8 @@ struct PaletteWriteState {
     /// Do not drop an explicitly staged study and its subsequent artist
     /// edits when a previously inaccessible native store becomes readable.
     study_pending: bool,
+    /// The latest explicit default choice is retained until its exact merged write succeeds.
+    preference: DefaultPreference,
 }
 
 /// One exact decoded palette, belonging to the preparing store until it is
@@ -523,18 +593,24 @@ impl Palettes {
 
     /// Deletes it (never the last one); the default moves with the list.
     pub fn delete(&self, index: u32) {
-        self.change(|p, default| {
-            let i = index as usize;
-            if p.len() <= 1 || i >= p.len() {
-                return;
-            }
-            p.remove(i);
-            *default = match (*default).cmp(&i) {
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => *default - 1,
-                std::cmp::Ordering::Less => *default,
-            };
-        });
+        let i = index as usize;
+        let _ = self.change_if_with_mode(
+            |p, default| {
+                if p.len() <= 1 || i >= p.len() {
+                    return true;
+                }
+                p.remove(i);
+                *default = match (*default).cmp(&i) {
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => *default - 1,
+                    std::cmp::Ordering::Less => *default,
+                };
+                true
+            },
+            false,
+            DefaultChange::Delete(i),
+            write_palette_file,
+        );
     }
 
     /// Moves palette `from` to place `to`, the ones between closing up; the default stays the
@@ -562,11 +638,18 @@ impl Palettes {
     }
 
     pub fn choose_default(&self, index: u32) {
-        self.change(|p, default| {
-            if (index as usize) < p.len() {
-                *default = index as usize;
-            }
-        });
+        let i = index as usize;
+        let _ = self.change_if_with_mode(
+            |p, default| {
+                if i < p.len() {
+                    *default = i;
+                }
+                true
+            },
+            false,
+            DefaultChange::Choose(i),
+            write_palette_file,
+        );
     }
 
     /// Puts `rgb` in a palette's `slot`, or empties it when none.
@@ -933,7 +1016,7 @@ impl Palettes {
                 true
             },
             false,
-            true,
+            DefaultChange::InsertFirst,
             write_palette_file,
         );
     }
@@ -1033,7 +1116,7 @@ impl Palettes {
 
     /// The person's palettes in place of the stand-ins once the file can
     /// be read. Ordinary stand-in edits retain the existing recovery
-    /// policy; an explicit pending study's delta is merged, never lost.
+    /// policy; an explicit pending study or default choice retains its merge intent.
     fn read_again(&self) {
         let Some(file) = self.file.as_deref().filter(|_| self.unread.load(Relaxed)) else { return };
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -1056,8 +1139,12 @@ impl Palettes {
         match read {
             Ok(read) => {
                 let mut state = self.failure.lock().unwrap_or_else(|e| e.into_inner());
-                if state.study_pending {
-                    *kept = merge_palette_lists(&held, &kept, &read);
+                if state.study_pending || state.pending && state.preference != DefaultPreference::Inferred {
+                    let merged = merge_palette_lists(&held, &kept, &read, state.preference);
+                    if merged.0.is_empty() {
+                        return;
+                    }
+                    *kept = merged;
                     if *kept == read {
                         *state = PaletteWriteState::default();
                     }
@@ -1094,7 +1181,7 @@ impl Palettes {
     /// staged pages must not suppress an outstanding write.
     fn change_study_if(&self, f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool) -> PaletteSaveStatus {
         self.read_again();
-        self.change_if_with_mode(f, true, false, write_palette_file)
+        self.change_if_with_mode(f, true, DefaultChange::Retain, write_palette_file)
     }
 
     fn change_if_with(
@@ -1102,7 +1189,7 @@ impl Palettes {
         f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool,
         write: impl FnOnce(&Path, String) -> io::Result<()>,
     ) -> PaletteSaveStatus {
-        self.change_if_with_mode(f, false, false, write)
+        self.change_if_with_mode(f, false, DefaultChange::Retain, write)
     }
 
     // The same-owner mutation/publication order plus an independent store
@@ -1112,18 +1199,37 @@ impl Palettes {
         &self,
         f: impl FnOnce(&mut Vec<Palette>, &mut usize) -> bool,
         retry: bool,
-        front: bool,
+        selection: DefaultChange,
         write: impl FnOnce(&Path, String) -> io::Result<()>,
     ) -> PaletteSaveStatus {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = self.kept();
         let (list, default) = &mut *kept;
+        let (old_count, old_default) = (list.len(), *default);
         let changed = f(list, default);
-        let pending = self.failure.lock().unwrap_or_else(|e| e.into_inner()).pending;
+        let (pending, mut preference) = {
+            let state = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+            (state.pending, state.preference)
+        };
         if !changed && !(retry && pending) {
             return PaletteSaveStatus::Unchanged;
         }
         *default = (*default).min(list.len().saturating_sub(1));
+        preference = match selection {
+            DefaultChange::InsertFirst => DefaultPreference::Front,
+            DefaultChange::Choose(i) if i < old_count && !(i == 0 && preference == DefaultPreference::Front) => {
+                DefaultPreference::Chosen
+            }
+            // A deleted target no longer has a selection intent. The ordinary fallback applies.
+            DefaultChange::Delete(i) if old_count > 1 && i == old_default && i < old_count => {
+                DefaultPreference::Inferred
+            }
+            _ => preference,
+        };
+        // Moving the selected pending front palette is an ordinary reorder, not a request to put it back at zero.
+        if preference == DefaultPreference::Front && *default != 0 {
+            preference = DefaultPreference::Chosen;
+        }
         let Some(file) = &self.file else {
             return PaletteSaveStatus::Saved;
         };
@@ -1133,12 +1239,17 @@ impl Palettes {
             if self.unread.load(Relaxed) && storage::holds_something(file) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            with_other_runs(file, &held, &ours, front).and_then(|text| write(file, text))
+            let merged = with_other_runs(file, &held, &ours, preference)?;
+            write(file, palette::write_store(&merged.0, merged.1))?;
+            Ok::<_, io::Error>(merged)
         })();
         let mut state = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         match written {
-            Ok(()) => {
-                *held = ours;
+            Ok(merged) => {
+                // Both the live UI and the next three-way merge start from the exact snapshot
+                // whose bytes were just written, including any other owner's changes.
+                *held = merged.clone();
+                *kept = merged;
                 *state = PaletteWriteState::default();
                 PaletteSaveStatus::Saved
             }
@@ -1146,6 +1257,7 @@ impl Palettes {
                 log::error!("saving the palettes: {e}");
                 state.pending = true;
                 state.study_pending |= retry;
+                state.preference = preference;
                 if !state.failing {
                     state.notice = Some(e.to_string());
                     state.failing = true;
@@ -1408,6 +1520,10 @@ mod tests {
         assert!(first.commit_prepared_first(held));
         assert_eq!(first.default_palette(), 0);
         assert!(first.take_failure().is_none());
+        let live_merged = first.list();
+        assert!(live_merged.iter().any(|p| p.name == "Foreign front"));
+        assert_eq!(live_merged.len(), original.len() + 3);
+        assert_eq!(Palettes::open(file.to_string_lossy().into_owned()).list(), live_merged);
         drop(first);
         drop(other);
         let reopen = Palettes::open(file.to_string_lossy().into_owned());
@@ -1976,6 +2092,219 @@ mod tests {
     }
 
     #[test]
+    fn native_palette_pending_front_retry_keeps_live_and_disk_merged_rows() {
+        use crate::storage::simulated::{FullDisk, ONE_AT_A_TIME, fresh};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        fresh();
+        let dir = palette_test_path("pending-front-merge");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let open = || Palettes::open(file.to_string_lossy().into_owned());
+        let local = open();
+        local.choose_default(0);
+        let original = std::fs::read(&file).unwrap();
+        let foreign = open();
+        let disk = FullDisk::at(&dir, 64);
+        assert!(local.add_named_first("Local front".into()));
+        assert!(disk.refused() > 0);
+        assert!(local.take_failure().is_some());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(local.list()[0].name, "Local front");
+        assert_eq!(local.default_palette(), 0);
+        {
+            let state = local.failure.lock().unwrap();
+            assert!(state.pending && state.preference == DefaultPreference::Front);
+        }
+
+        disk.make_room(1 << 20);
+        assert!(foreign.add_named_first("Foreign front".into()));
+        assert!(foreign.take_failure().is_none());
+        assert_eq!(foreign.list()[0].name, "Foreign front");
+        // A genuine ordinary edit is also a retry; the previously admitted front remains first.
+        local.set_swatch(0, 0, Some(0x123456));
+        assert!(local.take_failure().is_none());
+        let live = local.list();
+        assert_eq!(live[0].name, "Local front");
+        assert_eq!(live[0].colors[0], Some(0x123456));
+        assert_eq!(live[1].name, "Foreign front");
+        assert_eq!(live.len(), 4);
+        assert_eq!(local.default_palette(), 0);
+        let reopened = open();
+        assert_eq!(reopened.list(), live);
+        assert_eq!(reopened.default_palette(), local.default_palette());
+        assert_eq!(*local.held.lock().unwrap(), *local.kept());
+
+        // Without dropping local, edit the actual merged row; never a starter at its old index.
+        local.rename(1, "Foreign edited".into());
+        assert_eq!(local.list()[1].name, "Foreign edited");
+        let final_read = open();
+        assert_eq!(final_read.list(), local.list());
+        assert_eq!(final_read.default_palette(), 0);
+        assert_eq!(final_read.list().len(), live.len());
+        // A fresh explicit selection of the same local index still overrides a different choice
+        // made by another owner after our last successful publication.
+        final_read.choose_default(1);
+        assert_eq!(final_read.default_palette(), 1);
+        assert_eq!(local.default_palette(), 0);
+        local.choose_default(0);
+        assert_eq!(local.default_palette(), 0);
+        assert_eq!(open().default_palette(), 0);
+        assert_eq!(open().list(), local.list());
+        drop(final_read);
+        drop(reopened);
+        drop(foreign);
+        drop(local);
+        drop(disk);
+        fresh();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_palette_later_failed_explicit_choice_wins_retry_of_identical_rows() {
+        use crate::storage::simulated::{FullDisk, ONE_AT_A_TIME, fresh};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        fresh();
+        let dir = palette_test_path("pending-explicit-duplicate");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let open = || Palettes::open(file.to_string_lossy().into_owned());
+        let local = open();
+        let duplicate = miniature_swatches("Same", 0x4488CC);
+        assert!(local.import_file(duplicate.clone(), None));
+        local.choose_default(0);
+        let foreign = open();
+        let original = std::fs::read(&file).unwrap();
+
+        let disk = FullDisk::at(&dir, 64);
+        assert!(local.commit_prepared_first(local.prepare_palette_file(duplicate, None).unwrap()));
+        assert!(local.take_failure().is_some());
+        let rows = local.list();
+        let old_copy = rows.len() - 1;
+        assert_eq!(rows[0], rows[old_copy]);
+        assert_eq!(local.default_palette(), 0);
+        // The later explicit choice selects the old equal-looking occurrence, and also fails to write.
+        local.choose_default(old_copy as u32);
+        assert_eq!(local.default_palette(), old_copy as u32);
+        assert!(local.take_failure().is_none(), "one notice during the failed-write run");
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        {
+            let state = local.failure.lock().unwrap();
+            assert!(state.pending && state.preference == DefaultPreference::Chosen);
+        }
+
+        disk.make_room(1 << 20);
+        assert!(foreign.add_named_first("Foreign choice".into()));
+        assert_eq!(foreign.default_palette(), 0);
+        local.restore_examples();
+        assert!(local.take_failure().is_none());
+        let live = local.list();
+        assert_eq!(live[0].name, "Foreign choice");
+        assert_eq!(live[1], live.last().unwrap().clone());
+        assert_eq!(live.len(), rows.len() + 1);
+        assert_eq!(local.default_palette() as usize, live.len() - 1);
+        let reopened = open();
+        assert_eq!(reopened.list(), live);
+        assert_eq!(reopened.default_palette(), local.default_palette());
+        local.rename(local.default_palette(), "Chosen old copy".into());
+        let final_read = open();
+        assert_eq!(final_read.list(), local.list());
+        assert_eq!(final_read.list()[1].name, "Same");
+        assert_eq!(final_read.list().last().unwrap().name, "Chosen old copy");
+        assert_eq!(final_read.default_palette(), local.default_palette());
+        drop(final_read);
+        drop(reopened);
+        drop(foreign);
+        drop(local);
+        drop(disk);
+        fresh();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_palette_pending_front_respects_moving_or_deleting_the_selected_row() {
+        for delete_selected in [false, true] {
+            let dir = palette_test_path("pending-front-edit");
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("palettes.json");
+            let open = || Palettes::open(file.to_string_lossy().into_owned());
+            let local = open();
+            local.choose_default(0);
+            let foreign = open();
+            let original = std::fs::read(&file).unwrap();
+            let blocked = palette_writer_lock(&file).unwrap();
+            assert!(local.add_named_first("Pending front".into()));
+            assert!(local.take_failure().is_some());
+            local.move_palette(0, 2);
+            assert_eq!(local.default_palette(), 2);
+            assert_eq!(local.list()[2].name, "Pending front");
+            assert!(local.failure.lock().unwrap().preference == DefaultPreference::Chosen);
+            if delete_selected {
+                local.delete(2);
+                assert_eq!(local.default_palette(), 0);
+                assert!(local.failure.lock().unwrap().preference == DefaultPreference::Inferred);
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            drop(blocked);
+            assert!(foreign.add_named_first("External".into()));
+            local.restore_examples();
+            let live = local.list();
+            assert_eq!(live[0].name, "External");
+            if delete_selected {
+                assert!(!live.iter().any(|p| p.name == "Pending front"));
+                assert_eq!(local.default_palette(), 0);
+            } else {
+                assert_eq!(live.last().unwrap().name, "Pending front");
+                assert_eq!(local.default_palette() as usize, live.len() - 1);
+            }
+            let reopened = open();
+            assert_eq!(reopened.list(), live);
+            assert_eq!(reopened.default_palette(), local.default_palette());
+            drop(reopened);
+            drop(foreign);
+            drop(local);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn native_palette_opposing_last_row_deletions_refuse_unreadable_empty_merge() {
+        let dir = palette_test_path("conflicting-last-row");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let open = || Palettes::open(file.to_string_lossy().into_owned());
+        let first = open();
+        first.choose_default(0);
+        let original = first.list();
+        assert_eq!(original.len(), 2);
+        let second = open();
+
+        first.delete(0);
+        assert_eq!(first.list(), [original[1].clone()]);
+        let valid_bytes = std::fs::read(&file).unwrap();
+        second.delete(1);
+        assert!(second.take_failure().is_some());
+        assert_eq!(second.list(), [original[0].clone()]);
+        assert_eq!(second.default_palette(), 0);
+        assert_eq!(std::fs::read(&file).unwrap(), valid_bytes);
+        assert_eq!(open().list(), first.list());
+        second.delete(0);
+        assert_eq!(second.list().len(), 1);
+        assert_eq!(std::fs::read(&file).unwrap(), valid_bytes);
+        assert!(second.failure.lock().unwrap().pending);
+
+        // An explicit addition allows the formerly incompatible removals to merge into a valid store.
+        assert!(second.add_named_first("Recovery palette".into()));
+        assert_eq!(second.list().len(), 1);
+        assert_eq!(second.list()[0].name, "Recovery palette");
+        assert_eq!(second.default_palette(), 0);
+        assert_eq!(open().list(), second.list());
+        assert!(!second.failure.lock().unwrap().pending);
+        drop(second);
+        drop(first);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn native_palette_two_independent_writers_pending_retry_and_foreign_merge() {
         use crate::munsell::{Reference, lookup_notation};
         use std::sync::mpsc;
@@ -2019,6 +2348,8 @@ mod tests {
         assert_eq!((retry.persistence, retry.palettes_added), (PaletteSaveStatus::Saved, 0));
         let reopen = Palettes::open(file.to_string_lossy().into_owned());
         let kept = reopen.kept().0.clone();
+        assert_eq!(second.kept().0, kept, "the live owner retains the actual merged rows");
+        assert_eq!(second.default_palette(), reopen.default_palette());
         assert_eq!(kept.len(), 5);
         assert_eq!(kept.iter().filter(|p| p.name == "Independent artist").count(), 1);
         assert_eq!(kept.iter().filter(|p| p.munsell_study.is_some()).count(), 2);
