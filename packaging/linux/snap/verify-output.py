@@ -46,6 +46,15 @@ def packed(data, version, arch):
     app = apps[NAME]
     check(isinstance(app, dict) and app.get("command") == "bin/menrva",
           "wrong packed Snap application command")
+    # snapd applies application-specific values over the global environment.
+    # An explicit empty application value is an override, not a fallback.
+    global_env = info.get("environment", {})
+    local_env = app.get("environment", {})
+    check(isinstance(global_env, dict) and isinstance(local_env, dict),
+          "malformed packed Snap environment")
+    key = "MENRVA_WINDOW_FLAVOUR"
+    check(local_env.get(key, global_env.get(key)) == "snap",
+          "wrong packed Snap window identity")
 
 
 def unique_object(pairs):

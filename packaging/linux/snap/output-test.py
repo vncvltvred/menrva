@@ -132,6 +132,7 @@ def package_metadata(arch):
         "description: |\n  Painting studio with ordinary multiline metadata.\n"
         "apps:\n  menrva:\n    command: bin/menrva\n"
         "    plugs: [desktop, wayland, home]\n"
+        "    environment:\n      MENRVA_WINDOW_FLAVOUR: snap\n"
         "environment:\n  LD_LIBRARY_PATH: $SNAP/usr/lib\n"
     )
 
@@ -251,7 +252,13 @@ with tempfile.TemporaryDirectory(prefix="menrva-snap-output-") as td:
             "duplicate-version": {"metadata": metadata + "version: " + VERSION + "\n"},
             "duplicate-app": {"metadata": metadata.replace("    command: bin/menrva",
                                                             "    command: bin/foreign\n    command: bin/menrva")},
-            "extra-app": {"metadata": metadata.replace("environment:\n", "  foreign: {command: bin/other}\nenvironment:\n")},
+            "extra-app": {"metadata": metadata.replace("\nenvironment:\n", "\n  foreign: {command: bin/other}\nenvironment:\n", 1)},
+            "wrong-window-flavour": {"metadata": metadata.replace("MENRVA_WINDOW_FLAVOUR: snap", "MENRVA_WINDOW_FLAVOUR: modern")},
+            "missing-window-flavour": {"metadata": metadata.replace("    environment:\n      MENRVA_WINDOW_FLAVOUR: snap\n", "")},
+            "empty-window-overrides-global": {"metadata": metadata.replace("MENRVA_WINDOW_FLAVOUR: snap", 'MENRVA_WINDOW_FLAVOUR: ""').replace("\nenvironment:\n", "\nenvironment:\n  MENRVA_WINDOW_FLAVOUR: snap\n", 1)},
+            "wrong-window-overrides-global": {"metadata": metadata.replace("MENRVA_WINDOW_FLAVOUR: snap", "MENRVA_WINDOW_FLAVOUR: modern").replace("\nenvironment:\n", "\nenvironment:\n  MENRVA_WINDOW_FLAVOUR: snap\n", 1)},
+            "malformed-app-environment": {"metadata": metadata.replace("    environment:\n      MENRVA_WINDOW_FLAVOUR: snap", "    environment: false")},
+            "malformed-global-environment": {"metadata": metadata.replace("environment:\n  LD_LIBRARY_PATH: $SNAP/usr/lib", "environment: false")},
             "malformed-yaml": {"metadata": metadata + "bad: [\n"},
             "multiple-documents": {"metadata": metadata + "---\n{}\n"},
             "appeared-during-pack": {"after_pack": installation("9")},
@@ -298,3 +305,17 @@ with tempfile.TemporaryDirectory(prefix="menrva-snap-output-") as td:
             cases += 1
 print(f"Snap output identity: {cases} actual workflow gate cases across both architectures; "
       "only the exact local packed revision can qualify or be purged.")
+
+# An effective window flavour may be inherited from the Snap environment, or an
+# application-specific value may override a different global default.
+for arch in ("x86_64", "aarch64"):
+    metadata = package_metadata(arch)
+    global_only = metadata.replace(
+        "    environment:\n      MENRVA_WINDOW_FLAVOUR: snap\n", ""
+    ).replace("\nenvironment:\n", "\nenvironment:\n  MENRVA_WINDOW_FLAVOUR: snap\n", 1)
+    local_override = metadata.replace(
+        "\nenvironment:\n", "\nenvironment:\n  MENRVA_WINDOW_FLAVOUR: modern\n", 1)
+    for data in (global_only, local_override):
+        subprocess.run(["python3", str(HERE / "verify-output.py"), "packed", VERSION, arch],
+                       input=data, text=True, check=True)
+print("Snap effective window identity: four direct positive inheritance/override controls passed.")
