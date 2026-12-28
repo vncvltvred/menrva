@@ -1900,11 +1900,20 @@ impl StrokeBuilder {
     /// Opt-in bounded shape strain on the same continuous contact journal.
     /// No other brush, cached tip or outside engine gains this geometry.
     pub fn with_continuous_oil_ribbon(
-        mut self,
+        self,
         contact: BrushContact,
         strength: u16,
     ) -> Result<Self, crate::oil_bristle_continuous::Error> {
-        let model = ContinuousBrush::with_ribbon_strength(strength)?;
+        self.with_continuous_oil_contact_controls(contact, strength, 0)
+    }
+    /// Optional paired center cohesion is independent of ribbon ellipse strain.
+    pub fn with_continuous_oil_contact_controls(
+        mut self,
+        contact: BrushContact,
+        ribbon: u16,
+        cohesion: u16,
+    ) -> Result<Self, crate::oil_bristle_continuous::Error> {
+        let model = ContinuousBrush::with_contact_controls(ribbon, cohesion)?;
         self.bristle = Some(Arc::new(NativeBristle {
             model: contact,
             origin_ms: None,

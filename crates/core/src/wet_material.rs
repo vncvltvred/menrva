@@ -105,6 +105,9 @@ pub struct WetSettings {
     /// Optional compliant directional shape strain on continuous native lobes.
     /// Session draft, not an extra pressure, pigment, age or opacity multiplier.
     pub ribbon_strain: u16,
+    /// Optional paired continuous contact center cohesion before the actual envelope.
+    /// No fluid volume, capillary bridge, age or opacity is inferred.
+    pub bundle_cohesion: u16,
     /// Explicit actual native paper height contact, not absorption.
     pub native_paper_contact: bool,
     /// Optional normalized load-dependent contact with the original native paper.
@@ -146,6 +149,7 @@ impl Default for WetSettings {
             bristle: WetBristle::Flat,
             continuous_contact: false,
             ribbon_strain: 0,
+            bundle_cohesion: 0,
             native_paper_contact: false,
             pressure_paper_reach: false,
             relief_contact: 0,
@@ -202,6 +206,8 @@ impl WetSettings {
     }
     fn valid(self) -> bool {
         (self.ribbon_strain == 0 || self.continuous_contact)
+            && (self.bundle_cohesion == 0 || self.continuous_contact)
+            && self.bundle_cohesion <= continuous::MAX_BUNDLE_COHESION
             && (self.pressure_squeeze == 0 || self.continuous_contact)
             && (self.relief_contact == 0 || self.continuous_contact)
             && self.ribbon_strain <= continuous::MAX_RIBBON_STRAIN
@@ -307,6 +313,20 @@ mod catalogue_material_tests {
         for id in 1..=100 {
             assert_eq!(selected.with_oil_study(id, false).unwrap().ribbon_strain, 736);
             assert_eq!(selected.with_oil_study_aged_flow(id).unwrap().ribbon_strain, 736);
+        }
+    }
+    #[test]
+    fn oil_bundle_cohesion_is_explicit_and_catalogue_does_not_infer_it() {
+        let default = WetSettings::default();
+        assert_eq!(default.bundle_cohesion, 0);
+        assert!(!WetSettings { bundle_cohesion: 1, ..default }.valid());
+        let selected = WetSettings { continuous_contact: true, bundle_cohesion: 736, ..default };
+        assert!(selected.valid());
+        assert!(!WetSettings { bundle_cohesion: continuous::MAX_BUNDLE_COHESION + 1, ..selected }.valid());
+        for id in 1..=100 {
+            assert_eq!(selected.with_oil_study(id, false).unwrap().bundle_cohesion, 736);
+            assert_eq!(selected.with_oil_study_aged_flow(id).unwrap().bundle_cohesion, 736);
+            assert_eq!(default.with_oil_study(id, false).unwrap().bundle_cohesion, 0);
         }
     }
     #[test]
@@ -880,7 +900,7 @@ impl State {
         let builder = p.pressed(builder);
         let mut builder = if p.settings.continuous_contact {
             builder
-                .with_continuous_oil_ribbon(model, p.settings.ribbon_strain)
+                .with_continuous_oil_contact_controls(model, p.settings.ribbon_strain, p.settings.bundle_cohesion)
                 .map_err(|e| format!("Virtual bristle shape refused: {e:?}"))?
         } else {
             builder.with_oil_bristle(model)
@@ -1058,7 +1078,7 @@ impl CanvasSession {
             .with_input(p.input.clone())
             .on_view_turned(p.rotation)
             .on_canvas_made_turned(p.turns)
-            .with_continuous_oil_ribbon(model, p.settings.ribbon_strain)
+            .with_continuous_oil_contact_controls(model, p.settings.ribbon_strain, p.settings.bundle_cohesion)
             .ok()?;
         let mut builder = p.pressed(builder);
         let stamps = settled_material_stamps(&mut builder, &p.samples, StrokeBuilder::add_quietly).ok()?;

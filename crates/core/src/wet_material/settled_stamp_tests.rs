@@ -17,7 +17,7 @@ fn builder(settings: WetSettings, diameter: f32, pointer: Pointer, input: InputS
         .on_view_turned(0.13)
         .on_canvas_made_turned(1);
     if settings.continuous_contact {
-        builder.with_continuous_oil_ribbon(model, settings.ribbon_strain).unwrap()
+        builder.with_continuous_oil_contact_controls(model, settings.ribbon_strain, settings.bundle_cohesion).unwrap()
     } else {
         builder.with_oil_bristle(model)
     }
@@ -91,22 +91,23 @@ fn wet_settled_stamp_quiet_exact_every_engine_field_and_footprint() {
         pressure_smoothing: 0.26,
         ..InputSettings::default()
     };
-    let modes = [(false, 0), (true, 0), (true, 736)];
+    let modes = [(false, 0, 0), (true, 0, 0), (true, 736, 0), (true, 0, 768), (true, 736, 768)];
     let mut a = samples();
     a.insert(7, Sample::at(Vec2::new(f32::NAN, 0.), 0.7, 123.));
     // Engine skips a nonfinite input in both sinks; native Pending separately
     // refuses invalid mapped real input. Filtering/streamline may also hold
     // the entire short input until finish, so add() need not emit a stamp.
-    let mut filtered_provisional = [0usize; 3];
-    let mut filtered_final = [0usize; 3];
+    let mut filtered_provisional = [0usize; 5];
+    let mut filtered_final = [0usize; 5];
     let mut cases = 0;
     for bristle in WetBristle::ALL {
-        for (mode, (enabled, strain)) in modes.into_iter().enumerate() {
+        for (mode, (enabled, strain, cohesion)) in modes.into_iter().enumerate() {
             for pointer in [Pointer::Stylus, Pointer::Finger, Pointer::Mouse] {
                 let settings = WetSettings {
                     bristle,
                     continuous_contact: enabled,
                     ribbon_strain: strain,
+                    bundle_cohesion: cohesion,
                     ..WetSettings::default()
                 };
                 let (provisional, settled) = compare_settled_engine_fixture(settings, pointer, input.clone(), &a);
@@ -116,7 +117,7 @@ fn wet_settled_stamp_quiet_exact_every_engine_field_and_footprint() {
             }
         }
     }
-    assert_eq!(cases, 27, "every original layout, mode and pointer combination");
+    assert_eq!(cases, 45, "every original layout, mode and pointer combination");
     assert!(filtered_final.into_iter().all(|n| n > 0), "each mode has real final contact");
 
     // Independent positive controls for avoided work: a longer moving pen
@@ -124,12 +125,13 @@ fn wet_settled_stamp_quiet_exact_every_engine_field_and_footprint() {
     // mode. Keep the same exact final-field, count and footprint comparisons.
     let long: Vec<_> =
         (0..72).map(|i| Sample::at(Vec2::new(20. + i as f32 * 1.6, 46.), 0.85, 100. + i as f64 * 8.)).collect();
-    let mut controls = [0usize; 3];
-    for (mode, (enabled, strain)) in modes.into_iter().enumerate() {
+    let mut controls = [0usize; 5];
+    for (mode, (enabled, strain, cohesion)) in modes.into_iter().enumerate() {
         let settings = WetSettings {
             bristle: WetBristle::Round,
             continuous_contact: enabled,
             ribbon_strain: strain,
+            bundle_cohesion: cohesion,
             ..WetSettings::default()
         };
         let (provisional, settled) =
@@ -138,7 +140,7 @@ fn wet_settled_stamp_quiet_exact_every_engine_field_and_footprint() {
         controls[mode] = provisional;
     }
     eprintln!(
-        "WET QUIET: 27 exact original engine fixtures; filtered provisional {:?}, final {:?}; positive controls {:?}",
+        "WET QUIET: 45 exact engine fixtures; filtered provisional {:?}, final {:?}; positive controls {:?}",
         filtered_provisional, filtered_final, controls
     );
 }
@@ -338,6 +340,121 @@ fn native_wet_settled_stamp_quiet_same_artifact_cached_and_continuous() {
 fn native_wet_settled_stamp_quiet_same_artifact_bound_and_aged() {
     native_fixture(Some(false), true);
     native_fixture(Some(true), true);
+}
+
+fn native_bundle_cohesion_fixture(mode: Option<bool>) {
+    let gpu = gpu().expect("native paired bundle contact requires GPU"); // i18n: literal
+    let s = new_canvas(&gpu, 96, 96);
+    let extent = planes::Extent::new(96, 96).unwrap();
+    let palette = mode.map(|_| crate::oil_render::spectral_fixture_pair()[0].clone());
+    let cure = (mode == Some(true)).then(CureSettings::default);
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 850_000,
+        deposit: 32,
+        mobility: 0,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        ..WetSettings::default()
+    };
+    let active = |r| {
+        if mode.is_some() {
+            s.set_bound_wet_material_settings(r, palette.clone(), cure)
+        } else {
+            s.set_wet_material_settings(Some(r))
+        }
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.8);
+    let brush = s.current_brush();
+    let colour = s.color();
+    let initial = actual(&s);
+    let steps = || s.shared.lock().canvas.as_ref().unwrap().steps_made();
+    let before = steps();
+    assert!(initial.raw.is_none());
+    assert!(!active(WetSettings { continuous_contact: false, bundle_cohesion: 1, ..recipe }));
+    assert!(!active(WetSettings { bundle_cohesion: 1025, ..recipe }));
+    assert_eq!(actual(&s), initial);
+    assert_eq!(steps(), before);
+
+    let points = native_samples(0.);
+    let finish = || {
+        let result = actual(&s);
+        let r = s.wet_material_receipt().unwrap();
+        assert!(r.deposited > 0 && r.returned > 0 && r.continuous_dabs > 0);
+        assert_eq!((r.picked, r.moved, r.fixed), (0, 0, 0));
+        assert_eq!(r.introduced, recipe.stroke_load);
+        let stock = planes::validate_full(extent, result.raw.as_ref().unwrap()).unwrap();
+        for i in 0..t::CHANNELS {
+            assert_eq!(stock.mobile[i] + stock.fixed[i] + u64::from(r.returned_stock[i]), u64::from(r.source[i]));
+        }
+        assert_eq!(r.deposited + u64::from(r.returned), u64::from(r.introduced));
+        assert!((82..96).all(|y| (82..96).all(|x| result.visible[(y * 96 + x) * 4 + 3] == 0)));
+        assert_eq!(s.current_brush(), brush);
+        assert_eq!(s.color(), colour);
+        if let Some(p) = &palette {
+            let info = s.bound_wet_material_info().unwrap();
+            assert_eq!(info.palette.id(), p.id());
+            assert_eq!(info.aged, mode.unwrap());
+        }
+        (result, r, s.wet_cohort_receipt())
+    };
+
+    assert!(active(recipe));
+    draw_native(&s, &points, false, false);
+    let plain = finish();
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s), initial);
+    let chosen = WetSettings { bundle_cohesion: 1024, ..recipe };
+    assert!(active(chosen));
+    draw_native(&s, &points, false, true);
+    let cohesive = finish();
+    assert_ne!(plain.0.raw, cohesive.0.raw);
+    assert_ne!(plain.0.visible, cohesive.0.visible);
+    assert_eq!(plain.1.source, cohesive.1.source);
+    assert_eq!(plain.1.continuous_dabs, cohesive.1.continuous_dabs);
+    let after = steps();
+    let zero = PenSample { pressure: 0., time_ms: 300., ..points[0] };
+    s.stroke_begin(PointerKind::Stylus, vec![zero]);
+    s.stroke_end(Vec::new());
+    assert_eq!(steps(), after);
+    assert_eq!(actual(&s), cohesive.0);
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s), initial);
+
+    // Genuine same native input, deliberately partitioned. A different
+    // recipe cannot replace the actual pen-down owner; predicted input
+    // from the earlier run did not enter settled native material.
+    assert!(active(chosen));
+    s.stroke_begin(PointerKind::Stylus, vec![points[0]]);
+    {
+        let mut st = s.shared.lock();
+        s.shared.take_queued_input(&mut st);
+        assert_eq!(st.wet_pending.as_ref().unwrap().settings, chosen);
+    }
+    assert!(!active(recipe));
+    for p in &points[1..] {
+        s.stroke_add(vec![*p]);
+    }
+    s.stroke_end(Vec::new());
+    assert_eq!(finish(), cohesive);
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s), initial);
+    assert!(s.redo().is_some());
+    assert_eq!(actual(&s), cohesive.0);
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
+fn native_wet_paired_bundle_cohesion_changes_contact_not_stock_authority() {
+    native_bundle_cohesion_fixture(None);
+}
+#[test]
+#[ignore = "requires native GPU and original CIE D65 and 1931 2 degree source files"] // i18n: literal
+fn native_bound_wet_paired_bundle_cohesion_changes_contact_not_stock_authority() {
+    native_bundle_cohesion_fixture(Some(false));
+    native_bundle_cohesion_fixture(Some(true));
 }
 
 // A genuine chronology limit must refuse after accepted earlier dabs

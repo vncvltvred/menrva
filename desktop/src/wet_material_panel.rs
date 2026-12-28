@@ -179,6 +179,9 @@ impl WetMaterialPanel {
             if active.ribbon_strain > 0 {
                 ui.small(format!("{}: {}", tr("Compliant ribbon strain active"), active.ribbon_strain));
             }
+            if active.bundle_cohesion > 0 {
+                ui.small(format!("{}: {}", tr("Paired bristle cohesion (virtual)"), active.bundle_cohesion));
+            }
             if active.native_paper_contact {
                 ui.small(tr("Native paper contact active"));
             }
@@ -278,14 +281,19 @@ impl WetMaterialPanel {
         ui.checkbox(&mut self.draft.continuous_contact, tr("Continuous bristle contact"));
         if !self.draft.continuous_contact {
             self.draft.ribbon_strain = 0;
+            self.draft.bundle_cohesion = 0;
             self.draft.pressure_squeeze = 0;
             self.draft.relief_contact = 0;
         }
         ui.add_enabled_ui(self.draft.continuous_contact, |ui| {
             control(ui, &mut self.draft.ribbon_strain, tr("Compliant ribbon strain"));
+            control(ui, &mut self.draft.bundle_cohesion, tr("Paired bristle cohesion (virtual)"));
         });
         if self.draft.ribbon_strain > 0 {
             ui.small(tr("Bristle contact stretches along real motion, narrows across it, remembers turns and relaxes if motion settles. Zero keeps the original analytic footprint. This virtual geometry is not measured bristle mechanics or extra opacity."));
+        }
+        if self.draft.bundle_cohesion > 0 {
+            ui.small(tr("Draws active paired contact centers closer together, even at rest. This reduces their separation before the existing footprint limit; no extra lobes, opacity or stock are added. The virtual setting does not infer liquid volume, capillary forces or measured clumping from your paint."));
         }
         ui.checkbox(&mut self.draft.native_paper_contact, tr("Use active paper tooth for material contact"));
         let reach_available = self.draft.continuous_contact && self.draft.native_paper_contact;

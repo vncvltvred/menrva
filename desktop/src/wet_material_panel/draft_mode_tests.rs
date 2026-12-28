@@ -13,6 +13,7 @@ fn chosen() -> WetSettings {
         bristle: WetBristle::Fan,
         continuous_contact: true,
         ribbon_strain: 300,
+        bundle_cohesion: 673,
         relief_contact: 456,
         pigment_crowding: 333,
         film_depth_flow: 357,
@@ -133,6 +134,59 @@ fn pointer(at: Pos2, pressed: bool) -> Vec<Event> {
         Event::PointerMoved(at),
         Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
     ]
+}
+
+#[test]
+fn native_continuous_contact_controls_clear_cohesion_without_touching_canvas() {
+    let session = CanvasSession::new(64, 64);
+    let before = session.info();
+    let layers = session.layers();
+    let edits = session.edits();
+    let mut panel = WetMaterialPanel::default();
+    let curing = CuringPanel::default();
+    let ctx = Context::default();
+    crate::look::install_fonts_now(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1400., 2500.));
+    let mut now = 0.;
+    let mut frame = |p: &mut WetMaterialPanel, events: Vec<Event>| {
+        now += 1. / 60.;
+        let mut out = ctx
+            .run_ui(RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+                p.show(ui, &session, &curing, None)
+            });
+        out.textures_delta.clear();
+        out
+    };
+    frame(&mut panel, vec![]);
+    let draft = WetSettings { native_paper_contact: true, pressure_paper_reach: true, ..chosen() };
+    panel.draft = draft;
+    let out = frame(&mut panel, vec![]);
+    assert!(visible(&out, tr("Paired bristle cohesion (virtual)")).is_some());
+    // The actual continuous-contact checkbox owns all dependent geometry.
+    let at = visible(&out, tr("Continuous bristle contact")).unwrap();
+    frame(&mut panel, pointer(at, true));
+    frame(&mut panel, pointer(at, false));
+    let out = frame(&mut panel, vec![]);
+    let cached = WetSettings {
+        continuous_contact: false,
+        ribbon_strain: 0,
+        bundle_cohesion: 0,
+        pressure_squeeze: 0,
+        relief_contact: 0,
+        pressure_paper_reach: false,
+        ..draft
+    };
+    assert_eq!(panel.draft, cached);
+    let at = visible(&out, tr("Continuous bristle contact")).unwrap();
+    frame(&mut panel, pointer(at, true));
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    assert_eq!(panel.draft, WetSettings { continuous_contact: true, ..cached });
+    assert_eq!(session.wet_material_settings(), None);
+    let after = session.info();
+    assert_eq!((after.revision, after.can_undo, after.can_redo), (before.revision, before.can_undo, before.can_redo));
+    assert_eq!(session.layers(), layers);
+    assert_eq!(session.edits(), edits);
 }
 
 #[test]

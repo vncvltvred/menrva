@@ -9,6 +9,8 @@ pub const MAX_PIXELS: usize = MAX_SIDE * MAX_SIDE;
 pub const MAX_DABS: usize = 512;
 /// Artist-controlled Q10 magnitude, not a measured fibre modulus.
 pub const MAX_RIBBON_STRAIN: u16 = 1024;
+/// Artist-controlled Q10 paired-bundle cohesion, not calibrated surface tension.
+pub const MAX_BUNDLE_COHESION: u16 = 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Contact,
@@ -116,6 +118,28 @@ fn ribbon_strain(previous: [f64; 2], velocity: [f64; 2], pressure: f64, dt: f64)
     let gain = -(-dt / 58.).exp_m1();
     [ease(previous[0], target[0], gain), ease(previous[1], target[1], gain)]
 }
+/// Preserve the pair centroid and each pre-envelope ellipse while contracting
+/// only the two active sibling centers. It has no stock or fluid state.
+fn cohere_pair(pair: &mut [Lobe], strength: u16) {
+    let [a, b] = pair else { return };
+    if strength == 0 || a.engagement <= 0. || b.engagement <= 0. {
+        return;
+    }
+    // Keep at least 3/8 of the original separation, an authored virtual limit.
+    let keep = 1. - 0.625 * f64::from(strength) / f64::from(MAX_BUNDLE_COHESION);
+    let middle = mul(add(a.offset, b.offset), 0.5);
+    let half = mul(add(a.offset, mul(b.offset, -1.)), 0.5 * keep);
+    a.offset = add(middle, half);
+    b.offset = add(middle, mul(half, -1.));
+}
+
+fn bound_lobe(lobe: Lobe) -> Lobe {
+    // Existing conservative envelope in the native expanded stamp radius.
+    let outer = norm(lobe.offset) + lobe.radii.into_iter().fold(0., f64::max);
+    let scale = (MASK_RADIUS_SCALE / outer.max(MASK_RADIUS_SCALE)).min(1.);
+    Lobe { offset: mul(lobe.offset, scale), radii: mul(lobe.radii, scale), ..lobe }
+}
+
 impl Footprint {
     pub fn active(&self) -> usize {
         self.lobes.iter().filter(|l| l.engagement > 0.).count()
@@ -233,23 +257,36 @@ pub struct ContinuousBrush {
     last: Option<(Contact, Footprint)>,
     ribbon_strength: u16,
     ribbon_strain: [f64; 2],
+    bundle_cohesion: u16,
 }
 impl Default for ContinuousBrush {
     fn default() -> Self {
-        Self { state: [Elastic::default(); BUNDLES], last: None, ribbon_strength: 0, ribbon_strain: [0.; 2] }
+        Self {
+            state: [Elastic::default(); BUNDLES],
+            last: None,
+            ribbon_strength: 0,
+            ribbon_strain: [0.; 2],
+            bundle_cohesion: 0,
+        }
     }
 }
 impl ContinuousBrush {
     /// The neutral value executes the original geometry exactly. Strength is
     /// frozen at construction and cloned along with the native replay state.
     pub fn with_ribbon_strength(strength: u16) -> Result<Self, Error> {
-        if strength > MAX_RIBBON_STRAIN {
+        Self::with_contact_controls(strength, 0)
+    }
+    /// Separate virtual center cohesion and directional ellipse strain, frozen
+    /// with each native stroke. Neither setting changes actual pressure.
+    pub fn with_contact_controls(ribbon_strength: u16, bundle_cohesion: u16) -> Result<Self, Error> {
+        if ribbon_strength > MAX_RIBBON_STRAIN || bundle_cohesion > MAX_BUNDLE_COHESION {
             return Err(Error::Contact);
         }
-        Ok(Self { ribbon_strength: strength, ..Self::default() })
+        Ok(Self { ribbon_strength, bundle_cohesion, ..Self::default() })
     }
     pub fn reset(&mut self) {
-        *self = Self { ribbon_strength: self.ribbon_strength, ..Self::default() };
+        *self =
+            Self { ribbon_strength: self.ribbon_strength, bundle_cohesion: self.bundle_cohesion, ..Self::default() };
     }
     /// Advance exactly once per admitted base Contact. The existing native coarse spring
     /// already owns causal speed, basic pressure, ferrule, tilt and explicit discontinuity.
@@ -325,11 +362,18 @@ impl ContinuousBrush {
             let radii = [mark.radii[0] * (0.64 + 0.12 * load), mark.radii[1] * (0.90 + 0.20 * load)];
             let angle = mark.angle + side * (0.04 + 0.20 * load) + state.trail[1] * 0.65;
             let (radii, angle) = warp.map_or((radii, angle), |w| w.ellipse(radii, angle));
-            // Conservative envelope within existing expanded stamp radius,
-            // preserving actual ROI and halo; no invisible outside deposit.
-            let outer = norm(offset) + radii.into_iter().fold(0., f64::max);
-            let scale = (MASK_RADIUS_SCALE / outer.max(MASK_RADIUS_SCALE)).min(1.);
-            *lobe = Lobe { offset: mul(offset, scale), radii: mul(radii, scale), angle, engagement };
+            let raw = Lobe { offset, radii, angle, engagement };
+            // The default is the old envelope at the original position, with
+            // no pair pass. The opt-in acts before that same envelope.
+            *lobe = if self.bundle_cohesion == 0 { bound_lobe(raw) } else { raw };
+        }
+        if self.bundle_cohesion > 0 {
+            for pair in lobes.chunks_exact_mut(2) {
+                cohere_pair(pair, self.bundle_cohesion);
+                for lobe in pair {
+                    *lobe = bound_lobe(*lobe);
+                }
+            }
         }
         let peak = lobes.iter().map(|l| l.engagement).fold(0., f64::max);
         let footprint = Footprint { lobes, peak, pressure: pose.pressure };
@@ -621,6 +665,94 @@ mod tests {
         let subnormal = ribbon_strain([0.; 2], [f64::from_bits(1), 0.], 1., 8.);
         assert!(finite2(subnormal));
     }
+    #[test]
+    fn virtual_bundle_cohesion_contracts_only_centers_and_preserves_native_contact() {
+        // Independent exact dyadic coordinate fixture; a maximum keeps 3/8
+        // of the separation. Radii, angle, load and midpoint are unmodified.
+        let original = [
+            Lobe { offset: [-0.5, 0.25], radii: [0.25, 0.375], angle: 0.5, engagement: 0.75 },
+            Lobe { offset: [0.75, -0.5], radii: [0.375, 0.125], angle: -0.5, engagement: 1. },
+        ];
+        let mut half = original;
+        let mut full = original;
+        cohere_pair(&mut half, 512);
+        cohere_pair(&mut full, MAX_BUNDLE_COHESION);
+        assert_eq!(full[0].offset, [-0.109375, 0.015625]);
+        assert_eq!(full[1].offset, [0.359375, -0.265625]);
+        let sum = add(original[0].offset, original[1].offset);
+        for pair in [half, full] {
+            assert_eq!(add(pair[0].offset, pair[1].offset), sum);
+            for (lobe, old) in pair.into_iter().zip(original) {
+                assert_eq!(Lobe { offset: old.offset, ..lobe }, old);
+            }
+        }
+        let separation = |pair: [Lobe; 2]| norm(add(pair[0].offset, mul(pair[1].offset, -1.)));
+        assert!((separation(half) / separation(original) - 0.6875).abs() < 1e-12);
+        assert!((separation(full) / separation(original) - 0.375).abs() < 1e-12);
+        let mut neutral = original;
+        cohere_pair(&mut neutral, 0);
+        assert_eq!(neutral, original);
+        let mut inactive = original;
+        inactive[1].engagement = 0.;
+        let held = inactive;
+        cohere_pair(&mut inactive, MAX_BUNDLE_COHESION);
+        assert_eq!(inactive, held);
+
+        let (mut coarse, mut plain) = make();
+        let mut explicit = ContinuousBrush::with_contact_controls(0, 0).unwrap();
+        let mut cohesive = ContinuousBrush::with_contact_controls(0, MAX_BUNDLE_COHESION).unwrap();
+        let mut combined = ContinuousBrush::with_contact_controls(768, MAX_BUNDLE_COHESION).unwrap();
+        assert!(ContinuousBrush::with_contact_controls(0, MAX_BUNDLE_COHESION + 1).is_err());
+        assert!(ContinuousBrush::with_contact_controls(MAX_RIBBON_STRAIN + 1, 0).is_err());
+        for (x, time, pressure) in [(0., 0., 0.9), (6., 25., 0.9), (9., 50., 0.3), (9., 80., 0.)] {
+            let base = coarse.advance(pose(x, time, pressure)).unwrap();
+            let old = plain.advance(base).unwrap();
+            assert_eq!(explicit.advance(base).unwrap(), old);
+            let contact = cohesive.advance(base).unwrap();
+            let both = combined.advance(base).unwrap();
+            assert_eq!(plain, explicit);
+            assert_eq!(cohesive.state, plain.state);
+            assert_eq!(combined.state, plain.state);
+            for changed in [&contact, &both] {
+                assert_eq!((changed.peak, changed.pressure, changed.active()), (old.peak, old.pressure, old.active()));
+                assert!(changed.lobes.iter().zip(&old.lobes).all(|(a, b)| a.engagement == b.engagement));
+                assert!(
+                    changed
+                        .lobes
+                        .iter()
+                        .all(|l| norm(l.offset) + l.radii.into_iter().fold(0., f64::max) <= MASK_RADIUS_SCALE + 1e-12)
+                );
+                let raster = changed.raster([0.25, 0.75], 24., Rect { origin: [-61, -61], size: [122, 122] }).unwrap();
+                assert!(raster.coverage.iter().all(|&v| (0.0..=1.0).contains(&v)));
+                assert!(raster.work.visits < 122 * 122 * BUNDLES / 4);
+                if pressure == 0. {
+                    assert!(raster.coverage.iter().all(|&v| v == 0.));
+                }
+            }
+            if pressure > 0. {
+                assert_ne!(
+                    contact.raster([0., 0.], 10., roi()).unwrap().coverage,
+                    old.raster([0., 0.], 10., roi()).unwrap().coverage
+                );
+            }
+            if time == 25. {
+                assert_ne!(both, contact, "directional ellipse strain remains independent");
+            }
+            let replay = cohesive.clone();
+            assert_eq!(cohesive.advance(base).unwrap(), contact);
+            assert_eq!(cohesive, replay);
+        }
+        // On a gap, the selected control is still geometry-only; it owns
+        // no mechanical state distinct from the ordinary continuous model.
+        let base = coarse.advance(pose(9., 400., 0.9)).unwrap();
+        let old_gap = plain.advance(base).unwrap();
+        let cohesive_gap = cohesive.advance(base).unwrap();
+        assert_eq!(cohesive.state, plain.state);
+        assert_ne!(cohesive_gap, old_gap);
+        cohesive.reset();
+        assert_eq!(cohesive, ContinuousBrush::with_contact_controls(0, MAX_BUNDLE_COHESION).unwrap());
+    }
+
     #[test]
     fn persistent_journal_forks_and_refuses_overflow() {
         let (mut a, mut b) = make();

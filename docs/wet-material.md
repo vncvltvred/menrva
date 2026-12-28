@@ -126,6 +126,38 @@ region/stock budget. Nonzero shape strain requires continuous contact.
 Old material custody, undo, retained pixels and source palette checks remain
 authoritative.
 
+## Paired bristle cohesion (optional)
+
+The **Paired bristle cohesion (virtual)** control is available only for
+continuous contact. Each existing coarse group has two subordinate elliptical
+contact lobes. With cohesion selected, the two engaged centers approach their
+common midpoint before the same native radius envelope. At strength zero this
+operation is bypassed; at the maximum, 3/8 of the original pair separation
+remains. This bounded artistic interpolation is independent of ribbon ellipse
+strain and causal ferrule trail. It also acts on stationary contact. Neither a
+lifted nor a nonengaged pair gains contact. Before envelope limiting, the
+individual radii, angles, engagement and pair centroid remain unchanged.
+Overlap still uses the existing maximum geometric occupancy, not additive
+opacity. Actual footprint changes may change spatial pickup, deposition and
+flow; the existing finite pigment and binder inventory remains authoritative.
+No extra stock, private planes, stroke journal entries, material time or
+larger footprint budget is introduced. Cached contact and ordinary RGB brushes are
+unchanged, and the chosen strength is frozen for that stroke.
+
+Primary physical inspiration is elastocapillary fibre aggregation:
+[Bico et al. (2004)](https://doi.org/10.1038/432690a) observed elastic
+structures adhering in pairs and then larger bundles; [Duprat et al.
+(2012)](https://doi.org/10.1038/nature10779) showed that actual flexible-fibre
+shapes depend on liquid amount, flexibility and geometry, with different
+morphologies; [Moon and Ha (2024)](https://doi.org/10.1063/5.0233298) studied
+capillary aggregation and viscous drainage in a withdrawn water-wetted,
+paintbrush-like fibre bundle. Their experimental conditions do not supply
+a coefficient for an oil stroke dragged along paper. The virtual interpolation
+does not calculate capillary bridges, drainage, individual bristles, surface
+tension, measured fibre elasticity, or infer wetness from stored stock. More
+physical paint does not necessarily imply more clustering. The original
+session defaults and document format remain unchanged.
+
 ## Durable state
 
 The retained Wet Material store uses a new kind-3 carrier, distinct from
