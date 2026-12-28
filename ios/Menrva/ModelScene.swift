@@ -518,42 +518,54 @@ final class ModelScene {
         lights = session.modelLights()
     }
 
-    func duplicateLight(_ index: Int) {
-        if !session.duplicateModelLight(index: UInt32(index)) {
+    func duplicateLight(_ grab: StudioLightGrab) {
+        guard studioOpen else { return }
+        if session.duplicateStudioLightGrab(grab: grab) == false {
             model.showNotice(tr("A model can have four lights at most."))
         }
         lights = session.modelLights()
     }
 
-    func deleteLight(_ index: Int) {
-        session.deleteModelLight(index: UInt32(index))
+    func deleteLight(_ grab: StudioLightGrab) {
+        guard studioOpen else { return }
+        _ = session.deleteStudioLightGrab(grab: grab)
         lights = session.modelLights()
     }
 
-    /// Light `index` changed to `light` (its colour or intensity).
-    func changeLight(_ index: Int, _ light: ModelLight) {
-        session.setModelLight(index: UInt32(index), light: light)
+    /// Changes the exact selected light; false means the old grip has retired.
+    func changeLight(_ grab: StudioLightGrab, _ light: ModelLight) -> Bool {
+        guard studioOpen else { return false }
+        let changed = session.changeStudioLightGrab(grab: grab, light: light)
         lights = session.modelLights()
+        return changed
     }
 
-    /// The light whose cube is under window point `at` in the studio, if one is.
-    func lightAt(_ at: CGPoint) -> Int? {
+    /// The exact light hit at window point `at`, not a reusable list index.
+    func lightAt(_ at: CGPoint) -> StudioLightGrab? {
+        guard studioOpen else { return nil }
         let p = model.pixels
-        return session.modelLightAt(x: Float(at.x * p), y: Float(at.y * p)).map { Int($0) }
+        return session.studioLightGrabAt(x: Float(at.x * p), y: Float(at.y * p))
     }
 
-    /// Light `index` in the studio: its middle on the window and how far its cube reaches (points).
-    func lightOnScreen(_ index: Int) -> (at: CGPoint, reach: CGFloat)? {
-        guard let s = session.modelLightOnScreen(index: UInt32(index)), s.count >= 3 else { return nil }
-        let p = model.pixels
-        return (CGPoint(x: CGFloat(s[0]) / p, y: CGFloat(s[1]) / p), CGFloat(s[2]) / p)
+    func lightGrabCurrent(_ grab: StudioLightGrab) -> Bool {
+        studioOpen && session.studioLightGrabCurrent(grab: grab)
     }
 
-    /// Drags light `index` by `by` points across the studio.
-    func moveLight(_ index: Int, by: CGSize) {
+    /// The light's settings and window geometry from the same live native snapshot.
+    /// Observe lights so accepted edits refresh the visible controls.
+    func lightSettings(_ grab: StudioLightGrab) -> (light: ModelLight, at: CGPoint, reach: CGFloat)? {
+        guard studioOpen, !lights.isEmpty, let s = session.studioLightGrabSettings(grab: grab) else { return nil }
         let p = model.pixels
-        session.moveModelLight(index: UInt32(index), dx: Float(by.width * p), dy: Float(by.height * p))
+        return (s.light, CGPoint(x: CGFloat(s.x) / p, y: CGFloat(s.y) / p), CGFloat(s.reach) / p)
+    }
+
+    /// Drags the exact grabbed light by `by` points across the studio.
+    func moveLight(_ grab: StudioLightGrab, by: CGSize) -> Bool {
+        guard studioOpen else { return false }
+        let p = model.pixels
+        let moved = session.moveStudioLightGrab(grab: grab, dx: Float(by.width * p), dy: Float(by.height * p))
         lights = session.modelLights()
+        return moved
     }
 
     /// A drag across the studio (points): its camera goes round the model and up or down.

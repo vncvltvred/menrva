@@ -397,6 +397,31 @@ impl CanvasSession {
         true
     }
 
+    /// The mobile holder crosses a binding boundary, but it is still admitted
+    /// against one live Studio visit, model, and authored list under this lock.
+    fn with_studio_light<R>(
+        &self,
+        grab: &StudioLightGrab,
+        action: impl FnOnce(&mut State, &mut DesktopModelLightOwner) -> R,
+    ) -> Option<R> {
+        let mut owner = grab.owner.lock();
+        let mut st = self.shared.lock();
+        if !st.scene.as_ref().is_some_and(|scene| grab.matches(scene, &owner)) {
+            return None;
+        }
+        Some(action(&mut st, &mut owner))
+    }
+
+    fn edit_studio_light(&self, grab: &StudioLightGrab, change: impl FnOnce(&mut State, u32)) -> bool {
+        self.with_studio_light(grab, |st, owner| {
+            change(st, owner.index);
+            let Some(revision) = st.scene.as_ref().and_then(|scene| scene.light_list_revision) else { return false };
+            owner.revision = revision;
+            true
+        })
+        .unwrap_or(false)
+    }
+
     fn set_point_light(&self, st: &mut State, index: u32, light: ModelLight) {
         let Some(slot) = st.scene.as_mut().and_then(|s| s.lights.get_mut(index as usize)) else { return };
         let light = light.sane();
@@ -1075,6 +1100,9 @@ pub(crate) struct Scene {
     light_turn_kept: Option<[f32; 4]>,
     /// The Lighting Studio is showing, seen through its own camera (kept while the model is open).
     studio_open: bool,
+    /// Runtime-only visit receipt. Closing and reopening unchanged lights
+    /// must not revive a mobile touch or a late settings callback.
+    studio_light_visit: Option<Arc<()>>,
     studio: Option<Orbit>,
     /// The texture shows flat only for a tool that works on it, back to the model when it ends.
     flat_for_tool: bool,
@@ -1478,6 +1506,7 @@ impl Scene {
             light_turn: None,
             light_turn_kept: None,
             studio_open: false,
+            studio_light_visit: None,
             studio: None,
             flat_for_tool: false,
             placing: None,
@@ -2711,6 +2740,9 @@ impl CanvasSession {
         let Some(scene) = st.scene.as_mut() else { return };
         if open && !scene.studio_open {
             scene.light_turn_kept = scene.light_turn;
+            scene.studio_light_visit = Some(Arc::new(()));
+        } else if !open {
+            scene.studio_light_visit = None;
         }
         scene.studio_open = open;
         self.shared.frame(&mut st);
@@ -2786,6 +2818,46 @@ impl CanvasSession {
     pub fn model_light_at(&self, x: f32, y: f32) -> Option<u32> {
         let st = self.shared.lock();
         st.scene.as_ref()?.light_at(x, y, st.window_size)
+    }
+
+    /// Press admission for a mobile Studio gesture. Hit test and receipt
+    /// capture share the same native camera/model/list snapshot.
+    pub fn studio_light_grab_at(&self, x: f32, y: f32) -> Option<Arc<StudioLightGrab>> {
+        let st = self.shared.lock();
+        let scene = st.scene.as_ref()?;
+        scene.studio_light_grab(scene.light_at(x, y, st.window_size)?)
+    }
+
+    pub fn studio_light_grab_current(&self, grab: Arc<StudioLightGrab>) -> bool {
+        self.with_studio_light(&grab, |_, _| ()).is_some()
+    }
+
+    /// Both settings and geometry belong to the exact accepted light.
+    pub fn studio_light_grab_settings(&self, grab: Arc<StudioLightGrab>) -> Option<StudioLightSettings> {
+        self.with_studio_light(&grab, |st, owner| {
+            let (light, [x, y, reach]) = st.scene.as_ref()?.light_settings_at(owner.index, st.window_size)?;
+            Some(StudioLightSettings { light, x, y, reach })
+        })
+        .flatten()
+    }
+
+    /// Only the holder's own successful edit advances its list receipt.
+    /// False retires this grip, rather than transferring it to the camera.
+    pub fn move_studio_light_grab(&self, grab: Arc<StudioLightGrab>, dx: f32, dy: f32) -> bool {
+        self.edit_studio_light(&grab, |st, index| self.move_point_light(st, index, dx, dy))
+    }
+
+    pub fn change_studio_light_grab(&self, grab: Arc<StudioLightGrab>, light: ModelLight) -> bool {
+        self.edit_studio_light(&grab, |st, index| self.set_point_light(st, index, light))
+    }
+
+    /// None is stale, Some(false) is the ordinary four-light limit.
+    pub fn duplicate_studio_light_grab(&self, grab: Arc<StudioLightGrab>) -> Option<bool> {
+        self.with_studio_light(&grab, |st, owner| self.duplicate_point_light(st, owner.index))
+    }
+
+    pub fn delete_studio_light_grab(&self, grab: Arc<StudioLightGrab>) -> bool {
+        self.with_studio_light(&grab, |st, owner| self.delete_point_light(st, owner.index)).is_some()
     }
 
     /// Light `index` in the studio: its middle on the window and how far its cube reaches (pixels).
@@ -5434,6 +5506,30 @@ impl DesktopModelLightOwner {
     }
 }
 
+/// A mobile press's opaque receipt, using the same authored-list owner as
+/// desktop. It holds neither the scene nor its GPU resources alive.
+#[derive(uniffi::Object)]
+pub struct StudioLightGrab {
+    owner: parking_lot::Mutex<DesktopModelLightOwner>,
+    visit: Weak<()>,
+}
+
+impl StudioLightGrab {
+    fn matches(&self, scene: &Scene, owner: &DesktopModelLightOwner) -> bool {
+        scene.studio_light_visit.as_ref().is_some_and(|visit| self.visit.as_ptr() == Arc::as_ptr(visit))
+            && owner.matches(scene)
+    }
+}
+
+/// One live light's settings and screen geometry in native window pixels.
+#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
+pub struct StudioLightSettings {
+    pub light: ModelLight,
+    pub x: f32,
+    pub y: f32,
+    pub reach: f32,
+}
+
 /// A light added in the studio shines this strongly.
 const DEFAULT_INTENSITY: f32 = 0.35;
 
@@ -5573,6 +5669,13 @@ impl Scene {
             revision: self.light_list_revision?,
             index,
         })
+    }
+
+    fn studio_light_grab(&self, index: u32) -> Option<Arc<StudioLightGrab>> {
+        Some(Arc::new(StudioLightGrab {
+            owner: parking_lot::Mutex::new(self.light_owner(index)?),
+            visit: Arc::downgrade(self.studio_light_visit.as_ref()?),
+        }))
     }
 
     fn light_settings_at(&self, index: u32, (w, h): (u32, u32)) -> Option<(ModelLight, [f32; 3])> {
@@ -8090,6 +8193,107 @@ mod tests {
         eprintln!(
             "NATIVE DESKTOP LIGHT RECEIPT EXECUTED: own edits, no-op, ABA, exact model, structural actions, counter exhaustion"
         );
+    }
+
+    #[test]
+    fn mobile_studio_light_grab_rejects_reindex_aba_and_closed_or_foreign_visits_without_mutation() {
+        let s =
+            CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Mobile light".into(), 64).unwrap();
+        let lights = [
+            super::ModelLight { x: -3.0, y: 0.8, z: 0.5, hue: 0.1, saturation: 0.4, intensity: 0.5 },
+            super::ModelLight { x: 0.0, y: 0.8, z: 0.5, hue: 0.4, saturation: 0.6, intensity: 0.6 },
+            super::ModelLight { x: 3.0, y: 0.8, z: 0.5, hue: 0.8, saturation: 0.8, intensity: 0.7 },
+        ];
+        s.set_model_lights(lights.to_vec());
+        let grab_at = |index| s.shared.lock().scene.as_ref().unwrap().studio_light_grab(index);
+        assert!(grab_at(1).is_none(), "no visit before opening");
+        s.set_lighting_studio(true);
+        let grab = grab_at(1).unwrap();
+        let competing = grab_at(1).unwrap();
+        let second = super::ModelLight { hue: 0.25, ..lights[1] };
+        assert!(s.change_studio_light_grab(grab.clone(), second));
+        assert!(s.change_studio_light_grab(grab.clone(), second), "same holder remains live on a no-op");
+        assert!(!s.studio_light_grab_current(competing));
+        assert_eq!(s.model_lights(), [lights[0], second, lights[2]]);
+        let current = s.model_lights();
+        let refuse = |session: &CanvasSession, old: &std::sync::Arc<super::StudioLightGrab>| {
+            let before = (session.model_lights(), session.edits());
+            assert!(!session.studio_light_grab_current(old.clone()));
+            assert!(session.studio_light_grab_settings(old.clone()).is_none());
+            assert!(!session.move_studio_light_grab(old.clone(), 10.0, -3.0));
+            assert!(!session.change_studio_light_grab(old.clone(), lights[0]));
+            assert_eq!(session.duplicate_studio_light_grab(old.clone()), None);
+            assert!(!session.delete_studio_light_grab(old.clone()));
+            assert_eq!((session.model_lights(), session.edits()), before);
+        };
+        s.delete_model_light(0);
+        refuse(&s, &grab);
+        s.set_model_lights(current.clone());
+        refuse(&s, &grab);
+        let before_close = grab_at(1).unwrap();
+        s.set_lighting_studio(true);
+        assert!(s.studio_light_grab_current(before_close.clone()), "repeated open keeps this visit");
+        s.set_lighting_studio(false);
+        refuse(&s, &before_close);
+        s.set_lighting_studio(true);
+        assert_eq!(s.model_lights(), current);
+        refuse(&s, &before_close);
+        let fresh = grab_at(1).unwrap();
+        let other =
+            CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Foreign".into(), 64).unwrap();
+        other.set_model_lights(current.clone());
+        other.set_lighting_studio(true);
+        refuse(&other, &fresh);
+
+        assert_eq!(s.duplicate_studio_light_grab(fresh.clone()), Some(true));
+        refuse(&s, &fresh);
+        let full = grab_at(1).unwrap();
+        assert_eq!(s.duplicate_studio_light_grab(full.clone()), Some(false));
+        assert!(s.studio_light_grab_current(full.clone()), "ordinary cap does not change the list");
+        assert!(s.delete_studio_light_grab(full.clone()));
+        refuse(&s, &full);
+        eprintln!(
+            "NATIVE MOBILE STUDIO GRAB EXECUTED: exact visit, owner edits, ABA, foreign model, structural actions"
+        );
+    }
+
+    #[test]
+    fn mobile_studio_light_grab_uses_the_hit_and_current_geometry_through_continued_moves() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Mobile hit".into(), 64).unwrap();
+        s.set_model_lights(vec![
+            super::ModelLight { x: 0.0, y: 0.7, z: 0.2, hue: 0.1, saturation: 0.8, intensity: 0.35 },
+            super::ModelLight { x: -1.8, y: 1.2, z: -0.5, hue: 0.5, saturation: 0.7, intensity: 0.2 },
+        ]);
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MOBILE STUDIO HIT GPU");
+        }
+        frame(&s, 200);
+        s.set_lighting_studio(true);
+        frame(&s, 200);
+        let index = 0;
+        let at = s.model_light_on_screen(index).unwrap();
+        // Use the actual visible hit, including the existing nearest-cube policy.
+        let hit = s.model_light_at(at[0], at[1]).unwrap();
+        let grab = s.studio_light_grab_at(at[0], at[1]).unwrap();
+        let original = s.model_lights();
+        assert_eq!(s.studio_light_grab_settings(grab.clone()).unwrap().light, original[hit as usize]);
+        assert!(s.move_studio_light_grab(grab.clone(), 8.0, -3.0));
+        assert!(s.move_studio_light_grab(grab.clone(), 7.0, 3.0));
+        let settings = s.studio_light_grab_settings(grab.clone()).unwrap();
+        let screen = s.model_light_on_screen(hit).unwrap();
+        assert_eq!([settings.x, settings.y, settings.reach].as_slice(), screen.as_slice());
+        assert_eq!(settings.light, s.model_lights()[hit as usize]);
+        assert_ne!(settings.light, original[hit as usize]);
+        for (i, light) in original.iter().enumerate() {
+            if i != hit as usize {
+                assert_eq!(s.model_lights()[i], *light);
+            }
+        }
+        assert!(s.studio_light_grab_current(grab.clone()));
+        assert!(s.add_model_light());
+        assert!(!s.studio_light_grab_current(grab.clone()));
+        assert!(s.studio_light_grab_settings(grab).is_none());
+        eprintln!("NATIVE MOBILE STUDIO HIT EXECUTED: same snapshot, continued exact light, structural retirement");
     }
 
     #[test]

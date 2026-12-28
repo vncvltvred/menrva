@@ -39,6 +39,8 @@ import hex.vncvltvred.menrva.core.ColourPlace
 import hex.vncvltvred.menrva.core.colourModelKey
 import hex.vncvltvred.menrva.core.colourModelOfKey
 import hex.vncvltvred.menrva.core.ModelFile
+import hex.vncvltvred.menrva.core.StudioLightGrab
+import hex.vncvltvred.menrva.core.StudioLightSettings
 import hex.vncvltvred.menrva.core.SourceKind
 import hex.vncvltvred.menrva.core.ChromaticKind
 import hex.vncvltvred.menrva.core.PerspectiveKind
@@ -3496,35 +3498,49 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         modelLights = s.modelLights()
     }
 
-    fun duplicateLight(index: Int) {
+    fun duplicateLight(grab: StudioLightGrab) {
         val s = session ?: return
-        if (!s.duplicateModelLight(index.toUInt())) message = tr("A model can have four lights at most.")
+        if (!lightingStudioOpen) return
+        if (s.duplicateStudioLightGrab(grab) == false) message = tr("A model can have four lights at most.")
         modelLights = s.modelLights()
     }
 
-    fun deleteLight(index: Int) {
+    fun deleteLight(grab: StudioLightGrab) {
         val s = session ?: return
-        s.deleteModelLight(index.toUInt())
+        if (!lightingStudioOpen) return
+        s.deleteStudioLightGrab(grab)
         modelLights = s.modelLights()
     }
 
-    /** Light [index] changed to [light] (its colour or intensity). */
-    fun changeLight(index: Int, light: hex.vncvltvred.menrva.core.ModelLight) {
-        val s = session ?: return
-        s.setModelLight(index.toUInt(), light)
+    /** Changes the exact selected light; false means the old grip has retired. */
+    fun changeLight(grab: StudioLightGrab, light: hex.vncvltvred.menrva.core.ModelLight): Boolean {
+        val s = session ?: return false
+        if (!lightingStudioOpen) return false
+        val changed = s.changeStudioLightGrab(grab, light)
         modelLights = s.modelLights()
+        return changed
     }
 
-    /** The light whose cube is under window point ([x], [y]) in the studio, if one is. */
-    fun lightAt(x: Float, y: Float): Int? = session?.modelLightAt(x, y)?.toInt()
+    /** The exact light hit in the current studio, not a reusable list index. */
+    fun lightAt(x: Float, y: Float): StudioLightGrab? =
+        if (lightingStudioOpen) session?.studioLightGrabAt(x, y) else null
 
-    /** Light [index] in the studio: its middle on the window and how far its cube reaches (pixels). */
-    fun lightOnScreen(index: Int): List<Float>? = session?.modelLightOnScreen(index.toUInt())
+    fun lightGrabCurrent(grab: StudioLightGrab): Boolean =
+        lightingStudioOpen && session?.studioLightGrabCurrent(grab) == true
 
-    fun moveLight(index: Int, dx: Float, dy: Float) {
-        val s = session ?: return
-        s.moveModelLight(index.toUInt(), dx, dy)
+    /**
+     * Settings and their screen geometry from the same live native light.
+     * Observe modelLights so accepted edits refresh the visible controls.
+     */
+    fun lightSettings(grab: StudioLightGrab): StudioLightSettings? =
+        if (lightingStudioOpen && modelLights.isNotEmpty()) session?.studioLightGrabSettings(grab) else null
+
+    fun moveLight(grab: StudioLightGrab, dx: Float, dy: Float): Boolean {
+        val s = session ?: return false
+        if (!lightingStudioOpen) return false
+        val moved = s.moveStudioLightGrab(grab, dx, dy)
         modelLights = s.modelLights()
+        return moved
     }
 
     /** A drag across the studio: its camera goes round the model and up or down. */

@@ -117,6 +117,28 @@ struct LightingStudioDrag {
     }
 }
 
+/// A settings presentation keeps the exact press object, not a newer
+/// grab at the same former row. A retired callback cannot close a new menu.
+struct LightingStudioLightMenu<Grab: AnyObject> {
+    private(set) var current: Grab?
+
+    mutating func show(_ grab: Grab, isCurrent: (Grab) -> Bool) {
+        if isCurrent(grab) { current = grab }
+    }
+
+    func owns(_ grab: Grab) -> Bool {
+        current === grab
+    }
+
+    mutating func dismiss(_ grab: Grab?) {
+        if current === grab { current = nil }
+    }
+
+    mutating func dismiss() {
+        current = nil
+    }
+}
+
 /// The Lighting Studio over a model: its bar (Cancel, Add Light, Environment and Done), the model
 /// on its floor among its lights, seen through the studio's camera, which a finger takes round the
 /// model and two fingers nearer; a light's cube is dragged across the view, and tapped, its
@@ -127,12 +149,11 @@ struct LightingStudio: View {
     let screen: CGSize
 
     @State private var environmentOpen = false
-    /// The light whose settings are showing.
-    @State private var lightOpen: Int?
+    @State private var lightMenu = LightingStudioLightMenu<StudioLightGrab>()
     // the touch on the view: the light it grabbed, how far it has gone, and whether it only closes
     // what was open
     @State private var touching = false
-    @State private var grabbed: Int?
+    @State private var grabbed: StudioLightGrab?
     @State private var dragPath = LightingStudioDrag(slop: touchSlop)
     @State private var closing = false
     @State private var pinch: CGFloat?
@@ -147,7 +168,8 @@ struct LightingStudio: View {
         }
         guard !closing, let moved = dragPath.advance(translation) else { return }
         if let grabbed {
-            scene.moveLight(grabbed, by: moved)
+            // A retired grabbed light must never become camera movement.
+            if !scene.moveLight(grabbed, by: moved) { dragPath.suppress() }
         } else {
             scene.studioTurn(by: moved)
         }
@@ -170,9 +192,10 @@ struct LightingStudio: View {
                             touching = true
                             dragPath = LightingStudioDrag(slop: touchSlop, suppressed: pinch != nil || magnifying)
                             // a touch with a popover open only closes it
-                            closing = environmentOpen || lightOpen != nil
+                            let closingLight = lightMenu.current.map(scene.lightGrabCurrent) ?? false
+                            closing = environmentOpen || closingLight
                             environmentOpen = false
-                            lightOpen = nil
+                            lightMenu.dismiss()
                             grabbed = closing ? nil : scene.lightAt(drag.startLocation)
                         }
                         moveDrag(drag.translation)
@@ -182,7 +205,7 @@ struct LightingStudio: View {
                         // The last delta can arrive on the ended gesture itself.
                         moveDrag(drag.translation)
                         if !closing, let grabbed, dragPath.tap {
-                            lightOpen = grabbed
+                            lightMenu.show(grabbed, isCurrent: scene.lightGrabCurrent)
                         }
                         clearDrag()
                     }
@@ -240,7 +263,7 @@ struct LightingStudio: View {
                     pill(tr("Cancel"), width: 73, lit: false) { scene.closeStudio(keep: false) }
                     pill(tr("Add Light"), width: 92, lit: false) {
                         environmentOpen = false
-                        lightOpen = nil
+                        lightMenu.dismiss()
                         scene.addLight()
                     }
                     pill(tr("Environment"), width: 113, lit: environmentOpen) { environmentOpen.toggle() }
@@ -272,20 +295,35 @@ struct LightingStudio: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .offset(x: screen.width - 350 - 12, y: barHeight)
             }
-            if let index = lightOpen, scene.lights.indices.contains(index), let at = scene.lightOnScreen(index) {
-                lightSettings(index, at: at.at, reach: at.reach)
+            if let grab = lightMenu.current {
+                if let settings = scene.lightSettings(grab) {
+                    lightSettings(grab, light: settings.light, at: settings.at, reach: settings.reach)
+                } else {
+                    Color.clear.frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .onAppear { lightMenu.dismiss(grab) }
+                        .id(ObjectIdentifier(grab))
+                }
             }
         }
         .frame(width: screen.width, height: screen.height, alignment: .topLeading)
     }
 
     /// Light Settings, pointing at the light from above it (below it when there's no room).
-    @ViewBuilder private func lightSettings(_ index: Int, at: CGPoint, reach: CGFloat) -> some View {
+    @ViewBuilder private func lightSettings(_ grab: StudioLightGrab, light: ModelLight, at: CGPoint, reach: CGFloat) -> some View {
         if let placement = LightingSettingsPlacement(screen: screen, at: at, reach: reach) {
-            LightSettings(scene: scene, index: index, light: scene.lights[index], width: placement.frame.width) { lightOpen = nil }
-                .modifier(SettingsPopover(placement: placement))
-                .id(index)
-                .offset(x: placement.frame.minX, y: placement.frame.minY)
+            LightSettings(
+                light: light, width: placement.frame.width,
+                onChange: { changed in
+                    if lightMenu.owns(grab), !scene.changeLight(grab, changed) { lightMenu.dismiss(grab) }
+                },
+                onDelete: { if lightMenu.owns(grab) { scene.deleteLight(grab) } },
+                onDuplicate: { if lightMenu.owns(grab) { scene.duplicateLight(grab) } },
+                onDone: { lightMenu.dismiss(grab) }
+            )
+            .modifier(SettingsPopover(placement: placement))
+            .id(ObjectIdentifier(grab))
+            .offset(x: placement.frame.minX, y: placement.frame.minY)
         }
     }
 }
@@ -317,10 +355,11 @@ private struct SettingsPopover: ViewModifier {
 
 /// A light's hue, how much of that colour it has, how strong it is; Delete and Duplicate.
 private struct LightSettings: View {
-    let scene: ModelScene
-    let index: Int
     let light: ModelLight
     let width: CGFloat
+    let onChange: (ModelLight) -> Void
+    let onDelete: () -> Void
+    let onDuplicate: () -> Void
     let onDone: () -> Void
 
     private func with(hue: Float? = nil, saturation: Float? = nil, intensity: Float? = nil) -> ModelLight {
@@ -367,24 +406,24 @@ private struct LightSettings: View {
                         label: tr("Hue"), value: light.saturation <= 0 ? tr("None") : "\(degrees)°", share: light.hue,
                         track: LinearGradient(colors: lightHueStops.map { Color(argb: $0) }, startPoint: .leading, endPoint: .trailing),
                         knob: color(hue)
-                    ) { scene.changeLight(index, with(hue: $0)) }
+                    ) { onChange(with(hue: $0)) }
                     LightSlider(
                         label: tr("Saturation"), value: level(light.saturation), share: light.saturation,
                         track: LinearGradient(colors: [color(grey), color(hue)], startPoint: .leading, endPoint: .trailing),
                         knob: color(mix(grey, hue, light.saturation))
-                    ) { scene.changeLight(index, with(saturation: $0)) }
+                    ) { onChange(with(saturation: $0)) }
                     LightSlider(
                         label: tr("Intensity"), value: level(light.intensity), share: light.intensity,
                         track: LinearGradient(colors: [.black, .white], startPoint: .leading, endPoint: .trailing),
                         knob: color([light.intensity, light.intensity, light.intensity])
-                    ) { scene.changeLight(index, with(intensity: $0)) }
+                    ) { onChange(with(intensity: $0)) }
                 }
                 .padding(.vertical, 5)
                 .background(RoundedRectangle(cornerRadius: 14, style: .circular).fill(settingsGroup))
                 VStack(spacing: 0) {
-                    row(tr("Delete"), id: "lighting.settings.delete") { scene.deleteLight(index) }
+                    row(tr("Delete"), id: "lighting.settings.delete", action: onDelete)
                     rowLine.frame(height: 1)
-                    row(tr("Duplicate"), id: "lighting.settings.duplicate") { scene.duplicateLight(index) }
+                    row(tr("Duplicate"), id: "lighting.settings.duplicate", action: onDuplicate)
                 }
                 .background(RoundedRectangle(cornerRadius: 14, style: .circular).fill(settingsGroup))
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .circular))

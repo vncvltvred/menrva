@@ -29,8 +29,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -52,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.canvas.CanvasViewModel
 import hex.vncvltvred.menrva.core.ModelLight
+import hex.vncvltvred.menrva.core.StudioLightGrab
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -171,6 +175,23 @@ internal suspend fun AwaitPointerEventScope.trackLightingStudioDrag(
     return lifted && drag.tap
 }
 
+/** A settings presentation keeps the exact press object, not whichever
+ * newer grab happens to be displayed at its former index. */
+internal class LightingStudioLightMenu<Grab : Any> {
+    var current by mutableStateOf<Grab?>(null, referentialEqualityPolicy())
+        private set
+
+    fun show(grab: Grab, isCurrent: (Grab) -> Boolean) {
+        if (isCurrent(grab)) current = grab
+    }
+
+    fun owns(grab: Grab): Boolean = current === grab
+
+    fun dismiss(grab: Grab? = current) {
+        if (current === grab) current = null
+    }
+}
+
 /**
  * The Lighting Studio over a model: its bar (Cancel, Add Light, Environment and Done), the model
  * on its floor among its lights, seen through the studio's camera, which a finger takes round
@@ -182,11 +203,10 @@ internal suspend fun AwaitPointerEventScope.trackLightingStudioDrag(
 fun LightingStudio(vm: CanvasViewModel) {
     if (!vm.lightingStudioOpen) return
     var environmentOpen by remember { mutableStateOf(false) }
-    // the light whose settings are showing
-    var lightOpen by remember { mutableStateOf<Int?>(null) }
+    val lightMenu = remember(vm) { LightingStudioLightMenu<StudioLightGrab>() }
     BackHandler {
         when {
-            lightOpen != null -> lightOpen = null
+            lightMenu.current != null -> lightMenu.dismiss()
             environmentOpen -> environmentOpen = false
             else -> vm.closeLightingStudio(keep = false)
         }
@@ -199,9 +219,11 @@ fun LightingStudio(vm: CanvasViewModel) {
                 awaitEachGesture {
                     val down = awaitFirstDown()
                     down.consume()
-                    if (environmentOpen || lightOpen != null) {
+                    val openLight = lightMenu.current
+                    val closingLight = openLight?.let(vm::lightGrabCurrent) == true
+                    lightMenu.dismiss(openLight)
+                    if (environmentOpen || closingLight) {
                         environmentOpen = false
-                        lightOpen = null
                         do {
                             val ev = awaitPointerEvent()
                             ev.changes.forEach { it.consume() }
@@ -209,14 +231,19 @@ fun LightingStudio(vm: CanvasViewModel) {
                         return@awaitEachGesture
                     }
                     val grabbed = vm.lightAt(down.position.x, down.position.y)
+                    var grabRetired = false
                     val tapped = trackLightingStudioDrag(
                         down, slop,
                         moved = { d ->
-                            if (grabbed != null) vm.moveLight(grabbed, d.x, d.y) else vm.studioTurn(d.x, d.y)
+                            if (grabbed != null) {
+                                if (!grabRetired) grabRetired = !vm.moveLight(grabbed, d.x, d.y)
+                            } else {
+                                vm.studioTurn(d.x, d.y)
+                            }
                         },
                         zoom = vm::studioZoom,
                     )
-                    if (grabbed != null && tapped) lightOpen = grabbed
+                    if (grabbed != null && tapped && !grabRetired) lightMenu.show(grabbed, vm::lightGrabCurrent)
                 }
             },
         )
@@ -227,7 +254,7 @@ fun LightingStudio(vm: CanvasViewModel) {
                     PillButton(tr("Cancel"), 73.dp, lit = false) { vm.closeLightingStudio(keep = false) }
                     PillButton(tr("Add Light"), 92.dp, lit = false) {
                         environmentOpen = false
-                        lightOpen = null
+                        lightMenu.dismiss()
                         vm.addLight()
                     }
                     PillButton(tr("Environment"), 113.dp, lit = environmentOpen) { environmentOpen = !environmentOpen }
@@ -241,21 +268,26 @@ fun LightingStudio(vm: CanvasViewModel) {
         if (environmentOpen) {
             EnvironmentPopover(vm, Modifier.align(Alignment.TopEnd).padding(top = 85.dp, end = 12.dp).heightIn(max = maxHeight - 97.dp))
         }
-        lightOpen?.let { index ->
-            val light = vm.modelLights.getOrNull(index)
-            val at = vm.lightOnScreen(index)
-            if (light == null || at == null || at.size < 3) {
-                lightOpen = null
+        lightMenu.current?.let { grab ->
+            val settings = vm.lightSettings(grab)
+            if (settings == null) {
+                LaunchedEffect(grab) { lightMenu.dismiss(grab) }
             } else {
                 val density = androidx.compose.ui.platform.LocalDensity.current
-                val (x, y, reach) = with(density) { Triple(at[0].toDp(), at[1].toDp(), at[2].toDp()) }
-                LightSettings(
-                    light, x, y, reach, maxWidth, maxHeight,
-                    onChange = { vm.changeLight(index, it) },
-                    onDelete = { vm.deleteLight(index) },
-                    onDuplicate = { vm.duplicateLight(index) },
-                    onDone = { lightOpen = null },
-                )
+                val (x, y, reach) = with(density) { Triple(settings.x.toDp(), settings.y.toDp(), settings.reach.toDp()) }
+                // A held LightSlider's rememberUpdatedState may follow its
+                // own edits, never a newly selected light's callbacks.
+                key(grab) {
+                    LightSettings(
+                        settings.light, x, y, reach, maxWidth, maxHeight,
+                        onChange = {
+                            if (lightMenu.owns(grab) && !vm.changeLight(grab, it)) lightMenu.dismiss(grab)
+                        },
+                        onDelete = { if (lightMenu.owns(grab)) vm.deleteLight(grab) },
+                        onDuplicate = { if (lightMenu.owns(grab)) vm.duplicateLight(grab) },
+                        onDone = { lightMenu.dismiss(grab) },
+                    )
+                }
             }
         }
     }
