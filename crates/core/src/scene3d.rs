@@ -898,6 +898,11 @@ pub(crate) struct Scene {
     seen: Option<SeenFrame>,
     /// What of the model is hidden, locked and picked.
     look: MeshLook,
+    #[cfg(test)]
+    former_mesh_flag_vectors: bool,
+    /// Predicate visits, flags copied into temporary vectors, and nonempty vector owners.
+    #[cfg(test)]
+    mesh_flag_work: (usize, usize, usize),
     /// The hide, lock and pick changes, each an undo step in the canvas it was made on.
     look_steps: Vec<LookStep>,
     /// Each part's roughness and metalness documents, once made; the place of the channel painted
@@ -1014,6 +1019,23 @@ struct MeshLook {
     /// The meshes picked, in the texture set painted on: strokes reach only them. None picked:
     /// the whole set.
     active: Vec<usize>,
+}
+
+impl MeshLook {
+    fn mesh_hidden(&self, index: usize, part: Option<usize>) -> bool {
+        let set = part.and_then(|p| self.sets_hidden.get(p)).copied();
+        self.hidden.get(index).copied().unwrap_or(false) || set.unwrap_or(false)
+    }
+
+    fn mesh_locked(&self, index: usize, part: Option<usize>) -> bool {
+        let set = part.and_then(|p| self.sets_locked.get(p)).copied();
+        self.locked.get(index).copied().unwrap_or(false) || set.unwrap_or(false)
+    }
+
+    fn mesh_painted(&self, index: usize, part: Option<usize>) -> bool {
+        let meant = self.active.is_empty() || self.active.contains(&index);
+        meant && !self.mesh_hidden(index, part) && !self.mesh_locked(index, part)
+    }
 }
 
 /// A change to [`MeshLook`] kept in `part`'s `channel` canvas as `step`, with the look before and
@@ -1239,6 +1261,10 @@ impl Scene {
             reference_orbit: None,
             seen: None,
             look: MeshLook::default(),
+            #[cfg(test)]
+            former_mesh_flag_vectors: false,
+            #[cfg(test)]
+            mesh_flag_work: (0, 0, 0),
             look_steps: Vec::new(),
             channels: Vec::new(),
             channel: 0,
@@ -1316,14 +1342,12 @@ impl Scene {
 
     /// Whether submesh `index` is hidden, itself or with its texture set.
     fn mesh_hidden(&self, index: usize) -> bool {
-        let set = self.set_of(index).and_then(|p| self.look.sets_hidden.get(p)).copied();
-        self.look.hidden.get(index).copied().unwrap_or(false) || set.unwrap_or(false)
+        self.look.mesh_hidden(index, self.set_of(index))
     }
 
     /// Whether submesh `index` is locked, itself or with its texture set.
     fn mesh_locked(&self, index: usize) -> bool {
-        let set = self.set_of(index).and_then(|p| self.look.sets_locked.get(p)).copied();
-        self.look.locked.get(index).copied().unwrap_or(false) || set.unwrap_or(false)
+        self.look.mesh_locked(index, self.set_of(index))
     }
 
     /// The meshes a stroke is meant for: those picked, else the texture set's.
@@ -1336,8 +1360,7 @@ impl Scene {
 
     /// Whether submesh `index` takes strokes now.
     fn mesh_painted(&self, index: usize) -> bool {
-        let meant = self.look.active.is_empty() || self.look.active.contains(&index);
-        meant && !self.mesh_hidden(index) && !self.mesh_locked(index)
+        self.look.mesh_painted(index, self.set_of(index))
     }
 
     /// Draws `layer` of the current part as the camera sees it (a window `size`) onto the screen's
@@ -1370,11 +1393,29 @@ impl Scene {
 
     /// Gives the view the meshes that show.
     fn tell_view_what_shows(&mut self) {
-        let hidden: Vec<bool> = (0..self.mesh.submeshes.len()).map(|i| self.mesh_hidden(i)).collect();
-        if let Some(view) = self.view.as_mut() {
-            for (i, hide) in hidden.into_iter().enumerate() {
-                view.set_hidden(i, hide);
+        #[cfg(test)]
+        if self.former_mesh_flag_vectors {
+            let hidden: Vec<bool> = (0..self.mesh.submeshes.len()).map(|i| self.mesh_hidden(i)).collect();
+            self.mesh_flag_work.0 += hidden.len();
+            self.mesh_flag_work.1 += hidden.len();
+            self.mesh_flag_work.2 += usize::from(hidden.capacity() > 0);
+            if let Some(view) = self.view.as_mut() {
+                for (i, hide) in hidden.into_iter().enumerate() {
+                    view.set_hidden(i, hide);
+                }
             }
+            return;
+        }
+        // The look and immutable submesh runs are independent of the
+        // retained GPU view. Publish the same ordered flags without a
+        // temporary vector (and do no predicate work before a view exists).
+        let Some(view) = self.view.as_mut() else { return };
+        for (i, mesh) in self.mesh.submeshes.iter().enumerate() {
+            view.set_hidden(i, self.look.mesh_hidden(i, Some(mesh.part)));
+        }
+        #[cfg(test)]
+        {
+            self.mesh_flag_work.0 += self.mesh.submeshes.len();
         }
     }
 
@@ -1428,11 +1469,26 @@ impl Scene {
 
     /// Gives the view the meshes strokes reach.
     fn tell_view_what_takes_paint(&mut self) {
-        let painted: Vec<bool> = (0..self.mesh.submeshes.len()).map(|i| self.mesh_painted(i)).collect();
-        if let Some(view) = self.view.as_mut() {
-            for (i, takes) in painted.into_iter().enumerate() {
-                view.set_painted(i, takes);
+        #[cfg(test)]
+        if self.former_mesh_flag_vectors {
+            let painted: Vec<bool> = (0..self.mesh.submeshes.len()).map(|i| self.mesh_painted(i)).collect();
+            self.mesh_flag_work.0 += painted.len();
+            self.mesh_flag_work.1 += painted.len();
+            self.mesh_flag_work.2 += usize::from(painted.capacity() > 0);
+            if let Some(view) = self.view.as_mut() {
+                for (i, takes) in painted.into_iter().enumerate() {
+                    view.set_painted(i, takes);
+                }
             }
+            return;
+        }
+        let Some(view) = self.view.as_mut() else { return };
+        for (i, mesh) in self.mesh.submeshes.iter().enumerate() {
+            view.set_painted(i, self.look.mesh_painted(i, Some(mesh.part)));
+        }
+        #[cfg(test)]
+        {
+            self.mesh_flag_work.0 += self.mesh.submeshes.len();
         }
     }
 
@@ -5565,6 +5621,162 @@ mod tests {
         s.set_texture_set_hidden(0, true);
         assert_eq!(s.why_blocked(), Some(crate::Blocked::MeshHidden));
         assert_eq!(s.submesh_at(60.0, 100.0), None);
+    }
+
+    #[test]
+    fn streamed_model_look_predicates_match_former_flags_including_short_and_invalid_owners() {
+        let flags = |n: usize, bits: usize| (0..n).map(|i| bits & (1 << i) != 0).collect::<Vec<_>>();
+        let mut cases = 0usize;
+        for bits in 0..1024 {
+            for mesh_len in 0..=3 {
+                for set_len in 0..=2 {
+                    let mut look = super::MeshLook {
+                        hidden: flags(mesh_len, bits),
+                        locked: flags(mesh_len, bits >> 3),
+                        sets_hidden: flags(set_len, bits >> 6),
+                        sets_locked: flags(set_len, bits >> 8),
+                        active: Vec::new(),
+                    };
+                    for active in [vec![], vec![0], vec![2, 2], vec![0, 1], vec![usize::MAX]] {
+                        look.active = active;
+                        for (index, part) in [(0, Some(0)), (1, Some(1)), (2, Some(3)), (3, None)] {
+                            // Exact former Scene expressions, including the
+                            // defaults for absent flags/index/out-of-set parts.
+                            let hidden = look.hidden.get(index).copied().unwrap_or(false)
+                                || part.and_then(|p| look.sets_hidden.get(p)).copied().unwrap_or(false);
+                            let locked = look.locked.get(index).copied().unwrap_or(false)
+                                || part.and_then(|p| look.sets_locked.get(p)).copied().unwrap_or(false);
+                            let painted =
+                                (look.active.is_empty() || look.active.contains(&index)) && !hidden && !locked;
+                            assert_eq!(look.mesh_hidden(index, part), hidden);
+                            assert_eq!(look.mesh_locked(index, part), locked);
+                            assert_eq!(look.mesh_painted(index, part), painted);
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 245_760);
+    }
+
+    #[test]
+    fn actual_model_look_streams_without_flag_vectors_and_keeps_exact_visibility_and_paint_projection() {
+        let s = CanvasSession::open_model(TWO_MESHES.into(), "two.obj".into(), Vec::new(), "Look".into(), 64).unwrap();
+        assert!(s.set_model_texture(0, 0, [182u8, 114, 70, 255].repeat(64 * 64)));
+        // Before a view exists, neither publication has any GPU destination.
+        {
+            let mut st = s.shared.lock();
+            let scene = st.scene.as_mut().unwrap();
+            assert!(scene.view.is_none());
+            scene.former_mesh_flag_vectors = true;
+            scene.tell_view_what_shows();
+            scene.tell_view_what_takes_paint();
+            assert_eq!(scene.mesh_flag_work, (4, 4, 2));
+            scene.former_mesh_flag_vectors = false;
+            scene.mesh_flag_work = (0, 0, 0);
+            scene.tell_view_what_shows();
+            scene.tell_view_what_takes_paint();
+            assert_eq!(scene.mesh_flag_work, (0, 0, 0));
+        }
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE STREAMED MESH LOOK GPU");
+        }
+        frame(&s, 200);
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        {
+            let mut st = s.shared.lock();
+            st.scene.as_mut().unwrap().view.as_mut().unwrap().set_grid(None);
+        }
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let c = st.canvas.as_ref().unwrap();
+            (
+                scene.look.clone(),
+                scene.current,
+                scene.channel,
+                scene.orbit(),
+                st.doc.clone(),
+                st.color,
+                c.id(),
+                (c.steps_made(), c.undo_step(), c.redo_step()),
+                st.revision,
+            )
+        };
+        let screen_coverage = vec![255; 200 * 200];
+        let read = |former| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            scene.former_mesh_flag_vectors = former;
+            scene.mesh_flag_work = (0, 0, 0);
+            // These are the actual publication methods used by the normal
+            // scene frame and the projection path. The only test switch is
+            // the former temporary vector or current streaming owner.
+            scene.tell_view_what_shows();
+            scene.tell_view_what_takes_paint();
+            let view = scene.view.as_mut().unwrap();
+            let visible = view.picture(gpu, 200, 200, [0.0; 4]).unwrap();
+            let projected = view.project_coverage(gpu, 0, &screen_coverage, 200, 200).unwrap();
+            assert_eq!(scene.mesh_flag_work, if former { (4, 4, 2) } else { (4, 0, 0) });
+            assert_eq!(gpu.errors(), 0);
+            (visible, projected)
+        };
+        let compare = || {
+            let before = owner();
+            let former = read(true);
+            let streamed = read(false);
+            assert_eq!(former, streamed, "real full viewport RGBA and projected texture mask");
+            assert_eq!(owner(), before, "publication does not alter the model, layer or history");
+            streamed
+        };
+        // Ignore two-texel growth at the shared UV border; positive interior
+        // checks establish that each actual painted half is independently owned.
+        let interiors = |coverage: &[u8]| {
+            assert_eq!(coverage.len(), 64 * 64);
+            (
+                coverage.iter().enumerate().filter(|(i, p)| i % 64 < 28 && **p > 0).count() > 0,
+                coverage.iter().enumerate().filter(|(i, p)| i % 64 >= 36 && **p > 0).count() > 0,
+            )
+        };
+        let both = compare();
+        assert_eq!(interiors(&both.1), (true, true));
+        s.set_submesh_hidden(1, true);
+        let hidden = compare();
+        assert_ne!(hidden.0, both.0);
+        assert_eq!(interiors(&hidden.1), (true, false));
+        s.set_submesh_hidden(1, false);
+        s.set_submesh_locked(0, true);
+        let locked = compare();
+        assert_eq!(locked.0, both.0);
+        assert_eq!(interiors(&locked.1), (false, true));
+        s.set_submesh_locked(0, false);
+        s.pick_submesh(1);
+        let picked = compare();
+        assert_eq!(picked.0, both.0);
+        assert_eq!(interiors(&picked.1), (false, true));
+        s.set_texture_set_locked(0, true);
+        let set_locked = compare();
+        assert_eq!(set_locked.0, both.0);
+        assert!(set_locked.1.iter().all(|&p| p == 0));
+        s.set_texture_set_hidden(0, true);
+        let all_hidden = compare();
+        assert!(all_hidden.0.iter().all(|&p| p == 0));
+        assert!(all_hidden.1.iter().all(|&p| p == 0));
+        assert!(s.undo().is_some());
+        let restored = compare();
+        assert_eq!(restored.0, both.0);
+        assert_eq!(restored.1, set_locked.1);
+        s.set_texture_set_locked(0, false);
+        assert!(s.pick_more_submeshes(0));
+        let both_picked = compare();
+        assert_eq!(both_picked.0, both.0);
+        assert_eq!(both_picked.1, both.1);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint, "read-only projection did not paint or flatten");
+        eprintln!("NATIVE STREAMED MESH LOOK EXECUTED: exact 8 visibility/projection states, no temporary flags");
     }
 
     #[test]
