@@ -87,6 +87,62 @@ struct GalleryEarlierCopyListing {
     }
 }
 
+/// A delete request belongs to one visible listing and one Gallery host.
+struct GalleryDeletionTicket: Equatable {
+    let id = UUID()
+    let listing: UUID
+    let host: UUID
+}
+
+struct GalleryDeletionOwner {
+    private(set) var pending: GalleryDeletionTicket?
+    private(set) var presented: GalleryDeletionTicket?
+
+    mutating func begin(listing: UUID, host: UUID) -> GalleryDeletionTicket? {
+        guard pending == nil, presented == nil else { return nil }
+        let ticket = GalleryDeletionTicket(listing: listing, host: host)
+        pending = ticket
+        return ticket
+    }
+
+    mutating func accept(_ ticket: GalleryDeletionTicket, listing: UUID, reviewed: Bool) -> Bool {
+        guard pending == ticket else { return false }
+        pending = nil
+        guard reviewed, ticket.listing == listing else { return false }
+        presented = ticket
+        return true
+    }
+
+    mutating func cancel(_ ticket: GalleryDeletionTicket) -> Bool {
+        guard presented == ticket else { return false }
+        presented = nil
+        return true
+    }
+
+    mutating func consume(_ ticket: GalleryDeletionTicket, listing: UUID) -> Bool {
+        cancel(ticket) && ticket.listing == listing
+    }
+
+    mutating func retire(host: UUID? = nil) -> Bool {
+        guard let current = pending ?? presented, host == nil || current.host == host else { return false }
+        pending = nil
+        presented = nil
+        return true
+    }
+}
+
+struct GalleryDeletionQuestion {
+    let ticket: GalleryDeletionTicket
+    let title: String
+    let message: String
+    let selected: Bool
+    let reviews: [GalleryMobilePick]
+}
+
+enum GalleryDeletionOutcome: Equatable {
+    case changed, incomplete, deleted
+}
+
 struct GalleryOpeningQuestion {
     let id = UUID()
     let artwork: GalleryArtwork
@@ -146,6 +202,7 @@ final class GalleryModel {
     var earlierCopyListing: UUID { earlierCopyListingOwner.id }
 
     private func publishGalleryEntries(_ shown: [GalleryEntry]) {
+        retireDeletionReview(report: true)
         entries = shown
         earlierCopyListingOwner.published()
     }
@@ -170,6 +227,9 @@ final class GalleryModel {
     /// An artwork is being read to open, off the main thread.
     private(set) var loadingArtwork = false
     private(set) var earlierCopyBusy = false
+    private var deletionOwner = GalleryDeletionOwner()
+    private(set) var deletionQuestion: GalleryDeletionQuestion?
+    var deletionReviewing: Bool { deletionOwner.pending != nil }
 
     /// Where each thumbnail is on the screen, for what rises from it.
     @ObservationIgnored var thumbAt: [String: CGRect] = [:]
@@ -349,13 +409,97 @@ final class GalleryModel {
         changing { _ = Gallery.store.stackPicked(dirs: dirs) }
     }
 
-    /// The entries in `dirs` deleted, a stack with every artwork in it; any that couldn't be stay,
-    /// told of once.
-    func delete(dirs: [String]) {
-        changing { [weak self] in
-            guard let said = Gallery.store.deleteAll(dirs: dirs) else { return }
-            DispatchQueue.main.async { self?.message = said }
+    /// Capture only the rows of the actual displayed list, including each
+    /// stack's complete physical membership, before asking for confirmation.
+    func reviewDeletion(_ dirs: Set<String>, listing: UUID, host: UUID, selected: Bool = false, namedArtwork: Bool = false) {
+        guard listing == earlierCopyListing, !dirs.isEmpty, !loadingArtwork,
+              !OpenCanvas.shared.opening, OpenCanvas.shared.model == nil, !earlierCopyBusy
+        else { return }
+        let shown = entries.filter { dirs.contains($0.dir) }
+        guard shown.count == dirs.count else {
+            message = tr("The selected artworks changed. Select them again.")
+            return
         }
+        guard let ticket = deletionOwner.begin(listing: listing, host: host) else { return }
+        let pick = galleryPick(entries: shown, picked: shown.map(\.dir), inStack: openStack != nil)
+        let title: String
+        if namedArtwork, shown.count == 1, case let .artwork(artwork) = shown[0] {
+            title = tr("Delete “{0}”?", artwork.displayName)
+        } else {
+            title = pick.deleteTitle
+        }
+        work.async { [weak self] in
+            let reviews = onBigStack { Self.reviewDeletionRows(shown, store: Gallery.store) }
+            DispatchQueue.main.async {
+                guard let self, self.deletionOwner.pending == ticket else { return }
+                let current = !self.loadingArtwork && !OpenCanvas.shared.opening && OpenCanvas.shared.model == nil
+                if self.deletionOwner.accept(ticket, listing: self.earlierCopyListing, reviewed: current && reviews != nil),
+                   let reviews {
+                    self.deletionQuestion = GalleryDeletionQuestion(
+                        ticket: ticket, title: title, message: pick.deleteMessage, selected: selected, reviews: reviews
+                    )
+                } else {
+                    self.message = tr("Some items changed or couldn't be checked. Select them again before deleting.")
+                }
+            }
+        }
+    }
+
+    static func reviewDeletionRows(_ shown: [GalleryEntry], store: ArtworkStore) -> [GalleryMobilePick]? {
+        guard !shown.isEmpty else { return nil }
+        var reviews: [GalleryMobilePick] = []
+        for entry in shown {
+            guard let review = store.captureMobileGalleryPick(entry: entry) else { return nil }
+            reviews.append(review)
+        }
+        return reviews
+    }
+
+    /// Preflight every row before any mutation. Then the native deletion
+    /// rechecks its own saved identities/membership before moving that row
+    /// out of the Gallery. This is not an atomic multi-row deletion.
+    static func deleteReviewedRows(_ reviews: [GalleryMobilePick], store: ArtworkStore) -> GalleryDeletionOutcome {
+        guard !reviews.isEmpty, reviews.allSatisfy({ store.mobileGalleryPickCurrent(pick: $0) }) else { return .changed }
+        var all = true
+        for review in reviews {
+            if !store.deleteMobileGalleryPick(pick: review) { all = false }
+        }
+        return all ? .deleted : .incomplete
+    }
+
+    func cancelDeletion(_ question: GalleryDeletionQuestion) {
+        if deletionOwner.cancel(question.ticket) { deletionQuestion = nil }
+    }
+
+    func retireDeletionReview(host: UUID? = nil, report: Bool = false) {
+        guard deletionOwner.retire(host: host) else { return }
+        deletionQuestion = nil
+        if report { message = tr("The selected artworks changed. Select them again.") }
+    }
+
+    /// An exact, one-use modal choice. Its native receipts are retained by
+    /// the accepted worker; no path-only re-admission occurs at confirmation.
+    @discardableResult
+    func confirmDeletion(_ question: GalleryDeletionQuestion) -> Bool {
+        guard let accepted = deletionQuestion, accepted.ticket == question.ticket else { return false }
+        deletionQuestion = nil
+        guard deletionOwner.consume(accepted.ticket, listing: earlierCopyListing), !loadingArtwork,
+              !OpenCanvas.shared.opening, OpenCanvas.shared.model == nil
+        else {
+            message = tr("The selected artworks changed. Select them again.")
+            return false
+        }
+        changing { [weak self] in
+            let outcome = onBigStack { Self.deleteReviewedRows(accepted.reviews, store: Gallery.store) }
+            DispatchQueue.main.async {
+                switch outcome {
+                case .changed: self?.message = tr("Some items changed or couldn't be checked. Select them again before deleting.")
+                case .incomplete: self?.message = tr("Couldn't be deleted")
+                case .deleted: break
+                }
+            }
+        }
+        return true
     }
 
     /// Each of the entries in `dirs` duplicated right after itself, a stack with a copy of each of
@@ -370,10 +514,6 @@ final class GalleryModel {
             openStack = (dir, trimmed.isEmpty ? tr("Stack") : trimmed)
         }
         changing { Gallery.store.renameStack(dir: dir, name: name) }
-    }
-
-    func delete(_ a: GalleryArtwork) {
-        delete(dirs: [a.dir])
     }
 
     func duplicate(_ a: GalleryArtwork) {

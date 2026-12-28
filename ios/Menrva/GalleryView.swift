@@ -151,11 +151,8 @@ struct GalleryView: View {
     /// Artworks waiting for their PDF's quality (several go into one, named as the share says).
     @State private var pdfFor: GalleryShare?
     @State private var renaming: Renaming?
-    @State private var deleting: GalleryArtwork?
+    @State private var deletionHost = UUID()
     @State private var earlierCopy: GalleryEarlierCopyQuestion?
-    /// What Select's Delete is asking about, and a stack swiped to.
-    @State private var deletingSelected: GalleryPick?
-    @State private var deletingStack: GalleryPick?
     @State private var importAsked = false
     @State private var photoAsked = false
     @State private var photo: PhotosPickerItem?
@@ -204,6 +201,7 @@ struct GalleryView: View {
 
     /// Selecting, a tap picks the artwork or stack in `dir`, or lets it go.
     private func toggle(_ dir: String) {
+        model.retireDeletionReview(host: deletionHost)
         if selected.contains(dir) {
             selected.remove(dir)
         } else {
@@ -213,6 +211,7 @@ struct GalleryView: View {
 
     /// Select ends: its marks fade out and the title row changes back (0.15 s, as measured).
     private func endSelecting() {
+        model.retireDeletionReview(host: deletionHost)
         withAnimation(Motion.selectMode) {
             selecting = false
             selected = []
@@ -247,14 +246,14 @@ struct GalleryView: View {
     /// is it zooming into an artwork or out of one.
     private var pocketGalleryBlocked: Bool {
         MenrvaEdition.isPocket && (newCanvasOpen || model.customOpen || sharing != nil || pdfFor != nil ||
-            renaming != nil || deleting != nil || deletingSelected != nil || deletingStack != nil ||
+            renaming != nil || model.deletionReviewing || model.deletionQuestion != nil ||
             earlierCopy != nil || model.earlierCopyBusy || model.endedOpening != nil || previewing != nil ||
             opening != nil || about || recovery != nil || model.importShown != nil || model.exportShown != nil || loadingArtwork)
     }
 
     private func quiet() -> Bool {
-        guard !pocketGalleryBlocked, GalleryZoomer.shared.zoom == nil, !selecting, !newCanvasOpen, !model.customOpen, sharing == nil, renaming == nil, deleting == nil,
-              deletingStack == nil, model.endedOpening == nil, pdfFor == nil, previewing == nil, opening == nil, !about
+        guard !pocketGalleryBlocked, GalleryZoomer.shared.zoom == nil, !selecting, !newCanvasOpen, !model.customOpen, sharing == nil, renaming == nil,
+              !model.deletionReviewing, model.deletionQuestion == nil, model.endedOpening == nil, pdfFor == nil, previewing == nil, opening == nil, !about
         else { return false }
         return true
     }
@@ -322,7 +321,10 @@ struct GalleryView: View {
                 PocketGalleryCellActions(unit: u,
                     onShare: { sharing = GalleryShare(artworks: [a], from: nil) },
                     onDuplicate: { swiped = nil; model.duplicate(a) },
-                    onDelete: { swiped = nil; deleting = a },
+                    onDelete: {
+                        swiped = nil
+                        model.reviewDeletion([a.dir], listing: earlierListing, host: deletionHost, namedArtwork: true)
+                    },
                     onEarlier: {
                         swiped = nil
                         model.checkEarlierCopy(a, listing: earlierListing) { question in earlierCopy = question }
@@ -340,7 +342,7 @@ struct GalleryView: View {
                     },
                     onDelete: {
                         swiped = nil
-                        deleting = a
+                        model.reviewDeletion([a.dir], listing: earlierListing, host: deletionHost, namedArtwork: true)
                     }
                 )
                 // centred on the thumbnail's frame
@@ -376,6 +378,7 @@ struct GalleryView: View {
     }
 
     private func stackCell(dir: String, name: String, artworks: [GalleryArtwork], cell: CellSize, columns: Int) -> some View {
+        let listing = model.earlierCopyListing
         let open = swiped == dir
         return StackCell(
             name: name, artworks: artworks, cell: cell, version: model.version,
@@ -392,7 +395,10 @@ struct GalleryView: View {
                 PocketGalleryCellActions(unit: u,
                     onShare: { sharing = GalleryShare(artworks: artworks, from: nil, group: name) },
                     onDuplicate: { swiped = nil; model.duplicate(dirs: [dir]) },
-                    onDelete: { swiped = nil; deletingStack = model.pick([dir]) }
+                    onDelete: {
+                        swiped = nil
+                        model.reviewDeletion([dir], listing: listing, host: deletionHost)
+                    }
                 )
                 .padding(.top, cell.top + max((cell.thumb - 91 * u) / 2, 0))
             } else if open {
@@ -406,7 +412,7 @@ struct GalleryView: View {
                     },
                     onDelete: {
                         swiped = nil
-                        deletingStack = model.pick([dir])
+                        model.reviewDeletion([dir], listing: listing, host: deletionHost)
                     }
                 )
                 .padding(.top, 39 + cell.thumb / 2 - swipePillHeight / 2)
@@ -501,7 +507,8 @@ struct GalleryView: View {
         case .stack: pick?.canStack == true
         case .preview, .share:
             MenrvaEdition.isPocket ? pick?.artworks.isEmpty == false : pick?.dirs.isEmpty == false
-        case .duplicate, .delete: pick?.dirs.isEmpty == false
+        case .duplicate: pick?.dirs.isEmpty == false
+        case .delete: pick?.dirs.isEmpty == false && !model.deletionReviewing && model.deletionQuestion == nil
         default: true
         }
     }
@@ -529,7 +536,8 @@ struct GalleryView: View {
             model.duplicate(dirs: picked().dirs)
             if MenrvaEdition.isPocket { selected = [] } else { endSelecting() }
         case .delete:
-            deletingSelected = picked()
+            let pick = picked()
+            model.reviewDeletion(Set(pick.dirs), listing: model.earlierCopyListing, host: deletionHost, selected: true)
         case .more:
             moreOpen.toggle()
         }
@@ -696,42 +704,16 @@ struct GalleryView: View {
                 }
             }
         )
+        // Single swiped artwork, swiped stack, and Select all use the same
+        // already-reviewed native question, scoped to this Gallery host.
+        let deletion = model.deletionQuestion.flatMap { $0.ticket.host == deletionHost ? $0 : nil }
         galleryAlert(
-            content: deleting.map {
-                AlertContent(title: tr("Delete “{0}”?", $0.displayName), message: tr("This can't be undone."), action: tr("Delete"), icon: PcIcons.trash)
+            content: deletion.map {
+                AlertContent(title: $0.title, message: $0.message, action: tr("Delete"), icon: PcIcons.trash)
             },
-            onCancel: { deleting = nil },
+            onCancel: { if let deletion { model.cancelDeletion(deletion) } },
             onAction: {
-                if let deleting {
-                    model.delete(deleting)
-                }
-                deleting = nil
-            }
-        )
-        // what Select picked (a stack with its artworks), or a stack swiped to: the core's words
-        galleryAlert(
-            content: deletingSelected.map {
-                AlertContent(title: $0.deleteTitle, message: $0.deleteMessage, action: tr("Delete"), icon: PcIcons.trash)
-            },
-            onCancel: { deletingSelected = nil },
-            onAction: {
-                if let pick = deletingSelected {
-                    model.delete(dirs: pick.dirs)
-                }
-                deletingSelected = nil
-                endSelecting()
-            }
-        )
-        galleryAlert(
-            content: deletingStack.map {
-                AlertContent(title: $0.deleteTitle, message: $0.deleteMessage, action: tr("Delete"), icon: PcIcons.trash)
-            },
-            onCancel: { deletingStack = nil },
-            onAction: {
-                if let pick = deletingStack {
-                    model.delete(dirs: pick.dirs)
-                }
-                deletingStack = nil
+                if let deletion, model.confirmDeletion(deletion), deletion.selected { endSelecting() }
             }
         )
         // an artwork whose opening closed the app last time: opened again only when asked to (it can
@@ -791,6 +773,7 @@ struct GalleryView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { showForCapture() }
                 #endif
             }
+            .onDisappear { model.retireDeletionReview(host: deletionHost) }
             // an artwork just left is saved while the gallery shows: its new thumbnail read then
             .onReceive(NotificationCenter.default.publisher(for: Gallery.keptNotification)) { note in
                 model.artworkSaved()
