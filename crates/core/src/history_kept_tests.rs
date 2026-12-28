@@ -1564,6 +1564,124 @@ fn actual_bound_spectral_native_pen_distinguishes_equal_representative_bands_and
     );
 }
 
+/// Actual material stock, not a mock header: refuse an editable cold
+/// open if its saved bytes cannot be read. A read-only preview cannot
+/// prune it. After retry, a title-only save with no canvas yet created
+/// retains every byte, and normal native clear/undo still works.
+fn cold_material_store_read_refusal_and_retry(bound: bool) {
+    use crate::{PenSample, PointerKind, project::recovery_read_hook::with_error, wet_material::WetSettings};
+    use std::{fs, io::ErrorKind};
+    let gpu = gpu().expect("actual native GPU for cold material custody"); // i18n: literal — native fixture
+    let dir = folder(if bound { "cold-bound-store-refused" } else { "cold-wet-store-refused" });
+    let s = new_canvas(&gpu, 64, 64);
+    let layer = menrva_engine::document::LayerId(current(&s));
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.8);
+    let settings = WetSettings { drag: 0, leveling: 0, pickup: 0, ..WetSettings::default() };
+    if bound {
+        let [palette, _] = crate::oil_render::spectral_fixture_pair();
+        assert!(s.set_bound_wet_material_settings(settings, Some(palette), None));
+    } else {
+        assert!(s.set_wet_material_settings(Some(settings)));
+    }
+    let sample = |i: u32| PenSample {
+        x: 20. + i as f32 * 2.,
+        y: 30.,
+        pressure: 0.85,
+        tilt: 0.4,
+        orientation: 0.6,
+        roll: 0.,
+        time_ms: 100. + f64::from(i) * 5.,
+    };
+    s.stroke_begin(PointerKind::Stylus, vec![sample(0)]);
+    s.stroke_add((1..10).map(sample).collect());
+    s.stroke_end(vec![sample(10)]);
+    assert!(s.wet_material_receipt().unwrap().deposited > 0);
+    let actual = |session: &CanvasSession| {
+        let mut guard = session.shared.lock();
+        let st = &mut *guard;
+        let (canvas, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        canvas.render(g, &mut st.doc, None);
+        let visible = canvas.read_layer(g, layer).unwrap();
+        let store = canvas.store(layer).map(|store| {
+            (
+                store.kind,
+                store.planes.iter().map(|p| canvas.read_layer(g, *p).unwrap()).collect::<Vec<_>>(),
+                store.material.clone(),
+            )
+        });
+        (visible, store)
+    };
+    let expected = actual(&s);
+    let wanted_kind = if bound { menrva_gpu::STORE_OIL_BOUND } else { menrva_gpu::STORE_OIL_MATERIAL };
+    assert_eq!(expected.1.as_ref().unwrap().0, wanted_kind);
+    assert_eq!(expected.1.as_ref().unwrap().2.is_some(), bound);
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    let store = crate::layer_store::store_path(&dir, layer);
+    let pixels = crate::project::layer_path(&dir, layer);
+    let marker = dir.join("artwork.json");
+    let exact = fs::read(&store).unwrap();
+    let original_pixels = fs::read(&pixels).unwrap();
+    let original_document = fs::read(&marker).unwrap();
+    let persisted = crate::layer_store::decode(&exact, (64, 64)).unwrap();
+    assert_eq!(&persisted.planes, &expected.1.as_ref().unwrap().1);
+    assert_eq!(&persisted.material, &expected.1.as_ref().unwrap().2);
+    drop(s);
+
+    for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+        // NotFound *after* metadata admission is uncertain as well, not
+        // evidence there was no layer store when the artwork was opened.
+        let refused = with_error(&store, 0, kind, || CanvasSession::open(text(&dir)));
+        assert!(refused.is_err());
+        let read_only = with_error(&store, 0, kind, || CanvasSession::open_to_read(text(&dir))).unwrap();
+        assert!(read_only.save(text(&dir)).is_err());
+        drop(read_only);
+        assert_eq!(fs::read(&store).unwrap(), exact);
+        assert_eq!(fs::read(&pixels).unwrap(), original_pixels);
+        assert_eq!(fs::read(&marker).unwrap(), original_document);
+    }
+
+    // Retry the original user task only after admission succeeds. No
+    // native canvas/GPU store is restored yet during this title-only save.
+    let cold = CanvasSession::open(text(&dir)).unwrap();
+    assert!(cold.shared.lock().canvas.is_none());
+    assert!(cold.set_name("Title after store read retry".to_owned())); // i18n: literal — native fixture title
+    cold.save(text(&dir)).unwrap();
+    assert_eq!(fs::read(&store).unwrap(), exact);
+    assert_eq!(fs::read(&pixels).unwrap(), original_pixels);
+    drop(cold);
+    let recovered = opened(&dir, &gpu);
+    assert_eq!(actual(&recovered), expected);
+    let recovered_document: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(recovered_document["name"], "Title after store read retry"); // i18n: literal — native fixture title
+
+    // Intentional deletion/undo still operates on the real retained stock.
+    recovered.clear_layer();
+    assert!(actual(&recovered).1.is_none());
+    recovered.save(text(&dir)).unwrap();
+    assert!(!store.exists());
+    assert!(recovered.undo().is_some());
+    assert_eq!(actual(&recovered), expected);
+    recovered.save(text(&dir)).unwrap();
+    let restored = crate::layer_store::decode(&fs::read(&store).unwrap(), (64, 64)).unwrap();
+    assert_eq!(&restored.planes, &expected.1.as_ref().unwrap().1);
+    assert_eq!(&restored.material, &expected.1.as_ref().unwrap().2);
+    drop(recovered);
+    assert_eq!(gpu.errors(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn actual_cold_wet_material_store_read_refusal_preserves_bytes_and_exact_retry() {
+    cold_material_store_read_refusal_and_retry(false);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and exact original CIE D65 / 1931 fixture files"] // i18n: literal — native gate
+fn actual_cold_bound_material_store_read_refusal_preserves_bytes_and_exact_retry() {
+    cold_material_store_read_refusal_and_retry(true);
+}
+
 #[test]
 fn actual_continuous_wet_material_pen_changes_native_raw_and_reopens() {
     use crate::{PenSample, PointerKind, oil_transport_planes as planes, wet_material::WetSettings};

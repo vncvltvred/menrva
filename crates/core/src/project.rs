@@ -2835,8 +2835,17 @@ impl CanvasSession {
         let mut stores = Vec::new();
         let mut thumbnails = std::collections::HashMap::new();
         for layer in doc.layers() {
-            if let Ok(bytes) = fs::read(crate::layer_store::store_path(&dir, layer.id)) {
-                stores.push((layer.id, bytes));
+            let store_path = crate::layer_store::store_path(&dir, layer.id);
+            match read_saved_layer_store(&store_path) {
+                Ok(Some(bytes)) => stores.push((layer.id, bytes)),
+                Ok(None) => {}
+                // An unavailable store may contain the exact wet-material
+                // stocks or metadata. It cannot be admitted as an editable
+                // layer with no store, because a later save would remove it.
+                Err(e) if with_history => return Err(file_error(crate::message!("reading a layer's store"), e)),
+                // The read-only owner may still show the existing visible PNG.
+                // Its existing save guard cannot publish or prune material.
+                Err(e) => log::warn!("layer {:?}'s saved store is unavailable: {e}", layer.id),
             }
             // its thumbnail, read only if the Layers panel asks before the canvas is made
             let thumbnail = layer_thumbnail_path(&dir, layer.id);
@@ -4554,6 +4563,22 @@ fn outside_path(dir: &Path, id: LayerId, hash: u64) -> PathBuf {
 
 pub(crate) fn layer_path(dir: &Path, id: LayerId) -> PathBuf {
     dir.join("layers").join(format!("{}.png", id.0))
+}
+
+/// Actual absence of a store is normal. If its named file was observed,
+/// a refused read (including disappearance during the read) must not be
+/// reported as an absent material owner. Read exact regular-file bytes
+/// with the existing bounded reader; retain the prior encoded length
+/// rather than imposing a different store-format size limit here.
+fn read_saved_layer_store(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let before = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    #[cfg(test)]
+    recovery_read_hook::reading(path)?;
+    native_backup::read_exact_file(path, before.len()).map(Some).map_err(std::io::Error::other)
 }
 
 /// Where a plugin's layer's data is kept, beside its pixels.
