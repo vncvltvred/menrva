@@ -22,6 +22,7 @@ mod estimate;
 mod hue_paths;
 mod lab;
 mod measurement;
+pub(crate) use measurement::{NumericRefusal, numeric_field_with_limit_width};
 mod notation_edit;
 mod path;
 mod shadow;

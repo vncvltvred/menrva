@@ -21,7 +21,12 @@ identity, spectrum or age of existing RGB pixels or older material stores.
    original CIE D65 and CIE 1931 2° CSVs. The original data files are checked
    against the same exact source hashes as the reference study. All four slots
    must have the same accepted protocol; specify the assumed depth-to-length
-   scale, then explicitly choose **Prepare immutable palette**.
+   scale, then explicitly choose **Prepare immutable palette**. The depth
+   field accepts an entire bounded 32-byte numeric edit or refuses it: a
+   pasted/IME-composed exponent cannot be truncated to a valid prefix.
+   An incomplete composition or refused edit blocks palette preparation/use
+   until corrected; prior prepared immutable recipes are never overwritten
+   by such an edit.
 3. In **Wet Material**, select **Full spectral material**. Optionally select
    **Track chronological curing** before activation. A bound layer keeps the
    existing recipe and mode; reopening it does not require loading the

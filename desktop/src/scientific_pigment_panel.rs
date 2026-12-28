@@ -6,6 +6,7 @@
 //! the four exact sources can prepare an immutable spectral palette for
 //! an explicit fresh material-owner operation; this panel never binds it.
 
+use crate::colours::munsell_picker::{NumericRefusal, numeric_field_with_limit_width};
 use egui::{Color32, ComboBox, Rect, Sense, Stroke, TextEdit, Ui, pos2, vec2};
 use menrva_core::{
     munsell::{
@@ -26,6 +27,38 @@ mod fluorescence;
 mod fluorescence_lifetime;
 
 const SLOTS: usize = 4;
+const PALETTE_DEPTH_BYTES: usize = 32;
+const PALETTE_DEPTH_OWNER: &str = "pigment palette depth number"; // i18n: literal — stable widget identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DepthIme {
+    Preedit,
+    Cancel,
+    Commit,
+}
+/// Native IME preedit may temporarily change its TextBuffer. It is not an
+/// admitted scale until the complete commit. Keep the preceding text and
+/// native selection/undo state independently of the composing draft.
+struct DepthComposition {
+    original: String,
+    refusal: Option<NumericRefusal>,
+    state: egui::text_edit::TextEditState,
+    undo: egui::util::undoer::Undoer<(egui::text::CCursorRange, String)>,
+}
+impl DepthComposition {
+    fn capture(ctx: &egui::Context, id: egui::Id, text: &str, refusal: Option<NumericRefusal>) -> Self {
+        let state = TextEdit::load_state(ctx, id).unwrap_or_default();
+        let undo = state.undoer();
+        Self { original: text.to_owned(), refusal, state, undo }
+    }
+    fn restore(self, ctx: &egui::Context, id: egui::Id, text: &mut String) {
+        *text = self.original;
+        let mut state = self.state;
+        state.set_undoer(self.undo);
+        TextEdit::store_state(ctx, id, state);
+        ctx.request_repaint();
+    }
+}
+
 const MODEL_MEDIUM: &str = "Authored virtual common medium (fixed state)";
 const MODEL_METHOD: &str = "Same synthetic coefficient-volume basis";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -225,6 +258,8 @@ pub(crate) struct PigmentPanel {
     light_bytes: Option<Arc<[u8]>>,
     observer_bytes: Option<Arc<[u8]>>,
     palette_depth: String,
+    palette_depth_refusal: Option<NumericRefusal>,
+    palette_depth_composition: Option<DepthComposition>,
     prepared: Option<Arc<Palette>>,
     palette_status: Option<String>,
     ground_mode: GroundMode,
@@ -266,6 +301,8 @@ pub(crate) struct PigmentPanel {
     solo_rect: Option<Rect>,
     #[cfg(test)]
     depth_rect: Option<Rect>,
+    #[cfg(test)]
+    depth_id: Option<egui::Id>,
     #[cfg(test)]
     prepare_rect: Option<Rect>,
     #[cfg(test)]
@@ -320,6 +357,8 @@ impl Default for PigmentPanel {
             light_bytes: None,
             observer_bytes: None,
             palette_depth: "1".into(),
+            palette_depth_refusal: None,
+            palette_depth_composition: None,
             prepared: None,
             palette_status: None,
             #[cfg(test)]
@@ -332,6 +371,8 @@ impl Default for PigmentPanel {
             solo_rect: None,
             #[cfg(test)]
             depth_rect: None,
+            #[cfg(test)]
+            depth_id: None,
             #[cfg(test)]
             prepare_rect: None,
             #[cfg(test)]
@@ -365,6 +406,13 @@ impl PigmentPanel {
         self.palette_status = None;
     }
     fn depth_scale(&self) -> Option<f64> {
+        if self.palette_depth_refusal.is_some()
+            || self.palette_depth_composition.is_some()
+            || self.palette_depth.len() > PALETTE_DEPTH_BYTES
+            || self.palette_depth.chars().any(char::is_control)
+        {
+            return None;
+        }
         self.palette_depth
             .trim()
             .parse::<f64>()
@@ -413,6 +461,8 @@ impl PigmentPanel {
         self.weights = [1., 1., 0., 0.];
         self.thickness = 0.6;
         self.palette_depth = "1".into();
+        self.palette_depth_refusal = None;
+        self.palette_depth_composition = None;
         self.palette_changed();
         self.changed();
     }
@@ -437,6 +487,8 @@ impl PigmentPanel {
                 // A measured declaration needs its own explicit screen-depth
                 // assumption; do not reuse the unrelated study thickness.
                 self.palette_depth = if self.origin == Origin::Model { "1".into() } else { String::new() };
+                self.palette_depth_refusal = None;
+                self.palette_depth_composition = None;
                 self.palette_changed();
                 self.status = Some(tr("New protocol; import its own compatible coefficient tables.").into());
             }
@@ -690,13 +742,69 @@ impl PigmentPanel {
             tr("virtual length")
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} ({units})", tr("Assumed optical depth per 8192 stored volume quanta")));
-            let depth = ui.add(TextEdit::singleline(&mut self.palette_depth).char_limit(32).desired_width(92.));
+            let name = format!("{} ({units})", tr("Assumed optical depth per 8192 stored volume quanta"));
+            let id = ui.make_persistent_id((PALETTE_DEPTH_OWNER, name.as_str()));
+            let focused = ui.memory(|m| m.has_focus(id));
+            let (has_preedit, terminal) = ui.input(|i| {
+                let mut preedit = false;
+                let mut terminal = None;
+                for event in &i.events {
+                    match event {
+                        egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                            if text.is_empty() {
+                                terminal = Some(DepthIme::Cancel);
+                            } else if text != "\n" && text != "\r" {
+                                preedit = true;
+                                terminal = Some(DepthIme::Preedit);
+                            }
+                        }
+                        egui::Event::Ime(egui::ImeEvent::Commit(text)) if text != "\n" && text != "\r" => {
+                            terminal = Some(DepthIme::Commit)
+                        }
+                        _ => {}
+                    }
+                }
+                (preedit, terminal)
+            });
+            let snapshot = (has_preedit && self.palette_depth_composition.is_none())
+                .then(|| DepthComposition::capture(ui.ctx(), id, &self.palette_depth, self.palette_depth_refusal));
+            let depth = numeric_field_with_limit_width(
+                ui,
+                &name,
+                &mut self.palette_depth,
+                &mut self.palette_depth_refusal,
+                PALETTE_DEPTH_OWNER,
+                PALETTE_DEPTH_BYTES,
+                92.,
+            );
             #[cfg(test)]
             {
                 self.depth_rect = Some(depth.rect);
+                self.depth_id = Some(depth.id);
             }
-            if depth.changed() {
+            let targeted = focused || (depth.has_focus() && depth.changed());
+            if targeted && self.palette_depth_composition.is_none() {
+                self.palette_depth_composition = snapshot;
+            }
+            if self.palette_depth_refusal.is_some() {
+                if let Some(composition) = self.palette_depth_composition.take() {
+                    // The shared complete-edit buffer refused this offer;
+                    // discard any preceding successful preedit too.
+                    composition.restore(ui.ctx(), id, &mut self.palette_depth);
+                }
+                self.palette_status = None;
+            } else if self.palette_depth_composition.is_some() {
+                self.palette_status = None;
+                if targeted && terminal == Some(DepthIme::Commit) {
+                    self.palette_depth_composition = None;
+                    self.palette_changed();
+                } else if (targeted && terminal == Some(DepthIme::Cancel)) || !depth.has_focus() {
+                    if let Some(composition) = self.palette_depth_composition.take() {
+                        self.palette_depth_refusal = composition.refusal;
+                        composition.restore(ui.ctx(), id, &mut self.palette_depth);
+                    }
+                }
+            } else if depth.changed() {
                 self.palette_changed();
             }
         });
@@ -708,7 +816,11 @@ impl PigmentPanel {
         if self.light_bytes.is_none() || self.observer_bytes.is_none() {
             ui.small(tr("Both exact original CIE inputs are required above."));
         }
-        if self.depth_scale().is_none() {
+        if self.palette_depth_composition.is_some() {
+            ui.small(tr("Finish or cancel the optical depth composition before preparing a palette."));
+        } else if self.palette_depth_refusal.is_some() {
+            ui.small(tr("Correct the refused complete depth edit before preparing or using a palette. The previous numeric draft is retained."));
+        } else if self.depth_scale().is_none() {
             ui.small(tr("Enter a finite optical depth within the stated range."));
         }
         let prepare = ui.add_enabled(self.palette_ready(), egui::Button::new(tr("Prepare immutable palette")));
@@ -1961,6 +2073,179 @@ mod tests {
             None
         );
         assert_eq!(p.palette_depth, text);
+    }
+
+    fn select_depth_all(ctx: &Context, p: &mut PigmentPanel) {
+        let r = p.depth_rect.unwrap();
+        click(ctx, p, true, r);
+        let mods = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let _ = frame(
+            ctx,
+            p,
+            true,
+            vec![
+                Event::Key {
+                    key: egui::Key::A,
+                    physical_key: Some(egui::Key::A),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                },
+                Event::Key {
+                    key: egui::Key::A,
+                    physical_key: Some(egui::Key::A),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: mods,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn native_spectral_palette_depth_complete_paste_and_ime_token_refusal() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        for _ in 0..3 {
+            let _ = frame(&ctx, &mut p, true, vec![]);
+        }
+        let token = "8.000000000000000000000000000000e-6";
+        assert_eq!(token.len(), 35);
+        assert_eq!(token[..32].parse::<f64>().unwrap(), 8.);
+        assert_eq!(token.parse::<f64>().unwrap(), 8e-6);
+        select_depth_all(&ctx, &mut p);
+        let id = p.depth_id.unwrap();
+        let selected = TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(!selected.is_empty());
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 2400.))),
+                events: vec![Event::Paste(token.into())],
+                ..Default::default()
+            },
+            |ui| assert_eq!(p.show(ui, true), None),
+        );
+        fn refused_label(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains("35 UTF-8 bytes"),
+                egui::Shape::Vec(children) => children.iter().any(refused_label),
+                _ => false,
+            }
+        }
+        assert!(out.shapes.iter().any(|s| refused_label(&s.shape)));
+        out.textures_delta.clear();
+        assert_eq!(p.palette_depth, "1");
+        assert_eq!(p.palette_depth_refusal, Some(NumericRefusal::Length(35)));
+        assert_eq!(TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selected));
+        assert!(p.depth_scale().is_none());
+        select_depth_all(&ctx, &mut p);
+        let _ = frame(&ctx, &mut p, true, vec![Event::Paste("8e-6".into())]);
+        assert_eq!(p.palette_depth, "8e-6");
+        assert_eq!(p.palette_depth_refusal, None);
+        assert_eq!(p.depth_scale(), Some(8e-6));
+        select_depth_all(&ctx, &mut p);
+        let _ = frame(
+            &ctx,
+            &mut p,
+            true,
+            vec![Event::Ime(egui::ImeEvent::Preedit { text: "8".into(), active_range_chars: None })],
+        );
+        assert_eq!(p.palette_depth, "8");
+        assert!(p.palette_depth_composition.is_some());
+        assert!(p.depth_scale().is_none());
+        let _ = frame(&ctx, &mut p, true, vec![Event::Ime(egui::ImeEvent::Commit(token.into()))]);
+        assert_eq!(p.palette_depth, "8e-6");
+        assert_eq!(p.palette_depth_refusal, Some(NumericRefusal::Length(35)));
+        assert!(p.palette_depth_composition.is_none());
+        assert!(p.depth_scale().is_none());
+        select_depth_all(&ctx, &mut p);
+        let _ = frame(&ctx, &mut p, true, vec![Event::Ime(egui::ImeEvent::Commit("8e-7".into()))]);
+        assert_eq!(p.palette_depth, "8e-7");
+        assert_eq!(p.palette_depth_refusal, None);
+        assert!(p.depth_scale().is_none()); // Valid grammar, below admitted range.
+        // Small offer that would take the total beyond the bound must
+        // likewise roll back the complete native insertion transaction.
+        let near = format!("0.000001{}", "0".repeat(23));
+        assert_eq!(near.len(), 31);
+        replace_depth(&ctx, &mut p, &near);
+        assert_eq!(p.depth_scale(), Some(1e-6));
+        let key = |pressed| Event::Key {
+            key: egui::Key::End,
+            physical_key: Some(egui::Key::End),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let _ = frame(&ctx, &mut p, true, vec![key(true), key(false), Event::Text("00".into())]);
+        assert_eq!(p.palette_depth, near);
+        assert_eq!(p.palette_depth_refusal, Some(NumericRefusal::Length(33)));
+        assert!(p.depth_scale().is_none());
+        replace_depth(&ctx, &mut p, "8e-6");
+        assert_eq!(p.depth_scale(), Some(8e-6));
+        assert!(p.palette_depth_refusal.is_none());
+    }
+
+    #[test]
+    #[ignore = "needs original local CIE D65 and 1931 2° files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+    fn native_spectral_palette_depth_refused_token_blocks_real_prepare_without_overwriting_prior() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        let light = std::env::var_os("PROCRAFT_PIGMENT_D65_CSV").unwrap();
+        let observer = std::env::var_os("PROCRAFT_PIGMENT_CMF_CSV").unwrap();
+        p.fixture_original_pair(std::path::Path::new(&light), std::path::Path::new(&observer)).unwrap();
+        for _ in 0..3 {
+            let _ = frame(&ctx, &mut p, true, vec![]);
+        }
+        let prepare = |p: &mut PigmentPanel| {
+            let at = p.prepare_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, at).0, None);
+        };
+        prepare(&mut p);
+        let original = p.prepared_palette().unwrap();
+        assert_eq!(original.depth_scale(), 1.);
+        select_depth_all(&ctx, &mut p);
+        let _ = frame(&ctx, &mut p, true, vec![Event::Paste("8.000000000000000000000000000000e-6".into())]);
+        assert_eq!(p.palette_depth, "1");
+        assert!(p.palette_depth_refusal.is_some());
+        assert!(!p.palette_ready() && p.prepared_palette().is_none());
+        assert!(Arc::ptr_eq(p.prepared.as_ref().unwrap(), &original));
+        prepare(&mut p);
+        assert!(p.prepare_palette().is_err());
+        assert!(Arc::ptr_eq(p.prepared.as_ref().unwrap(), &original));
+        replace_depth(&ctx, &mut p, "8e-6");
+        assert!(p.prepared.is_none());
+        prepare(&mut p);
+        let small = p.prepared_palette().unwrap();
+        assert_eq!(small.depth_scale(), 8e-6);
+        assert_eq!(original.depth_scale(), 1.);
+        assert_ne!(small.id(), original.id());
+        select_depth_all(&ctx, &mut p);
+        let _ = frame(
+            &ctx,
+            &mut p,
+            true,
+            vec![Event::Ime(egui::ImeEvent::Preedit { text: "8".into(), active_range_chars: None })],
+        );
+        assert!(p.palette_depth_composition.is_some());
+        assert!(!p.palette_ready() && p.prepared_palette().is_none());
+        assert!(Arc::ptr_eq(p.prepared.as_ref().unwrap(), &small));
+        let _ = frame(
+            &ctx,
+            &mut p,
+            true,
+            vec![Event::Ime(egui::ImeEvent::Commit("8.000000000000000000000000000000e-6".into()))],
+        );
+        assert!(p.prepared_palette().is_none());
+        assert!(Arc::ptr_eq(p.prepared.as_ref().unwrap(), &small));
+        assert_eq!(p.palette_depth, "8e-6");
+        select_depth_all(&ctx, &mut p);
+        let _ = frame(&ctx, &mut p, true, vec![Event::Ime(egui::ImeEvent::Commit("8e-7".into()))]);
+        assert!(p.palette_depth_refusal.is_none());
+        assert!(p.depth_scale().is_none() && p.prepared.is_none());
+        prepare(&mut p);
+        assert!(p.prepared_palette().is_none());
     }
 
     #[test]

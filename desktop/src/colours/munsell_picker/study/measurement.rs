@@ -64,7 +64,7 @@ const NUMERIC_BYTES: usize = 64;
 const SETUP_CHARS: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum NumericRefusal {
+pub(crate) enum NumericRefusal {
     Length(usize),
     Control,
 }
@@ -414,10 +414,23 @@ pub(super) fn numeric_field_with_limit(
     owner: &str,
     limit: usize,
 ) -> egui::Response {
-    complete_field(ui, name, value, refused, owner, NumericPolicy(limit))
+    complete_field(ui, name, value, refused, owner, NumericPolicy(limit), None)
+}
+/// Reuse the exact complete-token transaction for a fixed-width numeric
+/// owner outside the measurement panel (no character-limit truncation).
+pub(crate) fn numeric_field_with_limit_width(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut String,
+    refused: &mut Option<NumericRefusal>,
+    owner: &str,
+    limit: usize,
+    width: f32,
+) -> egui::Response {
+    complete_field(ui, name, value, refused, owner, NumericPolicy(limit), Some(width))
 }
 fn setup_field(ui: &mut Ui, name: &str, value: &mut String, refused: &mut Option<SetupRefusal>) -> egui::Response {
-    complete_field(ui, name, value, refused, "measurement setup id", SetupPolicy) // i18n: literal — stable widget identity.
+    complete_field(ui, name, value, refused, "measurement setup id", SetupPolicy, None) // i18n: literal — stable widget identity.
 }
 
 fn complete_field<P: CompleteEditPolicy>(
@@ -427,6 +440,7 @@ fn complete_field<P: CompleteEditPolicy>(
     refused: &mut Option<P::Refusal>,
     owner: &str,
     policy: P,
+    fixed_width: Option<f32>,
 ) -> egui::Response {
     ui.label(name);
     let id = ui.make_persistent_id((owner, name));
@@ -455,7 +469,10 @@ fn complete_field<P: CompleteEditPolicy>(
     // frame so a rejected paste cannot become an undo/redo entry.
     let undo = editing.then(|| previous_state.undoer());
     let mut buffer = CompleteEditBuffer { original: value.clone(), value: value.clone(), policy, refusal: raw_refusal };
-    let output = TextEdit::singleline(&mut buffer).id(id).desired_width((ui.available_width() - 4.).max(65.)).show(ui);
+    let output = TextEdit::singleline(&mut buffer)
+        .id(id)
+        .desired_width(fixed_width.unwrap_or_else(|| (ui.available_width() - 4.).max(65.)))
+        .show(ui);
     let response = output.response.response;
     // The first visible middle-click target or a field gaining keyboard
     // focus in this pass may not have been recognized before TextEdit.
