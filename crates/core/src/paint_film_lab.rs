@@ -36,6 +36,8 @@ pub mod marangoni;
 pub mod moisture_curl;
 /// Detached two-state paper dimension/coordinate strain arithmetic.
 pub mod paper_strain;
+/// Detached independent Rayleigh sphere spectral scattering.
+pub mod rayleigh_particles;
 /// Detached finite tensile ramp and held-strain relaxation.
 pub mod relaxation;
 /// Detached evaporative radial pigment redistribution and deposition.

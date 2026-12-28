@@ -154,6 +154,11 @@ contrasts two dilute noninteracting sphere populations under a
 declared signed thermal buoyancy bias, with exact dilution admission
 and normalized integrated volume fractions. It does not infer actual
 sedimentation time, pigment deposition or granulation.
+[Rayleigh particle scattering](rayleigh-particle-scattering-study.md)
+compares leading-order scattering by isolated hypothetical lossless
+dielectric nanospheres, with exact external/internal size admission
+and separate per-sphere and equal-volume population coefficients.
+No pigment reflectance or material colour is inferred.
 [Anisotropic moisture restraint](anisotropic-moisture-restraint-study.md)
 compares a prescribed uniform moisture change in four flat aligned
 normal-plane-stress restraint conditions. Reciprocal normal compliance
