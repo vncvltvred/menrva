@@ -1694,12 +1694,23 @@ impl CanvasSession {
     /// A finger dragged by (`dx`, `dy`) pixels across the Reference window, `side` pixels across,
     /// turns its model.
     pub fn reference_model_turn(&self, dx: f32, dy: f32, side: f32) {
+        // f32::max would treat a NaN or negative width as one pixel, turning
+        // the reference by a real angle despite the malformed geometry.
+        if !(side.is_finite() && side > 0.0) {
+            return;
+        }
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return };
-        let Some(mut orbit) = scene.reference_orbit.or_else(|| scene.orbit()) else { return };
+        let Some(first) = scene.reference_orbit.or_else(|| scene.orbit()) else { return };
+        let mut next = first;
         let length = (dx * dx + dy * dy).sqrt();
-        orbit.turn(dx, dy, length / side.max(1.0) * TURN_PER_SIDE);
-        scene.reference_orbit = Some(orbit);
+        next.turn(dx, dy, length / side.max(1.0) * TURN_PER_SIDE);
+        // The Reference picture is square. Do not retain even a first
+        // independent camera until an effective, projectable turn: otherwise
+        // an invalid/no-op event also detaches it from the current main view.
+        if next != first && usable_model_camera(&next, (1, 1)) {
+            scene.reference_orbit = Some(next);
+        }
     }
 
     /// How many frames a model turns through in the gallery's Preview, and at how many a second.
@@ -5780,6 +5791,154 @@ mod tests {
         assert!(s.fill_layer(base));
         let painted = s.reference_model_picture(64).unwrap();
         assert_ne!(painted.rgba, turned.rgba);
+    }
+
+    #[test]
+    fn actual_reference_camera_turn_refuses_malformed_width_noop_and_f32_eye_collapse() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Reference camera".into(), 64)
+            .unwrap();
+        let initial = super::Orbit { target: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], distance: 6.0, fov: 0.7 };
+        let install = |orbit| {
+            let mut st = s.shared.lock();
+            assert!(st.gpu.is_none());
+            let scene = st.scene.as_mut().unwrap();
+            scene.orbit = Some(orbit);
+            scene.reference_orbit = None;
+        };
+        let choices = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            (scene.orbit(), scene.reference_orbit, st.revision)
+        };
+        let former_turn = |first: super::Orbit, dx: f32, dy: f32, side: f32| {
+            let mut next = first;
+            next.turn(dx, dy, (dx * dx + dy * dy).sqrt() / side.max(1.0) * super::TURN_PER_SIDE);
+            next
+        };
+        install(initial);
+        let original = choices();
+        assert!(super::usable_model_camera(&initial, (1, 1)));
+        // The previous width expression actually produced a different, valid
+        // rotation when given NaN, zero or a negative side.
+        for side in [f32::NAN, 0.0, -1.0, f32::NEG_INFINITY] {
+            assert_ne!(former_turn(initial, 1.0, 0.5, side), initial);
+        }
+        for (dx, dy, side) in [
+            (1.0, 0.5, f32::NAN),
+            (1.0, 0.5, f32::INFINITY),
+            (1.0, 0.5, f32::NEG_INFINITY),
+            (1.0, 0.5, -1.0),
+            (1.0, 0.5, 0.0),
+            (0.0, 0.0, 300.0),
+            (f32::NAN, 1.0, 300.0),
+            (1.0, f32::INFINITY, 300.0),
+            (f32::MAX, f32::MAX, 300.0),
+        ] {
+            s.reference_model_turn(dx, dy, side);
+            assert_eq!(choices(), original, "refusal must not freeze an independent camera");
+        }
+
+        // Here the f32 spacing is exactly 8 in each direction: before the
+        // turn the eye has a representable z displacement, but afterward
+        // all three back components are smaller than half that spacing.
+        let distant = super::Orbit { target: [100_663_296.0; 3], ..initial };
+        assert!(super::usable_model_camera(&distant, (1, 1)));
+        assert_ne!(distant.eye(), distant.target);
+        let collapsed = former_turn(distant, 15.0, 15.0, 200.0);
+        assert!(collapsed.rotation.into_iter().all(f32::is_finite));
+        assert_eq!(collapsed.eye(), collapsed.target);
+        assert!(!super::usable_model_camera(&collapsed, (1, 1)));
+        install(distant);
+        let before = choices();
+        s.reference_model_turn(15.0, 15.0, 200.0);
+        assert_eq!(choices(), before);
+
+        // Positive geometry keeps the exact former trackball arithmetic,
+        // including a legitimate subpixel logical width.
+        install(initial);
+        let expected = former_turn(initial, 0.1, 0.2, 0.5);
+        assert!(super::usable_model_camera(&expected, (1, 1)));
+        s.reference_model_turn(0.1, 0.2, 0.5);
+        assert_eq!(choices(), (Some(initial), Some(expected), original.2));
+        s.reference_model_turn(1.0, 0.5, f32::NAN);
+        assert_eq!(choices(), (Some(initial), Some(expected), original.2));
+
+        // A later collapse of an already independent camera must keep its
+        // previous admitted orbit rather than falling back to the main one.
+        install(initial);
+        s.shared.lock().scene.as_mut().unwrap().reference_orbit = Some(distant);
+        let before = choices();
+        s.reference_model_turn(15.0, 15.0, 200.0);
+        assert_eq!(choices(), before);
+    }
+
+    #[test]
+    fn actual_reference_picture_keeps_admitted_orientation_and_ignores_invalid_turns() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Reference".into(), 64).unwrap();
+        assert!(s.set_model_texture(0, 0, [182u8, 120, 65, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE REFERENCE CAMERA GPU");
+        }
+        frame(&s, 200);
+        s.choose_channel_tile(1);
+        frame(&s, 200);
+        s.set_color(1.0, 1.0, 1.0);
+        dab(&s);
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        let reference = || s.shared.lock().scene.as_ref().unwrap().reference_orbit;
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                scene.orbit().unwrap(),
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+                st.revision,
+            )
+        };
+        let original_main = owner().0;
+        assert_eq!(reference(), None);
+        s.reference_model_turn(1.0, 0.5, f32::NAN);
+        s.reference_model_turn(0.0, 0.0, 300.0);
+        assert_eq!(reference(), None);
+        s.turn_model(12.0, -3.0);
+        frame(&s, 200);
+        let before = owner();
+        assert_ne!(before.0, original_main);
+        let first = s.reference_model_picture(96).unwrap();
+        assert_eq!(reference(), Some(before.0), "the first picture follows the still-current main camera");
+        for (dx, dy, side) in [
+            (40.0, 10.0, f32::NAN),
+            (40.0, 10.0, 0.0),
+            (40.0, 10.0, -300.0),
+            (40.0, 10.0, f32::INFINITY),
+            (0.0, 0.0, 300.0),
+            (f32::MAX, f32::MAX, 300.0),
+        ] {
+            s.reference_model_turn(dx, dy, side);
+            assert_eq!(reference(), Some(before.0));
+            assert_eq!(s.reference_model_picture(96).unwrap().rgba, first.rgba);
+        }
+        let mut expected = before.0;
+        let (dx, dy, side) = (30.0f32, 8.0f32, 300.0f32);
+        expected.turn(dx, dy, (dx * dx + dy * dy).sqrt() / side * super::TURN_PER_SIDE);
+        s.reference_model_turn(dx, dy, side);
+        assert_eq!(reference(), Some(expected));
+        let turned = s.reference_model_picture(96).unwrap();
+        assert_ne!(turned.rgba, first.rgba, "the effective trackball turn changes the actual picture");
+        s.reference_model_turn(dx, dy, f32::NAN);
+        assert_eq!(reference(), Some(expected));
+        assert_eq!(s.reference_model_picture(96).unwrap().rgba, turned.rgba);
+        assert_eq!(owner(), before);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        eprintln!("NATIVE REFERENCE CAMERA EXECUTED: actual independent picture, exact refusal and paint owner");
     }
 
     #[test]
