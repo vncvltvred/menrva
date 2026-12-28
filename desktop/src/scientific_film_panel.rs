@@ -25,6 +25,8 @@ mod fresnel_polarization;
 use fresnel_polarization::AngularInterfacePanel;
 mod drying_skin;
 use drying_skin::DryingSkinPanel;
+mod harmonic_leveling;
+use harmonic_leveling::HarmonicLevelingPanel;
 mod hygroelastic;
 use hygroelastic::HygroelasticPanel;
 mod kendall_peel;
@@ -93,9 +95,10 @@ enum Page {
     CapillaryHysteresis,
     SedimentEquilibrium,
     RayleighParticles,
+    HarmonicLeveling,
 }
 impl Page {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -126,6 +129,7 @@ impl Page {
         Self::CapillaryHysteresis,
         Self::SedimentEquilibrium,
         Self::RayleighParticles,
+        Self::HarmonicLeveling,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -158,6 +162,7 @@ impl Page {
             Self::CapillaryHysteresis => tr("Pore entry & history"),
             Self::SedimentEquilibrium => tr("Sediment equilibrium"),
             Self::RayleighParticles => tr("Rayleigh particle scattering"),
+            Self::HarmonicLeveling => tr("Harmonic leveling"),
             Self::Hygroelastic => tr("Anisotropic moisture restraint"),
         }
     }
@@ -200,6 +205,7 @@ pub(crate) struct FilmPanel {
     capillary_hysteresis: CapillaryHysteresisPanel,
     sediment_equilibrium: SedimentEquilibriumPanel,
     rayleigh_particles: RayleighParticlesPanel,
+    harmonic_leveling: HarmonicLevelingPanel,
     hygroelastic: HygroelasticPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
@@ -246,6 +252,7 @@ impl Default for FilmPanel {
             capillary_hysteresis: CapillaryHysteresisPanel::default(),
             sediment_equilibrium: SedimentEquilibriumPanel::default(),
             rayleigh_particles: RayleighParticlesPanel::default(),
+            harmonic_leveling: HarmonicLevelingPanel::default(),
             hygroelastic: HygroelasticPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
@@ -327,6 +334,7 @@ impl FilmPanel {
             Page::CapillaryHysteresis => self.capillary_hysteresis.show(ui),
             Page::SedimentEquilibrium => self.sediment_equilibrium.show(ui),
             Page::RayleighParticles => self.rayleigh_particles.show(ui),
+            Page::HarmonicLeveling => self.harmonic_leveling.show(ui),
             Page::Hygroelastic => self.hygroelastic.show(ui),
         }
     }
@@ -584,6 +592,7 @@ mod tests {
         let capillary_hysteresis_before = panel.capillary_hysteresis.evidence();
         let sediment_equilibrium_before = panel.sediment_equilibrium.evidence();
         let rayleigh_particles_before = panel.rayleigh_particles.evidence();
+        let harmonic_leveling_before = panel.harmonic_leveling.evidence();
         let hygroelastic_before = panel.hygroelastic.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
@@ -618,6 +627,7 @@ mod tests {
             Page::CapillaryHysteresis,
             Page::SedimentEquilibrium,
             Page::RayleighParticles,
+            Page::HarmonicLeveling,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -654,6 +664,11 @@ mod tests {
                 panel.rayleigh_particles.evidence(),
                 rayleigh_particles_before,
                 "navigation does not evaluate Rayleigh particles"
+            );
+            assert_eq!(
+                panel.harmonic_leveling.evidence(),
+                harmonic_leveling_before,
+                "navigation does not evaluate harmonic leveling"
             );
             assert_eq!(
                 panel.hygroelastic.evidence(),

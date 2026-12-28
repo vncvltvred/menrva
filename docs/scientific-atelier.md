@@ -159,6 +159,11 @@ compares leading-order scattering by isolated hypothetical lossless
 dielectric nanospheres, with exact external/internal size admission
 and separate per-sphere and equal-volume population coefficients.
 No pigment reflectance or material colour is inferred.
+[Harmonic thin-film leveling](harmonic-thin-film-leveling-study.md)
+uses an analytical small-amplitude periodic Newtonian film comparison
+of capillary fourth-power and stabilizing normal-gravity second-power
+mode decay. It keeps mean height exactly fixed and reports separate
+mechanical excess energy, without actual drying time or paint flow.
 [Anisotropic moisture restraint](anisotropic-moisture-restraint-study.md)
 compares a prescribed uniform moisture change in four flat aligned
 normal-plane-stress restraint conditions. Reciprocal normal compliance

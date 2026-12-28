@@ -24,6 +24,8 @@ pub mod drying_skin;
 pub mod flocculation;
 /// Detached angular smooth dielectric reflection and ideal analyzer study.
 pub mod fresnel_polarization;
+/// Detached analytical capillary and normal-gravity harmonic leveling.
+pub mod harmonic_leveling;
 /// Detached flat aligned orthotropic moisture-strain restraint trial.
 pub mod hygroelastic;
 /// Detached dimensional thin flexible-strip energy balance.
