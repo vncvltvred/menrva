@@ -1151,6 +1151,22 @@ impl MeshView {
         Ok(rgba)
     }
 
+    /// The submesh's corners' middle and their greatest distance from that middle.
+    /// Two immutable passes over the same valid corner order avoid expanding
+    /// every indexed triangle into a temporary vector for its row picture.
+    fn submesh_framing(positions: &[[f32; 3]], tris: &[[u32; 3]]) -> ([f32; 3], f32) {
+        let corners = || tris.iter().flatten().filter_map(move |&i| positions.get(i as usize));
+        let (lo, hi) = corners().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
+            ([lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])])
+        });
+        let middle = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+        let reach = corners()
+            .map(|p| ((p[0] - middle[0]).powi(2) + (p[1] - middle[1]).powi(2) + (p[2] - middle[2]).powi(2)).sqrt())
+            .fold(0.0f32, f32::max)
+            .max(1e-6);
+        (middle, reach)
+    }
+
     /// Submesh `index` on its own, seen from where the camera looks at the model now, filling a
     /// `side` square with a little room round it, on nothing (RGBA8): its row's picture.
     pub fn submesh_picture(&mut self, gpu: &Gpu, index: usize, side: u32) -> Result<Vec<u8>, GpuError> {
@@ -1159,17 +1175,7 @@ impl MeshView {
         };
         // its corners' middle and how far they reach from it
         let tris = self.triangles.get(first as usize / 3..(first + count) as usize / 3).unwrap_or(&[]);
-        let corners: Vec<[f32; 3]> =
-            tris.iter().flatten().filter_map(|&i| self.positions.get(i as usize).copied()).collect();
-        let (lo, hi) = corners.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
-            ([lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])])
-        });
-        let middle = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
-        let reach = corners
-            .iter()
-            .map(|p| ((p[0] - middle[0]).powi(2) + (p[1] - middle[1]).powi(2) + (p[2] - middle[2]).powi(2)).sqrt())
-            .fold(0.0f32, f32::max)
-            .max(1e-6);
+        let (middle, reach) = Self::submesh_framing(&self.positions, tris);
         let kept = (self.orbit, self.hidden.clone(), self.backdrop.take(), self.grid.take());
         self.orbit = Orbit { target: middle, distance: reach * 1.15 / (self.orbit.fov / 2.0).sin(), ..self.orbit };
         for (k, h) in self.hidden.iter_mut().enumerate() {
@@ -4632,6 +4638,141 @@ mod tests {
         assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
         assert_eq!(gpu.errors(), 0);
         println!("NATIVE VIEWPORT FLAT RANGE RETAINED CAPACITY AND EXACT RGBA EXECUTED");
+    }
+
+    // The former actual expansion and both folds, independent of the streaming helper.
+    fn former_submesh_framing(positions: &[[f32; 3]], tris: &[[u32; 3]]) -> ([f32; 3], f32, usize) {
+        let corners: Vec<[f32; 3]> =
+            tris.iter().flatten().filter_map(|&i| positions.get(i as usize).copied()).collect();
+        let (lo, hi) = corners.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| {
+            ([lo[0].min(p[0]), lo[1].min(p[1]), lo[2].min(p[2])], [hi[0].max(p[0]), hi[1].max(p[1]), hi[2].max(p[2])])
+        });
+        let middle = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+        let reach = corners
+            .iter()
+            .map(|p| ((p[0] - middle[0]).powi(2) + (p[1] - middle[1]).powi(2) + (p[2] - middle[2]).powi(2)).sqrt())
+            .fold(0.0f32, f32::max)
+            .max(1e-6);
+        (middle, reach, corners.len())
+    }
+
+    #[test]
+    fn submesh_two_streamed_corner_passes_keep_former_framing_bits_and_invalid_corner_policy() {
+        let check = |positions: &[[f32; 3]], tris: &[[u32; 3]]| {
+            let (middle, reach, copied) = former_submesh_framing(positions, tris);
+            let (m, r) = MeshView::submesh_framing(positions, tris);
+            assert_eq!(m.map(framing_value_bits), middle.map(framing_value_bits));
+            assert_eq!(framing_value_bits(r), framing_value_bits(reach));
+            assert_eq!(copied, tris.iter().flatten().filter(|&&i| (i as usize) < positions.len()).count());
+        };
+        check(&[], &[]);
+        check(&[], &[[0, 1, u32::MAX]]);
+        check(&[[2.0, -3.0, 4.0]], &[]);
+        check(&[[-0.0, 0.0, -0.0], [0.0, -0.0, 0.0]], &[[0, 1, 0], [1, 0, 1]]);
+        check(&[[3.0, 4.0, 5.0]], &[[1, u32::MAX, 0], [0, 0, 99]]);
+        check(&[[1e-12, 0.0, 1e-12], [-1e-12, 1e-12, 0.0]], &[[1, 0, 1]]);
+        check(&[[f32::MAX, -f32::MAX, 1.0], [f32::MAX / 2.0, 0.0, -f32::MAX]], &[[0, 1, 0]]);
+        // Synthetic malformed values never submitted to the GPU.
+        check(&[[f32::NAN, -0.0, f32::INFINITY], [0.0, f32::NEG_INFINITY, f32::NAN]], &[[0, 1, 23]]);
+        let mut seed = 0x126ca55u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        let mut copied = 0usize;
+        for n in 0..256usize {
+            let positions: Vec<_> = (0..n * 17 % 257)
+                .map(|_| {
+                    std::array::from_fn::<_, 3, _>(|k| {
+                        (next() as i32) as f32 / 100_000.0 * [0.125, 17.0, 1.0][k] + [21.0, -4.0, 9.0][k]
+                    })
+                })
+                .collect();
+            let tris: Vec<_> =
+                (0..n * 11 % 347).map(|_| std::array::from_fn(|_| next() % (positions.len() as u32 + 7))).collect();
+            check(&positions, &tris);
+            copied += former_submesh_framing(&positions, &tris).2;
+        }
+        assert_eq!(copied, 117_972); // deterministic admitted corners copied by the former helper
+    }
+
+    #[test]
+    fn native_submesh_streamed_framing_matches_former_copied_corner_picture_and_restores_view() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED NATIVE SUBMESH STREAM FRAMING GPU") };
+        let mut mesh = Mesh::default();
+        // Two asymmetric, widely separated submeshes of the same material,
+        // each with repeated corner indices. The unused vertex is deliberately
+        // outside both runs, so reframing the whole material is detectably wrong.
+        for (index, positions) in [
+            [[-6.0, -2.0, 0.0], [-1.0, -1.2, 0.0], [-2.0, 3.0, 0.0], [-5.3, 1.3, 0.0]],
+            [[2.0, -3.0, 0.25], [4.0, -2.5, 0.25], [7.0, 4.0, 0.25], [2.4, 2.0, 0.25]],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let first = mesh.vertices.len() as u32;
+            for (position, uv) in positions.into_iter().zip([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]) {
+                mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+            }
+            mesh.triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+            mesh.submeshes.push(Submesh { name: format!("row {index}"), part: 0, first: index * 2, count: 2 });
+        }
+        mesh.vertices.push(Vertex { position: [18.0, 5.0, -2.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2] });
+        mesh.parts.push(Part { material: "shared".into(), first: 0, count: 4 });
+        let mut view = MeshView::with_samples(&gpu, &mesh, 16, wgpu::TextureFormat::Rgba8Unorm, 1);
+        let rgba: Vec<u8> = (0..16 * 16).flat_map(|i| [70 + (i % 31) as u8, 32 + (i % 101) as u8, 193, 255]).collect();
+        assert!(view.set_albedo(&gpu, 0, &rgba));
+        let grid = Some(SurroundGrid { spacing: 8.0, width: 1.0, color: [0.1, 0.3, 0.6], ..Default::default() });
+        view.set_grid(grid);
+        view.set_hidden(0, true);
+        let backdrop = view.backdrop.clone();
+
+        for (yaw, pitch, side) in [(0.0, 0.1, 64), (0.37, 0.21, 96), (-0.22, 0.13, 72)] {
+            view.orbit = view.upright_orbit(yaw, pitch, 8.0);
+            let camera = view.orbit;
+            let viewport = view.picture(&gpu, 100, 80, [0.0; 4]).unwrap();
+            let mut actual_rows = Vec::new();
+            for index in [0usize, 1] {
+                let (_, first, count) = view.submeshes[index];
+                let tris = &view.triangles[first as usize / 3..(first + count) as usize / 3];
+                let (middle, reach, copied) = former_submesh_framing(&view.positions, tris);
+                assert_eq!(copied, 6, "the old vector copied shared corners too");
+                let (m, r) = MeshView::submesh_framing(&view.positions, tris);
+                assert_eq!(m.map(f32::to_bits), middle.map(f32::to_bits));
+                assert_eq!(r.to_bits(), reach.to_bits());
+                let actual = view.submesh_picture(&gpu, index, side).unwrap();
+                assert_eq!(view.orbit, camera);
+                assert_eq!(view.hidden, [true, false]);
+                assert_eq!(view.backdrop, backdrop);
+                assert_eq!(view.grid, grid);
+                assert!(actual.chunks_exact(4).any(|p| p[3] == 255));
+                assert!(actual.chunks_exact(4).any(|p| p[3] == 0));
+
+                // Actual old row-picture operation with the separately copied
+                // corners; same render state and target, not a fake thumbnail.
+                let kept = (view.orbit, view.hidden.clone(), view.backdrop.take(), view.grid.take());
+                view.orbit =
+                    Orbit { target: middle, distance: reach * 1.15 / (view.orbit.fov / 2.0).sin(), ..view.orbit };
+                for (k, h) in view.hidden.iter_mut().enumerate() {
+                    *h = k != index;
+                }
+                let expected = view.picture(&gpu, side, side, [0.0; 4]).unwrap();
+                (view.orbit, view.hidden, view.backdrop, view.grid) = kept;
+                assert_eq!(actual, expected);
+                actual_rows.push(actual);
+            }
+            assert_ne!(actual_rows[0], actual_rows[1], "the two distinct objects of one material frame differently");
+            assert_eq!(view.submesh_picture(&gpu, usize::MAX, side).unwrap(), vec![0; (side * side * 4) as usize]);
+            assert_eq!(view.picture(&gpu, 100, 80, [0.0; 4]).unwrap(), viewport);
+            assert_eq!(view.hidden, [true, false]);
+            assert_eq!(view.backdrop, backdrop);
+            assert_eq!(view.grid, grid);
+        }
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE SUBMESH STREAM FRAMING EXECUTED: 6 exact visible rows, malformed index, hidden owner and viewport"
+        );
     }
 
     #[test]
