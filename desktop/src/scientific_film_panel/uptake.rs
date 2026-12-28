@@ -289,7 +289,7 @@ fn loaded_receipt(model: Comparison) -> String {
         ] {
             write!(out, "\t{value}").expect("writing into a String is infallible"); // i18n: literal — internal infallible String write.
         }
-        writeln!(out, "\t{}\t{}\t{}", r.pore_full(), r.source_empty(), r.no_capillary_drive())
+        writeln!(out, "\t{}\t{}\t{}", r.pore_full(), r.source_empty(), r.no_capillary_drive)
             .expect("writing into a String is infallible"); // i18n: literal — internal infallible String write.
     }
     out
