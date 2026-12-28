@@ -1347,6 +1347,256 @@ fn actual_refused_and_unchanged_numeric_chosen_move_preserve_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+fn layer_choice_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native layer choices and material custody require GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let [a, b, group, owner, upper, mask, top] = chosen_position_rows(&s, false);
+    assert!(s.pick_all_layers());
+    let all = [a, b, group, owner, upper, mask, top];
+    assert_eq!(s.shared.lock().doc.chosen(), all);
+    let missing = LayerId(u64::MAX);
+    assert!(s.shared.lock().doc.layer(missing).is_none());
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    assert_eq!(before.document.chosen(), all);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 90., y: 90., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    let unchanged = || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.shared.lock().doc.chosen(), all);
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    };
+    // In particular, a missing selection formerly cleared all real picks
+    // before discovering no such row, returning false without an undo.
+    assert!(!s.select_layer(missing.0));
+    unchanged();
+    assert!(!s.pick_layer(missing.0));
+    unchanged();
+    assert!(!s.pick_layer(owner.0));
+    unchanged();
+    assert!(!s.pick_all_layers());
+    unchanged();
+    assert!(!s.select_layer(missing.0));
+    unchanged();
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.document.chosen(), all);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Genuine chosen-set edits preserve their original settlement policy
+    // and exact document history, including a same-current selection
+    // that really removes other picks. Each starts with actual new input.
+    let mut states = vec![painted.document.clone()];
+    for action in 0..4 {
+        activate();
+        let old = actual(&s);
+        let mut expected = old.document.clone();
+        let p = points(67., 1000. + f64::from(action) * 100.);
+        s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+        s.stroke_add(vec![p[1]]);
+        assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+        let changed = match action {
+            0 => {
+                assert!(expected.set_current(owner));
+                assert!(expected.clear_picks());
+                s.select_layer(owner.0)
+            }
+            1 => {
+                // Once only the current owner is chosen, the identical
+                // request is idempotent success and cannot finish the pen.
+                let held = pending();
+                assert!(s.select_layer(owner.0));
+                assert!(actual(&s) == old);
+                assert!(pending() == held);
+                assert!(expected.toggle_pick(upper));
+                s.pick_layer(upper.0)
+            }
+            2 => {
+                assert!(expected.pick_all());
+                s.pick_all_layers()
+            }
+            _ => {
+                assert!(expected.set_current(top));
+                assert!(expected.clear_picks());
+                s.select_layer(top.0)
+            }
+        };
+        assert!(changed && expected != old.document);
+        assert!(s.shared.lock().wet_pending.is_none());
+        assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+        s.stroke_add(vec![p[2]]);
+        s.stroke_end(vec![p[3]]);
+        let changed = actual(&s);
+        assert_eq!(changed.document, expected);
+        row_bytes_equal(&changed, &painted);
+        assert_eq!(changed.history.0, old.history.0 + 1);
+        assert_eq!(s.wet_material_receipt(), Some(receipt));
+        assert_eq!(s.wet_cohort_receipt(), age);
+        states.push(changed.document);
+    }
+    for expected in states[..states.len() - 1].iter().rev() {
+        assert!(s.undo().is_some());
+        let actual = actual(&s);
+        assert_eq!(&actual.document, expected);
+        row_bytes_equal(&actual, &painted);
+    }
+    for expected in states.iter().skip(1) {
+        assert!(s.redo().is_some());
+        let actual = actual(&s);
+        assert_eq!(&actual.document, expected);
+        row_bytes_equal(&actual, &painted);
+    }
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_invalid_and_repeated_layer_choices_preserve_legacy_wet_pen() {
+    layer_choice_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_invalid_and_repeated_layer_choices_preserve_aged_wet_pen_and_picks() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    layer_choice_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_invalid_and_repeated_layer_choices_preserve_ordinary_pen() {
+    let g = gpu().expect("native ordinary pen and selection custody require GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.8, 0.1, 0.2);
+    let owner = s.shared.lock().doc.current();
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    let unchanged = || {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    };
+    assert!(!s.select_layer(u64::MAX));
+    unchanged();
+    assert!(s.select_layer(owner.0));
+    unchanged();
+    assert!(!s.pick_layer(owner.0));
+    unchanged();
+    assert!(!s.pick_layer(u64::MAX));
+    unchanged();
+    // On the actual one-row document, every layer is already chosen.
+    assert!(!s.pick_all_layers());
+    unchanged();
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    assert_ne!(painted.layers[0].2, blank.layers[0].2);
+
+    // Actually changing the current layer remains a real command. It
+    // finishes the old ordinary pen, then records the choice separately.
+    let other = LayerId(s.add_layer());
+    let before = actual(&s);
+    let p = points(67., 500.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1], p[2]]);
+    assert!(s.shared.lock().stroke.is_some());
+    assert!(s.select_layer(owner.0));
+    assert!(s.shared.lock().stroke.is_none());
+    let changed = actual(&s);
+    assert_eq!(changed.document.current(), owner);
+    assert_eq!(changed.history.0, before.history.0 + 2);
+    assert_eq!(changed.layers[0].2, painted.layers[0].2);
+    let find = |x: &Actual| x.layers.iter().position(|r| r.0 == other).unwrap();
+    assert_ne!(changed.layers[find(&changed)].2, before.layers[find(&before)].2);
+    s.stroke_end(vec![p[3]]);
+    assert_eq!(actual(&s), changed);
+    assert!(s.undo().is_some());
+    let unselected = actual(&s);
+    assert_eq!(unselected.document.current(), other);
+    row_bytes_equal(&unselected, &changed);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &before);
+    assert_eq!(g.errors(), 0);
+}
+
 #[test]
 fn actual_redundant_numeric_and_row_reorder_do_not_finish_an_ordinary_pen() {
     let g = gpu().expect("actual ordinary reorder GPU"); // i18n: literal

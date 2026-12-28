@@ -707,16 +707,23 @@ impl CanvasSession {
     /// unless nothing changes.
     pub fn select_layer(&self, id: u64) -> bool {
         let id = LayerId(id);
+        let selected = |d: &Document| d.layer(id).is_some() && d.current() == id && d.picked().is_empty();
+        let needed = |d: &Document| d.layer(id).is_some() && !selected(d);
         {
             let st = self.shared.lock();
-            if st.doc.current() == id && st.doc.picked().is_empty() {
-                return st.doc.layer(id).is_some();
+            if !needed(&st.doc) {
+                return selected(&st.doc);
             }
         }
         let ok = self
-            .change(crate::message!("select layer"), |d| {
+            .change_noted_if(crate::message!("select layer"), None, Some(&needed), |d| {
+                // Confirm the target before clearing the old real picks.
+                // A stale row must not lose choices without a history step.
+                if !needed(d) || !d.set_current(id) {
+                    return None;
+                }
                 d.clear_picks();
-                d.set_current(id).then_some(())
+                Some(())
             })
             .is_some();
         // the onion skins follow the current frame
@@ -732,17 +739,24 @@ impl CanvasSession {
             // the layers but this one dimmed now
             self.shared.frame(st);
         }
-        ok
+        ok || selected(&st.doc)
     }
 
     /// Picks layer `id` to act on with the current one, or unpicks it: an undo step.
     pub fn pick_layer(&self, id: u64) -> bool {
-        self.change(crate::message!("pick layer"), |d| d.toggle_pick(LayerId(id)).then_some(())).is_some()
+        let id = LayerId(id);
+        let needed = |d: &Document| d.current() != id && d.layer(id).is_some();
+        self.change_noted_if(crate::message!("pick layer"), None, Some(&needed), |d| d.toggle_pick(id).then_some(()))
+            .is_some()
     }
 
     /// Picks every layer: an undo step.
     pub fn pick_all_layers(&self) -> bool {
-        self.change(crate::message!("select all layers"), |d| d.pick_all().then_some(())).is_some()
+        // Groups and masks count here, exactly as in Document::pick_all.
+        // Repeating an already complete selection is not a pen boundary.
+        let needed = |d: &Document| d.layers().iter().any(|l| l.id != d.current() && !d.is_picked(l.id));
+        self.change_noted_if(crate::message!("select all layers"), None, Some(&needed), |d| d.pick_all().then_some(()))
+            .is_some()
     }
 
     /// The current and picked layers, bottom first.
