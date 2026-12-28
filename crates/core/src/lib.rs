@@ -530,7 +530,8 @@ pub use project::finder_prepare::{
     FinderPrepareError, FinderPublicPreview, FinderRasterPreparation, PreparedFinderLayer, PreparedFinderRaster,
 };
 pub use project::native_backup::{
-    EarlierCopyOffer, EarlierCopyReview, NativeBackupError, NativeBackupReceipt, export_saved_native_backup,
+    EarlierCopyOffer, EarlierCopyReview, NativeBackupError, NativeBackupReceipt, export_reviewed_saved_native_backup,
+    export_saved_native_backup,
 };
 pub use project::openraster;
 pub use project::{

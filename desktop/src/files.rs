@@ -1964,12 +1964,51 @@ fn confirm_compatible_material_copy() -> bool {
         .set_buttons(MessageButtons::OkCancel).show()==MessageDialogResult::Ok
 }
 
+/// The native backup worker owns the exact selected saved-row review and
+/// its real closed-artwork lease through final archive publication.
+struct ReviewedNativeBackup {
+    source: crate::gallery::ReviewedArtwork,
+    _lease: std::fs::File,
+}
+
+impl ReviewedNativeBackup {
+    fn hold(source: crate::gallery::ReviewedArtwork, locks: &Path) -> Result<Self, String> {
+        if !source.still_current() {
+            return Err(changed_gallery_share().to_owned());
+        }
+        let lease = crate::held_artwork::hold_native_backup(&source.artwork().dir, locks)?;
+        if !source.still_current() {
+            return Err(changed_gallery_share().to_owned());
+        }
+        Ok(Self { source, _lease: lease })
+    }
+
+    fn write(
+        self,
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(f32),
+    ) -> Result<menrva_core::NativeBackupReceipt, menrva_core::NativeBackupError> {
+        menrva_core::export_reviewed_saved_native_backup(
+            Path::new(&self.source.artwork().dir),
+            path,
+            cancelled,
+            progress,
+            &|| self.source.still_current(),
+        )
+    }
+}
+
 /// Native saved-project backup is distinct from a compatible image or
 /// layered package. It includes the exact saved private material and active
 /// undo files, plus saved embedded references and About pictures. The first
 /// version explicitly excludes time-lapse and previous-version copies.
-pub fn share_native_backup(a: &menrva_core::GalleryArtwork, card: &mut crate::export_card::ExportCard) {
+pub fn share_native_backup(source: crate::gallery::ReviewedArtwork, card: &mut crate::export_card::ExportCard) {
     if card.busy() {
+        return;
+    }
+    if !source.still_current() {
+        tell(tr("Can't make native backup"), changed_gallery_share());
         return;
     }
     use rfd::{MessageButtons, MessageDialogResult};
@@ -1980,31 +2019,34 @@ pub fn share_native_backup(a: &menrva_core::GalleryArtwork, card: &mut crate::ex
     if !accepted {
         return;
     }
+    if !source.still_current() {
+        tell(tr("Can't make native backup"), changed_gallery_share());
+        return;
+    }
     let Some(path) = dialog()
         .set_title(tr("Share native project backup"))
         .add_filter(tr("Native project backup"), &["pcbak"])
-        .set_file_name(format!("{}.pcbak", export_file_name(a.name.clone(), false)))
+        .set_file_name(format!("{}.pcbak", export_file_name(source.artwork().name.clone(), false)))
         .save_file()
     else {
         return;
     };
     let path = with_extension(path, "pcbak");
-    // Acquire the saved-owner guard before the export is handed off. Do not
-    // use the ordinary Gallery lock's fail-open behavior for exact backups.
-    let lease = match crate::held_artwork::hold_native_backup(&a.dir, &crate::held_artwork::locks()) {
-        Ok(lease) => lease,
+    // Both the informative warning and the file picker can take time.
+    // Acquire the actual saved-owner guard on the original review, not a
+    // fresh path selection, before sending the worker away.
+    let source = match ReviewedNativeBackup::hold(source, &crate::held_artwork::locks()) {
+        Ok(source) => source,
         Err(e) => {
             tell(tr("Can't make native backup"), &e);
             return;
         }
     };
-    let source = PathBuf::from(&a.dir);
     let progress = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let following = Arc::clone(&progress);
     let exporting = card.start(move || f32::from_bits(following.load(std::sync::atomic::Ordering::Relaxed)));
     write_meanwhile(false, move || {
-        let _lease = lease;
-        let result = menrva_core::export_saved_native_backup(&source, &path, &|| exporting.cancelled(), &|v| {
+        let result = source.write(&path, &|| exporting.cancelled(), &|v| {
             progress.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed)
         });
         exporting.ended(result.is_ok());
@@ -3796,6 +3838,170 @@ the run before's line
         drop(pending);
         assert_eq!(std::fs::read(owned_directory.join(name)).unwrap(), b"new directory bytes");
         assert_eq!(std::fs::read(retained_directory.join(name)).unwrap(), b"original ready bytes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_backup_retains_review_and_lease_through_exact_archive_publication() {
+        use crate::gallery::ReviewedShare;
+        use menrva_core::NativeBackupError;
+        use std::cell::Cell;
+        let root = folder("gallery-reviewed-native-backup");
+        let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let locks = root.join("fixture-locks");
+        let destination = root.join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let seed = |rgba: [u8; 4]| {
+            let session = CanvasSession::new(12, 10);
+            assert!(session.prepare_offscreen());
+            let id = session
+                .insert_image(menrva_core::ThumbnailImage { width: 12, height: 10, rgba: rgba.repeat(120) }, false)
+                .unwrap();
+            let dir = store.new_folder(None);
+            assert!(session.save_if_idle(dir.clone()).unwrap());
+            (dir, id)
+        };
+        let (red, red_layer) = seed([255, 0, 0, 255]);
+        let (blue, blue_layer) = seed([0, 0, 255, 255]);
+        let reviewed = |dir: &str| {
+            ReviewedShare::capture(vec![store.published_artwork_at(dir).unwrap()])
+                .unwrap()
+                .into_artworks()
+                .next()
+                .unwrap()
+        };
+        let doc = |dir: &str| Path::new(dir).join("artwork.json");
+        let pixels = |dir: &str, id: u64| Path::new(dir).join(format!("layers/{id}.png"));
+        let red_pixels = std::fs::read(pixels(&red, red_layer)).unwrap();
+        let blue_pixels = std::fs::read(pixels(&blue, blue_layer)).unwrap();
+        let blue_doc = std::fs::read(doc(&blue)).unwrap();
+        let picked = destination.join("Chosen.pcbak");
+        let existing = destination.join("Previous.pcbak");
+        std::fs::write(&existing, b"earlier chosen destination").unwrap();
+        let unchanged_destination = || {
+            assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1, "no archive or staging artifact published");
+            assert_eq!(std::fs::read(&existing).unwrap(), b"earlier chosen destination");
+            assert!(!picked.exists());
+        };
+
+        // The actual saved artwork has been reviewed. A normal edit/save
+        // by another editor while the information dialog or picker waits
+        // cannot be treated as that original selected project.
+        let selected = reviewed(&red);
+        let edit = CanvasSession::open(red.clone()).unwrap();
+        assert!(edit.prepare_offscreen());
+        assert!(edit.set_name("Revised after picker".to_owned()));
+        assert!(edit.save_if_idle(red.clone()).unwrap());
+        drop(edit);
+        let updated_doc = std::fs::read(doc(&red)).unwrap();
+        assert!(!selected.still_current());
+        assert_eq!(ReviewedNativeBackup::hold(selected, &locks).err().unwrap(), changed_gallery_share());
+        unchanged_destination();
+
+        // A fresh source selection cannot acquire the real lease while
+        // another desktop window owns it, or without an actual lock folder.
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&red, &locks));
+        assert!(ReviewedNativeBackup::hold(reviewed(&red), &locks).is_err());
+        other.keep_only(&[]);
+        let bad_locks = root.join("not-a-lock-folder");
+        std::fs::write(&bad_locks, b"unrelated file").unwrap();
+        assert!(ReviewedNativeBackup::hold(reviewed(&red), &bad_locks).is_err());
+        assert_eq!(std::fs::read(&bad_locks).unwrap(), b"unrelated file");
+        unchanged_destination();
+
+        // The worker owns the original review even between acquisition
+        // and its first plan, and refuses a new valid saved metadata file.
+        let job = ReviewedNativeBackup::hold(reviewed(&red), &locks).unwrap();
+        assert!(!other.take(&red, &locks));
+        let mut newer = updated_doc.clone();
+        newer.push(b' ');
+        std::fs::write(doc(&red), &newer).unwrap();
+        assert!(matches!(job.write(&picked, &|| false, &|_| {}), Err(NativeBackupError::Changed)));
+        unchanged_destination();
+        assert!(other.take(&red, &locks), "a refused job released its lease");
+        other.keep_only(&[]);
+
+        // A vanished saved source after acquiring the lease is also a
+        // clear stale-selection refusal, even before path resolution.
+        let job = ReviewedNativeBackup::hold(reviewed(&red), &locks).unwrap();
+        let away = root.join("temporarily-away");
+        std::fs::rename(&red, &away).unwrap();
+        assert!(matches!(job.write(&picked, &|| false, &|_| {}), Err(NativeBackupError::Changed)));
+        assert_eq!(std::fs::read(away.join("artwork.json")).unwrap(), newer);
+        std::fs::rename(&away, &red).unwrap();
+        unchanged_destination();
+
+        // This is the actual worker and independent core archive verifier.
+        // At 0.95 all source and archive bytes were already checked. A
+        // different entirely valid saved project at the same name must
+        // still refuse before publishing, leaving both original trees.
+        let job = ReviewedNativeBackup::hold(reviewed(&red), &locks).unwrap();
+        let retained = root.join("retained-original");
+        let observed = Cell::new(false);
+        let late = job.write(&picked, &|| false, &|fraction| {
+            if fraction == 0.95 {
+                assert!(!observed.replace(true));
+                let mut contender = crate::held_artwork::Held::default();
+                assert!(!contender.take(&red, &locks), "strict lease holds through archive verification");
+                std::fs::rename(&red, &retained).unwrap();
+                std::fs::rename(&blue, &red).unwrap();
+            }
+        });
+        assert!(observed.get());
+        assert!(matches!(late, Err(NativeBackupError::Changed)));
+        unchanged_destination();
+        assert_eq!(std::fs::read(retained.join("artwork.json")).unwrap(), newer);
+        assert_eq!(std::fs::read(retained.join(format!("layers/{red_layer}.png"))).unwrap(), red_pixels);
+        assert_eq!(std::fs::read(doc(&red)).unwrap(), blue_doc);
+        assert_eq!(std::fs::read(pixels(&red, blue_layer)).unwrap(), blue_pixels);
+        std::fs::rename(&red, &blue).unwrap();
+        std::fs::rename(&retained, &red).unwrap();
+        assert!(other.take(&red, &locks));
+        other.keep_only(&[]);
+
+        // Existing exact destination refusal and late Cancel are unchanged.
+        let refused = ReviewedNativeBackup::hold(reviewed(&red), &locks).unwrap();
+        assert!(matches!(refused.write(&existing, &|| false, &|_| {}), Err(NativeBackupError::Exists)));
+        unchanged_destination();
+        let cancelled = Cell::new(false);
+        let job = ReviewedNativeBackup::hold(reviewed(&red), &locks).unwrap();
+        assert!(matches!(
+            job.write(&picked, &|| cancelled.get(), &|fraction| {
+                if fraction == 0.95 {
+                    cancelled.set(true);
+                }
+            }),
+            Err(NativeBackupError::Cancelled)
+        ));
+        unchanged_destination();
+
+        // Only a fresh explicit review and retry can publish to that same
+        // picked path. Restore the actual portable archive and verify its
+        // editable native document, exact layer bytes and rendered pixels.
+        let job = ReviewedNativeBackup::hold(reviewed(&red), &locks).unwrap();
+        let receipt = job.write(&picked, &|| false, &|_| {}).unwrap();
+        let archive = std::fs::read(&picked).unwrap();
+        let restored_store =
+            menrva_core::ArtworkStore::open(root.join("restored-gallery").to_string_lossy().into_owned());
+        let (restored, verified) = restored_store.restore_native_backup(&picked, None, &|| false, &|_| {}).unwrap();
+        assert_eq!(receipt, verified);
+        assert_eq!(std::fs::read(doc(&restored)).unwrap(), newer);
+        assert_eq!(std::fs::read(pixels(&restored, red_layer)).unwrap(), red_pixels);
+        let reopened = CanvasSession::open(restored).unwrap();
+        assert!(reopened.prepare_offscreen());
+        let picture = root.join("restored.png");
+        reopened.export_png(picture.to_string_lossy().into_owned()).unwrap();
+        assert!(image::open(&picture).unwrap().to_rgba8().pixels().all(|p| p.0 == [255, 0, 0, 255]));
+        drop(reopened);
+        assert_eq!(std::fs::read(&picked).unwrap(), archive);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"earlier chosen destination");
+        assert_eq!(std::fs::read(doc(&red)).unwrap(), newer);
+        assert_eq!(std::fs::read(pixels(&red, red_layer)).unwrap(), red_pixels);
+        assert_eq!(std::fs::read(doc(&blue)).unwrap(), blue_doc);
+        assert_eq!(std::fs::read(pixels(&blue, blue_layer)).unwrap(), blue_pixels);
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 2);
+        drop((store, restored_store, other));
         std::fs::remove_dir_all(root).unwrap();
     }
 

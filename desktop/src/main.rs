@@ -1816,9 +1816,9 @@ impl App {
             }
             Some(gallery::Asked::DragOut(artwork)) => self.drag_out(&artwork),
             // opened (read as Open reads it), then shared
-            Some(gallery::Asked::NativeBackup(artwork)) => {
+            Some(gallery::Asked::NativeBackup(source)) => {
                 if !busy && self.session.is_none() {
-                    files::share_native_backup(&artwork, &mut self.ui.export_card);
+                    files::share_native_backup(source, &mut self.ui.export_card);
                 }
             }
             Some(gallery::Asked::ShareAnimated(source, format)) => {

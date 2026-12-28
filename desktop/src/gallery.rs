@@ -204,7 +204,7 @@ pub enum Asked {
     /// The artwork opened to be shared as this animation, the gallery back after.
     ShareAnimated(ReviewedArtwork, Animated),
     /// A separate exact saved-project archive, from one closed artwork.
-    NativeBackup(GalleryArtwork),
+    NativeBackup(ReviewedArtwork),
     /// The artwork lifted and dragged out of the window: handed to the system as a file.
     DragOut(GalleryArtwork),
 }
@@ -3240,7 +3240,10 @@ impl Gallery {
                 self.end_selecting();
                 Some(Asked::ShareAnimated(first, format))
             }
-            ShareRow::NativeBackup => share.artworks.into_iter().next().map(Asked::NativeBackup),
+            ShareRow::NativeBackup => {
+                let Sharing { artworks, sources, .. } = share;
+                ReviewedShare { artworks, sources }.into_artworks().next().map(Asked::NativeBackup)
+            }
         }
     }
 
@@ -8441,7 +8444,18 @@ mod tests {
         shown.gallery.begin_share(vec![one.clone()], None, "One".into());
         shown.frame(Vec::new());
         let _ = shown.frame(vec![Event::PointerMoved(at), Shown::button(at, true)]);
-        assert!(matches!(shown.frame(vec![Shown::button(at,false)]),Some(Asked::NativeBackup(a)) if a.dir==one.dir));
+        let checks = SHARE_SOURCE_CHECKS.with(|work| work.get());
+        let Some(Asked::NativeBackup(source)) = shown.frame(vec![Shown::button(at, false)]) else {
+            panic!("single native backup source did not dispatch")
+        };
+        assert_eq!(SHARE_SOURCE_CHECKS.with(|work| work.get()), checks + 1, "dispatch moves its original receipt");
+        assert_eq!(source.artwork(), &one);
+        assert!(source.still_current());
+        let doc = std::path::Path::new(&one.dir).join("artwork.json");
+        let mut changed = std::fs::read(&doc).unwrap();
+        changed.push(b' ');
+        std::fs::write(&doc, changed).unwrap();
+        assert!(!source.still_current(), "the later picker must not recapture this new saved source");
         let _ = std::fs::remove_dir_all(root);
     }
 

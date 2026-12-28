@@ -1378,6 +1378,25 @@ pub fn export_saved_native_backup(
     cancelled: &dyn Fn() -> bool,
     progress: &dyn Fn(f32),
 ) -> Result<NativeBackupReceipt> {
+    export_reviewed_saved_native_backup(source, target, cancelled, progress, &|| true)
+}
+
+/// Native host variant for an earlier reviewed saved source. The caller
+/// keeps its actual closed-artwork lease and supplies the original source
+/// observation, not a newly captured one. The archive's independent exact
+/// byte/manifest checks and exclusive publication remain unchanged.
+pub fn export_reviewed_saved_native_backup(
+    source: &Path,
+    target: &Path,
+    cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(f32),
+    reviewed: &dyn Fn() -> bool,
+) -> Result<NativeBackupReceipt> {
+    // A vanished or replaced reviewed row is a stale selection, not an
+    // invitation to resolve the current filesystem name as another source.
+    if !reviewed() {
+        return Err(NativeBackupError::Changed);
+    }
     if !fs::symlink_metadata(source)?.file_type().is_dir() {
         return Err(invalid("source is not a saved Gallery directory"));
     }
@@ -1390,6 +1409,11 @@ pub fn export_saved_native_backup(
     }
     if fs::symlink_metadata(&target).is_ok() {
         return Err(NativeBackupError::Exists);
+    }
+    // The picker or warning may have waited while the saved project changed.
+    // Refuse before reading/planning or allocating a private archive stage.
+    if !reviewed() {
+        return Err(NativeBackupError::Changed);
     }
     let source = plan(&root, cancelled)?;
     let (part, out) = create_part(&parent)?;
@@ -1447,8 +1471,14 @@ pub fn export_saved_native_backup(
     }
     progress(0.95);
     check_cancel(cancelled)?;
+    // The archive itself is exact, but that is not permission to back up
+    // a different saved Gallery owner. Check the original review again
+    // after the actual source and archive reads, before final publication.
+    if !reviewed() {
+        return Err(NativeBackupError::Changed);
+    }
     // Atomic no-overwrite, with completed staging identity revalidated
-    // after the last progress callback and cancellation gate.
+    // after the last progress callback and cancellation/review gates.
     part.publish_new(name, &seal)?;
     progress(1.0);
     Ok(receipt(&manifest, &bytes))
