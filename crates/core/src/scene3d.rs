@@ -1775,11 +1775,24 @@ impl CanvasSession {
     }
 
     pub fn set_model_exposure(&self, exposure: f32) {
+        if !exposure.is_finite() {
+            return;
+        }
+        let exposure = exposure.clamp(0.0, MOST_EXPOSURE);
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return };
-        if exposure.is_finite() {
-            scene.exposure = exposure.clamp(0.0, MOST_EXPOSURE);
+        if scene.exposure == exposure {
+            return;
         }
+        scene.exposure = exposure;
+        // Exposure is just a CPU-side view parameter. A picture can be asked
+        // for before the window draws again, so publish it to that view now.
+        if let Some(view) = scene.view.as_mut() {
+            view.set_exposure(exposure);
+        }
+        // Exposure is saved with the artwork. A saved receipt or a cached
+        // loupe must no longer acknowledge the previous exposure.
+        st.revision += 1;
         self.shared.frame(&mut st);
     }
 
@@ -6687,6 +6700,224 @@ mod tests {
             assert!(ModelEnvironmentCompass::from_axes(None, false, 1.0, [[invalid; 3]; 6]).is_none());
             assert!(ModelEnvironmentCompass::from_axes(None, false, invalid, [[1.; 3]; 6]).is_none());
         }
+    }
+
+    #[test]
+    fn actual_model_exposure_alone_is_a_durable_edit_and_effective_noops_are_not() {
+        use std::time::{Duration, Instant};
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Exposure".into(), 64).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-exposure-autosave-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::sync::Arc<CanvasSession>, std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.0.stop_autosave();
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let _cleanup = Cleanup(s.clone(), dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let saved = || -> super::SavedModel {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("artwork.json")).unwrap()).unwrap();
+            serde_json::from_value(value["model"].clone()).unwrap()
+        };
+        s.save(path.clone()).unwrap();
+        let original = s.edits();
+        assert_eq!((s.edits_saved(), s.model_exposure(), saved().exposure), (Some(original), 1.0, None));
+        for invalid_or_same in [1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            s.set_model_exposure(invalid_or_same);
+            assert_eq!((s.edits(), s.model_exposure()), (original, 1.0));
+        }
+        let history = s.steps_ahead();
+        // The actual worker starts from an already durable, matching receipt.
+        // Exposure only: no paint, window frame, camera move or explicit second save.
+        s.clone().keep_saved_since(path.clone(), Duration::from_millis(20), Duration::from_millis(5), original);
+        let wait = |value, edits| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while s.edits_saved() != Some(edits) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(s.edits_saved(), Some(edits), "exposure-only edit was not acknowledged by the actual autosaver");
+            assert_eq!(saved().exposure, value);
+            assert_eq!(s.steps_ahead(), history, "an exposure setting is not a paint undo step");
+        };
+
+        s.set_model_exposure(0.25);
+        assert_eq!(s.edits(), original + 1);
+        s.set_model_exposure(0.25);
+        assert_eq!(s.edits(), original + 1);
+        wait(Some(0.25), original + 1);
+        let reopen = CanvasSession::open_to_read(path.clone()).unwrap();
+        assert_eq!(reopen.model_exposure(), 0.25);
+        drop(reopen);
+
+        s.set_model_exposure(50.0);
+        assert_eq!((s.edits(), s.model_exposure()), (original + 2, super::MOST_EXPOSURE));
+        s.set_model_exposure(6.0);
+        assert_eq!(s.edits(), original + 2, "same clamped exposure must not be another edit");
+        wait(Some(super::MOST_EXPOSURE), original + 2);
+
+        s.set_model_exposure(-1.0);
+        assert_eq!((s.edits(), s.model_exposure()), (original + 3, 0.0));
+        s.set_model_exposure(-2.0);
+        assert_eq!(s.edits(), original + 3);
+        wait(Some(0.0), original + 3);
+
+        s.set_model_exposure(1.0);
+        assert_eq!(s.edits(), original + 4);
+        wait(None, original + 4); // default remains omitted in the existing saved format
+        s.stop_autosave();
+        assert_eq!(CanvasSession::open(path).unwrap().model_exposure(), 1.0);
+        eprintln!(
+            "ACTUAL MODEL EXPOSURE AUTOSAVE EXECUTED: four exposure-only publications, clamping and no-op receipts"
+        );
+    }
+
+    #[test]
+    fn actual_model_exposure_updates_picture_and_loupe_before_frame_and_retires_old_cache_after_frame() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Exposure".into(), 64).unwrap();
+        assert!(s.set_model_texture(0, 0, [182u8, 120, 65, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 1, [95u8, 95, 95, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL EXPOSURE PICTURE GPU");
+        }
+        frame(&s, 200);
+        s.choose_channel_tile(1);
+        frame(&s, 200);
+        s.set_color(1.0, 1.0, 1.0);
+        dab(&s);
+        assert!(s.info().can_undo);
+        assert_eq!(s.submesh_at(100.0, 100.0), Some(0));
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            assert!(st.frame_thread.is_none() && st.lapse_wanted.is_none());
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.orbit().unwrap(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+                scene.lights.clone(),
+                scene.environment_name.clone(),
+            )
+        };
+        let before = owner();
+        let side = 13;
+        let capture = || {
+            let p = s.pick(100.0, 100.0, side).unwrap();
+            assert!(p.rgb.is_some() && !p.from_layer);
+            assert_eq!(owner(), before);
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let seen = scene.seen.as_ref().unwrap();
+            assert_eq!((seen.revision, seen.size, seen.orbit), (st.revision, (200, 200), scene.orbit().unwrap()));
+            (p, seen.pixels.as_ptr() as usize, seen.revision)
+        };
+        let control = |p: &crate::pick::Pick| {
+            frame(&s, 200);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let pixels = scene
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(gpu, 200, 200, [f64::from(r), f64::from(g), f64::from(b), 1.0])
+                .unwrap();
+            assert_eq!(scene.seen.as_ref().unwrap().pixels, pixels);
+            assert_eq!(p.pixels, super::window_round(&pixels, (200, 200), (100.0, 100.0), side));
+        };
+        let centre = ((side as usize / 2) * side as usize + side as usize / 2) * 4;
+        let initial = capture();
+        assert!(initial.0.pixels[centre..centre + 3].iter().any(|c| *c > 0));
+        let edits = s.edits();
+
+        s.set_model_exposure(0.0);
+        assert_eq!(s.edits(), edits + 1);
+        let dark = capture(); // no intervening frame; GPU's original shader gets the new exposure
+        assert_eq!(&dark.0.pixels[centre..centre + 4], &[0, 0, 0, 255]);
+        assert_eq!(dark.0.rgb, initial.0.rgb);
+        assert_ne!(dark.2, initial.2);
+        control(&dark.0);
+        for same in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            s.set_model_exposure(same);
+        }
+        let repeated = capture();
+        assert_eq!((repeated.1, repeated.2, s.edits()), (dark.1, dark.2, edits + 1));
+        assert_eq!(repeated.0.pixels, dark.0.pixels);
+
+        s.set_model_exposure(0.5);
+        frame(&s, 200); // even if a normal frame arrived first, the old loupe cannot be reused
+        let half = capture();
+        assert_ne!(half.0.pixels, dark.0.pixels);
+        assert_ne!(half.2, dark.2);
+        assert_eq!(half.0.rgb, initial.0.rgb);
+        control(&half.0);
+
+        // A different exposure saved immediately without a loupe or window frame.
+        // Both the saved metadata and the picture must represent the same view.
+        s.set_model_exposure(1.5);
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-exposure-picture-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        assert_eq!(s.edits_saved(), Some(s.edits()));
+        assert_eq!(s.edits(), edits + 3);
+        assert_eq!(owner(), before);
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("artwork.json")).unwrap()).unwrap();
+        let saved: super::SavedModel = serde_json::from_value(value["model"].clone()).unwrap();
+        assert_eq!(saved.exposure, Some(1.5));
+        let n = super::THUMBNAIL_SIDE;
+        let actual = crate::project::read_png(&dir.join("thumbnail.png"), n, n).unwrap();
+        frame(&s, 200);
+        let want = {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let pixels = st
+                .scene
+                .as_mut()
+                .unwrap()
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(gpu, n, n, [f64::from(r), f64::from(g), f64::from(b), 1.0])
+                .unwrap();
+            crate::project::thumbnail(&pixels, n, n, n).2
+        };
+        assert_eq!(actual, want);
+        assert_eq!(CanvasSession::open(path).unwrap().model_exposure(), 1.5);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        eprintln!(
+            "ACTUAL MODEL EXPOSURE PICTURE EXECUTED: before/after frame, cache, immediate save, separate paint RGB"
+        );
     }
 
     #[test]
