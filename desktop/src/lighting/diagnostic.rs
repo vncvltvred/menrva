@@ -4,8 +4,6 @@
 use egui::{Color32, Response, Sense, Ui, vec2};
 use menrva_core::{CanvasSession, ModelEnvironmentCompass, ModelEnvironmentCompassUnavailable, tr};
 
-const AXES: [&str; 6] = ["Right (+X)", "Left (-X)", "Up (+Y)", "Down (-Y)", "Toward viewer (+Z)", "Away (-Z)"];
-
 fn number(value: f64) -> String {
     if value == 0.0 || (0.001..100.0).contains(&value) { format!("{value:.3}") } else { format!("{value:.3e}") }
 }
@@ -38,10 +36,14 @@ fn report(ui: &mut Ui, report: &ModelEnvironmentCompass) {
     ui.small(tr(
         "Illustrative sRGB swatches use one common maximum channel. Value bars share the six-plane maximum Y.",
     ));
-    for (i, label) in AXES.into_iter().enumerate() {
+    for (i, label) in
+        [tr("Right (+X)"), tr("Left (-X)"), tr("Up (+Y)"), tr("Down (-Y)"), tr("Toward viewer (+Z)"), tr("Away (-Z)")]
+            .into_iter()
+            .enumerate()
+    {
         let rgb = report.linear_rgb[i];
         let y = report.relative_y[i];
-        ui.label(tr(label));
+        ui.label(label);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(24.0, 15.0), Sense::hover());
             ui.painter().rect_filled(rect, 2.0, swatch(rgb, white));
@@ -101,7 +103,7 @@ fn unavailable(ui: &mut Ui, error: ModelEnvironmentCompassUnavailable) {
 /// The closed heading does not even ask the model owner for a report.
 pub(super) fn show(ui: &mut Ui, session: &CanvasSession) -> Response {
     egui::CollapsingHeader::new(tr("Environment value compass"))
-        .id_salt("environment value compass")
+        .id_salt("environment value compass") // i18n: literal — stable widget ID
         .default_open(false)
         .show(ui, |ui| match session.model_environment_compass() {
             Ok(value) => report(ui, &value),

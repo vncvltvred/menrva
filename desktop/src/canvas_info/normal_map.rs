@@ -15,15 +15,15 @@ pub(super) struct NormalMapPanel {
 
 fn error_text(error: ModelNormalMapStudyError) -> &'static str {
     match error {
-        ModelNormalMapStudyError::NoModel => "Open a 3D model first.",
-        ModelNormalMapStudyError::NoMap => "The selected texture set has no retained normal map.",
+        ModelNormalMapStudyError::NoModel => tr("Open a 3D model first."),
+        ModelNormalMapStudyError::NoMap => tr("The selected texture set has no retained normal map."),
         ModelNormalMapStudyError::InvalidMap(normal_diagnostic::Error::Dimensions) => {
-            "Normal map dimensions exceed the supported diagnostic range."
+            tr("Normal map dimensions exceed the supported diagnostic range.")
         }
         ModelNormalMapStudyError::InvalidMap(normal_diagnostic::Error::ByteLength) => {
-            "The retained normal map's byte length does not match its dimensions."
+            tr("The retained normal map's byte length does not match its dimensions.")
         }
-        ModelNormalMapStudyError::Changed => "The selected normal-map owner changed. Analyze the current map.",
+        ModelNormalMapStudyError::Changed => tr("The selected normal-map owner changed. Analyze the current map."),
     }
 }
 
@@ -122,7 +122,7 @@ fn show_study(ui: &mut Ui, study: &ModelNormalMapStudy) {
 impl NormalMapPanel {
     pub(super) fn show(&mut self, ui: &mut Ui, session: &CanvasSession) -> Response {
         egui::CollapsingHeader::new(tr("Selected normal-map orientation"))
-            .id_salt("selected normal map study")
+            .id_salt("selected normal map study") // i18n: literal — stable widget ID
             .default_open(false)
             .show(ui, |ui| {
                 if self.study.as_ref().is_some_and(|study| !session.model_normal_map_study_is_current(study)) {
@@ -148,7 +148,7 @@ impl NormalMapPanel {
                     }
                 }
                 if let Some(error) = self.notice {
-                    ui.label(tr(error_text(error)));
+                    ui.label(error_text(error));
                 }
                 if let Some(study) = &self.study {
                     show_study(ui, study);
@@ -229,7 +229,7 @@ mod tests {
         assert!(s.set_model_texture(0, 3, raw));
         let (_, stale) = frame(&mut panel, Vec::new());
         assert!(panel.study.is_none());
-        assert!(contains_text(&stale, tr(error_text(ModelNormalMapStudyError::Changed))));
+        assert!(contains_text(&stale, error_text(ModelNormalMapStudyError::Changed)));
         assert!(!contains_text(&stale, &exact.raw_sha256_hex()[..32]));
     }
 }
