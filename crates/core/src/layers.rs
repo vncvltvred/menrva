@@ -926,12 +926,34 @@ impl CanvasSession {
     /// Puts layer or group `id` and what is below it in a new group, or into the group below;
     /// returns the group's id.
     pub fn combine_down(&self, id: u64) -> Option<u64> {
-        self.change(crate::message!("combine down"), |d| d.combine_down(LayerId(id))).map(|g| g.0)
+        let id = LayerId(id);
+        // A lower private group may refuse the actual public root, even
+        // when both rows exist. Trial the engine's full reparenting
+        // admission instead of settling the pen on a refused command.
+        let needed = |d: &Document| d.clone().combine_down(id).is_some();
+        self.change_noted_if(crate::message!("combine down"), None, Some(&needed), |d| {
+            let mut trial = d.clone();
+            let group = trial.combine_down(id)?;
+            *d = trial;
+            Some(group.0)
+        })
     }
 
     /// Takes the layers out of group `id` and removes it.
     pub fn ungroup(&self, id: u64) -> bool {
-        self.change(crate::message!("ungroup"), |d| d.ungroup(LayerId(id)).then_some(())).is_some()
+        let id = LayerId(id);
+        // A stale non-group row is not an edit. Keep any actual refusal,
+        // including the engine's privacy admission, on disposable metadata.
+        let needed = |d: &Document| d.clone().ungroup(id);
+        self.change_noted_if(crate::message!("ungroup"), None, Some(&needed), |d| {
+            let mut trial = d.clone();
+            if !trial.ungroup(id) {
+                return None;
+            }
+            *d = trial;
+            Some(())
+        })
+        .is_some()
     }
 
     /// Replaces an unlocked group with no locked descendants with one

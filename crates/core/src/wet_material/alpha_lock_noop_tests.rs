@@ -2094,6 +2094,291 @@ fn actual_direct_row_copy_refusal_does_not_close_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+// Construct an admitted legacy private lower group and a public paint
+// owner above it. The engine refuses silently suppressing that public
+// row inside the lower group, but can later make a new mixed group.
+fn combine_ungroup_rows(s: &CanvasSession) -> [LayerId; 5] {
+    let a = s.shared.lock().doc.current();
+    s.set_color(0.7, 0.23, 0.1);
+    assert!(s.fill_layer(a.0));
+    let b = LayerId(s.add_layer());
+    s.set_color(0.1, 0.6, 0.8);
+    assert!(s.fill_layer(b.0));
+    let mask = LayerId(s.add_mask(b.0).unwrap());
+    let group = LayerId(s.combine_down(b.0).unwrap());
+    assert!(s.shared.lock().doc.set_private(group, true));
+    assert!(s.select_layer(group.0));
+    let owner = LayerId(s.add_layer());
+    let st = s.shared.lock();
+    assert_eq!(st.doc.layers().iter().map(|l| l.id).collect::<Vec<_>>(), [a, b, mask, group, owner]);
+    assert_eq!(st.doc.below(owner), Some(group));
+    assert_eq!(st.doc.group_of(owner), None);
+    assert_eq!(st.doc.mask_of(b), Some(mask));
+    assert!(st.doc.layer(group).unwrap().private);
+    assert!(!st.doc.layer(a).unwrap().private && !st.doc.layer(b).unwrap().private);
+    assert!(!st.doc.layer(owner).unwrap().private);
+    [owner, a, b, mask, group]
+}
+
+fn refused_combine_ungroup(s: &CanvasSession, ids: [LayerId; 5], unchanged: impl Fn()) {
+    let [owner, bottom, _, mask, _] = ids;
+    let before = s.shared.lock().doc.clone();
+    for id in [owner, bottom, mask, LayerId(u64::MAX)] {
+        let mut trial = before.clone();
+        assert!(trial.combine_down(id).is_none());
+        assert_eq!(trial, before);
+        assert!(s.combine_down(id.0).is_none());
+        unchanged();
+    }
+    for id in [owner, bottom, mask, LayerId(u64::MAX)] {
+        let mut trial = before.clone();
+        assert!(!trial.ungroup(id));
+        assert_eq!(trial, before);
+        assert!(!s.ungroup(id.0));
+        unchanged();
+    }
+}
+
+fn combine_ungroup_admission_fixture(
+    palette: Option<Arc<crate::spectral_palette::Palette>>,
+    curing: Option<CureSettings>,
+) {
+    let g = gpu().expect("native combine and ungroup material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let rows = combine_ungroup_rows(&s);
+    let [owner, a, b, mask, private_group] = rows;
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    refused_combine_ungroup(&s, rows, || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    });
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    let public = s.time_lapse_frame(32).unwrap();
+    let visible = composite(&s);
+
+    // A real ungroup transfers inherited privacy to the two actual
+    // paint roots and keeps the mask attached. As a genuine edit it
+    // still cancels another open Wet pen under the old policy.
+    activate();
+    let before_ungroup = actual(&s);
+    let mut expected = before_ungroup.document.clone();
+    assert!(expected.ungroup(private_group));
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert!(s.ungroup(private_group.0));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let ungrouped = actual(&s);
+    assert_eq!(ungrouped.document, expected);
+    assert!(ungrouped.document.layer(private_group).is_none());
+    assert!(ungrouped.document.layer(a).unwrap().private && ungrouped.document.layer(b).unwrap().private);
+    assert!(!ungrouped.document.layer(mask).unwrap().private && !ungrouped.document.layer(owner).unwrap().private);
+    assert_eq!(ungrouped.document.mask_of(b), Some(mask));
+    assert_eq!(ungrouped.document.current(), owner);
+    assert_eq!(ungrouped.history.0, before_ungroup.history.0 + 1);
+    row_bytes_equal(&ungrouped, &painted);
+    assert_eq!(s.time_lapse_frame(32).unwrap(), public);
+    assert_eq!(composite(&s), visible);
+
+    // Combining the public owner with the now independently private
+    // paint below it is legitimate: a new public parent keeps each
+    // root's existing privacy. Exercise the real admitted action too.
+    activate();
+    let before_combine = actual(&s);
+    let mut expected = before_combine.document.clone();
+    let group = expected.combine_down(owner).unwrap();
+    let p = points(76., 1500.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert_eq!(s.combine_down(owner.0), Some(group.0));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let combined = actual(&s);
+    assert_eq!(combined.document, expected);
+    assert_eq!(combined.document.group_of(owner), Some(group));
+    assert_eq!(combined.document.group_of(b), Some(group));
+    assert_eq!(combined.document.mask_of(b), Some(mask));
+    assert!(!combined.document.layer(group).unwrap().private);
+    assert!(combined.document.layer(b).unwrap().private);
+    assert!(!combined.document.layer(owner).unwrap().private);
+    assert_eq!(combined.history.0, before_combine.history.0 + 1);
+    row_bytes_equal(&combined, &painted);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    assert_eq!(s.time_lapse_frame(32).unwrap(), public);
+    assert_eq!(composite(&s), visible);
+
+    // Both real structural operations are independent steps. Undo
+    // and redo must carry the old privacy marker, current paint owner,
+    // exact native material/visible rows and unchanged public output.
+    for expected in [&ungrouped, &painted] {
+        assert!(s.undo().is_some());
+        let undone = actual(&s);
+        same_document_with_retained_ids(&expected.document, &undone.document);
+        row_bytes_equal(&undone, expected);
+        assert_eq!(s.time_lapse_frame(32).unwrap(), public);
+        assert_eq!(composite(&s), visible);
+    }
+    for expected in [&ungrouped, &combined] {
+        assert!(s.redo().is_some());
+        let redone = actual(&s);
+        same_document_with_retained_ids(&expected.document, &redone.document);
+        row_bytes_equal(&redone, expected);
+        assert_eq!(s.time_lapse_frame(32).unwrap(), public);
+        assert_eq!(composite(&s), visible);
+    }
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_combine_ungroup_refusal_preserves_legacy_wet_pen() {
+    combine_ungroup_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_combine_ungroup_refusal_preserves_aged_wet_pen_and_privacy() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    combine_ungroup_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_combine_ungroup_refusal_does_not_close_ordinary_pen() {
+    let g = gpu().expect("native ordinary pen and combine/ungroup requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let rows = combine_ungroup_rows(&s);
+    let [owner, _, _, _, group] = rows;
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.9, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    refused_combine_ungroup(&s, rows, || {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let find = |p: &Actual| p.layers.iter().position(|r| r.0 == owner).unwrap();
+    assert_ne!(painted.layers[find(&painted)].2, blank.layers[find(&blank)].2);
+
+    // A genuine structural edit still closes a real unlifted ordinary
+    // stroke, recording the ink and then the actual group edit.
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1], p[2]]);
+    assert!(s.shared.lock().stroke.is_some());
+    let mut expected = painted.document.clone();
+    assert!(expected.ungroup(group));
+    assert!(s.ungroup(group.0));
+    assert!(s.shared.lock().stroke.is_none());
+    let ungrouped = actual(&s);
+    assert_eq!(ungrouped.document, expected);
+    assert_eq!(ungrouped.history.0, painted.history.0 + 2);
+    assert_ne!(ungrouped.layers[find(&ungrouped)].2, painted.layers[find(&painted)].2);
+    s.stroke_end(vec![p[3]]);
+    assert_eq!(actual(&s), ungrouped);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    assert_eq!(undone.document, painted.document);
+    row_bytes_equal(&undone, &ungrouped);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &painted);
+    assert_eq!(g.errors(), 0);
+}
+
 fn delete_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
     let g = gpu().expect("native delete admission material custody requires GPU"); // i18n: literal
     let s = new_canvas(&g, 96, 96);
