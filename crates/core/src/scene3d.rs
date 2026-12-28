@@ -350,12 +350,20 @@ impl CanvasSession {
         self.shared.frame(st);
     }
 
-    /// Moves the picture being placed as `change` says.
+    /// Moves the picture being placed as `change` says, if the result can
+    /// still be represented by both its window box and its projection.
     fn change_picture(&self, change: impl FnOnce(&mut PicturePlace)) {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         if let Some(placing) = st.scene.as_mut().and_then(|s| s.placing.as_mut()) {
-            change(&mut placing.place);
+            let mut next = placing.place;
+            change(&mut next);
+            if !next.representable(placing.size) {
+                // Keep the last admitted geometry and its carried picture;
+                // do not partially apply the other components of this edit.
+                return;
+            }
+            placing.place = next;
             self.shared.frame(st);
         }
     }
@@ -1145,6 +1153,26 @@ impl PicturePlace {
             half: [size.0 as f32 / long * reach, size.1 as f32 / long * reach],
             turn: 0.0,
         }
+    }
+
+    /// Tests the actual f32 box and inverse used by the interface and the
+    /// projection shader, not just finite gesture inputs. A finite positive
+    /// scale can leave nonzero extents whose reciprocals overflow; a huge
+    /// finite extent can also give a zero inverse after doubling.
+    fn representable(self, size: (u32, u32)) -> bool {
+        if size.0 == 0
+            || size.1 == 0
+            || !self.turn.is_finite()
+            || !self.middle.iter().all(|v| v.is_finite())
+            || !self.half.iter().all(|v| v.is_finite() && *v != 0.0)
+        {
+            return false;
+        }
+        self.corners().iter().flatten().all(|v| v.is_finite())
+            && self
+                .to_picture(size)
+                .iter()
+                .all(|row| row.iter().all(|v| v.is_finite()) && (row[0] != 0.0 || row[1] != 0.0))
     }
 
     /// Its four corners on the window, clockwise from its top left.
@@ -6827,6 +6855,202 @@ mod tests {
         let flipped = super::PicturePlace { half: [-40.0, 20.0], ..place };
         let [x, _] = flipped.to_picture((80, 40));
         assert!((x[0] * 120.0 + x[1] * 90.0 + x[2]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn placed_picture_representability_checks_the_actual_inverse_and_corners() {
+        let size = (4096, 1);
+        let first = super::PicturePlace::first(size, (256, 160));
+        assert_eq!(first.middle, [128.0, 80.0]);
+        assert_eq!(first.half, [56.0, 0.013671875]);
+        assert!(first.representable(size));
+        // Actual native-review witness: the old positive-scale admission
+        // accepted finite nonzero f32 extents and a finite box, but inverse
+        // terms sent to the shader contained infinity/NaN.
+        let tiny = super::PicturePlace { half: first.half.map(|v| v * f32::MIN_POSITIVE), ..first };
+        assert!(tiny.half.iter().all(|h| h.is_finite() && *h != 0.0));
+        assert!(tiny.corners().iter().flatten().all(|v| v.is_finite()));
+        assert!(tiny.to_picture(size).iter().flatten().any(|v| !v.is_finite()));
+        assert!(!tiny.representable(size));
+
+        let flat_inverse = super::PicturePlace { middle: [0.0; 2], half: [f32::MAX, 1.0], turn: 0.0 };
+        assert!(flat_inverse.corners().iter().flatten().all(|v| v.is_finite()));
+        assert_eq!(flat_inverse.to_picture(size)[0][..2], [0.0; 2]);
+        assert!(!flat_inverse.representable(size));
+        let huge_box = super::PicturePlace { middle: [f32::MAX * 0.75, 0.0], half: [f32::MAX * 0.5, 1.0], turn: 0.0 };
+        assert!(huge_box.to_picture(size).iter().flatten().all(|v| v.is_finite()));
+        assert!(huge_box.corners().iter().flatten().any(|v| !v.is_finite()));
+        assert!(!huge_box.representable(size));
+        let huge_translation = super::PicturePlace { middle: [f32::MAX, 1.0], half: [2.0, 1.0], turn: 0.0 };
+        assert!(huge_translation.corners().iter().flatten().all(|v| v.is_finite()));
+        assert!(huge_translation.to_picture(size).iter().flatten().any(|v| !v.is_finite()));
+        assert!(!huge_translation.representable(size));
+        for invalid in [
+            super::PicturePlace { half: [0.0, 2.0], ..first },
+            super::PicturePlace { half: [-0.0, 2.0], ..first },
+            super::PicturePlace { half: [1.0, f32::INFINITY], ..first },
+            super::PicturePlace { middle: [f32::NAN, 0.0], ..first },
+            super::PicturePlace { turn: f32::INFINITY, ..first },
+        ] {
+            assert!(!invalid.representable(size));
+        }
+        assert!(!first.representable((0, 1)));
+        // All ordinary forward/inverse arithmetic is unchanged. A signed
+        // half extent is a genuine flip, not a rejected negative scale.
+        for image in [(1, 1), (4096, 1), (1, 4096), (1280, 720), (720, 1280)] {
+            for window in [(1, 1), (256, 160), (160, 256), (1920, 1080), (1080, 1920)] {
+                let first = super::PicturePlace::first(image, window);
+                assert!(first.representable(image));
+                for rotation in [-0.8, 0.0, 0.8, std::f32::consts::FRAC_PI_2] {
+                    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                        let p = super::PicturePlace {
+                            middle: [first.middle[0] + 4.0, first.middle[1] - 3.0],
+                            half: [first.half[0] * 1.5 * sx, first.half[1] * 1.5 * sy],
+                            turn: rotation,
+                        };
+                        assert!(p.representable(image));
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "NATIVE PLACED PICTURE AFFINE ADMISSION EXECUTED: finite-input inverse and corner overflow, zero axes, both flips and normal placements"
+        );
+    }
+
+    #[test]
+    fn native_rejected_picture_transform_keeps_existing_projection_and_exact_source_modes() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROJECTED PICTURE TRANSFORM GPU");
+        };
+        let image = crate::layers::ThumbnailImage {
+            width: 4096,
+            height: 1,
+            rgba: (0..4096).flat_map(|x| if x < 2048 { [233u8, 40, 10, 127] } else { [10u8, 80, 237, 191] }).collect(),
+        };
+        let mut previous = None;
+        for straight in [true, false] {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Projection".into(), 128)
+                .unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (256, 160);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            let frame_now = || {
+                let mut st = s.shared.lock();
+                let size = st.window_size;
+                st.scene_frame(None, wgpu::TextureFormat::Rgba8Unorm, size, None);
+                assert_eq!(st.gpu.as_ref().unwrap().errors(), 0);
+            };
+            let composite = || {
+                let mut guard = s.shared.lock();
+                let st = &mut *guard;
+                let c = st.canvas.as_mut().unwrap();
+                c.render(&gpu, &mut st.doc, None);
+                c.read_composite(&gpu).unwrap()
+            };
+            frame_now();
+            let base = composite();
+            let layers = s.layers().len();
+            let source = if straight { image.clone() } else { crate::clipboard::premultiplied(image.clone()) };
+            assert!(s.model_picture_begin(source, straight));
+            assert_eq!(s.layers().len(), layers + 1);
+            frame_now();
+            let owner = || {
+                let st = s.shared.lock();
+                let scene = st.scene.as_ref().unwrap();
+                let p = scene.placing.as_ref().unwrap();
+                let c = st.canvas.as_ref().unwrap();
+                assert!(p.place.representable(p.size));
+                (
+                    p.place,
+                    p.first,
+                    p.carried,
+                    p.size,
+                    st.doc.clone(),
+                    c.id(),
+                    (c.steps_made(), c.undo_step(), c.redo_step()),
+                    st.revision,
+                    scene.orbit(),
+                    scene.current,
+                )
+            };
+            let reject = |dx, dy, scale, turn| {
+                let before = owner();
+                let pixels = composite();
+                let box_before = s.model_picture_box();
+                s.shared.lock().needs_frame = false;
+                s.model_picture_move(dx, dy, scale, turn);
+                assert_eq!(owner(), before);
+                assert_eq!(s.model_picture_box(), box_before);
+                assert!(!s.shared.lock().needs_frame, "the refused candidate requests no redraw");
+                frame_now();
+                assert_eq!(owner(), before, "must keep the actual carried receipt and artwork/history owner");
+                assert_eq!(composite(), pixels);
+            };
+            let first = owner().0;
+            assert_eq!(first.half, [56.0, 0.013671875]);
+            reject(7.0, -3.0, f32::MIN_POSITIVE, 0.0);
+            reject(f32::MAX, 0.0, 1.0, 0.0);
+            // Enlarge the thin strip enough to reach real texture pixels, then
+            // rotate and flip both axes. A mere all-clear comparison would
+            // not establish projected material custody.
+            let place = || {
+                s.model_picture_move(4.0, -3.0, 512.0, 0.25);
+                s.model_picture_flip(true);
+                s.model_picture_flip(false);
+                assert_eq!(
+                    owner().0,
+                    super::PicturePlace { middle: [132.0, 77.0], half: [-28672.0, -7.0], turn: 0.25 }
+                );
+                // As before, a malformed scale alone is ignored; an otherwise
+                // representable pan and turn still work.
+                s.model_picture_move(5.0, -2.0, f32::NAN, 0.125);
+                assert_eq!(
+                    owner().0,
+                    super::PicturePlace { middle: [137.0, 75.0], half: [-28672.0, -7.0], turn: 0.375 }
+                );
+                frame_now();
+                composite()
+            };
+            let projected = place();
+            assert_ne!(projected, base, "valid rotated and flipped strip must visibly project source paint");
+            for (dx, dy, scale, turn) in [
+                (1.0, -2.0, f32::MAX, 0.5),
+                (2.0, -1.0, f32::from_bits(1), -0.5),
+                (f32::INFINITY, 0.0, 1.0, 0.0),
+                (0.0, f32::NAN, 1.0, 0.0),
+                (0.0, 0.0, 1.0, f32::INFINITY),
+            ] {
+                reject(dx, dy, scale, turn);
+            }
+            s.model_picture_reset();
+            assert_eq!(owner().0, first);
+            frame_now();
+            assert_eq!(place(), projected, "reset and ordinary edits reproduce the same projection");
+            s.model_picture_end(true);
+            assert!(s.model_picture_box().is_none());
+            frame_now();
+            let committed = composite();
+            assert_ne!(committed, base);
+            assert!(s.undo().is_some());
+            frame_now();
+            assert_eq!(composite(), base);
+            assert!(s.redo().is_some());
+            frame_now();
+            assert_eq!(composite(), committed);
+            if let Some((old_projected, old_committed)) = &previous {
+                assert_eq!(&projected, old_projected);
+                assert_eq!(&committed, old_committed);
+            } else {
+                previous = Some((projected, committed));
+            }
+        }
+        eprintln!(
+            "NATIVE PROJECTED PICTURE ADMISSION EXECUTED: retained carried RGBA, rejected atomic edits, exact straight/premultiplied projection, reset and history"
+        );
     }
 
     /// A genuine nondegenerate UV chart whose middle lies at the repeating V
