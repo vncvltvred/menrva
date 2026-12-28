@@ -10828,8 +10828,23 @@ impl Canvas {
     }
 
     /// Replaces layer `layer`'s pixels with `source` (premultiplied, the layer's format and the
-    /// canvas's size), on the GPU, with no undo step. False if the layer has none there yet.
+    /// canvas's size), on the GPU, with no undo step. Returns false if the copy cannot be proved.
     pub fn copy_to_layer(&mut self, gpu: &Gpu, layer: LayerId, source: &wgpu::Texture) -> bool {
+        let encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("to layer") });
+        self.copy_rendered_to_layer(gpu, layer, source, encoder)
+    }
+
+    /// Copies a layer's just-rendered source through the producer's own
+    /// encoder. A successful later copy alone cannot prove its producer.
+    /// This is a scratch baseline, not an undoable artwork edit: a caller
+    /// must not use it for painting if admission or completion fails.
+    pub fn copy_rendered_to_layer(
+        &mut self,
+        gpu: &Gpu,
+        layer: LayerId,
+        source: &wgpu::Texture,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> bool {
         if self.oil_material_reserved_plane(layer) {
             return false;
         }
@@ -10837,15 +10852,32 @@ impl Canvas {
             return false;
         }
         let Some(target) = self.layers.get(&layer) else { return false };
-        let mut encoder =
-            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("to layer") });
+        if source.width() != self.width
+            || source.height() != self.height
+            || source.depth_or_array_layers() != 1
+            || source.sample_count() != 1
+            || source.format() != target.texture.format()
+            || !source.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            || !target.texture.usage().contains(wgpu::TextureUsages::COPY_DST)
+        {
+            return false;
+        }
         gpu.copy_texture_to_texture(
             &mut encoder,
             source.as_image_copy(),
             target.texture.as_image_copy(),
             wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 },
         );
+        // Only the eight-byte completion marker is read, not the
+        // full-resolution layer. Producer, copy and mark are submitted
+        // together; even an ordinary successful queue return is not proof.
+        let buffer = gpu.readback_buffer(0);
+        let Some(mark) = gpu.mark(&mut encoder, &buffer, 0) else { return false };
         gpu.queue.submit([encoder.finish()]);
+        if let Err(e) = Readback::started(gpu, buffer, 0, 0, 1, Some(mark)).pixels() {
+            log::warn!("layer baseline was not proved: {e}");
+            return false;
+        }
         self.invalidate();
         true
     }

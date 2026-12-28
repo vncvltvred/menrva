@@ -1160,6 +1160,8 @@ pub(crate) struct Scene {
     /// The stroke under way changes what's under it (a smudge, wet paint): the layer as the camera
     /// saw it as it began, on the screen's canvas, and as it was.
     laying: Option<wgpu::TextureView>,
+    #[cfg(test)]
+    refuse_seen_baseline: bool,
     /// A stroke is being carried onto the model each frame; `ending`: once more, then it ends.
     pub(crate) stroking: bool,
     ending: bool,
@@ -1533,6 +1535,8 @@ impl Scene {
             #[cfg(test)]
             surface_upload_work: (0, 0),
             laying: None,
+            #[cfg(test)]
+            refuse_seen_baseline: false,
             stroking: false,
             ending: false,
             material_paint: None,
@@ -1642,8 +1646,19 @@ impl Scene {
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("layer as seen") });
         view.draw_seen(gpu, &mut encoder, part, layer, &target, size.0, size.1);
-        gpu.queue.submit([encoder.finish()]);
-        screen.copy_to_layer(gpu, doc.current(), &seen).then_some(target)
+        // The screen's old scratch pixels must never be accepted as the
+        // new stroke's baseline. Prove the producer and its copy together,
+        // before returning the picture the projected laid stroke compares.
+        #[cfg(test)]
+        if self.refuse_seen_baseline {
+            gpu.refuse_work(true);
+        }
+        let copied = screen.copy_rendered_to_layer(gpu, doc.current(), &seen, encoder);
+        #[cfg(test)]
+        if self.refuse_seen_baseline {
+            gpu.refuse_work(false);
+        }
+        copied.then_some(target)
     }
 
     /// Gives the view the meshes that show.
@@ -4799,9 +4814,8 @@ impl State {
         let zoom = View::fit((self.doc.width(), self.doc.height()), size).zoom();
         let (brush, mut style, diameter) = self.stroke_brush_scaled(tool, current, zoom);
         let diameter = diameter * zoom;
-        self.strokes = self.strokes.wrapping_add(1);
-        self.info.strokes = self.info.strokes.saturating_add(1);
-        let seed = self.strokes.wrapping_mul(0x9e37_79b9);
+        let stroke_number = self.strokes.wrapping_add(1);
+        let seed = stroke_number.wrapping_mul(0x9e37_79b9);
         let builder =
             StrokeBuilder::with_seed(brush.clone(), diameter, pointer.into(), seed).with_input(self.input.clone());
         // (its samples in window pixels)
@@ -4894,6 +4908,10 @@ impl State {
                 canvas.set_stroke_grain(&gpu.device, grain);
             }
         }
+        // An unavailable laid baseline has returned before this point.
+        // Preserve the same seed on success, but count only a begun stroke.
+        self.strokes = stroke_number;
+        self.info.strokes = self.info.strokes.saturating_add(1);
         self.stroke = Some(Box::new(builder));
         if !laid {
             self.begin_material_strokes(&brush, canvas_style, current);
@@ -6425,6 +6443,131 @@ mod tests {
         let (canvas, gpu) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
         canvas.render(gpu, &mut st.doc, None);
         canvas.read_composite(gpu).unwrap().as_chunks::<4>().0.to_vec()
+    }
+
+    #[test]
+    fn native_refused_model_smudge_baseline_does_not_accept_previous_screen_pixels() {
+        let s = CanvasSession::open_model(TWO_MESHES.into(), "two.obj".into(), Vec::new(), "Two".into(), 128).unwrap();
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL SMUDGE BASELINE");
+        }
+        frame(&s, 200);
+        s.set_color(1.0, 0.0, 0.0);
+        pen_across(&s, 55.0, 80.0, 100.0, 0.0);
+        let warm = {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let gpu = st.gpu.as_ref().unwrap();
+            let id = st.doc.current();
+            let canvas = st.canvas.as_mut().unwrap();
+            canvas.render(gpu, &mut st.doc, None);
+            let layer = canvas.layer_view(id).unwrap().clone();
+            let scene = st.scene.as_mut().unwrap();
+            let seen = scene.see_layer(gpu, &layer, st.window_size).unwrap();
+            let pixels = menrva_gpu::read_texture(gpu, seen.texture(), 200, 200).unwrap();
+            let (doc, screen) = scene.screen.as_ref().unwrap();
+            assert_eq!(screen.read_layer(gpu, doc.current()).unwrap(), pixels);
+            pixels
+        };
+        assert!(warm.chunks_exact(4).any(|p| p[0] > 200 && p[2] < 100));
+        // Replace the actual texture set's artwork, not the scratch
+        // layer in the screen canvas, with a blue band.
+        assert!(s.undo().is_some());
+        s.set_color(0.0, 0.0, 1.0);
+        pen_across(&s, 55.0, 80.0, 100.0, 500.0);
+        let blue = texels(&s);
+        assert!(blue.iter().any(|p| p[2] > 200 && p[0] < 100));
+        assert!(!blue.iter().any(|p| p[0] > 200 && p[2] < 100));
+
+        let screen_pixels = || {
+            let st = s.shared.lock();
+            let (doc, screen) = st.scene.as_ref().unwrap().screen.as_ref().unwrap();
+            screen.read_layer(st.gpu.as_ref().unwrap(), doc.current()).unwrap()
+        };
+        assert_eq!(screen_pixels(), warm, "actual previous red scratch belongs to a different layer observation");
+        let expected_blue = {
+            // Independent real draw of the current texture set's layer
+            // into a fresh texture; do NOT overwrite the warm scratch.
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let gpu = st.gpu.as_ref().unwrap();
+            let layer = st.canvas.as_ref().unwrap().layer_view(st.doc.current()).unwrap().clone();
+            let scene = st.scene.as_mut().unwrap();
+            scene.tell_view_what_takes_paint();
+            let part = scene.current;
+            let view = scene.view.as_mut().unwrap();
+            let image = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("independent blue seen layer"),
+                size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let mut e = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("independent blue seen draw") });
+            view.draw_seen(gpu, &mut e, part, &layer, &image.create_view(&Default::default()), 200, 200);
+            gpu.queue.submit([e.finish()]);
+            menrva_gpu::read_texture(gpu, &image, 200, 200).unwrap()
+        };
+        assert_ne!(expected_blue, warm);
+        assert!(expected_blue.chunks_exact(4).any(|p| p[2] > 200 && p[0] < 100));
+        assert_eq!(screen_pixels(), warm);
+        s.shared.lock().tool = crate::ToolKind::Smudge;
+        let history = || {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            (c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended(), st.strokes, st.info.strokes)
+        };
+        let before = history();
+        s.shared.lock().scene.as_mut().unwrap().refuse_seen_baseline = true;
+        s.touch_down(7, PointerKind::Stylus, vec![sample(65.0, 100.0, 1000.0)]);
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(st.stroke.is_none() && !scene.stroking && !scene.ending && scene.laying.is_none());
+            assert!(st.canvas.as_ref().unwrap().stroke_tool().is_none());
+            assert!(scene.screen.as_ref().unwrap().1.stroke_tool().is_none());
+        }
+        frame(&s, 200);
+        s.touch_move(7, vec![sample(77.0, 100.0, 1080.0)]);
+        s.touch_up(7, vec![sample(88.0, 100.0, 1170.0)]);
+        frame(&s, 200);
+        assert_eq!(history(), before, "refused baseline accepts no stroke or undo step");
+        assert_eq!(texels(&s), blue, "the artwork is untouched");
+        assert_eq!(screen_pixels(), warm, "only the coupled producer/copy submission was refused");
+
+        s.shared.lock().scene.as_mut().unwrap().refuse_seen_baseline = false;
+        s.touch_down(7, PointerKind::Stylus, vec![sample(65.0, 100.0, 2000.0)]);
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(st.stroke.is_some() && scene.stroking);
+            let gpu = st.gpu.as_ref().unwrap();
+            let seen = scene.laying.as_ref().unwrap();
+            assert_eq!(menrva_gpu::read_texture(gpu, seen.texture(), 200, 200).unwrap(), expected_blue);
+        }
+        frame(&s, 200);
+        let at = |i: u32| 65.0 + 23.0 * i as f32 / 20.0;
+        s.touch_move(7, (1..20).map(|i| sample(at(i), 100.0, 2000.0 + f64::from(i) * 8.0)).collect());
+        frame(&s, 200);
+        s.touch_up(7, vec![sample(88.0, 100.0, 2170.0)]);
+        frame(&s, 200);
+        let after = texels(&s);
+        assert_ne!(after, blue);
+        assert!(!after.iter().any(|p| p[0] > 200 && p[2] < 100), "no stale red can be dragged");
+        let ended = history();
+        assert_eq!(ended.0, before.0 + 1);
+        assert_eq!(ended.3, before.3 + 1);
+        assert_eq!(ended.4, before.4.wrapping_add(1));
+        assert_eq!(ended.5, before.5.saturating_add(1));
+        assert!(s.undo().is_some());
+        assert_eq!(texels(&s), blue);
+        assert!(s.redo().is_some());
+        assert_eq!(texels(&s), after);
     }
 
     #[test]
