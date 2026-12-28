@@ -522,12 +522,13 @@ pub use presets::{
     preset_number, preset_width, presets_from_json, presets_json, profile_chip, standard_presets,
 };
 pub use pressure::{pen_pressure, pen_pressure_scale};
+pub use previous::{PreviousVersionCause, PreviousVersionInfo};
 #[cfg(target_os = "linux")]
 pub use project::finder_prepare::{
     FinderPrepareError, FinderPublicPreview, FinderRasterPreparation, PreparedFinderLayer, PreparedFinderRaster,
 };
 pub use project::native_backup::{
-    EarlierCopyOffer, NativeBackupError, NativeBackupReceipt, export_saved_native_backup,
+    EarlierCopyOffer, EarlierCopyReview, NativeBackupError, NativeBackupReceipt, export_saved_native_backup,
 };
 pub use project::openraster;
 pub use project::{

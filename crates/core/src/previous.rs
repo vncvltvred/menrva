@@ -57,44 +57,106 @@ pub(crate) const DUE_FLATTEN: u8 = 3;
 pub(crate) fn due_why(due: u8) -> Option<Why> {
     match due {
         DUE_OPENED => Some(Why::Opened),
-        DUE_CROP => Some(Why::Before("Crop & Resize")),
-        DUE_FLATTEN => Some(Why::Before("Flatten")),
+        DUE_CROP => Some(Why::BeforeCropResize),
+        DUE_FLATTEN => Some(Why::BeforeFlatten),
         _ => None,
     }
 }
 
-/// Why a version was kept.
+/// A closed set of actual reasons written by the previous-version keeper. This is a storage
+/// cause, not a translated display label or a guess from the age of the artwork.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
-    /// As the artwork was opened.
     Opened,
-    /// As it was saved last before a canvas-wide change (named).
-    Before(&'static str),
-    /// The version a restore replaced.
+    BeforeCropResize,
+    BeforeFlatten,
     Restored,
 }
 
 impl Why {
-    fn said(self) -> String {
+    fn note(self) -> &'static str {
+        // Retain the original on-disk tokens. Localize their meaning only in the interface.
         match self {
-            Why::Opened => "as it was opened".to_owned(),
-            Why::Before(change) => format!("before {change}"),
-            Why::Restored => "as it was before a restore".to_owned(),
+            Why::Opened => "as it was opened",               // i18n: literal — legacy note token
+            Why::BeforeCropResize => "before Crop & Resize", // i18n: literal — legacy note token
+            Why::BeforeFlatten => "before Flatten",          // i18n: literal — legacy note token
+            Why::Restored => "as it was before a restore",   // i18n: literal — legacy note token
         }
     }
 }
 
-/// The version kept of the artwork in `dir`, if there is one: when it was kept (ms since 1970)
-/// and why, as its note says.
-pub(crate) fn kept(dir: &Path) -> Option<(u64, String)> {
+/// The actual known cause of a kept version. Old, missing or unfamiliar reasons are unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviousVersionCause {
+    Opened,
+    BeforeCropResize,
+    BeforeFlatten,
+    BeforeRestore,
+    Unknown,
+}
+
+/// Retained metadata, separate from availability, file-copy proof and a clock-relative age.
+/// A recorded timestamp may be structurally valid but still in the future on this clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviousVersionInfo {
+    pub kept_ms: Option<u64>,
+    pub cause: PreviousVersionCause,
+}
+
+/// Same positive epoch/date boundary as the strict earlier-copy note admission.
+pub(crate) const MAX_KEPT_MS: u64 = 253_402_300_799_999;
+
+fn valid_kept_ms(ms: u64) -> bool {
+    (1..=MAX_KEPT_MS).contains(&ms)
+}
+
+impl PreviousVersionInfo {
+    /// A usable age only when both the saved date and current clock are valid, and the date
+    /// hasn't been pushed into the future. In particular no epoch or saturating-zero fallback.
+    pub fn age_at(self, now_ms: Option<u64>) -> Option<u64> {
+        let now = now_ms.filter(|ms| valid_kept_ms(*ms))?;
+        let kept = self.kept_ms.filter(|ms| valid_kept_ms(*ms))?;
+        now.checked_sub(kept)
+    }
+}
+
+pub(crate) fn kept_note_info(note: &[u8]) -> PreviousVersionInfo {
+    let mut lines = note.split(|b| *b == b'\n');
+    let kept_ms = lines
+        .next()
+        .and_then(|line| std::str::from_utf8(line).ok())
+        .and_then(|line| line.trim().parse::<u64>().ok())
+        .filter(|ms| valid_kept_ms(*ms));
+    // The date and cause are independent; a damaged date needn't erase a recognizable
+    // keeper token in the next line. Never display arbitrary legacy reason text as a cause.
+    let reason = lines.next().and_then(|line| std::str::from_utf8(line).ok()).map(str::trim);
+    let cause = match reason {
+        Some("as it was opened") => PreviousVersionCause::Opened, // i18n: literal — legacy note token
+        Some("before Crop & Resize") => PreviousVersionCause::BeforeCropResize, // i18n: literal — legacy note token
+        Some("before Flatten") => PreviousVersionCause::BeforeFlatten, // i18n: literal — legacy note token
+        Some("as it was before a restore") => PreviousVersionCause::BeforeRestore, // i18n: literal — legacy note token
+        _ => PreviousVersionCause::Unknown,
+    };
+    PreviousVersionInfo { kept_ms, cause }
+}
+
+/// Exact note witness for the reviewed Restore receipt. Different malformed notes must
+/// not be collapsed into the same optional date/cause and thereby authorize a later change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeptVersion {
+    note: Option<Vec<u8>>,
+    pub(crate) info: PreviousVersionInfo,
+}
+
+/// The kept artwork's actual presence is independent of its optional readable metadata.
+pub(crate) fn kept(dir: &Path) -> Option<KeptVersion> {
     let at = dir.join(FOLDER);
     if !at.join(DOCUMENT).is_file() {
         return None;
     }
-    let note = fs::read_to_string(at.join(NOTE)).unwrap_or_default();
-    let mut lines = note.lines();
-    let when = lines.next().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
-    Some((when, lines.next().unwrap_or_default().to_owned()))
+    let note = fs::read(at.join(NOTE)).ok();
+    let info = kept_note_info(note.as_deref().unwrap_or_default());
+    Some(KeptVersion { note, info })
 }
 
 /// Keeps the artwork in `dir` as its folder holds it now, `why`, in place of the version kept
@@ -110,7 +172,7 @@ pub(crate) fn keep(dir: &Path, why: Why) -> io::Result<bool> {
     let made = (|| {
         mirror(dir, &making, true)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        crate::storage::write(making.join(NOTE), format!("{now}\n{}\n", why.said()))
+        crate::storage::write(making.join(NOTE), format!("{now}\n{}\n", why.note()))
     })();
     if let Err(e) = made {
         let _ = fs::remove_dir_all(&making);
@@ -263,6 +325,85 @@ mod tests {
         fs::read_to_string(dir.join(name)).ok()
     }
 
+    #[test]
+    fn kept_version_typed_causes_and_independent_optional_date_preserve_legacy_note_tokens() {
+        let dir = folder("typed-note");
+        write(&dir, DOCUMENT, "saved artwork");
+        let note = dir.join(FOLDER).join(NOTE);
+        for (why, cause, token) in [
+            (Why::Opened, PreviousVersionCause::Opened, "as it was opened"),
+            (Why::BeforeCropResize, PreviousVersionCause::BeforeCropResize, "before Crop & Resize"),
+            (Why::BeforeFlatten, PreviousVersionCause::BeforeFlatten, "before Flatten"),
+            (Why::Restored, PreviousVersionCause::BeforeRestore, "as it was before a restore"),
+        ] {
+            assert!(keep(&dir, why).unwrap());
+            let version = kept(&dir).unwrap();
+            assert_eq!(version.info.cause, cause);
+            assert!(version.info.kept_ms.is_some(), "actual keeper supplied its current time");
+            assert_eq!(fs::read_to_string(&note).unwrap().lines().nth(1), Some(token));
+        }
+
+        // The artwork remains available to Restore even if its date is not known.
+        for text in [
+            "not a date\nbefore Flatten\n",
+            "0\nbefore Flatten\n",
+            "\nbefore Flatten\n",
+            "-1\nbefore Flatten\n",
+            "253402300800000\nbefore Flatten\n",
+            "18446744073709551616\nbefore Flatten\n",
+        ] {
+            fs::write(&note, text).unwrap();
+            assert_eq!(
+                kept(&dir).unwrap().info,
+                PreviousVersionInfo { kept_ms: None, cause: PreviousVersionCause::BeforeFlatten }
+            );
+        }
+        fs::write(&note, b"\xff\nbefore Flatten\n").unwrap();
+        assert_eq!(
+            kept(&dir).unwrap().info,
+            PreviousVersionInfo { kept_ms: None, cause: PreviousVersionCause::BeforeFlatten }
+        );
+
+        // Malformed date/unknown cause can have the same presentation, but remain different
+        // note witnesses for an already-reviewed in-place Restore.
+        fs::write(&note, b"broken\nsomething new\n").unwrap();
+        let first = kept(&dir).unwrap();
+        fs::write(&note, b"also broken\nanother unfamiliar cause\n").unwrap();
+        let second = kept(&dir).unwrap();
+        assert_eq!(first.info, second.info);
+        assert_ne!(first, second);
+        assert_eq!(second.info, PreviousVersionInfo { kept_ms: None, cause: PreviousVersionCause::Unknown });
+        fs::remove_file(&note).unwrap();
+        let missing = kept(&dir).unwrap();
+        assert_eq!(missing.info, second.info);
+        assert_ne!(missing, second);
+
+        fs::write(&note, b"123\nunrecognized old cause\n").unwrap();
+        assert_eq!(
+            kept(&dir).unwrap().info,
+            PreviousVersionInfo { kept_ms: Some(123), cause: PreviousVersionCause::Unknown }
+        );
+        fs::write(&note, b"1\r\nas it was opened\r\n").unwrap();
+        assert_eq!(
+            kept(&dir).unwrap().info,
+            PreviousVersionInfo { kept_ms: Some(1), cause: PreviousVersionCause::Opened }
+        );
+        fs::write(&note, format!("{MAX_KEPT_MS}\nbefore Crop & Resize\n")).unwrap();
+        let boundary = kept(&dir).unwrap().info;
+        assert_eq!(boundary.kept_ms, Some(MAX_KEPT_MS));
+        assert_eq!(boundary.age_at(Some(MAX_KEPT_MS)), Some(0));
+        assert_eq!(boundary.age_at(Some(MAX_KEPT_MS - 1)), None, "future time is not just now");
+        assert_eq!(boundary.age_at(Some(MAX_KEPT_MS + 1)), None, "current time out of range");
+        assert_eq!(boundary.age_at(None), None);
+        assert_eq!(
+            PreviousVersionInfo { kept_ms: Some(1), cause: PreviousVersionCause::Opened }.age_at(Some(MAX_KEPT_MS)),
+            Some(MAX_KEPT_MS - 1)
+        );
+        fs::remove_file(dir.join(FOLDER).join(DOCUMENT)).unwrap();
+        assert!(kept(&dir).is_none(), "a note isn't an artwork");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The version kept as the folder held it, files the save then writes again kept as they were
     /// (linked files keep the old contents once a save puts a new file in their place); restored,
     /// it is the artwork again, every file as kept, a layer added since gone, and the version it
@@ -279,7 +420,7 @@ mod tests {
         write(&dir, "timelapse/1.jpg", "frame");
         write(&dir, "layers/1.png.7.tmp", "staged");
         assert!(keep(&dir, Why::Opened).unwrap());
-        assert_eq!(kept(&dir).map(|k| k.1), Some("as it was opened".to_owned()));
+        assert_eq!(kept(&dir).map(|k| k.info.cause), Some(PreviousVersionCause::Opened));
         assert!(!dir.join(FOLDER).join("timelapse").exists());
         assert!(!dir.join(FOLDER).join("layers/1.png.7.tmp").exists());
         // a save: new files put in place as a save does (written beside, renamed over), a layer added
@@ -298,7 +439,7 @@ mod tests {
         assert_eq!(read(&dir, NOTE), None);
         assert!(!dir.join(RESTORING).exists() && !dir.join(MAKING).exists() && !dir.join(REPLACED).exists());
         // the version it replaced kept: restored again, the restore is undone
-        assert_eq!(kept(&dir).map(|k| k.1), Some("as it was before a restore".to_owned()));
+        assert_eq!(kept(&dir).map(|k| k.info.cause), Some(PreviousVersionCause::BeforeRestore));
         assert!(restore(&dir).unwrap());
         assert_eq!(read(&dir, DOCUMENT).as_deref(), Some("doc 2"));
         assert_eq!(read(&dir, "layers/1.png").as_deref(), Some("layer 1, garbage"));
@@ -315,10 +456,10 @@ mod tests {
         write(&dir, DOCUMENT, "doc 1");
         assert!(keep(&dir, Why::Opened).unwrap());
         write(&dir, DOCUMENT, "doc 2");
-        assert!(keep(&dir, Why::Before("Crop & Resize")).unwrap());
+        assert!(keep(&dir, Why::BeforeCropResize).unwrap());
         assert_eq!(read(&dir.join(FOLDER), DOCUMENT).as_deref(), Some("doc 2"));
-        assert_eq!(kept(&dir).map(|k| k.1), Some("before Crop & Resize".to_owned()));
-        assert!(kept(&dir).is_some_and(|k| k.0 > 0), "when it was kept");
+        assert_eq!(kept(&dir).map(|k| k.info.cause), Some(PreviousVersionCause::BeforeCropResize));
+        assert!(kept(&dir).and_then(|k| k.info.kept_ms).is_some(), "when it was kept");
         let entries: Vec<String> =
             fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(entries.iter().filter(|n| is_version_folder(n)).count(), 1, "{entries:?}");
@@ -340,7 +481,7 @@ mod tests {
         // the place a version is made in taken by a file that can't go
         let blocker = dir.join(MAKING);
         fs::write(&blocker, "in the way").unwrap();
-        assert!(keep(&dir, Why::Before("Flatten")).is_err());
+        assert!(keep(&dir, Why::BeforeFlatten).is_err());
         assert_eq!(read(&dir.join(FOLDER), DOCUMENT).as_deref(), Some("doc 1"));
         let _ = fs::remove_dir_all(&dir);
     }

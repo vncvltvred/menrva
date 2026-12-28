@@ -1730,8 +1730,16 @@ pub struct EarlierCopyOffer {
     pub bytes: u64,
 }
 
+/// Native Gallery presentation of the exact note already bound into an admitted earlier-copy
+/// offer. The existing public/UniFFI EarlierCopyOffer record and its identity remain unchanged.
+pub struct EarlierCopyReview {
+    pub offer: EarlierCopyOffer,
+    pub info: crate::PreviousVersionInfo,
+}
+
 pub(crate) struct EarlierCopy {
     pub(crate) offer: EarlierCopyOffer,
+    pub(crate) info: crate::PreviousVersionInfo,
     manifest: Manifest,
 }
 
@@ -1754,7 +1762,7 @@ fn earlier_note(dir: &Path) -> Result<(PathBuf, Vec<u8>, u64)> {
         .ok()
         .and_then(|s| s.lines().next())
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|n| *n > 0 && *n <= 253_402_300_799_999)
+        .filter(|n| *n > 0 && *n <= crate::previous::MAX_KEPT_MS)
         .ok_or_else(|| invalid("earlier-version date is not recorded"))?;
     Ok((previous, note, when))
 }
@@ -1867,7 +1875,8 @@ pub(crate) fn capture_earlier_copy(
     if let Some(stage) = stage {
         stage.verify()?;
     }
-    Ok(EarlierCopy { offer, manifest })
+    let info = crate::previous::kept_note_info(&note);
+    Ok(EarlierCopy { offer, info, manifest })
 }
 
 // Exact names in the staged directory, before and after the native renderer.
@@ -2220,6 +2229,43 @@ mod strict_archive_tests {
             files: manifest.files.len() as u32,
             bytes: manifest.files.iter().map(|e| e.size).sum(),
         }
+    }
+
+    #[test]
+    fn described_earlier_copy_preserves_strict_note_admission_and_legacy_date_boundary() {
+        let dir = std::env::temp_dir().join(format!("menrva-earlier-note-{}", crate::gallery::fresh_name()));
+        let previous = dir.join(crate::previous::FOLDER);
+        fs::create_dir_all(&previous).unwrap();
+        let note = previous.join("kept.txt");
+        // A malformed or missing date leaves in-place Restore's optional explanation, but
+        // must not change the existing strictly admitted earlier-copy offer contract.
+        for invalid in [
+            b"".as_slice(),
+            b"0\nas it was opened\n",
+            b"bad\nbefore Flatten\n",
+            b"-1\nbefore Flatten\n",
+            b"253402300800000\nas it was opened\n",
+            b"1\n\xff\n",
+        ] {
+            fs::write(&note, invalid).unwrap();
+            assert!(earlier_note(&dir).is_err(), "strict earlier copy didn't admit an invalid note");
+        }
+        fs::remove_file(&note).unwrap();
+        assert!(earlier_note(&dir).is_err());
+
+        // A structurally valid recorded time can be in the future on the present clock.
+        // Preserve the old exact offer admission/range and bytes, withhold a false age.
+        let text = format!("{}\nbefore Flatten\n", crate::previous::MAX_KEPT_MS);
+        fs::write(&note, text.as_bytes()).unwrap();
+        let (_, raw, at) = earlier_note(&dir).unwrap();
+        assert_eq!(raw, text.as_bytes());
+        assert_eq!(at, crate::previous::MAX_KEPT_MS);
+        let info = crate::previous::kept_note_info(&raw);
+        assert_eq!(info.kept_ms, Some(at));
+        assert_eq!(info.cause, crate::PreviousVersionCause::BeforeFlatten);
+        assert_eq!(info.age_at(Some(at - 1)), None);
+        assert_eq!(info.age_at(Some(at)), Some(0));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     // Isolated, ignored actual-data comparison. Use an explicit unchanged

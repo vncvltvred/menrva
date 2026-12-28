@@ -643,11 +643,11 @@ const DROPPED: (f32, f32) = (1.0, 0.25);
 struct EarlierCopyConfirmation {
     dir: String,
     source_title: String,
-    offer: menrva_core::EarlierCopyOffer,
+    review: menrva_core::EarlierCopyReview,
 }
 
 enum EarlierCopyJob {
-    Checking { dir: String, task: std::thread::JoinHandle<Option<menrva_core::EarlierCopyOffer>> },
+    Checking { dir: String, task: std::thread::JoinHandle<Option<menrva_core::EarlierCopyReview>> },
     Copying(std::thread::JoinHandle<Option<menrva_core::GalleryArtworkReceipt>>),
 }
 impl EarlierCopyJob {
@@ -2733,10 +2733,7 @@ impl Gallery {
         }
         let Some(offer) = self.store.previous_restore_offer(&artwork.dir) else { return };
         let Some(current) = offer.artwork(&self.store) else { return };
-        let at = offer.kept_ms();
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let (title, message) =
-            restore_said(&current.display_name(), u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(at));
+        let (title, message) = restore_said(&current.display_name(), offer.info(), earlier_clock());
         self.swiped = None;
         self.restoring = Some(offer);
         self.restore_alert.ask(crate::alert::Asking {
@@ -2761,20 +2758,14 @@ impl Gallery {
             tr("The artwork could not be found at its checked Gallery location. Find it again before making an earlier copy. Your Gallery view was not changed."),None);
     }
 
-    fn ask_earlier_copy(&mut self, source: GalleryArtwork, offer: menrva_core::EarlierCopyOffer) {
+    fn ask_earlier_copy(&mut self, source: GalleryArtwork, review: menrva_core::EarlierCopyReview) {
         // Use the actual current saved display title. It can differ from
         // the old tile, or from the historical title of the resulting copy.
         // User-authored braces/Unicode remain literal in the formatted text.
         let source_title = source.display_name();
-        let now =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let ago = earlier_ago(now.saturating_sub(offer.kept_ms));
         let title = trf("Copy the earlier version of “{0}”?", &[("0", &source_title)]);
-        let message = trf(
-            "A separate editable artwork will be made from the version kept {0} ({1} verified files). The current artwork and its earlier version stay unchanged. Time-lapse and nested previous versions are not copied. The admitted artwork undo history is preserved.",
-            &[("0", &ago), ("1", &offer.files)],
-        );
-        self.earlier_copy_offer = Some(EarlierCopyConfirmation { dir: source.dir, source_title, offer });
+        let message = earlier_copy_said(review.info, earlier_clock(), review.offer.files);
+        self.earlier_copy_offer = Some(EarlierCopyConfirmation { dir: source.dir, source_title, review });
         self.restore_alert.ask(crate::alert::Asking {
             title,
             message,
@@ -2801,7 +2792,7 @@ impl Gallery {
             if answer != Answer::Action || self.earlier_copy_job.is_some() {
                 return;
             }
-            let EarlierCopyConfirmation { dir, source_title, offer } = checked;
+            let EarlierCopyConfirmation { dir, source_title, review } = checked;
             let Some(source) = self.store.published_artwork_at(&dir) else {
                 self.earlier_copy_source_unavailable();
                 return;
@@ -2810,14 +2801,14 @@ impl Gallery {
                 // The exact source still exists, but the question's label
                 // became stale while it was visible. Show the new title
                 // before going ahead, without changing the offered bytes.
-                self.ask_earlier_copy(source, offer);
+                self.ask_earlier_copy(source, review);
                 return;
             }
             if !self.not_open_elsewhere(vec![dir.clone()], tr("Earlier copy")).is_empty() {
                 let store = self.store.clone();
                 match std::thread::Builder::new()
                     .name("earlier-copy".into())
-                    .spawn(move || store.copy_earlier_version_receipt(dir, offer))
+                    .spawn(move || store.copy_earlier_version_receipt(dir, review.offer))
                 {
                     Ok(task) => self.earlier_copy_job = Some(EarlierCopyJob::Copying(task)),
                     Err(_) => self.earlier_copy_notice(),
@@ -2843,7 +2834,7 @@ impl Gallery {
             let source = dir.clone();
             match std::thread::Builder::new()
                 .name("earlier-copy-check".into())
-                .spawn(move || store.earlier_copy_offer(source))
+                .spawn(move || store.earlier_copy_review(source))
             {
                 Ok(task) => self.earlier_copy_job = Some(EarlierCopyJob::Checking { dir, task }),
                 Err(_) => self.earlier_copy_notice(),
@@ -3003,10 +2994,10 @@ impl Gallery {
         };
         match job {
             EarlierCopyJob::Checking { dir, task } => {
-                let offer = task.join().ok().flatten();
-                match (self.store.published_artwork_at(&dir), offer) {
+                let review = task.join().ok().flatten();
+                match (self.store.published_artwork_at(&dir), review) {
                     (None, _) => self.earlier_copy_source_unavailable(),
-                    (Some(source), Some(offer)) => self.ask_earlier_copy(source, offer),
+                    (Some(source), Some(review)) => self.ask_earlier_copy(source, review),
                     (Some(_), None) => self.earlier_copy_notice(),
                 }
             }
@@ -3889,9 +3880,7 @@ impl Gallery {
     }
 }
 
-/// The folder of what a gallery entry shows.
-/// What the alert offering back the earlier version of the artwork named `name`, kept `ago_ms`
-/// milliseconds ago, says: its title and message.
+/// Describe a known nonnegative age. The source note and clock are checked before this is called.
 fn earlier_ago(ago_ms: u64) -> String {
     let minutes = ago_ms / 60_000;
     match minutes {
@@ -3903,16 +3892,44 @@ fn earlier_ago(ago_ms: u64) -> String {
         _ => trf("{0} days ago", &[("0", &(minutes / 1440))]),
     }
 }
-fn restore_said(name: &str, ago_ms: u64) -> (String, String) {
-    let ago = earlier_ago(ago_ms);
-    (
-        trf("Restore the earlier version of \u{201c}{0}\u{201d}?", &[("0", &name)]),
-        trf(
-            "It was kept {0}, before the artwork was last opened or cropped. The version you have now is kept in its \
-             place, so restoring again brings it back.",
-            &[("0", &ago)],
-        ),
-    )
+fn earlier_clock() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+/// Describe only what the actual keeper note establishes, with an independently valid age.
+/// A last-saved version before a canvas-wide edit doesn't imply unsaved pre-edit paint.
+fn earlier_kept_said(info: menrva_core::PreviousVersionInfo, now_ms: Option<u64>) -> String {
+    use menrva_core::PreviousVersionCause;
+    let age = match info.age_at(now_ms) {
+        Some(ms) => trf("It was kept {0}.", &[("0", &earlier_ago(ms))]),
+        None => tr("The time it was kept couldn't be determined.").to_owned(),
+    };
+    let cause = match info.cause {
+        PreviousVersionCause::Opened => tr("This is the saved version from when the artwork was opened."),
+        PreviousVersionCause::BeforeCropResize => tr("This is the version last saved before Crop & Resize."),
+        PreviousVersionCause::BeforeFlatten => tr("This is the version last saved before Flatten."),
+        PreviousVersionCause::BeforeRestore => tr("This is the saved version that an earlier restore replaced."),
+        PreviousVersionCause::Unknown => tr("The reason this version was kept couldn't be determined."),
+    };
+    format!("{age} {cause}")
+}
+
+fn restore_said(name: &str, info: menrva_core::PreviousVersionInfo, now_ms: Option<u64>) -> (String, String) {
+    let kept = earlier_kept_said(info, now_ms);
+    let undo = tr("The version you have now is kept in its place, so restoring again brings it back.");
+    (trf("Restore the earlier version of \u{201c}{0}\u{201d}?", &[("0", &name)]), format!("{kept} {undo}"))
+}
+
+fn earlier_copy_said(info: menrva_core::PreviousVersionInfo, now_ms: Option<u64>, files: u32) -> String {
+    let kept = earlier_kept_said(info, now_ms);
+    let copy = trf(
+        "A separate editable artwork will be made from {0} verified files. The current artwork and its earlier version stay unchanged. Time-lapse and nested previous versions are not copied. The admitted artwork undo history is preserved.",
+        &[("0", &files)],
+    );
+    format!("{kept} {copy}")
 }
 
 struct EarlierCopyView {
@@ -5841,24 +5858,61 @@ fn shown_ratio(a: &GalleryArtwork) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    /// Right-clicking an artwork offers back its earlier version saying how long ago it was kept,
-    /// and that the version there now is kept in its place.
+    /// The exact recorded cause and time determine what the native question says. Unknown/future
+    /// dates must not turn into an epoch age or "just now"; the historical undo explanation stays.
     #[test]
-    fn the_earlier_version_is_offered_with_how_long_ago_it_was_kept() {
-        let said = |ms| super::restore_said("Sketch", ms);
-        assert_eq!(said(5_000).0, "Restore the earlier version of \u{201c}Sketch\u{201d}?");
+    fn the_earlier_version_is_offered_with_actual_cause_and_optional_valid_age() {
+        use menrva_core::{PreviousVersionCause as Cause, PreviousVersionInfo as Info};
+        let now = 1_800_000_000_000;
+        let said = |cause, ms| super::restore_said("Sketch", Info { cause, kept_ms: ms }, Some(now));
+        assert_eq!(said(Cause::Opened, Some(now)).0, "Restore the earlier version of \u{201c}Sketch\u{201d}?");
         for (ms, ago) in [
-            (5_000, "just now"),
-            (61_000, "a minute ago"),
+            (0, "just now"),
+            (59_999, "just now"),
+            (60_000, "a minute ago"),
+            (119_999, "a minute ago"),
+            (120_000, "2 minutes ago"),
             (25 * 60_000, "25 minutes ago"),
-            (70 * 60_000, "an hour ago"),
-            (5 * 3_600_000, "5 hours ago"),
+            (3_599_999, "59 minutes ago"),
+            (3_600_000, "an hour ago"),
+            (7_199_999, "an hour ago"),
+            (7_200_000, "2 hours ago"),
+            (48 * 3_600_000 - 1, "47 hours ago"),
+            (48 * 3_600_000, "2 days ago"),
             (3 * 86_400_000, "3 days ago"),
         ] {
-            let message = said(ms).1;
-            assert!(message.starts_with(&format!("It was kept {ago},")), "{ms}: {message}");
+            let message = said(Cause::Opened, Some(now - ms)).1;
+            assert!(message.starts_with(&format!("It was kept {ago}.")), "{ms}: {message}");
+            assert!(message.contains("saved version from when the artwork was opened"));
             assert!(message.contains("restoring again brings it back"), "{message}");
         }
+        for (cause, expected) in [
+            (Cause::Opened, "saved version from when the artwork was opened"),
+            (Cause::BeforeCropResize, "version last saved before Crop & Resize"),
+            (Cause::BeforeFlatten, "version last saved before Flatten"),
+            (Cause::BeforeRestore, "saved version that an earlier restore replaced"),
+            (Cause::Unknown, "reason this version was kept couldn't be determined"),
+        ] {
+            let good = said(cause, Some(now - 75_000)).1;
+            assert!(good.contains(expected) && good.starts_with("It was kept a minute ago."));
+            for ms in [None, Some(0), Some(now + 1), Some(u64::MAX)] {
+                let message = said(cause, ms).1;
+                assert!(message.starts_with("The time it was kept couldn't be determined."));
+                assert!(message.contains(expected));
+                assert!(!message.contains("just now") && !message.contains("days ago"));
+                assert!(message.contains("restoring again brings it back"));
+            }
+        }
+        let no_clock = super::earlier_kept_said(Info { cause: Cause::BeforeFlatten, kept_ms: Some(1) }, None);
+        assert!(no_clock.contains("time it was kept couldn't be determined"));
+        assert!(no_clock.contains("version last saved before Flatten"));
+        let copied =
+            super::earlier_copy_said(Info { cause: Cause::BeforeRestore, kept_ms: Some(now + 1) }, Some(now), 7);
+        assert!(copied.contains("time it was kept couldn't be determined"));
+        assert!(copied.contains("saved version that an earlier restore replaced"));
+        assert!(copied.contains("7 verified files"));
+        assert!(copied.contains("current artwork and its earlier version stay unchanged"));
+        assert!(!copied.contains("restoring again brings it back"));
     }
 
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
@@ -6353,6 +6407,90 @@ mod tests {
         assert_eq!(json["changes"], 3);
         assert_eq!(json["document"]["width"], 64);
         assert_eq!(json["document"]["height"], 32);
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_restore_alert_uses_actual_kept_note_cause_without_fabricated_age() {
+        use menrva_core::PreviousVersionCause as Cause;
+        let (mut shown, stack, root) = with_a_stack("actual-restore-note");
+        let artwork = shown
+            .gallery
+            .store
+            .list(Some(stack))
+            .into_iter()
+            .find_map(|entry| match entry {
+                GalleryEntry::Artwork { artwork } => Some(artwork),
+                _ => None,
+            })
+            .unwrap();
+        let current = std::path::Path::new(&artwork.dir).join("artwork.json");
+        let current_bytes = std::fs::read(&current).unwrap();
+        let kept = std::path::Path::new(&artwork.dir).join("previous");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join("artwork.json"), &current_bytes).unwrap();
+        let note = kept.join("kept.txt");
+        let at = super::earlier_clock().unwrap();
+        let future = at + 86_400_000;
+        for (text, cause, expected, age_known) in [
+            (
+                Some(format!("{at}\nas it was opened\n")),
+                Cause::Opened,
+                "saved version from when the artwork was opened",
+                true,
+            ),
+            (
+                Some(format!("{at}\nbefore Crop & Resize\n")),
+                Cause::BeforeCropResize,
+                "version last saved before Crop & Resize",
+                true,
+            ),
+            (Some(format!("{at}\nbefore Flatten\n")), Cause::BeforeFlatten, "version last saved before Flatten", true),
+            (
+                Some(format!("{at}\nas it was before a restore\n")),
+                Cause::BeforeRestore,
+                "saved version that an earlier restore replaced",
+                true,
+            ),
+            (
+                Some("damaged\nbefore Flatten\n".to_owned()),
+                Cause::BeforeFlatten,
+                "version last saved before Flatten",
+                false,
+            ),
+            (
+                Some(format!("{future}\nbefore Flatten\n")),
+                Cause::BeforeFlatten,
+                "version last saved before Flatten",
+                false,
+            ),
+            (
+                Some(format!("{at}\nunknown legacy text\n")),
+                Cause::Unknown,
+                "reason this version was kept couldn't be determined",
+                true,
+            ),
+            (None, Cause::Unknown, "reason this version was kept couldn't be determined", false),
+        ] {
+            match text {
+                Some(text) => std::fs::write(&note, text).unwrap(),
+                None => std::fs::remove_file(&note).unwrap(),
+            }
+            shown.gallery.offer_restore(&artwork);
+            assert_eq!(shown.gallery.restoring.as_ref().unwrap().info().cause, cause);
+            let message = &shown.gallery.restore_alert.asking().unwrap().message;
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(message.contains("time it was kept couldn't be determined"), !age_known, "{message}");
+            if !age_known {
+                assert!(!message.contains("just now") && !message.contains("days ago"));
+            }
+            assert!(message.contains("restoring again brings it back"));
+            shown.gallery.restoring = None;
+            shown.gallery.restore_alert = crate::alert::Alert::default();
+            assert_eq!(std::fs::read(&current).unwrap(), current_bytes);
+            assert_eq!(std::fs::read(kept.join("artwork.json")).unwrap(), current_bytes);
+        }
         drop(shown);
         std::fs::remove_dir_all(root).unwrap();
     }

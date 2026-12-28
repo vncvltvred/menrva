@@ -4041,7 +4041,7 @@ pub struct GalleryRestoreReceipt {
     current: GalleryArtworkReceipt,
     previous: DuplicateDir,
     marker: GalleryArtworkMarker,
-    kept: (u64, String),
+    kept: crate::previous::KeptVersion,
 }
 
 impl GalleryRestoreReceipt {
@@ -4049,8 +4049,14 @@ impl GalleryRestoreReceipt {
         self.current.path()
     }
 
+    /// Historical native accessor. For display use info(), whose date is optional.
+    /// Zero is the old compatibility sentinel, not a date to format.
     pub fn kept_ms(&self) -> u64 {
-        self.kept.0
+        self.kept.info.kept_ms.unwrap_or(0)
+    }
+
+    pub fn info(&self) -> crate::PreviousVersionInfo {
+        self.kept.info
     }
 
     fn still_current(&self, store: &ArtworkStore) -> bool {
@@ -4561,6 +4567,17 @@ impl ArtworkStore {
         .unwrap_or(GalleryRestoreOutcome::Refused)
     }
 
+    /// Describe the exact earlier-copy offer from the same bounded source capture. No second
+    /// manifest hash or reread of the reason after the copy bytes were admitted.
+    pub fn earlier_copy_review(&self, dir: String) -> Option<crate::EarlierCopyReview> {
+        let dir = PathBuf::from(dir);
+        self.with_closed_earlier_source(&dir, || {
+            crate::project::native_backup::capture_earlier_copy(&dir, None, None)
+                .map(|c| crate::EarlierCopyReview { offer: c.offer, info: c.info })
+        })
+        .ok()
+    }
+
     /// The exact published member, retaining the worker's actual directory and document identity.
     pub fn copy_earlier_version_receipt(
         &self,
@@ -4840,11 +4857,7 @@ impl ArtworkStore {
     /// Checks the bounded native earlier version, without changing it or
     /// the current artwork. The offer is exact to its copied file bytes.
     pub fn earlier_copy_offer(&self, dir: String) -> Option<crate::EarlierCopyOffer> {
-        let dir = PathBuf::from(dir);
-        self.with_closed_earlier_source(&dir, || {
-            crate::project::native_backup::capture_earlier_copy(&dir, None, None).map(|c| c.offer)
-        })
-        .ok()
+        self.earlier_copy_review(dir).map(|review| review.offer)
     }
 
     /// Make a separately editable Gallery artwork from the earlier version
@@ -4854,11 +4867,10 @@ impl ArtworkStore {
         self.copy_earlier_version_receipt(dir, offer).map(|published| published.path().to_owned())
     }
 
-    /// When the version of the artwork in `dir` its folder held before was kept (milliseconds
-    /// since 1970), if one is kept (see `previous.rs`): the first save after it was opened keeps
-    /// it, and the first after a Crop & Resize or a Flatten.
+    /// The recorded date of a retained earlier version (milliseconds since 1970), if known.
+    /// A retained version with no valid recorded timestamp can still be offered for Restore.
     pub fn previous_version_at(&self, dir: String) -> Option<u64> {
-        crate::previous::kept(Path::new(&dir)).map(|(at, _)| at)
+        crate::previous::kept(Path::new(&dir)).and_then(|kept| kept.info.kept_ms)
     }
 
     /// Puts the kept version of the artwork in `dir` back (it mustn't be open), keeping the version
@@ -6025,6 +6037,8 @@ mod tests {
         let previous = dir.join(crate::previous::FOLDER);
         assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), first);
         let stale = store.previous_restore_offer(&text(&dir)).unwrap();
+        assert_eq!(stale.info().cause, crate::PreviousVersionCause::Opened);
+        assert!(stale.info().kept_ms.is_some());
         assert_eq!(stale.artwork(&store).unwrap().name, "Version two"); // i18n: literal — synthetic artwork title.
         // Another legitimate session saves while the confirmation is waiting. The original name
         // and retained version have both changed at their existing paths.
@@ -6104,7 +6118,10 @@ mod tests {
         let original = fs::read(source.join(ARTWORK_FILE)).unwrap();
         let earlier = fs::read(kept.join(ARTWORK_FILE)).unwrap();
         let note = fs::read(kept.join("kept.txt")).unwrap();
-        let offer = store.earlier_copy_offer(text(&source)).unwrap();
+        let review = store.earlier_copy_review(text(&source)).unwrap();
+        assert_eq!(review.info.cause, crate::PreviousVersionCause::Opened);
+        assert_eq!(review.info.kept_ms, Some(review.offer.kept_ms));
+        let offer = review.offer;
 
         // A foreign leaf explicitly observed in a newly reserved stage is
         // not our copy. This is the actual core capture owner, not a fake
