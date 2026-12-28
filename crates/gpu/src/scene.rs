@@ -826,6 +826,13 @@ struct Projector {
 }
 
 impl MeshView {
+    /// Triangle arrays are contiguous u32 indices with no inter-element
+    /// padding. Borrow their native-endian bytes for the synchronous upload
+    /// rather than allocating another flattened array of the same indices.
+    fn triangle_index_bytes(triangles: &[[u32; 3]]) -> &[u8] {
+        bytemuck::cast_slice(triangles)
+    }
+
     /// `mesh` on the GPU, each part with an albedo texture `texture_size` square (empty: its base
     /// colour shows, white to begin with), to draw into targets of `format`.
     pub fn new(gpu: &Gpu, mesh: &Mesh, texture_size: u32, format: wgpu::TextureFormat) -> MeshView {
@@ -845,7 +852,6 @@ impl MeshView {
         let device = &gpu.device;
         let vertices: Vec<VertexGpu> =
             mesh.vertices.iter().map(|v| VertexGpu { position: v.position, normal: v.normal, uv: v.uv }).collect();
-        let indices: Vec<u32> = mesh.triangles.iter().flatten().copied().collect();
         let vertex_buffer = crate::canvas::buffer_init(
             device,
             "mesh vertices",
@@ -855,7 +861,7 @@ impl MeshView {
         let index_buffer = crate::canvas::buffer_init(
             device,
             "mesh indices",
-            bytemuck::cast_slice(&indices),
+            Self::triangle_index_bytes(&mesh.triangles),
             wgpu::BufferUsages::INDEX,
         );
         let texture_entry = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
@@ -4773,6 +4779,151 @@ mod tests {
         eprintln!(
             "NATIVE SUBMESH STREAM FRAMING EXECUTED: 6 exact visible rows, malformed index, hidden owner and viewport"
         );
+    }
+
+    #[test]
+    fn borrowed_mesh_index_upload_matches_flat_native_endian_bytes_and_original_storage() {
+        assert_eq!(std::mem::size_of::<[u32; 3]>(), 3 * std::mem::size_of::<u32>());
+        assert_eq!(std::mem::align_of::<[u32; 3]>(), std::mem::align_of::<u32>());
+        let check = |tris: &[[u32; 3]]| {
+            // Actual previous upload expression, plus an independent scalar
+            // byte encoder for the original index order and the host endian.
+            let old: Vec<u32> = tris.iter().flatten().copied().collect();
+            let original = MeshView::triangle_index_bytes(tris);
+            let scalar: Vec<u8> = tris.iter().flatten().flat_map(|v| v.to_ne_bytes()).collect();
+            assert_eq!(original, bytemuck::cast_slice::<u32, u8>(&old));
+            assert_eq!(original, scalar.as_slice());
+            assert_eq!(original.len(), tris.len() * 3 * std::mem::size_of::<u32>());
+            if !tris.is_empty() {
+                assert_eq!(original.as_ptr(), tris.as_ptr().cast::<u8>());
+            }
+        };
+        check(&[]);
+        check(&[[0, 0x01020304, u32::MAX]]);
+        check(&[[2, 0, 1], [3, 1, 0], [3, 3, 2]]);
+        let mut seed = 0x12751adeu32;
+        let mut triangles = 0usize;
+        for n in 0..128usize {
+            let tris: Vec<_> = (0..n * 17 % 1021)
+                .map(|_| {
+                    std::array::from_fn(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        seed
+                    })
+                })
+                .collect();
+            check(&tris);
+            triangles += tris.len();
+        }
+        assert_eq!(triangles, 62_622);
+        // The upload happens after the existing importer admission and is
+        // not an index repair/conversion. An invalid OBJ coordinate remains
+        // rejected and an admitted OBJ retains the same raw u32 content.
+        let obj = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\n";
+        let mesh = menrva_engine::mesh::read_obj(&format!("{obj}f 1/1 2/2 3/3\n"), None).unwrap();
+        check(&mesh.triangles);
+        assert!(menrva_engine::mesh::read_obj(&format!("{obj}f 1/1 2/2 4/3\n"), None).is_err());
+    }
+
+    #[test]
+    fn native_borrowed_mesh_index_upload_matches_former_flat_buffer_full_rgba() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED NATIVE BORROWED MESH INDEX GPU") };
+        let mut mesh = Mesh::default();
+        // The two distinct material runs reference nonmonotonic indices,
+        // share corners between triangles, and omit one distant vertex.
+        for (position, uv) in [
+            ([3.0, -1.0, 0.25], [1.0, 0.0]),
+            ([-3.0, 1.3, 0.0], [0.0, 1.0]),
+            ([-0.2, -1.3, 0.0], [1.0, 0.0]),
+            ([8.0, 5.0, -3.0], [0.0, 0.0]),
+            ([0.3, -1.2, 0.25], [0.0, 0.0]),
+            ([-3.0, -1.0, 0.0], [0.0, 0.0]),
+            ([0.2, 1.0, 0.25], [0.0, 1.0]),
+            ([-0.4, 1.5, 0.0], [1.0, 1.0]),
+            ([3.2, 1.6, 0.25], [1.0, 1.0]),
+        ] {
+            mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+        }
+        mesh.triangles = vec![[5, 2, 7], [5, 7, 1], [4, 0, 8], [4, 8, 6]];
+        for part in 0..2 {
+            let material = format!("material {part}");
+            mesh.parts.push(Part { material: material.clone(), first: part * 2, count: 2 });
+            mesh.submeshes.push(Submesh { name: material, part, first: part * 2, count: 2 });
+        }
+        let mut view = MeshView::with_samples(&gpu, &mesh, 16, wgpu::TextureFormat::Rgba8Unorm, 1);
+        view.show_environment(&gpu, false);
+        for part in 0..2 {
+            let pixels: Vec<u8> = (0..16 * 16)
+                .flat_map(|i| [90 + (i % 33) as u8, 32 + 95 * part as u8 + (i % 17) as u8, 203 - 70 * part as u8, 255])
+                .collect();
+            assert!(view.set_albedo(&gpu, part, &pixels));
+        }
+        let borrowed = view.indices.clone();
+        let flat: Vec<u32> = mesh.triangles.iter().flatten().copied().collect();
+        let former = crate::canvas::buffer_init(
+            &gpu.device,
+            "mesh indices (former flat fixture)",
+            bytemuck::cast_slice(&flat),
+            wgpu::BufferUsages::INDEX,
+        );
+        assert_eq!((borrowed.size(), borrowed.usage()), (former.size(), former.usage()));
+        assert_eq!(borrowed.size(), 48);
+        assert_eq!(borrowed.usage(), wgpu::BufferUsages::INDEX);
+        // An empty slice follows the exact same buffer_init padding (4
+        // bytes), including the unusual empty case; no invalid mesh is drawn.
+        let empty = crate::canvas::buffer_init(
+            &gpu.device,
+            "empty borrowed mesh index fixture",
+            MeshView::triangle_index_bytes(&[]),
+            wgpu::BufferUsages::INDEX,
+        );
+        let empty_flat: Vec<u32> = std::iter::empty::<[u32; 3]>().flatten().collect();
+        let former_empty = crate::canvas::buffer_init(
+            &gpu.device,
+            "empty former mesh index fixture",
+            bytemuck::cast_slice(&empty_flat),
+            wgpu::BufferUsages::INDEX,
+        );
+        assert_eq!((empty.size(), empty.usage()), (former_empty.size(), former_empty.usage()));
+        assert_eq!(empty.size(), wgpu::COPY_BUFFER_ALIGNMENT);
+
+        let clear = [0.0; 4];
+        let mut visible = None;
+        for (w, h, yaw, hidden) in
+            [(116, 84, 0.0, false), (116, 84, 0.0, true), (84, 116, 0.31, true), (104, 90, -0.2, false)]
+        {
+            view.orbit = view.upright_orbit(yaw, 0.1, 8.0);
+            view.set_hidden(1, hidden);
+            let owner = (view.orbit, view.hidden.clone());
+            view.indices = borrowed.clone();
+            let actual = view.picture(&gpu, w, h, clear).unwrap();
+            view.indices = former.clone();
+            let expected = view.picture(&gpu, w, h, clear).unwrap();
+            assert_eq!(actual, expected);
+            assert!(actual.chunks_exact(4).any(|p| p[3] == 255));
+            assert!(actual.chunks_exact(4).any(|p| p[3] == 0));
+            if (w, h) == (116, 84) {
+                if hidden {
+                    assert_ne!(visible.as_ref().unwrap(), &actual, "same-size actual hide must change the picture");
+                } else {
+                    visible = Some(actual);
+                }
+            }
+            assert_eq!((view.orbit, view.hidden.clone()), owner);
+            for index in 0..2 {
+                view.indices = borrowed.clone();
+                let actual = view.submesh_picture(&gpu, index, 72).unwrap();
+                view.indices = former.clone();
+                let expected = view.submesh_picture(&gpu, index, 72).unwrap();
+                assert_eq!(actual, expected);
+                assert!(actual.chunks_exact(4).any(|p| p[3] == 255));
+                assert_eq!((view.orbit, view.hidden.clone()), owner);
+            }
+        }
+        view.indices = borrowed;
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE BORROWED MESH INDICES EXECUTED: exact buffer size/usage, 4 viewport and 8 row images");
     }
 
     #[test]
