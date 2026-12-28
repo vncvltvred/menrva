@@ -49,6 +49,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -226,14 +227,10 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         uri?.let(vm::offerPlugin)
     }
     // the tab whose rows are shown: changing tabs, the old rows fade out, then the new ones fade in
-    var shownTab by remember { mutableStateOf(vm.actionsTab) }
-    val rowsShown = remember { androidx.compose.animation.core.Animatable(1f) }
-    LaunchedEffect(vm.actionsTab) {
-        if (shownTab == vm.actionsTab) return@LaunchedEffect
-        rowsShown.animateTo(0f, Motion.actionsTabOut())
-        shownTab = vm.actionsTab
-        rowsShown.animateTo(1f, Motion.actionsTabIn())
-    }
+    val tabPresentation = rememberActionsTabPresentation(vm.actionsTab)
+    val shownTab = tabPresentation.shownTab
+    val rowsShown = tabPresentation.rowsShown
+    val rowScrolls = rememberSaveableStateHolder()
     // Brush scaling's menu is open
     var scalingMenu by remember { mutableStateOf(false) }
     // Interface's menu (Pocket / Full) is open
@@ -481,51 +478,53 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                     PluginList(vm, Modifier.graphicsLayer { alpha = rowsShown.value }, onRemove = { removingPlugin = it })
                     return@Column
                 }
-                Column(
-                    Modifier.heightIn(max = 760.dp).kineticVerticalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 11.dp)
-                        .graphicsLayer { alpha = rowsShown.value },
-                ) {
-                    groups.forEachIndexed { g, all ->
-                        if (g > 0) Spacer(Modifier.height(20.dp))
-                        // a group led by a heading shows it above the group, not as a row of it
-                        val heading = all.firstOrNull() as? Heading
-                        if (heading != null) {
-                            Box(Modifier.fillMaxWidth().height(45.dp)) {
-                                Text(heading.label, color = Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 13.dp, top = 7.dp))
+                ActionsTabRows(rowScrolls, shownTab, model) { scroll ->
+                    Column(
+                        Modifier.heightIn(max = 760.dp).kineticVerticalScroll(scroll).padding(start = 12.dp, end = 12.dp, top = 20.dp, bottom = 11.dp)
+                            .graphicsLayer { alpha = rowsShown.value },
+                    ) {
+                        groups.forEachIndexed { g, all ->
+                            if (g > 0) Spacer(Modifier.height(20.dp))
+                            // a group led by a heading shows it above the group, not as a row of it
+                            val heading = all.firstOrNull() as? Heading
+                            if (heading != null) {
+                                Box(Modifier.fillMaxWidth().height(45.dp)) {
+                                    Text(heading.label, color = Pc.PanelTitle, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 13.dp, top = 7.dp))
+                                }
+                            }
+                            val rows = if (heading != null) all.drop(1) else all
+                            Box {
+                                Group(rows)
+                                // beside Brush scaling, the third row
+                                if (rows.any { it is Act && it.opensScaling }) MenuPresence(scalingMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
+                                    ChoiceMenu(
+                                        look,
+                                        listOf(tr("Relative to canvas"), tr("Relative to screen")), if (vm.brushOnScreen) 1 else 0, offsetY = 82.dp,
+                                        onPick = {
+                                            vm.changeBrushScaling(it == 1)
+                                            scalingMenu = false
+                                        },
+                                        onDismiss = { scalingMenu = false },
+                                    )
+                                }
+                                // Interface's menu at its row, the first of its group
+                                if (rows.any { it is Act && it.opensInterface }) MenuPresence(interfaceMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
+                                    ChoiceMenu(
+                                        look,
+                                        InterfaceSwitch.CHOICES, InterfaceSwitch.FULL_ROW, offsetY = (-8).dp,
+                                        onPick = {
+                                            interfaceMenu = false
+                                            val to = vm.switchToPhone
+                                            if (to != null && InterfaceSwitch.switchPicked(it)) vm.leaveForSwitch(to)
+                                        },
+                                        onDismiss = { interfaceMenu = false },
+                                    )
+                                }
                             }
                         }
-                        val rows = if (heading != null) all.drop(1) else all
-                        Box {
-                            Group(rows)
-                            // beside Brush scaling, the third row
-                            if (rows.any { it is Act && it.opensScaling }) MenuPresence(scalingMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
-                                ChoiceMenu(
-                                    look,
-                                    listOf(tr("Relative to canvas"), tr("Relative to screen")), if (vm.brushOnScreen) 1 else 0, offsetY = 82.dp,
-                                    onPick = {
-                                        vm.changeBrushScaling(it == 1)
-                                        scalingMenu = false
-                                    },
-                                    onDismiss = { scalingMenu = false },
-                                )
-                            }
-                            // Interface's menu at its row, the first of its group
-                            if (rows.any { it is Act && it.opensInterface }) MenuPresence(interfaceMenu, androidx.compose.ui.graphics.TransformOrigin(0f, 0f)) { look ->
-                                ChoiceMenu(
-                                    look,
-                                    InterfaceSwitch.CHOICES, InterfaceSwitch.FULL_ROW, offsetY = (-8).dp,
-                                    onPick = {
-                                        interfaceMenu = false
-                                        val to = vm.switchToPhone
-                                        if (to != null && InterfaceSwitch.switchPicked(it)) vm.leaveForSwitch(to)
-                                    },
-                                    onDismiss = { interfaceMenu = false },
-                                )
-                            }
-                        }
+                        // what plugins put in the Canvas tab
+                        if (shownTab == 1 && !model) PluginCanvasRows(vm)
                     }
-                    // what plugins put in the Canvas tab
-                    if (shownTab == 1 && !model) PluginCanvasRows(vm)
                 }
             }
         }
