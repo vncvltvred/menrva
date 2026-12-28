@@ -34,6 +34,8 @@ pub mod marangoni;
 pub mod moisture_curl;
 /// Detached two-state paper dimension/coordinate strain arithmetic.
 pub mod paper_strain;
+/// Detached finite tensile ramp and held-strain relaxation.
+pub mod relaxation;
 /// Detached evaporative radial pigment redistribution and deposition.
 pub mod rim_deposit;
 /// Independent explicit virtual gravity/yield material-flow study.

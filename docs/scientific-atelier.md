@@ -134,6 +134,11 @@ matched half-average preferred-strain profiles in a homogeneous
 small-slope beam, both free to bend and held flat. The exact moment,
 elastic mismatch and energy ledger does not infer real paper curl or
 moisture transport.
+[Finite-rate tension and relaxation](finite-ramp-relaxation-study.md)
+contrasts two finite tensile ramps to the same small strain and the
+same hold in a hypothetical one-mode standard linear solid. Its
+mechanical-energy ledger separates ramp work, storage and dissipative
+loss without inferring actual paint properties or curing time.
 [Anisotropic moisture restraint](anisotropic-moisture-restraint-study.md)
 compares a prescribed uniform moisture change in four flat aligned
 normal-plane-stress restraint conditions. Reciprocal normal compliance

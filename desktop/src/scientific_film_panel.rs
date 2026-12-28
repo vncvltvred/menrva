@@ -35,6 +35,8 @@ mod moisture_curl;
 use moisture_curl::MoistureCurlPanel;
 mod paper_strain;
 use paper_strain::PaperStrainPanel;
+mod relaxation;
+use relaxation::RelaxationPanel;
 mod rim_deposit;
 use rim_deposit::RimDepositPanel;
 mod sag;
@@ -78,9 +80,10 @@ enum Page {
     ContactLine,
     Hygroelastic,
     MoistureCurl,
+    Relaxation,
 }
 impl Page {
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -106,6 +109,7 @@ impl Page {
         Self::ContactLine,
         Self::Hygroelastic,
         Self::MoistureCurl,
+        Self::Relaxation,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -133,6 +137,7 @@ impl Page {
             Self::Counterflow => tr("Evaporation counterflow"),
             Self::ContactLine => tr("Contact-line geometry"),
             Self::MoistureCurl => tr("Through-thickness curl"),
+            Self::Relaxation => tr("Stress relaxation"),
             Self::Hygroelastic => tr("Anisotropic moisture restraint"),
         }
     }
@@ -170,6 +175,7 @@ pub(crate) struct FilmPanel {
     counterflow: CounterflowPanel,
     contact_line: ContactLinePanel,
     moisture_curl: MoistureCurlPanel,
+    relaxation: RelaxationPanel,
     hygroelastic: HygroelasticPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
@@ -211,6 +217,7 @@ impl Default for FilmPanel {
             counterflow: CounterflowPanel::default(),
             contact_line: ContactLinePanel::default(),
             moisture_curl: MoistureCurlPanel::default(),
+            relaxation: RelaxationPanel::default(),
             hygroelastic: HygroelasticPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
@@ -287,6 +294,7 @@ impl FilmPanel {
             Page::Counterflow => self.counterflow.show(ui),
             Page::ContactLine => self.contact_line.show(ui),
             Page::MoistureCurl => self.moisture_curl.show(ui),
+            Page::Relaxation => self.relaxation.show(ui),
             Page::Hygroelastic => self.hygroelastic.show(ui),
         }
     }
@@ -539,6 +547,7 @@ mod tests {
         let counterflow_before = panel.counterflow.evidence();
         let contact_line_before = panel.contact_line.evidence();
         let moisture_curl_before = panel.moisture_curl.evidence();
+        let relaxation_before = panel.relaxation.evidence();
         let hygroelastic_before = panel.hygroelastic.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
@@ -568,6 +577,7 @@ mod tests {
             Page::ContactLine,
             Page::Hygroelastic,
             Page::MoistureCurl,
+            Page::Relaxation,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -588,6 +598,7 @@ mod tests {
                 moisture_curl_before,
                 "navigation does not evaluate curl geometry"
             );
+            assert_eq!(panel.relaxation.evidence(), relaxation_before, "navigation does not evaluate stress histories");
             assert_eq!(
                 panel.hygroelastic.evidence(),
                 hygroelastic_before,
