@@ -51,7 +51,101 @@ impl Mark {
     }
 }
 
+/// The exact marker read of a submitted interactive producer. The
+/// callback owns only this generation's sender, never the artwork or
+/// a newer generation. Its buffer cannot contain another receipt.
+pub struct PendingProduction {
+    buffer: wgpu::Buffer,
+    mark: Mark,
+    mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    submitted: std::time::Instant,
+}
+
+/// What a nonblocking look at a production receipt found.
+pub enum ProductionPoll {
+    Pending(PendingProduction),
+    Proven,
+}
+
+impl PendingProduction {
+    fn checked(self, mapped: Result<(), wgpu::BufferAsyncError>) -> Result<(), crate::GpuError> {
+        mapped.map_err(|e| crate::GpuError::Readback(e.to_string()))?;
+        let found = self
+            .buffer
+            .get_mapped_range(0..self.mark.end())
+            .map(|bytes| self.mark.found(&bytes))
+            .map_err(|e| crate::GpuError::Readback(e.to_string()));
+        self.buffer.unmap();
+        if found? {
+            Ok(())
+        } else {
+            Err(crate::GpuError::Readback("the GPU did not prove the producer".into())) // i18n: literal
+        }
+    }
+
+    /// Checks only the current receipt without waiting for unfinished work.
+    pub fn poll(self, gpu: &Gpu) -> Result<ProductionPoll, crate::GpuError> {
+        use std::sync::mpsc::TryRecvError;
+        if gpu.is_lost() {
+            return Err(crate::GpuError::Lost);
+        }
+        let result = match self.mapped.try_recv() {
+            Err(TryRecvError::Empty) => {
+                crate::poll(&gpu.device, wgpu::PollType::Poll)?;
+                self.mapped.try_recv()
+            }
+            result => result,
+        };
+        match result {
+            Ok(mapped) => self.checked(mapped).map(|()| ProductionPoll::Proven),
+            Err(TryRecvError::Empty) if self.submitted.elapsed() < crate::WAIT_MOST => {
+                Ok(ProductionPoll::Pending(self))
+            }
+            Err(e) => Err(crate::GpuError::Readback(e.to_string())),
+        }
+    }
+
+    /// Explicit publication may wait for this already submitted producer.
+    /// Uses the same bounded GPU poll and map grace as an ordinary readback.
+    pub fn finish(self, gpu: &Gpu) -> Result<(), crate::GpuError> {
+        if gpu.is_lost() {
+            return Err(crate::GpuError::Lost);
+        }
+        crate::poll(&gpu.device, wgpu::PollType::wait_indefinitely())?;
+        let mapped = self
+            .mapped
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .map_err(|e| crate::GpuError::Readback(e.to_string()))?;
+        self.checked(mapped)
+    }
+}
+
 impl Gpu {
+    /// Submits a producer with its exact marker but does not wait. Only a
+    /// later proven receipt permits publication; a preview can remain
+    /// responsive while its producer is in flight.
+    pub fn submit_pending_proof(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> Result<PendingProduction, crate::GpuError> {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("interactive production proof"),
+            size: MARK_BYTES,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mark = self
+            .mark(&mut encoder, &buffer, 0)
+            .ok_or_else(|| crate::GpuError::Readback("no room for interactive production proof".into()))?; // i18n: literal
+        let (tx, mapped) = std::sync::mpsc::channel();
+        encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, 0..mark.end(), move |r| {
+            let _ = tx.send(r);
+        });
+        let submitted = std::time::Instant::now();
+        self.queue.submit([encoder.finish()]);
+        Ok(PendingProduction { buffer, mark, mapped, submitted })
+    }
+
     /// Has `encoder` copy a mark into `buffer` at byte `at`, behind what is read back through it. None
     /// where the buffer has no room for one (its pixels alone as big as the device allows a buffer).
     pub(crate) fn mark(&self, encoder: &mut wgpu::CommandEncoder, buffer: &wgpu::Buffer, at: u64) -> Option<Mark> {

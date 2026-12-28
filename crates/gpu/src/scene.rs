@@ -2801,20 +2801,38 @@ impl MeshView {
         part: usize,
         stroke: &wgpu::TextureView,
         bounds: IRect,
-        (width, height): (u32, u32),
+        size: (u32, u32),
         target: &wgpu::TextureView,
         carried: Carried<'_>,
     ) -> IRect {
+        self.carry_whole_checked(gpu, encoder, part, stroke, bounds, size, target, carried).unwrap_or(IRect::EMPTY)
+    }
+
+    /// A genuinely empty projection is different from an unavailable
+    /// producer. Both ordinary callers and the checked picture route
+    /// use exactly the same drawing and reach calculation.
+    #[allow(clippy::too_many_arguments)]
+    fn carry_whole_checked(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        part: usize,
+        stroke: &wgpu::TextureView,
+        bounds: IRect,
+        (width, height): (u32, u32),
+        target: &wgpu::TextureView,
+        carried: Carried<'_>,
+    ) -> Option<IRect> {
         let (width, height) = (width.max(1), height.max(1));
         if !self.project_into(gpu, encoder, part, stroke, (width, height), target, carried, None) {
-            return IRect::EMPTY;
+            return None;
         }
         let reach = self.reach(part, self.orbit.view_proj(width as f32 / height as f32), bounds, width, height);
         if reach.is_empty() {
-            return reach;
+            return Some(reach);
         }
         let grown = IRect::new(reach.x0 - DILATE, reach.y0 - DILATE, reach.x1 + DILATE, reach.y1 + DILATE);
-        grown.intersect(IRect::from_size(self.texture_size, self.texture_size))
+        Some(grown.intersect(IRect::from_size(self.texture_size, self.texture_size)))
     }
 
     /// No squares of a texture marked (see [`carry_tiles`]).
@@ -2948,8 +2966,36 @@ impl MeshView {
         height: u32,
         target: &wgpu::TextureView,
     ) -> IRect {
+        self.project_picture_checked(gpu, encoder, part, picture, to_picture, width, height, target)
+            .unwrap_or(IRect::EMPTY)
+    }
+
+    /// Encodes the same picture projection, distinguishing an empty
+    /// successful result from an unavailable producer. Its caller still
+    /// owns the submission and proof.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_picture_checked(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        part: usize,
+        picture: &wgpu::TextureView,
+        to_picture: [[f32; 3]; 2],
+        width: u32,
+        height: u32,
+        target: &wgpu::TextureView,
+    ) -> Option<IRect> {
         let bounds = IRect::from_size(width, height);
-        self.carry_whole(gpu, encoder, part, picture, bounds, (width, height), target, Carried::Picture(to_picture))
+        self.carry_whole_checked(
+            gpu,
+            encoder,
+            part,
+            picture,
+            bounds,
+            (width, height),
+            target,
+            Carried::Picture(to_picture),
+        )
     }
 
     /// Carries `coverage` (a byte a pixel of a `width` × `height` screen, rows top to bottom) onto

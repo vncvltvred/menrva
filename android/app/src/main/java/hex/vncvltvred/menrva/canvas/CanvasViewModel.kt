@@ -6489,7 +6489,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Ends placing a picture on a model: it stays ([keep]) or goes, and its layer with it. */
     fun endModelPicture(keep: Boolean) {
         session?.modelPictureEnd(keep)
-        modelPictureBox = null
+        // Native Keep may refuse an unproved pose and leave placement open.
+        readModelPicture()
         refresh()
     }
 

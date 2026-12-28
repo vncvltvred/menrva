@@ -1166,6 +1166,8 @@ pub(crate) struct Scene {
     former_deferred_drawn_cancel: bool,
     #[cfg(test)]
     refuse_projected_grain: bool,
+    #[cfg(test)]
+    refuse_picture_projection: bool,
     /// A stroke is being carried onto the model each frame; `ending`: once more, then it ends.
     pub(crate) stroking: bool,
     ending: bool,
@@ -1287,8 +1289,13 @@ struct PlacedPicture {
     size: (u32, u32),
     place: PicturePlace,
     first: PicturePlace,
-    /// Where it was last carried onto the model, and how the model was seen then.
+    /// The exact proved pose of the current projected pixels, not merely
+    /// what a preview asked the GPU to carry.
     carried: Option<(PicturePlace, Orbit)>,
+    pending: Option<((PicturePlace, Orbit), menrva_gpu::PendingProduction)>,
+    /// At most one automatic retry of a failed receipt at an unchanged
+    /// pose; a new gesture or explicit Keep can always try again.
+    failed: Option<(PicturePlace, Orbit)>,
 }
 
 /// Where a picture lies on the window: its middle, how far it reaches from there along its own
@@ -1545,6 +1552,8 @@ impl Scene {
             former_deferred_drawn_cancel: false,
             #[cfg(test)]
             refuse_projected_grain: false,
+            #[cfg(test)]
+            refuse_picture_projection: false,
             stroking: false,
             ending: false,
             material_paint: None,
@@ -2172,6 +2181,8 @@ impl CanvasSession {
             place: first,
             first,
             carried: None,
+            pending: None,
+            failed: None,
         });
         canvas.begin_drawn_stroke(layer, StrokeStyle::new(StrokeTool::Paint, [0.0; 3], 1.0));
         self.shared.frame(st);
@@ -2221,6 +2232,19 @@ impl CanvasSession {
         let layer = {
             let mut guard = self.shared.lock();
             let st = &mut *guard;
+            if st.scene.as_ref().and_then(|scene| scene.placing.as_ref()).is_none() {
+                return;
+            }
+            if keep && !st.carry_picture(true) {
+                // A Keep immediately after moving may arrive before any
+                // frame. The current pose must be proved, not the last
+                // visible preview. Keep the box and all history open.
+                st.crop_edit.failure.get_or_insert_with(|| {
+                    crate::tr("The picture could not be kept at its current position. Try again or cancel.").to_owned()
+                });
+                self.shared.frame(st);
+                return;
+            }
             let Some(scene) = st.scene.as_mut() else { return };
             if scene.placing.take().is_none() {
                 return;
@@ -4603,37 +4627,111 @@ impl State {
         Some(placing.place.holds([at.0, at.1]))
     }
 
-    /// Carries the picture being placed onto the model, if it has moved or the model has.
-    fn carry_picture(&mut self) {
+    /// Carries the picture at its current pose. Preview does not block;
+    /// an explicit Keep may wait. True only for proved current pixels.
+    fn carry_picture(&mut self, keep: bool) -> bool {
         let size = self.window_size;
         let (Some(gpu), Some(scene), Some(canvas)) = (self.gpu.as_ref(), self.scene.as_mut(), self.canvas.as_mut())
         else {
-            return;
+            return false;
         };
         scene.tell_view_what_takes_paint();
         let (part, through) = (scene.current, scene.paint_through);
-        let (Some(placing), Some(view)) = (scene.placing.as_mut(), scene.view.as_mut()) else { return };
+        let (Some(placing), Some(view)) = (scene.placing.as_mut(), scene.view.as_mut()) else { return false };
         let now = (placing.place, view.orbit);
-        if placing.carried == Some(now) {
-            return;
+        if placing.carried == Some(now) && placing.pending.is_none() {
+            return true;
         }
-        placing.carried = Some(now);
+        if let Some((pose, pending)) = placing.pending.take()
+            && pose == now
+        {
+            let result =
+                if keep { pending.finish(gpu).map(|()| menrva_gpu::ProductionPoll::Proven) } else { pending.poll(gpu) };
+            match result {
+                Ok(menrva_gpu::ProductionPoll::Proven) => {
+                    placing.carried = Some(now);
+                    placing.failed = None;
+                    return true;
+                }
+                Ok(menrva_gpu::ProductionPoll::Pending(pending)) => {
+                    placing.pending = Some((pose, pending));
+                    self.needs_frame = true;
+                    return false;
+                }
+                Err(e) => {
+                    log::warn!("projected picture was not proved: {e}");
+                    let retry = keep || placing.failed != Some(now);
+                    placing.failed = Some(now);
+                    if !retry {
+                        return false;
+                    }
+                }
+            }
+        }
+        // A different pose retires the old receipt, including in-flight
+        // generations. The actual producer submissions remain ordered,
+        // and no late callback can certify the next pose.
+        placing.carried = None;
+        if placing.failed != Some(now) {
+            placing.failed = None;
+        }
+        if !placing.place.representable(placing.size) {
+            return false;
+        }
         view.paint_through = through;
         view.within = canvas.selection_view().cloned();
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("picture on the model") });
-        view.project_picture(
-            gpu,
-            &mut encoder,
-            part,
-            &placing.view,
-            placing.place.to_picture(placing.size),
-            size.0,
-            size.1,
-            canvas.stroke_target(),
-        );
-        gpu.queue.submit([encoder.finish()]);
-        canvas.stroke_drawn(IRect::from_size(view.texture_size(), view.texture_size()));
+        if view
+            .project_picture_checked(
+                gpu,
+                &mut encoder,
+                part,
+                &placing.view,
+                placing.place.to_picture(placing.size),
+                size.0,
+                size.1,
+                canvas.stroke_target(),
+            )
+            .is_none()
+        {
+            return false;
+        }
+        #[cfg(test)]
+        if scene.refuse_picture_projection {
+            gpu.refuse_work(true);
+        }
+        let result = if keep {
+            gpu.submit_proved(encoder).map(|()| menrva_gpu::ProductionPoll::Proven)
+        } else {
+            gpu.submit_pending_proof(encoder).map(menrva_gpu::ProductionPoll::Pending)
+        };
+        #[cfg(test)]
+        if scene.refuse_picture_projection {
+            gpu.refuse_work(false);
+        }
+        match result {
+            Ok(menrva_gpu::ProductionPoll::Proven) => {
+                placing.carried = Some(now);
+                placing.failed = None;
+                canvas.stroke_drawn(IRect::from_size(view.texture_size(), view.texture_size()));
+                true
+            }
+            Ok(menrva_gpu::ProductionPoll::Pending(pending)) => {
+                // The GPU can show this speculative preview in order,
+                // but it cannot be kept as an artwork change until its
+                // independent exact receipt has been proved.
+                placing.pending = Some((now, pending));
+                canvas.stroke_drawn(IRect::from_size(view.texture_size(), view.texture_size()));
+                self.needs_frame = true;
+                false
+            }
+            Err(e) => {
+                placing.failed = Some(now);
+                log::warn!("could not start or prove picture projection: {e}");
+                false
+            }
+        }
     }
 
     /// The documents holding the artwork's layers, each once: the canvas's, or on a model its
@@ -5404,7 +5502,7 @@ impl State {
             }
         }
         self.carry_stroke();
-        self.carry_picture();
+        self.carry_picture(false);
         let grid = self.surround_grid(Vec2::ZERO);
         let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
         // a new environment: prefiltered now, shown behind the model unless that's turned off
@@ -7519,6 +7617,125 @@ mod tests {
     }
 
     #[test]
+    fn native_picture_keep_proves_current_pose_and_retries_refused_preview() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROJECTED PICTURE PROOF");
+        };
+        let setup = || {
+            let s =
+                CanvasSession::open_model(TWO_MESHES.into(), "two.obj".into(), Vec::new(), "Two".into(), 128).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            frame(&s, 200);
+            let rgba = (0..16 * 16)
+                .flat_map(|i| {
+                    if i / 16 >= 8 {
+                        [0u8, 0, 255, 255]
+                    } else if i % 16 < 8 {
+                        [255u8, 0, 0, 255]
+                    } else {
+                        [0u8, 255, 0, 255]
+                    }
+                })
+                .collect();
+            assert!(s.model_picture_begin(crate::layers::ThumbnailImage { width: 16, height: 16, rgba }, true));
+            frame(&s, 200);
+            assert!(s.shared.lock().carry_picture(true));
+            s
+        };
+        let raw = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            st.canvas.as_ref().unwrap().read_layer(&gpu, st.doc.current()).unwrap()
+        };
+        let history = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            (c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended(), st.revision)
+        };
+        let current_proof = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let p = sc.placing.as_ref().unwrap();
+            (p.place, p.carried, p.pending.as_ref().map(|(key, _)| *key))
+        };
+        let move_b = |s: &CanvasSession| s.model_picture_move(-40.0, 0.0, 0.3, 0.25);
+        let clean = setup();
+        let initial = raw(&clean);
+        assert!(initial.iter().all(|&p| p == 0));
+        let a = texels(&clean);
+        assert!(painted_halves(&clean).0 > 0 && painted_halves(&clean).1 > 0);
+        move_b(&clean);
+        // No intervening frame: explicit Keep must produce the final pose.
+        clean.model_picture_end(true);
+        assert!(clean.model_picture_box().is_none());
+        let expected = raw(&clean);
+        let b = texels(&clean);
+        assert_ne!(b, a);
+        assert!(painted_halves(&clean).0 > 0 && painted_halves(&clean).1 == 0);
+
+        let s = setup();
+        assert_eq!(texels(&s), a);
+        assert_eq!(raw(&s), initial);
+        let before = history(&s);
+        move_b(&s);
+        let box_b = s.model_picture_box().unwrap();
+        s.shared.lock().scene.as_mut().unwrap().refuse_picture_projection = true;
+        frame(&s, 200);
+        let (pose, certified, pending) = current_proof(&s);
+        assert!(certified.is_none() && pending.is_some_and(|k| k.0 == pose));
+        assert_eq!(texels(&s), a, "the refused actual producer left the old preview texture");
+        assert_eq!(raw(&s), initial);
+        s.model_picture_end(true);
+        assert_eq!(s.model_picture_box(), Some(box_b.clone()), "Keep refusal leaves the actual placement open");
+        assert_eq!(history(&s), before);
+        assert_eq!(raw(&s), initial);
+        assert!(s.take_failure().is_some(), "Keep refusal is reported to every host");
+        assert!(current_proof(&s).1.is_none());
+        s.shared.lock().scene.as_mut().unwrap().refuse_picture_projection = false;
+        // Unchanged B: after refusal an ordinary preview requests it
+        // again and the exact pending generation can be completed.
+        frame(&s, 200);
+        assert!(s.shared.lock().carry_picture(true));
+        let (pose, certified, pending) = current_proof(&s);
+        assert!(certified.is_some_and(|k| k.0 == pose) && pending.is_none());
+        assert_eq!(texels(&s), b);
+        assert_eq!(history(&s), before);
+        s.model_picture_end(true);
+        assert!(s.model_picture_box().is_none());
+        assert_eq!(raw(&s), expected);
+        assert_eq!(texels(&s), b);
+        let committed = history(&s);
+        assert_eq!(committed.0, before.0 + 1);
+        assert_eq!(committed.3, before.3 + 1);
+        assert!(s.undo().is_some());
+        assert_eq!(raw(&s), initial);
+        assert!(s.redo().is_some());
+        assert_eq!(raw(&s), expected);
+
+        // A pending old pose may finish after a newer request. Only the
+        // newest exact receipt is inspected; no late callback certifies C.
+        let later = setup();
+        move_b(&later);
+        frame(&later, 200);
+        assert!(current_proof(&later).2.is_some());
+        later.model_picture_move(80.0, 0.0, 1.0, -0.25);
+        frame(&later, 200);
+        let (pose_c, _, pending_c) = current_proof(&later);
+        assert!(pending_c.is_some_and(|k| k.0 == pose_c));
+        assert!(later.shared.lock().carry_picture(true));
+        assert!(current_proof(&later).1.is_some_and(|k| k.0 == pose_c));
+        later.model_picture_end(true);
+        assert!(later.model_picture_box().is_none());
+        assert_ne!(raw(&later), expected);
+        assert!(painted_halves(&later).1 > 0 && painted_halves(&later).0 == 0);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn a_picture_placed_on_a_model_lands_on_a_layer_of_its_own() {
         let s = CanvasSession::open_model(TWO_MESHES.into(), "two.obj".into(), Vec::new(), "Two".into(), 128).unwrap();
         if !shown(&s) {
@@ -7683,6 +7900,9 @@ mod tests {
                 let mut st = s.shared.lock();
                 let size = st.window_size;
                 st.scene_frame(None, wgpu::TextureFormat::Rgba8Unorm, size, None);
+                if st.scene.as_ref().is_some_and(|scene| scene.placing.is_some()) {
+                    assert!(st.carry_picture(true), "complete each admitted preview before comparing its receipt");
+                }
                 assert_eq!(st.gpu.as_ref().unwrap().errors(), 0);
             };
             let composite = || {

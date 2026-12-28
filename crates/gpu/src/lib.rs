@@ -83,6 +83,7 @@ pub use choice::{
 };
 pub use kept::{forget_kept_pipelines, keep_pipelines_for, keep_pipelines_in};
 pub use lighting::Lighting;
+pub use proof::{PendingProduction, ProductionPoll};
 pub use scene::{
     GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, ShownSelection, StrokeCarry, SurfaceMap,
     material_source,

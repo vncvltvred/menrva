@@ -639,7 +639,8 @@ final class ModelScene {
     /// Ends placing the picture: it stays (`keep`) or goes, and its layer with it.
     func endPicture(keep: Bool) {
         session.modelPictureEnd(keep: keep)
-        placing = false
+        // Native Keep may refuse an unproved pose and leave placement open.
+        placing = session.modelPictureBox() != nil
         model.refresh()
     }
 
