@@ -23,13 +23,22 @@ impl Pattern {
     fn name(self) -> &'static str {
         match self {
             Self::Uniform => tr("Uniform suspension"),
-            Self::Top => tr("Pigment-rich upper band"),
-            Self::Bottom => tr("Pigment-rich lower band"),
+            Self::Top => tr("Upper band"),
+            Self::Bottom => tr("Lower band"),
             Self::Alternating => tr("Alternating layers"),
         }
     }
     fn has_band(self) -> bool {
         matches!(self, Self::Top | Self::Bottom)
+    }
+
+    fn receipt_name(self) -> &'static str {
+        match self {
+            Self::Uniform => "uniform",         // i18n: literal — canonical TSV selector.
+            Self::Top => "upper_band",          // i18n: literal — canonical TSV selector.
+            Self::Bottom => "lower_band",       // i18n: literal — canonical TSV selector.
+            Self::Alternating => "alternating", // i18n: literal — canonical TSV selector.
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +46,7 @@ struct Draft {
     count: u16,
     pattern: Pattern,
     band: u16,
-    rich: u16,
+    primary: u16,
     other: u16,
     packing: u16,
     rates: Rates,
@@ -48,7 +57,7 @@ impl Default for Draft {
             count: 16,
             pattern: Pattern::Uniform,
             band: 4,
-            rich: 300,
+            primary: 300,
             other: 0,
             packing: 800,
             rates: Rates::default(),
@@ -56,6 +65,18 @@ impl Default for Draft {
     }
 }
 impl Draft {
+    // Selection is positional, not ordered by concentration. For a
+    // validated band's extent, the same exact old profile rule applies.
+    fn primary_at(self, i: usize, n: usize) -> bool {
+        let band = usize::from(self.band);
+        match self.pattern {
+            Pattern::Uniform => true,
+            Pattern::Top => i < band,
+            Pattern::Bottom => i >= n - band,
+            Pattern::Alternating => i % 2 == 0,
+        }
+    }
+
     fn seed(self) -> Result<Column, lab::Error> {
         let n = usize::from(self.count);
         let band = usize::from(self.band);
@@ -67,16 +88,29 @@ impl Draft {
         }
         let mut cells = Vec::with_capacity(n);
         for i in 0..n {
-            let rich = match self.pattern {
-                Pattern::Uniform => true,
-                Pattern::Top => i < band,
-                Pattern::Bottom => i >= n - band,
-                Pattern::Alternating => i % 2 == 0,
-            };
-            cells.push(if rich { self.rich } else { self.other });
+            cells.push(if self.primary_at(i, n) { self.primary } else { self.other });
         }
         Column::from_pigment(self.packing, &cells)
     }
+}
+/// Exact admitted geometry and concentrations, not the editable draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadedSource {
+    count: usize,
+    pattern: Pattern,
+    band: Option<u16>,
+    packing: u16,
+    primary: u16,
+    other: Option<u16>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct SourceHits {
+    patterns: [Option<Rect>; 4],
+    // Count, band, packing, primary and other pigment.
+    values: [Option<egui::Id>; 5],
+    copy: Option<Rect>,
 }
 pub(super) struct SettlingPanel {
     draft: Draft,
@@ -88,6 +122,8 @@ pub(super) struct SettlingPanel {
     notice: Option<lab::Error>,
     #[cfg(test)]
     buttons: [Option<Rect>; 5],
+    #[cfg(test)]
+    source_hits: SourceHits,
 }
 impl Default for SettlingPanel {
     fn default() -> Self {
@@ -105,6 +141,8 @@ impl Default for SettlingPanel {
             notice: None,
             #[cfg(test)]
             buttons: [None; 5],
+            #[cfg(test)]
+            source_hits: SourceHits::default(),
         }
     }
 }
@@ -140,6 +178,81 @@ impl SettlingPanel {
             Err(e) => self.notice = Some(e),
         }
     }
+    fn loaded_source(&self) -> LoadedSource {
+        let cells = self.initial.cells();
+        let count = cells.len();
+        // A successful seed atomically admitted the positional selector
+        // and its exact integer cell stocks. A valid pattern always has
+        // a nonempty primary group; only Uniform has no other cells.
+        let primary = cells.iter().enumerate().find(|(i, _)| self.loaded.primary_at(*i, count)).unwrap().1.pigment;
+        let other =
+            cells.iter().enumerate().find(|(i, _)| !self.loaded.primary_at(*i, count)).map(|(_, cell)| cell.pigment);
+        LoadedSource {
+            count,
+            pattern: self.loaded.pattern,
+            band: self.loaded.pattern.has_band().then_some(self.loaded.band),
+            packing: self.initial.packing(),
+            primary,
+            other,
+        }
+    }
+
+    fn loaded_chart_receipt(&self) -> String {
+        use std::fmt::Write as _;
+        let source = self.loaded_source();
+        let rates = self.loaded.rates;
+        let optional = |v: Option<u16>| v.map_or_else(|| "inactive".to_owned(), |n| n.to_string()); // i18n: literal — canonical TSV value.
+        let mut out = format!(
+            "Pigment settling — loaded source and chart data, exact virtual stock units; not artwork, measured time, compacity or formulation.\nLoaded pulses\t{}\nCells\t{}\nPattern\t{}\nBand height (cells)\t{}\nPacking cap (per 1024)\t{}\nPrimary group pigment (per 1024)\t{}\nOther group pigment (per 1024)\t{}\nActive settling weight (per 1024)\t{}\nHindrance exponent\t{}\nActive diffusion weight (per 1024)\t{}\nControl diffusion weight (per 1024)\t0\n", // i18n: literal — canonical scientific TSV schema.
+            self.current.receipts.len(),
+            source.count,
+            source.pattern.receipt_name(),
+            optional(source.band),
+            source.packing,
+            source.primary,
+            optional(source.other),
+            rates.settling,
+            rates.hindrance,
+            rates.diffusion
+        );
+        out.push_str("The primary group selects cells by position, not pigment richness. Uniform selects all cells; upper/lower bands and alternating layers retain their independently authored concentrations. Alternating starts with a primary cell at the top. Both columns use the same seed and packing; the control removes diffusion alone.\n"); // i18n: literal — canonical scientific TSV provenance.
+        out.push_str("cell_from_top\tinitial_region\tseed_pigment\tseed_carrier\tactive_pigment\tactive_carrier\tcontrol_pigment\tcontrol_carrier\n"); // i18n: literal — canonical scientific TSV schema.
+        for i in 0..source.count {
+            let s = self.initial.cells()[i];
+            let a = self.current.after.cells()[i];
+            let b = self.without_diffusion.after.cells()[i];
+            let region = if source.pattern == Pattern::Uniform {
+                "all"
+            } else if self.loaded.primary_at(i, source.count) {
+                "pattern"
+            } else {
+                "other"
+            }; // i18n: literal — canonical TSV value.
+            let _ = writeln!(
+                out,
+                "{}\t{region}\t{}\t{}\t{}\t{}\t{}\t{}",
+                i + 1,
+                s.pigment,
+                s.carrier,
+                a.pigment,
+                a.carrier,
+                b.pigment,
+                b.carrier
+            );
+        }
+        out.push_str("inventory\tpigment\tcarrier\tpigment_moment_zero_based\tmean_center_depth_cell_units\n"); // i18n: literal — canonical scientific TSV schema.
+        for (label, column) in
+            [("seed", &self.initial), ("current", &self.current.after), ("no_diffusion", &self.without_diffusion.after)]
+        {
+            let inv = column.inventory();
+            // The integer moment is exact. Preserve the model's actual
+            // numerical depth without mistaking it for physical accuracy.
+            let depth = column.mean_depth().map_or_else(|| "undefined".to_owned(), |d| d.to_string()); // i18n: literal — canonical TSV value.
+            let _ = writeln!(out, "{label}\t{}\t{}\t{}\t{depth}", inv.pigment, inv.carrier, column.pigment_moment());
+        }
+        out
+    }
+
     #[cfg(test)]
     pub(super) fn button_rect(&self, n: usize) -> Option<Rect> {
         self.buttons[n]
@@ -150,33 +263,63 @@ impl SettlingPanel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
+        #[cfg(test)]
+        {
+            self.source_hits = SourceHits::default();
+        }
         ui.strong(tr("Pigment settling · storage column"));
         ui.small(tr("Explore downward segregation, optional concentration-gradient diffusion and equal oppositely directed carrier displacement. Equal-volume, closed virtual cells retain their separate pigment and carrier stocks. No real paint formulation, elapsed storage time, physical sedimentation rate or artwork change."));
         ui.separator();
         ui.strong(tr("Virtual column draft"));
         ui.horizontal_wrapped(|ui| {
-            for p in Pattern::ALL {
-                ui.selectable_value(&mut self.draft.pattern, p, p.name());
+            for (_i, p) in Pattern::ALL.into_iter().enumerate() {
+                let _pattern = ui.selectable_value(&mut self.draft.pattern, p, p.name());
+                #[cfg(test)]
+                {
+                    self.source_hits.patterns[_i] = Some(_pattern.rect);
+                }
             }
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Cells"));
-            ui.add(egui::DragValue::new(&mut self.draft.count).range(2..=lab::MAX_CELLS as u16));
+            let _count = ui.add(egui::DragValue::new(&mut self.draft.count).range(2..=lab::MAX_CELLS as u16));
             ui.add_enabled_ui(self.draft.pattern.has_band(), |ui| {
                 ui.label(tr("Band height (cells)"));
-                ui.add(egui::DragValue::new(&mut self.draft.band).range(1..=lab::MAX_CELLS as u16 - 1));
+                let _band = ui.add(egui::DragValue::new(&mut self.draft.band).range(1..=lab::MAX_CELLS as u16 - 1));
+                #[cfg(test)]
+                {
+                    self.source_hits.values[1] = Some(_band.id);
+                }
             });
             ui.label(tr("Packing cap"));
-            ui.add(egui::DragValue::new(&mut self.draft.packing).range(0..=lab::ONE).speed(4));
+            let _packing = ui.add(egui::DragValue::new(&mut self.draft.packing).range(0..=lab::ONE).speed(4));
+            #[cfg(test)]
+            {
+                self.source_hits.values[0] = Some(_count.id);
+                self.source_hits.values[2] = Some(_packing.id);
+            }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr("Pigment in rich cells"));
-            ui.add(egui::DragValue::new(&mut self.draft.rich).range(0..=lab::ONE).speed(4));
+            ui.label(if self.draft.pattern == Pattern::Uniform {
+                tr("Pigment in all cells")
+            } else {
+                tr("Pigment in selected pattern cells")
+            });
+            let _primary = ui.add(egui::DragValue::new(&mut self.draft.primary).range(0..=lab::ONE).speed(4));
             ui.add_enabled_ui(self.draft.pattern != Pattern::Uniform, |ui| {
                 ui.label(tr("Pigment in other cells"));
-                ui.add(egui::DragValue::new(&mut self.draft.other).range(0..=lab::ONE).speed(4));
+                let _other = ui.add(egui::DragValue::new(&mut self.draft.other).range(0..=lab::ONE).speed(4));
+                #[cfg(test)]
+                {
+                    self.source_hits.values[4] = Some(_other.id);
+                }
             });
+            #[cfg(test)]
+            {
+                self.source_hits.values[3] = Some(_primary.id);
+            }
         });
+        ui.small(tr("A band or alternating pattern selects cells by position, not concentration. Alternating starts with a pattern cell at the top. Either group may contain more pigment."));
         ui.small(tr("Each cell contains exactly 1024 virtual volume units. Initial carrier fills the remainder; every accepted pigment exchange transports the same carrier volume oppositely. A loaded packing cap must not be exceeded. Invalid drafts are refused, not clamped."));
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Downward settling response"));
@@ -248,13 +391,14 @@ impl SettlingPanel {
         }
         let n = self.current.receipts.len();
         let rates = self.loaded.rates;
+        let source = self.loaded_source();
         ui.monospace(format!(
             "{} {n}/{} · {} · {} {}",
             tr("Loaded pulses"),
             lab::MAX_PULSES,
-            self.loaded.pattern.name(),
+            source.pattern.name(),
             tr("Packing cap"),
-            self.initial.packing()
+            source.packing
         ));
         ui.monospace(format!(
             "{} {} · {} {} · {} {}",
@@ -265,6 +409,37 @@ impl SettlingPanel {
             tr("Diffusion"),
             rates.diffusion
         ));
+        ui.strong(tr("Loaded column conditions"));
+        let band = source.band.map_or_else(|| tr("Inactive").to_owned(), |v| v.to_string());
+        ui.monospace(format!(
+            "{} {} · {} {}",
+            tr("Loaded cells"),
+            source.count,
+            tr("Loaded band height (cells)"),
+            band
+        ));
+        let other = source.other.map_or_else(|| tr("Inactive").to_owned(), |v| format!("{v}/{}", lab::ONE));
+        let primary = if source.pattern == Pattern::Uniform {
+            tr("Loaded all-cell pigment")
+        } else {
+            tr("Loaded pattern-cell pigment")
+        };
+        ui.monospace(format!(
+            "{} {}/{} · {} {}",
+            primary,
+            source.primary,
+            lab::ONE,
+            tr("Loaded other-cell pigment"),
+            other
+        ));
+        let copy = ui.button(tr("Copy loaded column chart data (TSV)"));
+        #[cfg(test)]
+        {
+            self.source_hits.copy = Some(copy.rect);
+        }
+        if copy.clicked() {
+            ui.ctx().copy_text(self.loaded_chart_receipt());
+        }
         ui.small(tr("The comparator always replays the exact same loaded sample with diffusion alone disabled, not a new or manually altered composition."));
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(PIGMENT, tr("Pigment stock"));
@@ -408,6 +583,283 @@ mod tests {
     use super::*;
 
     #[test]
+    fn column_exact_authored_pattern_cells_do_not_imply_richer_pigment() {
+        for (pattern, expected) in [
+            (Pattern::Uniform, [100, 100, 100, 100, 100]),
+            (Pattern::Top, [100, 100, 400, 400, 400]),
+            (Pattern::Bottom, [400, 400, 400, 100, 100]),
+            (Pattern::Alternating, [100, 400, 100, 400, 100]),
+        ] {
+            let seed = Draft { count: 5, band: 2, pattern, primary: 100, other: 400, packing: 512, ..Draft::default() }
+                .seed()
+                .unwrap();
+            assert_eq!(seed.cells().iter().map(|c| c.pigment).collect::<Vec<_>>(), expected);
+            for (cell, pigment) in seed.cells().iter().zip(expected) {
+                assert_eq!(cell.carrier, lab::ONE - pigment);
+            }
+        }
+    }
+
+    #[test]
+    fn native_column_loaded_inverted_pattern_source_refusal_and_exact_chart_clipboard() {
+        use egui::{
+            Event, FullOutput, Modifiers, OutputCommand, PointerButton, Pos2, RawInput, Shape,
+            accesskit::{Action, ActionData, ActionRequest, TreeId},
+        };
+        let mut p = SettlingPanel::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 2200.));
+        let mut time = 0.;
+        let mut frame = |p: &mut SettlingPanel, events| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui)
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let click =
+            |p: &mut SettlingPanel, at: Pos2, frame: &mut dyn FnMut(&mut SettlingPanel, Vec<Event>) -> FullOutput| {
+                assert!(screen.contains(at));
+                let pointer = |pressed| {
+                    vec![
+                        Event::PointerMoved(at),
+                        Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                };
+                let _ = frame(p, pointer(true));
+                let out = frame(p, pointer(false));
+                let _ = frame(p, vec![]);
+                out
+            };
+        let set = |p: &mut SettlingPanel,
+                   field: usize,
+                   value: u16,
+                   frame: &mut dyn FnMut(&mut SettlingPanel, Vec<Event>) -> FullOutput| {
+            let id = p.source_hits.values[field].unwrap();
+            let _ = frame(
+                p,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetValue,
+                    target_tree: TreeId::ROOT,
+                    target_node: id.accesskit_id(),
+                    data: Some(ActionData::NumericValue(f64::from(value))),
+                })],
+            );
+            let _ = frame(p, vec![]);
+        };
+        let copy = |p: &mut SettlingPanel, frame: &mut dyn FnMut(&mut SettlingPanel, Vec<Event>) -> FullOutput| {
+            let at = p.source_hits.copy.unwrap().center();
+            click(p, at, frame)
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .expect("actual loaded column clipboard action")
+        };
+        fn has_text(shape: &Shape, query: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text() == query,
+                Shape::Vec(children) => children.iter().any(|s| has_text(s, query)),
+                _ => false,
+            }
+        }
+        let visible = |out: &FullOutput, expected: &str| out.shapes.iter().any(|s| has_text(&s.shape, expected));
+        let old_count = "Loaded cells 16 · Loaded band height (cells) Inactive";
+        let old_pigment = "Loaded all-cell pigment 300/1024 · Loaded other-cell pigment Inactive";
+        let _ = frame(&mut p, vec![]);
+        let _ = frame(&mut p, vec![]);
+        let at = p.button_rect(1).unwrap().center();
+        click(&mut p, at, &mut frame);
+        let old = p.evidence();
+        let old_source = p.loaded_source();
+        assert_eq!(old.2.receipts.len(), 1);
+        assert_eq!(
+            old_source,
+            LoadedSource { count: 16, pattern: Pattern::Uniform, band: None, packing: 800, primary: 300, other: None }
+        );
+        let inv = p.initial.inventory();
+        assert_eq!((inv.pigment, inv.carrier), (4800, 11584));
+        assert_eq!(p.initial.pigment_moment(), 36000);
+        assert_eq!(p.initial.mean_depth(), Some(8.));
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, old_count) && visible(&out, old_pigment));
+        let old_copy = copy(&mut p, &mut frame);
+        assert_eq!(old_copy, p.loaded_chart_receipt());
+        assert!(
+            old_copy.contains("Band height (cells)\tinactive\n")
+                && old_copy.contains("Other group pigment (per 1024)\tinactive\n")
+        );
+
+        // The upper band is a position, not a richer formulation.
+        // Use actual native controls to set primary=100 < other=400.
+        let at = p.source_hits.patterns[1].unwrap().center();
+        click(&mut p, at, &mut frame);
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, "Upper band") && visible(&out, "Pigment in selected pattern cells"));
+        assert!(!visible(&out, "Pigment-rich upper band") && !visible(&out, "Pigment in rich cells"));
+        for (field, value) in [(0, 4), (1, 4), (2, 200), (3, 100), (4, 400)] {
+            set(&mut p, field, value, &mut frame);
+        }
+        assert_eq!(
+            (p.draft.count, p.draft.pattern, p.draft.band, p.draft.packing, p.draft.primary, p.draft.other),
+            (4, Pattern::Top, 4, 200, 100, 400)
+        );
+        assert_eq!(p.evidence(), old);
+        assert_eq!(p.loaded_source(), old_source);
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, old_count) && visible(&out, old_pigment));
+        assert_eq!(copy(&mut p, &mut frame), old_copy);
+        let at = p.button_rect(0).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert_eq!(p.notice, Some(lab::Error::Pattern));
+        assert_eq!(p.evidence(), old);
+        assert_eq!(copy(&mut p, &mut frame), old_copy);
+        // Correct the geometric band only; other=400 still exceeds the
+        // authored packing cap. Neither invalid Load replaces the chart.
+        set(&mut p, 1, 2, &mut frame);
+        let at = p.button_rect(0).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert_eq!(p.notice, Some(lab::Error::Stock));
+        assert_eq!(p.loaded_source(), old_source);
+        assert_eq!(p.evidence(), old);
+        assert_eq!(copy(&mut p, &mut frame), old_copy);
+        let at = p.button_rect(1).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert_eq!(p.loaded_source(), old_source);
+        assert_eq!(p.current, old.0.replay(old.1, 2).unwrap());
+        assert_eq!(p.without_diffusion, old.0.replay(old.1.without_diffusion(), 2).unwrap());
+        assert!(copy(&mut p, &mut frame).contains("Loaded pulses\t2\n"));
+
+        // Admit the now valid inverted concentration profile: upper two
+        // cells 100, remaining 400. Independent exact stock and mean.
+        set(&mut p, 2, 512, &mut frame);
+        let at = p.button_rect(0).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert!(p.notice.is_none());
+        assert_eq!(
+            p.loaded_source(),
+            LoadedSource {
+                count: 4,
+                pattern: Pattern::Top,
+                band: Some(2),
+                packing: 512,
+                primary: 100,
+                other: Some(400)
+            }
+        );
+        assert_eq!(p.initial.cells().iter().map(|c| c.pigment).collect::<Vec<_>>(), [100, 100, 400, 400]);
+        assert_eq!(p.initial.cells().iter().map(|c| c.carrier).collect::<Vec<_>>(), [924, 924, 624, 624]);
+        let inv = p.initial.inventory();
+        assert_eq!((inv.pigment, inv.carrier), (1000, 3096));
+        assert_eq!(p.initial.pigment_moment(), 2100);
+        assert_eq!(p.initial.mean_depth(), Some(2.6));
+        let count = "Loaded cells 4 · Loaded band height (cells) 2";
+        let concentration = "Loaded pattern-cell pigment 100/1024 · Loaded other-cell pigment 400/1024";
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, count) && visible(&out, concentration));
+        assert!(!visible(&out, old_count) && !visible(&out, old_pigment));
+        let report = copy(&mut p, &mut frame);
+        assert_ne!(report, old_copy);
+        for exact in [
+            "Loaded pulses\t2\n",
+            "Cells\t4\n",
+            "Pattern\tupper_band\n",
+            "Band height (cells)\t2\n",
+            "Packing cap (per 1024)\t512\n",
+            "Primary group pigment (per 1024)\t100\n",
+            "Other group pigment (per 1024)\t400\n",
+            "Control diffusion weight (per 1024)\t0\n",
+        ] {
+            assert!(report.contains(exact), "{exact}");
+        }
+        let mut lines = report.lines().skip_while(|line| !line.starts_with("cell_from_top\t"));
+        assert_eq!(lines.next().unwrap().split('\t').count(), 8);
+        for (i, region) in ["pattern", "pattern", "other", "other"].into_iter().enumerate() {
+            let row: Vec<_> = lines.next().unwrap().split('\t').collect();
+            assert_eq!(row[0].parse::<usize>().unwrap(), i + 1);
+            assert_eq!(row[1], region);
+            let values: Vec<u16> = row[2..].iter().map(|v| v.parse().unwrap()).collect();
+            let s = p.initial.cells()[i];
+            let a = p.current.after.cells()[i];
+            let b = p.without_diffusion.after.cells()[i];
+            assert_eq!(values, [s.pigment, s.carrier, a.pigment, a.carrier, b.pigment, b.carrier]);
+        }
+        assert!(lines.next().unwrap().starts_with("inventory\t"));
+        for (kind, column) in
+            [("seed", &p.initial), ("current", &p.current.after), ("no_diffusion", &p.without_diffusion.after)]
+        {
+            let row: Vec<_> = lines.next().unwrap().split('\t').collect();
+            assert_eq!(row[0], kind);
+            let inv = column.inventory();
+            assert_eq!(row[1].parse::<u32>().unwrap(), inv.pigment);
+            assert_eq!(row[2].parse::<u32>().unwrap(), inv.carrier);
+            assert_eq!(row[3].parse::<u64>().unwrap(), column.pigment_moment());
+            assert_eq!(row[4].parse::<f64>().unwrap().to_bits(), column.mean_depth().unwrap().to_bits());
+        }
+        assert!(lines.next().is_none());
+
+        // Choosing a Uniform draft disables the authored band and other
+        // controls. The previous loaded Top conditions stay visible until
+        // successful Load; the new Uniform receipt marks both inactive.
+        let loaded = p.evidence();
+        let at = p.source_hits.patterns[0].unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert_eq!(p.draft.pattern, Pattern::Uniform);
+        // The old other concentration is above this new cap, but that
+        // geometric group is explicitly inactive in Uniform.
+        set(&mut p, 2, 100, &mut frame);
+        assert_eq!(p.draft.other, 400);
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, count) && visible(&out, concentration));
+        assert_eq!(p.evidence(), loaded);
+        assert_eq!(copy(&mut p, &mut frame), report);
+        let at = p.button_rect(0).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert_eq!(
+            p.loaded_source(),
+            LoadedSource { count: 4, pattern: Pattern::Uniform, band: None, packing: 100, primary: 100, other: None }
+        );
+        assert_eq!(p.initial.cells().iter().map(|c| c.pigment).collect::<Vec<_>>(), [100; 4]);
+        let uniform = copy(&mut p, &mut frame);
+        assert!(
+            uniform.contains("Pattern\tuniform\n")
+                && uniform.contains("Band height (cells)\tinactive\n")
+                && uniform.contains("Other group pigment (per 1024)\tinactive\n")
+        );
+        let out = frame(&mut p, vec![]);
+        assert!(
+            visible(&out, "Loaded cells 4 · Loaded band height (cells) Inactive")
+                && visible(&out, "Loaded all-cell pigment 100/1024 · Loaded other-cell pigment Inactive")
+        );
+
+        // An actual all-carrier loaded column has no pigment mean; its
+        // exact chart-data receipt must distinguish undefined from zero.
+        set(&mut p, 3, 0, &mut frame);
+        let at = p.button_rect(0).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert!(p.notice.is_none());
+        assert_eq!(p.loaded_source().primary, 0);
+        assert!(p.initial.mean_depth().is_none());
+        let carrier = copy(&mut p, &mut frame);
+        for region in ["seed", "current", "no_diffusion"] {
+            assert!(carrier.contains(&format!("{region}\t0\t4096\t0\tundefined\n")));
+        }
+        eprintln!(
+            "NATIVE SETTLING LOADED INVERTED POSITIONAL CONCENTRATION, REFUSED DRAFT, EXACT CHART CLIPBOARD AND INACTIVE UNIFORM EXECUTED"
+        );
+    }
+
+    #[test]
     fn native_column_load_replay_custody_refusal_and_navigation_targets() {
         let mut panel = SettlingPanel::default();
         let ctx = egui::Context::default();
@@ -469,7 +921,7 @@ mod tests {
             count: 3,
             pattern: Pattern::Top,
             band: 1,
-            rich: 300,
+            primary: 300,
             other: 0,
             packing: lab::ONE,
             rates: Rates { settling: lab::ONE, hindrance: 0, diffusion: 0 },

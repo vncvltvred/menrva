@@ -68,19 +68,30 @@ state is unchanged. Quantization or packing can stop motion even though
 a virtual response is nonzero; that is not a measured arrest time or
 stability limit.
 
-Load a uniform suspension, rich upper/lower band or alternating layers,
-with a fixed cap and virtual rates; the sample and rates are immutable
-during a replay. Replaying from pulse 0 to at most 256 creates both the
-current column and the same-seed comparison with d=0. Editing the draft
-does not disturb either result until explicit load. Returning a pulse or
-resetting recomputes the loaded seed; there is no timer, background update,
-chromatic mixing, paint-layer or document owner. The global **Reset
-virtual examples** resets this experiment without clearing separate entered
-dimensional specimen measurements.
+Load a uniform suspension, upper/lower band or alternating layers with
+independently authored pigment stocks in the positional pattern and its
+remaining cells. Either group may contain more pigment; the selector is
+geometry, not a claim of richer concentration. Alternating starts with a
+pattern cell at the top. Uniform uses every cell and has no active other
+concentration or band height. The admitted sample, fixed cap and virtual
+rates are immutable during a replay. Replaying from pulse 0 to at most 256
+creates both the current column and the same-seed comparison with d=0.
+Editing the draft does not disturb either result until explicit load.
+Returning a pulse or resetting recomputes the loaded seed; there is no
+timer, background update, chromatic mixing, paint-layer or document owner.
+The global **Reset virtual examples** resets this experiment without
+clearing separate entered dimensional specimen measurements.
 
 The side-by-side charts show actual numerical stocks and the selected cap;
-these colors do not represent a pigment's optical response. The exact
-stock and last-pulse figures are separate from the illustration.
+these colors do not represent a pigment's optical response. The labelled
+loaded conditions retain the admitted cell count, active band height,
+packing cap and pattern/other concentrations despite changed or refused
+drafts. **Copy loaded column chart data (TSV)** exports those exact inputs,
+the current loaded pulse count and rates, every seed/current/control cell
+stock, exact inventory and pigment moment, and the numerical mean center
+depth (undefined for all-carrier columns). This is chart data, not a full
+pulse-history archive or physical measurement. The exact stock and
+last-pulse figures remain separate from the illustration.
 
 ## Primary evidence and limits
 
