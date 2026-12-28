@@ -102,7 +102,9 @@ pub struct SurfaceHit {
     pub submesh: Option<usize>,
     /// Texture coordinates there, v up (as the files keep them; not brought into 0..1).
     pub uv: [f32; 2],
-    /// How far along the line, in lengths of the direction given.
+    /// How far along the line, in lengths of the direction given. Selection
+    /// compares exceptional large distances before converting to this f32;
+    /// an unrepresentable distance may therefore be infinite here.
     pub distance: f32,
 }
 
@@ -142,7 +144,9 @@ impl Mesh {
     /// triangles, leaving out the submeshes `hidden` says are. Goes through every triangle: for a
     /// touch, not for every pixel.
     pub fn first_surface(&self, from: [f32; 3], along: [f32; 3], hidden: impl Fn(usize) -> bool) -> Option<SurfaceHit> {
-        let mut best: Option<(usize, f32, [f32; 2])> = None;
+        // Ordinary intersections retain their exact f32 distance, widened for
+        // ordering against any intersection whose arithmetic needed f64.
+        let mut best: Option<(usize, f64, [f32; 2])> = None;
         for (first, count) in self.shown_runs(&hidden) {
             for (k, t) in self.triangles.get(first..first + count).unwrap_or(&[]).iter().enumerate() {
                 let corners = t.map(|i| self.vertices.get(i as usize).map(|v| v.position));
@@ -160,7 +164,7 @@ impl Mesh {
         let uv = [w * a[0] + u * b[0] + v * c[0], w * a[1] + u * b[1] + v * c[1]];
         let part = self.parts.iter().position(|p| (p.first..p.first + p.count).contains(&triangle))?;
         let submesh = self.submeshes.iter().position(|m| (m.first..m.first + m.count).contains(&triangle));
-        Some(SurfaceHit { part, submesh, uv, distance })
+        Some(SurfaceHit { part, submesh, uv, distance: distance as f32 })
     }
 
     /// The runs of [`Mesh::triangles`] not hidden: each submesh's, or the parts' if there are none.
@@ -254,7 +258,7 @@ fn line_meets_triangle(
     a: [f32; 3],
     b: [f32; 3],
     c: [f32; 3],
-) -> Option<(f32, f32, f32)> {
+) -> Option<(f64, f32, f32)> {
     let sub = |p: [f32; 3], q: [f32; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
     let dot = |p: [f32; 3], q: [f32; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
     let cross =
@@ -270,7 +274,47 @@ fn line_meets_triangle(
     let up = cross(to, ab);
     let v = dot(along, up) / det;
     let d = dot(ac, up) / det;
-    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > 0.0).then_some((d, u, v))
+    if det.is_finite() && u.is_finite() && v.is_finite() && d.is_finite() {
+        return (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > 0.0).then_some((f64::from(d), u, v));
+    }
+    // Even a finite, well inside triangle and finite actual distance can
+    // have an overflowing f32 triple product for d. Retry from the original
+    // inputs, not already-rounded/overflowed edges or an infinite distance.
+    line_meets_triangle_wide(from, along, a, b, c)
+}
+
+/// Exceptional arithmetic only: products of up to three finite f32 input
+/// coordinates/directions fit f64. Keep the original determinant threshold,
+/// two-sided hit and positive-distance tests; do not loosen edge admission
+/// or re-evaluate ordinary finite f32 results.
+fn line_meets_triangle_wide(
+    from: [f32; 3],
+    along: [f32; 3],
+    a: [f32; 3],
+    b: [f32; 3],
+    c: [f32; 3],
+) -> Option<(f64, f32, f32)> {
+    let inputs = [from, along, a, b, c];
+    if !inputs.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [from, along, a, b, c] = inputs.map(|p| p.map(f64::from));
+    let sub = |p: [f64; 3], q: [f64; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross =
+        |p: [f64; 3], q: [f64; 3]| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    let (ab, ac) = (sub(b, a), sub(c, a));
+    let across = cross(along, ac);
+    let det = dot(ab, across);
+    if det.abs() < f64::from(1e-12f32) {
+        return None;
+    }
+    let to = sub(from, a);
+    let u = dot(to, across) / det;
+    let up = cross(to, ab);
+    let v = dot(along, up) / det;
+    let d = dot(ac, up) / det;
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > 0.0).then_some((d, u as f32, v as f32))
 }
 
 /// Calls `hit` with the index of each texel (row-major, `side` square, v up: row 0 at v = 1)
@@ -1122,6 +1166,159 @@ f 1/1 2/2 3/3
         assert!(mesh.first_surface([3.0, 0.0, 4.0], along, |_| false).is_none());
         // behind the line's start is not ahead of it
         assert!(mesh.first_surface([0.0, 0.0, -4.0], along, |_| false).is_none());
+    }
+
+    /// Literal original f32 arithmetic, for the ordinary-path bit comparison
+    /// and the former both-infinite and lost-intersection witnesses.
+    fn former_line_meets_triangle(
+        from: [f32; 3],
+        along: [f32; 3],
+        a: [f32; 3],
+        b: [f32; 3],
+        c: [f32; 3],
+    ) -> Option<(f32, f32, f32)> {
+        let sub = |p: [f32; 3], q: [f32; 3]| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        let dot = |p: [f32; 3], q: [f32; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+        let cross = |p: [f32; 3], q: [f32; 3]| {
+            [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+        };
+        let (ab, ac) = (sub(b, a), sub(c, a));
+        let across = cross(along, ac);
+        let det = dot(ab, across);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let to = sub(from, a);
+        let u = dot(to, across) / det;
+        let up = cross(to, ab);
+        let v = dot(along, up) / det;
+        let d = dot(ac, up) / det;
+        (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && d > 0.0).then_some((d, u, v))
+    }
+
+    fn depth_charts(half: f32, far: f32, near: f32) -> Mesh {
+        // Both triangles cross the camera's centre; each has a distinct
+        // material and UV chart. Far first is intentional, not an input sort.
+        let obj = format!(
+            "v -{half} -{half} {far}\nv {half} -{half} {far}\nv 0 {half} {far}\n\
+             v -{half} -{half} {near}\nv {half} -{half} {near}\nv 0 {half} {near}\n\
+             vt 0 0\nvt 0.5 0\nvt 0.25 0.5\nvt 0.5 0.5\nvt 1 0.5\nvt 0.75 1\nvn 0 0 1\n\
+             o Far chart\nusemtl far_ink\nf 1/1/1 2/2/1 3/3/1\n\
+             o Near chart\nusemtl near_ink\nf 4/4/1 5/5/1 6/6/1\n"
+        );
+        let mesh = read_obj(&obj, None).unwrap();
+        assert_eq!(mesh.triangles.len(), 2);
+        assert_eq!(
+            mesh.submeshes.iter().map(|m| (m.name.as_str(), m.part)).collect::<Vec<_>>(),
+            [("Far chart", 0), ("Near chart", 1)]
+        );
+        assert!(mesh.vertices.iter().all(|v| v.position.iter().all(|x| x.is_finite())));
+        mesh
+    }
+
+    #[test]
+    fn large_imported_ray_depth_orders_finite_distances_before_f32_output() {
+        let down = [0.0, 0.0, -1.0];
+        // 2^44 has a finite determinant and barycentrics, but the distance
+        // numerator for *both* charts exceeds f32::MAX. 2^65 also overflows
+        // intermediate determinant arithmetic; both are real finite OBJ data.
+        for e in [0, 20, 44, 65] {
+            let half = 2.0f32.powi(e);
+            let mesh = depth_charts(half, -half, 0.0);
+            let from = [0.0, 0.0, 4.0 * half];
+            let triangle = |k: usize| mesh.triangles[k].map(|i| mesh.vertices[i as usize].position);
+            if e == 44 {
+                for k in [0, 1] {
+                    let [a, b, c] = triangle(k);
+                    let former = former_line_meets_triangle(from, down, a, b, c).unwrap();
+                    assert_eq!(former, (f32::INFINITY, 0.25, 0.5));
+                }
+            } else if e == 65 {
+                let [a, b, c] = triangle(0);
+                assert!(former_line_meets_triangle(from, down, a, b, c).is_none());
+            }
+            let hit = mesh.first_surface(from, down, |_| false).unwrap();
+            assert_eq!(hit, SurfaceHit { part: 1, submesh: Some(1), uv: [0.75, 0.75], distance: 4.0 * half });
+            let far = mesh.first_surface(from, down, |i| i == 1).unwrap();
+            assert_eq!(far, SurfaceHit { part: 0, submesh: Some(0), uv: [0.25, 0.25], distance: 5.0 * half });
+            assert_eq!(mesh.first_surface(from, down, |i| i == 0), Some(hit));
+            assert!(mesh.first_surface(from, down, |_| true).is_none());
+            assert!(mesh.first_surface([3.0 * half, 0.0, from[2]], down, |_| false).is_none());
+            assert!(mesh.first_surface([0.0, 0.0, -2.0 * half], down, |_| false).is_none());
+            assert!(mesh.first_surface(from, [1.0, 0.0, 0.0], |_| false).is_none());
+            // A genuine equal-depth tie still takes the first surviving run.
+            let equal = depth_charts(half, 0.0, 0.0);
+            assert_eq!(equal.first_surface(from, down, |_| false).unwrap().part, 0);
+            assert_eq!(equal.first_surface(from, down, |i| i == 0).unwrap().part, 1);
+        }
+
+        // The existing public distance type can itself overflow. Ranking must
+        // not compare those rounded infinities: only its final report is f32.
+        let mesh = depth_charts(1.0, -f32::MAX, -2.0f32.powi(126));
+        let from = [0.0, 0.0, f32::MAX];
+        let near = mesh.first_surface(from, down, |_| false).unwrap();
+        let far = mesh.first_surface(from, down, |i| i == 1).unwrap();
+        assert_eq!((near.part, near.uv, near.distance), (1, [0.75, 0.75], f32::INFINITY));
+        assert_eq!((far.part, far.uv, far.distance), (0, [0.25, 0.25], f32::INFINITY));
+        let [a, b, c] = mesh.triangles[0].map(|i| mesh.vertices[i as usize].position);
+        let [d, e, f] = mesh.triangles[1].map(|i| mesh.vertices[i as usize].position);
+        assert!(
+            line_meets_triangle(from, down, d, e, f).unwrap().0 < line_meets_triangle(from, down, a, b, c).unwrap().0
+        );
+        assert!(line_meets_triangle([0.0, 0.0, f32::INFINITY], down, a, b, c).is_none());
+        assert!(line_meets_triangle(from, [0.0, f32::NAN, -1.0], a, b, c).is_none());
+        eprintln!(
+            "NATIVE LARGE OBJ RAY EXECUTED: finite distances after intermediate overflow, hidden and tie controls, internal ordering beyond f32 range"
+        );
+    }
+
+    #[test]
+    fn ordinary_ray_intersection_keeps_exact_former_f32_distance_and_barycentrics() {
+        let mut rng = 0x91d2a56bu32;
+        let mut coordinate = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            ((rng % 8193) as i32 - 4096) as f32 / 128.0
+        };
+        let mut hits = 0;
+        for _ in 0..16384 {
+            let [from, along, a, b, c] = std::array::from_fn(|_| std::array::from_fn(|_| coordinate()));
+            let old = former_line_meets_triangle(from, along, a, b, c);
+            let actual = line_meets_triangle(from, along, a, b, c);
+            hits += usize::from(old.is_some());
+            assert_eq!(
+                actual.map(|(d, u, v)| (d.to_bits(), u.to_bits(), v.to_bits())),
+                old.map(|(d, u, v)| (f64::from(d).to_bits(), u.to_bits(), v.to_bits())),
+            );
+        }
+        assert!(hits > 100);
+        // Small determinant and two-sided exact edge/vertex behavior are not
+        // changed by the exceptional retry, including a degenerate triangle.
+        for half in [0.0, 2.0f32.powi(-24), 0.125, 1.0, 16.0, 16384.0] {
+            let a = [-half, -half, 0.0];
+            let b = [half, -half, 0.0];
+            let c = [0.0, half, 0.0];
+            for from in [[0.0, 0.0, 4.0], [half, -half, 4.0], [0.0, half, -4.0]] {
+                for along in [[0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]] {
+                    assert_eq!(
+                        line_meets_triangle(from, along, a, b, c).map(|(d, u, v)| (
+                            d.to_bits(),
+                            u.to_bits(),
+                            v.to_bits()
+                        )),
+                        former_line_meets_triangle(from, along, a, b, c).map(|(d, u, v)| (
+                            f64::from(d).to_bits(),
+                            u.to_bits(),
+                            v.to_bits()
+                        )),
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "NATIVE ORDINARY OBJ RAY EXACT BITS EXECUTED: {hits} random hits, plus misses and edge/degenerate controls"
+        );
     }
 
     #[test]

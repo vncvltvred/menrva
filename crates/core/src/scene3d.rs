@@ -6851,6 +6851,78 @@ mod tests {
     }
 
     #[test]
+    fn native_large_imported_ray_picks_the_nearest_chart_and_its_exact_raw_owner() {
+        // 2^44 half-side: both finite input planes gave +infinity in the
+        // former f32 distance quotient, so the first (farther) OBJ part won.
+        let half = 2.0f32.powi(44);
+        let obj = format!(
+            "v -{half} -{half} -{half}\nv {half} -{half} -{half}\nv 0 {half} -{half}\n\
+             v -{half} -{half} 0\nv {half} -{half} 0\nv 0 {half} 0\n\
+             vt 0 0\nvt 0.5 0\nvt 0.25 0.5\nvt 0.5 0.5\nvt 1 0.5\nvt 0.75 1\nvn 0 0 1\n\
+             o Far chart\nusemtl far_ink\nf 1/1/1 2/2/1 3/3/1\n\
+             o Near chart\nusemtl near_ink\nf 4/4/1 5/5/1 6/6/1\n"
+        );
+        let s =
+            CanvasSession::open_model(obj.into_bytes(), "large.obj".into(), Vec::new(), "Large".into(), 64).unwrap();
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 200);
+            let scene = st.scene.as_mut().unwrap();
+            scene.orbit =
+                Some(super::Orbit { target: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], distance: 4.0 * half, fov: 0.9 });
+            assert!(scene.mesh.vertices.iter().all(|v| v.position.iter().all(|x| x.is_finite())));
+        }
+        let hit = || {
+            let st = s.shared.lock();
+            st.scene.as_ref().unwrap().surface_at(100.0, 100.0, st.window_size)
+        };
+        let seed = || {
+            let st = s.shared.lock();
+            let at = st.scene_texel(100.0, 100.0);
+            assert_eq!(st.window_texel(100.0, 100.0), at);
+            at
+        };
+        let expect = |part, uv, distance| {
+            let h = hit().unwrap();
+            assert_eq!((h.part, h.submesh, h.uv, h.distance), (part, Some(part), uv, distance));
+            assert_eq!(s.submesh_at(100.0, 100.0), Some(part as u32));
+        };
+        assert_eq!(s.texture_set(), 0);
+        expect(1, [0.75, 0.75], 4.0 * half);
+        assert_eq!(seed(), None, "the nearer chart is not owned by the currently painted set");
+        assert!(s.pick_submesh_at(100.0, 100.0).unwrap().ends_with(" on Near chart"));
+        assert_eq!(s.texture_set(), 1);
+        assert_eq!(seed(), Some((48, 16)));
+        assert_eq!(s.submesh_at(0.0, 0.0), None);
+
+        s.set_submesh_hidden(1, true);
+        assert_eq!(s.submeshes_hidden(), [false, true]);
+        expect(0, [0.25, 0.25], 5.0 * half);
+        assert_eq!(seed(), None);
+        assert!(s.pick_submesh_at(100.0, 100.0).unwrap().ends_with(" on Far chart"));
+        assert_eq!(s.texture_set(), 0);
+        assert_eq!(seed(), Some((16, 48)));
+        s.set_texture_set_hidden(0, true);
+        assert_eq!(s.submesh_at(100.0, 100.0), None);
+        assert_eq!(s.pick_submesh_at(100.0, 100.0), None);
+        assert_eq!(seed(), None);
+        s.set_submesh_hidden(1, false);
+        expect(1, [0.75, 0.75], 4.0 * half);
+        assert_eq!(seed(), None);
+        s.set_texture_set_hidden(0, false);
+        expect(1, [0.75, 0.75], 4.0 * half);
+        s.pick_submesh_at(100.0, 100.0).unwrap();
+        assert_eq!(seed(), Some((48, 16)));
+        // This is the actual CPU picking/selection seed path, with imported
+        // geometry and real chosen/hidden set APIs; not a claim about the GPU
+        // viewport's numeric precision at every large coordinate/scale.
+        assert!(s.shared.lock().gpu.is_none());
+        eprintln!(
+            "NATIVE LARGE MODEL CPU PICK EXECUTED: nearest imported chart, exact texture owner/UV/raw texel, off-model and hidden sets"
+        );
+    }
+
+    #[test]
     fn raw_model_texel_flip_before_wrap_matches_integer_and_negative_repeats() {
         let at = super::texel_of;
         for side in [0, 1, 17, 64, 137, 1024, 4096] {
