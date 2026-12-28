@@ -40,23 +40,34 @@ struct Report {
     display: Option<DisplayReference>,
     display_error: Option<String>,
 }
+/// A copied numerical receipt is an exact f64 text round trip, not a
+/// display precision or a measurement uncertainty. Choose the shorter
+/// of Rust's shortest decimal and exponential numeric representations;
+/// keep genuine zero (and the stored sign of a zero) distinct from any
+/// representable nonzero coefficient or film/ground loss.
+fn receipt_number(value: f64) -> String {
+    let decimal = value.to_string();
+    let exponent = format!("{value:e}");
+    if exponent.len() < decimal.len() { exponent } else { decimal }
+}
+
 impl Report {
     fn text(&self, light: Option<&Illuminant>, observer: Option<&Observer>, ground_description: &str) -> String {
         let p = self.mixture.protocol();
         let mut text = format!(
-            "Spectral pigment-mixture reference (not a real pigment identification or calibrated surface)\n{}\n{}\nMedium/state: {}\nProtocol: {}\nThickness: {:.12}\nGround: {}\n",
+            "Spectral pigment-mixture reference (not a real pigment identification or calibrated surface)\n{}\n{}\nMedium/state: {}\nProtocol: {}\nThickness: {}\nGround: {}\nNumeric text round-trips stored f64 values; not measurement precision.\n", // i18n: literal — canonical scientific clipboard receipt.
             p.origin().label(),
             p.units().label(),
             p.medium_state(),
             p.method_id(),
-            self.film.thickness,
+            receipt_number(self.film.thickness),
             ground_description
         );
         for c in self.mixture.components() {
             text.push_str(&format!(
-                "Constituent: {} · normalized volume fraction {:.15} · {:?}\n",
+                "Constituent: {} · normalized volume fraction {} · {:?}\n", // i18n: literal — canonical scientific clipboard receipt.
                 c.pigment.name(),
-                c.volume_fraction,
+                receipt_number(c.volume_fraction),
                 match c.pigment.route() {
                     mix::Route::ExplicitCoefficients => "explicit source coefficients",
                     mix::Route::ImportedCsv => "imported coefficient CSV",
@@ -96,11 +107,18 @@ impl Report {
             ) else {
                 continue;
             };
-            text.push_str(&format!("{nm}\t{k:.15}\t{s:.15}\t{g:.15}\t{r:.15}\t{a:.15}\t{b:.15}"));
+            text.push_str(&nm.to_string());
+            for value in [*k, *s, *g, *r, *a, *b] {
+                text.push('\t');
+                text.push_str(&receipt_number(value));
+            }
             for component in self.mixture.components() {
                 let c = component.pigment.coefficients();
                 if let (Some(k), Some(s)) = (c.absorption().get(i), c.scattering().get(i)) {
-                    text.push_str(&format!("\t{k:.15}\t{s:.15}"));
+                    text.push('\t');
+                    text.push_str(&receipt_number(*k));
+                    text.push('\t');
+                    text.push_str(&receipt_number(*s));
                 }
             }
             text.push('\n');
@@ -397,7 +415,10 @@ impl PigmentPanel {
     fn ground_description(&self) -> String {
         match self.ground_mode {
             GroundMode::Ideal => {
-                format!("Authored ideal uniform passive backing fraction {:.12}; not measured", self.ideal_ground)
+                format!(
+                    "Authored ideal uniform passive backing fraction {}; not measured", // i18n: literal — canonical scientific clipboard receipt.
+                    receipt_number(self.ideal_ground)
+                )
             }
             GroundMode::Imported => {
                 self.ground.as_ref().map(|g| g.description()).unwrap_or_else(|| "No admitted backing spectrum".into())
@@ -1026,6 +1047,170 @@ mod tests {
         }
         s.into_bytes()
     }
+    #[test]
+    fn spectral_pigment_receipt_number_roundtrips_exact_finite_values() {
+        assert_eq!(receipt_number(0.), "0");
+        assert_eq!(receipt_number(-0.), "-0");
+        assert_eq!(receipt_number(1e-16), "1e-16");
+        assert_eq!(format!("{:.15}", 1e-16).parse::<f64>().unwrap(), 0.);
+        assert_eq!(format!("{:.12}", 1e-13).parse::<f64>().unwrap(), 0.);
+        for n in [
+            0.,
+            -0.,
+            1e-16,
+            1.0000000000000002e-16,
+            1.2345678901234567,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1e6,
+            f64::MAX,
+        ] {
+            let text = receipt_number(n);
+            assert_eq!(text.parse::<f64>().unwrap().to_bits(), n.to_bits());
+        }
+        assert!(receipt_number(f64::from_bits(1)).len() < 16);
+        eprintln!("NATIVE PIGMENT EXACT NUMERIC RECEIPT POSITIVE AND TRUE ZERO EXECUTED");
+    }
+
+    #[test]
+    fn native_spectral_pigment_tiny_source_and_mix_all_81_rows_exact_clipboard() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut panel = PigmentPanel::default();
+        // Original numerical tables entered via the actual strict K/S
+        // importer, not a fabricated Report or rounded display strings.
+        let mut a = String::from("wavelength_nm,k_virtual,s_virtual\n");
+        let mut b = String::from("wavelength_nm,k_virtual,s_virtual\n");
+        for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+            let k = match i % 4 {
+                0 => "0",
+                1 => "1e-16",
+                2 => "1.0000000000000002e-16",
+                _ => "-0",
+            };
+            let s = match i % 3 {
+                0 => "0",
+                1 => "2e-16",
+                _ => "0.12345678901234567",
+            };
+            a.push_str(&format!("{nm},{k},{s}\n"));
+            b.push_str(&format!("{nm},0,1.2345678901234567\n"));
+        }
+        panel.import_coefficients(0, "Tiny input A", a.as_bytes()).unwrap();
+        panel.import_coefficients(1, "Tiny input B", b.as_bytes()).unwrap();
+        panel.weights = [1., 1e-16, 0., 0.];
+        panel.thickness = 1e-13;
+        panel.ideal_ground = 1e-16;
+        panel.changed();
+        let slots = panel.pigments.clone();
+        let weights = panel.weights;
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut panel, true, vec![]).0, None);
+        }
+        let at = panel.calculate_rect.unwrap();
+        assert_eq!(click(&ctx, &mut panel, true, at).0, None);
+        let r = panel.report.as_ref().expect("valid tiny K/S actual native model");
+        assert!(r.display.is_none());
+        assert_eq!(r.film.thickness.to_bits(), 1e-13_f64.to_bits());
+        assert_eq!(r.mixture.components().len(), 2);
+        assert_eq!(r.mixture.components()[1].volume_fraction.to_bits(), 1e-16_f64.to_bits());
+        assert_eq!(r.ground[0].to_bits(), 1e-16_f64.to_bits());
+        assert_eq!(r.mixture.coefficients().absorption()[1].to_bits(), 1e-16_f64.to_bits());
+        assert_eq!(r.mixture.coefficients().absorption()[0].to_bits(), 0_f64.to_bits());
+        assert!(r.film.film_absorption[1] > 0. && r.film.film_absorption[1] < 1e-15);
+        // In the independent thin-loss limit, K*d = 1e-29; both
+        // scattering and backing return are negligible here.
+        assert!((r.film.film_absorption[1] - 1e-29).abs() < 1e-41);
+        assert_eq!(r.film.film_absorption[0].to_bits(), 0_f64.to_bits());
+        assert_eq!(r.mixture.components()[0].pigment.coefficients().absorption()[3].to_bits(), (-0_f64).to_bits());
+        let original_film = r.film.clone();
+        let original_mix = r.mixture.clone();
+        let original_ground = r.ground;
+        let copy = panel.copy_rect.unwrap();
+        let (applied, commands) = click(&ctx, &mut panel, true, copy);
+        assert_eq!(applied, None);
+        let text = commands
+            .iter()
+            .find_map(|c| match c {
+                OutputCommand::CopyText(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .expect("actual native clipboard command");
+        let read = |v: &str| v.parse::<f64>().expect("round-trip numeric field").to_bits();
+        let thickness = text.lines().find_map(|l| l.strip_prefix("Thickness: ")).unwrap();
+        assert_eq!(read(thickness), original_film.thickness.to_bits());
+        let ground = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Ground: Authored ideal uniform passive backing fraction "))
+            .unwrap();
+        let (ground, _) = ground.split_once("; not measured").unwrap();
+        assert_eq!(read(ground), original_ground[0].to_bits());
+        let fractions: Vec<_> = text
+            .lines()
+            .filter_map(|l| {
+                let (_, v) = l.split_once(" · normalized volume fraction ")?;
+                Some(read(v.split_once(" · ")?.0))
+            })
+            .collect();
+        assert_eq!(
+            fractions,
+            original_mix.components().iter().map(|c| c.volume_fraction.to_bits()).collect::<Vec<_>>()
+        );
+        let mut rows = text.lines().skip_while(|l| !l.starts_with("nm\tK_mix\tS_mix"));
+        assert_eq!(rows.next().unwrap().split('\t').count(), 11);
+        let c = original_mix.coefficients();
+        let components = original_mix.components();
+        let mut raw_a = a.lines().skip(1);
+        let mut raw_b = b.lines().skip(1);
+        for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+            let row = rows.next().expect("all 81 actual spectral rows");
+            let cells: Vec<_> = row.split('\t').collect();
+            assert_eq!(cells.len(), 11);
+            assert_eq!(cells[0].parse::<u16>().unwrap(), nm);
+            let a = components[0].pigment.coefficients();
+            let b = components[1].pigment.coefficients();
+            let expected = [
+                c.absorption()[i],
+                c.scattering()[i],
+                original_ground[i],
+                original_film.reflectance[i],
+                original_film.film_absorption[i],
+                original_film.backing_absorption[i],
+                a.absorption()[i],
+                a.scattering()[i],
+                b.absorption()[i],
+                b.scattering()[i],
+            ];
+            let input_a = raw_a.next().unwrap().split(',').collect::<Vec<_>>();
+            let input_b = raw_b.next().unwrap().split(',').collect::<Vec<_>>();
+            assert_eq!(read(cells[7]), read(input_a[1]));
+            assert_eq!(read(cells[8]), read(input_a[2]));
+            assert_eq!(read(cells[9]), read(input_b[1]));
+            assert_eq!(read(cells[10]), read(input_b[2]));
+            for (j, (actual, want)) in cells[1..].iter().zip(expected).enumerate() {
+                assert_eq!(read(actual), want.to_bits(), "wavelength {nm}, column {j}");
+            }
+            if i == 1 {
+                assert_eq!(cells[1], "1e-16");
+                assert_ne!(read(cells[5]), 0_f64.to_bits());
+            }
+            if i == 0 {
+                assert_eq!(cells[1], "0");
+                assert_eq!(cells[5], "0");
+            }
+            if i == 3 {
+                assert_eq!(cells[7], "-0");
+            }
+        }
+        assert!(rows.next().is_none() && raw_a.next().is_none() && raw_b.next().is_none());
+        assert_eq!(panel.pigments, slots);
+        assert_eq!(panel.weights, weights);
+        assert_eq!(panel.report.as_ref().unwrap().film, original_film);
+        assert_eq!(panel.report.as_ref().unwrap().mixture, original_mix);
+        assert!(panel.prepared_palette().is_none());
+        eprintln!("NATIVE PIGMENT EXACT 81-BAND ACTUAL CLIPBOARD RECEIPT PRESERVED TINY AND ZERO VALUES EXECUTED");
+    }
+
     #[test]
     fn native_spectral_pigment_actual_virtual_mixture_curve_copy_and_no_fake_cie_apply() {
         let ctx = Context::default();
