@@ -659,6 +659,8 @@ pub struct MeshView {
     /// Actual screen distance passes encoded by project_into.
     #[cfg(test)]
     distance_measurements: usize,
+    #[cfg(test)]
+    former_unproved_projection_geometry: bool,
     /// Its vertices as a camera last saw them (clip space), for telling so.
     on_screen: Option<SeenVertices>,
     /// How the stroke being carried on was last carried, and the squares it has reached so far (a
@@ -905,6 +907,95 @@ fn distance_format(gpu: &Gpu) -> wgpu::TextureFormat {
     if gpu.draws(DISTANCE) && gpu.reads_floats_back(DISTANCE) { DISTANCE } else { wgpu::TextureFormat::Rgba8Unorm }
 }
 
+// A map callback alone says only that wgpu considers the command done.
+// Its own same-command marker must also be present before a retained
+// geometry texture becomes reusable. No callback calls into wgpu; the
+// current owner checks the mapped bytes on its next nonblocking look.
+const GEOMETRY_WAITING: u8 = 0;
+const GEOMETRY_MAPPED: u8 = 1;
+const GEOMETRY_FAILED: u8 = 2;
+type GeometryMapState = std::sync::Arc<std::sync::atomic::AtomicU8>;
+
+struct GeometryMapTicket(GeometryMapState);
+
+impl Drop for GeometryMapTicket {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        // Dropping an unsubmitted encoder or a refused command buffer
+        // can drop its callback without ever invoking it.
+        let _ = self.0.compare_exchange(GEOMETRY_WAITING, GEOMETRY_FAILED, Ordering::Release, Ordering::Relaxed);
+    }
+}
+
+impl GeometryMapTicket {
+    fn complete(self, mapped: bool) {
+        use std::sync::atomic::Ordering;
+        self.0.store(if mapped { GEOMETRY_MAPPED } else { GEOMETRY_FAILED }, Ordering::Release);
+    }
+}
+
+enum GeometryProof {
+    Pending { buffer: wgpu::Buffer, mark: crate::proof::Mark, state: GeometryMapState },
+    Proven,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeometryStatus {
+    Pending,
+    Proven,
+    Failed,
+}
+
+impl GeometryProof {
+    /// Encode the proof immediately behind the geometry draw, in the
+    /// caller's own encoder. A new attempt has its own buffer and
+    /// callback state: a late callback cannot certify another owner.
+    fn record(gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) -> Self {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("projected geometry proof"),
+            size: crate::proof::MARK_BYTES,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let Some(mark) = gpu.mark(encoder, &buffer, 0) else { return Self::Failed };
+        let state = GeometryMapState::new(std::sync::atomic::AtomicU8::new(GEOMETRY_WAITING));
+        let ticket = GeometryMapTicket(state.clone());
+        encoder.map_buffer_on_submit(&buffer, wgpu::MapMode::Read, 0..mark.end(), move |r| ticket.complete(r.is_ok()));
+        Self::Pending { buffer, mark, state }
+    }
+
+    fn status(&mut self, gpu: &Gpu) -> GeometryStatus {
+        use std::sync::atomic::Ordering;
+        if gpu.is_lost() {
+            *self = Self::Failed;
+            return GeometryStatus::Failed;
+        }
+        let Self::Pending { buffer, mark, state } = self else {
+            return if matches!(self, Self::Proven) { GeometryStatus::Proven } else { GeometryStatus::Failed };
+        };
+        if state.load(Ordering::Acquire) == GEOMETRY_WAITING && crate::poll(&gpu.device, wgpu::PollType::Poll).is_err()
+        {
+            *self = Self::Failed;
+            return GeometryStatus::Failed;
+        }
+        match state.load(Ordering::Acquire) {
+            GEOMETRY_WAITING => GeometryStatus::Pending,
+            GEOMETRY_MAPPED => {
+                let proven = buffer.get_mapped_range(0..mark.end()).is_ok_and(|bytes| mark.found(&bytes));
+                buffer.unmap();
+                // No retained readback buffer after the owner has its answer.
+                *self = if proven { Self::Proven } else { Self::Failed };
+                if proven { GeometryStatus::Proven } else { GeometryStatus::Failed }
+            }
+            _ => {
+                *self = Self::Failed;
+                GeometryStatus::Failed
+            }
+        }
+    }
+}
+
 /// An exact part's immutable UV island view. Its unselected dilation
 /// binds only resources already owned by this same Projector: the
 /// shared scratch, this island and the everywhere mask.
@@ -912,6 +1003,7 @@ struct ProjectIsland {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
     unselected_dilate: std::sync::OnceLock<wgpu::BindGroup>,
+    proof: Option<GeometryProof>,
 }
 
 /// What carrying strokes onto the model takes: its pipelines, and the nearest surface's distance
@@ -966,6 +1058,7 @@ struct Projector {
     screen: Option<(wgpu::Texture, wgpu::TextureView, wgpu::TextureView)>,
     /// The camera and the runs of indices the screen's distances were last found for.
     seen: Option<SeenRuns>,
+    seen_proof: Option<GeometryProof>,
     /// What clears a part of a projected stroke, before it is projected there again.
     clear_pipeline: wgpu::RenderPipeline,
     /// The stroke as projected, before it is grown past the islands (the texture's size).
@@ -1274,6 +1367,8 @@ impl MeshView {
             seen_depth_work: (0, 0),
             #[cfg(test)]
             distance_measurements: 0,
+            #[cfg(test)]
+            former_unproved_projection_geometry: false,
             on_screen: None,
             carried: None,
             #[cfg(test)]
@@ -2931,7 +3026,18 @@ impl MeshView {
         // itself. A later successful copy of an unrendered mask is not
         // permission to change the user's selection.
         match read_rendered_texture(gpu, &target, side, side, encoder) {
-            Ok(rgba) => Ok(rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect()),
+            Ok(rgba) => {
+                // The synchronous same-command readback has independently
+                // proved these exact draws, including the distance and
+                // any new island. No future callback is needed for them.
+                if let Some(p) = self.projector.as_mut() {
+                    p.seen_proof = Some(GeometryProof::Proven);
+                    if let Some(Some(island)) = p.islands.get_mut(part) {
+                        island.proof = Some(GeometryProof::Proven);
+                    }
+                }
+                Ok(rgba.as_chunks::<4>().0.iter().map(|px| px[0]).collect())
+            }
             Err(e) => {
                 self.abandon_coverage_projection(part, had_projector, had_island);
                 Err(e)
@@ -2941,9 +3047,9 @@ impl MeshView {
 
     /// The failed coverage command may have been dropped altogether.
     /// Do not certify a newly constructed projector, its screen
-    /// distance or a first island drawn by it. Existing immutable
-    /// island views and their internal bindings were not redrawn by
-    /// this command; leave those independent owners alone.
+    /// distance or a first island drawn by it. Already proved immutable
+    /// island views and their bindings are independent; a previously
+    /// unproved island still has to prove or redraw itself on next use.
     fn abandon_coverage_projection(&mut self, part: usize, had_projector: bool, had_island: bool) {
         if !had_projector {
             // Its own white/selection resources were also new and
@@ -2953,6 +3059,7 @@ impl MeshView {
         }
         if let Some(p) = self.projector.as_mut() {
             p.seen = None;
+            p.seen_proof = None;
             if !had_island && let Some(island) = p.islands.get_mut(part) {
                 *island = None;
             }
@@ -2984,6 +3091,10 @@ impl MeshView {
         let (painted, shown) = self.projection_ranges(part);
         let drawn = only.map(|only| self.drawn_parts(only.parts, &painted));
         self.count_drawn(drawn.as_deref());
+        #[cfg(test)]
+        let former = self.former_unproved_projection_geometry;
+        #[cfg(not(test))]
+        let former = false;
         let projector = self.projector.get_or_insert_with(|| Projector::new(gpu));
         let stale = projector.screen.as_ref().is_none_or(|(t, _, _)| t.width() != width || t.height() != height);
         if stale {
@@ -3009,15 +3120,23 @@ impl MeshView {
             let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
             projector.screen = Some((distance, distance_view, depth_view));
             projector.seen = None;
+            projector.seen_proof = None;
         }
-        // (the distances as they were, where nothing has moved: a stroke going on)
+        // The same camera/visibility key is not enough: its distance
+        // command may not have run. Pending work may be remeasured
+        // without waiting; the newest attempt owns a distinct proof.
         let seen = Some((view_proj, shown));
-        let measured = only.is_some() && projector.seen == seen;
+        let measured = only.is_some()
+            && projector.seen == seen
+            && (former || projector.seen_proof.as_mut().is_some_and(|p| p.status(gpu) == GeometryStatus::Proven));
         projector.seen = seen;
+        if !measured {
+            projector.seen_proof = None;
+        }
         if self.prepare_part(gpu, encoder, part).is_none() {
             return false;
         }
-        let Some(projector) = self.projector.as_ref() else { return false };
+        let Some(projector) = self.projector.as_mut() else { return false };
         let (Some((_, distance_view, depth_view)), Some((_, scratch)), Some(Some(_))) =
             (&projector.screen, &projector.scratch, projector.islands.get(part))
         else {
@@ -3087,6 +3206,10 @@ impl MeshView {
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             for range in projector.seen.iter().flat_map(|(_, shown)| shown) {
                 pass.draw_indexed(range.clone(), 0, 0..1);
+            }
+            drop(pass);
+            if !former {
+                projector.seen_proof = Some(GeometryProof::record(gpu, encoder));
             }
         }
         // the part in its texture's space, taking the stroke where it is the nearest surface
@@ -3210,6 +3333,18 @@ impl MeshView {
         let drawn = only.map(|only| self.drawn_parts(only.parts, &shown));
         self.count_drawn(drawn.as_deref());
         let space = self.grain_space(look.follows_camera);
+        // As before, only a part already prepared by Color can carry
+        // material. Its island, however, must not be reused from an
+        // unproved command; redraw that immutable geometry if needed
+        // before this material command reads it.
+        if self.projector.as_ref().is_none_or(|p| {
+            p.scratch.is_none()
+                || !p.islands.get(part).is_some_and(Option::is_some)
+                || p.material_uniforms.get(slot).is_none()
+        }) || self.prepare_part(gpu, encoder, part).is_none()
+        {
+            return;
+        }
         let Some(projector) = self.projector.as_ref() else { return };
         let (Some((_, scratch)), Some(Some(_)), Some(uniform)) =
             (&projector.scratch, projector.islands.get(part), projector.material_uniforms.get(slot))
@@ -3493,10 +3628,14 @@ impl MeshView {
     }
 
     /// Makes what carrying strokes onto part `part` takes and doesn't change: the projector, the
-    /// texture-sized scratch and the part's islands (drawn the first time).
+    /// texture-sized scratch and the part's islands (drawn until proved).
     fn prepare_part(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, part: usize) -> Option<()> {
         let (first, count) = self.parts.get(part).map(|p| (p.first, p.count))?;
         let side = self.texture_size;
+        #[cfg(test)]
+        let former = self.former_unproved_projection_geometry;
+        #[cfg(not(test))]
+        let former = false;
         let projector = self.projector.get_or_insert_with(|| Projector::new(gpu));
         let make_square = |label, format| {
             let texture = gpu.texture(&wgpu::TextureDescriptor {
@@ -3518,15 +3657,34 @@ impl MeshView {
         if projector.islands.len() < self.parts.len() {
             projector.islands.resize_with(self.parts.len(), || None);
         }
-        // the part's islands, drawn the first time it is painted
-        if projector.islands.get(part).is_some_and(Option::is_none) {
-            let (texture, view) = make_square("islands", ISLANDS);
+        // Only a completed island is immutable as drawn. A pending
+        // attempt can be redrawn in its same view (even in the same
+        // encoder); a failed first draw drops that exact island and
+        // its internal group, not the other texture sets.
+        let status = projector.islands.get_mut(part)?.as_mut().map_or(GeometryStatus::Failed, |island| {
+            if former {
+                GeometryStatus::Proven
+            } else {
+                island.proof.as_mut().map_or(GeometryStatus::Failed, |p| p.status(gpu))
+            }
+        });
+        if status != GeometryStatus::Proven {
+            if status == GeometryStatus::Failed {
+                let (texture, view) = make_square("islands", ISLANDS);
+                projector.islands[part] = Some(ProjectIsland {
+                    _texture: texture,
+                    view,
+                    unselected_dilate: std::sync::OnceLock::new(),
+                    proof: None,
+                });
+            }
             {
                 let (_, scratch) = projector.scratch.as_ref()?;
+                let view = &projector.islands.get(part)?.as_ref()?.view;
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("islands"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view,
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -3545,8 +3703,8 @@ impl MeshView {
                 pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(first..first + count, 0, 0..1);
             }
-            if let Some(slot) = projector.islands.get_mut(part) {
-                *slot = Some(ProjectIsland { _texture: texture, view, unselected_dilate: std::sync::OnceLock::new() });
+            if !former {
+                projector.islands.get_mut(part)?.as_mut()?.proof = Some(GeometryProof::record(gpu, encoder));
             }
         }
         Some(())
@@ -4495,6 +4653,7 @@ impl Projector {
             grain: None,
             screen: None,
             seen: None,
+            seen_proof: None,
             clear_pipeline,
             scratch: None,
             islands: Vec::new(),
@@ -8203,6 +8362,217 @@ mod tests {
     }
 
     #[test]
+    fn native_external_projection_requires_exact_geometry_proof() {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::stroke::Stamp;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE EXTERNAL PROJECTED GEOMETRY");
+        };
+        const SIDE: u32 = 64;
+        const W: u32 = 113;
+        const H: u32 = 79;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -0.5 -0.5 0.6\nv 0.5 -0.5 0.6\nv 0.5 0.5 0.6\nv -0.5 0.5 0.6\n\
+             v -1.5 -1 0\nv 1.5 -1 0\nv 1.5 1 0\nv -1.5 1 0\n\
+             vt 0.2 0.2\nvt 0.8 0.2\nvt 0.8 0.8\nvt 0.2 0.8\nvn 0 0 1\n\
+             usemtl near\nf 1/1/1 2/2/1 3/3/1 4/4/1\n\
+             usemtl far\nf 5/1/1 6/2/1 7/3/1 8/4/1\n",
+            None,
+        )
+        .unwrap();
+        let setup = |former: bool| {
+            let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            view.former_unproved_projection_geometry = former;
+            view
+        };
+        let style = StrokeStyle::new(StrokeTool::Paint, [0.8, 0.2, 0.1], 0.75);
+        let mut screen_doc = Document::new(W, H);
+        let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
+        screen.begin_stroke(screen_doc.current(), style);
+        screen.add_stamps(&[Stamp::round(Vec2::new(W as f32 / 2.0, H as f32 / 2.0), W as f32, 1.0)]);
+        screen.render(&gpu, &mut screen_doc, None);
+        let target = || {
+            let mut doc = Document::new(SIDE, SIDE);
+            doc.background_visible = false;
+            let mut paint = Canvas::new(&gpu, &doc).unwrap();
+            paint.begin_drawn_stroke(doc.current(), style);
+            paint.render(&gpu, &mut doc, None);
+            (doc, paint)
+        };
+        let encoder = || {
+            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("actual externally submitted projection"),
+            })
+        };
+        let encode = |view: &mut MeshView, e: &mut wgpu::CommandEncoder, part: usize, paint: &Canvas, partial: bool| {
+            let rects = [IRect::from_size(SIDE, SIDE)];
+            assert!(view.project_into(
+                &gpu,
+                e,
+                part,
+                screen.stroke_view(),
+                (W, H),
+                paint.stroke_target(),
+                Carried::Stroke,
+                partial.then_some(Only { parts: &rects, afresh: true }),
+            ));
+        };
+        let finish = |mut doc: Document, mut paint: Canvas| {
+            let id = doc.current();
+            paint.stroke_drawn(IRect::from_size(SIDE, SIDE));
+            paint.end_stroke();
+            paint.render(&gpu, &mut doc, None);
+            paint.read_layer(&gpu, id).unwrap()
+        };
+        let run = |view: &mut MeshView, part: usize, partial: bool, refuse: bool| {
+            let (doc, paint) = target();
+            let mut e = encoder();
+            encode(view, &mut e, part, &paint, partial);
+            gpu.refuse_work(refuse);
+            gpu.queue.submit([e.finish()]);
+            gpu.refuse_work(false);
+            gpu.wait().unwrap();
+            if refuse { None } else { Some(finish(doc, paint)) }
+        };
+        let owner = |view: &MeshView, part: usize| {
+            let island = view.projector.as_ref().unwrap().islands[part].as_ref().unwrap();
+            (island.view.clone(), island.unselected_dilate.get().cloned())
+        };
+        let distance_status =
+            |view: &mut MeshView| view.projector.as_mut().unwrap().seen_proof.as_mut().unwrap().status(&gpu);
+        let island_status = |view: &mut MeshView, part: usize| {
+            view.projector.as_mut().unwrap().islands[part].as_mut().unwrap().proof.as_mut().unwrap().status(&gpu)
+        };
+        let mut former = setup(true);
+        let mut view = setup(false);
+        let mut fresh = setup(false);
+        let revealed = run(&mut fresh, 1, false, false).unwrap();
+        assert!(revealed.chunks_exact(4).any(|px| px[3] > 0));
+        assert!(revealed.chunks_exact(4).any(|px| px[3] == 0));
+        for v in [&mut former, &mut view] {
+            v.set_hidden(0, true);
+        }
+        let hidden = run(&mut former, 1, false, false).unwrap();
+        assert_ne!(hidden, revealed);
+        assert_eq!(run(&mut view, 1, false, false).unwrap(), hidden);
+        assert_eq!(distance_status(&mut view), GeometryStatus::Proven);
+        assert_eq!(island_status(&mut view, 1), GeometryStatus::Proven);
+        let far_owner = owner(&view, 1);
+        for v in [&mut former, &mut view] {
+            v.set_hidden(0, false);
+            assert!(run(v, 1, false, true).is_none());
+        }
+        assert_ne!(distance_status(&mut view), GeometryStatus::Proven);
+        assert_eq!(island_status(&mut view, 1), GeometryStatus::Proven);
+        let old = former.distance_measurements;
+        assert_eq!(run(&mut former, 1, true, false).unwrap(), hidden);
+        assert_eq!(former.distance_measurements, old);
+        let before = view.distance_measurements;
+        assert_eq!(run(&mut view, 1, true, false).unwrap(), revealed);
+        assert_eq!(view.distance_measurements, before + 1);
+        assert_eq!(owner(&view, 1), far_owner);
+        assert_eq!(distance_status(&mut view), GeometryStatus::Proven);
+        assert_eq!(run(&mut view, 1, true, false).unwrap(), revealed);
+        assert_eq!(view.distance_measurements, before + 1, "proved exact key does no new distance work");
+
+        // A first island fails separately from already-certified parts.
+        assert!(run(&mut view, 0, false, true).is_none());
+        let failed = owner(&view, 0);
+        assert_eq!(island_status(&mut view, 0), GeometryStatus::Failed);
+        assert_eq!(owner(&view, 1), far_owner);
+        // Linked material may be the next separate geometry consumer.
+        // Supply an independently rendered Color stroke, not the failed
+        // Color output; only the island's custody is under test here.
+        let (_colour_doc, colour) = target();
+        let mut e = encoder();
+        encode(&mut fresh, &mut e, 0, &colour, false);
+        gpu.queue.submit([e.finish()]);
+        gpu.wait().unwrap();
+        let material = |v: &mut MeshView| {
+            let (doc, paint) = target();
+            let mut e = encoder();
+            v.project_material(
+                &gpu,
+                &mut e,
+                0,
+                0,
+                colour.stroke_view(),
+                &MaterialLook { amount: 0.62, source: None, tile: 100.0, follows_camera: false },
+                paint.stroke_target(),
+            );
+            gpu.queue.submit([e.finish()]);
+            gpu.wait().unwrap();
+            finish(doc, paint)
+        };
+        let expected_material = material(&mut fresh);
+        assert!(expected_material.chunks_exact(4).any(|px| px[3] > 0));
+        assert_eq!(material(&mut view), expected_material);
+        let near = run(&mut fresh, 0, false, false).unwrap();
+        assert_eq!(run(&mut view, 0, true, false).unwrap(), near);
+        assert_ne!(owner(&view, 0), failed);
+        assert_eq!(owner(&view, 1), far_owner);
+        assert_eq!(island_status(&mut view, 0), GeometryStatus::Proven);
+
+        // An unsubmitted encoder leaves a pending receipt; a second
+        // draw in it may redraw the identical island without replacing
+        // that texture or group. Dropping it proves neither attempt.
+        let mut pending = setup(false);
+        let (doc_a, a) = target();
+        let (doc_b, b) = target();
+        let mut e = encoder();
+        encode(&mut pending, &mut e, 0, &a, true);
+        let pending_owner = owner(&pending, 0);
+        assert_eq!(distance_status(&mut pending), GeometryStatus::Pending);
+        assert_eq!(island_status(&mut pending, 0), GeometryStatus::Pending);
+        let before = pending.distance_measurements;
+        encode(&mut pending, &mut e, 0, &b, true);
+        assert_eq!(owner(&pending, 0), pending_owner);
+        assert_eq!(pending.distance_measurements, before + 1);
+        drop(e);
+        drop((doc_a, a, doc_b, b));
+        assert_eq!(distance_status(&mut pending), GeometryStatus::Failed);
+        assert_eq!(island_status(&mut pending, 0), GeometryStatus::Failed);
+        assert_eq!(run(&mut pending, 0, true, false).unwrap(), near);
+        assert_ne!(owner(&pending, 0), pending_owner);
+
+        // Even a successful map callback is not enough. Ask for the
+        // mark in a command which is never submitted, then map the
+        // actual untouched GPU buffer through a different command.
+        let blank = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("actual unearned geometry marker"),
+            size: crate::proof::MARK_BYTES,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut never = encoder();
+        let absent = gpu.mark(&mut never, &blank, 0).unwrap();
+        drop(never);
+        let read = encoder();
+        let signal = GeometryMapState::new(std::sync::atomic::AtomicU8::new(GEOMETRY_WAITING));
+        let ticket = GeometryMapTicket(signal.clone());
+        read.map_buffer_on_submit(&blank, wgpu::MapMode::Read, 0..absent.end(), move |r| ticket.complete(r.is_ok()));
+        gpu.queue.submit([read.finish()]);
+        gpu.wait().unwrap();
+        use std::sync::atomic::Ordering;
+        assert_eq!(signal.load(Ordering::Acquire), GEOMETRY_MAPPED);
+        let mut unearned = GeometryProof::Pending { buffer: blank, mark: absent, state: signal };
+        assert_eq!(unearned.status(&gpu), GeometryStatus::Failed);
+
+        // The independently owned ticket cannot certify a later attempt.
+        let old = GeometryMapState::new(std::sync::atomic::AtomicU8::new(GEOMETRY_WAITING));
+        let next = GeometryMapState::new(std::sync::atomic::AtomicU8::new(GEOMETRY_WAITING));
+        GeometryMapTicket(old.clone()).complete(true);
+        assert_eq!(old.load(Ordering::Acquire), GEOMETRY_MAPPED);
+        assert_eq!(next.load(Ordering::Acquire), GEOMETRY_WAITING);
+        drop(GeometryMapTicket(next.clone()));
+        assert_eq!(next.load(Ordering::Acquire), GEOMETRY_FAILED);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn native_projected_selection_proves_coverage_and_retires_only_unverified_receipts() {
         let Ok(gpu) = Gpu::headless() else {
             return eprintln!("SKIPPED NATIVE PROVED PROJECTED SELECTION");
@@ -8308,6 +8678,7 @@ mod tests {
             read_texture(&gpu, &target, SIDE, SIDE).unwrap().chunks_exact(4).map(|px| px[0]).collect::<Vec<_>>()
         };
         let mut reference = setup();
+        reference.former_unproved_projection_geometry = true;
         let expected_near = former(&mut reference, 0, false, false);
         assert!(expected_near.iter().any(|&p| p > 0));
         let bad_old = former(&mut reference, 0, false, true);
