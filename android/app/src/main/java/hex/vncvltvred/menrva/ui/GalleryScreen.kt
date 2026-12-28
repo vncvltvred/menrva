@@ -126,15 +126,25 @@ private fun cellSize(screenWidth: Dp, columns: Int): CellSize {
 }
 
 private val LocalCell = androidx.compose.runtime.staticCompositionLocalOf { cellSize(747.dp, 3) }
+private val LocalGalleryThumbnails = androidx.compose.runtime.staticCompositionLocalOf<GalleryThumbnailCache<ImageBitmap>> {
+    error("Gallery thumbnail owner missing") // i18n: literal — internal composition invariant
+}
 private val NewCanvasWidth = 347.dp
 
 /** How long an artwork can take to open before the gallery says it is opening. */
 private const val SLOW_OPENING_MS = 500L
 
 /** The gallery: every artwork as a thumbnail; + makes a new canvas. */
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GalleryScreen(vm: CanvasViewModel) {
+    androidx.compose.runtime.CompositionLocalProvider(LocalGalleryThumbnails provides vm.galleryThumbnails) {
+        GalleryScreenContent(vm)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GalleryScreenContent(vm: CanvasViewModel) {
     var newCanvas by remember { mutableStateOf(false) }
     // where each stack's cell is (window pixels), for its artworks to fly out of as it opens
     val stackCellAt = remember { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
@@ -1094,13 +1104,7 @@ private val RenameFieldFill = Color(0x14FFFFFF)
  */
 @Composable
 private fun RenameArtwork(a: Artwork, version: Int, from: androidx.compose.ui.geometry.Rect?, closing: Boolean, shown: Float, onDone: (String?) -> Unit) {
-    // the last one decoded shows while it loads again (an artwork opened or closed, saved meanwhile),
-    // so a canvas of another colour never flashes white
-    val image by produceState(ThumbnailsShown.get(a.thumbnail.path), a.dir.path, a.modified, version) {
-        val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
-        if (decoded != null) ThumbnailsShown.put(a.thumbnail.path, decoded)
-        value = decoded ?: value
-    }
+    val image = galleryThumbnail(a, version)
     val initialDisplayName = remember(a) { a.displayName }
     var text by remember(a) { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(initialDisplayName, androidx.compose.ui.text.TextRange(0, initialDisplayName.length))) }
     val rise = remember(a) { androidx.compose.animation.core.Animatable(if (from == null) 1f else 0f) }
@@ -1621,9 +1625,7 @@ private const val PINCH_LEAST = 0.6f
  */
 @Composable
 private fun PinchOpeningOverlay(o: PinchOpening, version: Int, done: (Boolean) -> Unit) {
-    val image by produceState<ImageBitmap?>(null, o.artwork.dir.path, version) {
-        value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(o.artwork.thumbnail.path)?.asImageBitmap() }
-    }
+    val image = galleryThumbnail(o.artwork, version)
     // after the fingers let go: from where they left it (0) to where it settles (1)
     val settle = remember { androidx.compose.animation.core.Animatable(0f) }
     var held by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
@@ -1693,9 +1695,7 @@ private fun ArtworkPreview(list: List<Artwork>, version: Int, start: Int, playin
         }.pointerInput(Unit) { detectTapGestures { controls = !controls } },
         contentAlignment = Alignment.Center,
     ) {
-        val image by produceState<ImageBitmap?>(null, a.dir.path, version) {
-            value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
-        }
+        val image = galleryThumbnail(a, version)
         // the artwork itself, as large as it shows: drawn whole on a thread of its own (the
         // thumbnail, 512 pixels, enlarged till then). Again only for another size: a window that
         // changed and shows it as large opened it once more beside the first
@@ -1874,13 +1874,10 @@ private val ThumbShadowDrop = 5.dp
 private val ThumbShadow get() = if (Pc.light) Color(0x1D000000) else Color(0x45000000)
 private val ThumbRim get() = if (Pc.light) Color(0xFFBEBEBE) else Color(0xFF424242)
 
-/** The thumbnails last decoded, by file: shown while one loads again. */
-private val ThumbnailsShown = android.util.LruCache<String, ImageBitmap>(64)
-
-/** [picture] shown as the thumbnail in file [path] until the file is read: an artwork's canvas as it was just left. */
-internal fun showThumbnailMeanwhile(path: String, picture: ImageBitmap) {
-    ThumbnailsShown.put(path, picture)
-}
+/** Only a saved Gallery PNG of the exact artwork revision can supply a public card. */
+@Composable
+private fun galleryThumbnail(a: Artwork, version: Int): ImageBitmap? =
+    rememberGalleryThumbnail(LocalGalleryThumbnails.current, GalleryThumbnailKey(a.dir.absolutePath, a.modified, version))
 
 /**
  * An artwork's thumbnail, as large as fits in its cell's box, with a soft shadow; while selecting,
@@ -1888,13 +1885,7 @@ internal fun showThumbnailMeanwhile(path: String, picture: ImageBitmap) {
  */
 @Composable
 private fun Thumbnail(a: Artwork, version: Int, chosen: Boolean? = null, wash: Boolean = false, onPlaced: (androidx.compose.ui.geometry.Rect) -> Unit = {}) {
-    // the last one decoded shows while it loads again (an artwork opened or closed, saved meanwhile),
-    // so a canvas of another colour never flashes white
-    val image by produceState(ThumbnailsShown.get(a.thumbnail.path), a.dir.path, a.modified, version) {
-        val decoded = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(a.thumbnail.path)?.asImageBitmap() }
-        if (decoded != null) ThumbnailsShown.put(a.thumbnail.path, decoded)
-        value = decoded ?: value
-    }
+    val image = galleryThumbnail(a, version)
     val ratio = a.ratio
     val cell = LocalCell.current
     val tall = ratio <= cell.width / cell.thumb

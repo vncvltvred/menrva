@@ -101,6 +101,8 @@ import hex.vncvltvred.menrva.ui.CameraCaptureRequest
 import hex.vncvltvred.menrva.ui.CameraPurpose
 import hex.vncvltvred.menrva.ui.PalettePickCoordinator
 import hex.vncvltvred.menrva.ui.PalettePickKind
+import hex.vncvltvred.menrva.ui.GalleryThumbnailCache
+import hex.vncvltvred.menrva.ui.readGalleryThumbnail
 import hex.vncvltvred.menrva.ui.CanvasAboutWrites
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import hex.vncvltvred.menrva.core.blendModes
@@ -296,6 +298,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     val store = ArtworkStore(File(app.filesDir, "artworks"))
+    internal val galleryThumbnails = GalleryThumbnailCache(viewModelScope, ::readGalleryThumbnail)
     var artworks by mutableStateOf<List<Artwork>>(emptyList())
         private set
 
@@ -4849,16 +4852,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             val shown = Artwork(d, "", info.width.toInt(), info.height.toInt(), 0, turns)
             thumbBoxAt[d.name]?.let { hex.vncvltvred.menrva.ui.fittedIn(it, shown.ratio) } ?: thumbAt[d.name]
         }
-        // the canvas as it is left: what the gallery zooms out of, and once saved the artwork's thumbnail until its file
-        // is read (unturned: a thumbnail is turned as it shows)
-        val meanwhile = saved && dir != null && turns == 0
-        val picture = if (cell == null && !meanwhile) null else s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
+        // The editor's departing canvas belongs only to its close animation. Gallery cards read
+        // their saved PNG, never an unqualified editor/session bitmap as a temporary public image.
+        val picture = if (cell == null) null else s.canvasThumbnail(CLOSING_PICTURE_SIDE.toUInt())?.let { t ->
             val bitmap = hex.vncvltvred.menrva.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
             bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
             bitmap.asImageBitmap()
         }
         galleryZoom = cell?.let { c -> GalleryZoom(c, canvasPlace(s, s.viewMatrix()), opening = false, picture = picture, turns = turns) }
-        if (meanwhile && picture != null) hex.vncvltvred.menrva.ui.showThumbnailMeanwhile(File(dir, "thumbnail.png").path, picture)
         // a plugin's panel goes with the artwork it was open over
         closePluginPanel()
         val lapse = timeLapse
@@ -4870,6 +4871,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         wideColorWindow = false
         artworkDir = null
         panel = Panel.NONE
+        // The save has already been admitted; retire the prior Gallery revision before its
+        // cells can be composed, not after the old editor's video/graphics cleanup finishes.
+        if (saved) galleryVersion++
         screen = Screen.GALLERY
         forgetReference()
         closingSaves.incrementAndGet()
@@ -4902,7 +4906,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 closingSaves.decrementAndGet()
             }
-            galleryVersion++
+            if (!saved) galleryVersion++
             refreshGallery()
             galleryOpened()
         }
