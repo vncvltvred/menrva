@@ -76,7 +76,7 @@ fn origin_label(m: &Map) -> String {
         ),
     }
 }
-fn origin_receipt(m: &Map) -> String {
+fn origin_receipt(m: &Map, scalar_hex: &str) -> String {
     let source = match m.origin() {
         Origin::Synthetic { .. } => tr("Fixed synthetic authored input.").to_owned(),
         Origin::DeclaredPng { file_sha256, file_bytes } => {
@@ -89,7 +89,7 @@ fn origin_receipt(m: &Map) -> String {
             if *picture_derived { tr("picture-derived") } else { tr("generated/stock") }
         ),
     };
-    format!("{}\n{}: {}", source, tr("Study scalar sample SHA-256"), m.fingerprint().hex())
+    format!("{}\n{}: {}", source, tr("Study scalar sample SHA-256"), scalar_hex)
 }
 fn short_hash(h: Fingerprint) -> String {
     h.hex().chars().take(12).collect()
@@ -105,8 +105,21 @@ fn plate_image(plate: Plate, r: &Response, paint: u32, ground: u32) -> Result<Co
         Ok(gray_image(plate.mask(r)))
     }
 }
+#[cfg(test)]
+std::thread_local! {
+    static SCALAR_HEX_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn map_scalar_hex(key: Fingerprint) -> String {
+    #[cfg(test)]
+    SCALAR_HEX_FORMATS.with(|work| work.set(work.get() + 1));
+    key.hex()
+}
 struct MapTexture {
     key: Fingerprint,
+    // Exactly 64 lowercase ASCII hex digits of the admitted scalar key.
+    // Source attribution remains separate: different encoded files,
+    // presets or native captures can supply the same scalar pixels.
+    scalar_hex: String,
     texture: TextureHandle,
 }
 fn update_map(ctx: &egui::Context, slot: &mut Option<MapTexture>, map: &Map) {
@@ -115,12 +128,15 @@ fn update_map(ctx: &egui::Context, slot: &mut Option<MapTexture>, map: &Map) {
     }
     let img = gray_image(map.pixels());
     let key = map.fingerprint();
+    let scalar_hex = map_scalar_hex(key);
     if let Some(old) = slot.as_mut() {
         old.texture.set(img, TextureOptions::NEAREST);
         old.key = key;
+        old.scalar_hex = scalar_hex;
     } else {
         *slot = Some(MapTexture {
             key,
+            scalar_hex,
             texture: ctx.load_texture("paper numeric scalar field", img, TextureOptions::NEAREST),
         });
     }
@@ -152,6 +168,7 @@ struct Hits {
     uniform: Option<Rect>,
     pressure_zero: Option<Rect>,
     absorbed: Option<Rect>,
+    map_hash: [Option<egui::Id>; 3],
 }
 
 pub(crate) struct PaperToothStudio {
@@ -247,6 +264,11 @@ impl PaperToothStudio {
         Ok(())
     }
     fn map_fields(&mut self, ui: &mut Ui) {
+        self.map_fields_with_text(ui, |map, texture| {
+            (format!("SHA-256 {}…", &texture.scalar_hex[..12]), origin_receipt(map, &texture.scalar_hex))
+        });
+    }
+    fn map_fields_with_text(&mut self, ui: &mut Ui, card_text: impl Fn(&Map, &MapTexture) -> (String, String)) {
         let width = ((ui.available_width() - 16.) / 3.).clamp(64., 168.);
         ui.horizontal_wrapped(|ui| {
             for f in Field::ALL {
@@ -281,7 +303,15 @@ impl PaperToothStudio {
                         }
                     }
                     ui.small(origin_label(map));
-                    ui.small(format!("SHA-256 {}…", short_hash(map.fingerprint()))).on_hover_text(origin_receipt(map));
+                    // The immutable scalar display follows the texture;
+                    // the current map's provenance and localized description
+                    // must still follow the admitted source, not the pixels.
+                    let (label, receipt) = card_text(map, texture);
+                    let _hash = ui.small(label).on_hover_text(receipt);
+                    #[cfg(test)]
+                    {
+                        self.hits.map_hash[field_index(f)] = Some(_hash.id);
+                    }
                 });
             }
         });
@@ -568,6 +598,273 @@ mod tests {
             Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
         ]
     }
+    #[test]
+    fn native_paper_map_scalar_hex_owner_preserves_current_source_tooltip_and_exact_warm_cards() {
+        use egui::FullOutput;
+        struct Frame {
+            out: FullOutput,
+            formats: usize,
+            passes: usize,
+        }
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200., 1800.));
+        let contexts = [Context::default(), Context::default()];
+        for ctx in &contexts {
+            crate::look::install_fonts_now(ctx);
+            ctx.enable_accesskit();
+            ctx.all_styles_mut(|s| {
+                s.interaction.tooltip_delay = 0.;
+                s.interaction.show_tooltips_only_when_still = false;
+            });
+        }
+        let mut panels = [PaperToothStudio::default(), PaperToothStudio::default()];
+        let time = std::cell::Cell::new(0.);
+        let draw = |panel: &mut PaperToothStudio, former: bool, events: Vec<Event>| {
+            if former {
+                time.set(time.get() + 1. / 60.);
+            }
+            let ctx = &contexts[usize::from(!former)];
+            let mut passes = 0;
+            SCALAR_HEX_FORMATS.with(|work| work.set(0));
+            let out = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(time.get()), events, ..Default::default() },
+                |ui| {
+                    passes += 1;
+                    if former {
+                        panel.map_fields_with_text(ui, |map, _| {
+                            // Literal former double full-format and short
+                            // prefix construction. Provenance remains live.
+                            let short: String = map_scalar_hex(map.fingerprint()).chars().take(12).collect();
+                            let full = map_scalar_hex(map.fingerprint());
+                            (format!("SHA-256 {short}…"), origin_receipt(map, &full))
+                        });
+                    } else {
+                        panel.map_fields(ui);
+                    }
+                },
+            );
+            Frame { out, formats: SCALAR_HEX_FORMATS.with(std::cell::Cell::get), passes }
+        };
+        let pair = |panels: &mut [PaperToothStudio; 2], events: Vec<Event>| {
+            let old = draw(&mut panels[0], true, events.clone());
+            let current = draw(&mut panels[1], false, events);
+            assert_eq!(old.out.shapes, current.out.shapes);
+            assert_eq!(old.out.textures_delta, current.out.textures_delta);
+            let old_access = old.out.platform_output.accesskit_update.as_ref().unwrap();
+            let current_access = current.out.platform_output.accesskit_update.as_ref().unwrap();
+            assert_eq!(
+                (&old_access.tree, old_access.tree_id, old_access.focus),
+                (&current_access.tree, current_access.tree_id, current_access.focus)
+            );
+            assert_eq!(old_access.nodes.len(), current_access.nodes.len());
+            for (id, node) in &old_access.nodes {
+                assert_eq!(current_access.nodes.iter().find(|(other, _)| other == id).map(|(_, n)| n), Some(node));
+            }
+            for field in Field::ALL {
+                let i = field_index(field);
+                let a = panels[0].textures[i].as_ref().unwrap();
+                let b = panels[1].textures[i].as_ref().unwrap();
+                assert_eq!((a.texture.id(), a.key, &a.scalar_hex), (b.texture.id(), b.key, &b.scalar_hex));
+            }
+            (old, current)
+        };
+        let (_, cold) = pair(&mut panels, vec![]);
+        assert_eq!(cold.formats, 3);
+        let ids = |p: &PaperToothStudio| p.textures.each_ref().map(|v| v.as_ref().unwrap().texture.id());
+        let initial_ids = ids(&panels[1]);
+        let pointers = |p: &PaperToothStudio| p.textures.each_ref().map(|v| v.as_ref().unwrap().scalar_hex.as_ptr());
+        let original_hex = pointers(&panels[1]);
+        let mut former_formats = 0;
+        let mut old_passes = 0;
+        for _ in 0..120 {
+            let (former, current) = pair(&mut panels, vec![]);
+            assert_eq!(current.formats, 0);
+            assert_eq!(ids(&panels[1]), initial_ids);
+            assert_eq!(pointers(&panels[1]), original_hex);
+            former_formats += former.formats;
+            old_passes += former.passes;
+        }
+        assert!(old_passes >= 120);
+        assert_eq!(former_formats, old_passes * 6);
+
+        struct FixtureDir(std::path::PathBuf);
+        impl Drop for FixtureDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "menrva-paper-scalar-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let dir = FixtureDir(path);
+        let encode = |value, alternate| {
+            let mut bytes = vec![];
+            {
+                let mut enc = png::Encoder::new(&mut bytes, tooth::SIDE as u32, tooth::SIDE as u32);
+                enc.set_color(png::ColorType::Grayscale);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.set_compression(if alternate {
+                    png::Compression::Balanced
+                } else {
+                    png::Compression::NoCompression
+                });
+                if alternate {
+                    enc.add_text_chunk("Comment".into(), "Different exact PNG source; same raw numeric codes".into())
+                        .unwrap();
+                }
+                let mut writer = enc.write_header().unwrap();
+                writer.write_image_data(&vec![value; tooth::CELLS]).unwrap();
+                writer.finish().unwrap();
+            }
+            bytes
+        };
+        let a = encode(61, false);
+        let b = encode(61, true);
+        let c = encode(62, true);
+        assert_ne!(a.len(), b.len());
+        assert_ne!(Fingerprint::of(&a), Fingerprint::of(&b));
+        let [a_path, b_path, c_path, bad_path] = ["a.png", "b.png", "c.png", "bad.png"].map(|name| dir.0.join(name));
+        for (path, bytes) in [
+            (&a_path, a.as_slice()),
+            (&b_path, b.as_slice()),
+            (&c_path, c.as_slice()),
+            (&bad_path, b"not a declared PNG".as_slice()),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        let field = Field::Absorption;
+        let i = field_index(field);
+        let check_receipt = |p: &PaperToothStudio, output: &FullOutput, bytes: &[u8], value: u8| {
+            let map = p.maps.get(field);
+            let slot = p.textures[i].as_ref().unwrap();
+            assert!(map.pixels().iter().all(|&v| v == value));
+            assert_eq!(slot.key, Fingerprint::of(&vec![value; tooth::CELLS]));
+            assert_eq!(slot.scalar_hex, slot.key.hex());
+            let source_sha = Fingerprint::of(bytes).hex();
+            let receipt = format!(
+                "{}: {} ({} {})\n{}: {}",
+                tr("Original PNG SHA-256"),
+                source_sha,
+                bytes.len(),
+                tr("bytes"),
+                tr("Study scalar sample SHA-256"),
+                slot.scalar_hex
+            );
+            assert_eq!(origin_receipt(map, &slot.scalar_hex), receipt);
+            let id = p.hits.map_hash[i].unwrap().accesskit_id();
+            let access = output.platform_output.accesskit_update.as_ref().unwrap();
+            let (_, node) = access.nodes.iter().find(|(node, _)| *node == id).unwrap();
+            assert_eq!(node.value(), Some(format!("SHA-256 {}…", &slot.scalar_hex[..12]).as_str()));
+            assert_eq!(node.description(), Some(receipt.as_str()));
+            receipt
+        };
+        fn text_in_shape(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text() == expected,
+                egui::Shape::Vec(s) => s.iter().any(|s| text_in_shape(s, expected)),
+                _ => false,
+            }
+        }
+        let hover = |panels: &mut [PaperToothStudio; 2], receipt: &str| {
+            let id = panels[1].hits.map_hash[i].unwrap();
+            let at = contexts[1].read_response(id).unwrap().rect.center();
+            pair(panels, vec![Event::PointerMoved(at)]);
+            let (_, hovered) = pair(panels, vec![]);
+            assert!(hovered.out.shapes.iter().any(|s| text_in_shape(&s.shape, receipt)));
+            hovered
+        };
+        for p in &mut panels {
+            p.import(field, &a_path).unwrap();
+        }
+        let (_, first) = pair(&mut panels, vec![]);
+        assert_eq!(first.formats, 1);
+        assert_eq!(ids(&panels[1]), initial_ids);
+        let map_texture = initial_ids[i];
+        assert!(first.out.textures_delta.set.contains_key(&map_texture));
+        let receipt_a = check_receipt(&panels[1], &first.out, &a, 61);
+        hover(&mut panels, &receipt_a);
+        let same_hex = pointers(&panels[1]);
+        for p in &mut panels {
+            p.import(field, &b_path).unwrap();
+        }
+        let (_, second) = pair(&mut panels, vec![Event::PointerGone]);
+        assert_eq!(second.formats, 0);
+        assert_eq!(ids(&panels[1]), initial_ids);
+        assert_eq!(pointers(&panels[1]), same_hex);
+        assert!(!second.out.textures_delta.set.contains_key(&map_texture));
+        let receipt_b = check_receipt(&panels[1], &second.out, &b, 61);
+        assert_ne!(receipt_a, receipt_b);
+        let hovered = hover(&mut panels, &receipt_b);
+        assert!(!hovered.out.shapes.iter().any(|s| text_in_shape(&s.shape, &receipt_a)));
+
+        let admitted = panels[1].maps.clone();
+        for p in &mut panels {
+            assert!(matches!(p.import(field, &bad_path), Err(Error::Encoding)));
+            assert_eq!(p.maps, admitted);
+        }
+        let (_, refused) = pair(&mut panels, vec![Event::PointerGone]);
+        assert_eq!(refused.formats, 0);
+        assert_eq!(ids(&panels[1]), initial_ids);
+        assert_eq!(pointers(&panels[1]), same_hex);
+        assert_eq!(check_receipt(&panels[1], &refused.out, &b, 61), receipt_b);
+
+        // Actual complete panel retains its response and scalar texture
+        // owners when only the originating PNG receipt is replaced.
+        let session = CanvasSession::new(64, 64);
+        let info = session.info();
+        let brush = session.current_brush();
+        let layers = session.layers();
+        let color = session.color();
+        let background = session.background();
+        let mut new = PaperToothStudio::default();
+        new.import(field, &a_path).unwrap();
+        let ctx = Context::default();
+        let full = |p: &mut PaperToothStudio| {
+            let mut out =
+                ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| p.show(ui, &session));
+            out.textures_delta.clear();
+        };
+        full(&mut new);
+        let ready = new.ready.as_ref().unwrap();
+        let original = (ready.key, ready.left.id(), ready.right.id(), ready.a.totals, ready.b.totals);
+        let texture_ids = ids(&new);
+        new.import(field, &b_path).unwrap();
+        full(&mut new);
+        let ready = new.ready.as_ref().unwrap();
+        assert!(ready.key == original.0);
+        assert_eq!(
+            (ready.left.id(), ready.right.id(), ready.a.totals, ready.b.totals),
+            (original.1, original.2, original.3, original.4)
+        );
+        assert_eq!(ids(&new), texture_ids);
+        assert_eq!(origin_receipt(new.maps.get(field), &new.textures[i].as_ref().unwrap().scalar_hex), receipt_b);
+        let after = session.info();
+        assert_eq!(
+            (after.revision, after.opacity, after.can_undo, after.can_redo),
+            (info.revision, info.opacity, info.can_undo, info.can_redo)
+        );
+        assert_eq!(session.current_brush(), brush);
+        assert_eq!(session.layers(), layers);
+        assert_eq!(session.color(), color);
+        assert_eq!(session.background(), background);
+
+        for p in &mut panels {
+            p.import(field, &c_path).unwrap();
+        }
+        let (_, changed) = pair(&mut panels, vec![Event::PointerGone]);
+        assert_eq!(changed.formats, 1);
+        assert_eq!(ids(&panels[1]), initial_ids);
+        let delta = &changed.out.textures_delta.set[&map_texture];
+        assert_eq!(delta.len(), 1);
+        assert!(delta[0].is_whole());
+        assert_eq!(delta[0].options, TextureOptions::NEAREST);
+        let egui::ImageData::Color(image) = &delta[0].image;
+        assert_eq!(image.as_ref(), &gray_image(panels[1].maps.get(field).pixels()));
+        assert_ne!(check_receipt(&panels[1], &changed.out, &c, 62), receipt_b);
+    }
+
     #[test]
     fn scientific_paper_tooth_native_controls_real_stamp_checked_import_and_unchanged_canvas() {
         let session = CanvasSession::new(64, 64);
