@@ -34,6 +34,10 @@ pub(super) struct UptakePanel {
     load_rect: Option<Rect>,
     #[cfg(test)]
     reset_rect: Option<Rect>,
+    #[cfg(test)]
+    copy_rect: Option<Rect>,
+    #[cfg(test)]
+    ground_ids: [Option<[egui::Id; 6]>; 2],
 }
 impl Default for UptakePanel {
     fn default() -> Self {
@@ -49,6 +53,10 @@ impl Default for UptakePanel {
             load_rect: None,
             #[cfg(test)]
             reset_rect: None,
+            #[cfg(test)]
+            copy_rect: None,
+            #[cfg(test)]
+            ground_ids: [None; 2],
         }
     }
 }
@@ -89,16 +97,20 @@ impl UptakePanel {
         ui.small(tr(
             "1024 volume quanta = one virtual unit; the two trials each receive a separate copy of this stock.",
         ));
-        ui.push_id("uptake-a-draft", |ui| {
+        let _a = ui.push_id("uptake-a-draft", |ui| {
             egui::CollapsingHeader::new(tr("Ground A · draft"))
                 .default_open(true)
-                .show(ui, |ui| ground_knobs(ui, &mut self.draft.grounds[0]));
+                .show(ui, |ui| ground_knobs(ui, &mut self.draft.grounds[0]))
         });
-        ui.push_id("uptake-b-draft", |ui| {
+        let _b = ui.push_id("uptake-b-draft", |ui| {
             egui::CollapsingHeader::new(tr("Ground B · draft"))
                 .default_open(true)
-                .show(ui, |ui| ground_knobs(ui, &mut self.draft.grounds[1]));
+                .show(ui, |ui| ground_knobs(ui, &mut self.draft.grounds[1]))
         });
+        #[cfg(test)]
+        {
+            self.ground_ids = [_a.inner.body_returned, _b.inner.body_returned];
+        }
         ui.horizontal_wrapped(|ui| {
             let load = ui.button(tr("Load both virtual grounds"));
             #[cfg(test)]
@@ -144,6 +156,14 @@ impl UptakePanel {
                 self.advance(256);
             }
             ui.monospace(format!("{} {} / {}", tr("Ticks"), self.current.ticks(), uptake::MAX_TICKS));
+            let copy = ui.button(tr("Copy loaded trials data (TSV)"));
+            #[cfg(test)]
+            {
+                self.copy_rect = Some(copy.rect);
+            }
+            if copy.clicked() {
+                ui.ctx().copy_text(loaded_receipt(self.current));
+            }
         });
         if let Some(status) = &self.status {
             ui.label(status);
@@ -154,6 +174,7 @@ impl UptakePanel {
             ui.colored_label(PREFILL, tr("Initial pore liquid"));
         });
         ui.small(tr("Surface amount bars use a common loaded-stock scale; pore sections use each actual loaded depth, with the front fraction drawn from the surface downward. Colors identify inventory, not pigment color."));
+        ui.small(tr("Whole-quantum pore capacity can be reached before the front fills the geometric depth."));
         let model = self.current;
         let surface = model.surface();
         let [a, b] = model.current();
@@ -171,11 +192,11 @@ impl UptakePanel {
         ui.small(tr("Darcy/Washburn sharp-front illustration: absorbed amount grows with a square-root law until finite supply or pore capacity intervenes. No evaporation, gravity, swelling, viscosity changes, permeability evolution, real sizing recipe or deeper support transport."));
     }
 }
-fn knob(ui: &mut Ui, label: &str, value: &mut u32, min: u32, max: u32) {
+fn knob(ui: &mut Ui, label: &str, value: &mut u32, min: u32, max: u32) -> egui::Id {
     ui.label(label);
-    ui.add(egui::DragValue::new(value).range(min..=max).speed(1.));
+    ui.add(egui::DragValue::new(value).range(min..=max).speed(1.)).id
 }
-fn ground_knobs(ui: &mut Ui, g: &mut Ground) {
+fn ground_knobs(ui: &mut Ui, g: &mut Ground) -> [egui::Id; 6] {
     ui.horizontal_wrapped(|ui| {
         ui.label(tr("Illustrative presets"));
         if ui.small_button(tr("Open")).clicked() {
@@ -194,16 +215,24 @@ fn ground_knobs(ui: &mut Ui, g: &mut Ground) {
             *g = Ground { prefill: 512, ..Ground::default() };
         }
     });
-    ui.horizontal_wrapped(|ui| {
-        knob(ui, tr("Depth × 1024"), &mut g.thickness, uptake::MIN_THICKNESS, uptake::MAX_THICKNESS);
-        knob(ui, tr("Porosity × 1024"), &mut g.porosity, uptake::MIN_POROSITY, uptake::ONE);
-        knob(ui, tr("Permeability × 1024"), &mut g.permeability, 0, uptake::ONE);
-    });
-    ui.horizontal_wrapped(|ui| {
-        knob(ui, tr("Capillary suction × 1024"), &mut g.suction, 0, uptake::ONE);
-        knob(ui, tr("Viscosity × 1024"), &mut g.viscosity, uptake::MIN_VISCOSITY, uptake::MAX_VISCOSITY);
-        knob(ui, tr("Initial pore liquid"), &mut g.prefill, 0, uptake::MAX_THICKNESS);
-    });
+    let [depth, porosity, permeability] = ui
+        .horizontal_wrapped(|ui| {
+            [
+                knob(ui, tr("Depth × 1024"), &mut g.thickness, uptake::MIN_THICKNESS, uptake::MAX_THICKNESS),
+                knob(ui, tr("Porosity × 1024"), &mut g.porosity, uptake::MIN_POROSITY, uptake::ONE),
+                knob(ui, tr("Permeability × 1024"), &mut g.permeability, 0, uptake::ONE),
+            ]
+        })
+        .inner;
+    let [suction, viscosity, prefill] = ui
+        .horizontal_wrapped(|ui| {
+            [
+                knob(ui, tr("Capillary suction × 1024"), &mut g.suction, 0, uptake::ONE),
+                knob(ui, tr("Viscosity × 1024"), &mut g.viscosity, uptake::MIN_VISCOSITY, uptake::MAX_VISCOSITY),
+                knob(ui, tr("Initial pore liquid"), &mut g.prefill, 0, uptake::MAX_THICKNESS),
+            ]
+        })
+        .inner;
     match g.capacity() {
         Ok(c) => {
             ui.small(format!(
@@ -217,6 +246,53 @@ fn ground_knobs(ui: &mut Ui, g: &mut Ground) {
             ui.small(format!("{}: {e}", tr("Invalid draft")));
         }
     }
+    [depth, porosity, permeability, suction, viscosity, prefill]
+}
+
+/// Exact loaded setup and current stocks only, not the editable draft or
+/// plotted future horizon. Preserve the unreduced integer ratios so whole
+/// volume-quantum capacity and geometric front depth cannot be conflated.
+fn loaded_receipt(model: Comparison) -> String {
+    use std::fmt::Write;
+    let surface = model.surface();
+    let mut out = format!(
+        "Ground uptake loaded snapshot (virtual quantities)\nTicks\t{}\nStarting eligible mobile vehicle\t{}\nStarting fixed surface stock\t{}\nVolume quanta per virtual unit\t{}\nGround\tDepth Q10\tPorosity Q10\tPermeability Q10\tSuction Q10\tViscosity Q10\tInitial pore liquid\tNominal capacity numerator\tNominal capacity denominator\tWhole-quantum capacity\tSurface mobile\tFixed surface stock\tAbsorbed surface vehicle\tTotal pore liquid\tVehicle total\tFront Q10 depth numerator\tFront Q10 depth denominator\tFront fraction numerator\tFront fraction denominator\tWhole-quantum capacity reached\tSurface supply exhausted\tNo capillary drive\n", // i18n: literal — canonical receipt headings.
+        model.ticks(),
+        surface.mobile_vehicle,
+        surface.fixed,
+        uptake::ONE,
+    );
+    for ((name, g), r) in ["A", "B"].into_iter().zip(model.grounds()).zip(model.current()) {
+        let nominal_capacity_numerator = g.thickness * g.porosity;
+        let front_numerator = r.ground_total() * uptake::ONE;
+        // All products fit u32 by the existing admitted 4096×1024 bounds.
+        out.push_str(name);
+        for value in [
+            g.thickness,
+            g.porosity,
+            g.permeability,
+            g.suction,
+            g.viscosity,
+            r.ground_initial,
+            nominal_capacity_numerator,
+            uptake::ONE,
+            r.ground_capacity,
+            r.surface_mobile,
+            r.surface_fixed,
+            r.ground_from_surface,
+            r.ground_total(),
+            r.vehicle_total(),
+            front_numerator,
+            g.porosity,
+            front_numerator,
+            nominal_capacity_numerator,
+        ] {
+            write!(out, "\t{value}").expect("writing into a String is infallible"); // i18n: literal — internal infallible String write.
+        }
+        writeln!(out, "\t{}\t{}\t{}", r.pore_full(), r.source_empty(), r.no_capillary_drive())
+            .expect("writing into a String is infallible"); // i18n: literal — internal infallible String write.
+    }
+    out
 }
 
 const VEHICLE: Color32 = Color32::from_rgb(222, 164, 84);
@@ -364,6 +440,233 @@ fn curve(ui: &mut Ui, model: Comparison) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_ground_uptake_exact_127_128_capacity_front_copy_and_atomic_refusal() {
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        use egui::{Event, FullOutput, Modifiers, OutputCommand, PointerButton, Pos2, RawInput};
+        let mut panel = UptakePanel::default();
+        let ctx = egui::Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1300., 1800.));
+        let mut time = 0.;
+        let mut frame = |p: &mut UptakePanel, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui)
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |p: &mut UptakePanel,
+                     which: fn(&UptakePanel) -> Option<Rect>,
+                     frame: &mut dyn FnMut(&mut UptakePanel, Vec<Event>) -> FullOutput| {
+            frame(p, vec![]);
+            let at = which(p).expect("actual uptake widget").center();
+            assert!(screen.contains(at));
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(p, pointer(true));
+            frame(p, pointer(false))
+        };
+        let set = |p: &mut UptakePanel,
+                   ground: usize,
+                   field: usize,
+                   value: u32,
+                   frame: &mut dyn FnMut(&mut UptakePanel, Vec<Event>) -> FullOutput| {
+            frame(p, vec![]);
+            let id = p.ground_ids[ground].expect("actual expanded ground numeric controls")[field];
+            frame(
+                p,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetValue,
+                    target_tree: TreeId::ROOT,
+                    target_node: id.accesskit_id(),
+                    data: Some(ActionData::NumericValue(f64::from(value))),
+                })],
+            );
+        };
+        let copy = |p: &mut UptakePanel, frame: &mut dyn FnMut(&mut UptakePanel, Vec<Event>) -> FullOutput| {
+            let out = click(p, |p| p.copy_rect, frame);
+            let copied: Vec<_> = out
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|c| match c {
+                    OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(copied.len(), 1, "actual native Copy emits one receipt");
+            assert_eq!(copied[0], loaded_receipt(p.current));
+            copied.into_iter().next().unwrap()
+        };
+        // Independent exact receipt rows: nominal pore volume numerator is
+        // depth*16, denominator 1024; front Q10 is m*1024/16, not capacity
+        // ratio or visually rounded depth. Equality drive admits a second
+        // quantum on the 128 column alone after the first tick.
+        let check_receipt = |text: &str, tick: u32, depths: [u32; 2]| {
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some("Ground uptake loaded snapshot (virtual quantities)"));
+            assert_eq!(lines.next(), Some(format!("Ticks\t{tick}").as_str()));
+            assert_eq!(lines.next(), Some("Starting eligible mobile vehicle\t800"));
+            assert_eq!(lines.next(), Some("Starting fixed surface stock\t400"));
+            assert_eq!(lines.next(), Some("Volume quanta per virtual unit\t1024"));
+            let headings = lines.next().unwrap().split('\t').collect::<Vec<_>>();
+            assert_eq!(headings.len(), 22);
+            assert_eq!(
+                &headings[7..10],
+                ["Nominal capacity numerator", "Nominal capacity denominator", "Whole-quantum capacity"]
+            );
+            assert_eq!(
+                &headings[15..19],
+                [
+                    "Front Q10 depth numerator",
+                    "Front Q10 depth denominator",
+                    "Front fraction numerator",
+                    "Front fraction denominator"
+                ]
+            );
+            for (name, depth) in ["A", "B"].into_iter().zip(depths) {
+                let row = lines.next().unwrap().split('\t').collect::<Vec<_>>();
+                assert_eq!(row.len(), headings.len());
+                assert_eq!(row[0], name);
+                let (capacity, absorbed) = if depth == 127 { (1, 0) } else { (2, u32::from(tick != 0)) };
+                let pore = 1 + absorbed;
+                assert_eq!(
+                    row[1..19].iter().map(|s| s.parse::<u32>().unwrap()).collect::<Vec<_>>(),
+                    [
+                        depth,
+                        16,
+                        1,
+                        96,
+                        1024,
+                        1,
+                        depth * 16,
+                        1024,
+                        capacity,
+                        800 - absorbed,
+                        400,
+                        absorbed,
+                        pore,
+                        801,
+                        pore * 1024,
+                        16,
+                        pore * 1024,
+                        depth * 16,
+                    ]
+                );
+                assert_eq!(row[19], if pore == capacity { "true" } else { "false" });
+                assert_eq!(&row[20..], ["false", "false"]);
+            }
+            assert!(lines.next().is_none());
+        };
+        fn inspect(shape: &egui::Shape, clip: Rect, pre: &mut Vec<Rect>, vehicle: &mut Vec<Rect>) {
+            match shape {
+                egui::Shape::Rect(r) if clip.contains_rect(r.rect) => {
+                    if r.fill == PREFILL {
+                        pre.push(r.rect);
+                    }
+                    if r.fill == VEHICLE {
+                        vehicle.push(r.rect);
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        inspect(s, clip, pre, vehicle);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let sections = |out: &FullOutput| {
+            let (mut pre, mut vehicle) = (Vec::new(), Vec::new());
+            for s in &out.shapes {
+                inspect(&s.shape, s.clip_rect, &mut pre, &mut vehicle);
+            }
+            pre.sort_by(|a, b| a.top().total_cmp(&b.top()));
+            (pre, vehicle)
+        };
+        for _ in 0..4 {
+            frame(&mut panel, vec![]);
+        }
+        for (ground, depth) in [127_u32, 128].into_iter().enumerate() {
+            for (field, value) in [depth, 16, 1, 96, 1024, 1].into_iter().enumerate() {
+                set(&mut panel, ground, field, value, &mut frame);
+            }
+        }
+        let a = Ground { thickness: 127, porosity: 16, permeability: 1, suction: 96, viscosity: 1024, prefill: 1 };
+        let b = Ground { thickness: 128, ..a };
+        assert_eq!(panel.draft.grounds, [a, b]);
+        click(&mut panel, |p| p.load_rect, &mut frame);
+        assert_eq!(panel.current.grounds(), [a, b]);
+        assert_eq!(panel.current.ticks(), 0);
+        let seed = panel.current;
+        let zero = copy(&mut panel, &mut frame);
+        check_receipt(&zero, 0, [127, 128]);
+        let out = frame(&mut panel, vec![]);
+        let (prefill, vehicle) = sections(&out);
+        assert_eq!(prefill.len(), 2);
+        assert!((prefill[0].height() - 65. * 64. / 127.).abs() < 0.001);
+        assert!((prefill[1].height() - 32.5).abs() < 0.001);
+        assert!(vehicle.iter().all(|r| r.height() <= 20.), "no source-origin pore liquid at tick zero");
+
+        let out = click(&mut panel, |p| p.advance_rect, &mut frame);
+        assert_eq!(panel.current.ticks(), 1);
+        assert_eq!(panel.current.current().map(|r| r.ground_from_surface), [0, 1]);
+        assert_eq!(panel.current.current().map(|r| r.front_depth_q()), [64., 128.]);
+        let (prefill, vehicle) = sections(&out);
+        assert_eq!(prefill.len(), 2);
+        assert!((prefill[0].height() - 65. * 64. / 127.).abs() < 0.001);
+        assert!((prefill[1].height() - 32.5).abs() < 0.001);
+        let source_contact: Vec<_> = vehicle.iter().filter(|r| r.height() > 20.).collect();
+        assert_eq!(source_contact.len(), 1, "only B receives a visible pore-origin segment");
+        assert!((source_contact[0].top() - prefill[1].bottom()).abs() < 0.001);
+        assert!((source_contact[0].height() - 32.5).abs() < 0.001);
+        let one = copy(&mut panel, &mut frame);
+        check_receipt(&one, 1, [127, 128]);
+
+        // Real native draft input/refusal: 2 prefill fits 128 but not
+        // 127. Neither current trial nor its exact receipt may be replaced.
+        set(&mut panel, 0, 5, 2, &mut frame);
+        assert_eq!(panel.draft.grounds[0].prefill, 2);
+        let loaded = panel.current;
+        click(&mut panel, |p| p.load_rect, &mut frame);
+        assert!(panel.status.as_deref().unwrap().contains(tr("Neither loaded trial changed")));
+        assert_eq!(panel.current, loaded);
+        assert_eq!(panel.loaded.grounds, [a, b]);
+        assert_eq!(copy(&mut panel, &mut frame), one);
+        click(&mut panel, |p| p.advance_rect, &mut frame);
+        assert_eq!(panel.current.current(), loaded.current());
+        check_receipt(&copy(&mut panel, &mut frame), 2, [127, 128]);
+
+        // Reset uses the admitted seed even while the draft is refused.
+        click(&mut panel, |p| p.reset_rect, &mut frame);
+        assert_eq!(panel.current, seed);
+        assert_eq!(copy(&mut panel, &mut frame), zero);
+        // Correct draft and swap only the loaded depths. Real Load followed
+        // by Advance exchanges the actual recipient, not merely the labels.
+        set(&mut panel, 0, 5, 1, &mut frame);
+        set(&mut panel, 0, 0, 128, &mut frame);
+        set(&mut panel, 1, 0, 127, &mut frame);
+        click(&mut panel, |p| p.load_rect, &mut frame);
+        assert_eq!(panel.current.grounds(), [b, a]);
+        assert_eq!(panel.current.ticks(), 0);
+        check_receipt(&copy(&mut panel, &mut frame), 0, [128, 127]);
+        click(&mut panel, |p| p.advance_rect, &mut frame);
+        assert_eq!(panel.current.current().map(|r| r.ground_from_surface), [1, 0]);
+        check_receipt(&copy(&mut panel, &mut frame), 1, [128, 127]);
+    }
+
     #[test]
     fn actual_ground_uptake_panel_native_click_keeps_loaded_inputs_and_refuses_invalid_pair() {
         let mut panel = UptakePanel::default();

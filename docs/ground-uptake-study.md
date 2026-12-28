@@ -76,6 +76,22 @@ loading, whereas the initial pore liquid amounts may
 differ by explicit choice. The chart is a bounded closed-form reference
 path of the loaded parameters and does not advance time.
 
+**Copy loaded trials data (TSV)** records only the current admitted tick,
+shared starting surface stocks, both loaded Q10 grounds, both actual stocks
+and exact flags. The nominal capacity and geometric front ratios retain
+their independent integer numerators and denominators (the front depth
+in Q10 is M×1024/phi_q, and front fraction of geometric depth is
+M×1024/(phi_q×depth_q)); the whole-quantum capacity is reported separately.
+The copied receipt does not adopt edited/refused draft coefficients or
+the illustrative future chart horizon. For example, depths 127 and 128
+with porosity 16 have whole-quantum capacities 1 and 2, respectively.
+With prefill 1 and identical permeability 1, suction 96, viscosity 1024,
+both initially have front depth 64 Q10, but only the 128-depth ground
+accepts one additional quantum at the first tick (the drive inequality
+holds at equality). The 127-depth ground is already at whole-quantum
+capacity although its geometric front fraction is only 64/127. All
+coefficients remain illustrative rather than measurements.
+
 The model deliberately does not account for actual polymerization,
 evaporation, rheological thickening, pigment or binder chemistry,
 partial-saturation fronts, surface sealing evolution, lateral wicking,

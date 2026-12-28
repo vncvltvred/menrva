@@ -248,6 +248,52 @@ mod tests {
         assert_eq!(b.front_fraction(), 1.);
     }
     #[test]
+    fn exact_one_quantum_pore_capacity_seam_does_not_make_geometric_front_full() {
+        let surface = Surface::default();
+        let a = Ground { thickness: 127, porosity: 16, permeability: 1, suction: 96, viscosity: 1024, prefill: 1 };
+        let b = Ground { thickness: 128, ..a };
+        assert_eq!(a.capacity(), Ok(1)); // 2032 / 1024 = 1 + 1008 / 1024, floor
+        assert_eq!(b.capacity(), Ok(2)); // 2048 / 1024 = 2, exact
+        let mut c = Comparison::new(surface, [a, b]).unwrap();
+        let seed = c.current();
+        assert_eq!(seed.map(|r| r.ground_capacity), [1, 2]);
+        assert_eq!(seed.map(|r| r.ground_total()), [1, 1]);
+        assert_eq!(seed.map(|r| r.pore_full()), [true, false]);
+        assert_eq!(seed.map(|r| r.front_depth_q()), [64., 64.]);
+        assert_eq!(seed.map(|r| r.front_fraction()), [64. / 127., 0.5]);
+        // At t=1, M=2 meets the squared-drive inequality at exact
+        // equality: 2^2*1024 = 1^2*1024 + 2*16*1*96 = 4096.
+        // Only the second ground actually has room for that quantum.
+        let [ra, rb] = c.advance(1).unwrap();
+        assert_eq!([ra.ground_from_surface, rb.ground_from_surface], [0, 1]);
+        assert_eq!([ra.surface_mobile, rb.surface_mobile], [800, 799]);
+        assert_eq!([ra.ground_total(), rb.ground_total()], [1, 2]);
+        assert_eq!([ra.front_depth_q(), rb.front_depth_q()], [64., 128.]);
+        assert_eq!([ra.front_fraction(), rb.front_fraction()], [64. / 127., 1.]);
+        for r in [ra, rb] {
+            assert!(r.pore_full() && !r.source_empty() && !r.no_capillary_drive);
+            assert_eq!(r.ground_initial, 1);
+            assert_eq!(r.surface_fixed, 400);
+            assert_eq!(r.vehicle_total(), 801);
+        }
+        assert_eq!(c.at(MAX_TICKS).unwrap(), [ra, rb]);
+        assert_eq!(c.advance(1).unwrap(), [ra, rb]);
+        c.reset();
+        assert_eq!(c.current(), seed);
+
+        // Just below drive equality, M=2 costs 4096 while the first
+        // tick provides 4064. The same existing capacity does not itself
+        // authorize stock movement; the later exact bound does.
+        let below = Ground { suction: 95, ..b };
+        let mut drive = Comparison::new(surface, [below, b]).unwrap();
+        assert_eq!(drive.advance(1).unwrap().map(|r| r.ground_from_surface), [0, 1]);
+        assert_eq!(drive.advance(1).unwrap().map(|r| r.ground_from_surface), [1, 1]);
+        assert_eq!(Ground { prefill: 2, ..a }.capacity(), Err(Error::Prefill));
+        assert_eq!(Ground { prefill: 2, ..b }.capacity(), Ok(2));
+        assert_eq!(Comparison::new(surface, [Ground { prefill: 2, ..a }, b]), Err(Error::Prefill));
+    }
+
+    #[test]
     fn prefilled_ground_keeps_origin_and_viscosity_or_closed_drive_are_distinct() {
         let a = Ground { prefill: 300, ..Ground::default() };
         let c = Comparison::new(Surface::default(), [a, Ground { viscosity: 4096, ..a }]).unwrap();
