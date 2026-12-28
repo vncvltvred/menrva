@@ -1062,23 +1062,29 @@ impl FinderSearch {
         self.committed_query() != fallback.text.as_str()
     }
 
-    fn keyboard(&mut self, ui: &Ui) {
+    /// Consume query-owned navigation before TextEdit handles the same
+    /// keys. This is only intent: no old result may be selected or verified
+    /// until the current frame's committed editor/filter changes are known.
+    fn take_keyboard(&self, ui: &Ui) -> Option<(bool, bool, bool)> {
         if self.status != Status::Ready || self.rows.is_empty() {
-            return;
+            return None;
         }
         // Only the search field (or no focus) owns these shortcuts: Tab
         // still reaches the dimensions and sort picker without stealing arrows.
         let focused = ui.ctx().memory(|memory| memory.focused());
         if focused.is_some() && focused != Some(query_id()) {
-            return;
+            return None;
         }
-        let (up, down, enter) = ui.input_mut(|input| {
+        Some(ui.input_mut(|input| {
             (
                 input.consume_key(Modifiers::NONE, Key::ArrowUp),
                 input.consume_key(Modifiers::NONE, Key::ArrowDown),
                 input.consume_key(Modifiers::NONE, Key::Enter),
             )
-        });
+        }))
+    }
+
+    fn apply_keyboard(&mut self, (up, down, enter): (bool, bool, bool)) {
         if up || down {
             let last = self.rows.len() - 1;
             let at = self
@@ -1135,9 +1141,7 @@ impl FinderSearch {
                             close_pressed |= ui.button(tr("Close")).clicked();
                         });
                         ui.label(tr("Read-only search of artwork and stack metadata. Editing and opening are not available here."));
-                        if !ime_keyboard {
-                            self.keyboard(ui);
-                        }
+                        let keyboard = if ime_keyboard { None } else { self.take_keyboard(ui) };
                         ui.horizontal(|ui| {
                             changed |= self.edit_query(ui);
                         });
@@ -1198,7 +1202,13 @@ impl FinderSearch {
                         if changed {
                             // Retire the previous selection and work before
                             // reading any worker completion or drawing rows.
+                            // Do not dispatch even a transient old Verify
+                            // when text, dimensions, print size or sort changed.
                             self.query_changed();
+                        } else if !refresh_pressed && !close_pressed
+                            && let Some(intent) = keyboard
+                        {
+                            self.apply_keyboard(intent);
                         }
                         if !refresh_pressed && !close_pressed && !self.preview_in_flight {
                             self.poll();
@@ -1960,6 +1970,97 @@ mod tests {
         frame(&mut search, enter(), true);
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(query_id()));
         assert!(search.pending.is_none() && search.verification.is_none());
+    }
+
+    #[test]
+    fn native_finder_committed_edit_and_enter_never_queue_previous_selection_verification() {
+        let root = Scratch::new("same-pass-query-enter");
+        root.artwork("alpha", "Alpha", 32);
+        root.artwork("beta", "Beta", 32);
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let ctx = Context::default();
+        let frame = |search: &mut FinderSearch, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), 0));
+            output.textures_delta.clear();
+        };
+        let key = |key| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect::<Vec<_>>()
+        };
+        let matched = |search: &mut FinderSearch, title: &str| {
+            wait(search, |s| s.status == Status::Ready);
+            assert_eq!(search.rows.len(), 1);
+            assert_eq!(search.index.as_ref().unwrap().rows()[search.rows[0]].title, title);
+        };
+        let select_all = |search: &FinderSearch| {
+            assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+            let mut state = egui::TextEdit::load_state(&ctx, query_id()).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&search.query)));
+            state.store(&ctx, query_id());
+        };
+        frame(&mut search, vec![]);
+        frame(&mut search, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        frame(&mut search, vec![egui::Event::Text("Alpha".into())]);
+        matched(&mut search, "Alpha");
+
+        // Exercise actual native Paste then Enter, and the reverse event
+        // order with Text; this pass's committed controls own the result.
+        // A queued-then-cancelled old Verify still increments the ticket,
+        // so this witness catches stale dispatch even if the race never
+        // reaches the filesystem or a visible obsolete receipt.
+        for (title, key_first) in [("Beta", false), ("Alpha", true)] {
+            frame(&mut search, key(Key::ArrowDown));
+            assert_eq!(search.selected, Some(0));
+            assert!(search.index.as_ref().unwrap().is_current());
+            let ticket = search.ticket;
+            let revision = search.revision;
+            select_all(&search);
+            let mut commands = key(Key::ArrowDown);
+            commands.extend(key(Key::Enter));
+            let edit = if key_first { egui::Event::Text(title.into()) } else { egui::Event::Paste(title.into()) };
+            if key_first {
+                commands.push(edit);
+            } else {
+                commands.insert(0, edit);
+            }
+            frame(&mut search, commands);
+            assert_eq!(search.committed_query(), title);
+            assert_eq!(search.revision, revision + 1);
+            assert_eq!(search.ticket, ticket + 1, "only the new query, never a Verify for the old selected row");
+            assert!(search.selected.is_none() && search.verification.is_none());
+            matched(&mut search, title);
+            assert!(search.pending.is_none() && search.selected.is_none() && search.verification.is_none());
+        }
+
+        // Ordinary unchanged controls keep the native navigation/verify in
+        // the same pass, and focus stays with the query field.
+        let ticket = search.ticket;
+        let mut commands = key(Key::ArrowDown);
+        commands.extend(key(Key::Enter));
+        frame(&mut search, commands);
+        wait(&mut search, |s| s.verification.is_some());
+        assert_eq!(search.ticket, ticket + 1);
+        assert_eq!(search.selected, Some(0));
+        assert_eq!(search.verification, Some(Ok(())));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+        assert_eq!(contents(&root.0), before);
     }
 
     #[test]
