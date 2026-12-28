@@ -3,7 +3,7 @@
 //! independent Study Capsule is the only file output; not artwork or source bytes.
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver, TryRecvError},
 };
 use std::time::Duration;
@@ -17,6 +17,10 @@ mod construction;
 /// At most one bounded decoder across the desktop panels, including when a
 /// panel was closed during decode. The finished worker never touches UI state.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+// Process-local editor identities are deliberately absent from Study
+// Capsules and never reset when a draft/panel is cleared or replayed.
+// A retired row can never reclaim another landmark's text history.
+static NEXT_LANDMARK_EDIT: AtomicU64 = AtomicU64::new(1);
 struct CapturePermit;
 impl Drop for CapturePermit {
     fn drop(&mut self) {
@@ -64,12 +68,11 @@ impl Preview {
         let marks = actual
             .landmarks
             .into_iter()
-            .map(|p| Mark {
-                unit: Some(p.normalized),
-                target_x: format!("{:e}", p.target.x),
-                target_y: format!("{:e}", p.target.y),
+            .map(|p| {
+                Mark::new(p.normalized, format!("{:e}", p.target.x), format!("{:e}", p.target.y))
+                    .ok_or_else(|| tr("Landmark editor identity unavailable").to_owned())
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         preview.replayed = Some(Draft { marks, kind: actual.kind });
         Ok(preview)
     }
@@ -80,13 +83,30 @@ struct DisplayRef {
     texture: TextureHandle,
     origin: Option<PathBuf>,
 }
-#[derive(Default)]
 struct Mark {
+    edit_id: u64,
     unit: Option<sr::Point>,
     target_x: String,
     target_y: String,
 }
 impl Mark {
+    fn new(unit: sr::Point, target_x: String, target_y: String) -> Option<Self> {
+        let edit_id =
+            NEXT_LANDMARK_EDIT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        Some(Self { edit_id, unit: Some(unit), target_x, target_y })
+    }
+    fn field_id(&self, axis: usize) -> egui::Id {
+        egui::Id::new(("scientific-reference-landmark-coordinate", self.edit_id, axis))
+    }
+    fn retire_editor(&self, ctx: &egui::Context) {
+        for axis in 0..2 {
+            let id = self.field_id(axis);
+            // Retire only this landmark's real TextEdit state and focus;
+            // surviving marks retain their ordinary per-field undo histories.
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+        }
+    }
     fn source(&self, map: sr::PixelMap) -> Option<sr::Point> {
         map.proxy_to_upright(map.normalized_to_proxy(self.unit?)?)
     }
@@ -110,8 +130,16 @@ impl Draft {
         if self.marks.len() >= sr::MAX_LANDMARKS || map.normalized_to_proxy(p).is_none() {
             return false;
         }
-        self.marks.push(Mark { unit: Some(p), ..Mark::default() });
+        let Some(mark) = Mark::new(p, String::new(), String::new()) else {
+            return false;
+        };
+        self.marks.push(mark);
         true
+    }
+    fn retire_editors(&self, ctx: &egui::Context) {
+        for mark in &self.marks {
+            mark.retire_editor(ctx);
+        }
     }
     fn points(&self, map: sr::PixelMap) -> Vec<sr::Point> {
         self.marks.iter().filter_map(|m| m.source(map)).collect()
@@ -148,6 +176,14 @@ fn save_capsule(path: PathBuf, prepared: PreparedCapsule) -> Result<ReferenceJob
     crate::files::write_reference_study_capsule(path, &bytes).map_err(|e| e.to_string())?;
     Ok(ReferenceJob::Saved)
 }
+#[cfg(test)]
+#[derive(Default)]
+struct LandmarkHits {
+    fields: Vec<[(egui::Id, Rect); 2]>,
+    registration: Option<Rect>,
+    remove: Option<Rect>,
+    clear: Option<Rect>,
+}
 #[derive(Default)]
 pub(crate) struct ReferencePanel {
     displayed: Option<DisplayRef>,
@@ -157,6 +193,8 @@ pub(crate) struct ReferencePanel {
     construction: construction::Construction,
     #[cfg(test)]
     preview_at: Option<Rect>,
+    #[cfg(test)]
+    landmark_hits: LandmarkHits,
 }
 impl ReferencePanel {
     fn start(&mut self, path: PathBuf) {
@@ -193,6 +231,7 @@ impl ReferencePanel {
         let image = egui::ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &rgba);
         let texture = ctx.load_texture("scientific original reference", image, TextureOptions::LINEAR);
         self.displayed = Some(DisplayRef { receipt, map, texture, origin });
+        self.draft.retire_editors(ctx);
         self.draft = replayed.unwrap_or_default();
         self.construction = construction::Construction::default();
         self.message = None;
@@ -220,12 +259,13 @@ impl ReferencePanel {
             None => {}
         }
     }
-    fn clear(&mut self) {
+    fn clear(&mut self, ctx: &egui::Context) {
         if self.pending.is_some() {
             return;
         }
         self.displayed = None;
         self.message = None;
+        self.draft.retire_editors(ctx);
         self.draft = Draft::default();
         self.construction = construction::Construction::default();
         #[cfg(test)]
@@ -256,6 +296,10 @@ impl ReferencePanel {
     }
     pub(crate) fn show(&mut self, ui: &mut Ui) {
         self.poll(ui.ctx());
+        #[cfg(test)]
+        {
+            self.landmark_hits = LandmarkHits::default();
+        }
         ui.heading(tr("Original reference study"));
         ui.label(tr("Open a separate still PNG or JPEG. Existing document references stay proxy-only; no source path, receipt, measurement or geometry is saved with the artwork."));
         ui.horizontal_wrapped(|ui| {
@@ -274,7 +318,7 @@ impl ReferencePanel {
                 )
                 .clicked()
             {
-                self.clear();
+                self.clear(ui.ctx());
             }
             let ready = self.pending.is_none();
             if ui
@@ -352,10 +396,23 @@ impl ReferencePanel {
         draw_marks(ui, response.rect, &self.draft);
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("{}: {}/{}", tr("Landmarks"), self.draft.marks.len(), sr::MAX_LANDMARKS));
-            if ui.add_enabled(!self.draft.marks.is_empty(), egui::Button::new(tr("Remove last"))).clicked() {
-                let _ = self.draft.marks.pop();
+            let remove = ui.add_enabled(!self.draft.marks.is_empty(), egui::Button::new(tr("Remove last")));
+            #[cfg(test)]
+            {
+                self.landmark_hits.remove = Some(remove.rect);
             }
-            if ui.add_enabled(!self.draft.marks.is_empty(), egui::Button::new(tr("Clear landmarks"))).clicked() {
+            if remove.clicked()
+                && let Some(mark) = self.draft.marks.pop()
+            {
+                mark.retire_editor(ui.ctx());
+            }
+            let clear = ui.add_enabled(!self.draft.marks.is_empty(), egui::Button::new(tr("Clear landmarks")));
+            #[cfg(test)]
+            {
+                self.landmark_hits.clear = Some(clear.rect);
+            }
+            if clear.clicked() {
+                self.draft.retire_editors(ui.ctx());
                 self.draft.marks.clear();
             }
         });
@@ -363,9 +420,13 @@ impl ReferencePanel {
         ui.collapsing(tr("Perspective construction"), |ui| {
             self.construction.controls(ui, &self.draft, map);
         });
-        ui.collapsing(tr("Manual planar registration"), |ui| {
+        let _registration = ui.collapsing(tr("Manual planar registration"), |ui| {
             self.registration(ui, map);
         });
+        #[cfg(test)]
+        {
+            self.landmark_hits.registration = Some(_registration.header_response.rect);
+        }
     }
     fn registration(&mut self, ui: &mut Ui, map: sr::PixelMap) {
         ui.label(tr("Enter matching target X/Y pixel coordinates manually. Fit is analytical only: no canvas alignment, warp, camera calibration or paint changes."));
@@ -373,16 +434,26 @@ impl ReferencePanel {
             ui.selectable_value(&mut self.draft.kind, sr::TransformKind::Similarity, tr("Similarity"));
             ui.selectable_value(&mut self.draft.kind, sr::TransformKind::Affine, tr("Affine"));
         });
+        #[cfg(test)]
+        let hits = &mut self.landmark_hits.fields;
         for (i, mark) in self.draft.marks.iter_mut().enumerate() {
-            ui.push_id(("reference correspondence", i), |ui| {
+            let x_id = mark.field_id(0);
+            let y_id = mark.field_id(1);
+            ui.push_id(("reference correspondence", mark.edit_id), |ui| {
                 if let Some(source) = mark.source(map) {
                     ui.label(format!("#{}  {} {:.2}, {:.2}", i + 1, tr("Source"), source.x, source.y));
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr("Target X"));
-                    ui.add(egui::TextEdit::singleline(&mut mark.target_x).desired_width(72.0).char_limit(24));
+                    let _x = ui.add(
+                        egui::TextEdit::singleline(&mut mark.target_x).id(x_id).desired_width(72.0).char_limit(24),
+                    );
                     ui.label(tr("Y"));
-                    ui.add(egui::TextEdit::singleline(&mut mark.target_y).desired_width(72.0).char_limit(24));
+                    let _y = ui.add(
+                        egui::TextEdit::singleline(&mut mark.target_y).id(y_id).desired_width(72.0).char_limit(24),
+                    );
+                    #[cfg(test)]
+                    hits.push([(_x.id, _x.rect), (_y.id, _y.rect)]);
                 });
             });
         }
@@ -626,8 +697,10 @@ mod tests {
         assert!(!text.contains(dir.to_string_lossy().as_ref()));
         assert_eq!(fs::read(&partial).unwrap(), b"foreign part");
         assert_eq!(fs::read(&original).unwrap(), source);
+        let old_editor_ids = panel.draft.marks.iter().map(|m| m.field_id(0)).collect::<Vec<_>>();
         let replay = Preview::reopen(&dest, &original).unwrap();
         panel.accept(&ctx, replay);
+        assert!(panel.draft.marks.iter().all(|m| !old_editor_ids.contains(&m.field_id(0))));
         let fit = panel.draft.registration(panel.displayed.as_ref().unwrap().map).unwrap();
         assert!(fit.rms() < 1e-8 && fit.point_count() == 3);
         assert!(save_capsule(dest.clone(), panel.prepare_capsule().unwrap()).is_err());
@@ -682,7 +755,138 @@ mod tests {
         assert_ne!(last, panel.displayed.as_ref().unwrap().receipt.fingerprint());
         assert!(panel.draft.marks.is_empty());
         assert_eq!(panel.displayed.as_ref().unwrap().map.dimensions(), sr::Dimensions { width: 11, height: 7 });
-        panel.clear();
+        panel.clear(&ctx);
         assert!(panel.displayed.is_none());
+    }
+
+    #[test]
+    fn native_reference_landmark_edit_ids_preserve_undo_only_for_same_mark() {
+        use egui::{Event, FullOutput, Key, Modifiers, PointerButton, RawInput, TextEdit};
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000., 1600.));
+        let mut panel = ReferencePanel::default();
+        panel.accept(&ctx, preview(240, 160));
+        let mut time = 0.;
+        let mut frame = |p: &mut ReferencePanel, events: Vec<Event>, advance: f64| {
+            time += advance;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui)
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |p: &mut ReferencePanel,
+                     at: Pos2,
+                     frame: &mut dyn FnMut(&mut ReferencePanel, Vec<Event>, f64) -> FullOutput| {
+            assert!(screen.contains(at));
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let _ = frame(p, pointer(true), 1. / 60.);
+            let _ = frame(p, pointer(false), 1. / 60.);
+            let _ = frame(p, vec![], 1. / 60.);
+        };
+        let settle = |p: &mut ReferencePanel,
+                      frame: &mut dyn FnMut(&mut ReferencePanel, Vec<Event>, f64) -> FullOutput| {
+            for _ in 0..16 {
+                let _ = frame(p, vec![], 1. / 60.);
+            }
+        };
+        let point = |p: &ReferencePanel, x: f32, y: f32| {
+            let r = p.preview_at.unwrap();
+            Pos2::new(r.left() + r.width() * x, r.top() + r.height() * y)
+        };
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+        };
+        let _ = frame(&mut panel, vec![], 1. / 60.);
+        let at = panel.landmark_hits.registration.unwrap().center();
+        click(&mut panel, at, &mut frame);
+        settle(&mut panel, &mut frame);
+        let at = point(&panel, 0.2, 0.3);
+        click(&mut panel, at, &mut frame);
+        settle(&mut panel, &mut frame);
+        assert_eq!(panel.draft.marks.len(), 1);
+        let old = panel.landmark_hits.fields[0];
+        let at = old[0].1.center();
+        click(&mut panel, at, &mut frame);
+        let _ = frame(&mut panel, vec![Event::Text("417".into())], 1. / 60.);
+        let _ = frame(&mut panel, vec![], 1.3); // actual egui stable-time undo checkpoint
+        assert_eq!(panel.draft.marks[0].target_x, "417");
+        let _ = frame(&mut panel, vec![Event::Text("2".into())], 1. / 60.);
+        let _ = frame(&mut panel, vec![], 1.3);
+        assert_eq!(panel.draft.marks[0].target_x, "4172");
+        let _ = frame(&mut panel, vec![key(Key::Z, true), key(Key::Z, false)], 1. / 60.);
+        assert_eq!(panel.draft.marks[0].target_x, "417", "ordinary native Undo within the same landmark");
+        let _ = frame(&mut panel, vec![], 1.3);
+        let at = old[1].1.center();
+        click(&mut panel, at, &mut frame);
+        let _ = frame(&mut panel, vec![Event::Text("624".into())], 1. / 60.);
+        let _ = frame(&mut panel, vec![], 1.3);
+        assert_eq!(panel.draft.marks[0].target_y, "624");
+        // Prove the original native field really had a nonempty undo
+        // checkpoint that would be harmful if inherited by a blank field.
+        let original_y = TextEdit::load_state(&ctx, old[1].0).unwrap();
+        let range = original_y.cursor.char_range().unwrap();
+        let mut old_undo = original_y.undoer();
+        assert!(old_undo.undo(&(range, String::new())).is_some_and(|(_, text)| !text.is_empty()));
+        let at = panel.landmark_hits.remove.unwrap().center();
+        click(&mut panel, at, &mut frame);
+        assert!(panel.draft.marks.is_empty());
+        assert!(TextEdit::load_state(&ctx, old[0].0).is_none() && TextEdit::load_state(&ctx, old[1].0).is_none());
+        let at = point(&panel, 0.8, 0.7);
+        click(&mut panel, at, &mut frame);
+        settle(&mut panel, &mut frame);
+        let new = panel.landmark_hits.fields[0];
+        assert_ne!(old[0].0, new[0].0);
+        assert_ne!(old[1].0, new[1].0);
+        assert_ne!(new[0].0, new[1].0);
+        for (_, r) in new {
+            click(&mut panel, r.center(), &mut frame);
+            let _ = frame(&mut panel, vec![key(Key::Z, true), key(Key::Z, false)], 1. / 60.);
+            let _ = frame(&mut panel, vec![key(Key::Y, true), key(Key::Y, false)], 1. / 60.);
+        }
+        assert!(
+            panel.draft.marks[0].target_x.is_empty() && panel.draft.marks[0].target_y.is_empty(),
+            "new mark cannot inherit removed mark's coordinates"
+        );
+        let at = new[1].1.center();
+        click(&mut panel, at, &mut frame);
+        let _ = frame(&mut panel, vec![Event::Text("98".into())], 1. / 60.);
+        let _ = frame(&mut panel, vec![], 1.3);
+        let at = panel.landmark_hits.clear.unwrap().center();
+        click(&mut panel, at, &mut frame);
+        assert!(panel.draft.marks.is_empty());
+        assert!(TextEdit::load_state(&ctx, new[1].0).is_none());
+        let at = point(&panel, 0.4, 0.5);
+        click(&mut panel, at, &mut frame);
+        settle(&mut panel, &mut frame);
+        let before_source = panel.landmark_hits.fields[0];
+        assert_ne!(before_source[0].0, new[0].0);
+        // Accepting different original also creates a fresh draft; it
+        // must not recreate ids of any earlier correspondence rows.
+        panel.accept(&ctx, preview(120, 80));
+        let _ = frame(&mut panel, vec![], 1. / 60.);
+        let at = point(&panel, 0.6, 0.5);
+        click(&mut panel, at, &mut frame);
+        settle(&mut panel, &mut frame);
+        let after_source = panel.landmark_hits.fields[0];
+        assert_ne!(after_source[0].0, before_source[0].0);
+        click(&mut panel, after_source[0].1.center(), &mut frame);
+        let _ = frame(&mut panel, vec![key(Key::Z, true), key(Key::Z, false)], 1. / 60.);
+        assert!(panel.draft.marks[0].target_x.is_empty());
     }
 }
