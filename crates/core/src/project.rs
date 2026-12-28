@@ -344,13 +344,72 @@ struct ArtworkFile {
 }
 
 /// The save the undo history of the artwork in `dir` was written with, as its file says.
-fn history_named_in(dir: &Path) -> Option<String> {
+/// Actual absence of a kept version (or its supported document explicitly
+/// not naming a history) is distinct from an unavailable document.
+fn history_named_in_checked(dir: &Path) -> std::io::Result<Option<String>> {
     #[derive(serde::Deserialize)]
     struct Named {
+        format: String,
+        version: u32,
+        #[serde(rename = "document")]
+        _document: serde::de::IgnoredAny,
         undo_history: Option<String>,
     }
-    let file = BufReader::new(fs::File::open(dir.join("artwork.json")).ok()?);
-    serde_json::from_reader::<_, Named>(file).ok()?.undo_history
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => return Err(std::io::Error::other("unavailable kept artwork directory")), // i18n: literal — internal history diagnostic
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("unavailable kept artwork directory")); // i18n: literal — internal history diagnostic
+        }
+    }
+    let _ = meta;
+    // A missing document inside a present kept version is not proof it
+    // has no dependencies. Only the missing version itself was accepted.
+    let path = dir.join("artwork.json");
+    #[cfg(test)]
+    recovery_read_hook::reading(&path)?;
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        fs::File::from(open(
+            &path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let file = fs::File::options().read(true).custom_flags(0x0020_0000).open(&path)?;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("unavailable kept artwork document")); // i18n: literal — internal history diagnostic
+        }
+        file
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file = fs::File::open(&path)?;
+    let owner = crate::storage::OwnedPath::from_open_file(&path, &file)?;
+    owner.verify()?;
+    // Stream the header fields rather than allocating another full artwork
+    // document; an invalid or unsupported document cannot prove absence.
+    let named = serde_json::from_reader::<_, Named>(BufReader::new(file)).map_err(std::io::Error::other)?;
+    owner.verify()?;
+    if named.format != FORMAT || named.version > VERSION {
+        return Err(std::io::Error::other("unavailable kept artwork document")); // i18n: literal — internal history diagnostic
+    }
+    Ok(named.undo_history)
+}
+
+/// Lenient inspection is enough for the test inventory report, not pruning.
+#[cfg(test)]
+fn history_named_in(dir: &Path) -> Option<String> {
+    history_named_in_checked(dir).ok().flatten()
 }
 
 /// The count of saves that changed the artwork in `dir` ([`ArtworkFile::changes`]), as its file

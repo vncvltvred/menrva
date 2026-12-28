@@ -2796,13 +2796,44 @@ fn put_rows(layer: &mut [u8], first: usize, stride: usize, rows: &[u8], wide: us
     }
 }
 
-/// The files the index of `save` in the history's folder `at` names, its own with them; none if it
-/// can't be read.
-fn named_by(at: &Path, save: &str) -> Vec<String> {
+/// The actual files a named index owns. A temporarily missing, unreadable,
+/// damaged or unsupported *named* index is not evidence of zero references.
+fn named_by(at: &Path, save: &str) -> std::io::Result<Vec<String>> {
+    let safe = |name: &str| !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':']);
+    let unavailable = || std::io::Error::other("unavailable kept artwork history index"); // i18n: literal — internal history diagnostic
+    let folder = fs::symlink_metadata(at)?;
+    if !safe(save) || !folder.file_type().is_dir() {
+        return Err(unavailable());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if folder.file_attributes() & 0x400 != 0 {
+            return Err(unavailable());
+        }
+    }
     let name = index_name(save);
-    let Ok(bytes) = fs::read(at.join(&name)) else { return Vec::new() };
-    let Some((index, _)) = decode::<Index>(INDEX, &bytes) else { return Vec::new() };
-    index.files().cloned().chain([name]).collect()
+    let path = at.join(&name);
+    #[cfg(test)]
+    super::recovery_read_hook::reading(&path)?;
+    // Reuse the established exact bounded regular-file reader, with the
+    // ordinary history index limit (not the smaller portable-backup cap).
+    let limit = SAYS_MOST as u64 + HISTORY_METADATA_MAX as u64 + (1 << 20);
+    let bytes = super::native_backup::read_exact_file(&path, limit).map_err(std::io::Error::other)?;
+    let (index, _) = decode::<Index>(INDEX, &bytes).ok_or_else(unavailable)?;
+    if !matches!(index.version, VERSION | PLAIN_VERSION | MATERIAL_VERSION | BOUND_MATERIAL_VERSION)
+        || !index.files().all(|name| safe(name))
+    {
+        return Err(unavailable());
+    }
+    Ok(index.files().cloned().chain([name]).collect())
+}
+
+fn previous_dependencies(dir: &Path) -> std::io::Result<Vec<String>> {
+    match super::history_named_in_checked(&dir.join(crate::previous::FOLDER))? {
+        None => Ok(Vec::new()),
+        Some(save) => named_by(&dir.join(FOLDER), &save),
+    }
 }
 
 /// What a save that is in place in `dir` did with the history.
@@ -2832,6 +2863,19 @@ pub(super) fn settle(dir: &Path, files: &mut HistoryFiles, placed: Placed) {
             files.held.clear();
         }
     }
+    // Resolve only once when the kept version changes, but never cache
+    // an I/O/decode refusal as an empty history. A successful save of
+    // current artwork must not prune unverified earlier dependencies.
+    if files.previous.is_none() {
+        match previous_dependencies(dir) {
+            Ok(previous) => files.previous = Some(previous),
+            Err(e) => {
+                log::warn!("retaining history until the kept artwork's index is available: {e}");
+                return;
+            }
+        }
+    }
+    let Some(previous) = files.previous.as_mut() else { return };
     // the artwork's file names an index now, or no history
     let _ = fs::remove_file(dir.join(OLD_FILE));
     let there = files_in(&at);
@@ -2843,10 +2887,6 @@ pub(super) fn settle(dir: &Path, files: &mut HistoryFiles, placed: Placed) {
     named.extend(kept.filter_map(|p| p.file.clone()));
     let size = |name: &String| there.get(name).copied().unwrap_or(0);
     let own: u64 = named.iter().map(size).sum();
-    let previous = files.previous.get_or_insert_with(|| {
-        let save = super::history_named_in(&dir.join(crate::previous::FOLDER));
-        save.map_or_else(Vec::new, |save| named_by(&at, &save))
-    });
     let theirs: u64 = previous.iter().filter(|name| !named.contains(*name)).map(size).sum();
     if own + theirs > most() {
         previous.clear();
@@ -2914,7 +2954,7 @@ pub(crate) mod tests_only {
     pub(crate) fn named(dir: &Path) -> Vec<PathBuf> {
         let at = dir.join(super::FOLDER);
         let saves = [dir.to_path_buf(), dir.join(crate::previous::FOLDER)].map(|d| super::super::history_named_in(&d));
-        let names = saves.into_iter().flatten().flat_map(|save| super::named_by(&at, &save));
+        let names = saves.into_iter().flatten().flat_map(|save| super::named_by(&at, &save).unwrap_or_default());
         names.map(|n| at.join(n)).collect()
     }
 
@@ -2931,6 +2971,32 @@ pub(crate) mod tests_only {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_history_dependencies_distinguish_actual_absence_from_unavailable_named_history() {
+        let root = std::env::temp_dir().join(format!("menrva-earlier-history-{}", crate::gallery::fresh_name()));
+        fs::create_dir(&root).unwrap();
+        assert!(previous_dependencies(&root).unwrap().is_empty());
+        let kept = root.join(crate::previous::FOLDER);
+        fs::create_dir(&kept).unwrap();
+        assert!(previous_dependencies(&root).is_err(), "a present version lacking its document is uncertain");
+        let marker = kept.join("artwork.json");
+        fs::write(&marker, b"{\"undo_history\":null}").unwrap();
+        assert!(previous_dependencies(&root).is_err(), "invalid document is not empty dependency evidence");
+        let mut document = serde_json::json!({
+            "format": "procraft-artwork", "version": 1, "document": {}, "name": "Previous",
+        });
+        fs::write(&marker, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(previous_dependencies(&root).unwrap().is_empty());
+        document["undo_history"] = serde_json::json!("named-save");
+        fs::write(&marker, serde_json::to_vec(&document).unwrap()).unwrap();
+        let history = root.join(FOLDER);
+        fs::create_dir(&history).unwrap();
+        assert!(previous_dependencies(&root).is_err(), "missing named index leaves dependencies unknown");
+        fs::write(history.join(index_name("named-save")), b"invalid history index").unwrap(); // i18n: literal — native fixture
+        assert!(previous_dependencies(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn new_history_pieces_are_synced_and_owned_before_they_can_be_named() {

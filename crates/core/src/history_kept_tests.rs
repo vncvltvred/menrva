@@ -736,6 +736,90 @@ fn the_version_kept_before_shares_the_history() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn earlier_version_history_survives_transient_document_and_index_read_refusal_and_exact_retry() {
+    use crate::project::recovery_read_hook::with_error;
+    use std::{fs, io::ErrorKind};
+    let gpu = gpu().expect("native GPU for exact earlier history retention"); // i18n: literal — native fixture
+    for fault_document in [false, true] {
+        let root = folder(if fault_document { "earlier-document-read-refused" } else { "earlier-index-read-refused" });
+        let store = crate::gallery::ArtworkStore::open(text(&root));
+        let dir = PathBuf::from(store.new_folder(None));
+        small_artwork(&gpu, &dir);
+        let old = trail(&opened(&dir, &gpu));
+        let originals: std::collections::BTreeMap<_, _> = tests_only::named(&dir)
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let saved_index = |marker: &Path| {
+            let document: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+            let save = document["undo_history"].as_str().expect("actual named undo index"); // i18n: literal — native fixture
+            dir.join(FOLDER).join(format!("{save}.index"))
+        };
+        let original_index = saved_index(&dir.join("artwork.json"));
+        assert!(originals.contains_key(&original_index) && originals.len() > 1);
+        let previous_marker = dir.join(crate::previous::FOLDER).join("artwork.json");
+        let s = opened(&dir, &gpu);
+        go_on(&s);
+
+        // This actual save first keeps the original earlier-version
+        // document, and writes a new current index. A transient read
+        // refusal while resolving the earlier dependencies is not a
+        // failed artwork save and is not authority to reclaim them.
+        let fault_at = if fault_document { &previous_marker } else { &original_index };
+        with_error(fault_at, 0, ErrorKind::PermissionDenied, || {
+            s.save(text(&dir)).unwrap();
+        });
+        assert_eq!(s.edits_saved(), Some(s.edits()));
+        assert_eq!(saved_index(&previous_marker), original_index);
+        assert_ne!(saved_index(&dir.join("artwork.json")), original_index);
+        for (path, bytes) in &originals {
+            assert_eq!(&fs::read(path).unwrap(), bytes, "retained earlier history {}", path.display());
+        }
+
+        if !fault_document {
+            // Even genuine absence of this already named index cannot
+            // prove no dependencies. A temporarily displaced index and
+            // the rest of its exact native bodies must survive until retry.
+            let displaced = root.join("temporarily-displaced-index");
+            fs::rename(&original_index, &displaced).unwrap();
+            assert!(s.set_name("Current during earlier-index absence".into())); // i18n: literal — native fixture title
+            s.save(text(&dir)).unwrap();
+            assert!(!original_index.exists());
+            for (path, bytes) in &originals {
+                if path != &original_index {
+                    assert_eq!(&fs::read(path).unwrap(), bytes);
+                }
+            }
+            assert_eq!(&fs::read(&displaced).unwrap(), &originals[&original_index]);
+            fs::rename(displaced, &original_index).unwrap();
+        }
+
+        // The refusal must not have been cached as an empty dependency
+        // list: a later successful save re-resolves it and can prune only
+        // genuinely unreferenced files, keeping the actual earlier trail.
+        assert!(s.set_name("Current after earlier-history retry".into())); // i18n: literal — native fixture title
+        s.save(text(&dir)).unwrap();
+        for (path, bytes) in &originals {
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
+        assert_eq!(saved_index(&previous_marker), original_index);
+        tidy(&dir, "earlier history retry retains both"); // i18n: literal — native fixture
+        let current = trail(&s);
+        drop(s);
+        assert!(store.restore_previous_version(text(&dir)));
+        same_trail(&trail(&opened(&dir, &gpu)), &old, "exact earlier undo/redo after read refusal"); // i18n: literal — native fixture
+        assert!(store.restore_previous_version(text(&dir)));
+        same_trail(&trail(&opened(&dir, &gpu)), &current, "exact current undo/redo after earlier restore"); // i18n: literal — native fixture
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(gpu.errors(), 0);
+}
+
 /// What a layer keeps for wet brushes between strokes (its store), dried by a step, comes back with it
 /// after the artwork is opened again; and one the layer has still is kept once, with the layer.
 #[test]
