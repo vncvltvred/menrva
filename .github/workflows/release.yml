@@ -119,6 +119,7 @@ jobs:
           python3 -B packaging/android-tools-test.py
           python3 -B packaging/android-signing-test.py
           python3 -I packaging/release-inventory.py --self-test
+          python3 -I packaging/release-download.py --self-test
           bash packaging/native-reuse-test.sh
           python3 packaging/linux/appimage-update.py --self-test
       - id: v
@@ -889,6 +890,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
@@ -898,7 +900,13 @@ jobs:
       MAC_STATUS: ${{ needs.macos.result }}
       IPAD_STATUS: ${{ needs.ipados.outputs.ipad_build_status || needs.ipados.result }}
       MINI_STATUS: ${{ needs.ipados.outputs.mini_build_status || needs.ipados.result }}
-      MINI_VERSION: ${{ needs.resolve-release.outputs.mini_version }}
+      MINI_VERSION: ${{ needs.apk.outputs.mini_version }}
+      RELEASE_ALLOW_LINUX_ARM: ${{ !github.event.repository.private }}
+      RELEASE_ALLOW_MACOS: ${{ !github.event.repository.private && vars.RELEASE_MAC != 'false' }}
+      RELEASE_ALLOW_IPADOS: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' && inputs.build_ipad || github.event_name == 'push' && vars.RELEASE_IPAD == 'true') }}
+      RELEASE_ALLOW_IPHONE_MINI: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' && inputs.build_iphone_mini || github.event_name == 'push' && vars.RELEASE_IPHONE_MINI == 'true') }}
+      # The exact eligibility expression supplied to both Linux packagers.
+      PROCRAFT_APPIMAGE_PUBLIC_RELEASE: ${{ github.event.repository.visibility == 'public' && !github.event.repository.private && needs.resolve-release.outputs.prerelease == 'false' && needs.resolve-release.outputs.nightly == 'false' }}
     steps:
       # a nightly's notes name the tag before it: the history and the tags, no files' history
       - uses: actions/checkout@v4
@@ -913,21 +921,10 @@ jobs:
           sparse-checkout: packaging
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: release-*
-          merge-multiple: false
-          path: ${{ runner.temp }}/release-inputs
+      - name: Download and verify immutable run artifacts
+        run: python3 -I packaging/release-download.py "$RUNNER_TEMP/release-inputs" >>"$GITHUB_STEP_SUMMARY"
 
       - name: Validate and stage release files by producer
-        env:
-          MINI_VERSION: ${{ needs.apk.outputs.mini_version }}
-          RELEASE_ALLOW_LINUX_ARM: ${{ !github.event.repository.private }}
-          RELEASE_ALLOW_MACOS: ${{ !github.event.repository.private && vars.RELEASE_MAC != 'false' }}
-          RELEASE_ALLOW_IPADOS: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' && inputs.build_ipad || github.event_name == 'push' && vars.RELEASE_IPAD == 'true') }}
-          RELEASE_ALLOW_IPHONE_MINI: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' && inputs.build_iphone_mini || github.event_name == 'push' && vars.RELEASE_IPHONE_MINI == 'true') }}
-          # The exact eligibility expression supplied to both Linux packagers.
-          PROCRAFT_APPIMAGE_PUBLIC_RELEASE: ${{ github.event.repository.visibility == 'public' && !github.event.repository.private && needs.resolve-release.outputs.prerelease == 'false' && needs.resolve-release.outputs.nightly == 'false' }}
         run: python3 -I packaging/release-inventory.py "$RUNNER_TEMP/release-inputs" dist >>"$GITHUB_STEP_SUMMARY"
 
       - name: Check optional Apple release files

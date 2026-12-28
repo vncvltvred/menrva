@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Verify immutable run artifact archives before extracting exact release assets.
+
+This is GitHub REST run/id/digest custody, not attestation of the producer's
+compiler, or proof of which rerun attempt produced a retained artifact.
+"""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def select_artifacts(pages, expected, required, run_id, sha, repository_id):
+    require(isinstance(pages, list) and pages, "missing workflow artifact pages")
+    records = []
+    for page in pages:
+        require(isinstance(page, dict) and isinstance(page.get("artifacts"), list)
+                and type(page.get("total_count")) is int, "malformed workflow artifact page")
+        records.extend(page["artifacts"])
+    require(all(page["total_count"] == len(records) for page in pages),
+            "workflow artifact inventory changed or is incomplete")
+    ids, selected = set(), {}
+    for item in records:
+        require(isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0
+                and item["id"] not in ids and isinstance(item.get("name"), str),
+                "duplicate or malformed workflow artifact ID")
+        ids.add(item["id"])
+        name = item["name"]
+        if not name.startswith("release-"):
+            continue
+        require(name in expected and name not in selected, f"unexpected or duplicate artifact {name}")
+        run = item.get("workflow_run")
+        require(isinstance(run, dict) and run.get("id") == run_id
+                and run.get("head_sha") == sha and run.get("repository_id") == repository_id,
+                f"wrong workflow run, source or repository for {name}")
+        digest = item.get("digest")
+        require(isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest),
+                f"missing or invalid immutable archive digest for {name}")
+        length = item.get("size_in_bytes")
+        require(item.get("expired") is False and type(length) is int and length > 0,
+                f"expired or invalid archive length for {name}")
+        selected[name] = item
+    require(required <= selected.keys(), f"missing required artifacts {sorted(required-selected.keys())}")
+    return selected
+
+
+def gh_download(repository, item, target):
+    # Construct the authenticated API endpoint from the trusted run and numeric
+    # artifact ID, not an arbitrary URL returned in metadata. GH follows the
+    # documented archive redirect; do not log the signed temporary URL.
+    endpoint = f"repos/{repository}/actions/artifacts/{item['id']}/zip"
+    with subprocess.Popen(["gh", "api", "--method", "GET", endpoint], stdout=subprocess.PIPE) as child:
+        try:
+            remaining = item["size_in_bytes"]
+            with target.open("xb") as handle:
+                while True:
+                    data = child.stdout.read(min(1024 * 1024, remaining + 1))
+                    if not data:
+                        break
+                    require(len(data) <= remaining, "download exceeded reported archive size")
+                    handle.write(data)
+                    remaining -= len(data)
+            require(child.wait() == 0 and remaining == 0, "incomplete archive download")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def verify_extract(archive, item, expected_files, directory):
+    require(archive.stat().st_size == item["size_in_bytes"], "downloaded archive length differs")
+    digest = hashlib.sha256()
+    with archive.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    require("sha256:" + digest.hexdigest() == item["digest"], "downloaded archive digest differs")
+    with zipfile.ZipFile(archive) as bundle:
+        members = bundle.infolist()
+        names = [member.filename for member in members]
+        require(len(names) == len(set(names)) and set(names) == expected_files,
+                "archive members differ from exact producer inventory")
+        # Names come only from the existing qualified producer inventory.
+        # Reject link/special entries and any nested or invalid names. Check
+        # managed runner free space before extraction rather than truncating.
+        for member in members:
+            require("/" not in member.filename and "\\" not in member.filename
+                    and not member.is_dir() and member.file_size > 0
+                    and stat.S_IFMT(member.external_attr >> 16) in (0, stat.S_IFREG),
+                    "archive contains an invalid or nonregular release asset")
+        require(sum(member.file_size for member in members) <= shutil.disk_usage(directory.parent).free,
+                "insufficient free space for release assets")
+        directory.mkdir()
+        for member in members:
+            with bundle.open(member) as src, (directory / member.filename).open("xb") as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            require((directory / member.filename).stat().st_size == member.file_size,
+                    "extracted release asset length differs")
+
+
+def retrieve(pages, expected, required, run_id, sha, repository_id, repository, target, fetch=gh_download):
+    require(not os.path.lexists(target), "release input directory already exists")
+    selected = select_artifacts(pages, expected, required, run_id, sha, repository_id)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="menrva-release-", dir=target.parent) as tmp:
+        root = Path(tmp)
+        stage = root / "verified"
+        stage.mkdir()
+        for name, item in sorted(selected.items()):
+            archive = root / f"{item['id']}.zip"
+            require(item["size_in_bytes"] <= shutil.disk_usage(root).free,
+                    "insufficient free space to receive archive")
+            fetch(repository, item, archive)
+            verify_extract(archive, item, expected[name], stage / name)
+            archive.unlink()
+            print(f"Verified immutable artifact {item['id']}: {name}", flush=True)
+        stage.rename(target)
+
+
+def self_test():
+    import copy
+    expected = {"release-apk": {"a.apk"}, "release-desktop": {"b.zip"}, "release-mac": {"c.dmg"}}
+    required = {"release-apk", "release-desktop"}
+    sha = "1" * 40
+    run_id, repository_id = 123, 456
+    repository = "fixture/repo"
+
+    def archive(names):
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_STORED) as z:
+            for name, data in names:
+                if isinstance(name, zipfile.ZipInfo):
+                    z.writestr(name, data)
+                else:
+                    z.writestr(name, data)
+        return out.getvalue()
+
+    good = {"release-apk": archive([("a.apk", b"same length")]),
+            "release-desktop": archive([("b.zip", b"desktop")]),
+            "release-mac": archive([("c.dmg", b"apple")])}
+
+    def metadata(name, data, index):
+        return {"id": index, "name": name, "size_in_bytes": len(data), "expired": False,
+                "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                "workflow_run": {"id": run_id, "head_sha": sha, "repository_id": repository_id}}
+
+    def pages(records):
+        return [{"total_count": len(records), "artifacts": records[:1]},
+                {"total_count": len(records), "artifacts": records[1:]}]
+
+    records = [metadata(name, data, i + 1) for i, (name, data) in enumerate(good.items())]
+    with tempfile.TemporaryDirectory(prefix="menrva-download-fixture-") as tmp:
+        base = Path(tmp)
+        def attempt(label, items, payloads, accepted=False, page_override=None):
+            target = base / label
+            def fetch(repo, item, target):
+                assert repo == repository
+                target.write_bytes(payloads[item["name"]])
+            try:
+                retrieve(page_override if page_override is not None else pages(items),
+                         expected, required, run_id, sha, repository_id, repository, target, fetch)
+            except (ValueError, OSError, zipfile.BadZipFile):
+                assert not accepted and not target.exists(), label
+            else:
+                assert accepted and target.exists(), label
+                assert set(p.name for p in target.iterdir()) == {x["name"] for x in items if x["name"].startswith("release-")}
+        attempt("all", records, good, True)
+        attempt("optional-absent", records[:2], good, True)
+        attempt("other-artifacts", records + [metadata("stock-quick-looks", b"ignored", 4)], good, True)
+        attempt("required-missing", records[1:], good)
+        attempt("duplicate-id", records + [metadata("unrelated", b"ignored", 1)], good)
+        attempt("duplicate-producer", records + [metadata("release-apk", good["release-apk"], 4)], good)
+        attempt("unknown-producer", records + [metadata("release-other", b"unexpected", 4)], good)
+        attempt("incomplete-pages", records, good, page_override=[{"total_count": 99, "artifacts": records}])
+        for key, value in (("expired", True), ("digest", None), ("size_in_bytes", 0)):
+            bad = copy.deepcopy(records); bad[0][key] = value
+            attempt(key, bad, good)
+        for key, value in (("id", run_id+1), ("head_sha", "2"*40), ("repository_id", repository_id+1)):
+            bad = copy.deepcopy(records); bad[0]["workflow_run"][key] = value
+            attempt("wrong-"+key, bad, good)
+        substituted = dict(good)
+        substituted["release-apk"] = archive([("a.apk", b"fake length")])
+        assert len(substituted["release-apk"]) == len(good["release-apk"])
+        attempt("same-size-substitution", records, substituted)
+        link = zipfile.ZipInfo("a.apk")
+        link.external_attr = (stat.S_IFLNK | 0o777) << 16
+        for name, data in (("wrong-member", archive([("a.zip", b"x")])),
+                           ("extra-member", archive([("a.apk", b"x"), ("extra", b"y")])),
+                           ("nested-member", archive([("../a.apk", b"x")])),
+                           ("symlink-member", archive([(link, b"target")])),
+                           ("empty-member", archive([("a.apk", b"")]))):
+            altered = dict(good); altered["release-apk"] = data
+            changed = [metadata("release-apk", data, 1)] + records[1:]
+            attempt(name, changed, altered)
+    print("Release archive custody: three valid and seventeen refusal fixtures passed (synthetic archives).")
+
+
+def main():
+    if sys.argv[1:] == ["--self-test"]:
+        self_test()
+        return
+    require(len(sys.argv) == 2, "usage: release-download.py --self-test | INPUTS")
+    environment = os.environ
+    repository = environment["GITHUB_REPOSITORY"]
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository), "unsafe repository identity")
+    sha = environment["GITHUB_SHA"]
+    require(re.fullmatch(r"[0-9a-f]{40}", sha), "invalid workflow source SHA")
+    run_id, repository_id = int(environment["GITHUB_RUN_ID"]), int(environment["GITHUB_REPOSITORY_ID"])
+    require(run_id > 0 and repository_id > 0, "invalid workflow run identity")
+    inventory = runpy.run_path(str(Path(__file__).with_name("release-inventory.py")))
+    appimage = runpy.run_path(str(Path(__file__).with_name("linux") / "appimage-update.py"))
+    version, mini = environment["VERSION"], environment["MINI_VERSION"]
+    allowed, zsync = inventory["policy"](environment, version, appimage["locator"])
+    expected = inventory["inventory"](version, mini, allowed, zsync)
+    pages = json.loads(subprocess.check_output(["gh", "api", "--method", "GET", "--paginate", "--slurp",
+        f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100"]))
+    retrieve(pages, expected, inventory["REQUIRED"], run_id, sha, repository_id, repository, Path(sys.argv[1]))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+        raise SystemExit(str(error)) from error
