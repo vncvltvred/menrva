@@ -55,6 +55,8 @@ struct Shared {
     ready: Condvar,
     #[cfg(test)]
     query_checkpoint: Mutex<Option<Arc<dyn Fn(Owner) + Send + Sync>>>,
+    #[cfg(test)]
+    preview_checkpoint: Mutex<Option<Arc<dyn Fn(Owner) + Send + Sync>>>,
 }
 
 /// One running job, one replaceable pending job and one completion. Index
@@ -96,6 +98,14 @@ impl SearchWorker {
                     Request::Verify(selection) => Answer::Verified(job.index.validate(&selection).map(|_| ())),
                     Request::Preview(selection) => {
                         let cancelled = || {
+                            #[cfg(test)]
+                            {
+                                let checkpoint =
+                                    runner.preview_checkpoint.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                                if let Some(checkpoint) = checkpoint {
+                                    checkpoint(job.owner);
+                                }
+                            }
                             !job.index.is_current() || {
                                 let slots = runner.slots.lock().unwrap_or_else(|p| p.into_inner());
                                 slots.stopped || slots.current != Some(job.owner)
@@ -205,6 +215,10 @@ pub(super) struct FinderSearch {
     drawn_rows: usize,
     #[cfg(test)]
     sort_control: Option<Id>,
+    #[cfg(test)]
+    preview_cancel_control: Option<Id>,
+    #[cfg(test)]
+    refresh_control: Option<Id>,
 }
 
 impl Default for FinderSearch {
@@ -242,6 +256,10 @@ impl Default for FinderSearch {
             drawn_rows: 0,
             #[cfg(test)]
             sort_control: None,
+            #[cfg(test)]
+            preview_cancel_control: None,
+            #[cfg(test)]
+            refresh_control: None,
         }
     }
 }
@@ -1022,6 +1040,11 @@ impl FinderSearch {
         let mut verify_pressed = false;
         let mut preview_pressed = false;
         let mut preview_cancel_pressed = false;
+        let mut preview_cancel_held = false;
+        #[cfg(test)]
+        {
+            self.preview_cancel_control = None;
+        }
         egui::Area::new(Id::unique("gallery finder")) // i18n: literal
             .fixed_pos(screen.min)
             .order(egui::Order::Background)
@@ -1033,7 +1056,10 @@ impl FinderSearch {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.heading(tr("Gallery Finder"));
-                            refresh_pressed = ui.button(tr("Refresh")).clicked();
+                            let refresh = ui.button(tr("Refresh"));
+                            refresh_pressed = refresh.clicked();
+                            #[cfg(test)]
+                            { self.refresh_control = Some(refresh.id); }
                             close_pressed |= ui.button(tr("Close")).clicked();
                         });
                         ui.label(tr("Read-only search of artwork and stack metadata. Editing and opening are not available here."));
@@ -1085,9 +1111,13 @@ impl FinderSearch {
                             // reading any worker completion or drawing rows.
                             self.query_changed();
                         }
-                        if !refresh_pressed && !close_pressed {
+                        if !refresh_pressed && !close_pressed && !self.preview_in_flight {
                             self.poll();
                         }
+                        // A pending preview's result waits until its actual
+                        // Cancel control has processed input below. Otherwise
+                        // taking a completed result here would remove Cancel
+                        // while its previous-frame pointer press is held.
                         match self.status {
                             Status::Indexing => { ui.label(tr("Reading gallery…")); }
                             Status::Searching => { ui.label(tr("Searching…")); }
@@ -1121,7 +1151,11 @@ impl FinderSearch {
                                 preview_pressed = ui.add_enabled(can_read, egui::Button::new(tr("Preview saved raster"))).clicked();
                                 if self.preview_in_flight {
                                     ui.label(tr("Preparing exact preview…"));
-                                    preview_cancel_pressed = ui.button(tr("Cancel")).clicked();
+                                    let cancel = ui.button(tr("Cancel"));
+                                    preview_cancel_pressed = cancel.clicked();
+                                    preview_cancel_held = cancel.is_pointer_button_down_on();
+                                    #[cfg(test)]
+                                    { self.preview_cancel_control = Some(cancel.id); }
                                 } else if self.pending.is_some() {
                                     ui.label(tr("Verifying…"));
                                 } else if let Some(receipt) = self.verification {
@@ -1131,7 +1165,15 @@ impl FinderSearch {
                                     });
                                 }
                             });
-                            if !close_pressed && !refresh_pressed && !preview_cancel_pressed {
+                            if !close_pressed && !refresh_pressed && !preview_cancel_pressed && !preview_cancel_held {
+                                if self.preview_in_flight {
+                                    self.poll();
+                                    if !self.preview_in_flight {
+                                        // The header was laid out with Cancel;
+                                        // update it after normal publication.
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
                                 self.show_preview(ui);
                             }
                             ui.separator();
@@ -1917,6 +1959,150 @@ mod tests {
         assert!(search.rows.is_empty());
         assert!(search.selected.is_none());
         assert!(search.index.is_none());
+    }
+
+    #[test]
+    fn native_finder_preview_cancel_held_press_wins_over_actual_worker_completion() {
+        let root = Scratch::new("preview-cancel-pressed-owner");
+        let dir = root.0.join("art");
+        let session = menrva_core::CanvasSession::from_image(
+            menrva_core::ThumbnailImage { width: 2, height: 1, rgba: vec![7, 15, 28, 255, 50, 100, 200, 255] },
+            "Preview target".into(),
+        );
+        session.save(dir.to_str().unwrap().into()).unwrap();
+        drop(session);
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        search.choose(0, false);
+        let ctx = Context::default();
+        let time = std::cell::Cell::new(0.0);
+        let frame = |search: &mut FinderSearch, events| {
+            time.set(time.get() + 1.0 / 60.0);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                time: Some(time.get()),
+                ..Default::default()
+            };
+            let refresh = search.refresh;
+            let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), refresh));
+            let textures = output.textures_delta.set.iter().filter(|(_, delta)| delta.image.size() == [2, 1]).count();
+            output.textures_delta.clear();
+            textures
+        };
+
+        // Pause the real preview worker at its first checkpoint, before
+        // reading the original artwork. Release it while Cancel is held.
+        let hold = |search: &mut FinderSearch| {
+            let owner =
+                Owner { generation: search.generation.unwrap(), revision: search.revision, ticket: search.ticket + 1 };
+            let (entered, running) = std::sync::mpsc::channel();
+            let (resume, release) = std::sync::mpsc::channel();
+            let release = Mutex::new(release);
+            let first = std::sync::atomic::AtomicBool::new(true);
+            *search.worker.as_ref().unwrap().0.preview_checkpoint.lock().unwrap() = Some(Arc::new(move |actual| {
+                if actual == owner && first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    entered.send(()).unwrap();
+                    release.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();
+                }
+            }));
+            search.request_preview();
+            assert_eq!(search.pending, Some(owner));
+            running.recv_timeout(Duration::from_secs(8)).expect("preview worker started");
+            (owner, resume)
+        };
+        let complete = |search: &FinderSearch, owner| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                {
+                    let slots = search.worker.as_ref().unwrap().0.slots.lock().unwrap();
+                    if let Some((actual, answer)) = &slots.completed {
+                        assert_eq!(*actual, owner);
+                        let Answer::Preview(Ok(pixels)) = answer else {
+                            panic!("actual saved preview must be prepared");
+                        };
+                        assert_eq!(pixels.rgba, [7, 15, 28, 255, 50, 100, 200, 255]);
+                        break;
+                    }
+                }
+                assert!(Instant::now() < deadline, "actual preview completion did not arrive");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let button = |at, pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+
+        for ready_before_press in [false, true] {
+            let (owner, resume) = hold(&mut search);
+            frame(&mut search, vec![]);
+            frame(&mut search, vec![]);
+            let cancel = search.preview_cancel_control.unwrap();
+            let at = ctx.read_response(cancel).unwrap().rect.center();
+            frame(&mut search, vec![egui::Event::PointerMoved(at)]);
+            if ready_before_press {
+                resume.send(()).unwrap();
+                complete(&search, owner);
+            }
+            assert_eq!(frame(&mut search, vec![button(at, true)]), 0);
+            assert!(ctx.read_response(cancel).unwrap().is_pointer_button_down_on());
+            if !ready_before_press {
+                resume.send(()).unwrap();
+                complete(&search, owner);
+            }
+            // A real accepted worker response already sits in its slot.
+            // Whether it arrived before the actual press or during the
+            // hold, the pointer must not lose Cancel or upload that image.
+            assert_eq!(frame(&mut search, vec![]), 0);
+            assert_eq!(search.pending, Some(owner));
+            assert!(search.preview_in_flight);
+            assert_eq!(search.preview_cancel_control, Some(cancel));
+            assert!(ctx.read_response(cancel).unwrap().is_pointer_button_down_on());
+            assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+            assert_eq!(
+                search.worker.as_ref().unwrap().0.slots.lock().unwrap().completed.as_ref().map(|(owner, _)| *owner),
+                Some(owner)
+            );
+            assert_eq!(frame(&mut search, vec![button(at, false)]), 0);
+            assert!(!search.preview_in_flight && search.pending.is_none());
+            assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+            assert!(search.worker.as_ref().unwrap().0.slots.lock().unwrap().completed.is_none());
+            assert_eq!(search.selected, Some(0));
+        }
+
+        // No Cancel press: the same actual worker result publishes normally.
+        let (owner, resume) = hold(&mut search);
+        resume.send(()).unwrap();
+        complete(&search, owner);
+        assert_eq!(frame(&mut search, vec![]), 1);
+        assert_eq!(search.preview_texture.as_ref().unwrap().size(), [2, 1]);
+        assert!(!search.preview_in_flight && search.pending.is_none());
+
+        // Refresh still wins before any completed preview from the old
+        // generation is adopted, including a result arriving after press.
+        let old_index = search.index.as_ref().unwrap().clone();
+        let (owner, resume) = hold(&mut search);
+        frame(&mut search, vec![]);
+        frame(&mut search, vec![]);
+        let refresh = search.refresh_control.unwrap();
+        let at = ctx.read_response(refresh).unwrap().rect.center();
+        frame(&mut search, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(frame(&mut search, vec![button(at, true)]), 0);
+        assert!(ctx.read_response(refresh).unwrap().is_pointer_button_down_on());
+        resume.send(()).unwrap();
+        complete(&search, owner);
+        assert_eq!(frame(&mut search, vec![button(at, false)]), 0);
+        assert!(!old_index.is_current());
+        assert!(search.preview_pixels.is_none() && search.preview_texture.is_none());
+        assert!(!search.preview_in_flight);
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 1);
+        assert_eq!(contents(&root.0), before);
     }
 
     #[test]
