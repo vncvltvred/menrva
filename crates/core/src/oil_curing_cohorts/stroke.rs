@@ -1299,6 +1299,125 @@ mod tests {
     }
 
     #[test]
+    fn same_tick_replacement_and_committed_empty_refill_are_distinct_chronology() {
+        let mut l = new_layer(3, 1);
+        let units = [100, 0, 0, 0, 100];
+        let total = 200;
+        let id = deposit(&mut l, 0, units, 0.5);
+        let initial = l.cohort(id).unwrap().clone();
+        assert_eq!(initial.workability_q16(), u16::MAX);
+        let before = l.encode();
+        let visible_stock = raw(&l);
+        // Actual raster of one full admitted contact cell. It is a
+        // controlled native mask fixture, not a measured physical pen tap.
+        let dab =
+            Dab { center: [0.5, 0.5], radius: 0.5, roundness: 1., angle: 0., alpha: 1., opacity: 1., flip: [false; 2] };
+        let extent = l.owner.extent();
+        let rect = planes::dab_roi(extent, dab).unwrap().unwrap();
+        let mask = planes::raster_contact(
+            extent,
+            rect,
+            dab,
+            Tip::new(8, &[255; 64]).unwrap(),
+            &vec![true; rect.pixels()],
+            Motion::default(),
+        )
+        .unwrap();
+        assert_eq!(mask.touch(), &[ONE, 0]);
+        let p = Pulse { rect, writable: mask.writable(), touch: mask.touch() };
+
+        // In the same actual pulse, the old untouched brush inventory
+        // funds replacement before it receives the picked old lot. Fresh
+        // chemistry and current birth tick are identical to the active ID.
+        let mut s = l.fresh_supply(stock(units), Formulation::default(), 0.5, 1., 0.5).unwrap();
+        let exchange = stage(&l, l.owner(), Some(&s), 400, &[p], rates(ONE, ONE)).unwrap().unwrap();
+        assert_eq!(exchange.receipt().introduced, units);
+        assert_eq!(exchange.receipt().deposited_fresh, units.map(u64::from));
+        assert_eq!((exchange.receipt().picked, exchange.receipt().deposited), (total, total));
+        assert_eq!(exchange.receipt().returned_fresh, [0; CHANNELS]);
+        assert_eq!(exchange.returned(), &[ReturnedLot { cohort: Some(id), stock: stock(units) }]);
+        let next = exchange.after();
+        assert_eq!(next.cohorts().len(), 1);
+        assert_eq!(next.fragments(), l.fragments());
+        assert_eq!(raw(next), visible_stock, "identical pixels still record a real typed net turnover");
+        assert_eq!(next.cohort(id).unwrap().retired_at(), None);
+        assert_eq!(next.cohort(id).unwrap().exported(), units.map(u64::from));
+        assert_eq!(next.cohort(id).unwrap().chemistry(), initial.chemistry());
+        assert_eq!(next.clock(), 0);
+        assert_eq!(next.owner().revision(), l.owner().revision() + 1);
+        assert_ne!(next.encode(), before);
+        assert_eq!(l.encode(), before);
+        assert_eq!(s.stock().units(), units);
+        let mut same = l.clone();
+        exchange.commit_state(&mut same, Some(&mut s)).unwrap();
+        assert_eq!(s.stock(), Stock::EMPTY);
+
+        // A *separate committed* complete withdrawal retires the now
+        // globally absent cohort. Decode the actual opaque empty planes
+        // and retained export book before introducing identical fresh stock.
+        let pickup = stage(&l, l.owner(), None, 400, &[p], rates(ONE, 0)).unwrap().unwrap();
+        assert_eq!(pickup.receipt().picked, total);
+        assert_eq!(pickup.receipt().deposited, 0);
+        assert_eq!(pickup.returned(), &[ReturnedLot { cohort: Some(id), stock: stock(units) }]);
+        pickup.commit_state(&mut l, None).unwrap();
+        assert!(l.fragments().is_empty());
+        let retired = *l.cohort(id).unwrap();
+        assert_eq!(retired.retired_at(), Some(0));
+        assert_eq!(retired.workability_q16(), 0);
+        assert_eq!(retired.exported(), units.map(u64::from));
+        assert!(l.encode().starts_with(EXPORT_MAGIC));
+        let empty = raw(&l);
+        assert_eq!(empty, planes::empty_full(extent));
+        l = Layer::decode_checked(l.owner(), &l.encode(), &empty).unwrap();
+        let mut refill = l.fresh_supply(stock(units), Formulation::default(), 0.5, 1., 0.5).unwrap();
+        let refilled = stage(&l, l.owner(), Some(&refill), 400, &[p], rates(0, ONE)).unwrap().unwrap();
+        assert_eq!(refilled.receipt().deposited, total);
+        assert_eq!(refilled.receipt().picked, 0);
+        assert!(refilled.returned().is_empty());
+        refilled.commit_state(&mut l, Some(&mut refill)).unwrap();
+        assert_eq!(refill.stock(), Stock::EMPTY);
+        assert_eq!(l.cohorts().len(), 2);
+        let fresh = l.fragments()[0].cohort();
+        assert_ne!(fresh, id);
+        assert_eq!(l.cohort(id), Some(&retired));
+        assert_eq!(l.cohort(fresh).unwrap().born(), 0);
+        assert_eq!(l.cohort(fresh).unwrap().chemistry(), initial.chemistry());
+        assert_eq!(l.cohort(fresh).unwrap().retired_at(), None);
+        assert_eq!(l.cohort(fresh).unwrap().exported(), [0; CHANNELS]);
+        assert_eq!(raw(&l), raw(&same));
+        assert_ne!(l.encode(), same.encode());
+        assert_eq!(l.owner().revision(), same.owner().revision() + 1);
+        assert_eq!(Layer::decode_checked(l.owner(), &l.encode(), &raw(&l)).unwrap(), l);
+        l.advance(l.owner(), Environment::default(), 8 * 24).unwrap();
+        same.advance(same.owner(), Environment::default(), 8 * 24).unwrap();
+        assert_eq!(l.cohort(id), Some(&retired));
+        assert_eq!(l.cohort(fresh).unwrap().chemistry().ticks(), 8 * 24);
+        assert_eq!(same.cohort(id).unwrap().chemistry().ticks(), 8 * 24);
+        assert_eq!(l.custody(), same.custody());
+        assert_eq!(raw(&l), raw(&same));
+
+        // A local cell may be empty across a committed lift while another
+        // cell still owns this same globally active chemistry. It is not
+        // a retired cohort and same-tick fresh replacement reuses its ID.
+        let mut local = new_layer(3, 1);
+        let original = deposit(&mut local, 0, units, 0.5);
+        assert_eq!(deposit(&mut local, 1, units, 0.5), original);
+        let empty_cell = stage(&local, local.owner(), None, 400, &[p], rates(ONE, 0)).unwrap().unwrap();
+        empty_cell.commit_state(&mut local, None).unwrap();
+        assert_eq!(local.cell(0).unwrap().height(), 0);
+        assert_eq!(local.cell(1).unwrap().height(), total as u32);
+        assert_eq!(local.cohort(original).unwrap().retired_at(), None);
+        let mut source = local.fresh_supply(stock(units), Formulation::default(), 0.5, 1., 0.5).unwrap();
+        let restored = stage(&local, local.owner(), Some(&source), 400, &[p], rates(0, ONE)).unwrap().unwrap();
+        restored.commit_state(&mut local, Some(&mut source)).unwrap();
+        assert_eq!(local.cohorts().len(), 1);
+        assert_eq!(local.cell_fragments(0).unwrap()[0].cohort(), original);
+        assert_eq!(local.cell_fragments(1).unwrap()[0].cohort(), original);
+        assert_eq!(local.cohort(original).unwrap().exported(), units.map(u64::from));
+        assert_eq!(local.cohort_custody(original).unwrap().total(), units.map(|v| u64::from(v) * 2));
+    }
+
+    #[test]
     fn original_cell_room_and_brush_space_not_reused_by_same_dab() {
         let mut l = new_layer(2, 1);
         deposit(&mut l, 0, [32000, 0, 0, 0, 33535], 1.0);
