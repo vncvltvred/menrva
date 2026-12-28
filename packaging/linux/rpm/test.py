@@ -175,3 +175,5 @@ with tempfile.TemporaryDirectory() as temp:
     with patch.object(m.subprocess,"check_output",side_effect=[encode(x) for x in arm]):
         m.verify_rpm_pair(arm_files,v,"1","aarch64")
     print(f"RPM output admission: {cases} mocked producer/receipt cases and aarch64 query/name controls passed.")
+
+subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("removal-inventory-test.py"))], check=True)

@@ -1,7 +1,14 @@
 #!/bin/bash
 # Only run in a disposable distribution container. No publishing/signing.
 set -euo pipefail
+test "$#" -eq 5
+if [ "$(id -u)" != 0 ] || { [ ! -f /.dockerenv ] && [ ! -f /run/.containerenv ]; }; then
+  echo 'native RPM installation/removal is restricted to a disposable rootful container' >&2
+  exit 2
+fi
 version="$1"; arch="$2"; archive="$3"; sums="$4"; out="$5"
+here="$(cd "$(dirname "$0")" && pwd)"
+inventory(){ python3 -B "$here/removal-inventory.py" "$@"; }
 . /etc/os-release
 case "$ID" in
   fedora)
@@ -28,9 +35,18 @@ test -f "$main" && test -f "$web"
 identity='%{NAME} %{EPOCHNUM} %{VERSION} %{RELEASE} %{ARCH}\n'
 main_id="$(rpm -qp --qf "$identity" "$main")"
 web_id="$(rpm -qp --qf "$identity" "$web")"
+inventory database-absent menrva
+inventory database-absent menrva-webview
+inventory archive "$main" > "$out/main-owned.tsv"
+inventory archive "$web" > "$out/webview-owned.tsv"
+inventory disjoint "$out/main-owned.tsv" "$out/webview-owned.tsv"
+inventory absent "$out/main-owned.tsv"
+inventory absent "$out/webview-owned.tsv"
 install_native "$main"
+inventory installed "$out/main-owned.tsv" menrva
 test "$(rpm -q --qf "$identity" menrva)" = "$main_id"
-if rpm -q menrva-webview; then echo 'optional webview installed without request' >&2; exit 1; fi
+inventory database-absent menrva-webview
+inventory absent "$out/webview-owned.tsv"
 . "$(dirname "$0")/../verify-installed-release.sh"
 verify_installed_release /usr/bin/menrva "$version"
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
@@ -38,6 +54,8 @@ test -f /usr/share/mime/packages/hex.vncvltvred.menrva.xml
 test ! -e /usr/bin/procraft
 test ! -L /usr/bin/procraft
 install_native "$web"
+inventory installed "$out/webview-owned.tsv" menrva-webview
+inventory installed "$out/main-owned.tsv" menrva
 test "$(rpm -q --qf "$identity" menrva-webview)" = "$web_id"
 library="$(rpm -ql menrva-webview | grep -E '/lib(64)?/menrva/libprocraft_web_view[.]so$')"
 test -f "$library"
@@ -60,7 +78,9 @@ rpm -V menrva menrva-webview
 /usr/bin/menrva --verify-release "$version"
 
 rpm -e menrva-webview
-if rpm -q menrva-webview; then echo 'optional webview still installed' >&2; exit 1; fi
+inventory database-absent menrva-webview
+inventory absent "$out/webview-owned.tsv"
+inventory installed "$out/main-owned.tsv" menrva
 test ! -e "$library"
 test ! -L "$library"
 test "$(rpm -q --qf "$identity" menrva)" = "$main_id"
@@ -69,7 +89,10 @@ rpm -V menrva
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
 
 rpm -e menrva
-if rpm -q menrva; then echo 'main package still installed' >&2; exit 1; fi
+inventory database-absent menrva
+inventory database-absent menrva-webview
+inventory absent "$out/main-owned.tsv"
+inventory absent "$out/webview-owned.tsv"
 test ! -e /usr/bin/menrva
 test ! -L /usr/bin/menrva
 test ! -e /usr/bin/procraft
