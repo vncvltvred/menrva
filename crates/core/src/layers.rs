@@ -1126,8 +1126,15 @@ impl CanvasSession {
     /// Moves the current and picked layers together to `position` of the stack without them
     /// (0 = bottom), as [`CanvasSession::move_layer`] moves one.
     pub fn move_chosen(&self, position: u32) -> bool {
-        self.change_noted(crate::message!("move layers"), Some(None), |d| {
-            let to = usize::try_from(position).unwrap_or(usize::MAX);
+        let to = usize::try_from(position).unwrap_or(usize::MAX);
+        // The chosen roots may include a mask's whole unit, a group and
+        // descendants, or a refused change of inherited privacy. Ask the
+        // same engine operation before settling unrelated input.
+        let needed = |d: &Document| {
+            let mut trial = d.clone();
+            trial.move_chosen(to) && trial.layers() != d.layers()
+        };
+        self.change_noted_if(crate::message!("move layers"), Some(None), Some(&needed), |d| {
             let before = d.layers().to_vec();
             (d.move_chosen(to) && d.layers() != before.as_slice()).then_some(())
         })
