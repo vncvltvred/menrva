@@ -2,6 +2,8 @@
 //! of real paper and paint-stamp owners, or independent synthetic and
 //! user-declared numerical fields. No writes to CanvasSession, brush
 //! settings, artwork, existing paper plugin, palette or history.
+mod surface_partition;
+
 #[cfg(test)]
 use egui::Rect;
 use egui::{Color32, ColorImage, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2};
@@ -165,6 +167,7 @@ pub(crate) struct PaperToothStudio {
     plate: Plate,
     textures: [Option<MapTexture>; 3],
     ready: Option<Ready>,
+    partition: surface_partition::SurfacePartitionPanel,
     notice: Option<String>,
     #[cfg(test)]
     hits: Hits,
@@ -184,6 +187,7 @@ impl Default for PaperToothStudio {
             plate: Plate::Surface,
             textures: [None, None, None],
             ready: None,
+            partition: Default::default(),
             notice: None,
             #[cfg(test)]
             hits: Hits::default(),
@@ -532,6 +536,8 @@ impl PaperToothStudio {
         }
         ui.small(tr("Every cell uses offered ≥ contact ≥ delivered, with delivered = absorbed + surface exactly in nominal byte units. Surface is an illustrative linear-light swatch, not pigment or measured deposited/absorbed mass."));
         ui.small(tr("The study has no live moisture, capillary transport, drying, topographic measurement or permanent canvas change."));
+        ui.separator();
+        self.partition.show(ui, self.maps.get(Field::Height));
     }
 }
 fn report(ui: &mut Ui, a: Totals, b: Totals) {
