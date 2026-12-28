@@ -1168,8 +1168,15 @@ fn listing_controls(dir: &Path) -> Option<(bool, bool)> {
     Some((listing_control(&dir.join(ARTWORK_FILE))?, listing_control(&dir.join(STACK_FILE))?))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LISTING_ORDER_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An unreadable, linked or otherwise unexpected order file is not permission to replace it.
 fn listing_saved_order(at: &Path) -> Option<Vec<String>> {
+    #[cfg(test)]
+    LISTING_ORDER_OBSERVATIONS.with(|n| n.set(n.get() + 1));
     match listing_control(&at.join(ORDER_FILE))? {
         false => Some(Vec::new()),
         true => {
@@ -4287,7 +4294,10 @@ impl ArtworkStore {
         #[cfg(test)]
         listing_hook::inventoried(at);
         let top = at == self.root;
-        let mut complete = listed.complete && listing_saved_order(at).is_some();
+        // Only maintenance needs an early order preflight. The detached
+        // reader has no write to authorize: its order and completeness must
+        // come from the same actual observation after the rows were read.
+        let mut complete = listed.complete && (!allow_maintenance || listing_saved_order(at).is_some());
         if allow_maintenance && admission.as_ref().is_none_or(|a| a.verify().is_err()) {
             complete = false;
         }
@@ -4384,8 +4394,11 @@ impl ArtworkStore {
             }
         }
         listed.dirs.retain(|dir| !pruned.contains(dir));
-        let saved =
-            admission.as_ref().map(OrderAdmission::saved_names).or_else(|| listing_saved_order(at)).unwrap_or_default();
+        let saved = admission.as_ref().map(OrderAdmission::saved_names).or_else(|| listing_saved_order(at));
+        // The fallback still shows known rows, but an unavailable order
+        // must not look like a complete listing of those rows.
+        complete &= saved.is_some();
+        let saved = saved.unwrap_or_default();
         let order = Self::order_with(&listed.dirs, &read, &saved);
         if maintain
             && complete
@@ -8087,6 +8100,149 @@ mod tests {
         let unowned = store.list_with_status(Some(nested.to_string_lossy().into_owned()));
         assert!(!unowned.complete && !unowned.empty_stack && !unowned.missing_stack);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_only_gallery_order_and_completeness_use_one_actual_late_observation() {
+        let root = std::env::temp_dir().join(format!("menrva-reading-order-{}", fresh_name()));
+        fs::create_dir(&root).unwrap();
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = Clean(root.clone());
+        let header = br#"{"name":"Saved artwork","document":{"width":64,"height":32}}"#;
+        for name in ["first", "second"] {
+            fs::create_dir(root.join(name)).unwrap();
+            fs::write(root.join(name).join(ARTWORK_FILE), header).unwrap();
+        }
+        fs::write(root.join("first/thumbnail.png"), b"retained preview").unwrap();
+        let order = root.join(ORDER_FILE);
+        fs::write(&order, b"first\nsecond\n").unwrap();
+        let read = ArtworkStore::reading(root.clone());
+        let row_names =
+            |entries: &[GalleryEntry]| entries.iter().map(|row| name_of(Path::new(row.dir()))).collect::<Vec<_>>();
+        let reset = || LISTING_ORDER_OBSERVATIONS.with(|n| n.set(0));
+        let observations = || LISTING_ORDER_OBSERVATIONS.with(|n| n.get());
+
+        reset();
+        let normal = read.list_with_status(None);
+        assert!(normal.complete);
+        assert_eq!(row_names(&normal.entries), ["first", "second"]);
+        assert_eq!(observations(), 1);
+        assert_eq!(fs::read(&order).unwrap(), b"first\nsecond\n");
+
+        // The real row observer runs after a published header was read.
+        // A late order refusal used to fall back to an unordered projection
+        // while keeping the earlier order read's successful status.
+        reset();
+        let mut changed = false;
+        let (rows, complete) = read.entries_observed(&root, false, &mut |_, _, entry| {
+            if entry.is_some() && !changed {
+                fs::write(&order, [0xff]).unwrap();
+                changed = true;
+            }
+        });
+        assert!(changed);
+        assert!(!complete);
+        assert_eq!(observations(), 1);
+        let mut shown = row_names(&rows);
+        shown.sort();
+        assert_eq!(shown, ["first", "second"]);
+        assert_eq!(fs::read(&order).unwrap(), [0xff]);
+
+        // Conversely the actual readable order at projection time is
+        // authoritative, even if no readable order existed at entry.
+        reset();
+        let mut changed = false;
+        let (rows, complete) = read.entries_observed(&root, false, &mut |_, _, entry| {
+            if entry.is_some() && !changed {
+                fs::write(&order, b"second\nfirst\n").unwrap();
+                changed = true;
+            }
+        });
+        assert!(changed && complete);
+        assert_eq!(observations(), 1);
+        assert_eq!(row_names(&rows), ["second", "first"]);
+        assert_eq!(fs::read(&order).unwrap(), b"second\nfirst\n");
+
+        // An actually absent order is still the existing valid
+        // first-listing case, with no file created by the reader.
+        fs::remove_file(&order).unwrap();
+        reset();
+        let absent = read.list_with_status(None);
+        assert!(absent.complete && !absent.empty_stack && !absent.missing_stack);
+        let mut shown = row_names(&absent.entries);
+        shown.sort();
+        assert_eq!(shown, ["first", "second"]);
+        assert_eq!(observations(), 1);
+        assert!(!order.exists());
+        for name in ["first", "second"] {
+            assert_eq!(fs::read(root.join(name).join(ARTWORK_FILE)).unwrap(), header);
+        }
+        assert_eq!(fs::read(root.join("first/thumbnail.png")).unwrap(), b"retained preview");
+    }
+
+    #[test]
+    fn read_only_gallery_child_order_refusal_propagates_without_treating_stack_as_empty() {
+        let root = std::env::temp_dir().join(format!("menrva-reading-child-order-{}", fresh_name()));
+        let stack = root.join("stack");
+        fs::create_dir_all(&stack).unwrap();
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = Clean(root.clone());
+        let header = br#"{"name":"Saved artwork","document":{"width":64,"height":32}}"#;
+        fs::write(stack.join(STACK_FILE), br#"{"name":"Saved stack"}"#).unwrap();
+        for name in ["first", "second"] {
+            fs::create_dir(stack.join(name)).unwrap();
+            fs::write(stack.join(name).join(ARTWORK_FILE), header).unwrap();
+        }
+        let root_order = root.join(ORDER_FILE);
+        let child_order = stack.join(ORDER_FILE);
+        fs::write(&root_order, b"stack\n").unwrap();
+        fs::write(&child_order, b"first\nsecond\n").unwrap();
+        let read = ArtworkStore::reading(root.clone());
+        LISTING_ORDER_OBSERVATIONS.with(|n| n.set(0));
+        let mut changed = false;
+        let (rows, complete) = read.entries_observed(&root, false, &mut |path, _, entry| {
+            if path.parent() == Some(stack.as_path()) && entry.is_some() && !changed {
+                fs::write(&child_order, [0xff]).unwrap();
+                changed = true;
+            }
+        });
+        assert!(changed && !complete);
+        assert_eq!(LISTING_ORDER_OBSERVATIONS.with(|n| n.get()), 2, "one read per actual container");
+        let [GalleryEntry::Stack { artworks, .. }] = rows.as_slice() else {
+            panic!("the existing stack remains visible")
+        };
+        assert_eq!(artworks.len(), 2);
+        assert_eq!(fs::read(&root_order).unwrap(), b"stack\n");
+        assert_eq!(fs::read(&child_order).unwrap(), [0xff]);
+
+        let requested = Some(stack.to_string_lossy().into_owned());
+        LISTING_ORDER_OBSERVATIONS.with(|n| n.set(0));
+        let status = read.list_with_status(requested.clone());
+        assert!(!status.complete && !status.empty_stack && !status.missing_stack);
+        assert_eq!(status.entries.len(), 2);
+        assert_eq!(LISTING_ORDER_OBSERVATIONS.with(|n| n.get()), 1);
+        fs::write(&child_order, b"second\nfirst\n").unwrap();
+        let recovered = read.list_with_status(requested);
+        assert!(recovered.complete && !recovered.empty_stack && !recovered.missing_stack);
+        assert_eq!(
+            recovered.entries.iter().map(|e| name_of(Path::new(e.dir()))).collect::<Vec<_>>(),
+            ["second", "first"]
+        );
+        assert_eq!(fs::read(&child_order).unwrap(), b"second\nfirst\n");
+        assert_eq!(fs::read(&root_order).unwrap(), b"stack\n");
+        for name in ["first", "second"] {
+            assert_eq!(fs::read(stack.join(name).join(ARTWORK_FILE)).unwrap(), header);
+        }
     }
 
     #[test]
