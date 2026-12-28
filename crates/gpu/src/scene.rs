@@ -469,32 +469,71 @@ impl Attachments {
     }
 }
 
-/// An exact per-draw visibility snapshot. One flat index-run table and its per-part
-/// spans replace the temporary nested vectors. Both retain only this model's needed
-/// capacity; every draw refills them from its current visibility (including any
-/// temporarily hidden meshes while a picture is being drawn).
+/// Exact flat index runs and their per-part spans for one immutable MeshView
+/// topology. The full visibility slice is the only changing input: even a
+/// submesh picture's temporary isolation and restoration are recognized by
+/// their actual flags, not by a caller remembering to invalidate a cache.
 #[derive(Default)]
 struct DrawRanges {
     spans: Vec<std::ops::Range<usize>>,
     runs: Vec<std::ops::Range<u32>>,
+    visibility: Option<Vec<bool>>,
+    #[cfg(test)]
+    source_visits: usize,
 }
 
 impl DrawRanges {
+    /// Reuse the runs only for the very same flags and length on this view.
+    /// The part and submesh runs are installed at MeshView construction and
+    /// never changed; a different model has a different DrawRanges owner.
+    fn ensure(
+        &mut self,
+        parts: impl Iterator<Item = (u32, u32)>,
+        submeshes: &[(usize, u32, u32)],
+        hidden: &[bool],
+    ) -> bool {
+        if self.visibility.as_deref() == Some(hidden) {
+            #[cfg(test)]
+            {
+                self.source_visits = 0;
+            }
+            return false;
+        }
+        self.refill(parts, submeshes, hidden);
+        true
+    }
+
     fn refill(&mut self, parts: impl Iterator<Item = (u32, u32)>, submeshes: &[(usize, u32, u32)], hidden: &[bool]) {
+        // A failed rebuild must not leave a valid key for a partial table.
+        let mut visibility = self.visibility.take().unwrap_or_default();
         self.spans.clear();
         self.runs.clear();
+        #[cfg(test)]
+        let visits = std::cell::Cell::new(0);
         for (part, (first, count)) in parts.enumerate() {
             let start = self.runs.len();
             // Exactly MeshView::shown_ranges's admission: one whole part when
             // none of its submeshes is hidden, otherwise its shown runs in their
             // existing order. Never merge or re-sort index runs.
-            let mine = || submeshes.iter().zip(hidden).filter(|((at, _, _), _)| *at == part);
+            let mine = || {
+                let rows = submeshes.iter().zip(hidden);
+                #[cfg(test)]
+                let rows = rows.inspect(|_| visits.set(visits.get() + 1));
+                rows.filter(|((at, _, _), _)| *at == part)
+            };
             if !mine().any(|(_, &h)| h) {
                 self.runs.push(first..first + count);
             } else {
                 self.runs.extend(mine().filter(|(_, h)| !**h).map(|((_, first, count), _)| *first..*first + *count));
             }
             self.spans.push(start..self.runs.len());
+        }
+        visibility.clear();
+        visibility.extend_from_slice(hidden);
+        self.visibility = Some(visibility);
+        #[cfg(test)]
+        {
+            self.source_visits = visits.get();
         }
     }
 
@@ -516,6 +555,8 @@ struct DrawRangeWork {
     spans_after: usize,
     runs_before: usize,
     runs_after: usize,
+    snapshot_rebuilt: bool,
+    snapshot_source_visits: usize,
 }
 
 /// A model on the GPU, ready to draw.
@@ -1745,10 +1786,11 @@ impl MeshView {
         out
     }
 
-    fn refill_draw_ranges(&mut self) {
+    fn keep_draw_ranges(&mut self) {
         #[cfg(test)]
         let (spans_before, runs_before) = (self.draw_ranges.spans.capacity(), self.draw_ranges.runs.capacity());
-        self.draw_ranges.refill(self.parts.iter().map(|p| (p.first, p.count)), &self.submeshes, &self.hidden);
+        let _rebuilt =
+            self.draw_ranges.ensure(self.parts.iter().map(|p| (p.first, p.count)), &self.submeshes, &self.hidden);
         #[cfg(test)]
         {
             self.draw_range_work = DrawRangeWork {
@@ -1758,6 +1800,8 @@ impl MeshView {
                 spans_after: self.draw_ranges.spans.capacity(),
                 runs_before,
                 runs_after: self.draw_ranges.runs.capacity(),
+                snapshot_rebuilt: _rebuilt,
+                snapshot_source_visits: self.draw_ranges.source_visits,
                 ..Default::default()
             };
         }
@@ -1787,7 +1831,7 @@ impl MeshView {
             self.studio_world_work = light_worlds.as_ref().map_or((0, 0), |v| (v.len(), usize::from(v.capacity() > 0)));
         }
         // The actual former render-path allocation, retained only for the paired native
-        // test. Production always uses the exact current per-draw flattened snapshot.
+        // test. Production uses the exact current visibility's flattened snapshot.
         #[cfg(test)]
         let former_shown = self.former_draw_ranges.then(|| {
             let shown: Vec<Vec<std::ops::Range<u32>>> = (0..self.parts.len()).map(|i| self.shown_ranges(i)).collect();
@@ -1802,10 +1846,10 @@ impl MeshView {
             shown
         });
         #[cfg(not(test))]
-        self.refill_draw_ranges();
+        self.keep_draw_ranges();
         #[cfg(test)]
         if former_shown.is_none() {
-            self.refill_draw_ranges();
+            self.keep_draw_ranges();
         }
         let samples = self.samples;
         let found = self.attachments.iter().position(|a| a.size == (width, height));
@@ -4916,6 +4960,82 @@ mod tests {
     }
 
     #[test]
+    fn viewport_visibility_snapshot_reuses_only_exact_flags_for_one_immutable_topology() {
+        let parts = [(0u32, 9u32), (9, 6), (15, 0), (15, 3), (18, 3)];
+        let subs = [(0usize, 0u32, 3u32), (0, 3, 3), (0, 6, 3), (1, 9, 3), (1, 12, 3), (4, 18, 3)];
+        // Also exercise short visibility vectors, whose old predicate zips
+        // only the admitted pairs, and an empty part/submesh topology.
+        let states: Vec<Vec<bool>> = (0..=subs.len())
+            .flat_map(|len| (0..1usize << len).map(move |bits| (0..len).map(|k| bits & (1 << k) != 0).collect()))
+            .collect();
+        let former = |part: usize, hidden: &[bool]| {
+            let (first, count) = parts[part];
+            let rows: Vec<_> = subs.iter().zip(hidden).filter(|((at, _, _), _)| *at == part).collect();
+            if rows.iter().any(|(_, h)| **h) {
+                rows.iter().filter(|(_, h)| !**h).map(|((_, first, count), _)| *first..*first + *count).collect()
+            } else {
+                std::iter::once(first..first + count).collect()
+            }
+        };
+        let source_visits = |hidden: &[bool]| -> usize {
+            let admitted = subs.len().min(hidden.len());
+            // Count every row examined by the former per-part any() scan
+            // and its full second scan when one hidden submesh was found.
+            (0..parts.len())
+                .map(|part| {
+                    subs.iter()
+                        .zip(hidden)
+                        .position(|((at, _, _), h)| *at == part && *h)
+                        .map_or(admitted, |i| i + 1 + admitted)
+                })
+                .sum()
+        };
+        for a in &states {
+            for b in &states {
+                let mut actual = DrawRanges::default();
+                let mut old_key: Option<&[bool]> = None;
+                for flags in [a, a, b, a, a] {
+                    let rebuild = old_key != Some(flags.as_slice());
+                    assert_eq!(actual.ensure(parts.iter().copied(), &subs, flags), rebuild);
+                    assert_eq!(actual.source_visits, if rebuild { source_visits(flags) } else { 0 });
+                    assert_eq!(actual.visibility.as_deref(), Some(flags.as_slice()));
+                    for part in 0..parts.len() {
+                        let expected: Vec<std::ops::Range<u32>> = former(part, flags);
+                        assert_eq!(actual.part(part), expected.as_slice());
+                    }
+                    assert!(actual.part(parts.len()).is_empty());
+                    old_key = Some(flags.as_slice());
+                }
+            }
+        }
+        let mut a = DrawRanges::default();
+        let mut b = DrawRanges::default();
+        assert!(a.ensure(std::iter::once((0, 3)), &[], &[]));
+        assert!(b.ensure(std::iter::once((30, 6)), &[], &[]));
+        assert_eq!(a.part(0).len(), 1);
+        assert_eq!(a.part(0)[0], 0..3);
+        assert_eq!(b.part(0).len(), 1);
+        assert_eq!(b.part(0)[0], 30..36);
+        assert!(!a.ensure(std::iter::once((0, 3)), &[], &[]));
+        assert!(!b.ensure(std::iter::once((30, 6)), &[], &[]));
+        let mut empty = DrawRanges::default();
+        assert!(empty.ensure(std::iter::empty(), &[], &[]));
+        assert!(!empty.ensure(std::iter::empty(), &[], &[]));
+        assert!(empty.spans.is_empty() && empty.runs.is_empty());
+
+        // Even a deliberately interrupted low-level rebuild laboratory
+        // leaves no usable identity for a partly written range table.
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            a.refill(std::iter::once((10, 3)).chain(std::iter::once_with(|| panic!("test interruption"))), &[], &[]);
+        }));
+        assert!(interrupted.is_err());
+        assert!(a.visibility.is_none());
+        assert!(a.ensure(std::iter::once((0, 3)), &[], &[]));
+        assert_eq!(a.part(0).len(), 1);
+        assert_eq!(a.part(0)[0], 0..3);
+    }
+
+    #[test]
     fn native_viewport_reuses_flat_draw_ranges_with_exact_pixels_visibility_and_selection() {
         use menrva_engine::mesh::{Part, Submesh, Vertex};
 
@@ -5041,18 +5161,47 @@ mod tests {
         assert!(all.chunks_exact(4).any(|p| p != &all[..4]), "actual geometry is visible");
         assert_eq!(former.draw_range_work.former_inner_owners, PARTS);
         assert_eq!(former.draw_range_work.runs, PARTS);
+        assert!(reused.draw_range_work.snapshot_rebuilt);
+        assert_eq!(reused.draw_range_work.snapshot_source_visits, PARTS * PARTS * SUBS);
         assert_eq!((reused.draw_range_work.spans_before, reused.draw_range_work.runs_before), (0, 0));
         let full_capacity = (reused.draw_range_work.spans_after, reused.draw_range_work.runs_after);
         assert!(full_capacity.0 >= PARTS && full_capacity.1 >= PARTS);
         for _ in 0..4 {
             assert!(paired(&gpu, &mut former, &mut reused, &large, None) == all);
             let w = reused.draw_range_work;
+            assert!(!w.snapshot_rebuilt);
+            assert_eq!(w.snapshot_source_visits, 0);
             assert_eq!((w.spans_before, w.runs_before), full_capacity);
             assert_eq!((w.spans_after, w.runs_after), full_capacity);
             assert_eq!(former.draw_range_work.former_inner_owners, PARTS, "former nested allocations per frame");
         }
-        // Frosted/small rendering calls the same view draw at another size.
+        // The real former flat refill still examines the complete topology
+        // by part, even for every one of the warm frames above. This is a
+        // source-operation count, not a timer or an assertion about the GPU.
+        let mut previous_flat = DrawRanges::default();
+        previous_flat.refill(reused.parts.iter().map(|p| (p.first, p.count)), &reused.submeshes, &reused.hidden);
+        assert_eq!(previous_flat.source_visits, PARTS * PARTS * SUBS);
+        assert_eq!(previous_flat.runs, reused.draw_ranges.runs);
+        let old_orbit = reused.orbit;
+        for v in [&mut former, &mut reused] {
+            for i in 0..PARTS * SUBS {
+                v.set_hidden(i, false); // identical flags
+            }
+            v.set_hidden(usize::MAX, true); // invalid index
+            v.set_painted(0, false); // lock affects painting, not shown runs
+            v.orbit = Orbit { rotation: Orbit::rotation_of(0.31, 0.22), ..old_orbit };
+        }
+        // A changed camera, extent or paintability must not invalidate
+        // the exact unchanged visible range owner.
         paired(&gpu, &mut former, &mut reused, &small, None);
+        assert!(!reused.draw_range_work.snapshot_rebuilt);
+        assert_eq!(reused.draw_range_work.snapshot_source_visits, 0);
+        for v in [&mut former, &mut reused] {
+            v.orbit = old_orbit;
+            v.set_painted(0, true);
+        }
+        assert!(paired(&gpu, &mut former, &mut reused, &large, None) == all);
+        assert!(!reused.draw_range_work.snapshot_rebuilt);
         assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), full_capacity);
 
         // Hiding a middle submesh in each part requires three separate drawn index
@@ -5065,6 +5214,8 @@ mod tests {
         }
         let partial = paired(&gpu, &mut former, &mut reused, &large, None);
         assert!(partial != all);
+        assert!(reused.draw_range_work.snapshot_rebuilt);
+        assert!(reused.draw_range_work.snapshot_source_visits > PARTS * PARTS * SUBS);
         assert_eq!(reused.draw_range_work.runs, PARTS * (SUBS - 1));
         let partial_capacity = (reused.draw_range_work.spans_after, reused.draw_range_work.runs_after);
         assert!(partial_capacity.1 >= PARTS * (SUBS - 1));
@@ -5081,17 +5232,21 @@ mod tests {
         }
         let selected = paired(&gpu, &mut former, &mut reused, &large, None);
         assert!(selected != partial, "real selected-part overlay draws");
+        assert!(!reused.draw_range_work.snapshot_rebuilt);
+        assert_eq!(reused.draw_range_work.snapshot_source_visits, 0);
         for v in [&mut former, &mut reused] {
             for i in selected_part * SUBS..(selected_part + 1) * SUBS {
                 v.set_hidden(i, true);
             }
         }
         let hidden_selection = paired(&gpu, &mut former, &mut reused, &large, None);
+        assert!(reused.draw_range_work.snapshot_rebuilt);
         assert!(reused.draw_ranges.part(selected_part).is_empty());
         for v in [&mut former, &mut reused] {
             v.selection = None;
         }
         assert!(paired(&gpu, &mut former, &mut reused, &large, None) == hidden_selection);
+        assert!(!reused.draw_range_work.snapshot_rebuilt);
         for v in [&mut former, &mut reused] {
             for i in 0..PARTS * SUBS {
                 v.set_hidden(i, true);
@@ -5099,6 +5254,7 @@ mod tests {
         }
         let nothing = paired(&gpu, &mut former, &mut reused, &large, None);
         assert!(nothing.chunks_exact(4).all(|p| p == &nothing[..4]), "all meshes truly hidden");
+        assert!(reused.draw_range_work.snapshot_rebuilt);
         assert_eq!(reused.draw_range_work.runs, 0);
         assert_eq!(former.draw_range_work.former_inner_owners, 0);
         assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
@@ -5114,7 +5270,10 @@ mod tests {
         let studio = former.studio_orbit();
         let light_studio = paired(&gpu, &mut former, &mut reused, &large, Some(studio));
         assert!(light_studio != partial);
+        assert!(!reused.draw_range_work.snapshot_rebuilt);
+        assert_eq!(reused.draw_range_work.snapshot_source_visits, 0);
         paired(&gpu, &mut former, &mut reused, &small, None);
+        assert!(!reused.draw_range_work.snapshot_rebuilt);
         assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
 
         // An actual submesh picture temporarily hides all other meshes, then restores
@@ -5126,8 +5285,13 @@ mod tests {
         assert!(new_picture.chunks_exact(4).any(|p| p[3] != 0));
         assert_eq!(former.draw_range_work.runs, 1);
         assert_eq!(reused.draw_range_work.runs, 1);
+        assert!(reused.draw_range_work.snapshot_rebuilt);
         assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
         assert!(paired(&gpu, &mut former, &mut reused, &large, None) == partial);
+        assert!(reused.draw_range_work.snapshot_rebuilt, "temporary isolated row must not own restored viewport");
+        assert!(paired(&gpu, &mut former, &mut reused, &large, None) == partial);
+        assert!(!reused.draw_range_work.snapshot_rebuilt);
+        assert_eq!(reused.draw_range_work.snapshot_source_visits, 0);
         assert_eq!((reused.draw_range_work.spans_before, reused.draw_range_work.runs_before), partial_capacity);
         assert_eq!((reused.draw_range_work.spans_after, reused.draw_range_work.runs_after), partial_capacity);
         assert_eq!(gpu.errors(), 0);
