@@ -145,8 +145,7 @@ class MainActivity : ComponentActivity() {
 
     /** Opens the artwork the phone interface switched here with, once. */
     private fun openHandedOver(intent: android.content.Intent?) {
-        val dir = intent?.getStringExtra(InterfaceSwitch.OPEN_ARTWORK) ?: return
-        intent.removeExtra(InterfaceSwitch.OPEN_ARTWORK)
+        val dir = InterfaceSwitch.takeArtwork(intent, hex.vncvltvred.menrva.core.InterfaceChoice.FULL) ?: return
         vm.openFolder(java.io.File(dir))
     }
 

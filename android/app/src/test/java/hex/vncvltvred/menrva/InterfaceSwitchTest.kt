@@ -73,11 +73,71 @@ class InterfaceSwitchTest {
     fun a_switch_brings_the_other_interface_forward_with_the_artwork_open() {
         val i = InterfaceSwitch.intentFor(context, InterfaceChoice.PHONE, null, "/data/artworks/a1")
         assertEquals(PocketActivity::class.java.name, i.component?.className)
-        assertEquals("/data/artworks/a1", i.getStringExtra(InterfaceSwitch.OPEN_ARTWORK))
+        assertNull(i.getStringExtra(InterfaceSwitch.OPEN_ARTWORK))
+        assertTrue(i.getStringExtra(InterfaceSwitch.ARTWORK_TICKET)?.isNotBlank() == true)
+        val replay = Intent(i)
+        val wrongTarget = Intent(i)
+        assertNull(InterfaceSwitch.takeArtwork(wrongTarget, InterfaceChoice.FULL))
+        assertEquals("/data/artworks/a1", InterfaceSwitch.takeArtwork(i, InterfaceChoice.PHONE))
+        assertNull(InterfaceSwitch.takeArtwork(replay, InterfaceChoice.PHONE))
         assertTrue(i.flags and Intent.FLAG_ACTIVITY_CLEAR_TOP != 0)
         assertTrue(i.flags and Intent.FLAG_ACTIVITY_SINGLE_TOP != 0)
         assertNull(i.action)
         assertNull(i.data)
+    }
+
+    @Test
+    fun exportedLauncherCannotIntroduceOrForwardAnArtworkHandoff() {
+        val actual = InterfaceSwitch.intentFor(context, InterfaceChoice.PHONE, null, "/data/artworks/real")
+        val forged = Intent(Intent.ACTION_SEND)
+            .putExtra(Intent.EXTRA_STREAM, Uri.parse("content://files/picture.png"))
+            .putExtra(InterfaceSwitch.OPEN_ARTWORK, "/outside/artwork")
+            .putExtra(InterfaceSwitch.ARTWORK_TICKET, actual.getStringExtra(InterfaceSwitch.ARTWORK_TICKET))
+            .setType("image/png")
+        // Even a valid ticket attached to an unrelated forwarded external
+        // file does not authorize the destination's handoff.
+        val forwarded = InterfaceSwitch.intentFor(context, InterfaceChoice.PHONE, forged, null)
+        assertNull(forwarded.getStringExtra(InterfaceSwitch.OPEN_ARTWORK))
+        assertNull(forwarded.getStringExtra(InterfaceSwitch.ARTWORK_TICKET))
+        assertNull(InterfaceSwitch.takeArtwork(forwarded, InterfaceChoice.PHONE))
+        assertNull(InterfaceSwitch.takeArtwork(Intent(forged), InterfaceChoice.PHONE))
+        assertEquals(Intent.ACTION_SEND, forwarded.action)
+        assertEquals(Uri.parse("content://files/picture.png"),
+            androidx.core.content.IntentCompat.getParcelableExtra(forwarded, Intent.EXTRA_STREAM, Uri::class.java))
+        // The authentic explicit switch still owns its one admission.
+        assertEquals("/data/artworks/real", InterfaceSwitch.takeArtwork(actual, InterfaceChoice.PHONE))
+        val externalPath = Intent(Intent.ACTION_VIEW).setData(Uri.parse("content://files/book"))
+            .putExtra(InterfaceSwitch.OPEN_ARTWORK, "/outside/artwork")
+            .putExtra(InterfaceSwitch.ARTWORK_TICKET, "not-an-issued-ticket")
+        assertNull(InterfaceSwitch.takeArtwork(externalPath, InterfaceChoice.FULL))
+        assertNull(externalPath.getStringExtra(InterfaceSwitch.OPEN_ARTWORK))
+        assertNull(externalPath.getStringExtra(InterfaceSwitch.ARTWORK_TICKET))
+        assertEquals(Uri.parse("content://files/book"), externalPath.data)
+    }
+
+    @Test
+    fun newSwitchCancellationExpiryAndProcessRecreationRetireOldHandoffs() {
+        var now = 10L
+        var sequence = 0
+        val owner = InterfaceArtworkHandoff({ now }, { "ticket-${++sequence}" })
+        val first = owner.issue(InterfaceChoice.PHONE, "/gallery/a")
+        val latest = owner.issue(InterfaceChoice.FULL, "/gallery/b")
+        assertNull(owner.take(first, InterfaceChoice.PHONE))
+        assertNull(owner.take(latest, InterfaceChoice.PHONE))
+        assertEquals("/gallery/b", owner.take(latest, InterfaceChoice.FULL))
+        assertNull(owner.take(latest, InterfaceChoice.FULL))
+
+        val cancelled = owner.issue(InterfaceChoice.PHONE, "/gallery/c")
+        owner.revoke(cancelled)
+        assertNull(owner.take(cancelled, InterfaceChoice.PHONE))
+        val expires = owner.issue(InterfaceChoice.PHONE, "/gallery/d")
+        now += 120_001L
+        assertNull(owner.take(expires, InterfaceChoice.PHONE))
+        val beforeRestart = owner.issue(InterfaceChoice.PHONE, "/gallery/e")
+        val restarted = InterfaceArtworkHandoff({ now }, { "new-process-ticket" })
+        assertNull(restarted.take(beforeRestart, InterfaceChoice.PHONE))
+        owner.issue(InterfaceChoice.FULL, null)
+        assertNull(owner.take(beforeRestart, InterfaceChoice.PHONE))
     }
 
     @Test
@@ -108,6 +168,19 @@ class InterfaceSwitchTest {
         val j = InterfaceSwitch.intentFor(context, InterfaceChoice.PHONE, shared, null)
         assertEquals(Intent.ACTION_SEND, j.action)
         assertEquals(file, androidx.core.content.IntentCompat.getParcelableExtra(j, Intent.EXTRA_STREAM, Uri::class.java))
+    }
+
+    @Test
+    fun bothActualActivitiesConsumeOnlyTheirEditionTicketAndHandoffLookupIsDirect() {
+        val base = "src/main/java/hex/vncvltvred/menrva"
+        val full = java.io.File("$base/MainActivity.kt").readText()
+        val mini = java.io.File("$base/PocketActivity.kt").readText()
+        val gallery = java.io.File("$base/gallery/ArtworkStore.kt").readText()
+        assertTrue(full.contains("InterfaceSwitch.takeArtwork(intent, hex.vncvltvred.menrva.core.InterfaceChoice.FULL)"))
+        assertTrue(mini.contains("InterfaceSwitch.takeArtwork(intent, hex.vncvltvred.menrva.core.InterfaceChoice.PHONE)"))
+        assertFalse(full.contains("getStringExtra(InterfaceSwitch.OPEN_ARTWORK)"))
+        assertFalse(mini.contains("getStringExtra(InterfaceSwitch.OPEN_ARTWORK)"))
+        assertTrue(gallery.contains("fun artworkAt(dir: File): Artwork? = core.mobileArtworkAt(dir.path)?.let(::artwork)"))
     }
 
     @Test

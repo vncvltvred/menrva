@@ -3009,8 +3009,10 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Opens the artwork saved in [dir] (one the other interface had open as it switched here); nothing if none is there or one is open. */
     fun openFolder(dir: String) {
-        if (!File(dir, "artwork.json").isFile) return
-        start(failed = { tell(tr("This artwork can't be opened.")) }) { CanvasSession.open(dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to dir }
+        start(failed = { tell(tr("This artwork can't be opened.")) }) {
+            val artwork = store.mobileArtworkAt(dir) ?: error(tr("This artwork can't be opened."))
+            CanvasSession.open(artwork.dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to artwork.dir
+        }
     }
 
     /** The open artwork is being saved to leave it: Back waits. */

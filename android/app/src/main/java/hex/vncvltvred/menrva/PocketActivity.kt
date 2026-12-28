@@ -126,8 +126,7 @@ class PocketActivity : ComponentActivity() {
      */
     private fun takeIn(intent: Intent?) {
         intent ?: return
-        intent.getStringExtra(InterfaceSwitch.OPEN_ARTWORK)?.let { dir ->
-            intent.removeExtra(InterfaceSwitch.OPEN_ARTWORK)
+        InterfaceSwitch.takeArtwork(intent, hex.vncvltvred.menrva.core.InterfaceChoice.PHONE)?.let { dir ->
             vm.openFolder(dir)
             return
         }

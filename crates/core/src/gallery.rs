@@ -5906,6 +5906,13 @@ impl ArtworkStore {
         GalleryListStatus { entries, complete, empty_stack, missing_stack }
     }
 
+    /// Resolve just this exact published local Gallery member for a mobile
+    /// interface handoff. Never scan/prune the root or follow a supplied
+    /// foreign, nested, hidden previous-version, or symlink pathname.
+    pub fn mobile_artwork_at(&self, dir: String) -> Option<GalleryArtwork> {
+        self.capture_published_artwork_receipt(&dir)?.artwork(self)
+    }
+
     /// The published artwork changed last, in the gallery or a stack. Always observational,
     /// even on an opened Gallery store (the widget and the action that opens its artwork).
     pub fn most_recent(&self) -> Option<GalleryArtwork> {
@@ -8455,6 +8462,50 @@ mod tests {
     }
 
     use std::collections::HashMap;
+
+    #[test]
+    fn mobile_artwork_handoff_lookup_is_exact_local_and_observational() {
+        let root = std::env::temp_dir().join(format!("menrva-mobile-handoff-{}", fresh_name()));
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let a = artwork(&store, "A", None); // i18n: literal — native fixture
+        let b = artwork(&store, "B", None); // i18n: literal — native fixture
+        let stack = store.stack(vec![b]);
+        let child = store.list(Some(stack.clone())).into_iter().next().unwrap().dir().to_owned();
+        store.list(None);
+        let empty = root.join(fresh_name());
+        fs::create_dir(&empty).unwrap();
+        assert!(write_stack_name(&empty, "Retained empty")); // i18n: literal — native fixture
+        let order = fs::read(root.join(ORDER_FILE)).unwrap();
+        let child_order = fs::read(Path::new(&stack).join(ORDER_FILE)).unwrap();
+        let outside = root.with_extension("foreign");
+        fs::create_dir(&outside).unwrap();
+        let bytes = fs::read(Path::new(&a).join(ARTWORK_FILE)).unwrap();
+        fs::write(outside.join(ARTWORK_FILE), &bytes).unwrap();
+        let previous = Path::new(&a).join(crate::previous::FOLDER);
+        fs::create_dir(&previous).unwrap();
+        fs::write(previous.join(ARTWORK_FILE), &bytes).unwrap();
+
+        assert_eq!(store.mobile_artwork_at(a.clone()).unwrap().dir, a);
+        assert_eq!(store.mobile_artwork_at(child.clone()).unwrap().dir, child);
+        assert!(store.mobile_artwork_at(stack).is_none());
+        assert!(store.mobile_artwork_at(outside.to_string_lossy().into_owned()).is_none());
+        assert!(store.mobile_artwork_at(previous.to_string_lossy().into_owned()).is_none());
+        assert!(store.mobile_artwork_at(root.join("missing").to_string_lossy().into_owned()).is_none());
+        #[cfg(unix)]
+        {
+            let alias = root.join(fresh_name());
+            std::os::unix::fs::symlink(&outside, &alias).unwrap();
+            assert!(store.mobile_artwork_at(alias.to_string_lossy().into_owned()).is_none());
+        }
+        assert!(empty.join(STACK_FILE).is_file(), "single exact lookup cannot prune another empty stack");
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
+        assert_eq!(fs::read(Path::new(&child).parent().unwrap().join(ORDER_FILE)).unwrap(), child_order);
+        assert_eq!(fs::read(outside.join(ARTWORK_FILE)).unwrap(), bytes);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), bytes);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
 
     #[test]
     fn published_artwork_title_observes_current_exact_row_without_reordering() {
