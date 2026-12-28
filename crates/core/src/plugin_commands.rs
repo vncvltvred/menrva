@@ -340,9 +340,10 @@ impl Drop for PluginStep<'_> {
 pub(crate) struct OwnedPluginStep(Arc<CanvasSession>);
 
 impl OwnedPluginStep {
-    /// Begun once no stroke is being drawn (waiting at most `most`), so it never ends a stroke
-    /// before the pen lifts: none if `stop` said to stop waiting before that; and how long it waited.
-    /// From the plugin's own thread, never the interface's.
+    /// Begun once the pen lifts, waiting at most `most`, with the ordinary
+    /// timeout behavior retained. An unresolved Wet Material gesture is
+    /// never finalized here: return none on its timeout or stop. And how
+    /// long it waited. From the plugin's own thread, never the interface's.
     pub(crate) fn begin_after_pen(
         session: Arc<CanvasSession>,
         most: std::time::Duration,
@@ -350,7 +351,7 @@ impl OwnedPluginStep {
     ) -> (Option<OwnedPluginStep>, std::time::Duration) {
         // (looked at and marked under one hold of the canvas: no stroke begins in between)
         let (mut st, waited) = session.lock_after_pen(most, &stop);
-        if st.stroke.is_some() && stop() {
+        if session.wet_pen_unsettled_for_plugin(&st) || (st.stroke.is_some() && stop()) {
             return (None, waited);
         }
         session.mark_plugin_step(&mut st);
@@ -385,6 +386,16 @@ impl Drop for OwnedPluginStep {
 }
 
 impl CanvasSession {
+    /// A Wet Material stroke may own finite input without an ordinary
+    /// StrokeBuilder, including a refused Begin whose physical pen is
+    /// still down and a held gesture replaying after plugin release.
+    /// Check under the same actual session lock as the admission decision.
+    fn wet_pen_unsettled_for_plugin(&self, st: &crate::State) -> bool {
+        st.wet_pending.is_some()
+            || (st.wet_settings.is_some() && self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire))
+            || st.held_wet_material_input()
+    }
+
     /// The canvas held once no stroke is being drawn and none waits (waiting at most `most`, or
     /// until `stop` says to stop waiting: one may be open still then); and how long it waited. From a
     /// plugin's own thread, never the interface's.
@@ -396,12 +407,34 @@ impl CanvasSession {
         let started = std::time::Instant::now();
         loop {
             let st = self.shared.lock();
-            if (st.stroke.is_none() && st.held_pen.is_empty()) || stop() || started.elapsed() >= most {
+            // Shared::lock orders a queued real lift before this test.
+            if (st.stroke.is_none() && st.held_pen.is_empty() && !self.wet_pen_unsettled_for_plugin(&st))
+                || stop()
+                || started.elapsed() >= most
+            {
                 return (st, started.elapsed());
             }
             drop(st);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    /// A version 2 plugin's read outside its own step. Reading pixels can
+    /// finish an ordinary stroke, so use the same wait/admission as the
+    /// write path and refuse while protected material input still owns
+    /// the pen instead of cancelling it. Time waiting, not copying pixels.
+    pub(crate) fn read_plugin_layer_after_pen(
+        &self,
+        layer: LayerId,
+        rect: IRect,
+        most: std::time::Duration,
+        stop: impl Fn() -> bool,
+    ) -> (Option<Vec<u8>>, std::time::Duration) {
+        let (mut st, waited) = self.lock_after_pen(most, stop);
+        if st.stroke.is_some() || self.wet_pen_unsettled_for_plugin(&st) {
+            return (None, waited);
+        }
+        (st.layer_part_shown(layer, rect), waited)
     }
 
     /// Marks the history before a plugin's action or panel touch: until what this gives goes,

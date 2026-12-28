@@ -23,6 +23,8 @@ mod bound;
 #[cfg(test)]
 mod crowding_tests;
 #[cfg(test)]
+mod plugin_wait_tests;
+#[cfg(test)]
 mod pressure_squeeze_tests;
 #[cfg(test)]
 mod relief_contact_tests;

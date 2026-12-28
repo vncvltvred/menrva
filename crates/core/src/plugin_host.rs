@@ -717,8 +717,8 @@ impl HostState {
     }
 
     /// The artwork open, its changes from now on one step with the rest of this message's: for a
-    /// call about to change it. A stroke being drawn ends as the pen lifts, never cut short by a
-    /// plugin: its first change waits for the pen (and that wait isn't counted against its time).
+    /// call about to change it. Its first change waits for the pen (and that wait isn't counted
+    /// against its time); unresolved Wet Material input refuses admission at max wait or stop.
     pub(crate) fn changing(&mut self) -> Option<Arc<CanvasSession>> {
         self.step_aside();
         if let Some(step) = self.step.get_mut() {
@@ -729,7 +729,7 @@ impl HostState {
         let (step, waited) =
             OwnedPluginStep::begin_after_pen(Arc::clone(&session), MOST_PEN_WAIT, || shared.stopping());
         self.waited += waited;
-        // (none: the plugin was turned off while the pen was still down)
+        // (none: the plugin stopped, or its wait ran out while protected material input was still unresolved)
         let begun = step.is_some();
         *self.step.get_mut() = step;
         begun.then_some(session)
@@ -790,12 +790,9 @@ impl HostState {
             return session.shared.lock().layer_part_shown(layer, rect);
         }
         let shared = Arc::clone(&self.shared);
-        let (mut st, waited) = session.lock_after_pen(MOST_PEN_WAIT, || shared.stopping());
+        let (part, waited) = session.read_plugin_layer_after_pen(layer, rect, MOST_PEN_WAIT, || shared.stopping());
         self.waited += waited;
-        if st.stroke.is_some() {
-            return None;
-        }
-        st.layer_part_shown(layer, rect)
+        part
     }
 }
 

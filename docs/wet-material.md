@@ -62,7 +62,11 @@ pigment identities or fresh wet paint.
    preserved for normal replay. If an actual structural edit removes its
    material owner, the stale waiting gesture is refused instead of becoming
    ordinary RGB paint or painting a different layer. Once the input has
-   finished, Exit retains its normal behavior.
+   finished, Exit retains its normal behavior. A version 2 plugin's first
+   document edit, or a layer read outside its own active edit step, waits
+   for actual Wet Material pen input to settle. If the allowed wait expires
+   or the plugin stops while that input is still open, the request is
+   refused rather than cancelling or committing the artist's unlifted pen.
 6. To test setting, prepare an explicit model sample target in **Oil Curing**,
    return to **Wet Material**, and choose **Apply model setting target to
    current material layer**. That single edit transfers the newly due mobile
