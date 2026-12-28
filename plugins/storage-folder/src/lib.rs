@@ -575,7 +575,11 @@ impl StorageFolder {
                 (Some(old), true) => match import_fingerprinted(
                     entry,
                     &from,
-                    FolderImport::Replace { document: &old.document, expected_revision: &old.revision },
+                    FolderImport::Replace {
+                        document: &old.document,
+                        expected_revision: &old.revision,
+                        expected_stack: old.stack.as_deref(),
+                    },
                     None,
                 ) {
                     Err(e) if checked_refusal_can_keep_beside(&e) => beside(old),
@@ -632,12 +636,12 @@ fn export_fingerprinted(id: &str, to: &Place) -> procraft_plugin::Result<(procra
     Ok((exported, sha256))
 }
 
-/// Unlike the old SDK's general placement, destructive replacement always includes the revision
-/// actually used to decide that the local artwork was unchanged.
+/// Destructive replacement always includes the revision and actual parent used to decide that
+/// the local artwork was unchanged. A later move is a user action, not a new baseline.
 enum FolderImport<'a> {
     New,
     Beside(&'a str),
-    Replace { document: &'a str, expected_revision: &'a str },
+    Replace { document: &'a str, expected_revision: &'a str, expected_stack: Option<&'a str> },
 }
 
 fn import_request(from: &Place, placing: FolderImport<'_>, suffix: Option<&str>) -> (&'static str, Value) {
@@ -648,10 +652,12 @@ fn import_request(from: &Place, placing: FolderImport<'_>, suffix: Option<&str>)
             args["beside"] = json!(id);
             "gallery.import"
         }
-        FolderImport::Replace { document, expected_revision } => {
+        FolderImport::Replace { document, expected_revision, expected_stack } => {
             args["replace"] = json!(document);
             args["expected_revision"] = json!(expected_revision);
-            "gallery.import_checked"
+            // Explicit null binds the root; omission would allow an unchecked parent.
+            args["expected_stack"] = json!(expected_stack);
+            "gallery.import_checked_at"
         }
     };
     if let Some(suffix) = suffix {
@@ -785,17 +791,24 @@ mod checked_import_tests {
     use super::*;
 
     #[test]
-    fn checked_replacement_request_always_names_the_observed_revision() {
+    fn checked_replacement_request_always_names_the_observed_revision_and_parent() {
         let from = Place::Folder("picked".into(), "Source.doc".into());
-        let (method, args) =
-            import_request(&from, FolderImport::Replace { document: "a1", expected_revision: "opaque-old:7" }, None);
-        assert_eq!(method, "gallery.import_checked");
-        assert_eq!(
-            args,
-            json!({
-                "folder": "picked", "path": "Source.doc", "replace": "a1", "expected_revision": "opaque-old:7"
-            })
-        );
+        for stack in [None, Some("stack-a")] {
+            let (method, args) = import_request(
+                &from,
+                FolderImport::Replace { document: "a1", expected_revision: "opaque-old:7", expected_stack: stack },
+                None,
+            );
+            assert_eq!(method, "gallery.import_checked_at");
+            assert_eq!(
+                args,
+                json!({
+                    "folder": "picked", "path": "Source.doc", "replace": "a1",
+                    "expected_revision": "opaque-old:7", "expected_stack": stack
+                })
+            );
+            assert!(args.get("expected_stack").is_some());
+        }
         let (method, args) = import_request(&from, FolderImport::Beside("a1"), Some(COPY_NAMED));
         assert_eq!(method, "gallery.import");
         assert_eq!(

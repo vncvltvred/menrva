@@ -1274,6 +1274,71 @@ fn location_checked_app_document_import_keeps_published_copy_if_original_moves_l
     assert_eq!(std::fs::read(package).unwrap(), bytes);
 }
 
+/// The bundled V2 plugin actually observes the old root location, then another genuine Gallery
+/// move happens during the earlier rename proof or during the replacement's own provider read.
+#[test]
+fn v2_location_checked_replacement_preserves_moved_original_and_copies_beside_it() {
+    on_both(|edition| {
+        if edition != Edition::V2 {
+            return;
+        }
+        for earlier in [true, false] {
+            let app = App::new(&format!("checked-move-between-{earlier}"), &["keep_artworks", "bring_in"]);
+            // i18n: literal — synthetic artwork.
+            let original = app.artwork("Dragon", [2, 2, 2, 255]);
+            // i18n: literal — synthetic artwork.
+            let anchor = app.artwork("Anchor", [11, 12, 13, 255]);
+            let stack = PathBuf::from(app.store.stack(vec![anchor.to_string_lossy().into_owned()]));
+            let id = folder_name(&original);
+            let moved = stack.join(&id);
+            app.saved(&original);
+            let saved = std::fs::read(original.join("artwork.json")).unwrap();
+            let revision = revision_of(&original).unwrap();
+            if earlier {
+                // i18n: literal — synthetic artwork.
+                let probe = app.artwork("Bird", [31, 32, 33, 255]);
+                app.saved(&probe);
+                std::fs::rename(app.folder.join("Bird.procraft"), app.folder.join("Kite.procraft")).unwrap();
+            }
+            // i18n: literal — synthetic artwork.
+            let bytes = package_bytes("Dragon", [40, 50, 60, 255]);
+            app.written_elsewhere("Dragon.procraft", &bytes);
+            let (store, source, dest) = (Arc::clone(&app.store), original.clone(), stack.clone());
+            let fired = Arc::new(AtomicBool::new(false));
+            let did_move = Arc::clone(&fired);
+            let before_reads = app.access.reads.load(Ordering::Relaxed);
+            *app.access.while_reading.lock().unwrap() = Some(Box::new(move || {
+                if !did_move.swap(true, Ordering::Relaxed) {
+                    store.move_entry(
+                        source.to_string_lossy().into_owned(),
+                        0,
+                        Some(dest.to_string_lossy().into_owned()),
+                    );
+                }
+            }));
+            let brought = app.plugins.gallery_opened(Arc::clone(&app.store));
+            *app.access.while_reading.lock().unwrap() = None;
+            assert!(fired.load(Ordering::Relaxed));
+            // Early proof + copy, or checked provider read + copy. No second replacement.
+            assert_eq!(app.access.reads.load(Ordering::Relaxed) - before_reads, 2);
+            assert_eq!((brought.added, brought.updated, brought.copies), (0, 0, 1));
+            assert!(!original.exists());
+            assert_eq!(std::fs::read(moved.join("artwork.json")).unwrap(), saved);
+            assert_eq!(revision_of(&moved).as_ref(), Some(&revision));
+            assert_eq!(artwork_colour(&moved), [2, 2, 2, 255]);
+            let gallery = app.gallery();
+            assert_eq!(gallery.len(), if earlier { 4 } else { 3 });
+            // i18n: literal — synthetic artwork name and the existing copy suffix.
+            let copy = gallery.iter().find(|(name, _)| name == "Dragon (from folder)").unwrap();
+            assert_eq!(copy.1.parent(), Some(stack.as_path()));
+            assert_eq!(artwork_colour(&copy.1), [40, 50, 60, 255]);
+            assert_eq!(std::fs::read(app.folder.join("Dragon.procraft")).unwrap(), bytes);
+            assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+            assert_eq!(app.gallery().len(), if earlier { 4 } else { 3 });
+        }
+    });
+}
+
 /// An artwork opened while its newer package is read out of the folder (the gallery was looked at
 /// before that) is never brought in over: its folder stays, and what came is kept beside it.
 #[test]
