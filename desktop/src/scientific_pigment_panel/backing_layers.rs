@@ -33,6 +33,8 @@ pub(super) enum GroundRef<'a> {
 #[cfg(test)]
 thread_local! {
     static FROZEN_IMPORTED_SUPPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Report summary captures, logical bands visited by the three core reductions.
+    static FROZEN_SUMMARY_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
 impl<'a> GroundRef<'a> {
@@ -66,6 +68,31 @@ impl<'a> GroundRef<'a> {
     }
 }
 
+/// These are numeric properties of one complete frozen Study, not the
+/// current draft or selected display band. Use the existing exact core
+/// reductions once at successful report admission.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReportSummary {
+    max_support: f64,
+    max_limit: Option<f64>,
+    missing_limits: usize,
+}
+impl ReportSummary {
+    fn capture(study: &Study) -> Self {
+        // Same three independent reductions, including None for no
+        // defined infinite-limit bands; never substitute zero.
+        let max_limit = study.max_limit_difference();
+        let max_support = study.max_support_difference();
+        let missing_limits = study.missing_limit_bands();
+        #[cfg(test)]
+        FROZEN_SUMMARY_WORK.with(|work| {
+            let [captures, bands] = work.get();
+            work.set([captures + 1, bands + 3 * study.bands.len()]);
+        });
+        Self { max_support, max_limit, missing_limits }
+    }
+}
+
 struct Report {
     top_index: usize,
     lower_index: usize,
@@ -73,6 +100,7 @@ struct Report {
     lower: Slot,
     ground: Ground,
     result: Study,
+    summary: ReportSummary,
     // Exact receipt excerpts cached once from the evaluated source
     // snapshots. Rendering a frozen report never hashes CSVs each frame
     // or takes the visible support/condition from the current draft.
@@ -245,6 +273,7 @@ impl LayerPanel {
             let ground = ground.ok_or_else(|| tr("No admitted opaque support").to_owned())?;
             let result = layers::compare(top.pigment(), self.top_d, lower.pigment(), self.lower_d, &ground.values())
                 .map_err(|e| e.to_string())?;
+            let summary = ReportSummary::capture(&result);
             let top_source = Report::source(top);
             let lower_source = if self.top == self.lower { top_source.clone() } else { Report::source(lower) };
             Ok(Report {
@@ -254,6 +283,7 @@ impl LayerPanel {
                 lower: lower.clone(),
                 ground: ground.freeze(),
                 result,
+                summary,
                 evaluated_sources: [top_source, lower_source],
                 evaluated_support: ground.label(),
             })
@@ -286,6 +316,17 @@ impl LayerPanel {
         current: bool,
         slots: &[Option<Slot>; SLOTS],
         ground: Option<GroundRef<'_>>,
+    ) {
+        self.show_with_summary(ui, current, slots, ground, |report| report.summary);
+    }
+
+    fn show_with_summary(
+        &mut self,
+        ui: &mut Ui,
+        current: bool,
+        slots: &[Option<Slot>; SLOTS],
+        ground: Option<GroundRef<'_>>,
+        summary: impl FnOnce(&Report) -> ReportSummary,
     ) {
         #[cfg(test)]
         {
@@ -369,16 +410,17 @@ impl LayerPanel {
             ui.small(tr("Result matches current admitted source/support identities; still a detached study."));
         }
         r.show_evaluated_sources(ui);
+        let summary = summary(r);
         let limit_difference =
-            r.result.max_limit_difference().map(|x| format!("{x:.6e}")).unwrap_or_else(|| tr("Undefined").to_owned());
+            summary.max_limit.map(|x| format!("{x:.6e}")).unwrap_or_else(|| tr("Undefined").to_owned());
         ui.small(format!(
             "{} {:.6e}; {} {}; {} {}/{}",
             tr("Max |white − selected support|"),
-            r.result.max_support_difference(),
+            summary.max_support,
             tr("Max |finite − infinite lower| on defined bands"),
             limit_difference,
             tr("Undefined infinite bands"),
-            r.result.missing_limit_bands(),
+            summary.missing_limits,
             mix::N
         ));
         self::plot(ui, &r.result);
@@ -550,6 +592,216 @@ mod tests {
         frame(ctx, p, slots, g, vec![]);
         out
     }
+    #[test]
+    fn native_finite_backing_frozen_summary_is_computed_once_and_matches_former_visible_reductions() {
+        // Literal former per-visible-report reductions, on actual
+        // independently admitted coefficient CSVs (synthetic fixtures).
+        let protocol =
+            Protocol::new(Units::VirtualInverseLength, Origin::Model, "Fixture virtual medium", "Fixture model")
+                .unwrap();
+        let slot = |name: &str, only: Option<usize>, empty: bool| {
+            let mut csv = format!("{}\n", Units::VirtualInverseLength.csv_header());
+            for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+                let values = if empty || only.is_some_and(|only| i != only) { "0,0" } else { "0.2,0.9" };
+                let _ = writeln!(csv, "{nm},{values}");
+            }
+            Slot::csv(name, protocol.clone(), csv.as_bytes()).unwrap()
+        };
+        let top = slot("Original upper", None, false);
+        let full = slot("All bands defined", None, false);
+        let mixed = slot("One band defined", Some(2), false);
+        let empty = slot("No bands defined", None, true);
+        let prepare = |lower: &Slot| [Some(top.clone()), Some(lower.clone()), None, None];
+        let full_slots = prepare(&full);
+        let mixed_slots = prepare(&mixed);
+        let empty_slots = prepare(&empty);
+        let g = Ground::Ideal(0.22);
+        let different = Ground::Ideal(0.79);
+        let (former_ctx, current_ctx) = (Context::default(), Context::default());
+        crate::look::install_fonts_now(&former_ctx);
+        crate::look::install_fonts_now(&current_ctx);
+        let (mut former, mut current) = (LayerPanel::default(), LayerPanel::default());
+
+        let literal = |study: &Study| ReportSummary {
+            max_limit: study.max_limit_difference(),
+            max_support: study.max_support_difference(),
+            missing_limits: study.missing_limit_bands(),
+        };
+        let assert_exact = |report: &Report| {
+            let old = literal(&report.result);
+            assert_eq!(report.summary.max_limit.map(f64::to_bits), old.max_limit.map(f64::to_bits));
+            assert_eq!(report.summary.max_support.to_bits(), old.max_support.to_bits());
+            assert_eq!(report.summary.missing_limits, old.missing_limits);
+        };
+        let former_work = std::cell::Cell::new([0, 0]);
+        let draw = |ctx: &Context,
+                    panel: &mut LayerPanel,
+                    slots: &[Option<Slot>; SLOTS],
+                    ground: Option<GroundRef<'_>>,
+                    old: bool,
+                    time,
+                    events| {
+            ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1250.5, 2100.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if old {
+                        panel.show_with_summary(ui, true, slots, ground, |report| {
+                            let [calls, visits] = former_work.get();
+                            former_work.set([calls + 1, visits + 3 * report.result.bands.len()]);
+                            literal(&report.result)
+                        });
+                    } else {
+                        panel.show(ui, true, slots, ground);
+                    }
+                },
+            )
+        };
+        let mut time = 0.;
+        let mut pair = |former: &mut LayerPanel,
+                        current: &mut LayerPanel,
+                        slots: &[Option<Slot>; SLOTS],
+                        ground: Option<GroundRef<'_>>,
+                        events: Vec<Event>| {
+            time += 1. / 60.;
+            former_work.set([0, 0]);
+            FROZEN_SUMMARY_WORK.with(|work| work.set([0, 0]));
+            let a = draw(&former_ctx, former, slots, ground, true, time, events.clone());
+            let b = draw(&current_ctx, current, slots, ground, false, time, events);
+            assert_eq!(a.shapes, b.shapes, "exact real native controls, summary text, chart, stale notices");
+            assert_eq!(former.evaluate_rect, current.evaluate_rect);
+            assert_eq!(former.copy_rect, current.copy_rect);
+            assert_eq!(former.swap_rect, current.swap_rect);
+            let old = former_work.get();
+            let cached = FROZEN_SUMMARY_WORK.with(std::cell::Cell::get);
+            if let Some(report) = &current.report {
+                assert_exact(report);
+                assert_eq!(former.report.as_ref().unwrap().result, report.result);
+                assert_eq!(former.report.as_ref().unwrap().summary, report.summary);
+                assert!(old[0] > 0);
+                assert_eq!(old[1], old[0] * 3 * mix::N);
+            } else {
+                assert_eq!(old, [0, 0]);
+                assert!(former.report.is_none());
+            }
+            (a, b, cached)
+        };
+        let pointer = |at: Pos2, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        for _ in 0..3 {
+            let (_, _, work) = pair(&mut former, &mut current, &full_slots, Some(g.borrowed()), vec![]);
+            assert_eq!(work, [0, 0]);
+        }
+        let evaluate = current.evaluate_rect.unwrap().center();
+        let (_, _, work) = pair(&mut former, &mut current, &full_slots, Some(g.borrowed()), pointer(evaluate, true));
+        assert_eq!(work, [0, 0]);
+        let (_, _, work) = pair(&mut former, &mut current, &full_slots, Some(g.borrowed()), pointer(evaluate, false));
+        assert_eq!(work, [2, 6 * mix::N], "one cached summary for each actual successful comparison");
+        let original = current.report.as_ref().unwrap().summary;
+        assert_eq!(original.missing_limits, 0);
+        assert!(original.max_limit.is_some());
+        let original_text = current.report.as_ref().unwrap().text();
+        for _ in 0..4 {
+            let (a, b, work) = pair(&mut former, &mut current, &full_slots, Some(g.borrowed()), vec![]);
+            assert_eq!(work, [0, 0], "unchanged report performs no summary reductions");
+            let a_jobs = former_ctx.tessellate(a.shapes, a.pixels_per_point);
+            let b_jobs = current_ctx.tessellate(b.shapes, b.pixels_per_point);
+            assert!(!a_jobs.is_empty());
+            assert_eq!(a_jobs.len(), b_jobs.len());
+            for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                assert_eq!(a.clip_rect, b.clip_rect);
+                let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) = (&a.primitive, &b.primitive)
+                else {
+                    panic!("finite backing chart and text meshes");
+                };
+                assert_eq!(a.texture_id, b.texture_id);
+                assert_eq!(a.indices, b.indices);
+                assert_eq!(a.vertices, b.vertices);
+            }
+        }
+        // New draft source/support must NOT replace the cached summary of
+        // the actual frozen prior report. A visible disabled evaluate cannot
+        // replace it; exact native Copy remains the original receipt.
+        let (_, _, work) = pair(&mut former, &mut current, &mixed_slots, Some(different.borrowed()), vec![]);
+        assert_eq!(work, [0, 0]);
+        assert_eq!(current.report.as_ref().unwrap().summary, original);
+        assert!(!current.report.as_ref().unwrap().current(true, &mixed_slots, Some(different.borrowed())));
+        let copy = current.copy_rect.unwrap().center();
+        pair(&mut former, &mut current, &mixed_slots, Some(different.borrowed()), pointer(copy, true));
+        let (a, b, work) =
+            pair(&mut former, &mut current, &mixed_slots, Some(different.borrowed()), pointer(copy, false));
+        assert_eq!(work, [0, 0]);
+        for output in [a, b] {
+            assert!(
+                output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, OutputCommand::CopyText(s) if s==&original_text))
+            );
+        }
+        pair(&mut former, &mut current, &mixed_slots, None, vec![]);
+        let disabled = current.evaluate_rect.unwrap().center();
+        pair(&mut former, &mut current, &mixed_slots, None, pointer(disabled, true));
+        let (_, _, work) = pair(&mut former, &mut current, &mixed_slots, None, pointer(disabled, false));
+        assert_eq!(work, [0, 0]);
+        assert_eq!(current.report.as_ref().unwrap().summary, original);
+
+        // Successful re-evaluation captures real mixed and all-undefined
+        // infinite-band reports. A defined zero and an absent limit never
+        // substitute for one another in the cached summary.
+        for (slots, missing) in [(&mixed_slots, mix::N - 1), (&empty_slots, mix::N)] {
+            pair(&mut former, &mut current, slots, Some(different.borrowed()), vec![]);
+            let at = current.evaluate_rect.unwrap().center();
+            pair(&mut former, &mut current, slots, Some(different.borrowed()), pointer(at, true));
+            let (_, _, work) = pair(&mut former, &mut current, slots, Some(different.borrowed()), pointer(at, false));
+            assert_eq!(work, [2, 6 * mix::N]);
+            let report = current.report.as_ref().unwrap();
+            assert_eq!(report.summary.missing_limits, missing);
+            assert_eq!(report.summary.max_limit.is_none(), missing == mix::N);
+            assert_exact(report);
+            assert!(report.current(true, slots, Some(different.borrowed())));
+            let (_, _, work) = pair(&mut former, &mut current, slots, Some(different.borrowed()), vec![]);
+            assert_eq!(work, [0, 0]);
+        }
+        let swap = current.swap_rect.unwrap().center();
+        pair(&mut former, &mut current, &empty_slots, Some(different.borrowed()), pointer(swap, true));
+        let (_, _, work) =
+            pair(&mut former, &mut current, &empty_slots, Some(different.borrowed()), pointer(swap, false));
+        assert_eq!(work, [0, 0]);
+        assert!(current.report.is_none() && former.report.is_none());
+
+        // Genuine defined zero: two zero-thickness films, on support
+        // exactly equal to the uniform lower's analytical infinite return.
+        // Both transparent traces return that same value, not None.
+        let rho = full.coefficients().infinite_reflectance()[0].unwrap();
+        let exact_ground = Ground::Ideal(rho);
+        for panel in [&mut former, &mut current] {
+            panel.top = 0;
+            panel.lower = 1;
+            panel.top_d = 0.;
+            panel.lower_d = 0.;
+        }
+        pair(&mut former, &mut current, &full_slots, Some(exact_ground.borrowed()), vec![]);
+        let at = current.evaluate_rect.unwrap().center();
+        pair(&mut former, &mut current, &full_slots, Some(exact_ground.borrowed()), pointer(at, true));
+        let (_, _, work) =
+            pair(&mut former, &mut current, &full_slots, Some(exact_ground.borrowed()), pointer(at, false));
+        assert_eq!(work, [2, 6 * mix::N]);
+        let report = current.report.as_ref().unwrap();
+        assert_eq!(report.summary.max_limit.map(f64::to_bits), Some(0_f64.to_bits()));
+        assert_eq!(report.summary.missing_limits, 0);
+        assert_exact(report);
+    }
+
     #[test]
     fn native_finite_backing_layer_controls_exact_slots_order_stale_and_copy() {
         let ctx = Context::default();
