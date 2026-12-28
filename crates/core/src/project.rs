@@ -5761,22 +5761,11 @@ pub(crate) fn unreadable_path(dir: &Path, id: LayerId) -> PathBuf {
     dir.join(format!("unreadable-{}.png", id.0))
 }
 
-/// Keeps layer `id`'s file in `dir`, which couldn't be read, aside ([`unreadable_path`]) before a
-/// save writes over it or tidies it away: copied, or moved there where it can't be copied (the
-/// storage full, or a file nothing reads at all). A save that stopped at the copy stopped at it
-/// every time, and nothing painted since the artwork was opened could be saved.
+/// Keeps this occurrence of a layer's unreadable file aside before a save
+/// replaces or tidies it away. An earlier recovery file may contain wholly
+/// different bytes: preserve it and reserve another name instead.
 fn keep_unreadable_aside(dir: &Path, id: LayerId) -> Result<(), MobileError> {
-    let (from, to) = (layer_path(dir, id), unreadable_path(dir, id));
-    if !from.exists() || to.exists() {
-        return Ok(());
-    }
-    fs::copy(&from, &to)
-        .map(drop)
-        .or_else(|_| {
-            // (what a copy cut short left there)
-            let _ = fs::remove_file(&to);
-            fs::rename(&from, &to)
-        })
+    crate::gallery::preserve_unreadable_member(&layer_path(dir, id), &unreadable_path(dir, id))
         .map_err(|e| file_error(crate::message!("keeping a layer's unreadable file"), e))
 }
 

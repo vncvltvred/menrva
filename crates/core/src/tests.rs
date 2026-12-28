@@ -6277,6 +6277,24 @@ fn a_layer_whose_file_cannot_be_read_is_never_saved_over_and_is_kept_aside_once_
     assert_eq!(std::fs::read(&aside).unwrap(), damaged);
     assert_ne!(std::fs::read(&file).unwrap(), damaged);
     assert_ne!(pixel(&shown(true), 50, 50), [255; 4], "the new picture opens");
+
+    // The repaired layer is damaged again. A distinct payload must not be
+    // discarded just because an earlier recovery file at that layer ID exists.
+    let second_damage = b"different independent damaged payload"; // i18n: literal — native fixture
+    let occupied = dir.join(format!("unreadable-{bottom}-2.png"));
+    let second_aside = dir.join(format!("unreadable-{bottom}-3.png"));
+    std::fs::write(&occupied, b"unrelated recovery name").unwrap(); // i18n: literal — native fixture
+    drop(opened);
+    std::fs::write(&file, second_damage).unwrap();
+    let opened = shown(false);
+    assert!(opened.delete_layer(bottom));
+    opened.save(path.clone()).unwrap();
+    assert!(!file.exists());
+    assert_eq!(std::fs::read(&aside).unwrap(), damaged);
+    assert_eq!(std::fs::read(&occupied).unwrap(), b"unrelated recovery name");
+    assert_eq!(std::fs::read(&second_aside).unwrap(), second_damage);
+    drop(opened);
+
     // deleted: kept aside before the save tidies its file away
     fresh();
     let opened = shown(false);
@@ -6310,6 +6328,9 @@ fn a_layer_file_that_cannot_be_copied_aside_is_moved_and_the_artwork_still_saves
     s.save(path.clone()).unwrap();
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();
+    std::fs::write(file.join("retained"), b"unreadable directory payload").unwrap(); // i18n: literal — native fixture
+    std::fs::write(&aside, b"previous unreadable recovery").unwrap(); // i18n: literal — native fixture
+    let moved = dir.join(format!("unreadable-{bottom}-2.png"));
     let shown = || {
         let opened = CanvasSession::open(path.clone()).unwrap();
         {
@@ -6330,7 +6351,9 @@ fn a_layer_file_that_cannot_be_copied_aside_is_moved_and_the_artwork_still_saves
     opened.stroke_end(vec![]);
     assert!(opened.delete_layer(bottom));
     opened.save(path.clone()).unwrap();
-    assert!(aside.is_dir() && !file.exists(), "moved aside, out of the layers' folder");
+    assert!(moved.is_dir() && !file.exists(), "moved aside, out of the layers' folder");
+    assert_eq!(std::fs::read(&aside).unwrap(), b"previous unreadable recovery");
+    assert_eq!(std::fs::read(moved.join("retained")).unwrap(), b"unreadable directory payload");
     drop(opened);
     assert_ne!(pixel(&shown(), 50, 50), [255; 4], "what was painted is in the save");
     let _ = std::fs::remove_dir_all(&dir);

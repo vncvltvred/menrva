@@ -3608,6 +3608,195 @@ fn remove_first_save_owned(
     result
 }
 
+/// Preserve an unreadable layer's actual bytes, independently of earlier
+/// recovery copies at the same layer ID. Reuse the native pinned directory,
+/// exclusive file reservation and exact cleanup primitives used by first-save
+/// recovery. Prefer a separate complete copy so a failed later save still
+/// has the original in place; a full disk or unreadable source may require
+/// an exclusive move instead (also preserves an actual damaged directory).
+pub(crate) fn preserve_unreadable_member(from: &Path, base: &Path) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Read as _, Seek as _};
+    let changed = || duplicate_error("unreadable layer recovery source changed"); // i18n: literal — internal recovery diagnostic
+    let original = match fs::symlink_metadata(from) {
+        Ok(meta) => DuplicateStamp::from(meta)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let source_parent = OrderDirectory::capture(from.parent().ok_or_else(changed)?)?;
+    let destination_parent = OrderDirectory::capture(base.parent().ok_or_else(changed)?)?;
+    let source_leaf = first_save_leaf(from)?;
+    let base_leaf = first_save_leaf(base)?;
+    let stem = base.file_stem().and_then(|s| s.to_str()).ok_or_else(changed)?;
+    let extension = base.extension().and_then(|s| s.to_str()).ok_or_else(changed)?;
+    if from == base {
+        return Err(changed());
+    }
+    #[cfg(windows)]
+    let identity = same_file::Handle::from_path(from)?;
+    let mut input = if original.directory { None } else { source_parent.regular(source_leaf).ok() };
+    let source = match &input {
+        Some(file) => {
+            if DuplicateStamp::from(file.metadata()?)? != original {
+                return Err(changed());
+            }
+            Some(crate::storage::OwnedPath::from_open_file(from, file)?)
+        }
+        None => None,
+    };
+    let verify_source = || -> std::io::Result<()> {
+        source_parent.verify()?;
+        destination_parent.verify()?;
+        if DuplicateStamp::read(from)? != original {
+            return Err(changed());
+        }
+        #[cfg(windows)]
+        if same_file::Handle::from_path(from)? != identity {
+            return Err(changed());
+        }
+        if let Some(source) = &source {
+            source.verify()?;
+        }
+        Ok(())
+    };
+    verify_source()?;
+
+    for n in 1..=9999 {
+        let leaf = if n == 1 { base_leaf.to_owned() } else { format!("{stem}-{n}.{extension}") };
+        let to = destination_parent.pin.path.join(&leaf);
+        match fs::symlink_metadata(&to) {
+            Ok(_) => continue, // no existing recovery file or other leaf belongs to this write
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        verify_source()?;
+        if let Some(input) = &mut input {
+            let writer = reserve_first_save_copy(&destination_parent, &leaf);
+            let copied = match writer {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => Err(e),
+                Ok(mut writer) => {
+                    let copied = (|| -> std::io::Result<()> {
+                        input.rewind()?;
+                        if std::io::copy(&mut (&mut *input).take(original.size.saturating_add(1)), &mut writer)?
+                            != original.size
+                        {
+                            return Err(changed());
+                        }
+                        writer.sync_new(&to)
+                    })();
+                    if copied.is_ok() {
+                        // Verify the actual complete destination, not merely a
+                        // filename or a successfully returned write. On any
+                        // uncertainty retain both and refuse the replacing save.
+                        let held = writer.owned_path(&to)?;
+                        held.verify()?;
+                        verify_source()?;
+                        let mut readback = destination_parent.regular(&leaf)?;
+                        if !same_first_save_bytes(input, &mut readback)? {
+                            return Err(changed());
+                        }
+                        held.verify()?;
+                        verify_source()?;
+                        return Ok(());
+                    }
+                    let held = writer.owned_path(&to)?;
+                    drop(writer);
+                    remove_first_save_owned(&destination_parent, &leaf, held)?;
+                    copied
+                }
+            };
+            if let Err(e) = copied {
+                log::warn!("unreadable layer could not be copied, retaining it by move: {e}");
+            }
+        }
+        // A copy could not be made. Move rather than silently forgetting the
+        // exact source, but never replace an existing destination. If there
+        // is no exclusive primitive, retain the original and fail the save.
+        verify_source()?;
+        match exclusive_gallery_rename(
+            &source_parent,
+            std::ffi::OsStr::new(source_leaf),
+            &destination_parent,
+            std::ffi::OsStr::new(&leaf),
+        ) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+            Ok(()) => {}
+        }
+        source_parent.verify()?;
+        destination_parent.verify()?;
+        let moved = DuplicateStamp::read(&to)?;
+        if moved.directory != original.directory || moved.size != original.size || moved.modified != original.modified {
+            return Err(changed());
+        }
+        #[cfg(unix)]
+        if (moved.key.0, moved.key.1) != (original.key.0, original.key.1) {
+            return Err(changed());
+        }
+        #[cfg(windows)]
+        if same_file::Handle::from_path(&to)? != identity {
+            return Err(changed());
+        }
+        if let Some(input) = &input {
+            crate::storage::OwnedPath::from_open_file(&to, input)?.verify()?;
+        }
+        if !duplicate_missing(from) {
+            return Err(changed());
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::new(ErrorKind::AlreadyExists, "unreadable layer recovery namespace exhausted")) // i18n: literal — internal recovery diagnostic
+}
+
+#[cfg(test)]
+mod unreadable_layer_custody_tests {
+    use super::*;
+    use crate::storage::{FullDisk, simulated};
+
+    #[test]
+    fn unreadable_member_exact_copy_and_full_disk_move_keep_distinct_recoveries() {
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        simulated::fresh();
+        let root = std::env::temp_dir().join(format!("menrva-unreadable-custody-{}", fresh_name()));
+        let layers = root.join("layers");
+        fs::create_dir_all(&layers).unwrap();
+        let source = layers.join("1.png");
+        let base = root.join("unreadable-1.png");
+        let occupied = root.join("unreadable-1-2.png");
+        let second = root.join("unreadable-1-3.png");
+        let third = root.join("unreadable-1-4.png");
+        preserve_unreadable_member(&source, &base).unwrap();
+        assert!(!base.exists());
+
+        fs::write(&source, b"first damaged image").unwrap(); // i18n: literal — native fixture
+        preserve_unreadable_member(&source, &base).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"first damaged image");
+        assert_eq!(fs::read(&base).unwrap(), b"first damaged image");
+
+        fs::write(&occupied, b"foreign recovery name").unwrap(); // i18n: literal — native fixture
+        fs::write(&source, b"second damaged image").unwrap(); // i18n: literal — native fixture
+        preserve_unreadable_member(&source, &base).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"second damaged image");
+        assert_eq!(fs::read(&second).unwrap(), b"second damaged image");
+
+        // No room for a third complete copy: the instrumented partial
+        // reservation is cleaned exactly, then the original file moves
+        // to a new absent recovery name without replacing the earlier ones.
+        fs::write(&source, b"third damaged image").unwrap(); // i18n: literal — native fixture
+        let full = FullDisk::at(&root, 3);
+        full.say(true);
+        preserve_unreadable_member(&source, &base).unwrap();
+        assert!(full.refused() > 0 && !source.exists());
+        assert_eq!(fs::read(&third).unwrap(), b"third damaged image");
+        assert_eq!(fs::read(&base).unwrap(), b"first damaged image");
+        assert_eq!(fs::read(&occupied).unwrap(), b"foreign recovery name");
+        assert_eq!(fs::read(&second).unwrap(), b"second damaged image");
+        drop(full);
+        simulated::fresh();
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 impl FirstSaveMemberFile {
     fn open(source: &Path, target: &Path) -> std::io::Result<Self> {
         let at = source.parent().ok_or_else(|| duplicate_error("first-save member has no directory"))?; // i18n: literal — internal recovery diagnostic
