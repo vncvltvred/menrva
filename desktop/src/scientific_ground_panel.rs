@@ -1,7 +1,9 @@
 //! Actual bounded RGBA backing proof, read-only and separate from hypothetical
 //! optical exercises. Explicit mathematical source-over, never a document
 //! background/paint edit or prediction of paper, pigment, or illumination.
-use egui::{Color32, ColorImage, Sense, TextureHandle, TextureOptions, Ui, vec2};
+use egui::{
+    Color32, ColorImage, Mesh, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, emath::TSTransform, pos2, vec2,
+};
 use menrva_core::{
     ScientificSnapshot, ScientificStamp,
     scientific_analysis::{
@@ -80,19 +82,309 @@ fn textures(ctx: &egui::Context, p: &Proof) -> [TextureHandle; 5] {
     let y = tex("Backing sensitivity down edge", p.down.iter().copied().map(ink).collect());
     [a, b, alpha, x, y]
 }
-fn image(ui: &mut Ui, t: &TextureHandle, max: f32, label: &str) {
-    ui.vertical(|ui| {
-        ui.label(label);
-        let d = t.size_vec2();
-        let scale = (max / d.x.max(d.y)).min(1.0).max(0.001);
-        let (rect, _) = ui.allocate_exact_size(d * scale, Sense::hover());
-        ui.painter().image(
-            t.id(),
-            rect,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-            Color32::WHITE,
-        );
-    });
+/// One display-only extent for every derivative of the same actual
+/// source. Quantize the fitted aspect to device pixels, never resample
+/// the proof arrays or change the analytical source/edge counts.
+#[derive(Clone, Copy, Debug)]
+struct PreviewPlan {
+    source: [usize; 2],
+    extent: [i32; 2],
+    slot_width: f32,
+    image_height: f32,
+    label_height: f32,
+    gap: f32,
+    ppp: f32,
+    transform: TSTransform,
+    thin_rounded: bool,
+}
+impl PreviewPlan {
+    fn new(
+        source: [usize; 2],
+        width: f32,
+        view_height: f32,
+        label_height: f32,
+        gap: f32,
+        ppp: f32,
+        transform: TSTransform,
+    ) -> Option<Self> {
+        let density = ppp * transform.scaling;
+        if source.iter().any(|&n| n == 0 || n > menrva_core::scientific_analysis::MAX_ROI_SIDE as usize)
+            || !width.is_finite()
+            || width <= 0.
+            || !view_height.is_finite()
+            || !label_height.is_finite()
+            || label_height <= 0.
+            || !gap.is_finite()
+            || gap < 0.
+            || !ppp.is_finite()
+            || ppp <= 0.
+            || !transform.scaling.is_finite()
+            || transform.scaling <= 0.
+            || !transform.translation.is_finite()
+            || !density.is_finite()
+            || density <= 0.
+        {
+            return None;
+        }
+        // Equal letterbox columns, with genuine native layout gap and
+        // room for whole-pixel placement even at a fractional origin.
+        let slot_width = ((width - gap) / 2.).min(360.);
+        let room_w = (slot_width * density).floor() - 6.;
+        let room_h = ((view_height - label_height - 4.) * density).floor().min((slot_width * density).floor()) - 6.;
+        if !room_w.is_finite()
+            || !room_h.is_finite()
+            || room_w < 1.
+            || room_h < 1.
+            || room_w > 8_388_608.
+            || room_h > 8_388_608.
+        {
+            return None;
+        }
+        // Keep the existing no-enlargement-in-logical-points policy
+        // other than the unavoidable one-pixel floor for a slim source.
+        let scale =
+            f64::from(density).min(f64::from(room_w) / source[0] as f64).min(f64::from(room_h) / source[1] as f64);
+        let exact = source.map(|n| n as f64 * scale);
+        let extent = [
+            exact[0].round().clamp(1., f64::from(room_w)) as i32,
+            exact[1].round().clamp(1., f64::from(room_h)) as i32,
+        ];
+        Some(Self {
+            source,
+            extent,
+            slot_width,
+            image_height: (extent[1] as f32 + 6.) / density,
+            label_height,
+            gap,
+            ppp,
+            transform,
+            thin_rounded: exact.into_iter().any(|n| n < 1.),
+        })
+    }
+    fn for_ui(source: [usize; 2], ui: &Ui) -> Option<Self> {
+        let transform = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+        let width = ui.available_width().min(ui.clip_rect().width());
+        Self::new(
+            source,
+            width,
+            ui.clip_rect().height(),
+            ui.text_style_height(&egui::TextStyle::Body) + 2.,
+            ui.spacing().item_spacing.x.max(4.),
+            ui.ctx().pixels_per_point(),
+            transform,
+        )
+    }
+
+    fn placement(self, slot: Rect) -> Option<Placement> {
+        let transformed = self.transform.mul_rect(slot);
+        let px = Rect::from_min_max(transformed.min * self.ppp, transformed.max * self.ppp);
+        if !px.is_finite() || !px.is_positive() {
+            return None;
+        }
+        let (ox, x) = aligned_axis(
+            px.left(),
+            px.right(),
+            self.extent[0],
+            self.transform.scaling,
+            self.transform.translation.x,
+            self.ppp,
+        )?;
+        let (oy, y) = aligned_axis(
+            px.top(),
+            px.bottom(),
+            self.extent[1],
+            self.transform.scaling,
+            self.transform.translation.y,
+            self.ppp,
+        )?;
+        let rect = Rect::from_min_max(pos2(x[0], y[0]), pos2(x[1], y[1]));
+        if !slot.contains_rect(rect) || !rect.is_positive() {
+            return None;
+        }
+        Some(Placement { origin: [ox, oy], rect })
+    }
+
+    /// Draw the original texture with its genuine UVs at the shared
+    /// physical extent. A one-axis source (or one-axis displayed extent)
+    /// uses original-texel-center spans: no infinitesimal UV tie can
+    /// select different neighbours between A, B, alpha, or edge maps.
+    fn mesh(self, t: &TextureHandle, p: Placement) -> Option<Mesh> {
+        if t.size() != self.source {
+            return None;
+        }
+        let mut mesh = Mesh::with_texture(t.id());
+        let axis = if self.source[0] == 1 || self.extent[0] == 1 {
+            Some(1)
+        } else if self.source[1] == 1 || self.extent[1] == 1 {
+            Some(0)
+        } else {
+            None
+        };
+        let Some(axis) = axis else {
+            mesh.add_rect_with_uv(p.rect, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+            return Some(mesh);
+        };
+        let other = 1 - axis;
+        let dest = self.extent[axis] as u64;
+        let count = self.source[axis] as u64;
+        let mut i = 0;
+        while i < dest {
+            // Pixel-center nearest-neighbour, using the higher texel at
+            // an exact tie. Compute the end of this run in integer
+            // arithmetic; no loop proportional to an upscaled extent.
+            let source_index = nearest_index(i, dest, count);
+            let end = (2 * dest * (source_index + 1)).saturating_sub(count).div_ceil(2 * count).min(dest);
+            if end <= i {
+                return None;
+            }
+            let low = self.strip_edge(p, axis, i as i32)?;
+            let high = self.strip_edge(p, axis, end as i32)?;
+            let mut r = p.rect;
+            if axis == 0 {
+                r.min.x = low;
+                r.max.x = high;
+            } else {
+                r.min.y = low;
+                r.max.y = high;
+            }
+            let mut texel = [0_u64; 2];
+            texel[axis] = source_index;
+            texel[other] = nearest_index(0, self.extent[other] as u64, self.source[other] as u64);
+            let uv =
+                pos2((texel[0] as f32 + 0.5) / self.source[0] as f32, (texel[1] as f32 + 0.5) / self.source[1] as f32);
+            mesh.add_rect_with_uv(r, Rect::from_min_max(uv, uv), Color32::WHITE);
+            i = end;
+        }
+        Some(mesh)
+    }
+    fn strip_edge(self, p: Placement, axis: usize, i: i32) -> Option<f32> {
+        let choose = |v: Pos2| if axis == 0 { v.x } else { v.y };
+        if i == 0 {
+            return Some(choose(p.rect.min));
+        }
+        if i == self.extent[axis] {
+            return Some(choose(p.rect.max));
+        }
+        let wanted = (p.origin[axis] + i) as f32;
+        let offset = if axis == 0 { self.transform.translation.x } else { self.transform.translation.y };
+        let scale = self.transform.scaling;
+        let local = (wanted / self.ppp - offset) / scale;
+        let got = (scale * local + offset) * self.ppp;
+        // All neighbouring strips derive the same boundary. The nearest
+        // pixel center is half a pixel away; reject an unfaithful edge.
+        (local.is_finite() && (got - wanted).abs() < 0.25).then_some(local)
+    }
+
+    fn show<const N: usize>(self, ui: &mut Ui, items: [(&TextureHandle, &str); N]) {
+        let width = self.slot_width * N as f32 + self.gap * (N - 1) as f32;
+        let (row, response) =
+            ui.allocate_exact_size(vec2(width, self.label_height + self.image_height), Sense::hover());
+        let slots: [Rect; N] = std::array::from_fn(|i| {
+            let x = row.left() + i as f32 * (self.slot_width + self.gap);
+            let label = Rect::from_min_size(pos2(x, row.top()), vec2(self.slot_width, self.label_height));
+            // The row already owns its space. A normal Ui::put advances
+            // the parent's vertical cursor back into the label rectangle.
+            // Use an actual child widget without changing that cursor.
+            let clip = ui.clip_rect().intersect(label);
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(response.id.with(i))
+                    .max_rect(label)
+                    .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+            );
+            child.set_clip_rect(clip);
+            child.add(egui::Label::new(items[i].1).truncate()).on_hover_text(items[i].1);
+            Rect::from_min_size(pos2(x, label.bottom()), vec2(self.slot_width, self.image_height))
+        });
+        let note = |ui: &mut Ui, text: &str| {
+            let r = Rect::from_min_max(pos2(row.left(), row.top() + self.label_height), row.max);
+            let clip = ui.clip_rect().intersect(r);
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(response.id.with("complete preview guidance")) // i18n: literal — stable widget identity.
+                    .max_rect(r)
+                    .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+            );
+            child.set_clip_rect(clip);
+            child.add(egui::Label::new(text).truncate()).on_hover_text(text);
+        };
+        // Never leave A visible while B is cropped, or show half a map
+        // as the whole ROI. A complete row fits the scroll viewport.
+        if !ui.clip_rect().contains_rect(row) {
+            note(ui, tr("Scroll the complete preview row into view."));
+            return;
+        }
+        let meshes: [Option<Mesh>; N] = std::array::from_fn(|i| {
+            let p = self.placement(slots[i])?;
+            if !ui.clip_rect().contains_rect(p.rect) {
+                return None;
+            }
+            self.mesh(items[i].0, p)
+        });
+        if meshes.iter().any(Option::is_none) {
+            note(ui, tr("Enlarge the panel to display the complete aligned preview."));
+            return;
+        }
+        for (slot, mesh) in slots.into_iter().zip(meshes.into_iter().flatten()) {
+            ui.painter().rect_filled(slot, 0., ui.visuals().extreme_bg_color);
+            ui.painter().add(egui::Shape::mesh(mesh));
+        }
+    }
+}
+#[derive(Clone, Copy, Debug)]
+struct Placement {
+    origin: [i32; 2],
+    rect: Rect,
+}
+/// Exact same nearest source sample at any translated output origin.
+fn nearest_index(i: u64, dest: u64, source: u64) -> u64 {
+    ((2 * i + 1) * source / (2 * dest)).min(source - 1)
+}
+
+/// Find an f32 local coordinate whose actual forward layer transform
+/// recovers this exact integer device edge. Bounded search around the
+/// inverse avoids rejecting ordinary fractional monitor/panel scales.
+fn local_edge(wanted: f32, scale: f32, offset: f32, ppp: f32) -> Option<f32> {
+    let guess = (wanted / ppp - offset) / scale;
+    if !guess.is_finite() {
+        return None;
+    }
+    let (mut low, mut high) = (guess, guess);
+    for _ in 0..=8 {
+        for x in [low, high] {
+            if (scale * x + offset) * ppp == wanted {
+                return Some(x);
+            }
+        }
+        low = low.next_down();
+        high = high.next_up();
+    }
+    None
+}
+fn aligned_axis(min: f32, max: f32, extent: i32, scale: f32, offset: f32, ppp: f32) -> Option<(i32, [f32; 2])> {
+    if !min.is_finite() || !max.is_finite() || min.abs() > 8_388_608. || max.abs() > 8_388_608. {
+        return None;
+    }
+    let start = min.ceil() as i32;
+    let end = max.floor() as i32 - extent;
+    if extent < 1 || end < start {
+        return None;
+    }
+    let center = (start + end).div_euclid(2);
+    for delta in [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5, -6, 6, -7, 7, -8, 8] {
+        let o = center + delta;
+        if !(start..=end).contains(&o) {
+            continue;
+        }
+        if let (Some(a), Some(b)) =
+            (local_edge(o as f32, scale, offset, ppp), local_edge((o + extent) as f32, scale, offset, ppp))
+        {
+            if a < b {
+                return Some((o, [a, b]));
+            }
+        }
+    }
+    None
 }
 fn counts(ui: &mut Ui, label: &str, c: Counts) {
     ui.label(format!(
@@ -227,19 +519,25 @@ impl GroundPanel {
             tr("Mean |ΔY|"),
             p.mean_abs_delta_y
         ));
-        let side = ((ui.available_width() - 24.) / 2.).clamp(50., 360.);
-        ui.horizontal_wrapped(|ui| {
-            image(ui, &r.textures[0], side, tr("A · opaque preview"));
-            image(ui, &r.textures[1], side, tr("B · opaque preview"));
-        });
-        image(ui, &r.textures[2], side, tr("Original alpha · white opaque, black transparent"));
+        let plan = PreviewPlan::for_ui([options.roi.width as usize, options.roi.height as usize], ui);
+        if let Some(plan) = plan {
+            ui.small(tr("Fitted preview uses nearest original texels; source counts and values are unchanged."));
+            if plan.thin_rounded {
+                ui.small(tr(
+                    "Slim source shown with a minimum one-device-pixel short axis; only the preview aspect is rounded.",
+                ));
+            }
+            plan.show(ui, [(&r.textures[0], tr("A · opaque preview")), (&r.textures[1], tr("B · opaque preview"))]);
+            plan.show(ui, [(&r.textures[2], tr("Original alpha · white opaque, black transparent"))]);
+        } else {
+            ui.small(tr("Enlarge the panel to display the complete aligned previews."));
+        }
         counts(ui, tr("Right pairs"), p.x);
         counts(ui, tr("Down pairs"), p.y);
         ui.small(tr("Pair map (not an edge tangent or gaze model): gray stable above cutoff; dark quiet; orange lost; cyan gained; pink reverses light/dark polarity. Boundary slots are not counted. Gaps contribute the explicitly chosen ground."));
-        ui.horizontal_wrapped(|ui| {
-            image(ui, &r.textures[3], side, tr("Right comparison"));
-            image(ui, &r.textures[4], side, tr("Down comparison"));
-        });
+        if let Some(plan) = plan {
+            plan.show(ui, [(&r.textures[3], tr("Right comparison")), (&r.textures[4], tr("Down comparison"))]);
+        }
         ui.small(tr("The artwork's original alpha, color, history and export are unchanged."));
     }
 }
@@ -247,8 +545,351 @@ impl GroundPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use egui::{Context, Event, Modifiers, PointerButton, RawInput};
     use menrva_core::{CanvasSession, ScientificSource};
+    #[test]
+    fn paired_backing_slim_legacy_subpixel_disappearance_and_aligned_extent() {
+        // Actual old 512×1 fit at 360pt, ordinary 1px/pt. At this
+        // admissible fractional local position it hits no device sample.
+        let old_height = 360. / 512.;
+        let old_top = 20.55_f32;
+        assert!(!(old_top..old_top + old_height).contains(&20.5));
+        assert!(!(old_top..old_top + old_height).contains(&21.5));
+        let old_small = 50. / 512.;
+        assert!(old_small < 0.1 && old_height < 1.);
+        for (dims, want) in [([512, 1], [354, 1]), ([1, 512], [1, 354])] {
+            let plan = PreviewPlan::new(dims, 740., 800., 18., 8., 1., TSTransform::IDENTITY).unwrap();
+            assert_eq!(plan.extent, want);
+            assert!(plan.thin_rounded);
+            for (ppp, transform) in [
+                (1., TSTransform::IDENTITY),
+                (1.25, TSTransform::new(vec2(13.375, 7.44), 0.9)),
+                (2., TSTransform::new(vec2(2.25, 8.125), 1.15)),
+            ] {
+                let plan = PreviewPlan::new(dims, 600., 420., 18., 8., ppp, transform).unwrap();
+                let placements = [0.125, 0.125 + plan.slot_width + plan.gap].map(|x| {
+                    plan.placement(Rect::from_min_size(pos2(x, 20.55), vec2(plan.slot_width, plan.image_height)))
+                        .unwrap()
+                });
+                for p in placements {
+                    let r = transform.mul_rect(p.rect);
+                    let [x, y, w, h] = [r.left() * ppp, r.top() * ppp, r.width() * ppp, r.height() * ppp];
+                    assert_eq!(x, p.origin[0] as f32);
+                    assert_eq!(y, p.origin[1] as f32);
+                    assert!((w - plan.extent[0] as f32).abs() < 0.001 && (h - plan.extent[1] as f32).abs() < 0.001);
+                    assert_eq!(r.right() * ppp, (p.origin[0] + plan.extent[0]) as f32);
+                    assert_eq!(r.bottom() * ppp, (p.origin[1] + plan.extent[1]) as f32);
+                }
+                assert!(plan.extent.into_iter().all(|n| n >= 1));
+            }
+        }
+        // The exact sample-centre rule chooses the larger texel at the
+        // old ambiguous boundary and covers the final edge.
+        assert_eq!(
+            (0..256).map(|i| nearest_index(i, 256, 512)).collect::<Vec<_>>(),
+            (1_u64..512).step_by(2).collect::<Vec<_>>()
+        );
+
+        // Verify the bounded run end against the independent pixel-center
+        // definition for downscale, enlargement and exact ties.
+        for count in [1_u64, 2, 7, 512] {
+            for dest in [1_u64, 17, 255, 256, 327, 674, 1023] {
+                let mut i = 0;
+                let mut covered = 0;
+                let mut spans = 0;
+                while i < dest {
+                    let value = nearest_index(i, dest, count);
+                    let end = (2 * dest * (value + 1)).saturating_sub(count).div_ceil(2 * count).min(dest);
+                    assert!(end > i);
+                    for at in i..end {
+                        let independent = (((at as f64 + 0.5) / dest as f64) * count as f64).floor() as u64;
+                        // For nonrepresentable rational exact ties, use the
+                        // integer inequality rather than floating floor.
+                        let numerator = (2 * at + 1) * count;
+                        let exact = numerator / (2 * dest);
+                        if numerator % (2 * dest) != 0 {
+                            assert_eq!(independent, exact);
+                        }
+                        assert_eq!(value, exact);
+                    }
+                    covered += end - i;
+                    spans += 1;
+                    i = end;
+                }
+                assert_eq!(covered, dest);
+                assert!(spans <= count);
+            }
+        }
+        assert!(PreviewPlan::new([0, 1], 740., 800., 18., 8., 1., TSTransform::IDENTITY).is_none());
+        assert!(PreviewPlan::new([512, 1], 3., 800., 18., 8., 1., TSTransform::IDENTITY).is_none());
+        assert!(PreviewPlan::new([512, 1], 740., 18., 18., 8., 1., TSTransform::IDENTITY).is_none());
+        eprintln!("NATIVE PAIRED BACKING SLIM FORMER NO-SAMPLE AND EXACT COMMON EXTENT EXECUTED");
+    }
+
+    #[test]
+    fn paired_backing_ordinary_two_dimensional_preview_keeps_full_nearest_uv_mesh() {
+        let ctx = Context::default();
+        let options = Options { roi: Region { x: 0, y: 0, width: 4, height: 3 }, grounds: [0, 255], threshold: 0.05 };
+        let source = [128, 128, 128, 255].repeat(12);
+        let proof =
+            ground::prove(4, 3, &source, menrva_core::scientific_analysis::Encoding::SrgbStraightRgba8, options)
+                .unwrap();
+        let handles = textures(&ctx, &proof);
+        let plan = PreviewPlan::new([4, 3], 300., 300., 18., 8., 1., TSTransform::IDENTITY).unwrap();
+        assert_eq!(plan.extent, [4, 3]);
+        let slot = Rect::from_min_size(pos2(2.125, 7.25), vec2(plan.slot_width, plan.image_height));
+        let p = plan.placement(slot).unwrap();
+        for t in &handles {
+            let mesh = plan.mesh(t, p).unwrap();
+            assert_eq!(mesh.texture_id, t.id());
+            assert_eq!(mesh.vertices.len(), 4);
+            assert_eq!(
+                mesh.vertices.iter().map(|v| v.uv).collect::<Vec<_>>(),
+                [pos2(0., 0.), pos2(1., 0.), pos2(0., 1.), pos2(1., 1.)]
+            );
+        }
+        let mut out = ctx.run_ui(RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        eprintln!("NATIVE PAIRED BACKING ORDINARY EXACT SOURCE NEAREST IMAGE MESH EXECUTED");
+    }
+
+    fn texture_rects(out: &egui::FullOutput, ids: [egui::TextureId; 5]) -> [Option<Rect>; 5] {
+        fn collect(shape: &egui::Shape, ids: [egui::TextureId; 5], rects: &mut [Option<Rect>; 5]) {
+            match shape {
+                egui::Shape::Mesh(m) => {
+                    let Some(i) = ids.iter().position(|id| *id == m.texture_id) else {
+                        return;
+                    };
+                    assert!(rects[i].is_none(), "one mesh per source derivative");
+                    let mut min = pos2(f32::INFINITY, f32::INFINITY);
+                    let mut max = pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+                    for v in &m.vertices {
+                        min.x = min.x.min(v.pos.x);
+                        min.y = min.y.min(v.pos.y);
+                        max.x = max.x.max(v.pos.x);
+                        max.y = max.y.max(v.pos.y);
+                    }
+                    assert_eq!(m.vertices.len() % 4, 0);
+                    assert!(
+                        m.vertices
+                            .chunks_exact(4)
+                            .all(|q| q.iter().all(|v| v.uv == q[0].uv && v.color == Color32::WHITE)),
+                        "slim map uses the actual texture and same original texel center in each span"
+                    );
+                    rects[i] = Some(Rect::from_min_max(min, max));
+                }
+                egui::Shape::Vec(children) => children.iter().for_each(|s| collect(s, ids, rects)),
+                _ => {}
+            }
+        }
+        let mut rects = [None; 5];
+        for s in &out.shapes {
+            collect(&s.shape, ids, &mut rects);
+        }
+        rects
+    }
+    fn gpu_pixels(
+        gpu: &menrva_gpu::Gpu,
+        ctx: &Context,
+        mut out: egui::FullOutput,
+        size_points: egui::Vec2,
+    ) -> ([u32; 2], Vec<u8>) {
+        use menrva_gpu::wgpu;
+        let ppp = out.pixels_per_point;
+        let size = [(size_points.x * ppp).round() as u32, (size_points.y * ppp).round() as u32];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native paired backing slim preview pixels"), // i18n: literal — internal GPU label.
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, egui_wgpu::RendererOptions::default());
+        for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+            for d in &deltas {
+                crate::interface_pass::upload(&mut renderer, gpu, id, d);
+            }
+        }
+        out.textures_delta.clear();
+        let jobs = ctx.tessellate(out.shapes, ppp);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
+        let view = target.create_view(&Default::default());
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let uploads = crate::interface_pass::record(
+            &mut renderer,
+            gpu,
+            &mut encoder,
+            &view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            &jobs,
+            &screen,
+        )
+        .expect("native paired backing interface readback"); // i18n: literal — native test diagnostic.
+        gpu.queue.submit(uploads.into_iter().chain([encoder.finish()]));
+        (size, menrva_gpu::read_texture(gpu, &target, size[0], size[1]).unwrap())
+    }
+    #[test]
+    fn scientific_ground_native_slim_actual_worker_textures_aligned_pixels_and_partial_refusal() {
+        use menrva_gpu::Gpu;
+        let gpu = Gpu::headless().expect("actual native GPU for paired backing textures");
+        let screen = vec2(560., 1440.);
+        let full = Rect::from_min_size(Pos2::ZERO, screen);
+        let ppp = 1.25;
+        let transform = TSTransform::new(vec2(13.375, 7.44), 0.9);
+        for dims in [[512_u32, 1_u32], [1, 512]] {
+            let session = CanvasSession::new(4, 4);
+            let bytes = (0..512)
+                .flat_map(|i| match i % 5 {
+                    0 => [128, 128, 128, 255],
+                    1 => [99, 240, 72, 0],
+                    2 => [255, 0, 0, 128],
+                    3 => [0, 0, 0, 255],
+                    _ => [255, 255, 255, 255],
+                })
+                .collect::<Vec<_>>();
+            let image = image::RgbaImage::from_raw(dims[0], dims[1], bytes.clone()).unwrap();
+            let mut png = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            session.set_reference_picture(png.into_inner());
+            let source = Arc::new(session.scientific_snapshot(ScientificSource::Reference(0)).unwrap());
+            assert_eq!([source.pixels.width, source.pixels.height], dims);
+            assert_eq!(source.pixels.rgba, bytes);
+            let before = (session.color(), session.profile(), session.edits(), session.info().revision);
+            let ctx = Context::default();
+            crate::look::install_fonts_now(&ctx);
+            let mut state = GroundPanel::default();
+            let mut time = 0.;
+            let mut frame = |state: &mut GroundPanel, events, transform, clip: Option<Rect>| {
+                time += 1. / 60.;
+                let mut raw = RawInput { screen_rect: Some(full), time: Some(time), events, ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                ctx.run_ui(raw, |ui| {
+                    ui.ctx().set_transform_layer(ui.layer_id(), transform);
+                    if let Some(clip) = clip {
+                        ui.set_clip_rect(clip);
+                    }
+                    state.show(ui, &source);
+                })
+            };
+            let mut delta = egui::TexturesDelta::default();
+            let mut out = frame(&mut state, vec![], TSTransform::IDENTITY, None);
+            delta.append(std::mem::take(&mut out.textures_delta));
+            let mut out = frame(&mut state, vec![], TSTransform::IDENTITY, None);
+            delta.append(std::mem::take(&mut out.textures_delta));
+            let at = state.calculate.unwrap().center();
+            for pressed in [true, false] {
+                let mut out = frame(
+                    &mut state,
+                    vec![
+                        Event::PointerMoved(at),
+                        Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    TSTransform::IDENTITY,
+                    None,
+                );
+                delta.append(std::mem::take(&mut out.textures_delta));
+            }
+            assert!(state.read.is_some() || state.ready.is_some());
+            for _ in 0..100 {
+                let mut out = frame(&mut state, vec![], TSTransform::IDENTITY, None);
+                delta.append(std::mem::take(&mut out.textures_delta));
+                if state.ready.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let ready = state.ready.as_ref().expect("real native backing proof worker");
+            let proof = ready.proof.clone();
+            assert_eq!(proof.alpha, bytes.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>());
+            assert_eq!(proof.x.total, (dims[0] - 1) * dims[1]);
+            assert_eq!(proof.y.total, (dims[1] - 1) * dims[0]);
+            assert_eq!(proof.empty + proof.partial + proof.opaque, 512);
+            let codes = [
+                proof.previews[0].iter().map(|&[r, g, b]| Color32::from_rgb(r, g, b)).collect::<Vec<_>>(),
+                proof.previews[1].iter().map(|&[r, g, b]| Color32::from_rgb(r, g, b)).collect(),
+                proof.alpha.iter().map(|&a| Color32::from_gray(a)).collect(),
+                proof.right.iter().copied().map(ink).collect(),
+                proof.down.iter().copied().map(ink).collect(),
+            ];
+            let ids = ready.textures.each_ref().map(TextureHandle::id);
+            for (i, id) in ids.into_iter().enumerate() {
+                let upload = delta.set.get(&id).unwrap().first().unwrap();
+                let egui::ImageData::Color(image) = &upload.image;
+                assert_eq!(image.size, dims.map(|v| v as usize));
+                assert_eq!(image.pixels, codes[i]);
+                assert_eq!(upload.options, TextureOptions::NEAREST);
+            }
+            let mut out = frame(&mut state, vec![], transform, None);
+            delta.append(std::mem::take(&mut out.textures_delta));
+            out.textures_delta = delta;
+            let rects = texture_rects(&out, ids).map(|r| r.expect("complete full source preview texture"));
+            let physical = rects.map(|r| {
+                [r.left(), r.top(), r.right(), r.bottom()].map(|v| {
+                    let p = v * ppp;
+                    assert_eq!(p, p.round());
+                    p as usize
+                })
+            });
+            let extent = [physical[0][2] - physical[0][0], physical[0][3] - physical[0][1]];
+            assert!(extent.into_iter().all(|n| n >= 1));
+            assert_eq!(extent[usize::from(dims[0] != 1)], 1); // actual slim axis
+            assert_eq!(physical[0][1], physical[1][1]);
+            assert_eq!(physical[3][1], physical[4][1]);
+            assert!(physical[0][2] < physical[1][0] && physical[3][2] < physical[4][0]);
+            assert!(physical[0][3] < physical[2][1] && physical[2][3] < physical[3][1]);
+            let (size, pixels) = gpu_pixels(&gpu, &ctx, out, screen);
+            for (i, [l, t, r, b]) in physical.into_iter().enumerate() {
+                assert_eq!([r - l, b - t], extent);
+                assert!(r <= size[0] as usize && b <= size[1] as usize);
+                for y in 0..extent[1] {
+                    for x in 0..extent[0] {
+                        // Independent integer center-to-source nearest mapping
+                        // for each actual output pixel, including exact ties.
+                        let sx = ((2 * x + 1) * dims[0] as usize) / (2 * extent[0]);
+                        let sy = ((2 * y + 1) * dims[1] as usize) / (2 * extent[1]);
+                        let expected = codes[i][sy * dims[0] as usize + sx].to_array();
+                        let at = ((t + y) * size[0] as usize + l + x) * 4;
+                        let actual = &pixels[at..at + 4];
+                        assert_eq!(actual[3], 255);
+                        assert!(
+                            actual[..3].iter().zip(&expected[..3]).all(|(a, b)| a.abs_diff(*b) <= 1),
+                            "source {dims:?} map {i} pixel {x},{y}: native {actual:?}, expected {expected:?}"
+                        );
+                    }
+                }
+            }
+            // Clip across the original A/B row. Keep the same source and
+            // analytical proof, but no partial derivative presentation.
+            let local = transform.inverse().mul_rect(rects[0]);
+            let clip = Rect::from_min_size(pos2(0., local.center().y), vec2(screen.x, 600.));
+            let mut cut = frame(&mut state, vec![], transform, Some(clip));
+            let shown = texture_rects(&cut, ids);
+            cut.textures_delta.clear();
+            assert!(shown[0].is_none() && shown[1].is_none());
+            assert_eq!(state.ready.as_ref().unwrap().proof, proof);
+            let mut restored = frame(&mut state, vec![], transform, None);
+            assert_eq!(texture_rects(&restored, ids), rects.map(Some));
+            restored.textures_delta.clear();
+            assert_eq!(state.ready.as_ref().unwrap().proof, proof);
+            assert_eq!((session.color(), session.profile(), session.edits(), session.info().revision), before);
+            assert_eq!(
+                session.scientific_snapshot(ScientificSource::Reference(0)).unwrap().pixels.rgba,
+                source.pixels.rgba
+            );
+        }
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE PAIRED BACKING 512X1 AND 1X512 REAL DERIVATIVES AND WGPU ALIGNED PIXEL READBACK EXECUTED");
+    }
+
     #[test]
     fn scientific_ground_native_real_reference_compute_and_stale_nonmutation() {
         let session = CanvasSession::new(4, 4);
