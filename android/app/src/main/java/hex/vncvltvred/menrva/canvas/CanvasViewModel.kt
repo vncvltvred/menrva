@@ -1066,6 +1066,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The open artwork was opened again from its folder after the graphics stopped ([count] times): its layers, thumbnails and undo state read again. */
     private fun reopenedAgain(count: ULong) {
         reopenedSeen = count
+        resetSubmeshThumbnails()
         resetLayerThumbnails()
         session?.let(::followTextureSet)
         if (modelOpen) followModelChannel()
@@ -3498,6 +3499,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var activeSubmeshes by mutableStateOf<List<Int>>(emptyList())
         private set
     val submeshThumbnails = androidx.compose.runtime.mutableStateMapOf<Int, ImageBitmap>()
+    private val submeshThumbnailOwner = SubmeshThumbnailOwner<CanvasSession, hex.vncvltvred.menrva.core.SubmeshInfo>()
+    private var submeshThumbnailJob: Job? = null
+
+    private fun resetSubmeshThumbnails() {
+        submeshThumbnailOwner.revoke()
+        submeshThumbnails.clear()
+    }
 
     /** Opens submesh [index] in the layers panel (its texture set's layers under it), or closes it again. */
     fun openSubmesh(index: Int) {
@@ -3570,19 +3578,36 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** What a model newly opened warns of, while its dialog shows. */
     var modelWarnings by mutableStateOf<List<String>>(emptyList())
 
-    /** Draws each submesh's picture again, as the model is seen now. */
+    /** Draws each submesh's picture again, one native read at a time. New refreshes coalesce. */
     fun refreshSubmeshThumbnails() {
         val s = session ?: return
-        for (i in submeshes.indices) {
-            viewModelScope.launch {
-                val image = withContext(Dispatchers.Default) {
-                    val t = s.submeshThumbnail(i.toUInt(), THUMB_SIDE.toUInt()) ?: return@withContext null
-                    val bitmap = hex.vncvltvred.menrva.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
-                    bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
-                    bitmap.asImageBitmap()
-                }
-                if (image != null && session === s) submeshThumbnails[i] = image
-            }
+        if (!modelOpen || leaving || submeshes.isEmpty()) return
+        submeshThumbnailOwner.offer(s, submeshes, reopenedSeen)
+        if (submeshThumbnailJob?.isActive == true) return
+        submeshThumbnailJob = viewModelScope.launch {
+            submeshThumbnailOwner.drain(
+                current = { request ->
+                    modelOpen && !leaving &&
+                        submeshThumbnailOwner.accepts(request, session, submeshes, reopenedSeen) &&
+                        request.session.reopenedAfterLoss() == request.recovery
+                },
+                read = { request, i ->
+                    withContext(Dispatchers.Default) {
+                        try {
+                            val t = request.session.submeshThumbnail(i.toUInt(), THUMB_SIDE.toUInt()) ?: return@withContext null
+                            val bitmap = hex.vncvltvred.menrva.ui.CanvasSpace.tag(Bitmap.createBitmap(t.width.toInt(), t.height.toInt(), Bitmap.Config.ARGB_8888))
+                            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(t.rgba))
+                            bitmap.asImageBitmap()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            AppLog.e(TAG, "reading a submesh thumbnail", e)
+                            null
+                        }
+                    }
+                },
+                publish = { _, i, image -> submeshThumbnails[i] = image },
+            )
         }
     }
 
@@ -4796,6 +4821,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Stays on the artwork that couldn't be saved (the default). */
     fun stayUnsaved() {
         leaveUnsaved = null
+        if (modelOpen && layersShown) refreshSubmeshThumbnails()
     }
 
     /** Leaves the artwork that couldn't be saved without saving it: what wasn't saved is lost, its last save stays as it was. */
@@ -4839,6 +4865,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         canvasInfoOpen = false
         closeChannelTray()
         activeModelThumbnailOwner.revoke()
+        resetSubmeshThumbnails()
         session = null
         wideColorWindow = false
         artworkDir = null
@@ -5260,7 +5287,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         submeshes = model?.submeshes ?: emptyList()
         readMeshes()
         openSubmesh = null
-        submeshThumbnails.clear()
+        resetSubmeshThumbnails()
         selectionXRay = interfacePrefs.getBoolean(SELECTION_X_RAY, false)
         s.setSelectionXRay(selectionXRay)
         modelWarnings = s.takeModelWarnings().map { hex.vncvltvred.menrva.core.modelWarningName(it) }
@@ -12172,6 +12199,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         cameraCaptures.abandon()
         runCatching { systemClipboard?.removePrimaryClipChangedListener(clipChanged) }
         strokeSound.follow(null, false)
+        resetSubmeshThumbnails()
         saveNow()
         session?.stopAutosave()
         session = null
