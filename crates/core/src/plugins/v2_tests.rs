@@ -1733,6 +1733,91 @@ fn a_plugin_s_job_shows_on_its_card_until_the_person_cancels_it_and_the_plugin_h
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The existing positional action uses the same actual choice and event owner as the library;
+/// panel lookups still resolve their full display labels. A moved set changes the occupant of a
+/// position, not the meaning of the plugin's key.
+#[test]
+fn native_plugin_positional_brush_choice_preserves_location_and_exact_callbacks() {
+    use crate::ToolKind;
+    use crate::brushes::plugin_brush_key;
+    use crate::plugin_host::{HostShared, PluginEvent};
+    let dir = store("positional-choice-owner");
+    let plugins = Plugins::with_store(dir.clone());
+    let session = Arc::new(crate::CanvasSession::new(10, 10));
+    session.use_plugins(Arc::clone(&plugins));
+    let host = HostShared::new(
+        HELLO.into(),
+        "1.0.0".into(),
+        Some(PathBuf::from(&dir)),
+        Arc::downgrade(&plugins),
+        Default::default(),
+    );
+    host.set_events(PluginEvent::BrushChange.bit());
+    plugins.hooks.put_on_v2(Arc::clone(&host));
+    let told = || host.take_waiting().into_iter().filter(|m| m["event"] == "brush.change").collect::<Vec<_>>();
+    // Installed shelf fixture, not a reimplemented selection model.
+    let initial = session.brush_library();
+    let destinations = [initial[0].brushes[0].clone(), initial[1].brushes[0].clone()];
+    let former_choose = |key| {
+        let Some(brush) = session.plugin_brush(key) else { return false };
+        session.select_brush(brush.set, brush.index)
+    };
+    for tool in [ToolKind::Paint, ToolKind::Erase, ToolKind::Smudge] {
+        session.set_tool(tool);
+        let _ = told();
+        let before = session.current_brush();
+        let target = destinations.iter().find(|b| b.id != before.id).unwrap();
+        let key = plugin_brush_key(target.set, target.index);
+        let described = session.plugin_brush(key).unwrap();
+        assert_eq!((described.set, described.index, described.name), (target.set, target.index, target.name.clone()));
+        assert!(former_choose(key));
+        let expected = session.current_brush();
+        assert_eq!(expected.id, target.id);
+        let former_event = told();
+        assert_eq!(former_event.len(), 1);
+        assert_eq!(former_event[0]["tool"], crate::plugin_api::tool_name(tool));
+        assert!(former_event[0]["name"].is_string());
+        assert!(session.select_brush_by_id(before.id));
+        assert_eq!(told().len(), 1);
+        assert!(session.plugin_choose_brush(key));
+        assert_eq!(session.current_brush(), expected);
+        assert_eq!(session.plugin_current_brush(), key);
+        assert_eq!(told(), former_event);
+        assert!(session.plugin_choose_brush(key));
+        assert!(told().is_empty(), "same brush is not a change");
+        for invalid in
+            [0, -1, i64::MIN, i64::MAX, (1_i64 << 32) - 1, plugin_brush_key(0, u32::MAX), plugin_brush_key(1000000, 0)]
+        {
+            assert!(session.plugin_brush(invalid).is_none());
+            assert!(!former_choose(invalid));
+            assert!(!session.plugin_choose_brush(invalid));
+            assert_eq!(session.current_brush(), expected);
+            assert!(told().is_empty(), "no callback on refused position");
+        }
+    }
+
+    // The same positional key is still usable after reordering, but it describes/selects the
+    // new occupant. Never silently change the documented ABI into a persistent brush id.
+    let key = plugin_brush_key(0, 0);
+    let old = session.brush_library()[0].brushes[0].clone();
+    assert!(session.move_brush_set_by_id(initial[0].id, 1));
+    let replacement = session.brush_library()[0].brushes[0].clone();
+    assert_ne!(replacement.id, old.id);
+    assert_eq!(session.plugin_brush(key).unwrap().name, replacement.name);
+    assert!(session.select_brush_by_id(old.id));
+    let _ = told();
+    assert!(session.plugin_choose_brush(key));
+    assert_eq!(session.current_brush().id, replacement.id);
+    assert_eq!(session.plugin_current_brush(), key);
+    assert_eq!(told().len(), 1);
+    assert!(session.plugin_choose_brush(key));
+    assert!(told().is_empty());
+    host.stop();
+    drop((session, host, plugins));
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("NATIVE PLUGIN POSITIONAL CHOICE OWNER AND EXACT CALLBACK COUNTS EXECUTED");
+}
+
 /// The colours and brushes painted with last, and a brush chosen by the key they come with: what a
 /// panel's row of brushes takes too.
 #[test]

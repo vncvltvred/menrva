@@ -1199,11 +1199,17 @@ pub(crate) fn plugin_brush_key(set: u32, index: u32) -> i64 {
     ((i64::from(set) + 1) << 32) | i64::from(index)
 }
 
+/// Decodes the existing positional plugin key, without consulting or naming a library entry.
+fn plugin_brush_place(key: i64) -> Option<(u32, u32)> {
+    let set = u32::try_from((key >> 32) - 1).ok()?;
+    let index = u32::try_from(key & 0xFFFF_FFFF).ok()?;
+    Some((set, index))
+}
+
 impl CanvasSession {
     /// The brush plugin key `key` stands for (see [`plugin_brush_key`]), if one is there now.
     pub(crate) fn plugin_brush(&self, key: i64) -> Option<crate::PanelBrush> {
-        let set = u32::try_from((key >> 32) - 1).ok()?;
-        let index = u32::try_from(key & 0xFFFF_FFFF).ok()?;
+        let (set, index) = plugin_brush_place(key)?;
         let st = self.shared.lock();
         Some(crate::PanelBrush { set, index, name: st.brush_display_name((set as usize, index as usize))? })
     }
@@ -1271,8 +1277,10 @@ impl CanvasSession {
     /// The brush plugin key `key` stands for chosen for the current tool, as a tap in the library
     /// chooses it; false if there is none there.
     pub(crate) fn plugin_choose_brush(&self, key: i64) -> bool {
-        let Some(brush) = self.plugin_brush(key) else { return false };
-        self.select_brush(brush.set, brush.index)
+        let Some((set, index)) = plugin_brush_place(key) else { return false };
+        // The position is deliberately not a stable brush id. Check membership and make the
+        // choice together, in choose_brush, without a separate display-name read of the shelf.
+        self.select_brush(set, index)
     }
 
     /// The colour at `at` of the colour history (0 the latest), 0xRRGGBB; none past its end.
@@ -1871,6 +1879,32 @@ mod tests {
     use menrva_engine::brush::Brush;
 
     use crate::CanvasSession;
+
+    #[test]
+    fn native_plugin_brush_positional_key_decoder_matches_former_signed_coordinates() {
+        let former = |key: i64| Some((u32::try_from((key >> 32) - 1).ok()?, u32::try_from(key & 0xFFFF_FFFF).ok()?));
+        for high in [0u32, 1, 2, 3, 0x7FFF_FFFE, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, u32::MAX] {
+            for low in [0u32, 1, 2, 31, 65535, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+                let key = (u64::from(high) << 32 | u64::from(low)) as i64;
+                assert_eq!(super::plugin_brush_place(key), former(key));
+                if (1..=0x7FFF_FFFF).contains(&high) {
+                    assert_eq!(super::plugin_brush_place(key), Some((high - 1, low)));
+                    assert_eq!(super::plugin_brush_key(high - 1, low), key);
+                } else {
+                    assert_eq!(super::plugin_brush_place(key), None);
+                }
+            }
+        }
+        let mut value = 0xDEAD_BEEF_1234_5678u64;
+        for _ in 0..16384 {
+            // Exercise the entire signed i64 key domain, not just valid installed positions.
+            value ^= value << 13;
+            value ^= value >> 7;
+            value ^= value << 17;
+            assert_eq!(super::plugin_brush_place(value as i64), former(value as i64));
+        }
+        println!("NATIVE PLUGIN POSITIONAL BRUSH KEY DECODER EXACT SIGNED PARITY EXECUTED");
+    }
 
     #[test]
     fn native_library_preview_source_follows_stable_brush_and_refuses_changed_input() {
