@@ -6127,16 +6127,16 @@ impl ArtworkStore {
         let moved = (|| -> std::io::Result<()> {
             let _keeping = keeping();
             if !pick.current(self) {
-                return Err(duplicate_error("reviewed mobile deletion changed"));
+                return Err(duplicate_error("reviewed mobile deletion changed")); // i18n: literal — internal custody diagnostic logged on refusal
             }
             let source =
-                pick.source.current(self).ok_or_else(|| duplicate_error("reviewed mobile deletion source changed"))?;
+                pick.source.current(self).ok_or_else(|| duplicate_error("reviewed mobile deletion source changed"))?; // i18n: literal — internal custody diagnostic logged on refusal
             let root = OrderDirectory::capture(&self.root)?;
             if !pick.source.root.same_owner(&root.pin) || !pick.current(self) {
-                return Err(duplicate_error("reviewed mobile deletion root or members changed"));
+                return Err(duplicate_error("reviewed mobile deletion root or members changed")); // i18n: literal — internal custody diagnostic logged on refusal
             }
-            let leaf = source.member.path.file_name().ok_or_else(|| duplicate_error("missing deletion source name"))?;
-            let hidden = gone.file_name().ok_or_else(|| duplicate_error("missing deletion destination name"))?;
+            let leaf = source.member.path.file_name().ok_or_else(|| duplicate_error("missing deletion source name"))?; // i18n: literal — internal custody diagnostic logged on refusal
+            let hidden = gone.file_name().ok_or_else(|| duplicate_error("missing deletion destination name"))?; // i18n: literal — internal custody diagnostic logged on refusal
             exclusive_gallery_rename(&source.parent, leaf, &root, hidden)?;
             source.member.verify_at(&gone)?;
             root.verify()
