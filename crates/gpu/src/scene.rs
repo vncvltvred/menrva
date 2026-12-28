@@ -353,10 +353,45 @@ impl Orbit {
 
     /// Clip space from world space, for a view `aspect` wide to its height.
     pub fn view_proj(&self, aspect: f32) -> [[f32; 4]; 4] {
+        mul(self.projection(aspect), look_at(self.eye(), self.target, self.up()))
+    }
+
+    fn projection(&self, aspect: f32) -> [[f32; 4]; 4] {
         let near = (self.distance * 0.01).max(1e-4);
         let far = self.distance * 10.0 + 1.0;
         let aspect = aspect.max(1e-3);
-        mul(perspective(self.fov_y(aspect), aspect, near, far), look_at(self.eye(), self.target, self.up()))
+        perspective(self.fov_y(aspect), aspect, near, far)
+    }
+}
+
+/// One draw's effective camera (the Studio's own orbit when present).
+/// Lighting, the model, selection and Studio overlays share exactly the
+/// same view and clip transforms. Nothing is retained across draws.
+struct DrawCamera {
+    view: [[f32; 4]; 4],
+    view_proj: [[f32; 4]; 4],
+    backdrop_projection: [f32; 4],
+}
+
+impl DrawCamera {
+    fn new(orbit: Orbit, aspect: f32) -> Self {
+        let view = look_at(orbit.eye(), orbit.target, orbit.up());
+        let clip = orbit.projection(aspect);
+        // The former backdrop's fov_y(raw aspect) has the very same
+        // vertical factor: fov_y clamps its narrow aspect itself. Its
+        // horizontal factor still uses the raw positive viewport aspect,
+        // not the clip matrix's minimum aspect, even for a very narrow view.
+        let f = clip[1][1];
+        Self { view, view_proj: mul(clip, view), backdrop_projection: [f / aspect, f, 0.0, 0.0] }
+    }
+
+    #[cfg(test)]
+    fn former(orbit: Orbit, aspect: f32) -> Self {
+        // Actual former model draw calculations; an overlay separately
+        // requests orbit.view_proj in the paired native test.
+        let view = look_at(orbit.eye(), orbit.target, orbit.up());
+        let f = 1.0 / (orbit.fov_y(aspect) / 2.0).tan();
+        Self { view, view_proj: orbit.view_proj(aspect), backdrop_projection: [f / aspect, f, 0.0, 0.0] }
     }
 }
 
@@ -574,6 +609,11 @@ pub struct MeshView {
     /// Actual world positions collected and nonempty temporary vector owners.
     #[cfg(test)]
     studio_world_work: (usize, usize),
+    #[cfg(test)]
+    former_repeated_camera_matrices: bool,
+    /// Look-at, vertical projection factor, and matrix-product evaluations.
+    #[cfg(test)]
+    camera_matrix_work: (usize, usize, usize),
     pipeline: wgpu::RenderPipeline,
     view_buffer: wgpu::Buffer,
     view_bind: wgpu::BindGroup,
@@ -1142,6 +1182,10 @@ impl MeshView {
             former_eager_studio_worlds: false,
             #[cfg(test)]
             studio_world_work: (0, 0),
+            #[cfg(test)]
+            former_repeated_camera_matrices: false,
+            #[cfg(test)]
+            camera_matrix_work: (0, 0, 0),
             pipeline,
             view_buffer,
             view_bind,
@@ -1880,7 +1924,24 @@ impl MeshView {
         };
         let Some(attached) = self.attachments.get(at) else { return };
         let aspect = width as f32 / height as f32;
-        let view = look_at(orbit.eye(), orbit.target, orbit.up());
+        #[cfg(not(test))]
+        let camera = DrawCamera::new(orbit, aspect);
+        #[cfg(test)]
+        let former = self.former_repeated_camera_matrices;
+        #[cfg(test)]
+        let camera = if former { DrawCamera::former(orbit, aspect) } else { DrawCamera::new(orbit, aspect) };
+        #[cfg(test)]
+        let camera_work = std::cell::Cell::new(if former { (2, 2, 1) } else { (1, 1, 1) });
+        let overlay_matrix = |_orbit: Orbit| {
+            #[cfg(test)]
+            if former {
+                let (views, factors, products) = camera_work.get();
+                camera_work.set((views + 1, factors + 1, products + 1));
+                return _orbit.view_proj(aspect);
+            }
+            camera.view_proj
+        };
+        let view = camera.view;
         // the lights stand about the model, seen as from the studio's camera (itself, in the studio)
         let turn = studio.map_or(self.light_turn, |o| o.rotation);
         let back = [-turn[0], -turn[1], -turn[2], turn[3]];
@@ -1896,15 +1957,14 @@ impl MeshView {
                 *r = [light.color[0] * radiance, light.color[1] * radiance, light.color[2] * radiance, 0.0];
             }
         }
-        let f = 1.0 / (orbit.fov_y(aspect) / 2.0).tan();
         let uniform = ViewUniform {
-            view_proj: orbit.view_proj(aspect),
+            view_proj: camera.view_proj,
             view,
             lights,
             radiances,
             sh: self.lighting.sh,
             params: [self.exposure, (CUBE_LEVELS - 1) as f32, width as f32, height as f32],
-            projection: [f / aspect, f, 0.0, 0.0],
+            projection: camera.backdrop_projection,
             convert: self.convert.map_or([[0.0; 4]; 3], |m| m.map(|r| [r[0], r[1], r[2], 1.0])),
             counts: [shown as f32, 0.0, 0.0, 0.0],
             turn: {
@@ -1943,7 +2003,7 @@ impl MeshView {
                     }
                 }
                 let u = StudioUniform {
-                    view_proj: o.view_proj(aspect),
+                    view_proj: overlay_matrix(o),
                     floor: [self.floor, FLOOR_RADIUS * self.unit, FLOOR_CELL * self.unit, 0.0],
                     cubes,
                     colors,
@@ -1960,7 +2020,7 @@ impl MeshView {
             Some(shown) => {
                 let format = self.format;
                 let draw = self.selection_draw.get_or_insert_with(|| SelectionDraw::new(gpu, format, samples));
-                let (pipeline, bind) = draw.bind(gpu, shown, orbit.view_proj(aspect));
+                let (pipeline, bind) = draw.bind(gpu, shown, overlay_matrix(orbit));
                 Some((pipeline, bind, shown.part))
             }
             None => {
@@ -1973,6 +2033,10 @@ impl MeshView {
                 None
             }
         };
+        #[cfg(test)]
+        {
+            self.camera_matrix_work = camera_work.get();
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("mesh"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6240,6 +6304,140 @@ mod tests {
             );
         }
         assert!(executed);
+    }
+
+    #[test]
+    fn draw_camera_preserves_former_view_clip_and_raw_backdrop_projection_bits() {
+        let bits = |m: [[f32; 4]; 4]| m.map(|col| col.map(f32::to_bits));
+        let mut state = 0x45b7_8f21u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / 16777216.0
+        };
+        // Independent former public VP spelling and actual old draw camera,
+        // including positive viewport ratios below the clip aspect clamp.
+        for i in 0..2048 {
+            let orbit = Orbit {
+                target: [next() * 100.0 - 50.0, next() * 20.0 - 10.0, next() * 5.0],
+                rotation: normalized_quaternion(quaternion_mul(
+                    Orbit::rotation_of(next() * 6.0 - 3.0, next() * 3.0 - 1.5),
+                    axis_angle([0.0, 0.0, 1.0], next() * 6.0 - 3.0),
+                )),
+                distance: 0.01 + next() * 100.0,
+                fov: 0.12 + next() * 2.65,
+            };
+            let random = (1 + (next() * 8191.0) as u32, 1 + (next() * 8191.0) as u32);
+            for (w, h) in [(1, u32::MAX), (1, 4096), (1, 1000), (1, 999), (801, 1207), (1280, 720), (1, 1), random] {
+                let aspect = w as f32 / h as f32;
+                let camera = DrawCamera::new(orbit, aspect);
+                let former = DrawCamera::former(orbit, aspect);
+                let clamped = aspect.max(1e-3);
+                let near = (orbit.distance * 0.01).max(1e-4);
+                let far = orbit.distance * 10.0 + 1.0;
+                let old_vp = mul(
+                    perspective(orbit.fov_y(clamped), clamped, near, far),
+                    look_at(orbit.eye(), orbit.target, orbit.up()),
+                );
+                assert_eq!(bits(camera.view), bits(former.view), "view {i}/{w}/{h}");
+                assert_eq!(bits(camera.view_proj), bits(old_vp), "clip {i}/{w}/{h}");
+                assert_eq!(bits(former.view_proj), bits(old_vp));
+                assert_eq!(
+                    camera.backdrop_projection.map(f32::to_bits),
+                    former.backdrop_projection.map(f32::to_bits),
+                    "backdrop {i}/{w}/{h}"
+                );
+            }
+        }
+        let orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+        let aspect = 1.0 / 4096.0;
+        let narrow = DrawCamera::new(orbit, aspect);
+        let clip = orbit.projection(aspect);
+        assert_ne!(narrow.backdrop_projection[0].to_bits(), clip[0][0].to_bits(), "raw aspect is not the clip clamp");
+        assert_eq!(narrow.backdrop_projection[1].to_bits(), clip[1][1].to_bits());
+    }
+
+    #[test]
+    fn one_draw_camera_matches_former_actual_model_selection_studio_and_preview_pixels() {
+        use menrva_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE DRAW CAMERA GPU");
+        };
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -1.5 -1 0\nv 1.3 -0.7 0\nv 1.1 1.3 0\nv -1.2 0.9 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n",
+            None,
+        )
+        .unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut view = MeshView::with_samples(&gpu, &mesh, 16, format, 1);
+        assert!(view.set_albedo(&gpu, 0, &[133u8, 74, 195, 255].repeat(16 * 16)));
+        view.light_turn = Orbit::rotation_of(-0.23, 0.17);
+        view.orbit = view.upright_orbit(0.13, 0.08, 6.0);
+        let mut canvas = crate::Canvas::new(&gpu, &Document::new(16, 16)).unwrap();
+        canvas.set_selection(&gpu, Some(&[255u8; 16 * 16]));
+        let mask = canvas.selection_view().unwrap().clone();
+        let clear = [0.13, 0.19, 0.27, 0.0];
+        let draw = |view: &mut MeshView, route: usize, w: u32, h: u32| match route {
+            0 => view.picture(&gpu, w, h, clear).unwrap(),
+            1 => {
+                let orbit = view.upright_orbit(-0.42, 0.24, 7.0);
+                view.picture_from(&gpu, orbit, w, h, clear, false).unwrap()
+            }
+            _ => {
+                let target = gpu.texture(&wgpu::TextureDescriptor {
+                    label: Some("one draw camera comparison"),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let target_view = target.create_view(&Default::default());
+                let mut encoder =
+                    gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("camera studio") });
+                let studio = Orbit { rotation: Orbit::rotation_of(0.37, 0.43), ..view.studio_orbit() };
+                view.render_studio(&gpu, &mut encoder, &target_view, w, h, clear, studio);
+                gpu.queue.submit([encoder.finish()]);
+                read_texture(&gpu, &target, w, h).unwrap()
+            }
+        };
+        let mut plain = None;
+        for selected in [false, true] {
+            view.selection = selected.then(|| ShownSelection {
+                mask: mask.clone(),
+                part: 0,
+                look: SelectionLook::Fill([0.95, 0.1, 0.65]),
+            });
+            for backdrop in [false, true] {
+                view.show_environment(&gpu, backdrop);
+                let owner = (view.orbit, view.light_turn, view.hidden.clone(), view.backdrop.clone());
+                for (w, h) in [(81, 65), (65, 97), (1, 1024)] {
+                    for route in 0..3 {
+                        view.former_repeated_camera_matrices = true;
+                        let former = draw(&mut view, route, w, h);
+                        assert_eq!(view.camera_matrix_work, if selected || route == 2 { (3, 3, 2) } else { (2, 2, 1) });
+                        view.former_repeated_camera_matrices = false;
+                        let current = draw(&mut view, route, w, h);
+                        assert_eq!(view.camera_matrix_work, (1, 1, 1));
+                        assert_eq!(
+                            former, current,
+                            "actual RGBA route {route}, selected {selected}, backdrop {backdrop}, {w}x{h}"
+                        );
+                        assert_eq!((view.orbit, view.light_turn, view.hidden.clone(), view.backdrop.clone()), owner);
+                        if !backdrop && w == 81 && h == 65 && route == 0 {
+                            assert!(current.chunks_exact(4).any(|p| p[3] == 255), "actual geometry rendered");
+                            if selected {
+                                assert_ne!(&current, plain.as_ref().unwrap(), "actual selection contributes");
+                            } else {
+                                plain = Some(current);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
