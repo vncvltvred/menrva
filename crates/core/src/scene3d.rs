@@ -54,6 +54,9 @@ const DUPLICATE_OFFSET: [f32; 3] = [1.0, 0.0, 0.0];
 /// lowest and highest it looks from (radians up from level).
 const STUDIO_LOWEST: f32 = 0.05;
 const STUDIO_HIGHEST: f32 = 1.5;
+/// Only for recognizing an outward drag at an already admitted pitch endpoint:
+/// extracting pitch through asin amplifies the small f32 unit-turn roundoff.
+const STUDIO_PITCH_ROUNDOFF: f32 = 1e-5;
 /// A light is touched within this many pixels of its cube.
 const LIGHT_SLACK: f32 = 24.0;
 /// The hue bar's colours (sRGB), evenly spaced from its start to its end.
@@ -323,7 +326,7 @@ impl CanvasSession {
         Some(menrva_engine::mesh::uv_diagnostic::report(&scene.mesh, scene.current, scene.texture_size))
     }
 
-    /// A discrete point-light list edit, already admitted by its caller. Lights are
+    /// A point-light list edit, already admitted by its caller. Lights are
     /// CPU-side view inputs, so a picture can use the new list without a window
     /// frame. As a saved model setting, it also retires the old save/loupe receipt.
     fn point_lights_changed(&self, st: &mut State) {
@@ -2264,26 +2267,50 @@ impl CanvasSession {
     pub fn put_back_light_turn(&self) {
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return };
-        if scene.light_turn != scene.light_turn_kept {
-            scene.light_turn = scene.light_turn_kept;
-            scene.studio = None;
+        if scene.light_turn == scene.light_turn_kept {
+            return;
         }
+        scene.light_turn = scene.light_turn_kept;
+        scene.studio = None;
+        scene.tell_view_light_turn();
+        st.revision += 1;
         self.shared.frame(&mut st);
     }
 
     /// A drag of (`dx`, `dy`) window pixels across the studio: its camera goes round the model
     /// (across) and up or down (along), the model upright. The light on the model turns with it.
     pub fn studio_turn(&self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
         let mut st = self.shared.lock();
         let side = st.window_size.0.min(st.window_size.1).max(1) as f32;
         let Some(scene) = st.scene.as_mut() else { return };
-        let Some(first) = scene.studio_orbit() else { return };
-        let orbit = scene.studio.get_or_insert(first);
-        let (yaw, pitch) = yaw_pitch(orbit);
-        let yaw = yaw - dx / side * STUDIO_TURN_PER_SIDE;
-        let pitch = (pitch + dy / side * STUDIO_TURN_PER_SIDE).clamp(STUDIO_LOWEST, STUDIO_HIGHEST);
-        orbit.rotation = Orbit::rotation_of(yaw, pitch);
-        scene.light_turn = Some(orbit.rotation);
+        let Some(mut orbit) = scene.studio_orbit() else { return };
+        let (yaw, pitch) = yaw_pitch(&orbit);
+        let next_yaw = yaw - dx / side * STUDIO_TURN_PER_SIDE;
+        let next_pitch = pitch + dy / side * STUDIO_TURN_PER_SIDE;
+        if !next_yaw.is_finite() || !next_pitch.is_finite() {
+            return;
+        }
+        let next_pitch = next_pitch.clamp(STUDIO_LOWEST, STUDIO_HIGHEST);
+        let outward_at_limit =
+            (dy > 0.0 && next_pitch == STUDIO_HIGHEST && (pitch - STUDIO_HIGHEST).abs() <= STUDIO_PITCH_ROUNDOFF)
+                || (dy < 0.0 && next_pitch == STUDIO_LOWEST && (pitch - STUDIO_LOWEST).abs() <= STUDIO_PITCH_ROUNDOFF);
+        if next_yaw == yaw && (next_pitch == pitch || outward_at_limit) {
+            return;
+        }
+        let Some(rotation) = unit_turn(Orbit::rotation_of(next_yaw, next_pitch)) else { return };
+        if rotation == orbit.rotation {
+            return;
+        }
+        orbit.rotation = rotation;
+        scene.studio = Some(orbit);
+        if scene.light_turn != Some(rotation) {
+            scene.light_turn = Some(rotation);
+            scene.tell_view_light_turn();
+            st.revision += 1;
+        }
         self.shared.frame(&mut st);
     }
 
@@ -2330,19 +2357,33 @@ impl CanvasSession {
 
     /// Drags light `index` by (`dx`, `dy`) window pixels across the studio, at its depth.
     pub fn move_model_light(&self, index: u32, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
         let mut st = self.shared.lock();
         let (w, h) = st.window_size;
         let Some(scene) = st.scene.as_mut() else { return };
         let Some(view) = scene.view.as_ref() else { return };
         let Some(orbit) = scene.studio_orbit() else { return };
-        let mut moved = scene.lights_view(view);
-        moved.move_light(&orbit, index as usize, dx, dy, w, h);
-        if let (Some(light), Some(m)) = (scene.lights.get_mut(index as usize), moved.lights.get(index as usize)) {
-            [light.x, light.y, light.z] = m.place;
-            // (lit from now on as it is seen here)
-            scene.light_turn = Some(orbit.rotation);
+        let Some(turn) = unit_turn(orbit.rotation) else { return };
+        let Some(light) = scene.lights.get(index as usize).copied() else { return };
+        // The same projection as before, applied to the authored light alone.
+        // Do not construct a copy of all the converted lights merely to move one.
+        let [x, y, z] = view.moved_place(&orbit, [light.x, light.y, light.z], dx, dy, w, h);
+        if ![x, y, z].into_iter().all(f32::is_finite) {
+            return;
         }
-        self.shared.frame(&mut st);
+        let moved = ModelLight { x, y, z, ..light }.sane();
+        if moved == light {
+            return;
+        }
+        let Some(slot) = scene.lights.get_mut(index as usize) else { return };
+        *slot = moved;
+        // The model is lit from now on as seen here. The position and this
+        // orientation are a single admitted edit, not two history receipts.
+        scene.light_turn = Some(turn);
+        scene.tell_view_light_turn();
+        self.point_lights_changed(&mut st);
     }
 
     /// Whether the environment shows behind the model (else the canvas's surround).
@@ -4940,13 +4981,25 @@ fn yaw_pitch(orbit: &Orbit) -> (f32, f32) {
     (back[0].atan2(back[2]), back[1].clamp(-1.0, 1.0).asin())
 }
 
-/// `turn` as a unit quaternion, if it is a turn at all.
+/// `turn` as a unit quaternion, if it is a turn at all. Already-unit turns
+/// within the small f32 roundoff of their construction retain their exact
+/// components on save/reopen; materially nonunit legacy turns are normalized.
 fn unit_turn(turn: [f32; 4]) -> Option<[f32; 4]> {
     let length = turn.iter().map(|v| v * v).sum::<f32>().sqrt();
-    (length > 1e-3 && length.is_finite()).then(|| turn.map(|v| v / length))
+    if !(length > 1e-3 && length.is_finite()) {
+        return None;
+    }
+    Some(if (length - 1.0).abs() <= 4.0 * f32::EPSILON { turn } else { turn.map(|v| v / length) })
 }
 
 impl Scene {
+    /// The retained view's CPU-side light orientation, before any requested picture.
+    fn tell_view_light_turn(&mut self) {
+        if let Some(view) = self.view.as_mut() {
+            view.light_turn = self.light_turn.unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+
     /// The studio's camera: where it was left, else as it first opens, turned as the light is
     /// (once the model has been drawn).
     fn studio_orbit(&self) -> Option<Orbit> {
@@ -4972,12 +5025,6 @@ impl LightsView<'_> {
     fn light_on_screen(&self, orbit: &Orbit, index: usize, width: u32, height: u32) -> Option<[f32; 3]> {
         let light = self.lights.get(index)?;
         self.view.place_on_screen(orbit, light.place, width, height)
-    }
-
-    fn move_light(&mut self, orbit: &Orbit, index: usize, dx: f32, dy: f32, width: u32, height: u32) {
-        if let Some(l) = self.lights.get_mut(index) {
-            l.place = self.view.moved_place(orbit, l.place, dx, dy, width, height);
-        }
     }
 }
 
@@ -6634,6 +6681,274 @@ mod tests {
         assert_eq!(owner(), before);
         eprintln!(
             "ACTUAL DISCRETE POINT LIGHT PICTURES NATIVE EXECUTED: exact lists, loupe, saved picture, no paint change"
+        );
+    }
+
+    #[test]
+    fn actual_studio_turn_admission_preserves_generated_quaternion_components_and_normalizes_legacy() {
+        let bits = |q: [f32; 4]| q.map(f32::to_bits);
+        let mut former_changes = 0;
+        for i in 0..2048 {
+            let yaw = i as f32 * std::f32::consts::TAU / 2048.0 - std::f32::consts::PI;
+            for j in 0..=32 {
+                let pitch = super::STUDIO_LOWEST + (super::STUDIO_HIGHEST - super::STUDIO_LOWEST) * j as f32 / 32.0;
+                let rotation = super::Orbit::rotation_of(yaw, pitch);
+                assert_eq!(super::unit_turn(rotation).map(bits), Some(bits(rotation)));
+                let length = rotation.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let former = rotation.map(|v| v / length);
+                former_changes += usize::from(bits(former) != bits(rotation));
+                if j == 0 || j == 32 {
+                    let orbit = super::Orbit { target: [0.0; 3], rotation, distance: 22.0, fov: 0.7 };
+                    let (_, recovered) = super::yaw_pitch(&orbit);
+                    assert!((recovered - pitch).abs() <= super::STUDIO_PITCH_ROUNDOFF);
+                }
+            }
+        }
+        assert!(former_changes > 0, "the old saved-turn normalization really changed generated components");
+        let unit = super::unit_turn([1.0, 2.0, 3.0, 4.0]).unwrap();
+        assert_eq!(super::unit_turn(unit).map(bits), Some(bits(unit)));
+        assert_eq!(super::unit_turn([0.0, 0.0, 0.0, 2.0]), Some([0.0, 0.0, 0.0, 1.0]));
+        for invalid in [[0.0; 4], [0.0, 0.0, 0.0, 1e-5], [f32::NAN; 4], [f32::INFINITY; 4]] {
+            assert_eq!(super::unit_turn(invalid), None);
+        }
+    }
+
+    #[test]
+    fn actual_model_studio_move_turn_cancel_are_finite_current_and_persist_exact_owners() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Light Turn".into(), 64).unwrap();
+        let front = super::ModelLight { x: 0.0, y: 0.0, z: 4.0, hue: 0.0, saturation: 0.0, intensity: 0.6 };
+        s.set_model_lights(vec![front]);
+        assert!(s.set_model_texture(0, 0, [170u8, 100, 60, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 1, [95u8, 95, 95, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL LIGHT MOVE TURN GPU");
+        }
+        frame(&s, 200);
+        s.choose_channel_tile(1);
+        frame(&s, 200);
+        s.set_color(1.0, 1.0, 1.0);
+        dab(&s);
+        assert!(s.info().can_undo);
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            assert!(st.frame_thread.is_none() && st.lapse_wanted.is_none());
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.orbit().unwrap(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+                scene.exposure,
+                scene.environment_name.clone(),
+            )
+        };
+        let before = owner();
+        let state = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let view = scene.view.as_ref().unwrap();
+            (
+                scene.light_turn,
+                scene.light_turn_kept,
+                scene.studio,
+                scene.lights.clone(),
+                view.light_turn,
+                view.lights.clone(),
+                st.revision,
+                scene.studio_open,
+            )
+        };
+        let bits = |turn: Option<[f32; 4]>| turn.map(|q| q.map(f32::to_bits));
+        let assert_current = || {
+            let now = state();
+            assert_eq!(now.4.map(f32::to_bits), now.0.unwrap_or([0.0, 0.0, 0.0, 1.0]).map(f32::to_bits));
+            assert_eq!(now.5, now.3.iter().map(|light| light.to_gpu()).collect::<Vec<_>>());
+            assert_eq!(owner(), before);
+            now
+        };
+
+        s.set_lighting_studio(true);
+        let first = state();
+        assert_eq!(first.0, None);
+        s.studio_turn(0.0, 0.0);
+        s.studio_turn(f32::NAN, 12.0);
+        s.studio_turn(0.0, f32::INFINITY);
+        s.move_model_light(0, 0.0, 0.0);
+        s.move_model_light(0, f32::INFINITY, 0.0);
+        s.move_model_light(u32::MAX, 12.0, 4.0);
+        assert_eq!(state(), first);
+
+        // The default studio's right axis is +X. A move beyond the already
+        // admitted X limit cannot adopt its camera turn or manufacture an edit.
+        s.set_model_light(0, super::ModelLight { x: 10000.0, ..front });
+        let at_bound = state();
+        s.move_model_light(0, 20.0, 0.0);
+        assert_eq!(state(), at_bound);
+        s.set_model_light(0, front);
+        let before_cancel = state();
+        s.studio_turn(10.0, 4.0);
+        let to_cancel = assert_current();
+        assert!(to_cancel.0.is_some());
+        assert_eq!(to_cancel.6, before_cancel.6 + 1);
+        s.put_back_light_turn();
+        let cancelled = assert_current();
+        assert_eq!((cancelled.0, cancelled.2), (None, None));
+        assert_eq!(cancelled.6, to_cancel.6 + 1);
+        s.put_back_light_turn();
+        assert_eq!(state(), cancelled);
+        s.set_lighting_studio(false);
+        frame(&s, 200);
+
+        let side = 13;
+        let capture = || {
+            let p = s.pick(100.0, 100.0, side).unwrap();
+            assert!(p.rgb.is_some() && !p.from_layer);
+            assert_eq!(owner(), before);
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let seen = scene.seen.as_ref().unwrap();
+            assert_eq!((seen.revision, seen.size), (st.revision, (200, 200)));
+            (p, seen.revision)
+        };
+        let control = |p: &crate::pick::Pick| {
+            frame(&s, 200);
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let pixels = scene
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(gpu, 200, 200, [f64::from(r), f64::from(g), f64::from(b), 1.0])
+                .unwrap();
+            assert_eq!(scene.seen.as_ref().unwrap().pixels, pixels);
+            assert_eq!(p.pixels, super::window_round(&pixels, (200, 200), (100.0, 100.0), side));
+        };
+        let baseline = capture();
+        s.set_lighting_studio(true);
+        s.studio_turn(32.0, 18.0);
+        let turned = assert_current();
+        assert_eq!(turned.6, baseline.1 + 1);
+        assert_eq!(bits(turned.0), bits(turned.2.map(|orbit| orbit.rotation)));
+        s.set_lighting_studio(false);
+        let lit = capture(); // new point-light orientation, before an ordinary window draw
+        assert_ne!(lit.0.pixels, baseline.0.pixels);
+        assert_eq!(lit.0.rgb, baseline.0.rgb);
+        control(&lit.0);
+
+        s.set_lighting_studio(true);
+        s.studio_turn(0.0, 100000.0);
+        let at_top = assert_current();
+        assert!((super::yaw_pitch(&at_top.2.unwrap()).1 - super::STUDIO_HIGHEST).abs() <= super::STUDIO_PITCH_ROUNDOFF);
+        s.studio_turn(0.0, 100000.0);
+        assert_eq!(state(), at_top, "another outward drag at the pitch stop is not an edit");
+        s.put_back_light_turn();
+        let restored = assert_current();
+        assert_eq!(bits(restored.0), bits(turned.0));
+        assert_eq!(restored.6, at_top.6 + 1);
+        assert_eq!(restored.2, None);
+        s.set_lighting_studio(false);
+        let again = capture();
+        assert_eq!(again.0.pixels, lit.0.pixels);
+        assert_ne!(again.1, lit.1);
+        control(&again.0);
+
+        // The original drag geometry: position on the actual studio camera
+        // follows the requested onscreen displacement at its own depth.
+        s.set_lighting_studio(true);
+        let from = s.model_light_on_screen(0).unwrap();
+        let before_move = state();
+        s.move_model_light(0, 12.0, -7.0);
+        let moved = assert_current();
+        let to = s.model_light_on_screen(0).unwrap();
+        assert!((to[0] - from[0] - 12.0).abs() < 0.03 && (to[1] - from[1] + 7.0).abs() < 0.03);
+        assert_ne!(moved.3, before_move.3);
+        assert_eq!(moved.6, before_move.6 + 1);
+        assert_eq!(bits(moved.0), bits(turned.0));
+        s.set_lighting_studio(false);
+
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-light-turn-move-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let persisted = || {
+            let now = assert_current();
+            s.save(path.clone()).unwrap(); // before a loupe or normal frame
+            assert_eq!(s.edits_saved(), Some(s.edits()));
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.join("artwork.json")).unwrap()).unwrap();
+            let saved: super::SavedModel = serde_json::from_value(value["model"].clone()).unwrap();
+            assert_eq!(bits(saved.light_turn), bits(now.0));
+            assert_eq!(saved.lights.as_ref(), Some(&now.3));
+            let reopened = CanvasSession::open_to_read(path.clone()).unwrap();
+            let st = reopened.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert_eq!(bits(scene.light_turn), bits(now.0));
+            assert_eq!(scene.lights, now.3);
+            assert_eq!(owner(), before);
+        };
+        persisted();
+        let n = super::THUMBNAIL_SIDE;
+        let saved_picture = crate::project::read_png(&dir.join("thumbnail.png"), n, n).unwrap();
+        frame(&s, 200);
+        let want = {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let pixels = st
+                .scene
+                .as_mut()
+                .unwrap()
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(gpu, n, n, [f64::from(r), f64::from(g), f64::from(b), 1.0])
+                .unwrap();
+            crate::project::thumbnail(&pixels, n, n, n).2
+        };
+        assert_eq!(saved_picture, want);
+        let moved_picture = capture();
+        assert_eq!(moved_picture.0.rgb, baseline.0.rgb);
+        assert_ne!(moved_picture.1, again.1);
+        control(&moved_picture.0);
+
+        // A very large but finite motion stays within the same saved position
+        // bounds as direct light editing, with no nonfinite coordinate published.
+        s.set_lighting_studio(true);
+        let before_large = state();
+        s.move_model_light(0, 1_000_000.0, -1_000_000.0);
+        let bounded = assert_current();
+        let light = bounded.3[0];
+        let position = [light.x, light.y, light.z];
+        assert!(position.into_iter().all(|v| v.is_finite() && v.abs() <= 10000.0));
+        assert!(position.into_iter().any(|v| v.abs() == 10000.0));
+        assert_eq!(bounded.6, before_large.6 + 1);
+        s.set_lighting_studio(false);
+        persisted();
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        eprintln!(
+            "ACTUAL MODEL LIGHT MOVE TURN NATIVE EXECUTED: finite bounds, exact no-ops, cancel, cache, view and save/reopen"
         );
     }
 
