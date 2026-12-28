@@ -1180,11 +1180,9 @@ impl CanvasSession {
 
     /// Shows or hides layer `id`: one step, named as measured ("Undo Toggle visibility").
     pub fn set_layer_visible(&self, id: u64, visible: bool) -> bool {
-        self.change(crate::message!("Toggle visibility"), |d| {
-            changed(d, id, |l| l.visible != visible)
-                .then(|| d.set_visible(LayerId(id), visible))
-                .filter(|ok| *ok)
-                .map(|_| ())
+        let differs = |d: &Document| changed(d, id, |l| l.visible != visible);
+        self.change_noted_if(crate::message!("Toggle visibility"), None, Some(&differs), |d| {
+            differs(d).then(|| d.set_visible(LayerId(id), visible)).filter(|ok| *ok).map(|_| ())
         })
         .is_some()
     }
@@ -1281,9 +1279,13 @@ impl CanvasSession {
     }
 
     pub fn set_layer_clipped(&self, id: u64, on: bool) -> bool {
-        self.change(if on { crate::message!("clip layer") } else { crate::message!("unclip layer") }, |d| {
-            changed(d, id, |l| l.clipped != on).then(|| d.set_clipped(LayerId(id), on)).filter(|ok| *ok).map(|_| ())
-        })
+        let differs = |d: &Document| changed(d, id, |l| l.clipped != on) && (!on || d.can_clip(LayerId(id)));
+        self.change_noted_if(
+            if on { crate::message!("clip layer") } else { crate::message!("unclip layer") },
+            None,
+            Some(&differs),
+            |d| differs(d).then(|| d.set_clipped(LayerId(id), on)).filter(|ok| *ok).map(|_| ()),
+        )
         .is_some()
     }
 
@@ -1326,8 +1328,13 @@ impl CanvasSession {
     }
 
     pub fn rename_layer(&self, id: u64, name: String) -> bool {
-        self.change(crate::message!("rename layer"), |d| {
-            changed(d, id, |l| l.name != name.trim()).then(|| d.rename(LayerId(id), &name)).filter(|ok| *ok).map(|_| ())
+        // The engine trims before retaining at most 256 characters. Compare
+        // that exact result, including a space at the truncation boundary.
+        let wanted = name.trim();
+        let differs =
+            |d: &Document| !wanted.is_empty() && changed(d, id, |l| !l.name.chars().eq(wanted.chars().take(256)));
+        self.change_noted_if(crate::message!("rename layer"), None, Some(&differs), |d| {
+            differs(d).then(|| d.rename(LayerId(id), &name)).filter(|ok| *ok).map(|_| ())
         })
         .is_some()
     }
@@ -1345,10 +1352,13 @@ impl CanvasSession {
     }
 
     pub fn set_background_visible(&self, visible: bool) -> bool {
-        self.change(
+        let differs = |d: &Document| d.background_visible != visible;
+        self.change_noted_if(
             if visible { crate::message!("show background") } else { crate::message!("hide background") },
+            None,
+            Some(&differs),
             |d| {
-                (d.background_visible != visible).then(|| {
+                differs(d).then(|| {
                     d.background_visible = visible;
                 })
             },
