@@ -1,5 +1,6 @@
 package hex.vncvltvred.menrva.mini
 
+import androidx.compose.ui.text.input.TextFieldValue
 import hex.vncvltvred.menrva.gallery.PALETTE_SLOTS
 import hex.vncvltvred.menrva.gallery.Palette
 import hex.vncvltvred.menrva.gallery.PaletteInsertion
@@ -45,7 +46,7 @@ class PaletteRenameOwnerTest {
         assertEquals(key.hashCode(), PaletteRowKey(editing).hashCode())
         names.begin(1, editing)
         val visit = checkNotNull(names.visit)
-        visit.draft = "My unfinished name"
+        visit.update(TextFieldValue("My unfinished name"))
 
         // The exact asynchronous Front publication may finish while the keyboard is still up.
         val held = CompletableDeferred<Unit>()
@@ -102,9 +103,9 @@ class PaletteRenameOwnerTest {
         names.begin(0, a)
         val currentA = checkNotNull(names.visit)
         assertNotSame(oldA, currentA)
-        currentA.draft = "Current draft"
-        oldA.draft = "Late text"
-        oldB.draft = "Another stale edit"
+        currentA.update(TextFieldValue("Current draft"))
+        oldA.update(TextFieldValue("Late text"))
+        oldB.update(TextFieldValue("Another stale edit"))
         names.finish(oldA)
         names.finish(oldB)
         assertSame(currentA, names.visit)
@@ -125,7 +126,7 @@ class PaletteRenameOwnerTest {
         // A new exact visit can commit, including intentional departure to another field.
         names.begin(0, replacement)
         val live = checkNotNull(names.visit)
-        live.draft = "Accepted"
+        live.update(TextFieldValue("Accepted"))
         val beforeRenameB = publication.snapshot.rows[1]
         names.begin(1, beforeRenameB)
         assertSame(replacement, writes.single().first)
@@ -136,7 +137,7 @@ class PaletteRenameOwnerTest {
         val freshB = publication.snapshot.rows[1]
         names.begin(1, freshB)
         val fresh = checkNotNull(names.visit)
-        fresh.draft = "Second"
+        fresh.update(TextFieldValue("Second"))
         names.finish(live)
         assertSame(fresh, names.visit)
         names.finish(fresh)
@@ -151,11 +152,14 @@ class PaletteRenameOwnerTest {
         assertTrue(source.contains("key(PaletteRowKey(p))"))
         assertTrue(source.contains("rename.row === p"))
         assertTrue(source.contains("key(rename) { PaletteNameField(rename,"))
-        assertTrue(source.contains("store.finishRename(rename)"))
-        assertTrue(source.contains("visit.draft, { visit.draft = it.take(64) }"))
-        assertTrue(source.contains("LaunchedEffect(visit) { focus.requestFocus() }"))
-        assertTrue(source.contains("if (f.isFocused) focused = true else if (focused) onDone()"))
-        assertTrue(source.contains("KeyboardActions { onDone() }"))
+        assertTrue(source.contains("PaletteNameField(rename, store.renameOwner, k, nameAt)"))
+        assertTrue(source.contains("visit.value,"))
+        assertTrue(source.contains("owner.edit(field, next)"))
+        assertTrue(source.contains("if (field != null && owner.owns(field)) focus.requestFocus()"))
+        assertTrue(source.contains("if (wasFocused && !focused) blur++"))
+        assertTrue(source.contains("withFrameNanos { }"))
+        assertTrue(source.contains("KeyboardActions(onDone = {"))
+        assertTrue(source.contains("owner.finish(field)"))
         assertTrue(source.contains("LaunchedEffect(added?.let(::PaletteRowKey), rename)"))
         assertTrue(source.contains("if (addedRow === was && renaming == null)"))
         assertTrue(source.contains("store.consumeAdded(added)"))

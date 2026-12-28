@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -34,6 +35,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,11 +50,16 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import hex.vncvltvred.menrva.gallery.InstallationPalettes
 import hex.vncvltvred.menrva.gallery.Palette
 import hex.vncvltvred.menrva.gallery.PaletteNotice
@@ -97,9 +105,12 @@ class PocketPaletteStore(private val scope: CoroutineScope, app: Application, pr
         if (addedRow === was && renaming == null) addedRow = null
     }
 
-    private val names = PaletteRenameOwner({ palettes }, store::rename)
-    internal val renameVisit: PaletteRenameVisit? get() = names.visit
-    val renaming: Int? get() = names.index
+    internal val renameOwner = PaletteRenameOwner({ palettes }, store::rename)
+    internal val renameVisit: PaletteRenameVisit? get() = renameOwner.visit
+    val renaming: Int? get() = renameOwner.index
+
+    internal fun resumeRenameHost(host: Any) = renameOwner.resume(host)
+    internal fun pauseRenameHost(host: Any) = renameOwner.pause(host)
 
     internal fun present(owner: Any) = store.present(owner) { notices ->
         say(tr("Palettes"), notices.joinToString("\n") {
@@ -124,8 +135,10 @@ class PocketPaletteStore(private val scope: CoroutineScope, app: Application, pr
     }
 
     /** Each explicit edit has its own draft and completion, even on the same retained row. */
-    internal fun beginRename(i: Int, was: Palette) = names.begin(i, was)
-    internal fun finishRename(visit: PaletteRenameVisit) = names.finish(visit)
+    internal fun beginRename(i: Int, was: Palette) = renameOwner.begin(i, was)
+
+    /** Explicit tab or panel departure keeps the current name, unlike Activity/view disposal. */
+    internal fun finishActiveRename() = renameOwner.finishActive()
 
     fun restoreExamples() = store.restoreExamples()
     fun makeActive(i: Int) = store.chooseDefault(i)
@@ -216,12 +229,56 @@ internal class PaletteRowKey(private val row: Palette) {
     override fun hashCode(): Int = System.identityHashCode(row)
 }
 
-/** A field's exact edit visit, retained when its actual row moves to another visible position. */
-internal class PaletteRenameVisit(val row: Palette, val index: Int) {
-    var draft by mutableStateOf("")
+/** A root identity is only a token, never an Activity retained by the ViewModel. */
+internal val LocalPaletteRenameHost = staticCompositionLocalOf<Any?> { null }
+
+/** Each resumed presentation and each mounted field gets a fresh, distinct receipt. */
+internal class PaletteRenamePresentation(val host: Any)
+internal class PaletteRenameField(val visit: PaletteRenameVisit, val presentation: PaletteRenamePresentation)
+
+/** Keep the existing 64-unit entry limit without splitting a Unicode scalar or its selection. */
+private fun limitedPaletteName(value: TextFieldValue): TextFieldValue? {
+    val text = value.text
+    var i = 0
+    while (i < text.length) {
+        val unit = text[i++]
+        when (unit) {
+            in '\uD800'..'\uDBFF' -> {
+                if (i == text.length || text[i] !in '\uDC00'..'\uDFFF') return null
+                i++
+            }
+            in '\uDC00'..'\uDFFF' -> return null
+        }
+    }
+    var end = minOf(64, text.length)
+    if (end in 1 until text.length && text[end - 1] in '\uD800'..'\uDBFF') end--
+    val kept = text.substring(0, end)
+    fun boundary(offset: Int): Int {
+        val at = offset.coerceIn(0, end)
+        return if (at in 1 until end && kept[at] in '\uDC00'..'\uDFFF') at - 1 else at
+    }
+    val selection = TextRange(boundary(value.selection.start), boundary(value.selection.end))
+    val composition = value.composition?.takeIf { boundary(it.start) == it.start && boundary(it.end) == it.end }
+    return TextFieldValue(kept, selection, composition)
 }
 
-/** Keep the usual Return or focus-loss rename, but only for the initiating visit and live row. */
+/** The actual row's unfinished name and UTF-16 selection survive a view/Activity recreation. */
+internal class PaletteRenameVisit(val row: Palette, val index: Int) {
+    var value by mutableStateOf(TextFieldValue(""))
+        private set
+    val draft: String get() = value.text
+
+    fun update(next: TextFieldValue) {
+        limitedPaletteName(next)?.let { value = it }
+    }
+
+    // Composition belongs to the retired native IME; its accepted text and selection do not.
+    fun retireIme() {
+        if (value.composition != null) value = value.copy(composition = null)
+    }
+}
+
+/** Keep the usual Return or intentional departure, but only for the current visit and field. */
 internal class PaletteRenameOwner(
     private val rows: () -> List<Palette>,
     private val rename: (Int, String) -> Unit,
@@ -229,6 +286,54 @@ internal class PaletteRenameOwner(
     private var active by mutableStateOf<PaletteRenameVisit?>(null, referentialEqualityPolicy())
     val index: Int? get() = active?.let { paletteNow(rows(), it.index, it.row) }
     val visit: PaletteRenameVisit? get() = active?.takeIf { index != null }
+
+    var presentation by mutableStateOf<PaletteRenamePresentation?>(null, referentialEqualityPolicy())
+        private set
+    var field: PaletteRenameField? = null
+        private set
+
+    private fun retireField() {
+        active?.retireIme()
+        field = null
+    }
+
+    fun resume(host: Any) {
+        if (presentation?.host === host) return
+        retireField()
+        presentation = PaletteRenamePresentation(host)
+    }
+
+    fun pause(host: Any) {
+        if (presentation?.host !== host) return
+        retireField()
+        presentation = null
+    }
+
+    fun attach(next: PaletteRenameField) {
+        if (presentation !== next.presentation || visit !== next.visit) return
+        if (field === next) return
+        retireField()
+        field = next
+    }
+
+    fun detach(old: PaletteRenameField) {
+        if (field === old) retireField()
+    }
+
+    fun owns(was: PaletteRenameField): Boolean =
+        field === was && presentation === was.presentation && visit === was.visit
+
+    fun edit(was: PaletteRenameField, next: TextFieldValue) {
+        if (owns(was)) was.visit.update(next)
+    }
+
+    fun finish(was: PaletteRenameField) {
+        if (owns(was)) finish(was.visit)
+    }
+
+    fun finishActive() {
+        active?.let(::finish)
+    }
 
     fun begin(i: Int, was: Palette) {
         val at = paletteNow(rows(), i, was) ?: return
@@ -244,6 +349,7 @@ internal class PaletteRenameOwner(
 
     fun finish(visit: PaletteRenameVisit) {
         if (active !== visit) return
+        retireField()
         active = null
         val name = visit.draft.trim()
         if (name.isEmpty()) return
@@ -507,7 +613,7 @@ private fun PaletteCard(
         // a tap on the name renames it: typed afresh over the old name, kept at Return
         val nameAt = Modifier.offset(if (active) s.NameX else s.NameXUnchecked, s.NameBaseline - 14.dp).width(stretched(260.dp, extra))
         if (rename != null && rename.row === p) {
-            key(rename) { PaletteNameField(rename, k, nameAt) { store.finishRename(rename) } }
+            key(rename) { PaletteNameField(rename, store.renameOwner, k, nameAt) }
         } else {
             Text(
                 p.name, nameAt.clickable { store.beginRename(i, p) }, color = k.name,
@@ -540,31 +646,64 @@ private fun PaletteCard(
  * what was typed in this exact visit (a blank name keeps the old one).
  */
 @Composable
-private fun PaletteNameField(visit: PaletteRenameVisit, k: PaletteColors, modifier: Modifier, onDone: () -> Unit) {
+internal fun PaletteNameField(visit: PaletteRenameVisit, owner: PaletteRenameOwner, k: PaletteColors, modifier: Modifier) {
     val c = LocalPocketColors.current
-    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
-    var focused by remember { mutableStateOf(false) }
-    LaunchedEffect(visit) { focus.requestFocus() }
-    androidx.compose.foundation.text.BasicTextField(
-        visit.draft, { visit.draft = it.take(64) },
-        modifier.focusRequester(focus).onFocusChanged { f ->
-            if (f.isFocused) focused = true else if (focused) onDone()
-        },
-        textStyle = androidx.compose.ui.text.TextStyle(color = k.name, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold),
-        singleLine = true,
-        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-            capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Sentences,
-            imeAction = androidx.compose.ui.text.input.ImeAction.Default,
-        ),
-        keyboardActions = androidx.compose.foundation.text.KeyboardActions { onDone() },
-        cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
-        decorationBox = { inner ->
-            Box {
-                if (visit.draft.isEmpty()) Text(visit.row.name, color = k.placeholder, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                inner()
-            }
-        },
-    )
+    val host = LocalPaletteRenameHost.current
+    val presentation = owner.presentation?.takeIf { it.host === host }
+    val field = remember(visit, presentation) { presentation?.let { PaletteRenameField(visit, it) } }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val view = LocalView.current
+    // The old input connection must have its own closure and composition, even if the retained
+    // row and draft are the same after an Activity is recreated or paused and resumed.
+    key(field) {
+        val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+        var focused by remember { mutableStateOf(false) }
+        var blur by remember { mutableStateOf(0) }
+        DisposableEffect(field) {
+            if (field != null) owner.attach(field)
+            onDispose { if (field != null) owner.detach(field) }
+        }
+        LaunchedEffect(field) {
+            if (field != null && owner.owns(field)) focus.requestFocus()
+        }
+        LaunchedEffect(blur) {
+            if (blur == 0 || field == null) return@LaunchedEffect
+            // A focus callback during teardown can precede lifecycle disposal. Wait for the
+            // live field/window, rather than committing an unfinished name on recreation.
+            withFrameNanos { }
+            if (!focused && view.isAttachedToWindow && view.hasWindowFocus() &&
+                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            ) owner.finish(field)
+        }
+        androidx.compose.foundation.text.BasicTextField(
+            visit.value,
+            { next ->
+                if (field != null && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) owner.edit(field, next)
+            },
+            modifier.focusRequester(focus).onFocusChanged { f ->
+                val wasFocused = focused
+                focused = f.isFocused
+                if (wasFocused && !focused) blur++
+            },
+            enabled = field != null,
+            textStyle = androidx.compose.ui.text.TextStyle(color = k.name, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold),
+            singleLine = true,
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Sentences,
+                imeAction = androidx.compose.ui.text.input.ImeAction.Done,
+            ),
+            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = {
+                if (field != null && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) owner.finish(field)
+            }),
+            cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
+            decorationBox = { inner ->
+                Box {
+                    if (visit.draft.isEmpty()) Text(visit.row.name, color = k.placeholder, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    inner()
+                }
+            },
+        )
+    }
 }
 
 /** The "…" menu: Set as active (unless it is), Rename, Duplicate, Share | Delete, which asks first. */

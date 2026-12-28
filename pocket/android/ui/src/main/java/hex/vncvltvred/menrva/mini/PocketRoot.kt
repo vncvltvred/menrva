@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -40,22 +41,33 @@ fun PocketRoot(vm: PocketViewModel = viewModel(), shareLog: (() -> Unit)? = null
     if (!view.isInEditMode) SideEffect { systemBarIcons(view, light) }
     // the app coming to the front or going away: the open artwork's canvas follows, saved as it goes
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, vm) {
+    val renameHost = remember(lifecycle, vm) { Any() }
+    DisposableEffect(lifecycle, vm, renameHost) {
         val palettePresenter = Any()
         val watch = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) vm.appInFront(true)
-            if (event == Lifecycle.Event.ON_RESUME) vm.palettes.present(palettePresenter)
-            if (event == Lifecycle.Event.ON_PAUSE) vm.palettes.dismiss(palettePresenter)
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.palettes.resumeRenameHost(renameHost)
+                vm.palettes.present(palettePresenter)
+            }
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                vm.palettes.pauseRenameHost(renameHost)
+                vm.palettes.dismiss(palettePresenter)
+            }
             if (event == Lifecycle.Event.ON_STOP) vm.appInFront(false)
         }
         lifecycle.addObserver(watch)
         onDispose {
+            vm.palettes.pauseRenameHost(renameHost)
             vm.palettes.dismiss(palettePresenter)
             lifecycle.removeObserver(watch)
         }
     }
     PocketTheme(light = vm.lightInterface) {
-        CompositionLocalProvider(LocalInterfaceSwitch provides switchInterface, LocalShareLog provides shareLog) {
+        CompositionLocalProvider(
+            LocalInterfaceSwitch provides switchInterface, LocalShareLog provides shareLog,
+            LocalPaletteRenameHost provides renameHost,
+        ) {
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 CompositionLocalProvider(LocalWidthExtra provides widthExtra(maxWidth, maxWidth > maxHeight)) {
                     when (vm.screen) {

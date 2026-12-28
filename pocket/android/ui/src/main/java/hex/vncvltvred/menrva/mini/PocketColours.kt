@@ -216,7 +216,8 @@ fun rgbaPicture(bytes: ByteArray, side: Int): ImageBitmap? {
 @Composable
 fun ColoursSheet(vm: PocketViewModel, session: CanvasSession) {
     val c = LocalPocketColors.current
-    var tab by remember { mutableStateOf(ColourTab.Disc) }
+    // A recreated Activity restores an unfinished retained palette name, not a fresh Disc tab.
+    var tab by remember { mutableStateOf(if (vm.palettes.renameVisit != null) ColourTab.Palettes else ColourTab.Disc) }
     val rev = vm.revision
     val rgb = remember(rev) { rgbOf(session.color()) }
     // the colour as the panel opened, for a plugin's swatch of the colour before
@@ -243,7 +244,10 @@ fun ColoursSheet(vm: PocketViewModel, session: CanvasSession) {
     ) {
         if (tab == ColourTab.Palettes) PalettesPage(vm, Modifier.weight(1f)) else ColourPickers(vm, session, tab, rgb, opened, hue, hsv, ::pick)
         if (tall) HistoryBlock(vm, tab.expandedHeight - tab.sheetHeight)
-        ColourTabs(tab) { tab = it }
+        ColourTabs(tab) {
+            if (tab == ColourTab.Palettes && it != tab) vm.palettes.finishActiveRename()
+            tab = it
+        }
     }
 }
 

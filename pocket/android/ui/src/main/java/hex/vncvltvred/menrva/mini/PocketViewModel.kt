@@ -415,12 +415,14 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var cursor by mutableStateOf<BrushCursorAt?>(null)
         private set
 
-    /** The panel open over the canvas, if any. A studio closes on an actual panel transition, not a view disposal. */
+    /** The panel open over the canvas, if any. Edits close on actual transitions, not view disposal. */
     private var shownPanel by mutableStateOf<Panel?>(null)
     var panel: Panel?
         get() = shownPanel
         private set(value) {
             val closesStudio = shownPanel == Panel.Studio && value != Panel.Studio
+            val closesPaletteRename = shownPanel == Panel.Colours && value != Panel.Colours
+            if (closesPaletteRename) palettes.finishActiveRename()
             shownPanel = value
             if (closesStudio) studioVisits.current(session)?.let {
                 if (finishStudioVisit(it, StudioExit.PanelClose)) libraryChanged()
