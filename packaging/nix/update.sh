@@ -41,7 +41,7 @@ checksum_line='^([0-9a-f]{64}) [ *](.+)$'
 # when escaping a filename containing a backslash, newline or carriage return.
 # Even an incomplete tagged record belongs to this grammar, not the
 # whitespace-token scan for malformed untagged records.
-tagged_prefix='^[[:blank:]]*(\\)?SHA256[[:blank:]]+\((.*)$'
+tagged_prefix='^[[:blank:]]*(\\)?SHA256[[:blank:]]*\((.*)$'
 tagged_name='^(.*)\)([[:blank:]]*=|[[:blank:]]*$)'
 candidate() {
   case "$1" in
@@ -66,17 +66,29 @@ while IFS= read -r line; do
     fi
     continue
   fi
+  # A grammatically complete untagged record names the entire filename
+  # after the mode byte. A selected basename inside an unrelated filename
+  # is not a record for the selected asset.
+  if [[ "$line" =~ $checksum_line ]]; then
+    digest="${BASH_REMATCH[1]}"
+    file="${BASH_REMATCH[2]}"
+    if candidate "$file"; then
+      seen["$file"]=1
+      if [[ -n "${digests[$file]+present}" ]]; then
+        invalid["$file"]=1
+      else
+        digests["$file"]="$digest"
+      fi
+    fi
+    continue
+  fi
+  # Incomplete or malformed rows still fail closed for a named candidate.
   IFS=$' \t' read -r -a words <<<"$line"
   for word in "${words[@]}"; do
     file="${word#\*}"
     if candidate "$file"; then
       seen["$file"]=1
-      if [[ ! "$line" =~ $checksum_line || "${BASH_REMATCH[2]}" != "$file" ||
-            -n "${digests[$file]+present}" ]]; then
-        invalid["$file"]=1
-      else
-        digests["$file"]="${BASH_REMATCH[1]}"
-      fi
+      invalid["$file"]=1
     fi
   done
 done <<<"$SUMS"
