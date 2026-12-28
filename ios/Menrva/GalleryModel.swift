@@ -203,6 +203,10 @@ final class GalleryModel {
 
     private func publishGalleryEntries(_ shown: [GalleryEntry]) {
         retireDeletionReview(report: true)
+        let retiredListing = earlierCopyListing
+        openingOwner.retire(listing: retiredListing)
+        if endedOpening?.listing == retiredListing { endedOpening = nil }
+        OpenCanvas.shared.retireReviewedOpening(listing: retiredListing)
         entries = shown
         earlierCopyListingOwner.published()
     }
@@ -224,8 +228,17 @@ final class GalleryModel {
     /// animated export it was being opened for.
     private(set) var endedOpening: GalleryOpeningQuestion?
     private var openingVisit = UUID()
+    private var openingOwner = CanvasOpeningOwner()
     /// An artwork is being read to open, off the main thread.
-    private(set) var loadingArtwork = false
+    var loadingArtwork: Bool { openingOwner.current != nil }
+
+    func openingRouteCurrent(_ route: GalleryOpeningRoute) -> Bool {
+        route.matches(visit: openingVisit, listing: earlierCopyListing)
+    }
+
+    func canPublish(_ origin: OpenArtworkOrigin) -> Bool {
+        origin.canPublish(visit: openingVisit, listing: earlierCopyListing, store: Gallery.store)
+    }
     private(set) var earlierCopyBusy = false
     private var deletionOwner = GalleryDeletionOwner()
     private(set) var deletionQuestion: GalleryDeletionQuestion?
@@ -346,7 +359,11 @@ final class GalleryModel {
             gridAt = .zero
             backAt = .zero
         }
+        let retiredVisit = openingVisit
         openingVisit = UUID()
+        openingOwner.retire(visit: retiredVisit)
+        if endedOpening?.visit == retiredVisit { endedOpening = nil }
+        OpenCanvas.shared.retireReviewedOpening(visit: retiredVisit)
         openStack = dir.map { ($0, name) }
         reload()
     }
@@ -573,8 +590,8 @@ final class GalleryModel {
               listing: UUID? = nil, reviewed: GalleryMobileOpen? = nil) {
         guard !loadingArtwork, !OpenCanvas.shared.opening, OpenCanvas.shared.model == nil, !earlierCopyBusy else { return }
         if let listing, !earlierCopyListingOwner.owns(a, listing: listing, artworks: artworks) { return }
-        let visit = openingVisit
-        loadingArtwork = true
+        let route = GalleryOpeningRoute(visit: openingVisit, listing: listing)
+        guard let ticket = openingOwner.begin(route: route) else { return }
         opener.async { [weak self] in
             let receipt = reviewed ?? onBigStack { Gallery.store.captureMobileOpen(shown: a) }
             let valid = receipt?.artwork().dir == a.dir
@@ -595,17 +612,18 @@ final class GalleryModel {
             }
             DispatchQueue.main.async {
                 guard let self else { session?.releaseCanvas(); return }
-                self.loadingArtwork = false
-                guard self.openingVisit == visit, OpenCanvas.shared.model == nil, !OpenCanvas.shared.opening,
-                      listing == nil || self.earlierCopyListing == listing else {
+                guard self.openingOwner.consume(ticket), self.openingRouteCurrent(route),
+                      OpenCanvas.shared.model == nil, !OpenCanvas.shared.opening else {
                     session?.releaseCanvas()
                     return
                 }
                 if ended, let receipt {
-                    self.endedOpening = GalleryOpeningQuestion(artwork: a, animated: animated, listing: listing, visit: visit, review: receipt)
-                } else if let session {
-                    self.onOpen(OpenArtwork(session: session, dir: a.dir, animated: animated))
+                    self.endedOpening = GalleryOpeningQuestion(artwork: a, animated: animated, listing: route.listing, visit: route.visit, review: receipt)
+                } else if let session, let receipt {
+                    self.onOpen(OpenArtwork(session: session, dir: a.dir, animated: animated,
+                        origin: .reviewed(review: receipt, route: route)))
                 } else {
+                    session?.releaseCanvas()
                     self.message = tr("This artwork can't be opened.")
                 }
             }
@@ -629,14 +647,12 @@ final class GalleryModel {
     /// Widget lookup is one accepted operation, before any asynchronous read.
     func openMostRecent() {
         guard !loadingArtwork, !OpenCanvas.shared.opening, OpenCanvas.shared.model == nil, !earlierCopyBusy else { return }
-        let visit = openingVisit
-        loadingArtwork = true
+        let route = GalleryOpeningRoute(visit: openingVisit, listing: nil)
+        guard let ticket = openingOwner.begin(route: route) else { return }
         opener.async { [weak self] in
             let review = Gallery.store.captureMobileRecentOpen()
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.loadingArtwork = false
-                guard self.openingVisit == visit, let review else { return }
+                guard let self, self.openingOwner.consume(ticket), self.openingRouteCurrent(route), let review else { return }
                 self.open(review.artwork(), reviewed: review)
             }
         }
@@ -976,7 +992,7 @@ final class GalleryModel {
                 Gallery.store.discard(dir: dir)
             } else if open {
                 do {
-                    toOpen = try OpenArtwork(session: CanvasSession.open(dir: dir), dir: dir)
+                    toOpen = try OpenArtwork(session: CanvasSession.open(dir: dir), dir: dir, origin: .savedImport)
                 } catch {
                     // it is in the gallery: only its opening now went wrong
                     AppLog.error("import", "a \(kind) file brought in couldn't be opened: \(ImportProblem.reason(error))")

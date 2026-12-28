@@ -59,12 +59,82 @@ struct MenrvaApp: App {
     }
 }
 
+/// The route from which a saved Gallery artwork was admitted. Recent has
+/// no displayed listing, but it still belongs to a single Gallery visit.
+struct GalleryOpeningRoute: Equatable {
+    let visit: UUID
+    let listing: UUID?
+
+    func matches(visit: UUID, listing: UUID) -> Bool {
+        self.visit == visit && (self.listing == nil || self.listing == listing)
+    }
+}
+
+struct CanvasOpeningTicket: Equatable {
+    let id = UUID()
+    let route: GalleryOpeningRoute?
+}
+
+/// Used by both native Gallery preparation and the later brush-library
+/// preparation. Retirement is logical: the old worker still owns its
+/// result until it actually finishes, and cannot clear a newer question.
+struct CanvasOpeningOwner {
+    private(set) var current: CanvasOpeningTicket?
+
+    mutating func begin(route: GalleryOpeningRoute?) -> CanvasOpeningTicket? {
+        guard current == nil else { return nil }
+        let ticket = CanvasOpeningTicket(route: route)
+        current = ticket
+        return ticket
+    }
+
+    mutating func consume(_ ticket: CanvasOpeningTicket) -> Bool {
+        guard current == ticket else { return false }
+        current = nil
+        return true
+    }
+
+    mutating func retire(visit: UUID) {
+        if current?.route?.visit == visit { current = nil }
+    }
+
+    mutating func retire(listing: UUID) {
+        if current?.route?.listing == listing { current = nil }
+    }
+
+    mutating func retire() { current = nil }
+}
+
+enum OpenArtworkOrigin {
+    case new
+    case savedImport
+    case reviewed(review: GalleryMobileOpen, route: GalleryOpeningRoute)
+
+    var route: GalleryOpeningRoute? {
+        if case let .reviewed(_, route) = self { return route }
+        return nil
+    }
+
+    var mayKeepAside: Bool {
+        if case .new = self { return true }
+        return false
+    }
+
+    func canPublish(visit: UUID, listing: UUID, store: ArtworkStore) -> Bool {
+        if case let .reviewed(review, route) = self {
+            return route.matches(visit: visit, listing: listing) && store.mobileOpenCurrent(review: review)
+        }
+        return true
+    }
+}
+
 /// An artwork open on the canvas, and its folder in the gallery; opened from the gallery's Share for
 /// an animated export alone, which format.
 struct OpenArtwork {
     let session: CanvasSession
     let dir: String
     var animated: AnimatedFormat? = nil
+    var origin: OpenArtworkOrigin = .new
 }
 
 /// The artwork open on the canvas (none while the gallery shows), and opening one, kept out of the
@@ -85,20 +155,55 @@ final class OpenCanvas {
     @ObservationIgnored private var activityLogged: (at: Date, activity: Activity)?
 
     /// An artwork is about to show: its brushes are being read.
-    private(set) var opening = false
+    private var openingOwner = CanvasOpeningOwner()
+    @ObservationIgnored private var preparingSession: CanvasSession?
+    var opening: Bool { openingOwner.current != nil }
+
+    func retireReviewedOpening(visit: UUID) {
+        openingOwner.retire(visit: visit)
+        if openingOwner.current == nil { preparingSession = nil }
+    }
+
+    func retireReviewedOpening(listing: UUID) {
+        openingOwner.retire(listing: listing)
+        if openingOwner.current == nil { preparingSession = nil }
+    }
 
     /// An artwork opened from the gallery (or made, or brought in), shown once its brushes are read: off
     /// the main thread, as the last artwork's may still be being kept.
     func open(_ artwork: OpenArtwork) {
         // another is open by now (a photo or a big artwork was still being read): never put in its place,
         // the canvas would go on showing that one while the bars and the saves are this one's
-        guard model == nil, !opening else {
+        guard model?.session !== artwork.session, preparingSession !== artwork.session else { return }
+        guard model == nil, !opening,
+              artwork.origin.route.map({ GalleryModel.shared.openingRouteCurrent($0) }) ?? true,
+              let ticket = openingOwner.begin(route: artwork.origin.route)
+        else {
             keepAside(artwork)
             return
         }
-        opening = true
+        preparingSession = artwork.session
         CanvasModel.openBrushes(of: artwork.session) { [self] in
-            opening = false
+            // The old brush reader has finally returned. It owns only its
+            // own result, not whichever artwork is preparing now.
+            guard preparingSession === artwork.session, openingOwner.consume(ticket) else {
+                keepAside(artwork)
+                return
+            }
+            preparingSession = nil
+            guard model == nil else {
+                keepAside(artwork)
+                return
+            }
+            // Final cheap native directory/marker check immediately before
+            // constructing the canvas model, zoom or animated export.
+            guard GalleryModel.shared.canPublish(artwork.origin) else {
+                artwork.session.releaseCanvas()
+                if let route = artwork.origin.route, GalleryModel.shared.openingRouteCurrent(route) {
+                    GalleryModel.shared.message = tr("This artwork can't be opened.")
+                }
+                return
+            }
             brushesOpened(artwork)
         }
     }
@@ -121,8 +226,18 @@ final class OpenCanvas {
     /// A new `artwork` that came while another is open saved into the gallery beside it (one opened
     /// from there is there already).
     private func keepAside(_ artwork: OpenArtwork) {
+        guard model?.session !== artwork.session, preparingSession !== artwork.session else { return }
+        // An already-saved artwork that lost admission is never saved as a
+        // newly imported one, even if someone removed/replaced its path.
+        guard artwork.origin.mayKeepAside else {
+            artwork.session.releaseCanvas()
+            return
+        }
         let document = URL(fileURLWithPath: artwork.dir).appendingPathComponent("artwork.json").path
-        guard !FileManager.default.fileExists(atPath: document) else { return }
+        guard !FileManager.default.fileExists(atPath: document) else {
+            artwork.session.releaseCanvas()
+            return
+        }
         Gallery.closingSaves += 1
         DispatchQueue.global(qos: .userInitiated).async {
             var failure: String?
@@ -138,11 +253,15 @@ final class OpenCanvas {
 
     /// `model` on the canvas in place of the gallery.
     func show(_ model: CanvasModel) {
+        openingOwner.retire()
+        preparingSession = nil
         self.model = model
     }
 
     /// Back to the gallery.
     func close() {
+        openingOwner.retire()
+        preparingSession = nil
         model = nil
         exportOnly = false
     }
