@@ -2,6 +2,7 @@
 //! (`{"gradients": [{"name", "stops": [[position, 0xAARRGGBB], ...]}]}`), each change written at
 //! once; with nothing kept yet it holds ours.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -54,6 +55,31 @@ pub fn colour_at(g: &GradientInfo, p: f32) -> u32 {
     let mut stops = g.stops.clone();
     stops.sort_by(|a, b| a.position.total_cmp(&b.position));
     colour_at_sorted(&stops, g.interpolation, p)
+}
+
+/// A Rust-native, frame-local sampler for repeated positions on one exact gradient.
+/// Carry the original stop order through stable sorting (including equal positions),
+/// and never change or approximate the original stored RGB or interpolation mode.
+pub struct GradientSampler<'a> {
+    stops: Cow<'a, [GradientStop]>,
+    interpolation: u32,
+}
+
+impl<'a> GradientSampler<'a> {
+    pub fn new(gradient: &'a GradientInfo) -> Self {
+        let stops = if gradient.stops.windows(2).all(|pair| pair[0].position.total_cmp(&pair[1].position).is_le()) {
+            Cow::Borrowed(gradient.stops.as_slice())
+        } else {
+            let mut ordered = gradient.stops.clone();
+            ordered.sort_by(|a, b| a.position.total_cmp(&b.position));
+            Cow::Owned(ordered)
+        };
+        Self { stops, interpolation: gradient.interpolation }
+    }
+
+    pub fn colour_at(&self, p: f32) -> u32 {
+        colour_at_sorted(&self.stops, self.interpolation, p)
+    }
 }
 
 fn colour_at_sorted(stops: &[GradientStop], interpolation: u32, p: f32) -> u32 {
@@ -775,6 +801,57 @@ mod tests {
         assert!(gradient_preview_row(g.clone()).is_none());
         g.stops = vec![GradientStop { position: 0.5, rgb: 0 }; 4097];
         assert!(gradient_preview_row(g).is_none());
+    }
+
+    #[test]
+    fn native_gradient_sampler_reuses_exact_sorted_stops_and_stable_unsorted_copy() {
+        let stop = |position, rgb| GradientStop { position, rgb };
+        let authored = vec![
+            stop(0.5, 0xCC4010),
+            stop(1.0, 0x010203),
+            stop(-0.0, 0x123456),
+            stop(0.5, 0x81FF09),
+            stop(0.0, 0x708090),
+            stop(0.25, 0xABCDEF),
+        ];
+        let raw = |stops: &[GradientStop]| stops.iter().map(|s| (s.position.to_bits(), s.rgb)).collect::<Vec<_>>();
+        let mut cases = vec![
+            authored.clone(),
+            authored.iter().copied().rev().collect(),
+            vec![],
+            vec![stop(0.5, 0xF70981)],
+            vec![stop(f32::from_bits(0x7FC00001), 1), stop(1., 2), stop(f32::NEG_INFINITY, 3)],
+        ];
+        let mut ordered = authored.clone();
+        ordered.sort_by(|a, b| a.position.total_cmp(&b.position));
+        cases.push(ordered);
+        // Also exercise non-finite total-order keys and fallback interpolation without
+        // newly validating or normalizing the legacy scalar's accepted data.
+        let positions =
+            [-1., -0., 0., 0.25, 0.5, 0.5_f32.next_up(), 1., 2., f32::NEG_INFINITY, f32::INFINITY, f32::NAN];
+        for interpolation in [0, 1, 2, 3, 99] {
+            for stops in &cases {
+                let g = GradientInfo { name: String::new(), stops: stops.clone(), interpolation };
+                let before = raw(&g.stops);
+                let mut sorted = g.stops.clone();
+                sorted.sort_by(|a, b| a.position.total_cmp(&b.position));
+                let sampler = GradientSampler::new(&g);
+                let pointer = sampler.stops.as_ptr();
+                assert_eq!(raw(&sampler.stops), raw(&sorted));
+                if before == raw(&sorted) {
+                    assert!(matches!(&sampler.stops, Cow::Borrowed(_)));
+                    assert_eq!(pointer, g.stops.as_ptr(), "no stop allocation or copy for a sorted gradient");
+                } else {
+                    assert!(matches!(&sampler.stops, Cow::Owned(_)));
+                    assert_ne!(pointer, g.stops.as_ptr(), "one independent stable order for an unsorted gradient");
+                }
+                for p in positions.into_iter().chain((0..=1024).map(|k| k as f32 / 1024.)) {
+                    assert_eq!(sampler.colour_at(p), colour_at(&g, p), "scalar parity mode {interpolation}, p {p}");
+                    assert_eq!(sampler.stops.as_ptr(), pointer, "every query uses the same stop storage");
+                }
+                assert_eq!(raw(&g.stops), before, "the editor's exact persisted stop order and bits remain intact");
+            }
+        }
     }
 
     #[test]

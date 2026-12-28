@@ -10,7 +10,9 @@ use crate::scroll::ScrollArea;
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use menrva_core::{AdjustShown, CanvasSession, GradientEditSnapshot, GradientInfo, GradientStopColourEdit, Gradients};
+use menrva_core::{
+    AdjustShown, CanvasSession, GradientEditSnapshot, GradientInfo, GradientSampler, GradientStopColourEdit, Gradients,
+};
 use menrva_engine::profile::Profile;
 
 use crate::compact_colours::{CompactColours, Picked};
@@ -64,7 +66,8 @@ fn display_colour(rgb: u32, interpolation: u32) -> Color32 {
     Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-/// A gradient's displayed colour at `t` (0..1).
+/// Former scalar route, retained as the exact native comparison oracle.
+#[cfg(test)]
 fn colour_at(g: &GradientInfo, t: f32) -> Color32 {
     display_colour(menrva_core::gradient_colour_at(g, t), g.interpolation)
 }
@@ -88,6 +91,8 @@ fn interpolation_button(ui: &mut Ui, rect: Rect, current: u32) -> Option<u32> {
 /// `corner`.
 fn strip(ui: &Ui, rect: Rect, g: &GradientInfo, from: f32, to: f32, corner: f32) {
     let columns = rect.width().ceil() as usize;
+    // Prepare only for a painted column, and retain that exact stop order for the whole strip.
+    let mut sampler = None;
     for k in 0..columns {
         let x = rect.left() + k as f32 + 0.5;
         let t = (((x - rect.left()) / rect.width() - from) / (to - from).max(1e-6)).clamp(0.0, 1.0);
@@ -97,7 +102,9 @@ fn strip(ui: &Ui, rect: Rect, g: &GradientInfo, from: f32, to: f32, corner: f32)
             if edge < corner { corner - (corner * corner - (corner - edge).powi(2)).max(0.0).sqrt() } else { 0.0 };
         let bottom = rect.bottom() - cut;
         if bottom > rect.top() {
-            ui.painter().line_segment([pos2(x, rect.top()), pos2(x, bottom)], Stroke::new(1.0, colour_at(g, t)));
+            let sampler = sampler.get_or_insert_with(|| GradientSampler::new(g));
+            let fill = display_colour(sampler.colour_at(t), g.interpolation);
+            ui.painter().line_segment([pos2(x, rect.top()), pos2(x, bottom)], Stroke::new(1.0, fill));
         }
     }
 }
@@ -473,6 +480,109 @@ impl GradientMap {
 #[cfg(test)]
 mod interpolation_tests {
     use super::*;
+    #[test]
+    fn native_gradient_strip_sampler_matches_former_real_draw_commands_and_meshes() {
+        fn former_strip(ui: &Ui, rect: Rect, g: &GradientInfo, from: f32, to: f32, corner: f32) {
+            let columns = rect.width().ceil() as usize;
+            for k in 0..columns {
+                let x = rect.left() + k as f32 + 0.5;
+                let t = (((x - rect.left()) / rect.width() - from) / (to - from).max(1e-6)).clamp(0.0, 1.0);
+                let edge = (x - rect.left()).min(rect.right() - x);
+                let cut = if edge < corner {
+                    corner - (corner * corner - (corner - edge).powi(2)).max(0.0).sqrt()
+                } else {
+                    0.0
+                };
+                let bottom = rect.bottom() - cut;
+                if bottom > rect.top() {
+                    ui.painter()
+                        .line_segment([pos2(x, rect.top()), pos2(x, bottom)], Stroke::new(1.0, colour_at(g, t)));
+                }
+            }
+        }
+        let former = egui::Context::default();
+        let current = egui::Context::default();
+        let mut g = GradientInfo {
+            name: String::new(),
+            interpolation: 0,
+            stops: [
+                (0.5, 0xFF8000),
+                (1., 0x3599AA),
+                (-0., 0x337799),
+                (0.25, 0x80A050),
+                (0.5, 0x1020FF),
+                (0., 0x010203),
+            ]
+            .into_iter()
+            .map(|(position, rgb)| menrva_core::GradientStop { position, rgb })
+            .collect(),
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024., 480.));
+        let clip = Rect::from_min_max(pos2(20., 20.), pos2(900., 400.));
+        let width = 807.0;
+        let geometries = [
+            (Rect::from_min_size(pos2(30., 35.), vec2(108., 13.)), 0., 1., 9.),
+            (Rect::from_min_size(pos2(20., 70.), vec2(width, 44.)), 21. / width, 1. - 21. / width, 12.),
+            (Rect::from_min_size(pos2(-15.25, 130.5), vec2(107.25, 13.)), 0., 1., 9.),
+            (Rect::from_min_size(pos2(100., 170.), vec2(0., 44.)), 0., 1., 12.),
+        ];
+        let draw = |ctx: &egui::Context, old: bool, time: f64, g: &GradientInfo| {
+            ctx.clone().run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+                |ui| {
+                    ui.set_clip_rect(clip);
+                    for (rect, from, to, corner) in geometries {
+                        if old {
+                            former_strip(ui, rect, g, from, to, corner);
+                        } else {
+                            strip(ui, rect, g, from, to, corner);
+                        }
+                    }
+                },
+            )
+        };
+        let mut time = 0.0;
+        for sorted in [false, true] {
+            if sorted {
+                g.stops.sort_by(|a, b| a.position.total_cmp(&b.position));
+            }
+            for scale in [1., 1.5, 2.] {
+                former.set_pixels_per_point(scale);
+                current.set_pixels_per_point(scale);
+                for mode in [0, 1, 2, 3, 99] {
+                    g.interpolation = mode;
+                    time += 1. / 60.;
+                    let a = draw(&former, true, time, &g);
+                    let b = draw(&current, false, time, &g);
+                    assert_eq!(a.pixels_per_point, scale);
+                    assert_eq!(a.pixels_per_point, b.pixels_per_point);
+                    assert_eq!(a.shapes, b.shapes, "actual native strip geometry, clipping and colours");
+                    assert_eq!(
+                        a.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::LineSegment { .. })).count(),
+                        108 + 807 + 108,
+                        "actual sampled columns, including clipped card"
+                    );
+                    // This is a true rendering witness rather than a scalar-only comparison.
+                    let former_jobs = former.tessellate(a.shapes, a.pixels_per_point);
+                    let current_jobs = current.tessellate(b.shapes, b.pixels_per_point);
+                    assert!(!former_jobs.is_empty());
+                    assert_eq!(former_jobs.len(), current_jobs.len());
+                    for (a, b) in former_jobs.iter().zip(&current_jobs) {
+                        assert_eq!(a.clip_rect, b.clip_rect);
+                        let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) =
+                            (&a.primitive, &b.primitive)
+                        else {
+                            panic!("gradient strip uses ordinary line meshes");
+                        };
+                        assert_eq!(a.texture_id, b.texture_id);
+                        assert_eq!(a.indices, b.indices);
+                        assert_eq!(a.vertices, b.vertices);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn gradient_interpolation_desktop_actual_button_clicks_change_owned_preview() {
         let ctx = egui::Context::default();

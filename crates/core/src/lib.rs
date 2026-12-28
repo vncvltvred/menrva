@@ -447,7 +447,7 @@ pub use gestures::{
     modify_lit, stroke_turned_notice, tool_after_pick,
 };
 pub use gradients::{
-    GradientEditSnapshot, GradientInfo, GradientStop, GradientStopColourEdit, Gradients,
+    GradientEditSnapshot, GradientInfo, GradientSampler, GradientStop, GradientStopColourEdit, Gradients,
     colour_at as gradient_colour_at, gradient_preview_row,
 };
 pub use guide::{GuideInfo, GuideSliderField, GuideType, GuideUnit, SymmetryType};
