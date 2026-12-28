@@ -6766,7 +6766,7 @@ mod tests {
         // another frame can copy it into the view. A +90 degree yaw of the
         // shader's lighting turn maps camera +X to environment +Z, camera
         // +Z to environment -X (inverse basis). Studio uses its own orbit.
-        s.shared.lock().scene.as_mut().unwrap().light_turn = Some(Orbit::rotation_of(PI / 2.0, 0.0));
+        s.shared.lock().scene.as_mut().unwrap().light_turn = Some(super::Orbit::rotation_of(PI / 2.0, 0.0));
         let turned = report();
         for (i, prior) in [4, 5, 2, 3, 1, 0].into_iter().enumerate() {
             for (actual, expected) in turned.linear_rgb[i].iter().zip(first.linear_rgb[prior]) {
