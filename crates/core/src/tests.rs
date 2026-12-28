@@ -22219,6 +22219,87 @@ fn a_blend_mode_inside_a_group_blends_with_what_is_below_the_group() {
 }
 
 #[test]
+fn actual_hidden_masks_consumed_by_merge_down_and_picked_keep_visible_pixels_and_undo() {
+    use crate::history_size_tests::{gpu, new_canvas};
+    use crate::selection::SelectionJoin;
+    use menrva_engine::document::LayerId;
+    let gpu = gpu().expect("native hidden merge mask custody requires GPU"); // i18n: literal
+    for many in [false, true] {
+        for hidden_upper in [false, true] {
+            let s = new_canvas(&gpu, 32, 32);
+            let lower = s.shared.lock().doc.current();
+            s.set_color(1., 0., 0.);
+            assert!(s.fill_layer(lower.0));
+            let upper = LayerId(s.add_layer());
+            s.set_color(0., 0., 1.);
+            if !hidden_upper {
+                s.select_shape(false, 16., 0., 32., 32., SelectionJoin::Add);
+            }
+            assert!(s.fill_layer(upper.0));
+            if !hidden_upper {
+                s.select_none();
+            }
+            let upper_mask = LayerId(s.add_mask(upper.0).unwrap());
+            let lower_mask = LayerId(s.add_mask(lower.0).unwrap());
+            let hidden = if hidden_upper { upper_mask } else { lower_mask };
+            let visible = if hidden_upper { lower_mask } else { upper_mask };
+            s.set_color(0., 0., 0.);
+            assert!(s.fill_layer(hidden.0));
+            assert!(s.set_layer_visible(hidden.0, false));
+            let pair = if hidden_upper { [[0, 0, 255, 255]; 2] } else { [[255, 0, 0, 255], [0, 0, 255, 255]] };
+            assert_eq!([pixel(&s, 8, 16), pixel(&s, 24, 16)], pair);
+            assert!(s.set_layer_visible(hidden.0, true));
+            let showing = if hidden_upper { [[255, 0, 0, 255]; 2] } else { [[255; 4], [0, 0, 255, 255]] };
+            assert_eq!([pixel(&s, 8, 16), pixel(&s, 24, 16)], showing);
+            assert!(s.set_layer_visible(hidden.0, false));
+            assert!(s.select_layer(upper.0));
+            if many {
+                assert!(s.pick_layer(lower.0));
+            }
+            let merge = || if many { s.merge_picked() } else { s.merge_down(upper.0) };
+            let snap = || {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                let raw = [lower, upper, lower_mask, upper_mask]
+                    .into_iter()
+                    .map(|id| c.read_layer(g, id).unwrap())
+                    .collect::<Vec<_>>();
+                (st.doc.clone(), c.history_at(), st.revision, raw, c.read_composite(g).unwrap())
+            };
+            // Hidden is not exempt from the destructive lock or from the
+            // document/undo ownership of a consumed attached mask.
+            assert!(s.set_layer_locked(hidden.0, true));
+            let locked = snap();
+            assert!(!merge());
+            assert_eq!(snap(), locked);
+            assert!(s.set_layer_locked(hidden.0, false));
+            let before = snap();
+            assert!(merge());
+            let image = {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                assert_eq!(c.history_at().0, before.1.0 + 1);
+                assert!(st.doc.layer(hidden).is_none() && st.doc.layer(visible).is_none());
+                assert_eq!(c.read_layer(g, lower).unwrap(), before.4);
+                c.read_composite(g).unwrap()
+            };
+            assert_eq!(image, before.4);
+            assert!(s.undo().is_some());
+            let restored = snap();
+            assert_eq!(restored.0, before.0);
+            assert_eq!(restored.3, before.3);
+            assert_eq!(restored.4, before.4);
+            assert!(!restored.0.layer(hidden).unwrap().visible);
+            assert!(s.redo().is_some());
+            assert_eq!([pixel(&s, 8, 16), pixel(&s, 24, 16)], pair);
+            assert_eq!(gpu.errors(), 0);
+        }
+    }
+}
+
+#[test]
 fn a_mask_pinched_into_its_layer_is_applied_to_it() {
     let Some(s) = session(32, 32) else { return };
     let blue = s.layers()[0].id;

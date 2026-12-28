@@ -296,6 +296,78 @@ fn merging_picked_layers_applies_each_mask_first() {
 }
 
 #[test]
+fn hidden_consumed_mask_never_changes_merge_down_or_many_and_undo_preserves_its_bytes() {
+    use menrva_engine::geom::IRect;
+    for many in [false, true] {
+        for hidden_upper in [false, true] {
+            let Some((gpu, mut doc, mut canvas)) = setup() else { return };
+            let lower = doc.current();
+            let upper = doc.add_layer();
+            let upper_mask = doc.add_mask(upper).unwrap();
+            let lower_mask = doc.add_mask(lower).unwrap();
+            let hidden = if hidden_upper { upper_mask } else { lower_mask };
+            let visible = if hidden_upper { lower_mask } else { upper_mask };
+            let red = [255, 0, 0, 255];
+            let blue = [0, 0, 255, 255];
+            let black = [0, 0, 0, 255];
+            let count = (W * W) as usize;
+            let upper_bytes: Vec<u8> =
+                (0..W * W).flat_map(|i| if hidden_upper || i % W >= W / 2 { blue } else { [0; 4] }).collect();
+            canvas.put_layer(lower, red.repeat(count));
+            canvas.put_layer(upper, upper_bytes.clone());
+            canvas.put_layer(hidden, black.repeat(count));
+            canvas.put_layer(visible, vec![255; 4 * count]);
+            assert!(doc.set_visible(hidden, false));
+            let at = |doc: &mut Document, canvas: &mut Canvas, x| composite_at(&gpu, doc, canvas, x, 8);
+            let pair = if hidden_upper { [blue, blue] } else { [red, blue] };
+            assert_eq!([at(&mut doc, &mut canvas, 4), at(&mut doc, &mut canvas, 12)], pair);
+            // A genuine independently visible black mask still has its old
+            // effect. Only hidden masks are excluded from destructive baking.
+            assert!(doc.set_visible(hidden, true));
+            canvas.invalidate();
+            let showing = if hidden_upper { [red, red] } else { [[255; 4], blue] };
+            assert_eq!([at(&mut doc, &mut canvas, 4), at(&mut doc, &mut canvas, 12)], showing);
+            assert!(doc.set_visible(hidden, false));
+            canvas.invalidate();
+            canvas.render(&gpu, &mut doc, None);
+            let before = doc.clone();
+            let image = canvas.read_composite(&gpu).unwrap();
+            let before_steps = canvas.history_at().0;
+            let within = if hidden_upper { IRect::from_size(W, W) } else { IRect::new(8, 0, 16, 16) };
+            let masks = vec![(upper, upper_mask), (lower, lower_mask)];
+            if many {
+                canvas.merge_layers_with_masks(vec![upper], lower, masks, false, before.clone(), Some(within));
+                assert!(doc.finish_merge_chosen(lower, &[upper]));
+            } else {
+                canvas.merge_down_with_masks(upper, lower, masks, false, before.clone(), Some(within));
+                assert!(doc.finish_merge_down(upper));
+            }
+            canvas.render(&gpu, &mut doc, None);
+            assert_eq!(canvas.history_at().0, before_steps + 1);
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+            assert_eq!(canvas.read_layer(&gpu, lower).unwrap(), image);
+            assert!(doc.layer(hidden).is_none() && doc.layer(visible).is_none());
+
+            canvas.undo();
+            canvas.render(&gpu, &mut doc, None);
+            assert_eq!(doc, before);
+            assert!(!doc.layer(hidden).unwrap().visible);
+            assert!(doc.layer(visible).unwrap().visible);
+            assert_eq!(canvas.read_layer(&gpu, hidden).unwrap(), black.repeat(count));
+            assert_eq!(canvas.read_layer(&gpu, visible).unwrap(), vec![255; 4 * count]);
+            assert_eq!(canvas.read_layer(&gpu, upper).unwrap(), upper_bytes);
+            assert_eq!(canvas.read_layer(&gpu, lower).unwrap(), red.repeat(count));
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+            canvas.redo();
+            canvas.render(&gpu, &mut doc, None);
+            assert!(doc.layer(hidden).is_none() && doc.layer(visible).is_none());
+            assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+            assert_eq!(gpu.errors(), 0);
+        }
+    }
+}
+
+#[test]
 fn merging_onto_a_hidden_layer_keeps_only_what_showed() {
     let Some((gpu, mut doc, mut canvas)) = setup() else { return };
     // red all over, hidden; blue at the right above it

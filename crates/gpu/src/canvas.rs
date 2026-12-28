@@ -10103,8 +10103,8 @@ impl Canvas {
         self.merge_down_with_masks(upper, lower, Vec::new(), false, before, within);
     }
 
-    /// [`Canvas::merge_down`], each of `masks` (`upper` or `lower`, and its mask) applied to its
-    /// layer first in the same undo step, and with `drop_lower` (it is hidden: only what shows is
+    /// [`Canvas::merge_down`], each visible mask in `masks` (`upper` or `lower`, and its mask)
+    /// applied to its layer first in the same undo step (all consumed masks retained in `before`), and with `drop_lower` (it is hidden: only what shows is
     /// kept) `lower`'s own pixels let go first; the caller removes the masks with `upper`.
     pub fn merge_down_with_masks(
         &mut self,
@@ -10145,8 +10145,8 @@ impl Canvas {
         self.merge_layers_with_masks(uppers, lower, Vec::new(), false, before, within);
     }
 
-    /// [`Canvas::merge_layers`], each of `masks` (`lower` or one of `uppers`, and its mask)
-    /// applied to its layer first in the same undo step, and with `drop_lower` (it is hidden)
+    /// [`Canvas::merge_layers`], each visible mask in `masks` (`lower` or one of `uppers`, and its mask)
+    /// applied to its layer first in the same undo step (all consumed masks retained in `before`), and with `drop_lower` (it is hidden)
     /// `lower`'s own pixels let go first; the caller removes the masks too.
     pub fn merge_layers_with_masks(
         &mut self,
@@ -13413,6 +13413,7 @@ impl Canvas {
                         &mut uniforms,
                         (lower, opacity),
                         &masks,
+                        &before,
                         drop_lower,
                         within,
                     );
@@ -13440,6 +13441,7 @@ impl Canvas {
                         &mut uniforms,
                         (lower, opacity),
                         &masks,
+                        &before,
                         drop_lower,
                         within,
                     );
@@ -14829,11 +14831,12 @@ impl Canvas {
         self.dirty = self.dirty.union(rect);
     }
 
-    /// Before layers are blended into `lower` (the layer, and its opacity): each of `masks`
-    /// applied to its layer, and `lower` made as it showed: through its mask and at its opacity,
+    /// Before layers are blended into `lower` (the layer, and its opacity): each visible mask
+    /// applied to its layer, and `lower` made as it showed: through its visible mask and at its opacity,
     /// or, with `drop_lower` (it was hidden), its pixels let go. Returns what the step keeps: each
     /// layer changed so whole as it was (once each: a second copy would put back a changed one),
     /// else `lower` where the merge can change it (`within`; nothing for an empty box).
+    /// The pre-merge document retains all consumed masks, including hidden ones, for Undo.
     #[allow(clippy::too_many_arguments)]
     fn before_merge(
         &self,
@@ -14842,15 +14845,20 @@ impl Canvas {
         uniforms: &mut UniformData,
         (lower, opacity): (LayerId, f32),
         masks: &[(LayerId, LayerId)],
+        before: &Document,
         drop_lower: bool,
         within: Option<IRect>,
     ) -> Vec<Snapshot> {
+        // Same eligibility as ordinary compositing. Keep the original
+        // full consumed-mask list on the operation, but never bake a
+        // mask that the painter had hidden in its pre-merge document.
+        let visible = |mask| before.layer(mask).is_some_and(|l| l.visible);
         let mut pixels: Vec<Snapshot> = masks
             .iter()
-            .filter(|&&(layer, _)| layer != lower)
+            .filter(|&&(layer, mask)| layer != lower && visible(mask))
             .filter_map(|&(layer, mask)| self.masked_in_place(gpu, encoder, uniforms, layer, mask))
             .collect();
-        let lower_mask = masks.iter().find(|&&(layer, _)| layer == lower).map(|&(_, mask)| mask);
+        let lower_mask = masks.iter().find(|&&(layer, mask)| layer == lower && visible(mask)).map(|&(_, mask)| mask);
         let opacity = opacity.clamp(0.0, 1.0);
         if drop_lower || lower_mask.is_some() || opacity < 1.0 {
             pixels.extend(self.snapshot(gpu, encoder, lower, self.full()));
