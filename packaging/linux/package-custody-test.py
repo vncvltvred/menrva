@@ -912,6 +912,7 @@ def main():
         deb_invocation_fixtures(t/"deb-fixtures")
         cargo_artifact_fixtures(t/"cargo-fixtures")
         deb_output_fixtures(t/"deb-output-fixtures")
+        subprocess.run(["python3", "-B", str(P / "deb-removal-inventory-test.py")], check=True)
         nix_checksum_fixtures(t/"nix-checksum-fixtures")
         env=dict(os.environ, DIST=str(t/"dist"), CARGO_TARGET_DIR=str(t/"target"))
         for formats in ("", "   ", "rpm", "deb rpm", "deb deb", "tar\nappimage", "a*"):

@@ -88,11 +88,25 @@ foreign=(
   /usr/share/mime/packages/menrva-qualification-foreign.xml
   /usr/share/icons/hicolor/32x32/apps/menrva-qualification.keep
 )
-for path in "${owned[@]}" "${foreign[@]}"; do
+# Derive all payload leaves from the exact already-verified archive before
+# installing. The fixed list below remains a minimum identity assertion.
+all_paths="$(python3 -B "$here/deb-removal-inventory.py" archive "$package")"
+mapfile -t all_owned <<<"$all_paths"
+for path in "${owned[@]}"; do
+  printf '%s\n' "${all_owned[@]}" | grep -Fx -- "$path" >/dev/null
+done
+for path in "${foreign[@]}"; do
+  if printf '%s\n' "${all_owned[@]}" | grep -Fx -- "$path" >/dev/null; then
+    echo "archive claims a foreign witness path: $path" >&2
+    exit 2
+  fi
+done
+for path in "${all_owned[@]}" "${foreign[@]}"; do
   test ! -e "$path" && test ! -L "$path" || { echo "unexpected pre-existing path: $path" >&2; exit 2; }
 done
 mkdir -- "$out"  # no ambiguous stale qualification receipt
 printf '%s  %s\n' "$digest" "$(basename "$package")" >"$out/input-sha256.txt"
+printf '%s\n' "${all_owned[@]}" >"$out/owned-leaves.txt"
 # Locally created files include ordinary user data and unowned files inside
 # directories shared with the package. None is a package-owned path.
 for path in "${foreign[@]}"; do
@@ -112,9 +126,7 @@ check_foreign() {
   cmp "$out/foreign-before.txt" "$out/foreign-$1.txt"
 }
 check_removed() {
-  for path in "${owned[@]}"; do
-    test ! -e "$path" && test ! -L "$path" || { echo "package path retained: $path" >&2; return 1; }
-  done
+  python3 -B "$here/deb-removal-inventory.py" absent "$out/owned-leaves.txt"
 }
 package_status() {
   local status result
@@ -142,6 +154,7 @@ if ! package_absent menrva; then
   exit 1
 fi
 dpkg-query -L procraft >"$out/owned-paths.txt"
+python3 -B "$here/deb-removal-inventory.py" installed "$out/owned-paths.txt" "$out/owned-leaves.txt"
 for path in "${owned[@]}"; do
   test -f "$path"
   grep -Fx "$path" "$out/owned-paths.txt" >/dev/null
