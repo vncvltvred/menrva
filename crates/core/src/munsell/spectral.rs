@@ -650,7 +650,28 @@ pub struct SpectralAppearancePair {
     pub conditions: ViewingConditions,
 }
 impl SpectralAppearancePair {
+    /// Compact human-facing report; keep the existing rounded viewing
+    /// labels and derived presentation.
     pub fn description(self) -> String {
+        self.describe(false)
+    }
+
+    /// Transfer the declared viewing hypotheses without losing their
+    /// stored f64 identity. Derived model results remain rounded, and
+    /// exact input representation is not measurement precision.
+    pub fn receipt(self) -> String {
+        self.describe(true)
+    }
+
+    fn describe(self, exact_conditions: bool) -> String {
+        let condition = |v: f64| {
+            if exact_conditions { v.to_string() } else { format!("{v:.3}") }
+        };
+        let precision = if exact_conditions {
+            "Declared LA and Yb retain the exact stored numerical hypotheses, not measured precision. Derived values rounded for display" // i18n: literal — canonical scientific receipt.
+        } else {
+            "Rounded for display" // i18n: literal — existing canonical numerical label.
+        };
         let xyz = |v: Triple| v.map(|n| displayed_rounded(n, 9, false)).join(", ");
         let value = |v| displayed_rounded(v, 6, false);
         let signed = |v| displayed_rounded(v, 6, true);
@@ -663,10 +684,10 @@ impl SpectralAppearancePair {
             _ => "undefined".to_owned(),
         };
         format!(
-            "CAM16 model · exact CIE 1931 observer · sampled white: {} (Y=100)\nHypothetical LA {:.3} cd/m²; Yb {:.3}; {:?} surround; full illuminant discount {}\nA XYZ: {}\nA: {}\nB XYZ: {}\nB: {}\nB−A: ΔJ {}; ΔC {}; shortest h angle {}; ΔQ {}; ΔM {}; Δs {}\nRelated-color model correlates; not display calibration, spectral reconstruction or a universal appearance difference. Rounded for display; nonzero magnitude values that would round to zero use scientific notation, not a visibility threshold.", // i18n: literal — canonical scientific receipt.
+            "CAM16 model · exact CIE 1931 observer · sampled white: {} (Y=100)\nHypothetical LA {} cd/m²; Yb {}; {:?} surround; full illuminant discount {}\nA XYZ: {}\nA: {}\nB XYZ: {}\nB: {}\nB−A: ΔJ {}; ΔC {}; shortest h angle {}; ΔQ {}; ΔM {}; Δs {}\nRelated-color model correlates; not display calibration, spectral reconstruction or a universal appearance difference. {precision}; nonzero magnitude values that would round to zero use scientific notation, not a visibility threshold.", // i18n: literal — canonical scientific receipt.
             xyz(self.white),
-            self.conditions.adapting_luminance,
-            self.conditions.background_luminance,
+            condition(self.conditions.adapting_luminance),
+            condition(self.conditions.background_luminance),
             self.conditions.surround,
             self.conditions.discount_illuminant,
             xyz(self.a_xyz),
@@ -830,6 +851,63 @@ mod tests {
         )));
         assert_eq!(pair.b, appearance_sampled_cie1931(b_xyz, w, p).unwrap());
         eprintln!("NATIVE SPECTRAL CAM16 NONZERO MAGNITUDE RECEIPT EXECUTED");
+    }
+
+    #[test]
+    fn spectral_appearance_declared_viewing_inputs_roundtrip_separate_from_rounded_description() {
+        // Direct forward-model formatting witness, not an admitted or
+        // fabricated official observer. The existing exact-source and
+        // native clipboard tests exercise the real typed spectral route.
+        let white = [95.05, 100., 108.88];
+        let a_xyz = [19.01, 20., 21.78];
+        let b_xyz = [21.2, 22., 24.1];
+        let parse = |line: &str, p: ViewingConditions| {
+            let tail = line.strip_prefix("Hypothetical LA ").unwrap();
+            let (la, tail) = tail.split_once(" cd/m²; Yb ").unwrap();
+            let (yb, tail) = tail.split_once("; ").unwrap();
+            assert_eq!(la.parse::<f64>().unwrap().to_bits(), p.adapting_luminance.to_bits());
+            assert_eq!(yb.parse::<f64>().unwrap().to_bits(), p.background_luminance.to_bits());
+            assert_eq!(tail, format!("{:?} surround; full illuminant discount {}", p.surround, p.discount_illuminant));
+        };
+        let mut human = vec![];
+        let mut exact = vec![];
+        for (la, yb) in [
+            (64.0001, 20.0001),
+            (64.0002, 20.0002),
+            (f64::from_bits(64_f64.to_bits() + 1), f64::from_bits(20_f64.to_bits() + 1)),
+        ] {
+            let p = ViewingConditions {
+                adapting_luminance: la,
+                background_luminance: yb,
+                surround: crate::viewing_conditions::Surround::Dim,
+                discount_illuminant: true,
+            };
+            assert!(p.valid());
+            let a = appearance_sampled_cie1931(a_xyz, white, p).unwrap();
+            let b = appearance_sampled_cie1931(b_xyz, white, p).unwrap();
+            let pair = SpectralAppearancePair { white, a_xyz, b_xyz, a, b, conditions: p };
+            let display = pair.description();
+            let receipt = pair.receipt();
+            let display_lines: Vec<_> = display.lines().collect();
+            let receipt_lines: Vec<_> = receipt.lines().collect();
+            assert_eq!(
+                display_lines[1],
+                "Hypothetical LA 64.000 cd/m²; Yb 20.000; Dim surround; full illuminant discount true"
+            );
+            // The model's XYZ and signed/unsigned derived correlates are
+            // deliberately still the existing precise/rounded display.
+            assert_eq!(&receipt_lines[2..7], &display_lines[2..7]);
+            parse(receipt_lines[1], p);
+            human.push(display_lines[1].to_owned());
+            exact.push(receipt_lines[1].to_owned());
+            assert!(receipt.contains("not measured precision"));
+            assert!(receipt.contains("not a visibility threshold"));
+            assert_eq!(pair.a, appearance_sampled_cie1931(a_xyz, white, p).unwrap());
+            assert_eq!(pair.b, appearance_sampled_cie1931(b_xyz, white, p).unwrap());
+        }
+        assert!(human.windows(2).all(|w| w[0] == w[1]));
+        assert!(exact.windows(2).all(|w| w[0] != w[1]));
+        eprintln!("NATIVE SPECTRAL CAM16 DECLARED VIEWING INPUT ROUND-TRIP AND ROUNDED MODEL DISPLAY EXECUTED");
     }
 
     fn correlates(a: Appearance) -> [f64; 6] {

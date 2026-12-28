@@ -240,6 +240,8 @@ struct Hits {
     appearance_calculate: Option<Rect>,
     appearance_copy: Option<Rect>,
     appearance_surround: [Option<Rect>; 3],
+    appearance_values: [Option<Rect>; 2],
+    appearance_discount: Option<Rect>,
     resolution_header: Option<Rect>,
     mismatch_header: Option<Rect>,
 }
@@ -358,7 +360,7 @@ impl SpectralState {
     fn appearance_receipt(&self, report: AppearanceResults) -> String {
         let p = report.conditions;
         let mut s = format!(
-            "Spectral CAM16 — verified CIE 1931 2° only; actual sampled XYZ/white; hypothetical related-color model\nLA {:.3} cd/m²; Yb {:.3}; {:?} surround; full illuminant discount {}\n",
+            "Spectral CAM16 — verified CIE 1931 2° only; actual sampled XYZ/white; hypothetical related-color model\nLA {} cd/m²; Yb {}; {:?} surround; full illuminant discount {}\nDeclared LA and Yb retain the exact stored numerical hypotheses, not measured precision.\n", // i18n: literal — canonical scientific receipt.
             p.adapting_luminance, p.background_luminance, p.surround, p.discount_illuminant
         );
         for slot in Slot::ALL {
@@ -367,7 +369,7 @@ impl SpectralState {
             }
         }
         let text = |r: Result<SpectralAppearancePair, SpectralAppearanceError>| match r {
-            Ok(v) => v.description(),
+            Ok(v) => v.receipt(),
             Err(e) => e.message().to_owned(),
         };
         s.push_str(&format!("\nReference: {}\n", text(report.reference)));
@@ -387,15 +389,19 @@ impl SpectralState {
         let prior = self.appearance_conditions;
         ui.horizontal_wrapped(|ui| {
             ui.label("LA (cd/m²)");
-            ui.add(
+            let _la = ui.add(
                 egui::DragValue::new(&mut self.appearance_conditions.adapting_luminance).range(1.0..=1000.0).speed(0.5),
             );
             ui.label("Yb (white Y=100)");
-            ui.add(
+            let _yb = ui.add(
                 egui::DragValue::new(&mut self.appearance_conditions.background_luminance)
                     .range(1.0..=100.0)
                     .speed(0.25),
             );
+            #[cfg(test)]
+            {
+                self.hits.appearance_values = [Some(_la.rect), Some(_yb.rect)];
+            }
         });
         ui.horizontal_wrapped(|ui| {
             for (i, (surround, name)) in
@@ -412,7 +418,12 @@ impl SpectralState {
                 let _ = (i, r);
             }
         });
-        ui.checkbox(&mut self.appearance_conditions.discount_illuminant, "Full illuminant discount (D=1)");
+        let _discount =
+            ui.checkbox(&mut self.appearance_conditions.discount_illuminant, "Full illuminant discount (D=1)");
+        #[cfg(test)]
+        {
+            self.hits.appearance_discount = Some(_discount.rect);
+        }
         if self.appearance_conditions != prior {
             self.appearance_report = None;
         }
@@ -773,6 +784,151 @@ mod tests {
         resolution_frame(ctx, s, vec![]);
         o
     }
+
+    fn entry_viewing_inputs(ctx: &Context, s: &mut SpectralState, la: &str, yb: &str) {
+        use egui::Key;
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        for (j, value) in [la, yb].into_iter().enumerate() {
+            resolution_frame(ctx, s, vec![]);
+            let at = s.hits.appearance_values[j].unwrap().center();
+            resolution_click(ctx, s, at);
+            // Actual f64 DragValue text-edit route, not the rounded
+            // button label or a simulated setter. Commit with Enter.
+            resolution_frame(
+                ctx,
+                s,
+                vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: Some(Key::A),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: ctrl,
+                    },
+                    Event::Paste(value.to_owned()),
+                ],
+            );
+            resolution_frame(
+                ctx,
+                s,
+                vec![
+                    Event::Key {
+                        key: Key::Enter,
+                        physical_key: Some(Key::Enter),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::Key {
+                        key: Key::Enter,
+                        physical_key: Some(Key::Enter),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            resolution_frame(ctx, s, vec![]);
+        }
+        let p = s.appearance_conditions;
+        assert_eq!(p.adapting_luminance.to_bits(), la.parse::<f64>().unwrap().to_bits());
+        assert_eq!(p.background_luminance.to_bits(), yb.parse::<f64>().unwrap().to_bits());
+    }
+    fn assert_declared_viewing_line(line: &str, prefix: &str, p: ViewingConditions) {
+        let tail = line.strip_prefix(prefix).unwrap();
+        let (la, tail) = tail.split_once(" cd/m²; Yb ").unwrap();
+        let (yb, tail) = tail.split_once("; ").unwrap();
+        assert_eq!(la.parse::<f64>().unwrap().to_bits(), p.adapting_luminance.to_bits());
+        assert_eq!(yb.parse::<f64>().unwrap().to_bits(), p.background_luminance.to_bits());
+        assert_eq!(tail, format!("{:?} surround; full illuminant discount {}", p.surround, p.discount_illuminant));
+    }
+    fn native_copy_appearance(ctx: &Context, s: &mut SpectralState) -> String {
+        let at = s.hits.appearance_copy.expect("actual spectral appearance Copy").center();
+        resolution_click(ctx, s, at)
+            .into_iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .expect("actual spectral appearance clipboard command")
+    }
+
+    #[test]
+    fn munsell_native_spectral_declared_viewing_input_copy_exact_even_on_observer_refusal() {
+        let mut s = SpectralState::default();
+        let method =
+            Method::new(Geometry::FortyFive0, Backing::Opaque, Uv::Controlled, "Original numerical fixture").unwrap();
+        // Real typed local-grid admission, intentionally NOT CIE. The
+        // entire numerical receipt formerly collapsed the two different
+        // valid hypotheses even though the appearance calculation refused.
+        for (i, values) in [[0.3; N], [0.5; N]].into_iter().enumerate() {
+            s.samples[i] = Some(
+                Reflectance::from_csv(
+                    ["Synthetic A", "Synthetic B"][i],
+                    csv_scalar("wavelength_nm,reflectance_fraction", values).as_bytes(),
+                    method.clone(),
+                    Origin::Synthetic,
+                    true,
+                )
+                .unwrap(),
+            );
+        }
+        s.lights[0] = Some(
+            Illuminant::from_csv("Synthetic light", csv_scalar("wavelength_nm,relative_spd", [1.; N]).as_bytes())
+                .unwrap(),
+        );
+        s.observers[0] =
+            Some(Observer::from_csv("Unverified functions", csv_obs([[1., 0.8, 0.6]; N]).as_bytes()).unwrap());
+        assert!(s.observers[0].as_ref().unwrap().verified_cie().is_none());
+        let ctx = Context::default();
+        resolution_frame(&ctx, &mut s, vec![]);
+        resolution_frame(&ctx, &mut s, vec![]);
+        let at = s.hits.calculate.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let numeric = s.report.unwrap();
+        assert!(numeric.reference.unwrap().cie.is_none());
+        let at = s.hits.appearance_surround[1].unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let at = s.hits.appearance_discount.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+
+        let mut copies = Vec::new();
+        for (la, yb) in [("64.0001", "20.0001"), ("64.0002", "20.0002")] {
+            entry_viewing_inputs(&ctx, &mut s, la, yb);
+            assert!(s.appearance_report.is_none());
+            assert!(s.hits.appearance_copy.is_none());
+            assert_eq!(s.report, Some(numeric));
+            assert_eq!(s.appearance_conditions.surround, Surround::Dim);
+            assert!(s.appearance_conditions.discount_illuminant);
+            let at = s.hits.appearance_calculate.unwrap().center();
+            resolution_click(&ctx, &mut s, at);
+            let report = s.appearance_report.unwrap();
+            assert_eq!(report.conditions, s.appearance_conditions);
+            assert_eq!(report.reference, Err(SpectralAppearanceError::Observer));
+            let copy = native_copy_appearance(&ctx, &mut s);
+            assert_eq!(copy, s.appearance_receipt(report));
+            assert_declared_viewing_line(copy.lines().nth(1).unwrap(), "LA ", report.conditions);
+            assert!(copy.contains(SpectralAppearanceError::Observer.message()));
+            assert!(copy.contains("not measured precision"));
+            copies.push(copy);
+        }
+        assert_ne!(copies[0], copies[1]);
+        // Replace only the viewing-input header with the legacy .3
+        // representation: the complete old clipboard texts would match.
+        let legacy = |text: &str, la: &str, yb: &str| {
+            text.replacen(&format!("LA {la} cd/m²; Yb {yb};"), "LA 64.000 cd/m²; Yb 20.000;", 1)
+        };
+        assert_eq!(legacy(&copies[0], "64.0001", "20.0001"), legacy(&copies[1], "64.0002", "20.0002"));
+        eprintln!("NATIVE SPECTRAL VIEWING INPUTS DISTINCT ACTUAL COPY ON UNVERIFIED OBSERVER EXECUTED");
+    }
+
     #[test]
     fn munsell_native_spectral_replacement_exact_scope_label_and_receipt_custody() {
         struct Scratch(PathBuf);
@@ -1904,5 +2060,50 @@ mod tests {
         assert_eq!(dim.conditions.surround, Surround::Dim);
         assert_ne!(dim.reference.unwrap().a.j, first.a.j);
         assert_eq!(s.report, Some(numeric));
+
+        // Use the actual native editing controls and clipboard on the
+        // hash-verified CIE reference and alternate route. Both embedded
+        // model receipts must preserve the exact declared hypotheses.
+        resolution_frame(&ctx, &mut s, vec![]);
+        let at = s.hits.appearance_discount.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let mut copies = vec![];
+        for (la, yb) in [("64.0001", "20.0001"), ("64.0002", "20.0002")] {
+            entry_viewing_inputs(&ctx, &mut s, la, yb);
+            assert!(s.appearance_report.is_none() && s.hits.appearance_copy.is_none());
+            assert_eq!(s.report, Some(numeric));
+            let at = s.hits.appearance_calculate.unwrap().center();
+            resolution_click(&ctx, &mut s, at);
+            let report = s.appearance_report.unwrap();
+            assert_eq!(report.conditions, s.appearance_conditions);
+            assert_eq!(report.conditions.surround, Surround::Dim);
+            assert!(report.conditions.discount_illuminant);
+            let copy = native_copy_appearance(&ctx, &mut s);
+            assert_declared_viewing_line(copy.lines().nth(1).unwrap(), "LA ", report.conditions);
+            let nested: Vec<_> = copy.lines().filter(|line| line.starts_with("Hypothetical LA ")).collect();
+            assert_eq!(nested.len(), 2);
+            for line in nested {
+                assert_declared_viewing_line(line, "Hypothetical LA ", report.conditions);
+            }
+            for pair in [report.reference.unwrap(), report.light.unwrap().unwrap()] {
+                assert_eq!(pair.conditions, report.conditions);
+                assert!(copy.contains(&pair.receipt()));
+                assert_eq!(
+                    pair.description().lines().nth(1).unwrap(),
+                    "Hypothetical LA 64.000 cd/m²; Yb 20.000; Dim surround; full illuminant discount true"
+                );
+                let human = pair.description();
+                let exact = pair.receipt();
+                assert_eq!(
+                    human.lines().skip(2).take(5).collect::<Vec<_>>(),
+                    exact.lines().skip(2).take(5).collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(copy, s.appearance_receipt(report));
+            assert!(copy.contains(Official::Cie1931.sha256()) && copy.contains(Official::D65.sha256()));
+            copies.push(copy);
+        }
+        assert_ne!(copies[0], copies[1]);
+        eprintln!("NATIVE VERIFIED SPECTRAL VIEWING INPUT OUTER AND NESTED ACTUAL COPY ROUND-TRIP EXECUTED");
     }
 }
