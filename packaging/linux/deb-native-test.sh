@@ -48,8 +48,23 @@ PY
 )"
 IFS=$'\t' read -r deb_version digest <<<"$receipt"
 test -n "$deb_version" && test -n "$digest" || exit 2
+# dpkg-query -W exits 1 for an unknown package; a database/query failure
+# (or missing executable) is not proof of absence.
+package_absent() {
+  local code
+  if dpkg-query -W "$1" >/dev/null 2>&1; then
+    return 1
+  else
+    code=$?
+  fi
+  if (( code != 1 )); then
+    echo "could not verify absence of $1 (dpkg-query exit $code)" >&2
+    return 2
+  fi
+  return 0
+}
 # Refuse to remove an earlier installation even inside a reused container.
-if dpkg-query -W procraft >/dev/null 2>&1 || dpkg-query -W menrva >/dev/null 2>&1; then
+if ! package_absent procraft || ! package_absent menrva; then
   echo 'native qualification needs a fresh container without either package identity' >&2
   exit 2
 fi
@@ -122,7 +137,7 @@ identity="$(dpkg-query -W -f='${Package}\t${Version}\t${Architecture}\t${Status}
 expected="$(printf 'procraft\t%s\t%s\tinstall ok installed' "$deb_version" "$deb_arch")"
 test "$identity" = "$expected"
 printf '%s\n' "$identity" >"$out/installed-identity.txt"
-if dpkg-query -W menrva >/dev/null 2>&1; then
+if ! package_absent menrva; then
   echo 'unexpected new installed package identity; upgrade identity must remain procraft' >&2
   exit 1
 fi
