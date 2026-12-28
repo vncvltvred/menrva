@@ -2080,6 +2080,22 @@ impl Colours {
         card: Rect,
         default: bool,
     ) {
+        self.palette_card_with_name_job(ui, look, session, i, p, filled, card, default, palette_tile_name_job);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn palette_card_with_name_job(
+        &mut self,
+        ui: &mut Ui,
+        look: &mut Look,
+        session: &CanvasSession,
+        i: u32,
+        p: &menrva_core::PaletteInfo,
+        filled: &[(usize, u32)],
+        card: Rect,
+        default: bool,
+        name_job: impl Fn(String, Color32) -> egui::text::LayoutJob,
+    ) {
         let painter = ui.painter_at(card);
         painter.rect_filled(card, 12, argb(SET_CELL));
         let ink = argb(PANEL_TITLE);
@@ -2116,18 +2132,7 @@ impl Colours {
                 painter.rect_filled(tile, corners, srgb(of_hex(rgb)));
                 let bright = rgb_to_hsv(of_hex(rgb))[2] >= 0.85;
                 let lettering = if bright { Color32::BLACK } else { Color32::WHITE };
-                let mut job = egui::text::LayoutJob::default();
-                job.append(
-                    &menrva_core::colour_name(rgb),
-                    0.0,
-                    egui::TextFormat {
-                        font_id: Weight::Regular.font(15.0),
-                        color: lettering,
-                        line_height: Some(17.0),
-                        ..Default::default()
-                    },
-                );
-                job.wrap.max_width = PALETTE_TILE - 16.0;
+                let job = name_job(menrva_core::colour_name(rgb), lettering);
                 let galley = crate::look::layout_job(&painter, job);
                 // its baseline 11.5 above the bottom, as measured
                 crate::look::draw_layout(
@@ -2662,6 +2667,22 @@ fn palette_swatch_label(name: &str, slot: usize, rgb: Option<u32>) -> String {
     }
 }
 
+/// Move the already-localized, owned tile name into the exact one-section
+/// layout. Appending it to an empty job copied its text buffer again.
+fn palette_tile_name_job(name: String, lettering: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(
+        name,
+        egui::TextFormat {
+            font_id: Weight::Regular.font(15.0),
+            color: lettering,
+            line_height: Some(17.0),
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = PALETTE_TILE - 16.0;
+    job
+}
+
 /// The real swatch is the accessible button, not a second hit target.
 /// Two contrasting in-cell lines remain distinguishable on black, white,
 /// gray and saturated swatches; focus alone never chooses a color.
@@ -3070,6 +3091,196 @@ mod tests {
         current.palettes.choose_default(4);
         frame(&mut old, &mut current, vec![]);
         assert_eq!(current.palette_name(), rows[4].name);
+    }
+
+    #[test]
+    fn native_palette_named_tile_moves_localized_name_and_matches_former_layout_activation() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        use menrva_engine::palette::{self, Palette};
+
+        fn former_name_job(name: String, lettering: Color32) -> egui::text::LayoutJob {
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &name,
+                0.0,
+                egui::TextFormat {
+                    font_id: Weight::Regular.font(15.0),
+                    color: lettering,
+                    line_height: Some(17.0),
+                    ..Default::default()
+                },
+            );
+            job.wrap.max_width = PALETTE_TILE - 16.0;
+            if !name.is_empty() {
+                assert_ne!(job.text.as_ptr(), name.as_ptr(), "literal former append copies the still-owned name");
+            }
+            job
+        }
+
+        let values = [
+            0x000000, 0x777777, 0xFFFFFF, 0xFF3300, 0xA011BB, 0x123456, 0xFFFF01, 0xFA8072, 0xFFFFEE, 0x354341,
+            0x88FF77, 0x2342CC, 0x00FFFF, 0xFF00FF, 0x712311, 0x80A050, 0x969696, 0x004455, 0xFF8877, 0xABCD12,
+            0xAABBCC, 0x333333, 0x004000, 0x403000, 0x6E6D81, 0x204050, 0xC1358A, 0xF0C020, 0x840180, 0xE1D0C0,
+        ];
+        for name in values.into_iter().map(menrva_core::colour_name).chain([
+            String::new(),
+            "Étiquette à deux mots très longue".into(),
+            "رمادي داكن".into(),
+            "深い紫".into(),
+        ]) {
+            for (owned, ink) in [(name.clone(), Color32::BLACK), (name, Color32::WHITE)] {
+                let former = former_name_job(owned.clone(), ink);
+                let ptr = owned.as_ptr();
+                let capacity = owned.capacity();
+                let current = palette_tile_name_job(owned, ink);
+                assert_eq!(current.text.as_ptr(), ptr);
+                assert_eq!(current.text.capacity(), capacity);
+                assert_eq!(current, former, "complete job equality, including byte range, wrapping and format");
+                assert_eq!(current.wrap.max_width, 104.);
+                assert_eq!(current.sections.len(), 1);
+                assert_eq!(current.sections[0].leading_space, 0.);
+                assert_eq!(current.sections[0].format.font_id, Weight::Regular.font(15.));
+                assert_eq!(current.sections[0].format.line_height, Some(17.));
+                assert_eq!(current.sections[0].format.color, ink);
+            }
+        }
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("menrva-named-palette-{}-{tick}.json", std::process::id())));
+        let authored = Palette::new("Named tile owner", values.map(Some));
+        std::fs::write(&scratch.0, palette::write_store(&[authored], 0)).unwrap();
+        let bytes = std::fs::read(&scratch.0).unwrap();
+        let palettes = Palettes::open(scratch.0.to_string_lossy().into_owned());
+        let p = palettes.list()[0].clone();
+        let filled =
+            p.colors.iter().enumerate().filter_map(|(slot, value)| value.map(|rgb| (slot, rgb))).collect::<Vec<_>>();
+        assert_eq!(filled.len(), 30);
+        let mut former = Colours { palettes: palettes.clone(), palette_cards: true, ..Default::default() };
+        let mut current = Colours { palettes: palettes.clone(), palette_cards: true, ..Default::default() };
+        let (former_session, current_session) = (CanvasSession::new(16, 16), CanvasSession::new(16, 16));
+        former.set_rgb(&former_session, 0xC1358A);
+        current.set_rgb(&current_session, 0xC1358A);
+        let (former_ctx, current_ctx) = (egui::Context::default(), egui::Context::default());
+        crate::look::install_fonts_now(&former_ctx);
+        crate::look::install_fonts_now(&current_ctx);
+        let (mut former_look, mut current_look) = (Look::default(), Look::default());
+        let card = Rect::from_min_size(pos2(100., 80.), vec2(PALETTE_TILE * 3., 44. + PALETTE_TILE * 10.));
+        let draw = |ctx: &egui::Context,
+                    colours: &mut Colours,
+                    session: &CanvasSession,
+                    look: &mut Look,
+                    old: bool,
+                    time: f64,
+                    events: Vec<Event>| {
+            let mut ids = Vec::new();
+            let output = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 1600.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::unique("named palette tile witness")).fixed_pos(card.min).show(
+                        ui.ctx(),
+                        |ui| {
+                            if old {
+                                colours.palette_card_with_name_job(
+                                    ui,
+                                    look,
+                                    session,
+                                    0,
+                                    &p,
+                                    &filled,
+                                    card,
+                                    true,
+                                    former_name_job,
+                                );
+                            } else {
+                                colours.palette_card(ui, look, session, 0, &p, &filled, card, true);
+                            }
+                            ids.clear();
+                            ids.extend(filled.iter().map(|&(slot, rgb)| {
+                                palette_swatch_id(ui, "palette list", 0, &p.name, slot, Some(rgb))
+                            }));
+                        },
+                    );
+                },
+            );
+            (output, ids)
+        };
+        let mut time = 0.;
+        let mut pair = |former: &mut Colours, current: &mut Colours, events: Vec<Event>| {
+            time += 1. / 60.;
+            let (a, ids_a) = draw(&former_ctx, former, &former_session, &mut former_look, true, time, events.clone());
+            let (b, ids_b) = draw(&current_ctx, current, &current_session, &mut current_look, false, time, events);
+            assert_eq!(ids_a, ids_b);
+            assert_eq!(
+                a.shapes, b.shapes,
+                "actual palette card text baselines, glyph layouts, geometry, focus and icons"
+            );
+            assert_eq!(former.rgb(), current.rgb());
+            assert_eq!(former_session.color(), current_session.color());
+            (a, b, ids_a)
+        };
+        for _ in 0..3 {
+            pair(&mut former, &mut current, vec![]);
+        }
+        let (a, b, ids) = pair(&mut former, &mut current, vec![]);
+        assert_eq!(ids.len(), 30);
+        for (k, &id) in ids.iter().enumerate() {
+            let expected = Rect::from_min_size(
+                card.min + vec2(PALETTE_TILE * (k % 3) as f32, 44. + PALETTE_TILE * (k / 3) as f32),
+                vec2(PALETTE_TILE, PALETTE_TILE),
+            );
+            assert_eq!(former_ctx.read_response(id).unwrap().rect, expected);
+            assert_eq!(current_ctx.read_response(id).unwrap().rect, expected);
+        }
+        let a_jobs = former_ctx.tessellate(a.shapes, a.pixels_per_point);
+        let b_jobs = current_ctx.tessellate(b.shapes, b.pixels_per_point);
+        assert!(!a_jobs.is_empty());
+        assert_eq!(a_jobs.len(), b_jobs.len());
+        for (a, b) in a_jobs.iter().zip(&b_jobs) {
+            assert_eq!(a.clip_rect, b.clip_rect);
+            let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) = (&a.primitive, &b.primitive)
+            else {
+                panic!("native palette card uses ordinary texture and glyph meshes");
+            };
+            assert_eq!(a.texture_id, b.texture_id);
+            assert_eq!(a.indices, b.indices);
+            assert_eq!(a.vertices, b.vertices);
+        }
+        let key = |key, pressed| {
+            vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
+        };
+        former_ctx.memory_mut(|m| m.request_focus(ids[0]));
+        current_ctx.memory_mut(|m| m.request_focus(ids[0]));
+        for (at, &rgb) in values.iter().take(3).enumerate() {
+            if at > 0 {
+                pair(&mut former, &mut current, key(Key::Tab, true));
+                pair(&mut former, &mut current, key(Key::Tab, false));
+            }
+            pair(&mut former, &mut current, vec![]);
+            assert_eq!(former_ctx.memory(|m| m.focused()), Some(ids[at]));
+            assert_eq!(current_ctx.memory(|m| m.focused()), Some(ids[at]));
+            let (a, b, _) = pair(&mut former, &mut current, key(Key::Enter, true));
+            let label = palette_swatch_label(&p.name, at, Some(rgb));
+            for output in [a, b] {
+                assert!(output.platform_output.events.iter().any(|event| matches!(event, egui::output::OutputEvent::Clicked(info) if info.label.as_deref()==Some(label.as_str()))));
+            }
+            assert_eq!(to_hex(current.rgb()), rgb);
+            assert_eq!(to_hex(current_session.color().try_into().unwrap()), rgb);
+            pair(&mut former, &mut current, key(Key::Enter, false));
+        }
+        assert_eq!(palettes.list()[0], p);
+        assert_eq!(std::fs::read(&scratch.0).unwrap(), bytes);
     }
 
     #[test]
