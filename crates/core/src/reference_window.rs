@@ -63,6 +63,7 @@ pub(crate) fn more_picture(index: usize) -> String {
 pub(crate) struct MoreReference {
     pub(crate) window: ReferenceWindow,
     pub(crate) picture: Option<Arc<Vec<u8>>>,
+    pub(crate) picture_unavailable: Option<std::path::PathBuf>,
 }
 
 /// What the window shows. `Model`, the model itself, only on a model.
@@ -363,9 +364,12 @@ impl CanvasSession {
         let stored = Some(Arc::new(encode_reference_display_proxy(&proxy, managed)?));
         let mut st = self.shared.lock();
         if let Some(more) = index.checked_sub(1) {
-            st.more_references.get_mut(more as usize)?.picture = stored;
+            let pane = st.more_references.get_mut(more as usize)?;
+            pane.picture = stored;
+            pane.picture_unavailable = None;
         } else {
             st.reference_picture = stored;
+            st.reference_picture_unavailable = None;
         }
         st.revision += 1;
         Some(proxy)
@@ -448,13 +452,14 @@ impl CanvasSession {
         let png = kept_picture(png);
         let mut st = self.shared.lock();
         st.reference_picture = Some(Arc::new(png));
+        st.reference_picture_unavailable = None;
         st.revision += 1;
     }
 
     /// The window's imported picture goes.
     pub fn clear_reference_picture(&self) {
         let mut st = self.shared.lock();
-        if st.reference_picture.take().is_some() {
+        if st.reference_picture.take().is_some() | st.reference_picture_unavailable.take().is_some() {
             st.revision += 1;
         }
     }
@@ -587,6 +592,7 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         if let Some(m) = st.more_references.get_mut(more as usize) {
             m.picture = Some(Arc::new(png));
+            m.picture_unavailable = None;
             st.revision += 1;
         }
     }
@@ -634,9 +640,11 @@ impl CanvasSession {
         if let Some(i) = extra {
             let pane = &mut st.more_references[i];
             pane.picture = Some(Arc::new(png));
+            pane.picture_unavailable = None;
             pane.window.image_view = [1.0, 0.0, 0.0];
         } else {
             st.reference_picture = Some(Arc::new(png));
+            st.reference_picture_unavailable = None;
             st.reference_window.image_view = [1.0, 0.0, 0.0];
         }
         st.revision += 1;
@@ -647,7 +655,11 @@ impl CanvasSession {
     pub fn clear_reference_picture_at(&self, index: u32) {
         let Some(more) = index.checked_sub(1) else { return self.clear_reference_picture() };
         let mut st = self.shared.lock();
-        if st.more_references.get_mut(more as usize).is_some_and(|m| m.picture.take().is_some()) {
+        if st
+            .more_references
+            .get_mut(more as usize)
+            .is_some_and(|m| m.picture.take().is_some() | m.picture_unavailable.take().is_some())
+        {
             st.revision += 1;
         }
     }
@@ -663,7 +675,7 @@ impl CanvasSession {
         let model = st.scene.is_some();
         let mut window = ReferenceWindow::default();
         take_state(&mut window, ReferenceWindowState { shown: true, ..state }, model);
-        st.more_references.push(MoreReference { window, picture: None });
+        st.more_references.push(MoreReference { window, picture: None, picture_unavailable: None });
         st.revision += 1;
         Some(st.more_references.len() as u32)
     }
@@ -1665,6 +1677,111 @@ mod tests {
         assert_eq!(reopened.reference_window(), reset);
         assert_eq!(reopened.reference_window_at(1), Some(state()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_saved_reference_read_refusal_preserves_exact_pixels_until_selected_clear() {
+        use crate::project::recovery_read_hook::with_error;
+        use std::{fs, io::ErrorKind};
+        for refused in [0usize, 1] {
+            let dir = folder(if refused == 0 { "unavailable-primary" } else { "unavailable-extra" });
+            let seed = CanvasSession::new(64, 48);
+            seed.set_reference_window(state());
+            assert_eq!(seed.add_reference_window(state()), Some(1));
+            seed.set_reference_picture(picture(8, 6));
+            seed.set_reference_picture_at(1, picture(9, 7));
+            seed.save(path(&dir)).unwrap();
+            drop(seed);
+
+            let files = [dir.join(REFERENCE_PICTURE), dir.join(more_picture(0))];
+            let exact = files.each_ref().map(|file| fs::read(file).unwrap());
+            assert_ne!(exact[0], exact[1]);
+            let reopened = with_error(&files[refused], 0, ErrorKind::PermissionDenied, || {
+                CanvasSession::open(path(&dir)).unwrap()
+            });
+            assert!(reopened.reference_picture_at(refused as u32).is_none());
+            assert_eq!(reopened.reference_picture_at((1 - refused) as u32), Some(exact[1 - refused].clone()));
+            assert!(reopened.take_failure().is_some());
+            assert_eq!(reopened.take_failure(), None);
+            assert!(reopened.set_name("Unrelated artwork title".to_owned())); // i18n: literal — native fixture title
+            reopened.save(path(&dir)).unwrap();
+            for (file, bytes) in files.iter().zip(&exact) {
+                assert_eq!(&fs::read(file).unwrap(), bytes, "unrelated save must retain both reference files");
+            }
+
+            drop(reopened);
+            let fresh = CanvasSession::open(path(&dir)).unwrap();
+            for (i, bytes) in exact.iter().enumerate() {
+                assert_eq!(fresh.reference_picture_at(i as u32), Some(bytes.clone()));
+            }
+            drop(fresh);
+
+            // The unread display slot still has a saved picture to clear.
+            // Explicit removal advances revisions and affects only that slot.
+            let reopened = with_error(&files[refused], 0, ErrorKind::PermissionDenied, || {
+                CanvasSession::open(path(&dir)).unwrap()
+            });
+            let before = reopened.edits();
+            reopened.clear_reference_picture_at(refused as u32);
+            assert_eq!(reopened.edits(), before + 1);
+            reopened.save(path(&dir)).unwrap();
+            assert!(!files[refused].exists());
+            assert_eq!(fs::read(&files[1 - refused]).unwrap(), exact[1 - refused]);
+            drop(reopened);
+            let fresh = CanvasSession::open(path(&dir)).unwrap();
+            assert!(fresh.reference_picture_at(refused as u32).is_none());
+            assert_eq!(fresh.reference_picture_at((1 - refused) as u32), Some(exact[1 - refused].clone()));
+            drop(fresh);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn native_saved_reference_unavailable_pane_refuses_reindex_and_relocation_until_readable() {
+        use crate::project::recovery_read_hook::with_error;
+        use std::{fs, io::ErrorKind};
+        let dir = folder("unavailable-reindex");
+        let destination = dir.join("other-artwork");
+        let seed = CanvasSession::new(64, 48);
+        seed.set_reference_window(state());
+        assert_eq!(seed.add_reference_window(state()), Some(1));
+        assert_eq!(seed.add_reference_window(state()), Some(2));
+        seed.set_reference_picture(picture(8, 6));
+        seed.set_reference_picture_at(1, picture(9, 7));
+        seed.set_reference_picture_at(2, picture(13, 11));
+        seed.save(path(&dir)).unwrap();
+        drop(seed);
+
+        let files = [dir.join(REFERENCE_PICTURE), dir.join(more_picture(0)), dir.join(more_picture(1))];
+        let exact = files.each_ref().map(|file| fs::read(file).unwrap());
+        let artwork = fs::read(dir.join("artwork.json")).unwrap();
+        let reopened =
+            with_error(&files[2], 0, ErrorKind::PermissionDenied, || CanvasSession::open(path(&dir)).unwrap());
+        assert!(reopened.reference_picture_at(2).is_none());
+        assert!(reopened.save(path(&destination)).is_err());
+        assert!(!destination.join("artwork.json").exists());
+        reopened.remove_reference_window(1);
+        assert!(reopened.save(path(&dir)).is_err());
+        assert_eq!(fs::read(dir.join("artwork.json")).unwrap(), artwork);
+        for (file, bytes) in files.iter().zip(&exact) {
+            assert_eq!(&fs::read(file).unwrap(), bytes);
+        }
+        drop(reopened);
+
+        // Reopen after the read refusal has passed, then perform the
+        // requested ordinary removal. The real later bytes can now reindex.
+        let fresh = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(fresh.reference_picture_at(2), Some(exact[2].clone()));
+        fresh.remove_reference_window(1);
+        fresh.save(path(&dir)).unwrap();
+        assert_eq!(fs::read(&files[0]).unwrap(), exact[0]);
+        assert_eq!(fs::read(&files[1]).unwrap(), exact[2]);
+        assert!(!files[2].exists());
+        drop(fresh);
+        let again = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(again.reference_picture_at(1), Some(exact[2].clone()));
+        drop(again);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

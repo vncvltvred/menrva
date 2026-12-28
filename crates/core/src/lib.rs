@@ -1385,6 +1385,10 @@ pub(crate) struct State {
     /// apart from the document, so that undoing never moves it.
     pub(crate) reference_window: menrva_engine::reference_window::ReferenceWindow,
     pub(crate) reference_picture: Option<Arc<Vec<u8>>>,
+    /// Saved original still at this path, but its read refused on open.
+    /// A missing display picture therefore is not a user clear operation.
+    pub(crate) reference_picture_unavailable: Option<std::path::PathBuf>,
+    pub(crate) reference_unread_notice: bool,
     pub(crate) revision: u64,
     /// The open transform, how its handles act and how it resamples.
     transform: Option<menrva_engine::transform::Transform>,
@@ -4362,6 +4366,8 @@ impl CanvasSession {
             turns_follow_view: true,
             reference_window: Default::default(),
             reference_picture: None,
+            reference_picture_unavailable: None,
+            reference_unread_notice: false,
         };
         Arc::new_cyclic(|me| CanvasSession {
             me: me.clone(),

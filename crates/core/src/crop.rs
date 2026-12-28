@@ -291,6 +291,12 @@ impl CanvasSession {
             st.crop_edit.failure = None;
             return Some(crate::tr(LOST_SAID).to_owned());
         }
+        if std::mem::take(&mut st.reference_unread_notice) {
+            return Some(crate::trf(
+                "{0}: {1}",
+                &[("0", &crate::tr("Reference")), ("1", &crate::tr("This file could not be read."))],
+            ));
+        }
         let refused = st.canvas.as_deref_mut().is_some_and(Canvas::take_smudge_refused);
         let failed = st.crop_edit.failure.take().or_else(|| refused.then(|| crate::tr(SMUDGE_SAID).to_owned()));
         let failed = failed.or_else(|| st.filters.take_said());

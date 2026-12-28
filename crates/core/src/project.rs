@@ -513,6 +513,9 @@ pub(crate) struct SaveSnapshot {
     reference_picture: Option<Arc<Vec<u8>>>,
     /// The pictures of the windows opened besides it, each if it has one.
     more_pictures: Vec<Option<Arc<Vec<u8>>>>,
+    /// Previously saved pictures whose read refused. Not a clear operation.
+    keep_reference_picture: bool,
+    keep_more_pictures: Vec<bool>,
     /// The files of the pictures laid in the canvas's space, each by its name: those the document
     /// or its undo history names (see `board.rs`).
     board: Vec<(u64, crate::board::Held)>,
@@ -921,6 +924,24 @@ impl crate::State {
         if self.opened_to_read {
             return Err(file_error(crate::message!("saving"), crate::tr("the artwork was opened only to be read")));
         }
+        // An unavailable picture can remain at its original saved slot.
+        // It cannot follow a pane to another ordinal or a Save As destination
+        // until it can actually be read, explicitly replaced, or cleared.
+        let unavailable_primary = self
+            .reference_picture_unavailable
+            .as_ref()
+            .is_some_and(|old| old != &dir.join(crate::reference_window::REFERENCE_PICTURE));
+        let unavailable_extra = self.more_references.iter().enumerate().any(|(i, pane)| {
+            pane.picture_unavailable
+                .as_ref()
+                .is_some_and(|old| old != &dir.join(crate::reference_window::more_picture(i)))
+        });
+        if unavailable_primary || unavailable_extra {
+            return Err(file_error(
+                crate::message!("writing the reference picture"),
+                crate::tr("This file could not be read."),
+            ));
+        }
         // a device lost read back nothing true, and a canvas that went with one held the pixels:
         // nothing is saved, and the folder keeps the last save as it is
         if self.lost_device() {
@@ -1180,6 +1201,8 @@ impl crate::State {
         let gpu = self.gpu.clone();
         let reference_picture = self.reference_picture.clone();
         let more_pictures = self.more_references.iter().map(|m| m.picture.clone()).collect();
+        let keep_reference_picture = self.reference_picture_unavailable.is_some();
+        let keep_more_pictures = self.more_references.iter().map(|m| m.picture_unavailable.is_some()).collect();
         let board = self.board_files();
         let board = self.board.for_save(&board);
         let plugin_data = self
@@ -1218,6 +1241,8 @@ impl crate::State {
             gpu,
             reference_picture,
             more_pictures,
+            keep_reference_picture,
+            keep_more_pictures,
             board,
             plugin_data,
             layer_data,
@@ -2138,6 +2163,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         gpu,
         reference_picture,
         more_pictures,
+        keep_reference_picture,
+        keep_more_pictures,
         board,
         plugin_data,
         layer_data,
@@ -2512,12 +2539,12 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     history_file::settle(dir, &mut saved.history, placed);
     // a picture taken away goes once the document without it is in place
     saved.reference_picture = reference_picture.as_deref().map(|png| pixels_hash(png));
-    if reference_picture.is_none() {
+    if reference_picture.is_none() && !keep_reference_picture {
         let _ = fs::remove_file(dir.join(crate::reference_window::REFERENCE_PICTURE));
     }
     saved.more_pictures = more_pictures.iter().map(|png| png.as_deref().map(|png| pixels_hash(png))).collect();
     for i in 0..crate::reference_window::MOST_REFERENCE_WINDOWS {
-        if more_pictures.get(i).is_none_or(Option::is_none) {
+        if more_pictures.get(i).is_none_or(Option::is_none) && !keep_more_pictures.get(i).copied().unwrap_or(false) {
             let _ = fs::remove_file(dir.join(crate::reference_window::more_picture(i)));
         }
     }
@@ -2682,6 +2709,33 @@ fn picture_with_title(image: crate::layers::ThumbnailImage, name: String, genera
     CanvasSession::with_document_title(doc, name, generated, vec![(layer, pixels)])
 }
 
+/// A missing reference picture is normal; refusal after a source was
+/// observed is not evidence that it was removed. Keep the original slot
+/// so unrelated saves do not clear it. Read regular files with the
+/// existing exact bounded reader (at most their admitted encoded length).
+fn read_saved_reference_picture(path: PathBuf) -> (Option<Arc<Vec<u8>>>, Option<PathBuf>) {
+    let before = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(e) => {
+            log::warn!("keeping unavailable reference picture {}: {e}", path.display());
+            return (None, Some(path));
+        }
+    };
+    let read = (|| -> std::io::Result<Vec<u8>> {
+        #[cfg(test)]
+        recovery_read_hook::reading(&path)?;
+        native_backup::read_exact_file(&path, before.len()).map_err(std::io::Error::other)
+    })();
+    match read {
+        Ok(bytes) => (Some(Arc::new(bytes)), None),
+        Err(e) => {
+            log::warn!("keeping unavailable reference picture {}: {e}", path.display());
+            (None, Some(path))
+        }
+    }
+}
+
 impl CanvasSession {
     /// [`CanvasSession::open`], its undo history read only `with_history` (else
     /// [`CanvasSession::open_to_read`]).
@@ -2801,17 +2855,21 @@ impl CanvasSession {
         let session = CanvasSession::with_document_title(doc, file.name, generated, Vec::new());
         session.shared.exports.asked_at(asked);
         // its files are as the last save left them: one unchanged since isn't written again
-        let reference_picture = fs::read(dir.join(crate::reference_window::REFERENCE_PICTURE)).ok();
+        let (reference_picture, reference_picture_unavailable) =
+            read_saved_reference_picture(dir.join(crate::reference_window::REFERENCE_PICTURE));
         let more_references: Vec<crate::reference_window::MoreReference> = file
             .references
             .iter()
             .take(crate::reference_window::MOST_REFERENCE_WINDOWS - 1)
             .enumerate()
-            .map(|(i, window)| crate::reference_window::MoreReference {
-                window: window.clone(),
-                picture: fs::read(dir.join(crate::reference_window::more_picture(i))).ok().map(Arc::new),
+            .map(|(i, window)| {
+                let (picture, picture_unavailable) =
+                    read_saved_reference_picture(dir.join(crate::reference_window::more_picture(i)));
+                crate::reference_window::MoreReference { window: window.clone(), picture, picture_unavailable }
             })
             .collect();
+        let reference_unread_notice =
+            reference_picture_unavailable.is_some() || more_references.iter().any(|m| m.picture_unavailable.is_some());
         {
             // (its history's steps added once it is read)
             let edits = session.shared.lock().edits();
@@ -2822,7 +2880,7 @@ impl CanvasSession {
             }
             saving.changed = Some((dir.clone(), changes, edits));
             saving.plus_opened.clone_from(&history);
-            saving.reference_picture = reference_picture.as_deref().map(pixels_hash);
+            saving.reference_picture = reference_picture.as_deref().map(|png| pixels_hash(png));
             saving.more_pictures =
                 more_references.iter().map(|m| m.picture.as_deref().map(|png| pixels_hash(png))).collect();
             saving.layer_data.extend(data_hashes);
@@ -2848,7 +2906,9 @@ impl CanvasSession {
             st.turns = turns;
             st.scene = scene.map(Box::new);
             st.reference_window = file.reference.unwrap_or_default();
-            st.reference_picture = reference_picture.map(Arc::new);
+            st.reference_picture = reference_picture;
+            st.reference_picture_unavailable = reference_picture_unavailable;
+            st.reference_unread_notice = reference_unread_notice;
             st.more_references = more_references;
             st.plugin_values = file.plugin_values.into_iter().filter(|(_, v)| v.is_finite()).collect();
             // a plugin's artwork: its kind and data, for the app to open it with its plugin
@@ -3143,6 +3203,7 @@ impl CanvasSession {
         st.reference_picture = picture.map(|(png, turn)| {
             Arc::new(crate::reference_window::kept_picture(crate::reference_window::upright(png, turn)))
         });
+        st.reference_picture_unavailable = None;
     }
 }
 
