@@ -223,6 +223,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       mini_version: ${{ steps.assemble.outputs.mini_version }}
+      artifact_id: ${{ steps.upload_apk.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload_apk.outputs.artifact-digest }}
     steps:
       - name: Require Android release signing key
         if: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
@@ -351,9 +353,11 @@ jobs:
           apksigner="$MENRVA_ANDROID_BUILD_TOOLS/apksigner"
           python3 -I packaging/android-signing-verify.py verify "$GITHUB_WORKSPACE/dist" "$apksigner" "$VERSION" "$MINI_VERSION" >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - id: upload_apk
+        uses: actions/upload-artifact@v4
         with:
           name: release-apk
+          overwrite: true
           path: dist/*
           # APKs are already Zip archives; preserve exact files without re-compressing the wrapper.
           compression-level: 0
@@ -375,6 +379,12 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-22.04
     runs-on: ${{ matrix.os }}
+    # Only one matrix leg sets each key; empty outputs do not overwrite it.
+    outputs:
+      windows_artifact_id: ${{ steps.upload_windows.outputs.artifact-id }}
+      windows_artifact_digest: ${{ steps.upload_windows.outputs.artifact-digest }}
+      linux_artifact_id: ${{ steps.upload_linux.outputs.artifact-id }}
+      linux_artifact_digest: ${{ steps.upload_linux.outputs.artifact-digest }}
     defaults:
       run:
         shell: bash
@@ -441,18 +451,22 @@ jobs:
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - id: upload_windows
+        uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
           name: release-desktop-${{ matrix.name }}
+          overwrite: true
           path: dist/*
           compression-level: 1
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - id: upload_linux
+        uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
           name: release-desktop-${{ matrix.name }}
+          overwrite: true
           # Exact files, never a stale other-version/architecture companion.
           path: |
             dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-x86_64.AppImage
@@ -470,6 +484,7 @@ jobs:
     if: ${{ !github.event.repository.private && vars.RELEASE_MAC != 'false' }}
     outputs:
       artifact_id: ${{ steps.upload_macos.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload_macos.outputs.artifact-digest }}
       signing_mode: ${{ steps.package_macos.outputs.signing_mode }}
     continue-on-error: true
     # (an Intel Mac makes the same app, and is free when the Apple silicon ones are all taken)
@@ -524,6 +539,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-desktop-macos-universal
+          overwrite: true
           path: dist/menrva-${{ needs.resolve-release.outputs.version }}-macos-universal.dmg
           compression-level: 1
           if-no-files-found: error
@@ -538,7 +554,9 @@ jobs:
     continue-on-error: true
     outputs:
       artifact_id: ${{ steps.upload_ipados.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload_ipados.outputs.artifact-digest }}
       mini_artifact_id: ${{ steps.upload_iphone_mini.outputs.artifact-id }}
+      mini_artifact_digest: ${{ steps.upload_iphone_mini.outputs.artifact-digest }}
       ipad_build_status: ${{ steps.build_ipad.outcome }}
       mini_build_status: ${{ steps.build_mini.outcome }}
     runs-on: macos-15
@@ -586,6 +604,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-ipados
+          overwrite: true
           path: dist/menrva-${{ needs.resolve-release.outputs.version }}-ipados-unsigned.ipa
           compression-level: 1
           if-no-files-found: error
@@ -606,6 +625,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-iphone-mini
+          overwrite: true
           path: dist/menrva-mini-${{ needs.resolve-release.outputs.mini_version }}-iphoneos-unsigned.ipa
           compression-level: 1
           if-no-files-found: error
@@ -700,6 +720,9 @@ jobs:
     name: Desktop (windows-arm64)
     runs-on: windows-2025
     continue-on-error: true
+    outputs:
+      artifact_id: ${{ steps.upload_windows_arm.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload_windows_arm.outputs.artifact-digest }}
     defaults:
       run:
         shell: bash
@@ -743,9 +766,11 @@ jobs:
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - id: upload_windows_arm
+        uses: actions/upload-artifact@v4
         with:
           name: release-desktop-windows-arm64
+          overwrite: true
           path: dist/*
           compression-level: 1
           if-no-files-found: error
@@ -758,6 +783,9 @@ jobs:
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-22.04-arm
     continue-on-error: true
+    outputs:
+      artifact_id: ${{ steps.upload_linux_arm.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload_linux_arm.outputs.artifact-digest }}
     env:
       DIST: ${{ github.workspace }}/dist
     steps:
@@ -799,9 +827,11 @@ jobs:
       - name: Files
         run: ls -l dist >>"$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - id: upload_linux_arm
+        uses: actions/upload-artifact@v4
         with:
           name: release-desktop-linux-aarch64
+          overwrite: true
           path: |
             dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-aarch64.AppImage
             dist/menrva-${{ needs.resolve-release.outputs.version }}-linux-aarch64.AppImage.zsync
@@ -902,6 +932,23 @@ jobs:
       IPAD_STATUS: ${{ needs.ipados.outputs.ipad_build_status || needs.ipados.result }}
       MINI_STATUS: ${{ needs.ipados.outputs.mini_build_status || needs.ipados.result }}
       MINI_VERSION: ${{ needs.apk.outputs.mini_version }}
+      # Exact upload outputs, including successful jobs retained in a partial rerun.
+      MENRVA_APK_ID: ${{ needs.apk.outputs.artifact_id }}
+      MENRVA_APK_DIGEST: ${{ needs.apk.outputs.artifact_digest }}
+      MENRVA_WINDOWS_X64_ID: ${{ needs.desktop.outputs.windows_artifact_id }}
+      MENRVA_WINDOWS_X64_DIGEST: ${{ needs.desktop.outputs.windows_artifact_digest }}
+      MENRVA_LINUX_X64_ID: ${{ needs.desktop.outputs.linux_artifact_id }}
+      MENRVA_LINUX_X64_DIGEST: ${{ needs.desktop.outputs.linux_artifact_digest }}
+      MENRVA_WINDOWS_ARM64_ID: ${{ needs.windows-arm64.outputs.artifact_id }}
+      MENRVA_WINDOWS_ARM64_DIGEST: ${{ needs.windows-arm64.outputs.artifact_digest }}
+      MENRVA_LINUX_AARCH64_ID: ${{ needs.linux-aarch64.outputs.artifact_id }}
+      MENRVA_LINUX_AARCH64_DIGEST: ${{ needs.linux-aarch64.outputs.artifact_digest }}
+      MENRVA_MACOS_ID: ${{ needs.macos.outputs.artifact_id }}
+      MENRVA_MACOS_DIGEST: ${{ needs.macos.outputs.artifact_digest }}
+      MENRVA_IPADOS_ID: ${{ needs.ipados.outputs.artifact_id }}
+      MENRVA_IPADOS_DIGEST: ${{ needs.ipados.outputs.artifact_digest }}
+      MENRVA_IPHONE_MINI_ID: ${{ needs.ipados.outputs.mini_artifact_id }}
+      MENRVA_IPHONE_MINI_DIGEST: ${{ needs.ipados.outputs.mini_artifact_digest }}
       RELEASE_ALLOW_LINUX_ARM: ${{ !github.event.repository.private }}
       RELEASE_ALLOW_MACOS: ${{ !github.event.repository.private && vars.RELEASE_MAC != 'false' }}
       RELEASE_ALLOW_IPADOS: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' && inputs.build_ipad || github.event_name == 'push' && vars.RELEASE_IPAD == 'true') }}

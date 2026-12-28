@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Verify immutable run artifact archives before extracting exact release assets.
 
-This is GitHub REST run/id/digest custody, not attestation of the producer's
-compiler, or proof of which rerun attempt produced a retained artifact.
+GitHub REST run/id/digest custody is bound to the exact producer job output.
+Successful jobs reused by a partial rerun retain their prior artifact receipt;
+a failed optional producer with no receipt cannot silently use an old name.
+This does not attest the compiler or provide an external build signature.
 """
 import hashlib
 import io
@@ -24,7 +26,34 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def select_artifacts(pages, expected, required, run_id, sha, repository_id):
+RECEIPT_KEYS = {
+    "release-apk": "APK",
+    "release-desktop-windows-x64": "WINDOWS_X64",
+    "release-desktop-linux-x86_64": "LINUX_X64",
+    "release-desktop-windows-arm64": "WINDOWS_ARM64",
+    "release-desktop-linux-aarch64": "LINUX_AARCH64",
+    "release-desktop-macos-universal": "MACOS",
+    "release-ipados": "IPADOS",
+    "release-iphone-mini": "IPHONE_MINI",
+}
+
+
+def producer_receipts(environment, expected, required):
+    receipts = {}
+    for name, key in RECEIPT_KEYS.items():
+        ident = environment.get(f"MENRVA_{key}_ID", "")
+        digest = environment.get(f"MENRVA_{key}_DIGEST", "")
+        if not ident and not digest:
+            require(name not in required, f"missing required producer output {name}")
+            continue
+        require(name in expected and re.fullmatch(r"[1-9][0-9]*", ident)
+                and re.fullmatch(r"[0-9a-f]{64}", digest), f"invalid producer output {name}")
+        receipts[name] = (int(ident), "sha256:" + digest)
+    require(len({v[0] for v in receipts.values()}) == len(receipts), "reused producer output ID")
+    return receipts
+
+
+def select_artifacts(pages, expected, required, run_id, sha, repository_id, receipts=None):
     require(isinstance(pages, list) and pages, "missing workflow artifact pages")
     records = []
     for page in pages:
@@ -43,6 +72,13 @@ def select_artifacts(pages, expected, required, run_id, sha, repository_id):
         if not name.startswith("release-"):
             continue
         require(name in expected and name not in selected, f"unexpected or duplicate artifact {name}")
+        if receipts is not None:
+            # An earlier optional artifact can remain in the run after a
+            # failed rerun. Never select it without that producer's output.
+            if name not in receipts:
+                continue
+            require((item["id"], item.get("digest")) == receipts[name],
+                    f"artifact does not match exact producer output {name}")
         run = item.get("workflow_run")
         require(isinstance(run, dict) and run.get("id") == run_id
                 and run.get("head_sha") == sha and run.get("repository_id") == repository_id,
@@ -55,6 +91,8 @@ def select_artifacts(pages, expected, required, run_id, sha, repository_id):
                 f"expired or invalid archive length for {name}")
         selected[name] = item
     require(required <= selected.keys(), f"missing required artifacts {sorted(required-selected.keys())}")
+    if receipts is not None:
+        require(selected.keys() == receipts.keys(), "a verified producer output has no matching artifact")
     return selected
 
 
@@ -111,9 +149,9 @@ def verify_extract(archive, item, expected_files, directory):
                     "extracted release asset length differs")
 
 
-def retrieve(pages, expected, required, run_id, sha, repository_id, repository, target, fetch=gh_download):
+def retrieve(pages, expected, required, run_id, sha, repository_id, repository, target, fetch=gh_download, receipts=None):
     require(not os.path.lexists(target), "release input directory already exists")
-    selected = select_artifacts(pages, expected, required, run_id, sha, repository_id)
+    selected = select_artifacts(pages, expected, required, run_id, sha, repository_id, receipts)
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="menrva-release-", dir=target.parent) as tmp:
         root = Path(tmp)
@@ -252,6 +290,10 @@ sys.exit(94)
                    RELEASE_ALLOW_LINUX_ARM="false", RELEASE_ALLOW_MACOS="false",
                    RELEASE_ALLOW_IPADOS="false", RELEASE_ALLOW_IPHONE_MINI="false",
                    PROCRAFT_APPIMAGE_PUBLIC_RELEASE="false", MOCK_ROOT=str(root))
+        for item in rows:
+            key = RECEIPT_KEYS[item["name"]]
+            env[f"MENRVA_{key}_ID"] = str(item["id"])
+            env[f"MENRVA_{key}_DIGEST"] = item["digest"].removeprefix("sha256:")
         # No real authentication is required or passed to the fake service.
         env.pop("GH_TOKEN", None)
         env.pop("GITHUB_TOKEN", None)
@@ -266,6 +308,39 @@ sys.exit(94)
             else:
                 assert not target.exists(), mode
         print("Release archive CLI: exact binary path plus five refusal controls passed (stub gh only).")
+        for label, edits in (
+            ("wrong-producer-id", {"MENRVA_APK_ID": "975"}),
+            ("wrong-producer-digest", {"MENRVA_APK_DIGEST": "0"*64}),
+            ("missing-producer", {"MENRVA_APK_ID": "", "MENRVA_APK_DIGEST": ""}),
+            ("partial-producer", {"MENRVA_APK_DIGEST": ""}),
+            ("disabled-producer", {"MENRVA_MACOS_ID": "97", "MENRVA_MACOS_DIGEST": "0"*64}),
+        ):
+            target = root / label
+            result = subprocess.run([sys.executable, "-I", __file__, str(target)],
+                                    env=dict(env, MOCK_MODE="exact", **edits), capture_output=True, text=True)
+            assert result.returncode != 0 and not target.exists(), label
+
+        # A prior optional upload with no current successful producer output
+        # is excluded; a retained successful prior-attempt output is valid.
+        optional = metadata("release-desktop-macos-universal", b"optional", 90)
+        augmented = rows + [optional]
+        spec = dict(spec, **{"release-desktop-macos-universal": {"fixture.dmg"}})
+        receipts = producer_receipts(env, spec, inventory["REQUIRED"])
+        selected = select_artifacts(pages(augmented), spec, inventory["REQUIRED"], run_id, sha,
+                                    repository_id, receipts)
+        assert optional["name"] not in selected
+        retained_env = dict(env, MENRVA_MACOS_ID="90", MENRVA_MACOS_DIGEST=optional["digest"].removeprefix("sha256:"))
+        receipts = producer_receipts(retained_env, spec, inventory["REQUIRED"])
+        selected = select_artifacts(pages(augmented), spec, inventory["REQUIRED"], run_id, sha,
+                                    repository_id, receipts)
+        assert selected[optional["name"]]["id"] == 90
+        try:
+            select_artifacts(pages(rows), spec, inventory["REQUIRED"], run_id, sha, repository_id, receipts)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted missing artifact with retained receipt")
+        print("Producer outputs: five CLI refusals, stale optional exclusion, retained output and missing-output refusal passed.")
 
 
 def main():
@@ -287,7 +362,9 @@ def main():
     expected = inventory["inventory"](version, mini, allowed, zsync)
     pages = json.loads(subprocess.check_output(["gh", "api", "--method", "GET", "--paginate", "--slurp",
         f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100"]))
-    retrieve(pages, expected, inventory["REQUIRED"], run_id, sha, repository_id, repository, Path(sys.argv[1]))
+    receipts = producer_receipts(environment, expected, inventory["REQUIRED"])
+    retrieve(pages, expected, inventory["REQUIRED"], run_id, sha, repository_id, repository,
+             Path(sys.argv[1]), receipts=receipts)
 
 
 if __name__ == "__main__":
