@@ -3156,8 +3156,30 @@ impl Gallery {
         {
             return;
         }
-        let Some(offer) = self.store.previous_restore_offer(&artwork.dir) else { return };
-        let Some(current) = offer.artwork(&self.store) else { return };
+        // The right-click belongs to the actual displayed saved row, not
+        // whatever valid current artwork later occupies its path.
+        let Some(review) = self.review_drawn_card(&GalleryEntry::Artwork { artwork: artwork.clone() }) else {
+            self.refresh_stack_titles();
+            self.refused_restore_offer();
+            return;
+        };
+        let offer = self.store.previous_restore_offer(&artwork.dir);
+        if !review.still_current() {
+            self.refresh_stack_titles();
+            self.refused_restore_offer();
+            return;
+        }
+        let Some(offer) = offer else { return }; // current artwork has no available earlier version
+        let Some(current) = offer.artwork(&self.store) else {
+            self.refresh_stack_titles();
+            self.refused_restore_offer();
+            return;
+        };
+        if &current != artwork || !review.still_current() {
+            self.refresh_stack_titles();
+            self.refused_restore_offer();
+            return;
+        }
         let (title, message) = restore_said(&current.display_name(), offer.info(), earlier_clock());
         self.clear_swipe();
         self.restoring = Some(offer);
@@ -3171,6 +3193,16 @@ impl Gallery {
             first: None,
             alone: false,
         });
+    }
+
+    fn refused_restore_offer(&mut self) {
+        self.restoring = None;
+        self.clear_swipe();
+        self.restore_alert.tell(
+            tr("Couldn't restore earlier version"),
+            tr("The artwork or its earlier version changed or is open. Nothing was restored. Find the artwork again before confirming."),
+            None,
+        );
     }
 
     fn earlier_copy_notice(&mut self) {
@@ -3266,24 +3298,51 @@ impl Gallery {
             }
         } else if answer == Answer::Action {
             use menrva_core::GalleryRestoreOutcome;
-            let free = !self.not_open_elsewhere(vec![dir.clone()], tr("Menrva")).is_empty();
-            if free {
-                match self.store.restore_previous_version_checked(restore) {
-                    GalleryRestoreOutcome::Restored => {}
-                    GalleryRestoreOutcome::Refused => self.restore_alert.tell(
-                        tr("Couldn't restore earlier version"),
-                        tr("The artwork or its earlier version changed or is open. Nothing was restored. Find the artwork again before confirming."),
+            // The real desktop opener lock stays held through the entire
+            // native restore, rather than a probe released before the swap.
+            // The native receipt then checks the current and previous owners
+            // inside its own in-process source and Gallery leases.
+            let restored = match crate::held_artwork::hold_for_delete(std::iter::once(dir.as_str()), &self.locks) {
+                Ok(_lease) => match self.store.restore_previous_version_checked(restore) {
+                    GalleryRestoreOutcome::Restored => true,
+                    GalleryRestoreOutcome::Refused => {
+                        self.refused_restore_offer();
+                        false
+                    }
+                    GalleryRestoreOutcome::Failed => {
+                        self.restore_alert.tell(
+                            tr("Couldn't restore earlier version"),
+                            tr("The restore couldn't finish. Check the artwork and its earlier version before trying again."),
+                            None,
+                        );
+                        false
+                    }
+                },
+                Err(crate::held_artwork::DeleteLockFailure::Busy) => {
+                    self.elsewhere_alert.tell(
+                        tr("Menrva"),
+                        tr("It is open in another Menrva window. Close it there first."),
                         None,
-                    ),
-                    GalleryRestoreOutcome::Failed => self.restore_alert.tell(
-                        tr("Couldn't restore earlier version"),
-                        tr("The restore couldn't finish. Check the artwork and its earlier version before trying again."),
-                        None,
-                    ),
+                    );
+                    false
                 }
-            }
+                Err(crate::held_artwork::DeleteLockFailure::Unavailable) => {
+                    self.restore_alert.tell(
+                        tr("Couldn't restore earlier version"),
+                        tr("The artwork couldn't be locked for restoring. Nothing was restored. Try again."),
+                        None,
+                    );
+                    false
+                }
+            };
             self.thumbs.remove(&dir);
-            self.refresh();
+            if restored {
+                self.refresh();
+            } else {
+                // A refused or incomplete restore isn't authority to repair
+                // a stale listing. Observe the actual saved state instead.
+                self.refresh_stack_titles();
+            }
         }
     }
 
@@ -9542,6 +9601,7 @@ mod tests {
             time: 0.,
             size: vec2(1200., 900.),
         };
+        shown.gallery.locks = root.join("fixture-locks");
         shown.frame(Vec::new());
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1;
         let at = Gallery::thumb_box(*cell).center();
@@ -9551,8 +9611,41 @@ mod tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        shown.frame(vec![Event::PointerMoved(at), secondary(true)]);
-        shown.frame(vec![secondary(false)]);
+        let right_click = |shown: &mut Shown| {
+            shown.frame(vec![Event::PointerMoved(at), secondary(true)]);
+            shown.frame(vec![secondary(false)]);
+        };
+
+        // Before the first right-click, replace only the actual displayed
+        // document marker, with identical bytes and modified timestamp.
+        // The older visual projection cannot offer a destructive operation
+        // on the replacement even though its title and date still match.
+        let displayed = shown.gallery.store.published_artwork_at(&dir).unwrap();
+        let earlier_before = std::fs::read(path.join("previous/artwork.json")).unwrap();
+        let note_before = std::fs::read(path.join("previous/kept.txt")).unwrap();
+        let marker = path.join("artwork.json");
+        let modified = std::fs::metadata(&marker).unwrap().modified().unwrap();
+        let retained = root.join("retained-visible-document.json");
+        std::fs::rename(&marker, &retained).unwrap();
+        std::fs::write(&marker, &current_before).unwrap();
+        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(modified).unwrap();
+        assert_eq!(shown.gallery.store.published_artwork_at(&dir), Some(displayed));
+        let order = std::fs::read(root.join("order.txt")).unwrap();
+        right_click(&mut shown);
+        assert!(shown.gallery.restoring.is_none());
+        let notice = shown.gallery.restore_alert.asking().unwrap();
+        assert!(notice.alone && notice.message.contains("Nothing was restored."));
+        assert_eq!(std::fs::read(&marker).unwrap(), current_before);
+        assert_eq!(std::fs::read(&retained).unwrap(), current_before);
+        assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(), earlier_before);
+        assert_eq!(std::fs::read(path.join("previous/kept.txt")).unwrap(), note_before);
+        assert_eq!(std::fs::read(root.join("order.txt")).unwrap(), order);
+
+        // The refusal refreshed only the observed listing. A new deliberate
+        // right-click on the now-reviewed owner may offer its earlier version.
+        shown.gallery.restore_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
+        right_click(&mut shown);
         assert_eq!(shown.gallery.restoring.as_ref().map(|r| r.path()), Some(dir.as_str()));
         assert_eq!(shown.gallery.restore_alert.asking().unwrap().action, "Restore");
         // A normal save from another session while the native modal waits changes the earlier
@@ -9579,6 +9672,58 @@ mod tests {
         assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(), previous);
         assert_eq!(std::fs::read(path.join("previous/kept.txt")).unwrap(), note);
         assert_eq!(shown.gallery.store.list(None).len(), 1);
+
+        // The old probe treated an unavailable lock directory as free.
+        // A valid native offer cannot start the actual restore without a
+        // real lock, nor replace the unrelated file blocking that directory.
+        shown.gallery.restore_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
+        right_click(&mut shown);
+        assert!(shown.gallery.restoring.is_some());
+        let lock_file = root.join("foreign-lock-path");
+        std::fs::write(&lock_file, b"existing foreign lock path").unwrap();
+        shown.gallery.locks = lock_file.clone();
+        shown.gallery.restore_alert = crate::alert::Alert::default();
+        shown.gallery.restore_answered(crate::alert::Answer::Action);
+        assert!(shown.gallery.restoring.is_none());
+        assert!(shown.gallery.restore_alert.asking().unwrap().message.contains("Nothing was restored."));
+        assert_eq!(std::fs::read(&lock_file).unwrap(), b"existing foreign lock path");
+        assert_eq!(std::fs::read(&marker).unwrap(), current);
+        assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(), previous);
+        assert_eq!(std::fs::read(path.join("previous/kept.txt")).unwrap(), note);
+        assert_eq!(std::fs::read(root.join("order.txt")).unwrap(), order);
+
+        // A legitimate competing desktop opener is also refused.
+        shown.gallery.locks = root.join("fixture-locks");
+        shown.gallery.restore_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
+        right_click(&mut shown);
+        assert!(shown.gallery.restoring.is_some());
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&dir, &shown.gallery.locks));
+        shown.gallery.restore_alert = crate::alert::Alert::default();
+        shown.gallery.restore_answered(crate::alert::Answer::Action);
+        assert!(shown.gallery.elsewhere_alert.is_open() && shown.gallery.restoring.is_none());
+        assert_eq!(std::fs::read(&marker).unwrap(), current);
+        assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(), previous);
+        assert_eq!(std::fs::read(path.join("previous/kept.txt")).unwrap(), note);
+        other.keep_only(&[]);
+
+        // Fresh explicit current review, actual lease available, exact
+        // native previous artwork swapped and the displaced version retained.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
+        right_click(&mut shown);
+        assert!(shown.gallery.restoring.is_some());
+        shown.gallery.restore_alert = crate::alert::Alert::default();
+        shown.gallery.restore_answered(crate::alert::Answer::Action);
+        assert!(shown.gallery.restoring.is_none() && !shown.gallery.restore_alert.is_open());
+        assert_eq!(std::fs::read(&marker).unwrap(), previous);
+        assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(), current);
+        assert_eq!(std::fs::read(&retained).unwrap(), current_before);
+        assert_eq!(std::fs::read(root.join("order.txt")).unwrap(), order);
+        assert!(other.take(&dir, &shown.gallery.locks), "actual restore released its opener lock after completion");
+        other.keep_only(&[]);
         drop(shown);
         std::fs::remove_dir_all(root).unwrap();
     }
