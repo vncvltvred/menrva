@@ -216,6 +216,7 @@ val LocalFloat = staticCompositionLocalOf<FloatWindow?> { null }
  * finds where it goes. Without a [fill] of its own it is frosted over the canvas: translucent,
  * with what is behind it blurred. [width] is the body's: a side arrow adds to it. Hanging from a
  * button Edit layout moved ([LocalHang]), an arrow that would point up points at it instead.
+ * A visual-only closing card can opt out of taking body presses with [takingPresses].
  */
 @Composable
 fun Popover(
@@ -225,6 +226,7 @@ fun Popover(
     fill: Color? = null,
     corner: Dp = Pc.PopoverCorner,
     side: ArrowSide = ArrowSide.TOP,
+    takingPresses: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val hang = LocalHang.current?.takeIf { side == ArrowSide.TOP }
@@ -232,7 +234,7 @@ fun Popover(
     androidx.compose.runtime.CompositionLocalProvider(LocalHang provides null, LocalFloat provides null) {
         if (float != null) {
             // floating: as big as its window, its strip over it and the room for its corner under it
-            PopoverBody(float.width, 0.dp, modifier.height(float.height), fill, corner, ArrowSide.NONE, window = true) {
+            PopoverBody(float.width, 0.dp, modifier.height(float.height), fill, corner, ArrowSide.NONE, window = true, takingPresses = takingPresses) {
                 FloatingTop(float.frame)
                 androidx.compose.foundation.layout.Box(Modifier.weight(1f).fillMaxWidth()) {
                     Column(Modifier.fillMaxSize(), content = content)
@@ -240,7 +242,7 @@ fun Popover(
                 if (float.sizable) FloatingBottom(float.frame)
             }
         } else {
-            PopoverBody(width, hang?.arrow ?: arrowX, modifier, fill, corner, hang?.side ?: side, content = content)
+            PopoverBody(width, hang?.arrow ?: arrowX, modifier, fill, corner, hang?.side ?: side, takingPresses = takingPresses, content = content)
         }
     }
 }
@@ -260,6 +262,7 @@ private fun PopoverBody(
     corner: Dp,
     side: ArrowSide,
     window: Boolean = false,
+    takingPresses: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val backdrops = LocalBackdrops.current.takeIf { fill == null && Pc.PopoverFrost.alpha < 1f }
@@ -368,7 +371,8 @@ private fun PopoverBody(
             ArrowSide.NONE -> Modifier
         }
         CompositionLocalProvider(LocalPanelPaint provides paint) {
-            Column(inset.clip(RoundedCornerShape(corner)).takingItsPresses(), content = content)
+            val hitBody = inset.clip(RoundedCornerShape(corner))
+            Column(if (takingPresses) hitBody.takingItsPresses() else hitBody, content = content)
         }
     }
 }

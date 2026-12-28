@@ -94,6 +94,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewModelScope
 import hex.vncvltvred.menrva.canvas.CanvasViewModel
+import hex.vncvltvred.menrva.canvas.Screen
 import hex.vncvltvred.menrva.gallery.Artwork
 import hex.vncvltvred.menrva.gallery.GalleryEntry
 import hex.vncvltvred.menrva.gallery.CanvasPreset
@@ -169,7 +170,6 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
     // Select: the artworks and stacks picked, by folder
     var selecting by remember { mutableStateOf(false) }
     val selected = remember { mutableStateListOf<String>() }
-    var moreOpen by remember { mutableStateOf(false) }
     // Share's formats, open for these artworks
     var sharing by remember { mutableStateOf<GalleryShare?>(null) }
     // artworks waiting for their PDF's quality (several go into one, named as the share says)
@@ -194,7 +194,6 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
     fun endSelecting() {
         selecting = false
         selected.clear()
-        moreOpen = false
     }
     // several at once, as a model's material file and images come with it
     val importFile = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -249,6 +248,23 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
         // the middle of More in the title row, for its list to hang from
         val moreCentre = fit.capsuleLeft.dp + fit.buttons.takeWhile { it.action != GalleryAction.MORE }.sumOf { it.width.toDouble() }.toFloat().dp +
             (fit.buttons.firstOrNull { it.action == GalleryAction.MORE }?.width ?: 0f).dp / 2
+        val navigation = vm.galleryNavigationVisit
+        val stackName = vm.openStack?.name
+        val selectingAt = selecting
+        val windowInfo = androidx.compose.ui.platform.LocalWindowInfo.current
+        val windowSize = windowInfo.containerSize
+        fun moreAvailable() = fit.more.isNotEmpty() && fit.buttons.any { it.action == GalleryAction.MORE } &&
+            vm.screen == Screen.GALLERY && vm.session == null && vm.inFront && windowInfo.isWindowFocused &&
+            !vm.opening && vm.picturesComing == 0 && !vm.customCanvasOpen && vm.openingEndedApp == null &&
+            !newCanvas && sharing == null && pdfFor == null && previewing == null && opening == null &&
+            renaming == null && renamingStack == null && !about && deleting == null && deletingStack == null &&
+            deletingSelected == null && earlierCopy == null && dragging == null
+        val moreOwner = rememberGalleryMoreMenuOwner(
+            GalleryMoreRoute(navigation, stackName, selectingAt, fit.more, screenWidth, screenHeight, moreCentre, headerDrop, windowSize),
+            available = moreAvailable(),
+        )
+        fun currentMore() = vm.galleryNavigationVisit === navigation && vm.openStack?.name == stackName &&
+            selecting == selectingAt && windowInfo.containerSize == windowSize && moreAvailable()
         Column(
             Modifier.fillMaxSize().then(if (blur > 0.dp) Modifier.blur(blur) else Modifier).then(
                 galleryDrop(
@@ -290,7 +306,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                         endSelecting()
                     },
                     onDelete = { deletingSelected = picked() },
-                    onMore = { moreOpen = !moreOpen },
+                    onMore = { moreOwner.toggle(currentMore()) },
                     onDone = ::endSelecting,
                 )
             } else {
@@ -298,7 +314,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                     stack = vm.openStack?.name,
                     fit = fit,
                     titleHeight = titleHeight,
-                    onMore = { moreOpen = !moreOpen },
+                    onMore = { moreOwner.toggle(currentMore()) },
                     backLit = backLit,
                     onBackPlaced = { dropPlaces.back = it },
                     onBack = { vm.showStack(null) },
@@ -658,13 +674,14 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                 vm.newArtwork(w, h)
             }
         }
-        if (moreOpen) Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { moreOpen = false } })
         // under More, kept 4 from the screen's edge: what the title row has no room for
         val morePlace = popoverPlace(250.dp, moreCentre, maxWidth, minRight = 4.dp)
         // Share's formats under Select's Share, or under More when Share is in its list
         val shareCentre = if (fit.buttons.any { it.action == GalleryAction.SHARE }) selectShareCentre(maxWidth) else moreCentre
-        MenuPresence(moreOpen && fit.more.isNotEmpty(), androidx.compose.ui.graphics.TransformOrigin(morePlace.arrowX / 250.dp, 0f)) { look ->
-            val place = morePlace
+        GalleryMoreMenu(
+            moreOwner, moreAvailable(), ::currentMore,
+            Modifier.offset(x = morePlace.left, y = 60.dp + headerDrop), morePlace.arrowX,
+        ) {
             val pick = picked()
             val any = pick.entries.isNotEmpty()
             val rows = fit.more.map { action ->
@@ -685,7 +702,6 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                     else -> any
                 }
                 MoreRow(label, enabled) {
-                    moreOpen = false
                     when (action) {
                         GalleryAction.SELECT -> selecting = true
                         GalleryAction.IMPORT -> importFile.launch(arrayOf("*/*"))
@@ -708,7 +724,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                     }
                 }
             }
-            MoreOptions(Modifier.offset(x = place.left, y = 60.dp + headerDrop).then(look), place.arrowX, rows)
+            rows
         }
         // Share's formats: beside a swiped artwork's Share, or under Select's
         var shown by remember { mutableStateOf<GalleryShare?>(null) }
@@ -1500,29 +1516,6 @@ private fun ImageFormats(modifier: Modifier, side: ArrowSide, arrowAt: Dp, off: 
                 if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
                 Box(Modifier.fillMaxWidth().height(FormatsRow).clickable(enabled = format != off) { onPick(format) }.padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
                     Text(brandFormatLabel(format), color = if (format == off) Pc.ActionsDisabled else Pc.PanelTitle, fontSize = 17.sp)
-                }
-            }
-        }
-    }
-}
-
-/** A row of More's list: its name, whether it can act now (else greyed), and what it does. */
-private class MoreRow(val label: String, val enabled: Boolean, val onClick: () -> Unit)
-
-/**
- * More's list, of what the title row has no room for: selecting, Preview, Stack (two or more;
- * none in a stack) and Duplicate, and in a narrow window Share and Delete too; else Import and
- * Photo, and in a narrow window Select too.
- */
-@Composable
-private fun MoreOptions(modifier: Modifier, arrowX: Dp, rows: List<MoreRow>) {
-    Popover(250.dp, arrowX, modifier, fill = Pc.GalleryPopover) {
-        Text(tr("More Options"), color = Pc.PanelTitle, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 24.dp, top = 14.dp, bottom = 12.dp))
-        Column(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 12.dp).clip(RoundedCornerShape(18.dp)).background(Pc.ActionsGroup)) {
-            for ((i, row) in rows.withIndex()) {
-                if (i > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(Pc.ActionsSeparator))
-                Box(Modifier.fillMaxWidth().height(44.dp).clickable(enabled = row.enabled, onClick = row.onClick).padding(start = 16.dp), contentAlignment = Alignment.CenterStart) {
-                    Text(row.label, color = if (row.enabled) Pc.PanelTitle else Pc.ActionsDisabled, fontSize = 17.sp)
                 }
             }
         }

@@ -310,6 +310,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var openStack by mutableStateOf<hex.vncvltvred.menrva.gallery.Stack?>(null)
         private set
 
+    /** A transient Gallery menu cannot belong to a previous visit to the same container. */
+    internal var galleryNavigationVisit by mutableStateOf(Any())
+        private set
+
     /** Bumped when artworks are saved, so thumbnails reload. */
     var galleryVersion by mutableStateOf(0)
         private set
@@ -3011,6 +3015,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun navigateGallery(s: hex.vncvltvred.menrva.gallery.Stack?) {
         invalidateGalleryListing()
+        galleryNavigationVisit = Any()
         openStack = s
         galleryListingIncomplete = false
         // The exact admitted root stack row already carries its children for the opening
