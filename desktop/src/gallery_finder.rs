@@ -472,6 +472,21 @@ fn sort_control_id(ui: &Ui) -> Id {
     ui.make_persistent_id(egui::IdSalt::new(SORT_SALT))
 }
 
+/// Dismiss one owner per actual Escape press. egui reconstructs its
+/// repeat flag from held keys; consume matching repeats too so they cannot
+/// fall through to either its popup or another handler in the same frame.
+fn consume_finder_escape(ctx: &Context) -> bool {
+    ctx.input_mut(|input| {
+        let first = input.events.iter().any(|event| {
+            matches!(event,
+            egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, modifiers, .. }
+                if modifiers.matches_logically(Modifiers::NONE))
+        });
+        let _ = input.consume_key(Modifiers::NONE, Key::Escape);
+        first
+    })
+}
+
 fn sort_label(sort: FinderSort) -> &'static str {
     match sort {
         FinderSort::GalleryOrder => tr("Gallery order"),
@@ -1106,7 +1121,7 @@ impl FinderSearch {
         // in this frame. Wayland's idle empty events do not claim keys.
         let ime_keyboard = self.query_composition.is_some() || new_query_ime_input(ctx);
         self.settle_query_ime_focus(ctx);
-        let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+        let escape = consume_finder_escape(ctx);
         if ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::F)) {
             self.focus = true;
         }
@@ -1477,6 +1492,80 @@ mod tests {
         assert_eq!(seen.as_slice(), &[old, old, latest, latest, latest, latest, latest]);
         assert_eq!(contents(&root.0), before);
         println!("FINDER_QUERY_LATEST_REPLACES_RUNNING_EXECUTED");
+    }
+
+    #[test]
+    fn native_finder_held_escape_repeat_only_dismisses_its_original_sort_popup() {
+        let root = Scratch::new("escape-held-sort-owner");
+        root.artwork("target", "Target", 32);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let ctx = Context::default();
+        let frame = |search: &mut FinderSearch, events| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 480.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                search.show(ui.ctx(), root.root(), 0);
+                assert!(
+                    !ui.input(|input| input.key_pressed(Key::Escape)),
+                    "matching Escape presses, including repeats, cannot fall through"
+                );
+            });
+            output.textures_delta.clear();
+        };
+        frame(&mut search, vec![]);
+        frame(&mut search, vec![]);
+        let sort = search.sort_control.unwrap();
+        let at = ctx.read_response(sort).unwrap().rect.center();
+        frame(&mut search, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(
+                &mut search,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        frame(&mut search, vec![]);
+        assert!(egui::ComboBox::is_open(&ctx, sort));
+        let generation = search.generation;
+        let revision = search.revision;
+        let ticket = search.ticket;
+        let index = search.index.as_ref().unwrap().clone();
+        // Raw integration flags alone are not trusted: egui rewrites them
+        // from keys_down. Keep the real key pressed across frames.
+        let escape = |pressed| egui::Event::Key {
+            key: Key::Escape,
+            physical_key: Some(Key::Escape),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut search, vec![escape(true)]);
+        assert!(search.is_open());
+        assert!(!egui::ComboBox::is_open(&ctx, sort));
+        assert!(ctx.input(|input| input.key_down(Key::Escape)));
+        for _ in 0..8 {
+            frame(&mut search, vec![escape(true)]);
+            assert!(search.is_open());
+            assert!(!egui::ComboBox::is_open(&ctx, sort));
+            assert_eq!(search.generation, generation);
+            assert_eq!(search.revision, revision);
+            assert_eq!(search.ticket, ticket);
+            assert!(Arc::ptr_eq(search.index.as_ref().unwrap(), &index));
+        }
+        frame(&mut search, vec![escape(false)]);
+        assert!(search.is_open());
+        assert!(!ctx.input(|input| input.key_down(Key::Escape)));
+        frame(&mut search, vec![escape(true)]);
+        assert!(!search.is_open(), "a separate physical press dismisses Finder");
     }
 
     #[test]
