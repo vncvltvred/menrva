@@ -61,6 +61,8 @@ std::thread_local! {
     static ENUMERATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // Rows examined, ownership checks, requested stable sorts.
     static QUERY_WORK: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    // Substring probes on explained alias rows: combined, displayed, parent, alias.
+    static ALIAS_QUERY_WORD_WORK: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
     // Additional display-title allocations and their exact logical bytes.
     static TITLE_DISPLAY_COPIES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -328,6 +330,49 @@ impl FinderRow {
     fn saved_name_alias(&self) -> Option<&str> {
         self.searchable.get(self.sort_title_end..)?.strip_prefix(' ')
     }
+}
+
+/// Match the same normalized whitespace-free query tokens. For the rich
+/// saved-name explanation, retain which words matched the combined title
+/// instead of searching parent-only matches a second time. The combined
+/// key is exactly displayed title + ASCII space + alias: a token from
+/// split_whitespace cannot cross that separator. If such a combined hit
+/// is absent from displayed title and parent, it necessarily hit alias.
+fn query_row_mask(row: &FinderRow, stack: &str, words: &[&str], explain: bool) -> Option<u32> {
+    if !explain || row.saved_name_alias().is_none() {
+        return words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word)).then_some(0);
+    }
+    let contains = |value: &str, word: &str, _part: usize| {
+        #[cfg(test)]
+        ALIAS_QUERY_WORD_WORK.with(|work| {
+            let mut count = work.get();
+            count[_part] += 1;
+            work.set(count);
+        });
+        value.contains(word)
+    };
+    let mut combined = 0u32;
+    for (i, &word) in words.iter().enumerate() {
+        // Keep the original complete membership and short circuit, even
+        // when a later word rejects this row. No second work on misses.
+        if contains(&row.searchable, word, 0) {
+            combined |= 1u32 << i;
+        } else if !contains(stack, word, 2) {
+            return None;
+        }
+    }
+    let mut exclusive = 0u32;
+    let display = row.sort_title();
+    while combined != 0 {
+        let i = combined.trailing_zeros() as usize;
+        let bit = 1u32 << i;
+        combined &= !bit;
+        let word = words[i];
+        if !contains(display, word, 1) && !contains(stack, word, 2) {
+            exclusive |= bit;
+        }
+    }
+    Some(exclusive)
 }
 
 /// Minimum source-pixel dimensions for a requested physical size and image
@@ -877,22 +922,11 @@ impl FinderIndex {
             let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
             if dimensions.is_none_or(|d| row.print_dimensions_known && d == (row.width, row.height))
                 && minimum_print.is_none_or(|minimum| minimum.matches(row))
-                && words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word))
+                && let Some(mask) = query_row_mask(row, stack, &words, explain_saved_names)
             {
                 matches.push(index);
-                if explain_saved_names && let Some(alias) = row.saved_name_alias() {
-                    // The original match above is authoritative. A normalized word is
-                    // exclusive only if neither displayed title nor full parent supplies it.
-                    let mask = words.iter().enumerate().fold(0u32, |mask, (i, &word)| {
-                        if !row.sort_title().contains(word) && !stack.contains(word) && alias.contains(word) {
-                            mask | (1u32 << i)
-                        } else {
-                            mask
-                        }
-                    });
-                    if mask != 0 {
-                        alias_masks.push((index, mask));
-                    }
+                if mask != 0 {
+                    alias_masks.push((index, mask));
                 }
             }
         }
@@ -1524,6 +1558,186 @@ mod tests {
         assert!(matches.terms(&retired, at).is_none());
         assert!(matches!(
             retired.query_filtered_with_saved_names_cancellable("artwork", None, None, FinderSort::Title, || true),
+            Err(FinderError::Cancelled)
+        ));
+        assert_eq!(tree(&f.0), before);
+    }
+
+    #[test]
+    fn native_finder_saved_name_query_reuses_proven_combined_hits_without_rechecking_parent_or_alias() {
+        let f = Fixture::new();
+        let locale = "Création sans titre";
+        let generated = |dir: &str, raw: &str, width| {
+            f.write(
+                &format!("{dir}/artwork.json"),
+                &serde_json::to_vec(&serde_json::json!({
+                    "name":raw, "generated_untitled_name":raw, "document":{"width":width,"height":32}
+                }))
+                .unwrap(),
+            );
+        };
+        generated("generated", "Untitled Artwork", 16);
+        generated("stack/leaf", "Untitled Artwork", 32);
+        f.write("stack/stack.json", br#"{"name":"Untitled Caf\u00e9 library"}"#);
+        f.artwork("authored", "Untitled Artwork", 48);
+        generated("accent-root", "CAFE\u{0301} Σ", 64);
+        generated("accent-stack/leaf", "CAFE\u{0301} Σ", 80);
+        f.write("accent-stack/stack.json", br#"{"name":"Caf\u00e9 parent"}"#);
+        generated("same-locale", locale, 96);
+        let many = (0..32).map(|i| format!("word{i:02}")).collect::<Vec<_>>().join(" ");
+        generated("many", &many, 128);
+        f.write("order.txt", b"generated\nstack\nauthored\naccent-root\naccent-stack\nsame-locale\nmany\n");
+        let before = tree(&f.0);
+        let index = FinderIndex::capture_with_untitled(f.0.clone(), || false, locale).unwrap();
+
+        // Independent same-artifact literal former rich membership and
+        // explanation. Instrument only rows with actual saved-name aliases,
+        // just as the new owner does, and retain exact first-match sorting.
+        let former = |text: &str, dimensions: Option<(u32, u32)>, print: Option<FinderPrintSize>, sort: FinderSort| {
+            let key = finder_key(text);
+            let mut words: Vec<_> = key.split_whitespace().collect();
+            words.sort_unstable();
+            words.dedup();
+            let mut work = [0; 4];
+            let mut matches = Vec::new();
+            let mut masks = Vec::new();
+            for (at, row) in index.rows().iter().enumerate() {
+                let parent = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
+                let alias = row.saved_name_alias();
+                let mut contains = |value: &str, word: &str, part: usize| {
+                    if alias.is_some() {
+                        work[part] += 1;
+                    }
+                    value.contains(word)
+                };
+                if dimensions.is_none_or(|d| row.print_dimensions_known && d == (row.width, row.height))
+                    && print.is_none_or(|minimum| minimum.matches(row))
+                    && words.iter().all(|word| contains(&row.searchable, word, 0) || contains(parent, word, 2))
+                {
+                    matches.push(at);
+                    if let Some(alias) = alias {
+                        let mask = words.iter().enumerate().fold(0u32, |mask, (i, &word)| {
+                            if !contains(row.sort_title(), word, 1)
+                                && !contains(parent, word, 2)
+                                && contains(alias, word, 3)
+                            {
+                                mask | (1u32 << i)
+                            } else {
+                                mask
+                            }
+                        });
+                        if mask != 0 {
+                            masks.push((at, mask));
+                        }
+                    }
+                }
+            }
+            match sort {
+                FinderSort::GalleryOrder => {}
+                FinderSort::MostRecent => matches.sort_by_key(|&i| Reverse(index.rows()[i].modified_ms)),
+                FinderSort::Title => {
+                    matches.sort_by(|&a, &b| index.rows()[a].sort_title().cmp(index.rows()[b].sort_title()))
+                }
+            }
+            (matches, words.into_iter().map(str::to_owned).collect::<Vec<_>>(), masks, work)
+        };
+        let compare = |text, dimensions, print, sort| {
+            let (expected, words, masks, old) = former(text, dimensions, print, sort);
+            ALIAS_QUERY_WORD_WORK.with(|work| work.set([0; 4]));
+            let actual =
+                index.query_filtered_with_saved_names_cancellable(text, dimensions, print, sort, || false).unwrap();
+            let work = ALIAS_QUERY_WORD_WORK.with(std::cell::Cell::get);
+            assert_eq!(actual.rows(), expected.as_slice());
+            assert_eq!(
+                actual.rows(),
+                index.query_filtered_cancellable(text, dimensions, print, sort, || false).unwrap().as_slice()
+            );
+            assert_eq!(old[0], work[0], "same original combined membership probes");
+            assert!(work[1] <= old[1] && work[2] <= old[2]);
+            assert_eq!(work[3], 0, "no second alias search");
+            let (rows, saved) = actual.into_parts();
+            assert_eq!(rows, expected);
+            if masks.is_empty() {
+                assert!(saved.is_none());
+            } else {
+                let saved = saved.unwrap();
+                assert_eq!(saved.words, words);
+                assert_eq!(saved.masks, masks);
+                assert!(Arc::ptr_eq(&saved.owner, &index.token));
+                for (row, mask) in masks {
+                    assert_eq!(
+                        saved.terms(&index, row).unwrap().iter().collect::<Vec<_>>(),
+                        words
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, w)| (mask & (1 << i) != 0).then_some(w.as_str()))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+            (old, work)
+        };
+        let print = FinderPrintSize::from_hundredths_mm(2540, 2540, 32);
+        for text in [
+            "",
+            "untitled ARTWORK",
+            "library",
+            "titre",
+            "création library artwork",
+            "artwork zzz",
+            "titreuntitled",
+            "titre\u{2003}untitled",
+            "CRE\u{0301}ATION",
+            "CAFE\u{0301}\u{2003}Σ",
+            "café",
+            "parent",
+            "untitled\u{00a0}artwork artwork",
+            many.as_str(),
+        ] {
+            for sort in [FinderSort::GalleryOrder, FinderSort::MostRecent, FinderSort::Title] {
+                for dimensions in [None, Some((16, 32)), Some((32, 32)), Some((128, 32))] {
+                    compare(text, dimensions, None, sort);
+                    compare(text, dimensions, print, sort);
+                }
+            }
+        }
+
+        // Concrete isolated native rows make the actual work difference
+        // discriminating: parent-only, alias-only, display and rejected
+        // rows. No extra membership substring probes on an eventual miss.
+        let stack = Some((32, 32));
+        assert_eq!(compare("library", stack, None, FinderSort::GalleryOrder), ([1, 1, 2, 0], [1, 0, 1, 0]));
+        assert_eq!(compare("artwork", stack, None, FinderSort::GalleryOrder), ([1, 1, 1, 1], [1, 1, 1, 0]));
+        assert_eq!(compare("titre", stack, None, FinderSort::GalleryOrder), ([1, 1, 0, 0], [1, 1, 0, 0]));
+        assert_eq!(compare("artwork zzz", stack, None, FinderSort::GalleryOrder), ([2, 0, 1, 0], [2, 0, 1, 0]));
+        assert_eq!(
+            compare(&many, Some((128, 32)), None, FinderSort::GalleryOrder),
+            ([32, 32, 32, 32], [32, 32, 32, 0])
+        );
+        let all = index
+            .query_filtered_with_saved_names_cancellable(&many, Some((128, 32)), None, FinderSort::GalleryOrder, || {
+                false
+            })
+            .unwrap();
+        assert_eq!(all.rows().len(), 1);
+        let (rows, saved) = all.into_parts();
+        assert_eq!(saved.unwrap().masks, [(rows[0], u32::MAX)]);
+        assert!(matches!(
+            index.query_filtered_with_saved_names_cancellable(
+                &format!("{many} additional"),
+                None,
+                None,
+                FinderSort::Title,
+                || false
+            ),
+            Err(FinderError::QueryTooLong)
+        ));
+        let checks = std::cell::Cell::new(0);
+        assert!(matches!(
+            index.query_filtered_with_saved_names_cancellable("artwork", None, None, FinderSort::Title, || {
+                checks.set(checks.get() + 1);
+                checks.get() == 2
+            }),
             Err(FinderError::Cancelled)
         ));
         assert_eq!(tree(&f.0), before);
