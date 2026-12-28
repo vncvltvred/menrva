@@ -67,12 +67,7 @@ enum RecentArtwork {
     /// The widget was tapped: the artwork worked on last opens, unless one is open already.
     static func openMostRecent(unlessOpen open: Bool) {
         guard !open else { return }
-        work.async {
-            guard let recent = Gallery.store.mostRecent() else { return }
-            DispatchQueue.main.async {
-                GalleryModel.shared.open(recent)
-            }
-        }
+        GalleryModel.shared.openMostRecent()
     }
 
     /// The picture at `url` as a PNG at most `pictureMost` across.

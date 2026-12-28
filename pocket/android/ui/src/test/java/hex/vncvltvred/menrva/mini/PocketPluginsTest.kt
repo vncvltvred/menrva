@@ -1412,8 +1412,10 @@ class PocketPluginsTest {
         val failing = Proxy.newProxyInstance(CanvasSessionInterface::class.java.classLoader, arrayOf(CanvasSessionInterface::class.java)) { _, _, _ -> error("gone") } as CanvasSessionInterface
         assertTrue(!openWithPlugin(failing, Store(emptyList()), false))
         val vm = File("src/main/java/hex/vncvltvred/menrva/mini/PocketViewModel.kt").readText()
-        assertTrue(vm.contains("CanvasSession.open(item.dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to item.dir"))
-        assertTrue(vm.contains("{ CanvasSession.open(dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to dir }"))
+        assertTrue(vm.contains("openReviewedArtwork { store.captureMobileOpen(artwork) }"))
+        assertTrue(vm.contains("openReviewedArtwork { store.captureMobileOpenAt(dir) }"))
+        assertTrue(vm.contains("val s = store.openMobileReviewed(owned)"))
+        assertTrue(vm.contains("openWithPlugin(s, plugins.plugins, plugins.safeModeOffer != null)"))
     }
 
     @Test

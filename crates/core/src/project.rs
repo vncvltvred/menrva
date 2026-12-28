@@ -2627,16 +2627,43 @@ impl CanvasSession {
     /// [`CanvasSession::open`], its undo history read only `with_history` (else
     /// [`CanvasSession::open_to_read`]).
     fn open_for(dir: String, with_history: bool) -> Result<Arc<CanvasSession>, MobileError> {
+        Self::open_for_reviewed(
+            dir,
+            with_history,
+            |dir| {
+                fs::read_to_string(dir.join("artwork.json"))
+                    .map_err(|e| file_error(crate::message!("reading the artwork"), e))
+            },
+            || true,
+        )
+    }
+
+    /// As the ordinary opening, with the actual admitted document source
+    /// supplied by the owner and checked around native preparation. Keep
+    /// the existing in-use registration before opening any document bytes.
+    pub(crate) fn open_for_reviewed(
+        dir: String,
+        with_history: bool,
+        read_document: impl FnOnce(&Path) -> Result<String, MobileError>,
+        reviewed: impl Fn() -> bool,
+    ) -> Result<Arc<CanvasSession>, MobileError> {
         let asked = crate::canvas_turns::asked_now();
         let dir = PathBuf::from(dir);
-        // noted as being opened before anything is read, until it shows (see `open_marks.rs`): an
-        // opening that ends the app, even as its session is built, is asked about when next picked.
-        // One that fails here is told, and its mark goes
-        let open_mark = crate::open_marks::Mark::new(&dir);
-        // nothing takes the place of its folder from here on, not only once it is kept saved there
+        let changed = || MobileError::File { reason: crate::tr("This artwork can't be opened.").to_owned() };
+        // A refused receipt must not mark a different current artwork as
+        // opening. Register first to cooperate with existing replacement
+        // exclusions, then verify before issuing the real open mark.
         let opening = with_history.then(|| crate::folders::Opening::begin(&dir));
-        let text = fs::read_to_string(dir.join("artwork.json"))
-            .map_err(|e| file_error(crate::message!("reading the artwork"), e))?;
+        if !reviewed() {
+            return Err(changed());
+        }
+        let open_mark = crate::open_marks::Mark::new(&dir);
+        let text = read_document(&dir)?;
+        #[cfg(test)]
+        crate::gallery::mobile_open_hook::after_header(&dir);
+        if !reviewed() {
+            return Err(changed());
+        }
         let file: ArtworkFile =
             serde_json::from_str(&text).map_err(|e| file_error(crate::message!("reading the artwork"), e))?;
         if file.format != FORMAT || file.version > VERSION {
@@ -2771,6 +2798,9 @@ impl CanvasSession {
                 data: fs::read(dir.join(PLUGIN_DATA)).ok(),
                 layer: file.plugin_layer,
             });
+        }
+        if !reviewed() {
+            return Err(changed());
         }
         if let Some(opening) = opening {
             opening.done(&session);

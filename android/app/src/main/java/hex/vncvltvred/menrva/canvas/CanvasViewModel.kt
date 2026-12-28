@@ -24,6 +24,7 @@ import hex.vncvltvred.menrva.gallery.Artwork
 import hex.vncvltvred.menrva.gallery.ArtworkStore
 import hex.vncvltvred.menrva.gallery.CanvasPreset
 import hex.vncvltvred.menrva.gallery.GallerySelectionListing
+import hex.vncvltvred.menrva.core.GalleryMobileOpen
 import hex.vncvltvred.menrva.gallery.GalleryEarlierCopyQuestion
 import hex.vncvltvred.menrva.gallery.GallerySelectionRequest
 import hex.vncvltvred.menrva.core.BackgroundInfo
@@ -343,6 +344,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         val then: (() -> Unit)?,
         val end: hex.vncvltvred.menrva.core.RunEnd = hex.vncvltvred.menrva.core.RunEnd.UNKNOWN,
         val selectionValid: (() -> Boolean)? = null,
+        val review: GalleryMobileOpen,
     )
 
     /** The artwork picked whose opening ended the app last time, while the gallery asks whether to open it anyway. */
@@ -4507,16 +4509,28 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * The home screen's Recent artwork widget was tapped: the artwork worked on last opens, once the window
      * has its size (the app may only now be starting); nothing if one is already open.
      */
-    fun openMostRecent() {
-        if (opening || session != null) return
+    fun openMostRecent() = requestExternalOpen { store.captureRecentOpen() }
+
+    private var externalOpenTicket: Any? = null
+
+    private fun requestExternalOpen(capture: () -> GalleryMobileOpen?) {
+        if (opening || session != null || earlierCopyBusy) return
+        val ticket = Any()
+        val visit = galleryNavigationVisit
+        externalOpenTicket = ticket
         viewModelScope.launch {
             var waited = 0L
             while (windowPx.width <= 1 && waited < WINDOW_WAIT_MS) {
                 kotlinx.coroutines.delay(CANVAS_POLL_MS)
                 waited += CANVAS_POLL_MS
             }
-            val a = withContext(Dispatchers.IO) { store.mostRecent() } ?: return@launch
-            openArtwork(a)
+            val review = withContext(Dispatchers.IO) { runCatching(capture).getOrNull() }
+            if (externalOpenTicket !== ticket || galleryNavigationVisit !== visit || opening || session != null) {
+                review?.destroy()
+                return@launch
+            }
+            externalOpenTicket = null
+            if (review != null) openArtwork(store.reviewedArtwork(review), reviewed = review)
         }
     }
 
@@ -4525,35 +4539,62 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * app last time (stopped for memory, or crashed) is asked about first ([openingEndedApp]) unless
      * opened [anyway], so it can't take the app down each time it is picked.
      */
-    fun openArtwork(a: Artwork, anyway: Boolean = false, selectionValid: (() -> Boolean)? = null, then: (() -> Unit)? = null) {
-        // one artwork open at a time: a second session on it would leave the screen on the first
+    fun openArtwork(a: Artwork, anyway: Boolean = false, selectionValid: (() -> Boolean)? = null,
+        reviewed: GalleryMobileOpen? = null, then: (() -> Unit)? = null) {
         if (opening || session != null || earlierCopyBusy) return
-        if (selectionValid?.invoke() == false) { gallerySelectionChanged(); return }
+        val visit = galleryNavigationVisit
+        val valid = { galleryNavigationVisit === visit && screen == Screen.GALLERY && session == null && selectionValid?.invoke() != false }
+        if (!valid()) { reviewed?.destroy(); gallerySelectionChanged(); return }
+        externalOpenTicket = null
         opening = true
         val cell = thumbAt[a.dir.name]
         viewModelScope.launch {
+            val review = reviewed ?: withContext(Dispatchers.IO) { runCatching { store.captureOpen(a) }.getOrNull() }
+            if (review == null || store.reviewedArtwork(review) != a || !valid()) {
+                review?.destroy()
+                opening = false
+                message = tr("This artwork can't be opened.")
+                return@launch
+            }
             if (!anyway && withContext(Dispatchers.IO) { hex.vncvltvred.menrva.core.openingEndedApp(a.dir.path) }) {
                 val end = withContext(Dispatchers.IO) { howOpeningEnded(a.dir) }
                 opening = false
-                if (selectionValid?.invoke() == false) { gallerySelectionChanged(); return@launch }
-                openingEndedApp = OpeningEndedApp(a, then, end, selectionValid)
+                if (!valid()) { review.destroy(); gallerySelectionChanged(); return@launch }
+                openingEndedApp = OpeningEndedApp(a, then, end, valid, review)
                 return@launch
             }
-            if (selectionValid?.invoke() == false) { opening = false; gallerySelectionChanged(); return@launch }
-            val s = withContext(Dispatchers.IO) {
-                runCatching {
-                    CanvasSession.open(a.dir.path).let {
-                        // its canvas made from here on a thread of its own, its layers read while the
-                        // brushes are and the canvas's screen comes up (a plugin's own artwork goes to
-                        // its plugin first, which may change it)
-                        if (it.pluginKind() == null) it.beginCanvas()
-                        loadBrushes(it)
-                        // a plugin's own artwork goes to its plugin (on); else it shows what it last drew
-                        if (it.pluginKind() != null) it.openPluginArtwork(plugins)
-                        // its time-lapse's frames counted here too, not on the app's thread (thousands of files)
-                        it to TimeLapse(a.dir)
+            if (!valid()) { review.destroy(); opening = false; gallerySelectionChanged(); return@launch }
+            val s = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val opened = store.openReviewed(review)
+                        try {
+                            // its canvas made from here on a thread of its own, its layers read while
+                            // the brushes are, or a plugin opens its own artwork.
+                            if (opened.pluginKind() == null) opened.beginCanvas()
+                            loadBrushes(opened)
+                            if (opened.pluginKind() != null) opened.openPluginArtwork(plugins)
+                            val lapse = TimeLapse(a.dir)
+                            if (!store.reviewedOpenCurrent(review)) {
+                                lapse.close()
+                                error(tr("This artwork can't be opened."))
+                            }
+                            opened to lapse
+                        } catch (failure: Exception) {
+                            opened.releaseCanvas()
+                            opened.close()
+                            throw failure
+                        }
                     }
                 }
+            } finally { review.destroy() }
+            if (!valid()) {
+                s.getOrNull()?.let { (opened, lapse) ->
+                    withContext(Dispatchers.IO) { lapse.close(); opened.releaseCanvas(); opened.close() }
+                }
+                opening = false
+                gallerySelectionChanged()
+                return@launch
             }
             opening = false
             s.onSuccess { (opened, lapse) ->
@@ -8196,18 +8237,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * the window has its size, as the Recent artwork widget's; nothing if it isn't in the gallery
      * or one is open.
      */
-    fun openFolder(dir: File) {
-        if (opening || session != null) return
-        viewModelScope.launch {
-            var waited = 0L
-            while (windowPx.width <= 1 && waited < WINDOW_WAIT_MS) {
-                kotlinx.coroutines.delay(CANVAS_POLL_MS)
-                waited += CANVAS_POLL_MS
-            }
-            val a = withContext(Dispatchers.IO) { store.artworkAt(dir) } ?: return@launch
-            openArtwork(a)
-        }
-    }
+    fun openFolder(dir: File) = requestExternalOpen { store.captureOpenAt(dir) }
 
     /**
      * A brush, set or library file from elsewhere, with the import card: it joins the library and

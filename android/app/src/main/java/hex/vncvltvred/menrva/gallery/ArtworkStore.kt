@@ -4,6 +4,7 @@ import hex.vncvltvred.menrva.canvas.TimeLapseSettings
 import hex.vncvltvred.menrva.tr
 import hex.vncvltvred.menrva.core.GalleryArtwork
 import hex.vncvltvred.menrva.core.GalleryMobileEarlierCopy
+import hex.vncvltvred.menrva.core.GalleryMobileOpen
 import java.io.File
 import hex.vncvltvred.menrva.core.ArtworkStore as CoreArtworkStore
 import hex.vncvltvred.menrva.core.GalleryEntry as CoreGalleryEntry
@@ -96,6 +97,13 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
     /** Exact published local member; no full-root/stack list, canonical-path
      * alias or incidental pruning while resolving an interface handoff. */
     fun artworkAt(dir: File): Artwork? = core.mobileArtworkAt(dir.path)?.let(::artwork)
+
+    fun captureOpen(a: Artwork) = core.captureMobileOpen(core(a))
+    fun captureOpenAt(dir: File) = core.captureMobileOpenAt(dir.path)
+    fun captureRecentOpen() = core.captureMobileRecentOpen()
+    fun reviewedArtwork(review: GalleryMobileOpen): Artwork = artwork(review.artwork())
+    fun openReviewed(review: GalleryMobileOpen) = core.openMobileReviewed(review)
+    fun reviewedOpenCurrent(review: GalleryMobileOpen) = core.mobileOpenCurrent(review)
 
     fun newFolder(at: File = root): File = File(core.newFolder(folder(at)))
 

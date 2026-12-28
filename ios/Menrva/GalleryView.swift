@@ -270,7 +270,7 @@ struct GalleryView: View {
         return true
     }
 
-    private func tapped(_ a: GalleryArtwork, at y: CGFloat, cell: CellSize) {
+    private func tapped(_ a: GalleryArtwork, at y: CGFloat, cell: CellSize, listing: UUID) {
         if swiped != nil {
             withAnimation(Motion.swipeSettle) { swiped = nil }
         } else if selecting {
@@ -278,7 +278,7 @@ struct GalleryView: View {
         } else if y > cell.nameTop {
             renaming = Renaming(id: a.dir, name: a.displayName, shown: a, stack: false)
         } else {
-            model.open(a)
+            model.open(a, listing: listing)
         }
     }
 
@@ -369,10 +369,10 @@ struct GalleryView: View {
         }
         .zIndex(open ? 1 : 0)
         .contentShape(Rectangle())
-        .onTapGesture { location in tapped(a, at: location.y, cell: cell) }
+        .onTapGesture { location in tapped(a, at: location.y, cell: cell, listing: earlierListing) }
         .simultaneousGesture(swipe(a.dir))
         .modifier(PocketGalleryEntryAccess(pocket: cell.pocketUnit != nil && !open, name: a.displayName,
-            id: "pocket.gallery.artwork", isSelected: selecting && chosen, activate: { tapped(a, at: 0, cell: cell) }))
+            id: "pocket.gallery.artwork", isSelected: selecting && chosen, activate: { tapped(a, at: 0, cell: cell, listing: earlierListing) }))
     }
 
     private func stackCell(dir: String, name: String, artworks: [GalleryArtwork], cell: CellSize, columns: Int) -> some View {
@@ -737,14 +737,15 @@ struct GalleryView: View {
         // an artwork whose opening closed the app last time: opened again only when asked to (it can
         // be shared, duplicated or deleted from the gallery meanwhile); how that run ended isn't
         // known here, so the log is asked for, with Share Log beside
+        let ended = model.endedOpening
         galleryAlert(
-            content: model.endedOpening != nil ? AlertContent(
+            content: ended != nil ? AlertContent(
                 title: openingEndedAppTitle(),
                 message: openingEndedAppSaid(lowMemory: false),
                 action: tr("Open Anyway"), destructive: false, extra: tr("Share Log")
             ) : nil,
-            onCancel: model.keepClosed,
-            onAction: model.openAnyway,
+            onCancel: { if let ended { model.keepClosed(ended) } },
+            onAction: { if let ended { model.openAnyway(ended) } },
             onExtra: shareLog
         )
         galleryAlert(

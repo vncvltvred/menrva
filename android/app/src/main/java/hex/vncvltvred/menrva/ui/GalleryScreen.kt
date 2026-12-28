@@ -598,7 +598,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                                                             // a tap puts away the actions showing
                                                             swiped != null -> swiped = null
                                                             !selecting && it.position.y > (39.dp + cell.thumb + 8.dp).toPx() -> renaming = a
-                                                            !selecting -> vm.openArtwork(a)
+                                                            !selecting -> vm.openArtwork(a, selectionValid = { vm.gallerySelectionListing === listing && listing.owns(a) })
                                                             else -> toggleSelection(shown, a, selectedVisit)
                                                         }
                                                     }
@@ -987,8 +987,9 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
     // an artwork whose opening closed the app last time: opened again only when asked to (it can
     // be shared, duplicated or deleted from the gallery meanwhile); its log (that run's, kept for
     // it) shared from here, with no canvas to open for Help's
+    val offeredOpening = vm.openingEndedApp
     Alert(
-        vm.openingEndedApp,
+        offeredOpening,
         title = { hex.vncvltvred.menrva.core.openingEndedAppTitle() },
         // how that run ended, where Android kept it: short of memory, a crash (the log asked for), or
         // not known (the log asked for too)
@@ -997,10 +998,17 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
         destructive = false,
         extra = tr("Share Log"),
         onExtra = { shareLog(context, vm.viewModelScope) { vm.message = LOG_NOT_READY } },
-        onCancel = { vm.openingEndedApp = null },
+        onCancel = {
+            if (vm.openingEndedApp === offeredOpening) {
+                vm.openingEndedApp = null
+                offeredOpening?.review?.destroy()
+            }
+        },
         onAction = { o ->
-            vm.openingEndedApp = null
-            vm.openArtwork(o.artwork, anyway = true, selectionValid = o.selectionValid, then = o.then)
+            if (vm.openingEndedApp === o) {
+                vm.openingEndedApp = null
+                vm.openArtwork(o.artwork, anyway = true, selectionValid = o.selectionValid, reviewed = o.review, then = o.then)
+            }
         },
     )
 }

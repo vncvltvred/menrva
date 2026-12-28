@@ -33,6 +33,7 @@ import hex.vncvltvred.menrva.core.GalleryCreationDestination
 import hex.vncvltvred.menrva.core.GalleryEntry
 import hex.vncvltvred.menrva.core.GalleryMobileDragRow
 import hex.vncvltvred.menrva.core.GalleryMobileEarlierCopy
+import hex.vncvltvred.menrva.core.GalleryMobileOpen
 import hex.vncvltvred.menrva.core.GalleryMobilePick
 import hex.vncvltvred.menrva.core.animationNextDue
 import hex.vncvltvred.menrva.core.animationNextStep
@@ -2329,8 +2330,46 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         s
     }
 
-    fun open(item: GalleryItem) = start(failed = { tell(tr("This artwork can't be opened.")) }) {
-        CanvasSession.open(item.dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to item.dir
+    fun open(item: GalleryItem) {
+        val artwork = (item.nativeEntry as? GalleryEntry.Artwork)?.artwork ?: return
+        if (!ownsGalleryRow(galleryRowsOwner, item)) return
+        openReviewedArtwork { store.captureMobileOpen(artwork) }
+    }
+
+    /** Ordinary, recent and handed-over opens all own one native receipt.
+     * Busy is set before IO, and moving to another Gallery visit retires the
+     * opening rather than letting its result navigate over the new route. */
+    private fun openReviewedArtwork(quietMissing: Boolean = false, capture: () -> GalleryMobileOpen?) {
+        val visit = galleryVisit
+        var review: GalleryMobileOpen? = null
+        var admitted = false
+        start(
+            failed = {
+                review?.destroy()
+                if (!quietMissing || admitted) tell(tr("This artwork can't be opened."))
+            },
+            accepts = { screen == PocketScreen.Gallery && session == null && galleryVisit === visit },
+            verifyOpened = {
+                val owned = review
+                review = null
+                owned?.let {
+                    try { store.mobileOpenCurrent(it) } finally { it.destroy() }
+                } == true
+            },
+        ) {
+            val owned = capture() ?: return@start null
+            review = owned
+            admitted = true
+            val s = store.openMobileReviewed(owned)
+            try {
+                openWithPlugin(s, plugins.plugins, plugins.safeModeOffer != null)
+                s to owned.artwork().dir
+            } catch (failure: Exception) {
+                s.releaseCanvas()
+                s.close()
+                throw failure
+            }
+        }
     }
 
     /** Photo: a picture from the phone's photos made a new artwork, and opened. */
@@ -2560,13 +2599,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Opens the artwork changed last (the home screen's Recent artwork); nothing if there is none or one is open. */
-    fun openMostRecent() {
-        if (busy || session != null) return
-        viewModelScope.launch {
-            val dir = withContext(Dispatchers.IO) { runCatching { store.mostRecent()?.dir }.getOrNull() } ?: return@launch
-            openFolder(dir)
-        }
-    }
+    fun openMostRecent() = openReviewedArtwork(quietMissing = true) { store.captureMobileRecentOpen() }
 
     /** Share only these exact reviewed artwork members, retaining the captured titles. */
     internal fun shareArtworks(context: android.content.Context, owner: Any, picks: List<PocketGalleryPicked<GalleryMobilePick>>, format: String, said: () -> Unit) {
@@ -2782,29 +2815,50 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun start(then: () -> Unit = {}, failed: () -> Unit = {}, make: () -> Pair<CanvasSession, String>) {
-        if (busy || session != null || earlierCopyBusy) return
+    private fun start(
+        then: () -> Unit = {}, failed: () -> Unit = {},
+        accepts: () -> Boolean = { true }, verifyOpened: () -> Boolean = { true },
+        make: () -> Pair<CanvasSession, String>?,
+    ) {
+        if (busy || session != null || earlierCopyBusy || !accepts()) return
         busy = true
         newCanvasOpen = false
         viewModelScope.launch {
             val made = withContext(Dispatchers.IO) {
                 runCatching {
-                    make().let {
-                        // its canvas made from here on a thread of its own, its layers read while the
-                        // brushes are and the canvas's screen comes up (not a plugin's own artwork,
-                        // which its plugin may change)
-                        if (it.first.pluginKind() == null) it.first.beginCanvas()
-                        keepBrushes.reading { it.first.openBrushes(brushesDir) }
-                        // its time-lapse's frames counted here too, not on the app's thread (thousands of files)
-                        Triple(it.first, it.second, runCatching { hex.vncvltvred.menrva.core.TimeLapse(it.second) }.getOrNull())
+                    make()?.let {
+                        try {
+                            // its canvas made from here on a thread of its own, its layers read while the
+                            // brushes are and the canvas's screen comes up (not a plugin's own artwork,
+                            // which its plugin may change)
+                            if (it.first.pluginKind() == null) it.first.beginCanvas()
+                            keepBrushes.reading { it.first.openBrushes(brushesDir) }
+                            // its time-lapse's frames counted here too, not on the app's thread (thousands of files)
+                            val lapse = runCatching { hex.vncvltvred.menrva.core.TimeLapse(it.second) }.getOrNull()
+                            if (!verifyOpened()) {
+                                lapse?.destroy()
+                                error(tr("This artwork can't be opened."))
+                            }
+                            Triple(it.first, it.second, lapse)
+                        } catch (failure: Exception) {
+                            it.first.releaseCanvas()
+                            it.first.close()
+                            throw failure
+                        }
                     }
                 }.onFailure { Log.e(TAG, "opening an artwork", it) }.getOrNull()
             }
-            busy = false
-            if (made == null) {
+            if (made == null || !accepts()) {
+                if (made != null) withContext(Dispatchers.IO) {
+                    made.third?.destroy()
+                    made.first.releaseCanvas()
+                    made.first.close()
+                }
+                busy = false
                 failed()
                 return@launch
             }
+            busy = false
             released = CompletableDeferred()
             made.first.setLightInterface(lightInterface)
             applyInput(made.first)
@@ -3008,12 +3062,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Opens the artwork saved in [dir] (one the other interface had open as it switched here); nothing if none is there or one is open. */
-    fun openFolder(dir: String) {
-        start(failed = { tell(tr("This artwork can't be opened.")) }) {
-            val artwork = store.mobileArtworkAt(dir) ?: error(tr("This artwork can't be opened."))
-            CanvasSession.open(artwork.dir).also { openWithPlugin(it, plugins.plugins, plugins.safeModeOffer != null) } to artwork.dir
-        }
-    }
+    fun openFolder(dir: String) = openReviewedArtwork { store.captureMobileOpenAt(dir) }
 
     /** The open artwork is being saved to leave it: Back waits. */
     private var leaving = false

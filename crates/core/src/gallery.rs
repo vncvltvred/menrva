@@ -4998,6 +4998,71 @@ impl GalleryRestoreReceipt {
     }
 }
 
+/// An explicit mobile opening holds the published directory and actual saved
+/// document marker, including across an interrupted-opening confirmation.
+#[derive(uniffi::Object)]
+pub struct GalleryMobileOpen {
+    source: GalleryArtworkReceipt,
+    shown: GalleryArtwork,
+    used: std::sync::atomic::AtomicBool,
+}
+
+#[uniffi::export]
+impl GalleryMobileOpen {
+    pub fn artwork(&self) -> GalleryArtwork {
+        self.shown.clone()
+    }
+}
+
+impl GalleryMobileOpen {
+    fn current(&self, store: &ArtworkStore) -> bool {
+        store.maintain_lists
+            && self.source.still_current(store)
+            && !crate::project::being_saved(Path::new(self.source.path()))
+            && self.source.still_current(store)
+    }
+
+    fn read_document(&self, store: &ArtworkStore) -> Result<String, crate::MobileError> {
+        use std::io::{Read, Seek, SeekFrom};
+        if !self.current(store) {
+            return Err(crate::MobileError::File { reason: crate::tr("This artwork can't be opened.").to_owned() });
+        }
+        // Read the already held document, not a fresh pathname open.
+        let read = || -> std::io::Result<String> {
+            let mut file = self.source.marker.file.try_clone()?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Ok(text)
+        };
+        read().map_err(|err| crate::project::file_error(crate::message!("reading the artwork"), err))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod mobile_open_hook {
+    use std::{cell::RefCell, path::Path};
+    type Hook = Box<dyn FnOnce(&Path)>;
+    thread_local! {
+        static AFTER_HEADER: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    pub(crate) fn after_header(dir: &Path) {
+        if let Some(callback) = AFTER_HEADER.with(|slot| slot.borrow_mut().take()) {
+            callback(dir);
+        }
+    }
+
+    pub(super) fn with_after_header<T>(hook: Hook, run: impl FnOnce() -> T) -> T {
+        AFTER_HEADER.with(|slot| {
+            assert!(slot.borrow_mut().replace(hook).is_none());
+        });
+        let result = run();
+        AFTER_HEADER.with(|slot| assert!(slot.borrow_mut().take().is_none()));
+        result
+    }
+}
+
 /// The actual offered earlier copy on mobile, not a pathname plus digest
 /// that could later be associated with different byte-identical folders.
 #[derive(uniffi::Object)]
@@ -6044,6 +6109,53 @@ impl ArtworkStore {
     /// foreign, nested, hidden previous-version, or symlink pathname.
     pub fn mobile_artwork_at(&self, dir: String) -> Option<GalleryArtwork> {
         self.capture_published_artwork_receipt(&dir)?.artwork(self)
+    }
+
+    /// The handoff's exact local member is captured once, not recovered by
+    /// name again when its interrupted-opening question is confirmed.
+    pub fn capture_mobile_open_at(&self, dir: String) -> Option<Arc<GalleryMobileOpen>> {
+        if !self.maintain_lists {
+            return None;
+        }
+        let source = self.capture_published_artwork_receipt(&dir)?;
+        let shown = source.artwork(self)?;
+        let review = GalleryMobileOpen { source, shown, used: std::sync::atomic::AtomicBool::new(false) };
+        review.current(self).then(|| Arc::new(review))
+    }
+
+    /// The visible artwork explicitly tapped, not any replacement of its
+    /// displayed title, dimensions, timestamp or generated provenance.
+    pub fn capture_mobile_open(&self, shown: GalleryArtwork) -> Option<Arc<GalleryMobileOpen>> {
+        let review = self.capture_mobile_open_at(shown.dir.clone())?;
+        (review.shown == shown).then_some(review)
+    }
+
+    /// One observational recent selection, with the actual receipt retained
+    /// as it leaves the worker. Reopening never selects the next newest row.
+    pub fn capture_mobile_recent_open(&self) -> Option<Arc<GalleryMobileOpen>> {
+        self.capture_mobile_open(self.most_recent()?)
+    }
+
+    pub fn mobile_open_current(&self, review: Arc<GalleryMobileOpen>) -> bool {
+        let _keeping = keeping();
+        review.current(self)
+    }
+
+    /// The actual opened document comes from the retained marker under the
+    /// existing Opening registration. One admitted review opens at most once.
+    pub fn open_mobile_reviewed(
+        &self,
+        review: Arc<GalleryMobileOpen>,
+    ) -> Result<Arc<crate::CanvasSession>, crate::MobileError> {
+        if !self.maintain_lists || review.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(crate::MobileError::File { reason: crate::tr("This artwork can't be opened.").to_owned() });
+        }
+        crate::CanvasSession::open_for_reviewed(
+            review.source.path().to_owned(),
+            true,
+            |_| review.read_document(self),
+            || review.current(self),
+        )
     }
 
     /// The published artwork changed last, in the gallery or a stack. Always observational,
@@ -8738,6 +8850,68 @@ mod tests {
     }
 
     use std::collections::HashMap;
+
+    #[test]
+    fn mobile_reviewed_open_reads_the_held_document_and_refuses_replacement_before_and_after_header() {
+        let base = std::env::temp_dir().join(format!("menrva-mobile-open-{}", fresh_name()));
+        let root = base.join("gallery");
+        fs::create_dir_all(&root).unwrap();
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = PathBuf::from(store.new_folder(None));
+        let file = dir.join(ARTWORK_FILE);
+        let original = serde_json::json!({
+            "format": "procraft-artwork", // i18n: literal — native saved format
+            "version": 1,
+            "name": "Original", // i18n: literal — native fixture title
+            "document": menrva_engine::document::Document::new(16, 12),
+            "changes": 1,
+        });
+        let bytes = serde_json::to_vec(&original).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        artwork_made(&dir);
+        let shown = store.mobile_artwork_at(dir.to_string_lossy().into_owned()).unwrap();
+        let review = store.capture_mobile_open(shown).unwrap();
+
+        // Equal bytes in a newly named document file are not the held
+        // original. Refuse before even the native header reader is entered.
+        let retained = base.join("first-current.json");
+        fs::rename(&file, &retained).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert!(store.open_mobile_reviewed(review.clone()).is_err());
+        assert!(store.open_mobile_reviewed(review).is_err());
+        assert_eq!(fs::read(&retained).unwrap(), bytes);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+
+        // The native reader actually consumed its pinned header. Replace the
+        // entire current directory at that boundary with equal bytes, without
+        // the Gallery's cooperative opening lease (external mutation).
+        let review = store.capture_mobile_open_at(dir.to_string_lossy().into_owned()).unwrap();
+        let moved = base.join("retained-source");
+        let aside = moved.clone();
+        let exact = bytes.clone();
+        let result = mobile_open_hook::with_after_header(
+            Box::new(move |path| {
+                fs::rename(path, &aside).unwrap();
+                fs::create_dir(path).unwrap();
+                fs::write(path.join(ARTWORK_FILE), &exact).unwrap();
+            }),
+            || store.open_mobile_reviewed(review),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(moved.join(ARTWORK_FILE)).unwrap(), bytes);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+
+        // A newly explicit recent selection can open that actual member,
+        // with the normal document parser and no fabricated GPU/session.
+        let fresh = store.capture_mobile_recent_open().unwrap();
+        let opened = store.open_mobile_reviewed(fresh.clone()).unwrap();
+        assert_eq!(opened.name(), "Original");
+        assert!(store.mobile_open_current(fresh.clone()));
+        assert!(store.open_mobile_reviewed(fresh).is_err());
+        drop(opened);
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn mobile_artwork_handoff_lookup_is_exact_local_and_observational() {

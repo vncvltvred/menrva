@@ -87,6 +87,15 @@ struct GalleryEarlierCopyListing {
     }
 }
 
+struct GalleryOpeningQuestion {
+    let id = UUID()
+    let artwork: GalleryArtwork
+    let animated: AnimatedFormat?
+    let listing: UUID?
+    let visit: UUID
+    let review: GalleryMobileOpen
+}
+
 struct GalleryEarlierCopyQuestion {
     let id = UUID()
     let listing: UUID
@@ -156,7 +165,8 @@ final class GalleryModel {
     private(set) var importShown: ProgressShown?
     /// An artwork whose opening closed the app last time, asked about before it opens again, and the
     /// animated export it was being opened for.
-    private(set) var endedOpening: (artwork: GalleryArtwork, animated: AnimatedFormat?)?
+    private(set) var endedOpening: GalleryOpeningQuestion?
+    private var openingVisit = UUID()
     /// An artwork is being read to open, off the main thread.
     private(set) var loadingArtwork = false
     private(set) var earlierCopyBusy = false
@@ -276,6 +286,7 @@ final class GalleryModel {
             gridAt = .zero
             backAt = .zero
         }
+        openingVisit = UUID()
         openStack = dir.map { ($0, name) }
         reload()
     }
@@ -418,29 +429,40 @@ final class GalleryModel {
     /// gallery after. One whose opening ended the app last time (stopped for memory, or crashed) is
     /// asked about first (`endedOpening`) unless opened `anyway`, so it can't take the app down each
     /// time it is picked.
-    func open(_ a: GalleryArtwork, animated: AnimatedFormat? = nil, anyway: Bool = false) {
-        // one at a time: a second session on it would leave the screen on the first
-        guard !loadingArtwork, !OpenCanvas.shared.opening, !earlierCopyBusy else { return }
+    func open(_ a: GalleryArtwork, animated: AnimatedFormat? = nil, anyway: Bool = false,
+              listing: UUID? = nil, reviewed: GalleryMobileOpen? = nil) {
+        guard !loadingArtwork, !OpenCanvas.shared.opening, OpenCanvas.shared.model == nil, !earlierCopyBusy else { return }
+        if let listing, !earlierCopyListingOwner.owns(a, listing: listing, artworks: artworks) { return }
+        let visit = openingVisit
         loadingArtwork = true
-        // off the main thread: a large artwork takes a while to read, and the gallery says so
         opener.async { [weak self] in
-            let ended = !anyway && openingEndedApp(dir: a.dir)
+            let receipt = reviewed ?? onBigStack { Gallery.store.captureMobileOpen(shown: a) }
+            let valid = receipt?.artwork().dir == a.dir
+            let ended = valid && !anyway && openingEndedApp(dir: a.dir)
             var session: CanvasSession?
-            if !ended {
-                session = onBigStack {
-                    let session = try? CanvasSession.open(dir: a.dir)
-                    // a plugin's own artwork goes to its plugin (on); else it shows what it last drew
-                    if let session, session.pluginKind() != nil {
+            if valid, !ended, let receipt {
+                session = onBigStack { () -> CanvasSession? in
+                    guard let session = try? Gallery.store.openMobileReviewed(review: receipt) else { return nil }
+                    if session.pluginKind() != nil {
                         _ = session.openPluginArtwork(plugins: PluginsModel.shared.store)
+                    }
+                    guard Gallery.store.mobileOpenCurrent(review: receipt) else {
+                        session.releaseCanvas()
+                        return nil
                     }
                     return session
                 }
             }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self else { session?.releaseCanvas(); return }
                 self.loadingArtwork = false
-                if ended {
-                    self.endedOpening = (a, animated)
+                guard self.openingVisit == visit, OpenCanvas.shared.model == nil, !OpenCanvas.shared.opening,
+                      listing == nil || self.earlierCopyListing == listing else {
+                    session?.releaseCanvas()
+                    return
+                }
+                if ended, let receipt {
+                    self.endedOpening = GalleryOpeningQuestion(artwork: a, animated: animated, listing: listing, visit: visit, review: receipt)
                 } else if let session {
                     self.onOpen(OpenArtwork(session: session, dir: a.dir, animated: animated))
                 } else {
@@ -450,16 +472,34 @@ final class GalleryModel {
         }
     }
 
-    /// The artwork asked about opened after all.
-    func openAnyway() {
-        guard let ended = endedOpening else { return }
+    /// The artwork asked about opened after all; the exact old receipt
+    /// remains the authority, not the artwork now found at its name.
+    func openAnyway(_ question: GalleryOpeningQuestion) {
+        guard endedOpening?.id == question.id else { return }
         endedOpening = nil
-        open(ended.artwork, animated: ended.animated, anyway: true)
+        guard openingVisit == question.visit else { return }
+        open(question.artwork, animated: question.animated, anyway: true,
+             listing: question.listing, reviewed: question.review)
     }
 
-    /// The artwork asked about left closed; it can be shared, duplicated or deleted meanwhile.
-    func keepClosed() {
-        endedOpening = nil
+    func keepClosed(_ question: GalleryOpeningQuestion) {
+        if endedOpening?.id == question.id { endedOpening = nil }
+    }
+
+    /// Widget lookup is one accepted operation, before any asynchronous read.
+    func openMostRecent() {
+        guard !loadingArtwork, !OpenCanvas.shared.opening, OpenCanvas.shared.model == nil, !earlierCopyBusy else { return }
+        let visit = openingVisit
+        loadingArtwork = true
+        opener.async { [weak self] in
+            let review = Gallery.store.captureMobileRecentOpen()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.loadingArtwork = false
+                guard self.openingVisit == visit, let review else { return }
+                self.open(review.artwork(), reviewed: review)
+            }
+        }
     }
 
     // MARK: new canvases
