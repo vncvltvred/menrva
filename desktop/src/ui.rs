@@ -238,6 +238,9 @@ pub struct Interface {
     space_to_panel: bool,
     /// The modifier keys held while a plugin's panel asks for a key press.
     drag_keys: DragKeys,
+    /// Count the actual dispatches before their worker starts, for native input ownership fixtures.
+    #[cfg(test)]
+    panel_key_dispatches: std::cell::Cell<usize>,
     layers: Layers,
     pub look: Look,
     side_bar: SideBar,
@@ -419,6 +422,8 @@ impl Interface {
             filter_list: None,
             space_to_panel: false,
             drag_keys: DragKeys::default(),
+            #[cfg(test)]
+            panel_key_dispatches: std::cell::Cell::new(0),
             layers: Layers::default(),
             look: Look::default(),
             side_bar: SideBar::default(),
@@ -723,6 +728,11 @@ impl Interface {
         self.gallery_button = None;
         let studying = self.scientific_atelier.is_some() || self.workspaces.open || self.command_palette.is_some();
         self.show_frame(ui, session, input);
+        // A field or editor can acquire input during the draw, after shortcuts ran. Revoke
+        // the tracked modifier chord then, before it can survive into a later canvas frame.
+        if self.drag_keys.held.contains(&true) && self.shortcut_keys_excluded(ui.ctx()) {
+            self.revoke_panel_drag(ui.ctx());
+        }
         // Keep the existing pending input flush, but suspend ordinary
         // plugin/held-tool dispatch while this read-only page owns the UI.
         if studying || self.scientific_atelier.is_some() || self.workspaces.open || self.command_palette.is_some() {
@@ -789,6 +799,7 @@ impl Interface {
             self.open = None;
         }
         if self.workspaces.open {
+            self.revoke_panel_drag(&ctx);
             self.commands_requested = false;
             self.canvas_rect = Rect::NOTHING;
             input.covered = true;
@@ -813,6 +824,7 @@ impl Interface {
         }
         self.admit_command_palette(&ctx, session, input);
         if self.command_palette.is_some() {
+            self.revoke_panel_drag(&ctx);
             self.show_command_palette(&ctx, session, input);
             return;
         }
@@ -820,6 +832,7 @@ impl Interface {
         // return one explicit, in-gamut sRGB preview to the real color
         // owner; this never commits a paint stroke or spectral material.
         if self.scientific_atelier.is_some() {
+            self.revoke_panel_drag(&ctx);
             let allowed = self.pigment_preview_allowed(session, input);
             self.canvas_rect = Rect::NOTHING;
             input.covered = true;
@@ -965,6 +978,7 @@ impl Interface {
         self.shortcuts(&ctx, session, &info);
         self.admit_command_palette(&ctx, session, input);
         if self.command_palette.is_some() {
+            self.revoke_panel_drag(&ctx);
             self.show_command_palette(&ctx, session, input);
             return;
         }
@@ -1012,6 +1026,7 @@ impl Interface {
             self.library.library_changed();
         }
         if self.studio.open {
+            self.revoke_panel_drag(&ctx);
             self.canvas_rect = Rect::NOTHING;
             self.animation.reset(session);
             if let Some(crate::studio::Asked::Closed) = self.studio.show(&ctx, &mut self.look, session, &mut self.prefs)
@@ -1025,6 +1040,7 @@ impl Interface {
         }
         // the time-lapse replayed over everything
         if self.time_lapse.replaying() {
+            self.revoke_panel_drag(&ctx);
             self.canvas_rect = Rect::NOTHING;
             self.animation.reset(session);
             if let Some(said) = self.time_lapse.show(&ctx, &mut self.look, &session.name(), &self.prefs.plugins) {
@@ -1036,6 +1052,7 @@ impl Interface {
         }
         // sharing as an animation: its screen over everything
         if let Some(export) = self.animated_export.as_mut() {
+            self.drag_keys.exclude(ctx.input(|i| i.modifiers));
             self.canvas_rect = Rect::NOTHING;
             self.animation.reset(session);
             let ended = export.show(&ctx, &mut self.look, session);
@@ -4798,13 +4815,24 @@ impl Interface {
         }
     }
 
+    /// A text field, the hex keypad, text being edited or a page over the canvas owns the keys
+    /// instead of the ordinary shortcut route (the three canvas editors keep their existing route).
+    fn shortcut_keys_excluded(&self, ctx: &egui::Context) -> bool {
+        ctx.egui_wants_keyboard_input() || self.keys_taken() || !(self.canvas_shown() || self.editor_open())
+    }
+
+    /// A modifier chord interrupted by another input owner is not a drag shortcut. If any
+    /// modifiers remain down, mark that chord spoiled until all are released.
+    fn revoke_panel_drag(&mut self, ctx: &egui::Context) {
+        self.drag_keys.exclude(ctx.input(|i| i.modifiers));
+    }
+
     /// A hardware keyboard's shortcuts: the core's (keys.rs), and the desktop's own: Ctrl (⌘) with
     /// N, O, S (and Shift) for its files, with +, - and 0 for its view. A plugin rebinding keys takes
     /// each press as it says first; a plugin's panel asking for a key press takes the next.
     fn shortcuts(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>, info: &CanvasInfo) {
-        // a text field, or the hex keypad, takes the keys; text being edited takes them all; and a
-        // page over the canvas has none of the artwork's (they would change it unseen)
-        if ctx.egui_wants_keyboard_input() || self.keys_taken() || !(self.canvas_shown() || self.editor_open()) {
+        if self.shortcut_keys_excluded(ctx) {
+            self.revoke_panel_drag(ctx);
             return;
         }
         let keys: Vec<(Key, Modifiers, bool)> = ctx.input(|i| {
@@ -4870,6 +4898,8 @@ impl Interface {
     /// The plugin's panel asking for a key press is told `press`, on a thread of its own (it may take
     /// a while).
     fn tell_panel_key(&self, ctx: &egui::Context, session: &Arc<CanvasSession>, press: KeyCombo) {
+        #[cfg(test)]
+        self.panel_key_dispatches.set(self.panel_key_dispatches.get() + 1);
         let (plugins, session, ctx) = (Arc::clone(&self.prefs.plugins), Arc::clone(session), ctx.clone());
         std::thread::spawn(move || {
             plugins.panel_key(press, session);
@@ -5049,6 +5079,12 @@ struct DragKeys {
 }
 
 impl DragKeys {
+    /// Another input owner has this frame: the same reset as when no panel is asking, including
+    /// spoiling modifiers still down. Never dispatch anything from the excluded frame.
+    fn exclude(&mut self, now: Modifiers) {
+        let _ = self.next(false, false, now);
+    }
+
     /// An idle frame without a held or released modifier needs no panel read. next still resets
     /// its state on that frame, just as it does if a panel is asking but no key has been held.
     fn asking(&self, pressed: bool, now: Modifiers, panel_asks: impl FnOnce() -> bool) -> bool {
@@ -5679,16 +5715,31 @@ mod tests {
         }
 
         fn frame(&mut self) {
+            self.frame_input(Modifiers::NONE, None);
+        }
+
+        /// The same window frame with physical modifiers and an optional real egui text-input
+        /// owner, for the tests of input custody across keyboard focus changes.
+        fn frame_input(&mut self, modifiers: Modifiers, mut editor: Option<&mut String>) {
             self.time += 1.0 / 60.0;
             self.input.tick(&self.session);
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
                 events: std::mem::take(&mut self.events),
+                modifiers,
                 ..RawInput::default()
             };
             let Window { ctx, ui, input, session, .. } = &mut *self;
-            let mut output = ctx.clone().run_ui(raw, |egui_ui| ui.show(egui_ui, session, input));
+            let mut output = ctx.clone().run_ui(raw, |egui_ui| {
+                if let Some(text) = editor.as_deref_mut() {
+                    let field =
+                        egui_ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("input custody field")));
+                    field.request_focus();
+                    assert!(egui_ui.ctx().egui_wants_keyboard_input());
+                }
+                ui.show(egui_ui, session, input);
+            });
             output.textures_delta.clear();
             self.shapes = output.shapes;
             // then the canvas, as the app's window draws it after the interface's pass
@@ -6442,6 +6493,151 @@ mod tests {
         assert!((grown - 60.0).abs() < 0.1, "{shown:?}");
         assert_eq!(w.session.undo(), None, "nothing painted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_plugin_modifier_drag_cannot_survive_excluded_editor_input_frames() {
+        use menrva_core::PanelRow;
+        let dir = std::env::temp_dir().join(format!("menrva-drag-key-custody-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let plugins = menrva_core::Plugins::with_bundled(dir.to_string_lossy().into_owned());
+        let id = plugins.plugins().into_iter().find(|p| p.id.ends_with(".keyboard-shortcuts")).unwrap().id;
+        assert!(plugins.set_on(id.clone(), true));
+        let prefs = crate::prefs::Prefs { plugins: Arc::clone(&plugins), ..Default::default() };
+        let Some(mut w) = Window::open_with(vec2(1200.0, 800.0), prefs) else { return };
+        let wait = |w: &mut Window, what: &str, ready: &dyn Fn(&Window) -> bool| {
+            let started = std::time::Instant::now();
+            while !ready(w) {
+                assert!(started.elapsed() < std::time::Duration::from_secs(60), "waited for {what}");
+                w.session.use_plugins(Arc::clone(&plugins));
+                w.frame();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait(&mut w, "the bundled keyboard plugin", &|w| w.session.key_drag_held(false, true, false).is_some());
+        let action = plugins.plugins().into_iter().find(|p| p.id == id).unwrap().actions[0].key.clone();
+        assert!(plugins.run_action(action, Arc::clone(&w.session)));
+        wait(&mut w, "the real shortcuts panel", &|_| plugins.panel().is_some());
+        let panel = plugins.panel().unwrap();
+        let page = panel
+            .rows
+            .iter()
+            .find_map(|r| match r {
+                PanelRow::Choice { options, .. } => options.iter().position(|s| s == "Brush size"),
+                _ => None,
+            })
+            .expect("actual brush size shortcut page");
+        assert!(plugins.panel_touched(0, page as f32, Arc::clone(&w.session)));
+        let drag_row = || {
+            plugins.panel().and_then(|p| {
+                p.rows.iter().position(|r| matches!(r, PanelRow::Keys { label, .. } if label == "Brush size: drag"))
+            })
+        };
+        wait(&mut w, "the brush-size drag row", &|_| drag_row().is_some());
+        assert!(plugins.panel_touched(drag_row().unwrap() as u32, 1.0, Arc::clone(&w.session)));
+        wait(&mut w, "the real panel asking for a drag", &|_| plugins.panel_asks_key());
+        w.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        w.frame();
+        let start = w.ui.panel_key_dispatches.get();
+        let cursor = |w: &mut Window, modifiers| w.frame_input(modifiers, None);
+        let leave_field =
+            |w: &mut Window| w.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("input custody field")));
+        let mut text = String::new();
+
+        // A real modifier hold on the canvas, then another editor takes the keys and sees the
+        // release. Returning to ordinary input must not invent a callback from the old chord.
+        cursor(&mut w, Modifiers::SHIFT);
+        assert_eq!(w.ui.drag_keys.held, [false, true, false]);
+        w.frame_input(Modifiers::SHIFT, Some(&mut text));
+        assert_eq!(w.ui.drag_keys.held, [false; 3]);
+        assert!(w.ui.drag_keys.spoiled);
+        w.frame_input(Modifiers::NONE, Some(&mut text));
+        leave_field(&mut w);
+        cursor(&mut w, Modifiers::NONE);
+        assert_eq!(w.ui.panel_key_dispatches.get(), start);
+        assert!(plugins.panel_asks_key());
+
+        // Returning to the canvas before the physical modifier is released also carries no
+        // authority: the chord stays spoiled until all modifiers have been let go.
+        cursor(&mut w, Modifiers::SHIFT);
+        w.frame_input(Modifiers::SHIFT, Some(&mut text));
+        leave_field(&mut w);
+        cursor(&mut w, Modifiers::SHIFT);
+        assert!(w.ui.drag_keys.spoiled);
+        cursor(&mut w, Modifiers::NONE);
+        assert_eq!(w.ui.panel_key_dispatches.get(), start);
+        assert!(plugins.panel_asks_key());
+
+        // A full-screen owner bypasses shortcuts entirely; even if it closes before the next
+        // ordinary frame, its modifier release must not be sent to the still-open plugin panel.
+        cursor(&mut w, Modifiers::SHIFT);
+        w.ui.workspaces.open = true;
+        cursor(&mut w, Modifiers::SHIFT);
+        cursor(&mut w, Modifiers::NONE);
+        w.ui.workspaces.open = false;
+        w.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        cursor(&mut w, Modifiers::NONE);
+        assert_eq!(w.ui.panel_key_dispatches.get(), start);
+        assert!(plugins.panel_asks_key());
+
+        // A repeated key still takes its existing route, consumes that chord and tells the
+        // panel nothing. A subsequent uninterrupted fresh modifier hold/release tells it once.
+        // egui sets repeat from its own keys_down state: start the physical K in the field,
+        // then issue the second press in ordinary input, not a fabricated repeat flag.
+        w.events.push(Event::Key {
+            key: Key::K,
+            physical_key: Some(Key::K),
+            pressed: true,
+            modifiers: Modifiers::SHIFT,
+            repeat: false,
+        });
+        w.frame_input(Modifiers::SHIFT, Some(&mut text));
+        leave_field(&mut w);
+        assert!(w.ctx.input(|i| i.key_down(Key::K)));
+        w.events.push(Event::Key {
+            key: Key::K,
+            physical_key: Some(Key::K),
+            pressed: true,
+            modifiers: Modifiers::SHIFT,
+            repeat: true,
+        });
+        cursor(&mut w, Modifiers::SHIFT);
+        w.events.push(Event::Key {
+            key: Key::K,
+            physical_key: Some(Key::K),
+            pressed: false,
+            modifiers: Modifiers::NONE,
+            repeat: false,
+        });
+        cursor(&mut w, Modifiers::NONE);
+        assert!(!w.ctx.input(|i| i.key_down(Key::K)));
+        assert_eq!(w.ui.panel_key_dispatches.get(), start);
+        assert!(plugins.panel_asks_key());
+        cursor(&mut w, Modifiers::ALT);
+        assert_eq!(w.ui.drag_keys.held, [false, false, true]);
+        cursor(&mut w, Modifiers::NONE);
+        assert_eq!(w.ui.panel_key_dispatches.get(), start + 1);
+        wait(&mut w, "the actual plugin receiving the uninterrupted drag", &|w| {
+            plugins.panel().is_some_and(|p| !p.key_press && p.title == "Keyboard shortcuts")
+                && w.session.key_drag_held(false, false, true).is_some()
+        });
+        cursor(&mut w, Modifiers::NONE);
+        assert_eq!(w.ui.panel_key_dispatches.get(), start + 1);
+        assert!(plugins.panel().is_some());
+        assert_eq!(w.gpu.errors(), 0);
+        plugins.close_panel();
+        assert!(plugins.set_on(id, false));
+        drop((w, plugins));
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("NATIVE MODIFIER DRAG OWNERSHIP REAL FOCUS RELEASE PAGE BYPASS REPEAT AND POSITIVE CALLBACK EXECUTED");
     }
 
     #[test]
