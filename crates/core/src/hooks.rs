@@ -4048,6 +4048,100 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn picked_only_mask_opacity_refusal_preserves_live_movement_and_real_targets() {
+        use menrva_engine::document::{BlendMode, LayerId};
+
+        let s = session().expect("native opacity hook admission requires GPU"); // i18n: literal
+        let dir = store("opacity-mask-admission");
+        let module =
+            wat::parse_str(r#"(module (func (export "procraft_opacity_together") (result i32) (i32.const 1)))"#)
+                .unwrap();
+        let plugins = Plugins::with_store(dir.clone());
+        let mut manifest = coded(ID, &module);
+        manifest["hooks"] = json!(["opacity_together"]);
+        assert_eq!(plugins.install(file(&manifest, &module)), None);
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(plugins.set_on(ID.to_owned(), true));
+        assert!(plugins.hooks().opacity_together());
+        let a = s.layers()[0].id;
+        let ma = s.add_mask(a).unwrap();
+        let b = s.add_layer();
+        let mb = s.add_mask(b).unwrap();
+        assert!(s.pick_layer(ma));
+        assert_eq!(s.chosen_layers(), [ma, mb]);
+        let history = || {
+            let mut st = s.shared.lock();
+            st.flush();
+            st.canvas.as_ref().unwrap().history_at()
+        };
+        let before = history();
+        // Existing chosen-together opacity excludes both masks.
+        // Previously a finite refusal settled this unrelated preview
+        // before the filter discovered that there was no target.
+        assert!(s.preview_layer_blend(a, BlendMode::Multiply.id()));
+        let pending = || {
+            let st = s.shared.lock();
+            (
+                st.doc.clone(),
+                st.pending_doc.clone(),
+                st.pending_name.clone(),
+                st.canvas.as_ref().unwrap().history_at(),
+                st.revision,
+            )
+        };
+        let blend = pending();
+        assert!(blend.1.is_some());
+        assert_eq!(blend.2.as_deref(), Some(crate::layers::BLEND_MODE_STEP));
+        for id in [ma, mb] {
+            for done in [false, true] {
+                assert!(!s.set_layer_opacity(id, 0.5, done));
+                assert_eq!(pending(), blend);
+            }
+        }
+        assert!(s.finish_layer_blend());
+        assert_eq!(history().0, before.0 + 1);
+
+        // A target outside the chosen masks is a valid singular
+        // movement. Same-value release must still finish it once.
+        let opacity = |id| s.shared.lock().doc.layer(LayerId(id)).unwrap().opacity;
+        let before = history();
+        assert!(s.set_layer_opacity(a, 0.42, false));
+        assert_eq!(opacity(a), 0.42);
+        let movement = pending();
+        assert!(movement.1.is_some());
+        assert!(!s.set_layer_opacity(mb, 0.5, true));
+        assert_eq!(pending(), movement);
+        assert!(s.set_layer_opacity(a, 0.42, true));
+        assert_eq!(history().0, before.0 + 1);
+        assert_eq!([opacity(ma), opacity(mb), opacity(b)], [1.0; 3]);
+
+        // A chosen paint alongside those masks reopens the existing
+        // together route, even if the addressed row itself is a mask.
+        assert!(s.pick_layer(a));
+        let before = history();
+        assert!(s.set_layer_opacity(mb, 0.33, false));
+        assert_eq!(opacity(a), 0.33);
+        assert!(s.set_layer_opacity(mb, 0.33, true));
+        assert_eq!(history().0, before.0 + 1);
+        assert_eq!([opacity(ma), opacity(mb), opacity(b)], [1.0; 3]);
+        assert!(s.undo().is_some());
+        assert_eq!(opacity(a), 0.42);
+        assert_eq!([opacity(ma), opacity(mb)], [1.0; 2]);
+
+        // A single mask is a valid direct opacity target even while
+        // this plugin is on; do not outlaw it with mask-only admission.
+        assert!(s.select_layer(mb));
+        assert_eq!(s.chosen_layers(), [mb]);
+        let before = history();
+        assert!(s.set_layer_opacity(mb, 0.66, false));
+        assert!(s.set_layer_opacity(mb, 0.66, true));
+        assert_eq!(history().0, before.0 + 1);
+        assert_eq!([opacity(ma), opacity(mb)], [1.0, 0.66]);
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_touch_with_a_panel_open_paints_at_once_and_leaves_it_while_a_plugin_pins_it() {
         use crate::touch::{TouchCommand, TouchMove};
         let Some(s) = session() else { return };

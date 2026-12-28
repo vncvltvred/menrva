@@ -1327,13 +1327,29 @@ impl CanvasSession {
 
     /// Opacity 0..1; `done` ends the drag (one undo step for the whole drag).
     pub fn set_layer_opacity(&self, id: u64, opacity: f32, done: bool) -> bool {
+        // Non-finite values and absent rows are not live movements,
+        // nor do they need a plugin hook or a pen/slider boundary.
+        if !opacity.is_finite() {
+            return false;
+        }
+        let id = LayerId(id);
+        let hooks = {
+            let st = self.shared.lock();
+            if st.doc.layer(id).is_none() {
+                return false;
+            }
+            st.hooks.clone()
+        };
         // a plugin moving picked layers together: each of them, if this is one
-        let hooks = self.shared.lock().hooks.clone();
         let together = hooks.is_some_and(|hooks| hooks.opacity_together());
-        self.change_live_of(crate::message!("layer opacity"), done, Some(LayerId(id)), |d| {
+        let admitted = |d: &Document| opacity_admitted(d, id, together);
+        self.change_live_of_if(crate::message!("layer opacity"), done, Some(id), Some(&admitted), |d| {
+            if !together {
+                return d.set_opacity(id, opacity);
+            }
             let chosen = d.chosen();
-            if !(together && chosen.len() > 1 && chosen.contains(&LayerId(id))) {
-                return d.set_opacity(LayerId(id), opacity);
+            if !(chosen.len() > 1 && chosen.contains(&id)) {
+                return d.set_opacity(id, opacity);
             }
             let layers: Vec<LayerId> =
                 chosen.into_iter().filter(|&c| d.layer(c).is_some_and(|l| l.kind != LayerKind::Mask)).collect();
@@ -1756,6 +1772,20 @@ fn delete_row_trial(d: &Document, id: LayerId) -> Option<Document> {
     Some(trial)
 }
 
+/// Exact admission for a finite opacity value. A plugin's chosen
+/// movement omits masks, so a multi-selection of only masks has no
+/// target. A single mask or a row outside the choices remains valid.
+/// Avoid allocating choices on the usual non-mask/ordinary path.
+fn opacity_admitted(d: &Document, id: LayerId, together: bool) -> bool {
+    let Some(layer) = d.layer(id) else { return false };
+    if !together || layer.kind != LayerKind::Mask {
+        return true;
+    }
+    let chosen = d.chosen();
+    !(chosen.len() > 1 && chosen.contains(&id))
+        || chosen.iter().any(|&c| d.layer(c).is_some_and(|l| l.kind != LayerKind::Mask))
+}
+
 /// Whether layer `id` exists and `differs` holds for it.
 fn changed(d: &Document, id: u64, differs: impl FnOnce(&menrva_engine::document::Layer) -> bool) -> bool {
     d.layer(LayerId(id)).is_some_and(differs)
@@ -2054,9 +2084,10 @@ impl CanvasSession {
         self.change_live_of_if(name, done, dragged, None, f)
     }
 
-    /// Only a live command with exact no-op semantics and no completion
-    /// obligation may supply a preflight. A same slider value with
-    /// done=true can still intentionally end its real pending movement.
+    /// Only an exact refusal or a no-op without a completion
+    /// obligation may be rejected by a live preflight. A same slider
+    /// value with done=true can still intentionally end its real
+    /// pending movement.
     fn change_live_of_if(
         &self,
         name: &str,
@@ -2429,6 +2460,51 @@ mod tests {
         assert_ne!(duplicate_mask, mask);
         assert!(!masked.has_room(1));
         assert_eq!(d, before);
+    }
+
+    #[test]
+    fn opacity_admission_matches_existing_finite_target_rules() {
+        use menrva_engine::document::{LayerId, LayerKind};
+        let mut base = Document::new(4, 4);
+        let a = base.current();
+        let ma = base.add_mask(a).unwrap();
+        let b = base.add_layer();
+        let mb = base.add_mask(b).unwrap();
+        let group = base.combine_down(b).unwrap();
+        let ids = [a, ma, b, mb, group];
+        // Exact old operation over every valid current and subset of
+        // other rows, including all-mask and mask/group combinations,
+        // and a missing target. Even a same value is admitted.
+        for current in ids {
+            for selected in 0..(1 << ids.len()) {
+                let mut d = base.clone();
+                assert!(d.set_current(current));
+                for (i, id) in ids.into_iter().enumerate() {
+                    if id != current && selected & (1 << i) != 0 {
+                        assert!(d.toggle_pick(id));
+                    }
+                }
+                for together in [false, true] {
+                    for target in ids.into_iter().chain([LayerId(u64::MAX)]) {
+                        let before = d.clone();
+                        let chosen = d.chosen();
+                        let mut trial = d.clone();
+                        let admitted = if !(together && chosen.len() > 1 && chosen.contains(&target)) {
+                            trial.set_opacity(target, 1.0)
+                        } else {
+                            let layers: Vec<_> = chosen
+                                .into_iter()
+                                .filter(|&c| d.layer(c).is_some_and(|l| l.kind != LayerKind::Mask))
+                                .collect();
+                            layers.into_iter().fold(false, |any, c| trial.set_opacity(c, 1.0) | any)
+                        };
+                        assert_eq!(super::opacity_admitted(&d, target, together), admitted);
+                        assert_eq!(d, before);
+                        assert_eq!(trial, before);
+                    }
+                }
+            }
+        }
     }
 
     /// Another layer chosen, or one picked, is a change of what is chosen alone (the composite's
