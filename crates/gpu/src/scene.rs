@@ -4334,7 +4334,7 @@ mod tests {
         // its actual GPU pipeline constructor. The real renderer, bind
         // groups, target format/readback and shaders are identical in both
         // arms; no fake pixels or inferred renderer timing.
-        let former = |view: &mut MeshView, orbit, w, h, clear, environment| {
+        let former = |view: &mut MeshView, orbit, w, h, clear, environment: bool| {
             let kept = (view.orbit, view.grid.take(), view.backdrop.is_some());
             view.orbit = orbit;
             if !environment {
