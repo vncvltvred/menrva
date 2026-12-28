@@ -1649,17 +1649,24 @@ impl Scene {
     /// before a frame or an independent picture of it. An already-current view
     /// needs no map allocation or upload. A missing view must leave the work pending.
     fn tell_view_surface_maps(&mut self, gpu: &Gpu) {
+        let side = self.texture_size;
+        self.tell_view_surface_maps_with_health(gpu, || {
+            !gpu.is_lost() && gpu.errors() == 0 && side <= gpu.max_texture_size()
+        });
+    }
+
+    fn tell_view_surface_maps_with_health(&mut self, gpu: &Gpu, mut healthy: impl FnMut() -> bool) {
         if self.surface_shown {
             return;
         }
         let Some(view) = self.view.as_mut() else { return };
         let side = self.texture_size;
         // The existing GPU setter has no per-map success result. A known
-        // device error/loss or unsupported dimension must retain the old
-        // full-pending retry behavior, not become an immutable receipt.
-        let healthy = || !gpu.is_lost() && gpu.errors() == 0 && side <= gpu.max_texture_size();
+        // device error/loss or unsupported dimension admits no upload or
+        // receipt. Keep the work pending for the next healthy view.
         if !healthy() {
             self.surface_uploaded.clear();
+            return;
         }
         let known_parts = self.surface_uploaded.len();
         self.surface_uploaded.resize_with(self.surface_maps.len(), || [None, None]);
@@ -1687,10 +1694,13 @@ impl Scene {
                 }
             }
         }
-        if !healthy() {
+        // A later known error invalidates every tentative weak receipt.
+        // Crucially, it must not consume the pending flag, even when the
+        // raw source remains unchanged before the next healthy attempt.
+        self.surface_shown = healthy();
+        if !self.surface_shown {
             self.surface_uploaded.clear();
         }
-        self.surface_shown = true;
     }
 
     /// Gives the view the meshes strokes reach.
@@ -12347,6 +12357,136 @@ f 1/1 2/2",
         assert!(scene.view.is_none() && !scene.surface_shown);
         assert_eq!(scene.surface_maps[0][0].as_deref(), Some(&SURFACE_PICTURE_LEAN.repeat(64 * 64)));
         assert_eq!(scene.surface_maps[0][1].as_deref(), Some(&SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+    }
+
+    #[test]
+    fn actual_surface_map_pending_receipt_retries_after_unhealthy_upload_observation() {
+        use std::sync::Arc;
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE SURFACE UPLOAD HEALTH GPU");
+        };
+        frame(&s, 200);
+        let gpu = s.shared.lock().gpu.as_ref().unwrap().clone();
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        let held_owner = owner();
+        let held_paint = s.model_pixels().unwrap().pixels;
+        let picture = || s.model_picture(true).unwrap().2;
+        let before = picture();
+        let work = || s.shared.lock().scene.as_ref().unwrap().surface_upload_work;
+        let initial = work();
+        let pending = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(!scene.surface_shown);
+            assert!(scene.surface_uploaded.is_empty(), "no map identity may be certified after an unhealthy attempt");
+        };
+        let current = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(scene.surface_shown);
+            assert_eq!(scene.surface_maps.len(), 1);
+            assert_eq!(scene.surface_uploaded.len(), 1);
+            for (map, receipt) in scene.surface_maps[0].iter().zip(&scene.surface_uploaded[0]) {
+                assert!(Arc::ptr_eq(map.as_ref().unwrap(), &receipt.as_ref().unwrap().upgrade().unwrap()));
+            }
+        };
+        let retry = || {
+            s.shared.lock().scene.as_mut().unwrap().tell_view_surface_maps(&gpu);
+        };
+        let post_unhealthy = || {
+            // Inject only the two health observations; the actual native map
+            // upload/setter is unchanged and executes on this real healthy GPU.
+            // No claim to have induced or repaired a physical device fault.
+            let mut checks = 0;
+            s.shared.lock().scene.as_mut().unwrap().tell_view_surface_maps_with_health(&gpu, || {
+                checks += 1;
+                checks == 1
+            });
+            assert_eq!(checks, 2);
+            pending();
+        };
+        current();
+        let lean = SURFACE_PICTURE_LEAN.repeat(64 * 64);
+        assert!(s.set_model_texture(0, 3, lean.clone()));
+        let revision = s.edits();
+        {
+            let mut checks = 0;
+            s.shared.lock().scene.as_mut().unwrap().tell_view_surface_maps_with_health(&gpu, || {
+                checks += 1;
+                false
+            });
+            assert_eq!(checks, 1, "already-known unavailable GPU needs no upload");
+        }
+        pending();
+        assert_eq!(work(), initial, "no allocations or binding work before valid GPU admission");
+        post_unhealthy();
+        let abandoned = (initial.0 + 2, initial.1 + 2);
+        assert_eq!(work(), abandoned, "both actual uploads occurred, but neither is certified");
+        // No edit, no new view, no clearing the receipt in the test: the next
+        // ordinary healthy invocation must retry solely because the prior
+        // attempt did not consume the pending marker.
+        retry();
+        let recovered = (abandoned.0 + 2, abandoned.1 + 2);
+        assert_eq!(work(), recovered);
+        current();
+        assert_eq!(s.edits(), revision);
+        let after_normal = picture();
+        assert_ne!(after_normal, before);
+        assert_eq!(picture(), after_normal);
+        assert_eq!(work(), recovered, "idle current view remains allocation-free");
+
+        // A healthy-start, unhealthy-end attempt whose previous receipt was
+        // current only uploads the changed owner before refusing all its
+        // receipts. A subsequent actual new authored raw owner must be the
+        // one published when the full retry is admitted.
+        let shade = SURFACE_PICTURE_SHADE.repeat(64 * 64);
+        assert!(s.set_model_texture(0, 4, shade.clone()));
+        post_unhealthy();
+        let failed = (recovered.0 + 1, recovered.1 + 1);
+        assert_eq!(work(), failed);
+        let flat = SURFACE_PICTURE_FLAT.repeat(64 * 64);
+        assert!(s.set_model_texture(0, 3, flat.clone()));
+        let before_retry = s.edits();
+        retry();
+        let final_work = (failed.0 + 2, failed.1 + 2);
+        assert_eq!(work(), final_work);
+        assert_eq!(s.edits(), before_retry);
+        current();
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert_eq!(scene.surface_maps[0][0].as_deref(), Some(&flat));
+            assert_eq!(scene.surface_maps[0][1].as_deref(), Some(&shade));
+        }
+        let after_retry = picture();
+        assert_ne!(after_retry, before);
+        // Same actual native renderer with its former first-bind policy as
+        // independent full-upload picture comparator; no synthetic picture.
+        {
+            let mut st = s.shared.lock();
+            let scene = st.scene.as_mut().unwrap();
+            scene.surface_uploaded.clear();
+            scene.surface_shown = false;
+        }
+        assert_eq!(picture(), after_retry);
+        assert_eq!(work(), (final_work.0 + 2, final_work.1 + 2));
+        current();
+        assert_eq!(owner(), held_owner);
+        assert_eq!(s.model_pixels().unwrap().pixels, held_paint);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
