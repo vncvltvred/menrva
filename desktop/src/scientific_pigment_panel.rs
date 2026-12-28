@@ -6,7 +6,9 @@
 //! the four exact sources can prepare an immutable spectral palette for
 //! an explicit fresh material-owner operation; this panel never binds it.
 
-use crate::colours::munsell_picker::{NumericRefusal, numeric_field_with_limit_width};
+use crate::colours::munsell_picker::{
+    NumericRefusal, SetupRefusal, numeric_field_with_limit_width, setup_field_with_width, setup_value_refusal,
+};
 use egui::{Color32, ComboBox, Rect, Sense, Stroke, TextEdit, Ui, pos2, vec2};
 use menrva_core::{
     munsell::{
@@ -30,23 +32,24 @@ mod hiding_contrast;
 const SLOTS: usize = 4;
 const PALETTE_DEPTH_BYTES: usize = 32;
 const PALETTE_DEPTH_OWNER: &str = "pigment palette depth number"; // i18n: literal — stable widget identity.
+const GROUND_SETUP_OWNER: &str = "pigment backing setup id"; // i18n: literal — stable widget identity.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum DepthIme {
+enum StagedIme {
     Preedit,
     Cancel,
     Commit,
 }
-/// Native IME preedit may temporarily change its TextBuffer. It is not an
-/// admitted scale until the complete commit. Keep the preceding text and
-/// native selection/undo state independently of the composing draft.
-struct DepthComposition {
+/// Native IME preedit may temporarily change its TextBuffer. It is not
+/// an admitted numeric scale or setup declaration until the complete
+/// commit. Preserve the preceding text and native selection/undo state.
+struct EditComposition<R> {
     original: String,
-    refusal: Option<NumericRefusal>,
+    refusal: Option<R>,
     state: egui::text_edit::TextEditState,
     undo: egui::util::undoer::Undoer<(egui::text::CCursorRange, String)>,
 }
-impl DepthComposition {
-    fn capture(ctx: &egui::Context, id: egui::Id, text: &str, refusal: Option<NumericRefusal>) -> Self {
+impl<R: Copy> EditComposition<R> {
+    fn capture(ctx: &egui::Context, id: egui::Id, text: &str, refusal: Option<R>) -> Self {
         let state = TextEdit::load_state(ctx, id).unwrap_or_default();
         let undo = state.undoer();
         Self { original: text.to_owned(), refusal, state, undo }
@@ -58,6 +61,79 @@ impl DepthComposition {
         TextEdit::store_state(ctx, id, state);
         ctx.request_repaint();
     }
+}
+
+struct StagedFieldEdit {
+    response: egui::Response,
+    committed: bool,
+    interrupted: bool,
+}
+
+/// The setup and optical-depth fields share the same whole-composition
+/// custody. A valid-looking preedit is never preparation or confirmation.
+fn complete_staged_field<R: Copy>(
+    ui: &mut Ui,
+    name: &str,
+    owner: &str,
+    value: &mut String,
+    refusal: &mut Option<R>,
+    composing: &mut Option<EditComposition<R>>,
+    draw: impl FnOnce(&mut Ui, &str, &mut String, &mut Option<R>, &str) -> egui::Response,
+) -> StagedFieldEdit {
+    let id = ui.make_persistent_id((owner, name));
+    let focused = ui.memory(|m| m.has_focus(id));
+    let (has_preedit, terminal) = ui.input(|i| {
+        let mut preedit = false;
+        let mut terminal = None;
+        for event in &i.events {
+            match event {
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    if text.is_empty() {
+                        terminal = Some(StagedIme::Cancel);
+                    } else if text != "\n" && text != "\r" {
+                        preedit = true;
+                        terminal = Some(StagedIme::Preedit);
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) if text != "\n" && text != "\r" => {
+                    // Pinned egui also treats an empty Commit as a
+                    // platform spelling of composition cancellation.
+                    terminal = Some(if text.is_empty() { StagedIme::Cancel } else { StagedIme::Commit });
+                }
+                _ => {}
+            }
+        }
+        (preedit, terminal)
+    });
+    let snapshot =
+        (has_preedit && composing.is_none()).then(|| EditComposition::capture(ui.ctx(), id, value, *refusal));
+    let response = draw(ui, name, value, refusal, owner);
+    let targeted = focused || (response.has_focus() && response.changed());
+    if targeted && composing.is_none() {
+        *composing = snapshot;
+    }
+    let interrupted = refusal.is_some() || composing.is_some();
+    let mut committed = false;
+    if refusal.is_some() {
+        if let Some(composition) = composing.take() {
+            // The complete-edit buffer refused the offer; discard any
+            // preceding successful preedit as well.
+            composition.restore(ui.ctx(), id, value);
+        }
+    } else if composing.is_some() {
+        if targeted && terminal == Some(StagedIme::Commit) {
+            *composing = None;
+            committed = true;
+        } else if (targeted && terminal == Some(StagedIme::Cancel)) || !response.has_focus() {
+            if let Some(composition) = composing.take() {
+                *refusal = composition.refusal;
+                composition.restore(ui.ctx(), id, value);
+            }
+        }
+    } else {
+        committed = response.changed();
+    }
+    StagedFieldEdit { response, committed, interrupted }
 }
 
 const MODEL_MEDIUM: &str = "Authored virtual common medium (fixed state)";
@@ -260,7 +336,7 @@ pub(crate) struct PigmentPanel {
     observer_bytes: Option<Arc<[u8]>>,
     palette_depth: String,
     palette_depth_refusal: Option<NumericRefusal>,
-    palette_depth_composition: Option<DepthComposition>,
+    palette_depth_composition: Option<EditComposition<NumericRefusal>>,
     prepared: Option<Arc<Palette>>,
     palette_status: Option<String>,
     ground_mode: GroundMode,
@@ -269,6 +345,8 @@ pub(crate) struct PigmentPanel {
     ground_geometry: Geometry,
     ground_uv: Uv,
     ground_setup: String,
+    ground_setup_refusal: Option<SetupRefusal>,
+    ground_setup_composition: Option<EditComposition<SetupRefusal>>,
     ground_origin: MeasureOrigin,
     ground_pending: Option<PendingGround>,
     ground_notice: Option<String>,
@@ -289,6 +367,10 @@ pub(crate) struct PigmentPanel {
     ground_discard_rect: Option<Rect>,
     #[cfg(test)]
     ground_confirm_rect: Option<Rect>,
+    #[cfg(test)]
+    ground_setup_rect: Option<Rect>,
+    #[cfg(test)]
+    ground_setup_id: Option<egui::Id>,
     #[cfg(test)]
     ground_import_rect: Option<Rect>,
     #[cfg(test)]
@@ -335,6 +417,8 @@ impl Default for PigmentPanel {
             ground_geometry: Geometry::Unknown,
             ground_uv: Uv::Unknown,
             ground_setup: String::new(),
+            ground_setup_refusal: None,
+            ground_setup_composition: None,
             ground_origin: MeasureOrigin::Synthetic,
             ground_pending: None,
             ground_notice: None,
@@ -355,6 +439,10 @@ impl Default for PigmentPanel {
             ground_discard_rect: None,
             #[cfg(test)]
             ground_confirm_rect: None,
+            #[cfg(test)]
+            ground_setup_rect: None,
+            #[cfg(test)]
+            ground_setup_id: None,
             #[cfg(test)]
             ground_import_rect: None,
             #[cfg(test)]
@@ -553,7 +641,18 @@ impl PigmentPanel {
             pending.confirmation = None;
         }
     }
+    fn ground_setup_ready(&self) -> bool {
+        self.ground_setup_composition.is_none()
+            && self.ground_setup_refusal.is_none()
+            && setup_value_refusal(&self.ground_setup).is_none()
+    }
     fn ground_method(&self) -> Result<Method, String> {
+        if self.ground_setup_composition.is_some() {
+            return Err(tr("Finish or cancel the backing setup composition before confirming or importing.").into());
+        }
+        if !self.ground_setup_ready() {
+            return Err(tr("Correct the refused complete backing setup edit before confirming or importing.").into());
+        }
         let method = Method::new(self.ground_geometry, MeasuredBacking::Opaque, self.ground_uv, &self.ground_setup)
             .map_err(|e| e.message().to_owned())?;
         if !method.complete() {
@@ -758,68 +857,26 @@ impl PigmentPanel {
         };
         ui.horizontal_wrapped(|ui| {
             let name = format!("{} ({units})", tr("Assumed optical depth per 8192 stored volume quanta"));
-            let id = ui.make_persistent_id((PALETTE_DEPTH_OWNER, name.as_str()));
-            let focused = ui.memory(|m| m.has_focus(id));
-            let (has_preedit, terminal) = ui.input(|i| {
-                let mut preedit = false;
-                let mut terminal = None;
-                for event in &i.events {
-                    match event {
-                        egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
-                            if text.is_empty() {
-                                terminal = Some(DepthIme::Cancel);
-                            } else if text != "\n" && text != "\r" {
-                                preedit = true;
-                                terminal = Some(DepthIme::Preedit);
-                            }
-                        }
-                        egui::Event::Ime(egui::ImeEvent::Commit(text)) if text != "\n" && text != "\r" => {
-                            terminal = Some(DepthIme::Commit)
-                        }
-                        _ => {}
-                    }
-                }
-                (preedit, terminal)
-            });
-            let snapshot = (has_preedit && self.palette_depth_composition.is_none())
-                .then(|| DepthComposition::capture(ui.ctx(), id, &self.palette_depth, self.palette_depth_refusal));
-            let depth = numeric_field_with_limit_width(
+            let edit = complete_staged_field(
                 ui,
                 &name,
+                PALETTE_DEPTH_OWNER,
                 &mut self.palette_depth,
                 &mut self.palette_depth_refusal,
-                PALETTE_DEPTH_OWNER,
-                PALETTE_DEPTH_BYTES,
-                92.,
+                &mut self.palette_depth_composition,
+                |ui, name, value, refused, owner| {
+                    numeric_field_with_limit_width(ui, name, value, refused, owner, PALETTE_DEPTH_BYTES, 92.)
+                },
             );
             #[cfg(test)]
             {
-                self.depth_rect = Some(depth.rect);
-                self.depth_id = Some(depth.id);
+                self.depth_rect = Some(edit.response.rect);
+                self.depth_id = Some(edit.response.id);
             }
-            let targeted = focused || (depth.has_focus() && depth.changed());
-            if targeted && self.palette_depth_composition.is_none() {
-                self.palette_depth_composition = snapshot;
+            if edit.interrupted {
+                self.palette_status = None;
             }
-            if self.palette_depth_refusal.is_some() {
-                if let Some(composition) = self.palette_depth_composition.take() {
-                    // The shared complete-edit buffer refused this offer;
-                    // discard any preceding successful preedit too.
-                    composition.restore(ui.ctx(), id, &mut self.palette_depth);
-                }
-                self.palette_status = None;
-            } else if self.palette_depth_composition.is_some() {
-                self.palette_status = None;
-                if targeted && terminal == Some(DepthIme::Commit) {
-                    self.palette_depth_composition = None;
-                    self.palette_changed();
-                } else if (targeted && terminal == Some(DepthIme::Cancel)) || !depth.has_focus() {
-                    if let Some(composition) = self.palette_depth_composition.take() {
-                        self.palette_depth_refusal = composition.refusal;
-                        composition.restore(ui.ctx(), id, &mut self.palette_depth);
-                    }
-                }
-            } else if depth.changed() {
+            if edit.committed {
                 self.palette_changed();
             }
         });
@@ -1064,17 +1121,32 @@ impl PigmentPanel {
             let prior=(self.ground_geometry,self.ground_uv,self.ground_setup.clone(),self.ground_origin);
             choose(ui,"pigment_ground_geometry",&mut self.ground_geometry,&Geometry::ALL,Geometry::label);
             choose(ui,"pigment_ground_uv",&mut self.ground_uv,&Uv::ALL,Uv::label);
-            let setup_changed=field(ui,tr("Backing setup ID"),&mut self.ground_setup,96);
+            let width=(ui.available_width()-8.).max(80.);
+            let setup=complete_staged_field(
+                ui,tr("Backing setup ID"),GROUND_SETUP_OWNER,
+                &mut self.ground_setup,&mut self.ground_setup_refusal,&mut self.ground_setup_composition,
+                |ui,name,value,refused,owner| setup_field_with_width(ui,name,value,refused,owner,width),
+            );
+            #[cfg(test)]{
+                self.ground_setup_rect=Some(setup.response.rect);
+                self.ground_setup_id=Some(setup.response.id);
+            }
             ui.horizontal_wrapped(|ui|{
                 ui.selectable_value(&mut self.ground_origin,MeasureOrigin::Declared,tr("Declared measured"));
                 ui.selectable_value(&mut self.ground_origin,MeasureOrigin::Synthetic,tr("Synthetic"));
             });
-            if prior.0!=self.ground_geometry||prior.1!=self.ground_uv||prior.2!=self.ground_setup||prior.3!=self.ground_origin||setup_changed{
+            if prior.0!=self.ground_geometry||prior.1!=self.ground_uv||prior.2!=self.ground_setup||prior.3!=self.ground_origin||setup.committed||setup.interrupted||setup.response.changed(){
                 self.clear_ground_confirmation();
                 self.ground_notice=None;
             }
+            if self.ground_setup_composition.is_some(){
+                ui.small(tr("Finish or cancel the backing setup composition before confirming or importing."));
+            }else if !self.ground_setup_ready(){
+                ui.small(tr("Correct the refused complete backing setup edit before confirming or importing."));
+            }
+            let ready=self.ground_pending.is_some()&&self.ground_setup_ready();
             let mut confirmed=self.ground_pending.as_ref().is_some_and(|p|p.confirmation.is_some());
-            let confirm=ui.add_enabled(self.ground_pending.is_some(),egui::Checkbox::new(&mut confirmed,tr("Confirm these selected bytes are passive opaque nonfluorescent non-emissive backing under this declaration.")));
+            let confirm=ui.add_enabled(ready,egui::Checkbox::new(&mut confirmed,tr("Confirm these selected bytes are passive opaque nonfluorescent non-emissive backing under this declaration.")));
             #[cfg(test)]{self.ground_confirm_rect=Some(confirm.rect);}
             if confirm.changed(){
                 if confirmed{
@@ -1085,7 +1157,7 @@ impl PigmentPanel {
                 }else{self.clear_ground_confirmation();self.ground_notice=None;}
             }
             ui.small(tr("A new selection or changed declaration requires fresh confirmation. Failed replacement leaves the admitted backing unchanged."));
-            let import=ui.add_enabled(self.ground_pending.is_some(),egui::Button::new(tr("Import confirmed backing CSV")));
+            let import=ui.add_enabled(ready,egui::Button::new(tr("Import confirmed backing CSV")));
             #[cfg(test)]{self.ground_import_rect=Some(import.rect);}
             if import.clicked(){
                 let result=self.import_ground();
@@ -1739,6 +1811,207 @@ mod tests {
         let replacement = copy(&mut p);
         assert!(replacement.contains(sha_b) && !replacement.contains(sha_a));
         assert_ne!(p.report.as_ref().unwrap().film, old_film);
+    }
+
+    #[test]
+    fn native_pigment_backing_setup_complete_edit_confirmation_and_ime() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        let csv = |value: &str| {
+            let mut text = String::from("wavelength_nm,reflectance_fraction\n");
+            for nm in mix::wavelengths() {
+                text.push_str(&format!("{nm},{value}\n"));
+            }
+            text.into_bytes()
+        };
+        let settle = |p: &mut PigmentPanel| {
+            for _ in 0..14 {
+                assert_eq!(frame(&ctx, p, true, vec![]).0, None);
+            }
+        };
+        let key = |pressed| Event::Key {
+            key: egui::Key::A,
+            physical_key: Some(egui::Key::A),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+        };
+        let select_all = |p: &mut PigmentPanel| {
+            let at = p.ground_setup_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, at).0, None);
+            let _ = frame(&ctx, p, true, vec![key(true), key(false)]);
+        };
+        let confirm = |p: &mut PigmentPanel| {
+            settle(p);
+            let at = p.ground_confirm_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, at).0, None);
+        };
+        let import = |p: &mut PigmentPanel| {
+            settle(p);
+            let at = p.ground_import_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, at).0, None);
+        };
+        let copy = |p: &mut PigmentPanel| {
+            settle(p);
+            let at = p.copy_rect.unwrap();
+            click(&ctx, p, true, at)
+                .1
+                .into_iter()
+                .find_map(|c| match c {
+                    OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .expect("actual admitted mixture clipboard")
+        };
+        let prefix = "界".repeat(96);
+        let too_long_a = format!("{prefix}甲");
+        let too_long_b = format!("{prefix}乙");
+        assert_ne!(too_long_a, too_long_b);
+        assert_eq!(prefix.chars().count(), 96);
+        assert_eq!(prefix.len(), 288);
+        assert_eq!(too_long_a.chars().take(96).collect::<String>(), prefix);
+        assert_eq!(too_long_b.chars().take(96).collect::<String>(), prefix);
+        p.ground_geometry = Geometry::FortyFive0;
+        p.ground_uv = Uv::Controlled;
+        p.ground_setup = prefix.clone();
+        p.ground_origin = MeasureOrigin::Synthetic;
+        let a = csv("0.25");
+        let b = csv("0.75");
+        p.stage_ground_choice(Some(Ok(("Support.csv".into(), a)))).unwrap().unwrap();
+        p.confirm_ground().unwrap();
+        p.import_ground().unwrap();
+        p.calculate();
+        let admitted = p.ground.clone().unwrap();
+        let previous = p.report.as_ref().unwrap().film.clone();
+        settle(&mut p);
+        let at = p.ground_header_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        p.stage_ground_choice(Some(Ok(("Support.csv".into(), b)))).unwrap().unwrap();
+        let saved = copy(&mut p);
+        confirm(&mut p);
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_some());
+        select_all(&mut p);
+        let id = p.ground_setup_id.unwrap();
+        let selected = TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(!selected.is_empty());
+        // Distinct full identifiers must not both admit their shared
+        // 96-scalar prefix. Native text and selection survive rejection.
+        for token in [&too_long_a, &too_long_b] {
+            assert_eq!(frame(&ctx, &mut p, true, vec![Event::Paste(token.clone())]).0, None);
+            assert_eq!(p.ground_setup, prefix);
+            assert_eq!(p.ground_setup_refusal, Some(SetupRefusal::Length));
+            assert_eq!(TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selected));
+            assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+            assert!(p.confirm_ground().is_err() && p.import_ground().is_err());
+            assert_eq!(p.ground.as_ref(), Some(&admitted));
+            assert_eq!(p.report.as_ref().unwrap().film, previous);
+        }
+        let _ = frame(&ctx, &mut p, true, vec![Event::Paste("instrument\tsetup".into())]);
+        assert_eq!(p.ground_setup, prefix);
+        assert_eq!(p.ground_setup_refusal, Some(SetupRefusal::Control));
+        confirm(&mut p);
+        import(&mut p);
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        assert_eq!(copy(&mut p), saved);
+
+        let corrected = "語".repeat(96);
+        select_all(&mut p);
+        let _ = frame(&ctx, &mut p, true, vec![Event::Paste(corrected.clone())]);
+        assert_eq!(p.ground_setup, corrected);
+        assert!(p.ground_setup_refusal.is_none() && p.ground_setup_ready());
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        confirm(&mut p);
+        assert_eq!(p.ground_pending.as_ref().unwrap().confirmation.as_ref().unwrap().method.setup(), corrected);
+        select_all(&mut p);
+        let _ = frame(
+            &ctx,
+            &mut p,
+            true,
+            vec![Event::Ime(egui::ImeEvent::Preedit { text: "valid-looking draft".into(), active_range_chars: None })],
+        );
+        assert_eq!(p.ground_setup, "valid-looking draft");
+        assert!(p.ground_setup_composition.is_some());
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        assert!(p.ground_method().is_err() && p.confirm_ground().is_err() && p.import_ground().is_err());
+        let _ = frame(&ctx, &mut p, true, vec![Event::Ime(egui::ImeEvent::Commit(too_long_b))]);
+        assert_eq!(p.ground_setup, corrected);
+        assert_eq!(p.ground_setup_refusal, Some(SetupRefusal::Length));
+        assert!(p.ground_setup_composition.is_none());
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        assert_eq!(copy(&mut p), saved);
+
+        // A successful complete commit is merely a new draft. A cancelled
+        // preedit restores it, but never resurrects source confirmation.
+        select_all(&mut p);
+        let _ = frame(&ctx, &mut p, true, vec![Event::Paste(corrected.clone())]);
+        assert!(p.ground_setup_ready());
+        confirm(&mut p);
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_some());
+        select_all(&mut p);
+        let _ = frame(
+            &ctx,
+            &mut p,
+            true,
+            vec![Event::Ime(egui::ImeEvent::Preedit { text: "cancel this".into(), active_range_chars: None })],
+        );
+        let _ = frame(
+            &ctx,
+            &mut p,
+            true,
+            vec![Event::Ime(egui::ImeEvent::Preedit { text: String::new(), active_range_chars: None })],
+        );
+        assert_eq!(p.ground_setup, corrected);
+        assert!(p.ground_setup_ready());
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        assert_eq!(copy(&mut p), saved);
+        confirm(&mut p);
+        select_all(&mut p);
+        let _ = frame(
+            &ctx,
+            &mut p,
+            true,
+            vec![Event::Ime(egui::ImeEvent::Preedit {
+                text: "another cancelled draft".into(),
+                active_range_chars: None,
+            })],
+        );
+        let _ = frame(&ctx, &mut p, true, vec![Event::Ime(egui::ImeEvent::Commit(String::new()))]);
+        assert_eq!(p.ground_setup, corrected);
+        assert!(p.ground_setup_ready());
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        confirm(&mut p);
+        select_all(&mut p);
+        let _ = frame(
+            &ctx,
+            &mut p,
+            true,
+            vec![Event::Ime(egui::ImeEvent::Preedit { text: "complete this".into(), active_range_chars: None })],
+        );
+        let _ = frame(&ctx, &mut p, true, vec![Event::Ime(egui::ImeEvent::Commit(corrected.clone()))]);
+        assert_eq!(p.ground_setup, corrected);
+        assert!(p.ground_setup_ready());
+        assert!(p.ground_pending.as_ref().unwrap().confirmation.is_none());
+        assert_eq!(copy(&mut p), saved);
+        confirm(&mut p);
+        p.ground_origin = MeasureOrigin::Declared;
+        assert!(p.import_ground().is_err(), "origin changed after exact selected-source confirmation");
+        assert_eq!(copy(&mut p), saved);
+        confirm(&mut p);
+        import(&mut p);
+        assert!(p.ground_pending.is_none() && p.report.is_none());
+        let new = p.ground.as_ref().unwrap();
+        assert_eq!(new.values()[0], 0.75);
+        assert_eq!(new.method().setup(), corrected);
+        assert_eq!(new.origin(), MeasureOrigin::Declared);
+        assert_eq!(new.receipt().sha256(), "a25eaa7296408c86f04c950f33364aeef9720201e676fdff8cafa22e5741f8c8");
+        assert_ne!(new, &admitted);
+        p.calculate();
+        let current = copy(&mut p);
+        assert!(current.contains("a25eaa7296408c86f04c950f33364aeef9720201e676fdff8cafa22e5741f8c8"));
+        assert!(!current.contains("dd2340c08cfefceda93c32efc50c0a75758ffbef3fbaccd06f25c65668e89a09"));
+        assert_ne!(p.report.as_ref().unwrap().film, previous);
+        eprintln!("NATIVE BACKING COMPLETE UNICODE SETUP PASTE IME AND ONE-USE DECLARATION EXECUTED");
     }
 
     #[test]

@@ -287,7 +287,7 @@ impl CompleteEditPolicy for NumericPolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SetupRefusal {
+pub(crate) enum SetupRefusal {
     Length,
     Control,
 }
@@ -431,6 +431,23 @@ pub(crate) fn numeric_field_with_limit_width(
 }
 fn setup_field(ui: &mut Ui, name: &str, value: &mut String, refused: &mut Option<SetupRefusal>) -> egui::Response {
     complete_field(ui, name, value, refused, "measurement setup id", SetupPolicy, None) // i18n: literal — stable widget identity.
+}
+
+/// The same Unicode-scalar and control-character rules for another
+/// independently staged setup receipt. No character-limit truncation.
+pub(crate) fn setup_field_with_width(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut String,
+    refused: &mut Option<SetupRefusal>,
+    owner: &str,
+    width: f32,
+) -> egui::Response {
+    complete_field(ui, name, value, refused, owner, SetupPolicy, Some(width))
+}
+
+pub(crate) fn setup_value_refusal(value: &str) -> Option<SetupRefusal> {
+    SetupPolicy.offered(value)
 }
 
 fn complete_field<P: CompleteEditPolicy>(

@@ -5,7 +5,9 @@ use std::sync::OnceLock;
 
 mod solid;
 mod study;
-pub(crate) use study::{NumericRefusal, numeric_field_with_limit_width};
+pub(crate) use study::{
+    NumericRefusal, SetupRefusal, numeric_field_with_limit_width, setup_field_with_width, setup_value_refusal,
+};
 
 use egui::{Align2, Color32, Id, Key, Modifiers, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use menrva_core::{
