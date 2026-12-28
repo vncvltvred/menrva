@@ -18,6 +18,7 @@ use std::fmt;
 pub mod backing_layers;
 pub mod coherent_film;
 pub mod conditioning;
+pub mod fluorescence;
 
 pub const N: usize = 81;
 pub const FIRST_NM: u16 = 380;
