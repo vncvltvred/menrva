@@ -65,11 +65,22 @@ conditioning affect the modeled profiles. Volatile loss is separate from
 chemical-network development. Time is advanced only by explicit fixed-step
 model controls; nothing advances on render, sleep, reopening or wall-clock
 elapsed time. The studio compares depth curves and numerical inventories, and
-can prepare a model sample's absolute fixed-fraction target. Canonical saved
-chemistry now also checks necessary oxygen-depth causality: reaction only
-partitions local oxygen/consumed equivalents, a boundary disturbance reaches
-at most one adjacent depth cell per tick, and cumulative suffix inventories
-are bounded by the actual face diffusion and top exchange parameters.
+can prepare a model sample's absolute fixed-fraction target. **Copy setting
+proposal** identifies that immutable sample's admitted film depth, starting
+oxygen activity and starting conditioning proxy at round-trip numeric
+precision. Editing a new-sample or climate draft, advancing the other film,
+or refusing a reset does not rewrite the admitted starting setup or its
+proposal. A successful reset or advance of the prepared film invalidates its
+proposal; explicitly prepare again to copy the new state. The starting
+values are not the evolving oxygen or conditioning, and a proposal is not a
+complete recorded climate schedule. Volatile loss can change workability
+without creating network or fixed material.
+
+Canonical saved chemistry now also checks necessary oxygen-depth causality:
+reaction only partitions local oxygen/consumed equivalents, a boundary
+disturbance reaches at most one adjacent depth cell per tick, and cumulative
+suffix inventories are bounded by the actual face diffusion and top exchange
+parameters.
 With initially zero dissolved oxygen, a stronger repeated-summation bound
 limits arrival at each depth. A balanced but physically unreachable deep
 oxygen snapshot is refused, not repaired or re-simulated. This does not

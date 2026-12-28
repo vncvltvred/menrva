@@ -54,10 +54,14 @@ impl Target {
 pub(crate) struct SettingProposal {
     pub sample: Sample,
     film: Film,
+    /// The admitted reset that created this film, not the editable setup
+    /// or next-advance climate. Initial conditioning cannot be recovered
+    /// from an evolved Film's current reversible conditioning proxy.
+    loaded_setup: Setup,
 }
 impl SettingProposal {
-    fn new(sample: Sample, film: Film) -> Self {
-        Self { sample, film }
+    fn new(sample: Sample, film: Film, loaded_setup: Setup) -> Self {
+        Self { sample, film, loaded_setup }
     }
     pub fn target_fixed_q16(self) -> u16 {
         (self.film.summary().average_network.clamp(0.0, 1.0) * f64::from(u16::MAX)).floor() as u16
@@ -114,7 +118,7 @@ impl SettingProposal {
         let s = self.film.summary();
         let example = self.mobile_to_fixed(u16::MAX, 0).unwrap_or_default();
         format!(
-            "{} {}\n{}: {} / {}\n{}: {:.3}\n{}: {} ({:.3} {})\n{}: {:.8}\n{}: {}/65535\n{}: {:.8}\n{}: {:.8}\n{}: {}\n{}",
+            "{} {}\n{}: {} / {}\n{}: {}\n{}: {}\n{}: {}\n{}: {} ({:.3} {})\n{}: {:.8}\n{}: {}/65535\n{}: {:.8}\n{}: {:.8}\n{}: {}\n{}\n{}",
             tr("Illustrative setting proposal from study"),
             self.sample.label(),
             tr("Formulation"),
@@ -122,6 +126,10 @@ impl SettingProposal {
             tr(formulation.medium.label()),
             tr("Virtual film depth"),
             self.depth(),
+            tr("Loaded starting oxygen activity"),
+            self.loaded_setup.oxygen,
+            tr("Loaded starting conditioning proxy"),
+            self.loaded_setup.conditioning,
             tr("Explicit model ticks"),
             self.model_ticks(),
             self.film.model_hours(),
@@ -136,6 +144,7 @@ impl SettingProposal {
             self.pickup_hint(),
             tr("Example fixed units from a fully mobile 65535-unit channel"),
             example,
+            tr("Starting values describe the admitted reset, not current chemistry or a complete climate history."),
             tr("No artwork or material layer changed. No physical curing history is asserted.")
         )
     }
@@ -446,7 +455,7 @@ impl Study {
                 self.proposal_rect = Some(prepare.rect);
             }
             if prepare.clicked() {
-                result.proposal = Some(SettingProposal::new(id, film));
+                result.proposal = self.loaded_setup.map(|setup| SettingProposal::new(id, film, setup));
             }
         });
         result
@@ -463,6 +472,8 @@ pub(crate) struct CuringPanel {
     #[cfg(test)]
     target_rects: [Option<Rect>; 3],
     #[cfg(test)]
+    copy_rect: Option<Rect>,
+    #[cfg(test)]
     clear_rect: Option<Rect>,
 }
 #[cfg(test)]
@@ -472,6 +483,7 @@ pub(crate) enum FixtureAction {
     Day,
     Prepare(Sample),
     Reset(Sample),
+    Copy,
     Clear,
 }
 impl Default for CuringPanel {
@@ -485,6 +497,8 @@ impl Default for CuringPanel {
             day_rect: None,
             #[cfg(test)]
             target_rects: [None; 3],
+            #[cfg(test)]
+            copy_rect: None,
             #[cfg(test)]
             clear_rect: None,
         }
@@ -508,6 +522,7 @@ impl CuringPanel {
             FixtureAction::Prepare(Sample::B) => self.samples[1].proposal_rect,
             FixtureAction::Reset(Sample::A) => self.samples[0].reset_rect,
             FixtureAction::Reset(Sample::B) => self.samples[1].reset_rect,
+            FixtureAction::Copy => self.copy_rect,
             FixtureAction::Clear => self.clear_rect,
         }
     }
@@ -561,6 +576,7 @@ impl CuringPanel {
     pub(crate) fn show(&mut self, ui: &mut Ui) {
         #[cfg(test)]
         {
+            self.copy_rect = None;
             self.clear_rect = None;
         }
         ui.heading(tr("Oil Curing Studio"));
@@ -635,7 +651,12 @@ impl CuringPanel {
         ui.label(tr("Optional artistic setting proposal (not an application)"));
         if let Some(proposal) = self.prepared {
             ui.monospace(proposal.receipt());
-            if ui.button(tr("Copy setting proposal")).clicked() {
+            let copy = ui.button(tr("Copy setting proposal"));
+            #[cfg(test)]
+            {
+                self.copy_rect = Some(copy.rect);
+            }
+            if copy.clicked() {
                 ui.ctx().copy_text(proposal.receipt());
             }
             let clear = ui.button(tr("Clear prepared proposal"));
@@ -1170,6 +1191,169 @@ mod tests {
     }
 
     #[test]
+    fn native_curing_prepared_copy_uses_loaded_starting_values_not_draft_or_evolved_conditioning() {
+        let mut panel = CuringPanel::default();
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1800., 2600.));
+        let mut time = 0.;
+        let mut frame = |p: &mut CuringPanel, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui)
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let pointer = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let click = |p: &mut CuringPanel,
+                     action: FixtureAction,
+                     frame: &mut dyn FnMut(&mut CuringPanel, Vec<Event>) -> egui::FullOutput| {
+            frame(p, vec![]);
+            let at = p.fixture_action_rect(action).expect("actual curing widget").center();
+            assert!(screen.contains(at));
+            frame(p, pointer(at, true));
+            frame(p, pointer(at, false))
+        };
+        let copy = |p: &mut CuringPanel, frame: &mut dyn FnMut(&mut CuringPanel, Vec<Event>) -> egui::FullOutput| {
+            let out = click(p, FixtureAction::Copy, frame);
+            let copied: Vec<_> = out
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(copied.len(), 1, "actual Copy emits one text receipt");
+            assert_eq!(copied[0], p.prepared_proposal().unwrap().receipt());
+            copied.into_iter().next().unwrap()
+        };
+        let verify_start = |receipt: &str, expected: Setup| {
+            for (label, value) in [
+                (tr("Virtual film depth"), expected.depth),
+                (tr("Loaded starting oxygen activity"), expected.oxygen),
+                (tr("Loaded starting conditioning proxy"), expected.conditioning),
+            ] {
+                let prefix = format!("{label}: ");
+                let actual = receipt.lines().find_map(|line| line.strip_prefix(prefix.as_str())).unwrap();
+                assert_eq!(actual.parse::<f64>().unwrap().to_bits(), value.to_bits(), "{label} round-trip");
+            }
+        };
+
+        // Set deliberately precise authored setup values before using the actual
+        // Reset/Prepare/Copy widgets. The bounded numeric UI is not a text parser.
+        let first_setup = Setup {
+            formulation: Formulation { oil: OilFamily::LinseedLike, medium: Medium::VolatileBearing },
+            depth: 1.25,
+            oxygen: 0.,
+            conditioning: 0.1234567891,
+        };
+        let next_setup = Setup { oxygen: 0.3125001, conditioning: 0.6250001, ..first_setup };
+        panel.samples[0].setup = first_setup;
+        click(&mut panel, FixtureAction::Reset(Sample::A), &mut frame);
+        assert_eq!(panel.samples[0].loaded_setup, Some(first_setup));
+        let first_film = panel.samples[0].film.unwrap();
+        assert_eq!(first_film.encode(), first_setup.film().unwrap().encode());
+        assert_eq!(first_film.inventory().initial_volatile, 0.375);
+        assert_eq!(first_film.inventory().initial_oxygen, 0.);
+        click(&mut panel, FixtureAction::Prepare(Sample::A), &mut frame);
+        let first = panel.prepared_proposal().unwrap();
+        assert_eq!(first.target_fixed_q16(), 0);
+        let first_text = copy(&mut panel, &mut frame);
+        verify_start(&first_text, first_setup);
+
+        // Draft-only changes, including another explicit Prepare click, must
+        // still identify the actual film. Refusing Reset cannot replace it.
+        panel.samples[0].setup = next_setup;
+        panel.samples[0].climate.oxygen = 0.;
+        panel.samples[0].climate.rh = 0.875;
+        click(&mut panel, FixtureAction::Prepare(Sample::A), &mut frame);
+        assert_eq!(panel.prepared_proposal(), Some(first));
+        assert_eq!(copy(&mut panel, &mut frame), first_text);
+        panel.samples[0].setup.oxygen = f64::NAN;
+        let reset = panel.samples[0].reset();
+        assert!(!reset);
+        panel.accept_card_action(Sample::A, CardAction { reset, ..Default::default() });
+        panel.samples[0].setup = next_setup;
+        assert_eq!(panel.samples[0].loaded_setup, Some(first_setup));
+        assert_eq!(panel.samples[0].film.unwrap().encode(), first_film.encode());
+        assert!(panel.samples[0].error.is_some());
+        assert_eq!(panel.prepared_proposal(), Some(first));
+        assert_eq!(copy(&mut panel, &mut frame), first_text);
+
+        // A different sample may advance without invalidating this source.
+        click(&mut panel, FixtureAction::Target(Some(Sample::B)), &mut frame);
+        click(&mut panel, FixtureAction::Day, &mut frame);
+        assert_eq!(panel.prepared_proposal(), Some(first));
+        assert_eq!(copy(&mut panel, &mut frame), first_text);
+
+        // Actual volatile-bearing film loses tracer with no oxygen or network.
+        // The separate conditioning proxy changes under the explicit climate.
+        click(&mut panel, FixtureAction::Target(Some(Sample::A)), &mut frame);
+        click(&mut panel, FixtureAction::Day, &mut frame);
+        frame(&mut panel, vec![]);
+        assert!(panel.prepared_proposal().is_none());
+        assert!(panel.fixture_action_rect(FixtureAction::Copy).is_none());
+        let evolved = panel.samples[0].film.unwrap();
+        let summary = evolved.summary();
+        assert_eq!(summary.ticks, 192);
+        assert_eq!(summary.average_network, 0.);
+        assert_eq!(summary.inventory.initial_volatile, 0.375);
+        assert!(summary.inventory.volatile_emitted > 0.);
+        assert!(summary.inventory.volatile_remaining < 0.375);
+        // Independent high-precision eight-cell tridiagonal matrix oracle:
+        // face weight 0.0256, exposed escape weight 0.048, 192 powers.
+        assert!((summary.inventory.volatile_remaining - 0.2607261778848630).abs() < 2e-13);
+        assert!((summary.inventory.volatile_emitted - 0.1142738221151370).abs() < 2e-13);
+        assert!((summary.surface.workability - 0.8447062570897384).abs() < 2e-13);
+        assert_eq!(summary.inventory.oxygen_consumed, 0.);
+        assert!(summary.surface.workability < first.surface_workability());
+        // Independent closed-form reversible conditioning: h + (c0-h)*(1-0.05/8)^192.
+        let expected_conditioning = 0.875 + (first_setup.conditioning - 0.875) * 0.99375_f64.powi(192);
+        assert!((summary.conditioning - expected_conditioning).abs() < 2e-14);
+        assert_ne!(summary.conditioning, first_setup.conditioning);
+        assert_ne!(summary.conditioning, next_setup.conditioning);
+        click(&mut panel, FixtureAction::Prepare(Sample::A), &mut frame);
+        let evolved_proposal = panel.prepared_proposal().unwrap();
+        assert_eq!(evolved_proposal.film.encode(), evolved.encode());
+        assert_eq!(evolved_proposal.target_fixed_q16(), 0, "volatile loss is not chemical network");
+        let evolved_text = copy(&mut panel, &mut frame);
+        verify_start(&evolved_text, first_setup);
+        assert_ne!(evolved_text, first_text);
+
+        // A successful Reset finally admits the different start. The two
+        // tick-zero films have identical old proposal outputs/target, despite
+        // different virtual starting state. Their copied starting fields differ.
+        click(&mut panel, FixtureAction::Reset(Sample::A), &mut frame);
+        frame(&mut panel, vec![]);
+        assert_eq!(panel.samples[0].loaded_setup, Some(next_setup));
+        assert_eq!(panel.samples[0].film.unwrap().encode(), next_setup.film().unwrap().encode());
+        assert!(panel.prepared_proposal().is_none());
+        assert!(panel.fixture_action_rect(FixtureAction::Copy).is_none());
+        click(&mut panel, FixtureAction::Prepare(Sample::A), &mut frame);
+        let second = panel.prepared_proposal().unwrap();
+        assert_eq!(second.model_ticks(), first.model_ticks());
+        assert_eq!(second.formulation(), first.formulation());
+        assert_eq!(second.depth(), first.depth());
+        assert_eq!(second.target_fixed_q16(), first.target_fixed_q16());
+        assert_eq!(second.surface_workability(), first.surface_workability());
+        assert_eq!(second.pickup_hint(), first.pickup_hint());
+        assert_eq!(second.material_target_label(), first.material_target_label());
+        assert_ne!(second.film.encode(), first.film.encode());
+        let second_text = copy(&mut panel, &mut frame);
+        verify_start(&second_text, next_setup);
+        assert_ne!(second_text, first_text);
+    }
+
+    #[test]
     fn native_independent_boundary_widget_starts_linked_and_edits_only_future_environment() {
         let ctx = Context::default();
         let mut draft = BoundaryExchangeDraft { exposure: 0.375, ..BoundaryExchangeDraft::default() };
@@ -1251,7 +1435,7 @@ mod tests {
         p.advance(8);
         let a = p.samples[0].film.unwrap();
         let b = p.samples[1].film.unwrap();
-        let prepared = SettingProposal::new(Sample::A, a);
+        let prepared = SettingProposal::new(Sample::A, a, p.samples[0].loaded_setup.unwrap());
         p.prepared = Some(prepared);
         p.samples[1].climate.temperature_c = f64::NAN;
         p.advance(8);
@@ -1272,13 +1456,15 @@ mod tests {
         p.target = Target::A;
         p.advance(8);
         assert!(p.prepared_proposal().is_none(), "successful advance of A invalidates its proposal");
-        let mut film =
-            Film::new(Formulation { oil: OilFamily::LinseedLike, medium: Medium::VolatileBearing }, 0.5, 0.0, 0.5)
-                .unwrap();
+        let setup = Setup {
+            formulation: Formulation { oil: OilFamily::LinseedLike, medium: Medium::VolatileBearing },
+            ..Setup::fresh(0.5)
+        };
+        let mut film = setup.film().unwrap();
         film.advance(Environment::new(20.0, 0.5, 0.0, 1.0).unwrap(), 24 * 8).unwrap();
         assert!(film.summary().surface.workability < 1.0);
         assert!(film.inventory().volatile_emitted > 0.0);
-        let proposal = SettingProposal::new(Sample::B, film);
+        let proposal = SettingProposal::new(Sample::B, film, setup);
         assert_eq!(proposal.target_fixed_q16(), 0, "volatile setting alone is not network");
     }
 }
