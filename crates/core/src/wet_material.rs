@@ -23,6 +23,8 @@ mod activation_tests;
 mod alpha_lock_noop_tests;
 mod bound;
 #[cfg(test)]
+mod carrier_only_tests;
+#[cfg(test)]
 mod crowding_tests;
 #[cfg(test)]
 mod edge_footprint_tests;
