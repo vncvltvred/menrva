@@ -65,7 +65,10 @@ Changing the child source selections/order/thickness expires the local
 report. No GPU read, current canvas access, material mutation, palette
 preparation, CIE input change, brush preview or undo action is involved.
 The separate [Wet Strata Study](wet-strata-study.md) starts from an actual
-captured retained spectral material cell and remains unchanged.
+captured retained spectral material cell and remains unchanged. The separate
+[Coherent transparent-film color study](coherent-transparent-film-study.md)
+uses ideal smooth dielectric interfaces with optical phase instead of
+diffuse K/S and does not alter this layered material comparison.
 
 Primary research: [Kubelka (1948), finite diffuse two-flux
 theory](https://doi.org/10.1364/JOSA.38.000448);

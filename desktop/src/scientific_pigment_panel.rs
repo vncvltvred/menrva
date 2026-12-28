@@ -19,6 +19,7 @@ use menrva_core::{
 use std::sync::Arc;
 
 mod backing_layers;
+mod coherent_film;
 mod conditioning;
 
 const SLOTS: usize = 4;
@@ -117,6 +118,7 @@ pub(crate) struct PigmentPanel {
     weights: [f64; SLOTS],
     thickness: f64,
     finite_backing_panel: backing_layers::LayerPanel,
+    coherent_film: coherent_film::CoherentFilmPanel,
     #[cfg(test)]
     finite_backing_rect: Option<Rect>,
     light_bytes: Option<Arc<[u8]>>,
@@ -168,6 +170,7 @@ impl Default for PigmentPanel {
             weights: [1., 1., 0., 0.],
             thickness: 0.6,
             finite_backing_panel: Default::default(),
+            coherent_film: Default::default(),
             #[cfg(test)]
             finite_backing_rect: None,
             ground_mode: GroundMode::Ideal,
@@ -772,6 +775,7 @@ impl PigmentPanel {
             self.palette_changed();
             self.changed();
         }
+        self.coherent_film.show(ui, self.light.as_ref(), self.observer.as_ref());
         self.palette_ui(ui);
         ui.separator();
         let calculate = ui.add_enabled(self.ready(), egui::Button::new(tr("Calculate spectral mixture")));
@@ -1054,6 +1058,98 @@ mod tests {
             before,
             "failed import retained prior actual source"
         );
+    }
+
+    #[test]
+    fn native_coherent_film_opt_in_angle_controls_and_no_paint_or_standard_guess() {
+        use mix::coherent_film::{self as coherent, Axis, Input};
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut p = PigmentPanel::default();
+        p.calculate();
+        let original = p.report.as_ref().unwrap().film.reflectance;
+        let (weights, thickness) = (p.weights, p.thickness);
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        assert_eq!(p.coherent_film.evidence().3, [0, 0]);
+        assert_eq!(p.coherent_film.evidence().1, None);
+        let at = p.coherent_film.button_rect(0).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let (input, result, preview, builds) = p.coherent_film.evidence();
+        assert_eq!(input, Input::default());
+        assert_eq!(result.unwrap().as_ref().unwrap(), &coherent::compare(input).unwrap());
+        assert_eq!(preview, None);
+        assert_eq!(builds, [1, 0]);
+        let at = p.coherent_film.button_rect(1).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let (input, result, _, builds) = p.coherent_film.evidence();
+        assert_eq!(input.film.thickness_nm, 0.);
+        let zero = result.unwrap().as_ref().unwrap().a.axis(Axis::S).reflected();
+        assert!(zero.iter().all(|v| *v == zero[0]));
+        assert_eq!(builds, [2, 0]);
+        let at = p.coherent_film.button_rect(3).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let (input, result, _, builds) = p.coherent_film.evidence();
+        assert_eq!(input.incidence[0], input.incidence[1]);
+        let r = result.unwrap().as_ref().unwrap();
+        assert_eq!(r.a, r.b);
+        assert_eq!(builds, [3, 0]);
+        let at = p.coherent_film.button_rect(2).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert_eq!(p.coherent_film.evidence().0, Input::default());
+        assert_eq!(p.coherent_film.evidence().3, [4, 0]);
+        let at = p.coherent_film.button_rect(5).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert_eq!(p.coherent_film.evidence().3, [4, 0]);
+        let at = p.coherent_film.button_rect(7).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert_eq!(p.coherent_film.evidence().3, [4, 0]);
+        let at = p.coherent_film.button_rect(0).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert_eq!(p.coherent_film.evidence().1, None);
+        assert_eq!(p.coherent_film.evidence().2, None);
+        assert_eq!(p.coherent_film.evidence().3, [4, 0]);
+        assert_eq!(p.report.as_ref().unwrap().film.reflectance, original);
+        assert_eq!((p.weights, p.thickness), (weights, thickness));
+        assert!(p.prepared_palette().is_none());
+    }
+
+    #[test]
+    #[ignore = "needs original local CIE D65 and 1931 2° files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+    fn native_coherent_film_real_cie_reference_clear_and_axis_cache() {
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut p = PigmentPanel::default();
+        let light = std::env::var_os("PROCRAFT_PIGMENT_D65_CSV").unwrap();
+        let observer = std::env::var_os("PROCRAFT_PIGMENT_CMF_CSV").unwrap();
+        p.import_light("CIE D65 original", &read_file(std::path::Path::new(&light)).unwrap()).unwrap();
+        p.import_observer("CIE 1931 original", &read_file(std::path::Path::new(&observer)).unwrap()).unwrap();
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        let at = p.coherent_film.button_rect(0).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let result = p.coherent_film.evidence().2.unwrap().unwrap();
+        assert_eq!((result[0].reflected.rgb, result[1].reflected.rgb), (0x427f8f, 0x377393));
+        assert_eq!(p.coherent_film.evidence().3, [1, 1]);
+        let at = p.coherent_film.button_rect(4).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert_eq!(p.coherent_film.evidence().3, [1, 2]);
+        assert_eq!(p.coherent_film.evidence().2.unwrap().unwrap()[1].reflected.rgb, 0x5193b5);
+        let at = p.coherent_film.button_rect(7).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert_eq!(p.coherent_film.evidence().3, [1, 2]);
+        let selected = p.coherent_film.evidence().2;
+        assert!(p.import_light("Misleading D65", &fake_light()).is_err());
+        assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        assert_eq!(p.coherent_film.evidence().2, selected);
+        let at = p.clear_cie_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert!(p.coherent_film.evidence().2.is_none());
+        assert!(p.coherent_film.evidence().1.unwrap().is_ok());
+        assert_eq!(p.coherent_film.evidence().3, [1, 2]);
+        assert!(p.prepared_palette().is_none());
     }
 
     #[test]
