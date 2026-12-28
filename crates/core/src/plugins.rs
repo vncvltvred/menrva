@@ -5346,6 +5346,205 @@ mod tests {
     }
 
     #[test]
+    fn actual_filter_receiver_refusal_preserves_blue_layer_filter_and_pending_pen() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use crate::{PenSample, PointerKind};
+        use menrva_engine::document::LayerId;
+
+        const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
+        let dir = store("filter-receiver-refusal");
+        let plugins = app_at(&dir);
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        let gpu = gpu().expect("native filter merge custody requires GPU"); // i18n: literal
+        for grouped in [false, true] {
+            let s = new_canvas(&gpu, 32, 32);
+            s.use_plugins(Arc::clone(&plugins));
+            crate::tests::no_streamline(&s);
+            let base = s.shared.lock().doc.current();
+            s.set_color(1., 0., 0.);
+            assert!(s.fill_layer(base.0));
+            let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+            assert_ne!(filter.0, 0);
+            assert_eq!(crate::tests::pixel(&s, 16, 16), [0, 255, 255, 255]);
+            let blue = LayerId(s.add_layer());
+            s.set_color(0., 0., 1.);
+            assert!(s.fill_layer(blue.0));
+            let group = grouped.then(|| LayerId(s.combine_down(blue.0).unwrap()));
+            assert!(s.select_layer(blue.0));
+            if !grouped {
+                assert!(s.pick_layer(filter.0));
+            }
+            assert_eq!(crate::tests::pixel(&s, 16, 16), [0, 0, 255, 255]);
+            let snap = || {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                (
+                    st.doc.clone(),
+                    c.history_at(),
+                    st.revision,
+                    c.read_layer(g, base).unwrap(),
+                    c.read_layer(g, blue).unwrap(),
+                    c.read_composite(g).unwrap(),
+                )
+            };
+            let reject = || {
+                assert!(!s.merge_down(blue.0));
+                if let Some(group) = group {
+                    assert!(!s.merge_down(group.0));
+                } else {
+                    assert!(!s.merge_picked());
+                }
+                assert!(!s.merge_between(blue.0, filter.0));
+                assert!(!s.merge_between(filter.0, blue.0));
+            };
+            // Establish an actual redo branch with the same selected rows.
+            let pen =
+                |x, time| PenSample { x, y: 16., pressure: 0.8, tilt: 0.3, orientation: 0.1, roll: 0., time_ms: time };
+            s.set_brush_size(0.24);
+            s.set_color(1., 1., 0.);
+            s.stroke_begin(PointerKind::Stylus, vec![pen(9., 100.)]);
+            s.stroke_add(vec![pen(15., 110.)]);
+            s.stroke_end(vec![pen(23., 120.)]);
+            assert!(s.undo().is_some());
+            let before = snap();
+            assert_eq!(before.1.1, 1);
+            assert!(before.0.layer(filter).unwrap().filter.is_some());
+            assert!(before.4.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+            reject();
+            assert_eq!(snap(), before);
+
+            // A refused request cannot finish or consume a later genuine
+            // ordinary pen on the actual blue owner.
+            s.stroke_begin(PointerKind::Stylus, vec![pen(9., 500.)]);
+            s.stroke_add(vec![pen(15., 510.)]);
+            let (history, revision) = {
+                let st = s.shared.lock();
+                assert!(st.stroke.is_some());
+                (st.canvas.as_ref().unwrap().history_at(), st.revision)
+            };
+            reject();
+            {
+                let st = s.shared.lock();
+                assert!(st.stroke.is_some());
+                assert_eq!(st.doc, before.0);
+                assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+                assert_eq!(st.revision, revision);
+            }
+            s.stroke_end(vec![pen(23., 520.)]);
+            let after = snap();
+            assert_eq!(after.1.0, before.1.0 + 1);
+            assert_eq!(after.1.1, 0);
+            assert_ne!(after.4, before.4);
+            assert_eq!(after.0.layer(filter).unwrap().filter, before.0.layer(filter).unwrap().filter);
+            assert_eq!(after.3, before.3);
+
+            // The same refused plans may also be requested while a
+            // different finite material owner is holding actual input.
+            assert!(s.select_layer(group.unwrap_or(blue).0));
+            let wet = LayerId(s.add_layer());
+            if !grouped {
+                assert!(s.pick_layer(filter.0) && s.pick_layer(blue.0));
+            }
+            let recipe = crate::wet_material::WetSettings {
+                continuous_contact: true,
+                stroke_load: 100_000,
+                binder_share: 512,
+                deposit: 340,
+                pickup: 0,
+                mobility: 0,
+                drag: 0,
+                leveling: 0,
+                ..crate::wet_material::WetSettings::default()
+            };
+            assert!(s.set_wet_material_settings(Some(recipe)));
+            let draw_wet = |time| {
+                s.stroke_begin(PointerKind::Stylus, vec![pen(9., time)]);
+                s.stroke_add(vec![pen(15., time + 10.)]);
+                s.stroke_end(vec![pen(23., time + 20.)]);
+            };
+            draw_wet(1000.);
+            let stock = || {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                let store = c.store(wet).unwrap().clone();
+                let raw = store.planes.iter().map(|id| c.read_layer(g, *id).unwrap()).collect::<Vec<_>>();
+                (store, raw, c.read_layer(g, wet).unwrap())
+            };
+            draw_wet(1500.);
+            let reference = stock();
+            let receipt = s.wet_material_receipt();
+            assert!(receipt.is_some_and(|r| r.deposited > 0));
+            assert!(s.undo().is_some());
+            assert!(s.set_wet_material_settings(Some(recipe)));
+            let before = snap();
+            let seed = stock();
+            assert_eq!(before.1.1, 1);
+            s.stroke_begin(PointerKind::Stylus, vec![pen(9., 1500.)]);
+            s.stroke_add(vec![pen(15., 1510.)]);
+            let pending = || {
+                let st = s.shared.lock();
+                assert!(st.wet_pending.is_some());
+                (st.doc.current(), st.wet_settings, st.wet_notice.clone())
+            };
+            let admitted = pending();
+            assert_eq!(admitted.0, wet);
+            reject();
+            assert_eq!(snap(), before);
+            assert_eq!(stock(), seed);
+            assert_eq!(pending(), admitted);
+            assert_eq!(s.wet_material_receipt(), receipt);
+            s.stroke_end(vec![pen(23., 1520.)]);
+            let after = snap();
+            assert_eq!(after.1.0, before.1.0 + 1);
+            assert_eq!(after.1.1, 0);
+            assert_eq!(after.4, before.4);
+            assert_eq!(after.0.layer(filter).unwrap().filter, before.0.layer(filter).unwrap().filter);
+            assert_eq!(stock(), reference);
+            assert_eq!(s.wet_material_receipt(), receipt);
+            assert_eq!(gpu.errors(), 0);
+        }
+
+        // Genuine upper filter is still rendered into an ordinary lower
+        // receiver by both admitted routes, as the native direct merge test.
+        for grouped in [false, true] {
+            let s = new_canvas(&gpu, 32, 32);
+            s.use_plugins(Arc::clone(&plugins));
+            let base = s.shared.lock().doc.current();
+            s.set_color(1., 0., 0.);
+            assert!(s.fill_layer(base.0));
+            let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+            assert_ne!(filter.0, 0);
+            let group = grouped.then(|| LayerId(s.combine_down(filter.0).unwrap()));
+            if !grouped {
+                assert!(s.pick_layer(base.0));
+            }
+            let own = || {
+                let mut st = s.shared.lock();
+                let px = st.layer_pixels(base).unwrap();
+                px[4 * (16 * 32 + 16)..4 * (16 * 32 + 16) + 4].to_vec()
+            };
+            assert_eq!(own(), [255, 0, 0, 255]);
+            assert_eq!(crate::tests::pixel(&s, 16, 16), [0, 255, 255, 255]);
+            let before = s.shared.lock().doc.clone();
+            let history = s.shared.lock().canvas.as_ref().unwrap().history_at().0;
+            assert!(if let Some(group) = group { s.merge_down(group.0) } else { s.merge_picked() });
+            assert!(s.shared.lock().doc.layer(filter).is_none());
+            assert_eq!(own(), [0, 255, 255, 255]);
+            assert_eq!(crate::tests::pixel(&s, 16, 16), [0, 255, 255, 255]);
+            assert_eq!(s.shared.lock().canvas.as_ref().unwrap().history_at().0, history + 1);
+            assert!(s.undo().is_some());
+            assert_eq!(s.shared.lock().doc, before);
+            assert_eq!(own(), [255, 0, 0, 255]);
+            assert_eq!(crate::tests::pixel(&s, 16, 16), [0, 255, 255, 255]);
+            assert_eq!(gpu.errors(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bundled_filter_layers_show_what_is_below_changed_and_keep_their_values_with_the_layer() {
         const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
         let dir = store("bundled-filter-layers");

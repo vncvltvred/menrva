@@ -1810,6 +1810,12 @@ impl Document {
         };
         let at = items.iter().position(|id| painted(*id) > 0)?;
         let lower = *items.get(at)?;
+        // A filter is a live operation on the layers beneath it, not a
+        // raster receiving other paint. A chosen group still legitimately
+        // becomes a new ordinary raster via flatten before the merge.
+        if self.layer(lower).is_some_and(|l| l.kind == LayerKind::Paint) && !self.merge_raster_receiver(lower) {
+            return None;
+        }
         let uppers: Vec<LayerId> = items
             .get(at + 1..)?
             .iter()
@@ -1825,6 +1831,9 @@ impl Document {
     /// Removes `uppers` (each with everything in it) once they were drawn into `lower`, which
     /// becomes current; the picks are cleared.
     pub fn finish_merge_chosen(&mut self, lower: LayerId, uppers: &[LayerId]) -> bool {
+        if !self.merge_raster_receiver(lower) {
+            return false;
+        }
         let Some(private) = self.raster_merge_privacy(std::iter::once(lower).chain(uppers.iter().copied())) else {
             return false;
         };
@@ -2301,18 +2310,26 @@ impl Document {
         true
     }
 
+    /// A filter is evaluated against layers below it, never as the raster
+    /// destination of a merge. Text and plugin layers can be rasterized.
+    fn merge_raster_receiver(&self, id: LayerId) -> bool {
+        self.layer(id).is_some_and(|l| l.kind == LayerKind::Paint && l.filter.is_none())
+    }
+
     /// What `id` merges into: for a paint layer, the paint layer just below it in its group; for a
     /// group, what its top layer merges into (see [`Document::group_merge_pair`]). A layer's mask
     /// and the one below's are each applied to its layer first.
     pub fn merge_target(&self, id: LayerId) -> Option<LayerId> {
         // a filter layer takes nothing merged into it; merged down itself, its filter goes into the
         // layer below
-        let paint = |id: LayerId| self.layer(id).is_some_and(|l| l.kind == LayerKind::Paint && l.filter.is_none());
         match self.layer(id)?.kind {
-            LayerKind::Paint => self.below(id).filter(|b| paint(*b) && self.raster_merge_privacy([id, *b]).is_some()),
-            LayerKind::Group => {
-                self.group_merge_pair(id).filter(|(top, into)| paint(*top) && paint(*into)).map(|(_, into)| into)
-            }
+            LayerKind::Paint => self
+                .below(id)
+                .filter(|b| self.merge_raster_receiver(*b) && self.raster_merge_privacy([id, *b]).is_some()),
+            LayerKind::Group => self
+                .group_merge_pair(id)
+                .filter(|(top, into)| self.merge_raster_receiver(*top) && self.merge_raster_receiver(*into))
+                .map(|(_, into)| into),
             LayerKind::Mask => None,
         }
     }
@@ -2337,7 +2354,7 @@ impl Document {
         let start = self.unit(top)?.start;
         let under = self.layers.get(start.checked_sub(1)?)?;
         let under = if under.kind == LayerKind::Mask { self.layer(under.parent?)? } else { under };
-        (under.kind == LayerKind::Paint && self.raster_merge_privacy([top, under.id]).is_some())
+        (self.merge_raster_receiver(under.id) && self.raster_merge_privacy([top, under.id]).is_some())
             .then_some((top, under.id))
     }
 
@@ -2370,6 +2387,9 @@ impl Document {
 
     /// Removes paint layer `upper` merged into `lower`, then makes `current` current.
     fn finish_merge_into(&mut self, upper: LayerId, lower: LayerId, current: LayerId) -> bool {
+        if !self.merge_raster_receiver(lower) {
+            return false;
+        }
         let Some(private) = self.raster_merge_privacy([upper, lower]) else { return false };
         let Some(unit) = self.unit(upper) else { return false };
         // its mask goes with it; the one below's was applied to that layer
@@ -3048,6 +3068,69 @@ mod tests {
         assert!(d.finish_merge_down(copy));
         assert!(d.layer(t).unwrap().text.is_none());
         assert!(!d.rasterize(t));
+    }
+
+    #[test]
+    fn filter_receiver_rejected_in_group_and_chosen_merge_but_filter_upper_keeps_ordinary_receiver() {
+        let mut doc = Document::new(16, 16);
+        let base = doc.current();
+        let filter =
+            doc.add_filter_layer(LayerFilter::new("org.example.invert", [("value".to_owned(), 0.7)]), "Invert");
+        let upper = doc.add_layer();
+        assert_eq!(doc.merge_target(upper), None);
+        assert!(doc.choose_between(upper, filter));
+        let before = doc.clone();
+        assert_eq!(doc.merge_chosen_plan(), None);
+        assert!(!doc.finish_merge_chosen(filter, &[upper]));
+        assert_eq!(doc, before);
+        doc.clear_picks();
+        let group = doc.combine_down(upper).unwrap();
+        let before = doc.clone();
+        assert_eq!(doc.group_merge_pair(group), None);
+        assert_eq!(doc.admitted_merge_down_pair(group), None);
+        assert!(!doc.finish_merge_down(group));
+        assert_eq!(doc, before);
+        assert!(doc.layer(base).is_some());
+        assert!(doc.layer(upper).is_some());
+        assert_eq!(doc.layer(filter).unwrap().filter.as_ref().unwrap().value("value"), Some(0.7));
+
+        // A group is flattened into a new raster; a filter may be an
+        // upper operating on a real paint receiver, as in normal Merge Down.
+        for grouped in [false, true] {
+            let mut doc = Document::new(16, 16);
+            let base = doc.current();
+            let filter =
+                doc.add_filter_layer(LayerFilter::new("org.example.invert", [("value".to_owned(), 0.7)]), "Invert");
+            if grouped {
+                let group = doc.combine_down(filter).unwrap();
+                assert_eq!(doc.group_merge_pair(group), Some((filter, base)));
+                assert!(doc.finish_merge_down(group));
+                assert_eq!(doc.current(), group);
+            } else {
+                assert!(doc.choose_between(base, filter));
+                assert_eq!(doc.merge_chosen_plan(), Some((base, vec![filter])));
+                assert!(doc.finish_merge_chosen(base, &[filter]));
+                assert_eq!(doc.current(), base);
+            }
+            assert!(doc.layer(filter).is_none());
+            assert!(doc.merge_raster_receiver(base));
+        }
+        // An actual group at the base can be flattened as before.
+        let mut doc = Document::new(16, 16);
+        let base = doc.current();
+        let filter =
+            doc.add_filter_layer(LayerFilter::new("org.example.invert", [("value".to_owned(), 0.7)]), "Invert");
+        let group = doc.combine_down(filter).unwrap();
+        let upper = {
+            assert!(doc.set_current(group));
+            doc.add_layer()
+        };
+        assert!(doc.choose_between(group, upper));
+        assert_eq!(doc.merge_chosen_plan(), Some((group, vec![upper])));
+        let flat = doc.flatten(group).unwrap();
+        assert!(doc.merge_raster_receiver(flat));
+        assert!(doc.finish_merge_chosen(flat, &[upper]));
+        assert!(doc.layer(base).is_none() && doc.layer(filter).is_none() && doc.layer(upper).is_none());
     }
 
     #[test]
