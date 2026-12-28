@@ -836,6 +836,60 @@ struct Projector {
 }
 
 impl MeshView {
+    fn mesh_pipeline(
+        gpu: &Gpu,
+        view_layout: &wgpu::BindGroupLayout,
+        part_layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+        samples: u32,
+        source: &str,
+    ) -> wgpu::RenderPipeline {
+        let device = &gpu.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("mesh"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("mesh"),
+            bind_group_layouts: &[Some(view_layout), Some(part_layout)],
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("mesh"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<VertexGpu>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                })],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: multisample(samples),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &crate::lighting::radiance_constants(gpu),
+                    ..Default::default()
+                },
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
     /// Triangle arrays are contiguous u32 indices with no inter-element
     /// padding. Borrow their native-endian bytes for the synchronous upload
     /// rather than allocating another flattened array of the same indices.
@@ -1024,49 +1078,8 @@ impl MeshView {
                 }
             })
             .collect();
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mesh"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/mesh.wgsl").into()),
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mesh"),
-            bind_group_layouts: &[Some(&view_layout), Some(&part_layout)],
-            immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mesh"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<VertexGpu>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
-                })],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: multisample(samples),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &crate::lighting::radiance_constants(gpu),
-                    ..Default::default()
-                },
-                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline =
+            Self::mesh_pipeline(gpu, &view_layout, &part_layout, format, samples, include_str!("shaders/mesh.wgsl"));
         // the environment behind the model: drawn first, over everything, under the model
         let backdrop = MeshView::backdrop_pipeline(gpu, &view_layout, format, samples);
         // One immutable whole-mesh bounds snapshot serves the camera, studio
@@ -4514,6 +4527,180 @@ mod tests {
         assert_eq!((old_rebuilds, retained_backdrops), (12, 12));
         assert_eq!(gpu.errors(), 0);
         eprintln!("NATIVE CAPTURE BACKDROP EXECUTED: 24 full images, 12 former rebuilds, 12 exact retained handles");
+    }
+
+    /// Reconstruct just the former unconditional optional sample expressions
+    /// from the exact shader. All other source and real pipeline state are shared.
+    #[test]
+    fn actual_mesh_optional_surface_samples_preserve_former_shader_pixels() {
+        use wgpu::naga;
+        let revised = include_str!("shaders/mesh.wgsl");
+        let replace = |source: &str, now: &str, former: &str| {
+            assert_eq!(source.matches(now).count(), 1, "the exact optional-map test anchor changed");
+            source.replacen(now, former, 1)
+        };
+        let former = replace(
+            revised,
+            "    // The map flags are uniforms of this part's draw. Keep implicit derivatives,\n    // including the original sampler and coordinates, for every present map.\n    var reach = 1.0;\n    if (part.material.w > 0.5) {\n        reach = textureSample(occlusion_map, albedo_smp, i.inside).r;\n    }",
+            "    let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;\n    let occlusion = textureSample(occlusion_map, albedo_smp, i.inside).r;",
+        );
+        let former = replace(
+            &former,
+            "    if (part.material.z > 0.5) {\n        let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;\n        n = bent(n, bump, dp1, dp2, duv1, duv2);\n    }",
+            "    if (part.material.z > 0.5) {\n        n = bent(n, bump, dp1, dp2, duv1, duv2);\n    }",
+        );
+        let former = replace(
+            &former,
+            "    // the environment's light kept out of creases\n    return finish(lo + ambient * reach);",
+            "    // the environment's light kept out of creases\n    let reach = select(1.0, occlusion, part.material.w > 0.5);\n    return finish(lo + ambient * reach);",
+        );
+        assert_ne!(former, revised);
+        // The pinned Naga validates derivative uniformity on the complete real
+        // shader even on a test host without a usable GPU. No diagnostic override.
+        for (name, source) in [("former", former.as_str()), ("revised", revised)] {
+            let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        }
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE OPTIONAL MAP GPU (actual WGSL parsed/validated)");
+        };
+        // Four adjacent, independently bound parts. Repeating/mirrored UVs,
+        // patterned data and slanted/minified views test genuine implicit
+        // filtering rather than a constant texture's trivial result.
+        use std::fmt::Write as _;
+        let mut obj = String::from("vt 0 0\nvt 2.75 0\nvt 2.75 1.5\nvt 0 1.5\nvn 0 0 1\n");
+        for part in 0..4u32 {
+            let x = -2.0 + 2.0 * (part % 2) as f32;
+            let y = -2.0 + 2.0 * (part / 2) as f32;
+            let i = part * 4 + 1;
+            writeln!(obj, "v {x} {y} 0\nv {} {y} 0\nv {} {} 0\nv {x} {} 0", x + 2.0, x + 2.0, y + 2.0, y + 2.0)
+                .unwrap();
+            let uv = if part % 2 == 0 { [1, 2, 3, 4] } else { [2, 1, 4, 3] };
+            writeln!(
+                obj,
+                "usemtl p{part}\nf {i}/{}/1 {}/{}/1 {}/{}/1 {}/{}/1",
+                uv[0],
+                i + 1,
+                uv[1],
+                i + 2,
+                uv[2],
+                i + 3,
+                uv[3]
+            )
+            .unwrap();
+        }
+        let mesh = menrva_engine::mesh::read_obj(&obj, None).unwrap();
+        assert_eq!(mesh.parts.len(), 4);
+        const MAP: u32 = 32;
+        let normal: Vec<_> = (0..MAP * MAP)
+            .flat_map(|i| {
+                let x = i % MAP;
+                let y = i / MAP;
+                let [r, g, b] = [[218u8, 128, 218], [38, 128, 218], [128, 128, 255], [127, 128, 127]]
+                    [((x / 3 + y / 5) % 4) as usize];
+                [r, g, b, ((x + y) * 3 % 256) as u8]
+            })
+            .collect();
+        let ao: Vec<_> = (0..MAP * MAP)
+            .flat_map(|i| {
+                let x = i % MAP;
+                let y = i / MAP;
+                [[0u8, 64, 192, 255][((x / 2 + y / 3) % 4) as usize], 79, 211, ((x + y) * 5 % 256) as u8]
+            })
+            .collect();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut samples = vec![1, live_samples(&gpu, format)];
+        samples.dedup();
+        let clear = [0.13, 0.19, 0.27, 0.0];
+        for samples in samples {
+            let mut view = MeshView::with_samples(&gpu, &mesh, MAP, format, samples);
+            let current_pipeline = view.pipeline.clone();
+            let former_pipeline =
+                MeshView::mesh_pipeline(&gpu, &view.view_layout, &view.part_layout, format, samples, &former);
+            for part in 0..4 {
+                view.set_base(&gpu, part, [0.2 + part as f32 * 0.13, 0.7 - part as f32 * 0.1, 0.4]);
+                view.set_material(&gpu, part, 0.23 + part as f32 * 0.22, part as f32 * 0.21);
+            }
+            view.lights = vec![Light { place: [2.0, 3.0, 3.0], color: [1.0, 0.85, 0.7], intensity: 0.6 }];
+            view.show_environment(&gpu, false);
+            let compare_picture = |view: &mut MeshView, orbit: Orbit, w: u32, h: u32| {
+                view.pipeline = former_pipeline.clone();
+                let old = view.picture_from(&gpu, orbit, w, h, clear, false).unwrap();
+                view.pipeline = current_pipeline.clone();
+                let new = view.picture_from(&gpu, orbit, w, h, clear, false).unwrap();
+                assert_eq!(old, new, "same real view, full RGBA samples={samples} size={w}x{h}");
+                assert!(new.chunks_exact(4).any(|p| p[3] > 0), "real visible model");
+                new
+            };
+            let control_orbit = view.upright_orbit(0.0, 0.0, 6.0);
+            // Actual absent and present controls, not only equal pictures of
+            // a blank view; both optional maps alter genuine shaded pixels.
+            let absent = compare_picture(&mut view, control_orbit, 97, 81);
+            for part in 0..4 {
+                view.set_surface_map(&gpu, part, SurfaceMap::Normal, Some((MAP, &normal)));
+            }
+            let normal_only = compare_picture(&mut view, control_orbit, 97, 81);
+            assert_ne!(normal_only, absent, "normal data really reaches lighting");
+            for part in 0..4 {
+                view.set_surface_map(&gpu, part, SurfaceMap::Normal, None);
+                view.set_surface_map(&gpu, part, SurfaceMap::Occlusion, Some((MAP, &ao)));
+            }
+            let ao_only = compare_picture(&mut view, control_orbit, 97, 81);
+            assert_ne!(ao_only, absent, "occlusion data really reaches ambient");
+            // Every draw-uniform flag combination is present in each picture,
+            // rotates through every material, and is sampled at multiple sizes.
+            for shift in 0..4 {
+                for part in 0..4 {
+                    let mask = (part + shift) % 4;
+                    view.set_surface_map(
+                        &gpu,
+                        part,
+                        SurfaceMap::Normal,
+                        (mask & 1 != 0).then_some((MAP, normal.as_slice())),
+                    );
+                    view.set_surface_map(
+                        &gpu,
+                        part,
+                        SurfaceMap::Occlusion,
+                        (mask & 2 != 0).then_some((MAP, ao.as_slice())),
+                    );
+                }
+                for (yaw, pitch, dist, w, h) in
+                    [(0.0, 0.0, 6.0, 101, 87), (0.58, 0.35, 7.0, 113, 79), (-0.41, 0.22, 13.0, 67, 61)]
+                {
+                    let orbit = view.upright_orbit(yaw, pitch, dist);
+                    compare_picture(&mut view, orbit, w, h);
+                }
+            }
+            // Same model pipeline is also used in the actual Lighting Studio.
+            let studio = view.studio_orbit();
+            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("paired optional surface sample Studio"),
+                size: wgpu::Extent3d { width: 113, height: 97, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let target_view = target.create_view(&Default::default());
+            let draw_studio = |view: &mut MeshView| {
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("actual optional sample Studio control"),
+                });
+                view.render_studio(&gpu, &mut encoder, &target_view, 113, 97, [0.13, 0.19, 0.27, 1.0], studio);
+                gpu.queue.submit([encoder.finish()]);
+                read_texture(&gpu, &target, 113, 97).unwrap()
+            };
+            view.pipeline = former_pipeline.clone();
+            let old = draw_studio(&mut view);
+            view.pipeline = current_pipeline.clone();
+            assert_eq!(draw_studio(&mut view), old);
+            assert_eq!(gpu.errors(), 0);
+        }
     }
 
     #[test]

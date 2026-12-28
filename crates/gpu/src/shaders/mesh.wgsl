@@ -202,8 +202,12 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     let dp2 = -dpdy(i.eye);
     let duv1 = dpdx(file_uv);
     let duv2 = -dpdy(file_uv);
-    let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;
-    let occlusion = textureSample(occlusion_map, albedo_smp, i.inside).r;
+    // The map flags are uniforms of this part's draw. Keep implicit derivatives,
+    // including the original sampler and coordinates, for every present map.
+    var reach = 1.0;
+    if (part.material.w > 0.5) {
+        reach = textureSample(occlusion_map, albedo_smp, i.inside).r;
+    }
     let painted = textureSample(albedo, albedo_smp, i.inside);
     let color = painted.rgb + part.base.rgb * (1.0 - painted.a);
     let albedo_lin = pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.2));
@@ -218,6 +222,7 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     // outline) mirrored across the view plane: facing the eye, its slant kept
     var n = normalize(i.normal);
     if (part.material.z > 0.5) {
+        let bump = textureSample(normal_map, albedo_smp, i.inside).rgb;
         n = bent(n, bump, dp1, dp2, duv1, duv2);
     }
     let away = dot(n, v);
@@ -253,7 +258,6 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     let fr = f0 + (max(vec3<f32>(1.0 - r), f0) - f0) * pow(1.0 - nv, 5.0);
     let ambient = (1.0 - fr) * (1.0 - metallic) * albedo_lin * irradiance(turned(n)) + reflected * (fr * split.x + split.y);
     // the environment's light kept out of creases
-    let reach = select(1.0, occlusion, part.material.w > 0.5);
     return finish(lo + ambient * reach);
 }
 
