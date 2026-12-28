@@ -5723,11 +5723,15 @@ mod tests {
         fn frame_input(&mut self, modifiers: Modifiers, mut editor: Option<&mut String>) {
             self.time += 1.0 / 60.0;
             self.input.tick(&self.session);
+            let mut events = std::mem::take(&mut self.events);
+            // egui 0.37 receives physical modifiers as an event, matching egui-winit.
+            if self.ctx.input(|i| i.modifiers) != modifiers {
+                events.insert(0, Event::ModifiersChanged(modifiers));
+            }
             let raw = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
-                events: std::mem::take(&mut self.events),
-                modifiers,
+                events,
                 ..RawInput::default()
             };
             let Window { ctx, ui, input, session, .. } = &mut *self;
