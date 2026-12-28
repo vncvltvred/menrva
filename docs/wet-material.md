@@ -172,8 +172,15 @@ descriptor has norm at most one. Multiplying the actual signed settled
 tangent by a symmetric virtual matrix with eigenvalues between 0.5 and 1.5
 then renormalizing preserves one original cardinal budget, not the matrix's
 potential magnitude gain. The integer cardinal weights sum to 1024 for
-nonzero motion; both kernels still divide the original responsive local
-drag offer between admissible faces. Blocked/full directed offers are not
+nonzero motion. With nonzero prepared anisotropy, the smaller transformed
+magnitude is quantized to the nearest integer, with exact half ties to even;
+the other axis receives the complementary weight. Swapping or quarter-turning
+the same represented transformed magnitudes therefore swaps or rotates their
+integer weights without horizontal preference. This does not imply complete
+rotational invariance of the cell lattice, raster footprint, or stock
+apportionment. The disabled and isotropic legacy tangent quantization is
+unchanged. Both kernels still divide the original responsive local drag
+offer between admissible faces. Blocked/full directed offers are not
 renormalized onto other faces: their unused credit stays with the donor.
 Other explicitly active mechanisms may still use their independent accepted
 face requests within the original shared cap.

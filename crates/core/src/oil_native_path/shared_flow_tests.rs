@@ -270,6 +270,93 @@ fn actual_final_bristles_guide_one_shared_native_face_budget_without_blocked_cre
 }
 
 #[test]
+fn guided_half_tie_reaches_both_native_transport_owners_with_rotated_exact_stock() {
+    // Exact synthetic contact authority isolates rounding from trig and
+    // raster sampling. Production settled-dab ordinary and cohort paths
+    // both consume this actual Tip and move the same encoded material.
+    struct Shape(f64);
+    impl planes::AnalyticContact for Shape {
+        fn raster(&self, _: [f64; 2], _: f64, rect: Rect) -> Result<Vec<f32>, planes::Error> {
+            Ok(vec![1.; rect.pixels()])
+        }
+        fn drag_anisotropy(&self) -> Option<[f64; 2]> {
+            Some([self.0, 0.])
+        }
+    }
+    let extent = Extent::new(7, 3).unwrap();
+    let (book, id) = initial(extent, [2048, 0, 0, 0, 2048], Formulation::default());
+    assert_eq!(book.cohort(id).unwrap().workability_q16(), u16::MAX);
+    let saved = book.encode();
+    let brush = BrushLoad::empty(65535).unwrap();
+    let r = rates(ONE, 0, ONE, 0);
+    for (q, start, motion, wanted) in [
+        (1. / 512., [3.5, 0.5], Motion { x: 512, y: 512 }, [0, 2048, 2048, 0]),
+        (-1. / 512., [5.5, 0.5], Motion { x: -512, y: 512 }, [0, 0, 2048, 2048]),
+        (3. / 512., [3.5, 0.5], Motion { x: 514, y: 510 }, [0, 2056, 2040, 0]),
+        (-3. / 512., [5.5, 0.5], Motion { x: -510, y: 514 }, [0, 0, 2056, 2040]),
+    ] {
+        // 4096 fully workable mobile units, 1024 full contact, and a
+        // cardinal budget of 1024. Therefore each direction gets exactly
+        // four times its signed magnitude. No external stock or time added.
+        let shape = Shape(q);
+        let tip = Tip::continuous_with_drag_guidance(&shape, ONE).unwrap();
+        assert_eq!(tip.drag_motion([4.5 - start[0], 1.5 - start[1]]), Ok(motion));
+        let d = [start, [4.5, 1.5]].map(|center| ContactDab {
+            dab: Dab { center, radius: 0.5, roundness: 1., angle: 0., alpha: 1., opacity: 1., flip: [false; 2] },
+            tip,
+        });
+        let extent_bounds = bounds(extent, &d).unwrap().unwrap();
+        let raw = book.projection(extent_bounds.captured).unwrap();
+        let actual =
+            stroke(extent, extent_bounds, raw.clone(), &d, brush, r, &mut Renderer::default()).unwrap().unwrap();
+        let chronological = cohort_path::cohort_stroke(
+            extent,
+            extent_bounds,
+            &raw,
+            &book,
+            book.owner(),
+            None,
+            65535,
+            &d,
+            r,
+            &mut Renderer::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(actual.raw, chronological.raw);
+        assert_eq!(actual.report.moved, 4096);
+        assert_eq!(actual.report.flux_edges, 2);
+        assert_eq!((actual.report.picked, actual.report.deposited, actual.report.fixed), (0, 0, 0));
+        assert_eq!(actual.load_after, brush);
+        let flow = chronological.flow.as_ref().unwrap();
+        assert_eq!(flow.moved, 4096);
+        assert_eq!(flow.edges, 2);
+        assert_eq!(flow.signed, [4 * i64::from(motion.x), 4 * i64::from(motion.y)]);
+        let (x0, y0, w, h) = actual.raw.rect().xywh();
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let n = match (x, y) {
+                    (4, 0) => wanted[0],
+                    (5, 1) => wanted[1],
+                    (4, 2) => wanted[2],
+                    (3, 1) => wanted[3],
+                    _ => 0,
+                };
+                let cell = at(&actual.raw, x, y);
+                assert_eq!(cell.mobile().units(), [n / 2, 0, 0, 0, n / 2]);
+                assert_eq!(cell.fixed(), Stock::EMPTY);
+            }
+        }
+        assert_eq!(actual.raw.film().unwrap().totals(&brush), raw.film().unwrap().totals(&brush));
+        assert_eq!(chronological.prepared.after().cohort(id), book.cohort(id));
+        assert_eq!(chronological.prepared.after().cohort_custody(id), book.cohort_custody(id));
+        assert_eq!(chronological.prepared.after().custody(), book.custody());
+        assert_eq!(chronological.prepared.after().clock(), 0);
+        assert_eq!(book.encode(), saved);
+    }
+}
+
+#[test]
 fn shared_response_cap_leaves_fixed_height_and_headroom_custody() {
     let mut field = Film::empty(3, 3).unwrap();
     let mobile = Stock::new([400, 0, 0, 0, 400]).unwrap();

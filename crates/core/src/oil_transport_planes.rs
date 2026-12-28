@@ -698,17 +698,19 @@ impl<'a> Tip<'a> {
         let [q, r] = self.drag_guidance;
         let u = (1. + q) * x + r * y;
         let v = r * x + (1. - q) * y;
-        let sum = u.abs() + v.abs();
-        if sum == 0. {
+        if u == 0. && v == 0. {
             return Ok(Motion::default());
         }
-        // Same original quantization and exactly one signed Q10 L1 budget
-        // regardless of the actual distance, deformation or room at faces.
-        signed_parts(
-            [u.signum() as f32, v.signum() as f32],
-            u.abs() * f64::from(ONE) / sum,
-            v.abs() * f64::from(ONE) / sum,
-        )
+        // Quantize the smaller magnitude once, assigning the complementary
+        // share to the other axis. The even Q10 budget permits nearest-even
+        // half ties without preferring horizontal motion; swapping the
+        // exact transformed magnitudes swaps the result, even at a tie.
+        // The disabled/isotropic path above deliberately keeps legacy rounding.
+        let (a, b) = (u.abs(), v.abs());
+        let minor = guided_minor_share(a.min(b), a.max(b));
+        let major = ONE as i16 - minor;
+        let (x, y) = if a <= b { (minor, major) } else { (major, minor) };
+        Ok(Motion { x: if u < 0. { -x } else { x }, y: if v < 0. { -y } else { y } })
     }
     pub(crate) fn normal_load(self) -> Option<f64> {
         self.continuous.and_then(|f| f.normal_load())
@@ -913,6 +915,25 @@ pub fn directional_motion(delta: [f32; 2], strength: u16) -> Result<Motion, Erro
     }
     signed_parts(delta, a * f64::from(strength) / (a + b), b * f64::from(strength) / (a + b))
 }
+/// Round the minor Q10 share of two represented, nonnegative transformed
+/// magnitudes, nearest with even half ties. For finite f32 input directions
+/// and the bounded tensor, the products below are finite. The initial
+/// floating quotient only locates the neighboring integers; it cannot skip
+/// a half step. Comparing the midpoint cross products avoids mistaking a
+/// rounded quotient of k+1/2 for an exact tie. If product rounds coincide,
+/// their correctly rounded fused residuals distinguish the actual products.
+/// A tie is not widened by an arbitrary epsilon.
+fn guided_minor_share(minor: f64, major: f64) -> i16 {
+    let lower = (minor * f64::from(ONE) / (minor + major)).floor() as i16;
+    let midpoint = f64::from(2 * lower + 1);
+    let opposite = f64::from(2 * ONE) - midpoint;
+    let left = minor * opposite;
+    let right = major * midpoint;
+    let (left, right) =
+        if left == right { (minor.mul_add(opposite, -left), major.mul_add(midpoint, -right)) } else { (left, right) };
+    if left > right || (left == right && lower % 2 != 0) { lower + 1 } else { lower }
+}
+
 fn signed_parts(delta: [f32; 2], a: f64, b: f64) -> Result<Motion, Error> {
     let total = (a + b).round().clamp(0.0, f64::from(ONE)) as i16;
     let x = a.round().clamp(0.0, f64::from(total)) as i16;
@@ -1280,6 +1301,83 @@ mod tests {
         assert!(Tip::continuous_with_drag_guidance(&shape, ONE + 1).is_err());
         assert_eq!(guided.drag_motion([f32::INFINITY, 0.]), Err(Error::Contact));
         assert_eq!(Tip::new(1, &[255]).unwrap().drag_motion([1., 0.]), Ok(Motion { x: ONE as i16, y: 0 }));
+    }
+
+    #[test]
+    fn guided_half_ties_are_even_and_quarter_turns_do_not_prefer_an_axis() {
+        struct Shape([f64; 2]);
+        impl AnalyticContact for Shape {
+            fn raster(&self, _: [f64; 2], _: f64, rect: Rect) -> Result<Vec<f32>, Error> {
+                Ok(vec![1.; rect.pixels()])
+            }
+            fn drag_anisotropy(&self) -> Option<[f64; 2]> {
+                Some(self.0)
+            }
+        }
+        // All 512 exactly representable Q10 half ties attainable with a
+        // diagonal physical direction and a diagonal bounded tensor.
+        // q=(2j+1)/1024 after the full-strength factor; raw X share is
+        // 512+j+1/2. The even integer is selected independently below.
+        for j in -256i16..256 {
+            let q = f64::from(2 * j + 1) / 512.;
+            let shape = Shape([q, 0.]);
+            let rotated = Shape([-q, 0.]);
+            let a = Tip::continuous_with_drag_guidance(&shape, ONE).unwrap();
+            let b = Tip::continuous_with_drag_guidance(&rotated, ONE).unwrap();
+            let lower = 512 + j;
+            let x = lower + lower.rem_euclid(2);
+            let y = ONE as i16 - x;
+            assert_eq!(a.drag_motion([1., 1.]), Ok(Motion { x, y }));
+            assert_eq!(b.drag_motion([-1., 1.]), Ok(Motion { x: -y, y: x }));
+            assert_eq!(b.drag_motion([1., 1.]), Ok(Motion { x: y, y: x }));
+        }
+        // Every interior minor-side midpoint, both represented neighbors
+        // of either magnitude. Direct magnitudes prove division rounding
+        // cannot convert these strictly one-sided cases into false ties.
+        for lower in 0i16..ONE as i16 / 2 {
+            let a = f64::from(lower) + 0.5;
+            let b = f64::from(ONE) - a;
+            assert_eq!(guided_minor_share(a, b), lower + lower.rem_euclid(2));
+            assert_eq!(guided_minor_share(a.next_down(), b), lower);
+            assert_eq!(guided_minor_share(a.next_up(), b), lower + 1);
+            assert_eq!(guided_minor_share(a, b.next_down()), lower + 1);
+            assert_eq!(guided_minor_share(a, b.next_up()), lower);
+        }
+        // General off-diagonal cases preserve cardinal signs and exact
+        // quarter-turn/swap identities, not just a pair of special ties.
+        for [q, r] in [[0.3, 0.6], [-0.21, 0.49], [0., -1.], [1., 0.]] {
+            let original = Shape([q, r]);
+            let rotated = Shape([-q, -r]);
+            let swapped = Shape([-q, r]);
+            for strength in [1, 341, ONE] {
+                let a = Tip::continuous_with_drag_guidance(&original, strength).unwrap();
+                let b = Tip::continuous_with_drag_guidance(&rotated, strength).unwrap();
+                let c = Tip::continuous_with_drag_guidance(&swapped, strength).unwrap();
+                for x in -16..=16 {
+                    for y in -16..=16 {
+                        let [x, y] = [x as f32, y as f32];
+                        let m = a.drag_motion([x, y]).unwrap();
+                        assert_eq!(b.drag_motion([-y, x]), Ok(Motion { x: -m.y, y: m.x }));
+                        assert_eq!(c.drag_motion([y, x]), Ok(Motion { x: m.y, y: m.x }));
+                        assert_eq!(a.drag_motion([-x, -y]), Ok(Motion { x: -m.x, y: -m.y }));
+                        assert_eq!(m.x.unsigned_abs() + m.y.unsigned_abs(), if x == 0. && y == 0. { 0 } else { ONE });
+                    }
+                }
+            }
+        }
+        // Explicit compatibility at an old half tie, including the legacy
+        // exact displacement helper; neither is changed by this correction.
+        let old = Motion { x: 513, y: 511 };
+        assert_eq!(directional_motion([1025., 1023.], ONE), Ok(old));
+        assert_eq!(exact_motion([1025. / 2048., 1023. / 2048.]), Ok(old));
+        assert_eq!(
+            Tip::continuous_with_drag_guidance(&Shape([1., 0.]), 0).unwrap().drag_motion([1025., 1023.]),
+            Ok(old)
+        );
+        assert_eq!(
+            Tip::continuous_with_drag_guidance(&Shape([0., 0.]), ONE).unwrap().drag_motion([1025., 1023.]),
+            Ok(old)
+        );
     }
 
     #[test]
