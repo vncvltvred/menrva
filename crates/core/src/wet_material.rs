@@ -25,6 +25,8 @@ mod bound;
 #[cfg(test)]
 mod crowding_tests;
 #[cfg(test)]
+mod edge_footprint_tests;
+#[cfg(test)]
 mod plugin_wait_tests;
 #[cfg(test)]
 mod preset_capture_tests;
