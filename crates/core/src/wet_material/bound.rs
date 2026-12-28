@@ -13,6 +13,8 @@ use menrva_engine::{
 use menrva_gpu::{Canvas, Gpu, STORE_OIL_BOUND};
 use std::{collections::HashSet, sync::Arc};
 
+#[cfg(test)]
+mod climate_ownership_tests;
 mod optical_study;
 #[cfg(test)]
 mod refill_tests;
