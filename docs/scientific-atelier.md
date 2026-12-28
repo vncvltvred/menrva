@@ -113,6 +113,10 @@ The [Thixotropy study](thixotropy-study.md) isolates reversible shear-driven
 structure breakdown and rest recovery from irreversible curing. An explicit
 manual hold or separate matched up/down staircase produces bounded virtual
 viscosity and stress-history receipts. No brush or chemical state changes.
+The separate [Existing channel crack energy comparison](channel-crack-energy-study.md)
+compares normalized steady-state elastic driving energy and declared
+fracture resistance for an already long, isolated ideal channel. It
+contains no flaw nucleation, crack growth engine or artwork changes.
 The separate [Pigment cluster population worksheet](pigment-population-study.md)
 compares prescribed equal-size mergers and binary splits while conserving
 exact primary-particle stock. It does not infer real paint kinetics,

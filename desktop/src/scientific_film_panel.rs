@@ -5,6 +5,8 @@ use menrva_core::{
     paint_film_lab::{self as lab, Film, LabError, MediumState},
     tr,
 };
+mod channel_energy;
+use channel_energy::ChannelEnergyPanel;
 mod curvature;
 use curvature::CurvaturePanel;
 mod cyanotype_curve;
@@ -63,9 +65,10 @@ enum Page {
     LateralPaper,
     PaperStrain,
     Flocculation,
+    ChannelEnergy,
 }
 impl Page {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -86,6 +89,7 @@ impl Page {
         Self::LateralPaper,
         Self::PaperStrain,
         Self::Flocculation,
+        Self::ChannelEnergy,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -108,6 +112,7 @@ impl Page {
             Self::CyanotypeCurve => tr("Cyanotype tonal response"),
             Self::LateralPaper => tr("Watercolor paper transport"),
             Self::PaperStrain => tr("Paper dimensional strain"),
+            Self::ChannelEnergy => tr("Channel crack energy"),
             Self::Flocculation => tr("Pigment clusters"),
         }
     }
@@ -140,6 +145,7 @@ pub(crate) struct FilmPanel {
     cyanotype_curve: CyanotypeCurvePanel,
     lateral_paper: LateralPaperPanel,
     paper_strain: PaperStrainPanel,
+    channel_energy: ChannelEnergyPanel,
     flocculation: FlocculationPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
@@ -176,6 +182,7 @@ impl Default for FilmPanel {
             cyanotype_curve: CyanotypeCurvePanel::default(),
             lateral_paper: LateralPaperPanel::default(),
             paper_strain: PaperStrainPanel::default(),
+            channel_energy: ChannelEnergyPanel::default(),
             flocculation: FlocculationPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
@@ -247,6 +254,7 @@ impl FilmPanel {
             Page::CyanotypeCurve => self.cyanotype_curve.show(ui),
             Page::LateralPaper => self.lateral_paper.show(ui),
             Page::PaperStrain => self.paper_strain.show(ui),
+            Page::ChannelEnergy => self.channel_energy.show(ui),
             Page::Flocculation => self.flocculation.show(ui),
         }
     }
@@ -494,6 +502,7 @@ mod tests {
         let before = panel.film;
         let uptake_before = panel.uptake.evidence();
         let rheology_before = panel.thixotropy.evidence();
+        let channel_before = panel.channel_energy.evidence();
         let population_before = panel.flocculation.evidence().clone();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
@@ -518,6 +527,7 @@ mod tests {
             Page::SpecimenBending,
             Page::DirectionalGloss,
             Page::Flocculation,
+            Page::ChannelEnergy,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -533,6 +543,11 @@ mod tests {
             assert!(!output.shapes.is_empty());
             assert_eq!(panel.page, target);
             assert_eq!(panel.film, before, "navigation does not rewrite virtual sample");
+            assert_eq!(
+                panel.channel_energy.evidence(),
+                channel_before,
+                "navigation does not evaluate channel fracture energy"
+            );
             assert_eq!(panel.flocculation.evidence(), &population_before, "navigation does not advance cluster events");
             assert_eq!(
                 panel.uptake.evidence(),

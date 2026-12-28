@@ -4,6 +4,8 @@
 //! calibrated surface, canvas mutation, profile inference or file I/O.
 use std::fmt;
 
+/// Detached matched-elastic existing channel crack energy comparison.
+pub mod channel_energy;
 /// Detached closed-grid curvature-energy relaxation experiment.
 pub mod curvature;
 /// Detached local characteristic curve from declared relative exposure/density pairs.
