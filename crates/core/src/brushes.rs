@@ -280,6 +280,46 @@ fn preview_owner_point(point: PreviewOwnerPoint) {
     });
 }
 
+/// Exact positive RGBA8 allocation size. The public preview request has
+/// already been clamped before we reach this private native route.
+fn preview_rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    (width as usize).checked_mul(height as usize)?.checked_mul(4)
+}
+
+#[cfg(test)]
+type PreviewFitProbe = Box<dyn FnMut(&[u8], usize, u32, u32)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static PREVIEW_FIT_PROBE: std::cell::RefCell<Option<PreviewFitProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A drawn or decoded sample already owns the exact native canvas bytes.
+/// At its own size the established area filter covers exactly one source
+/// pixel with weight one on both axes. Return that allocation instead of
+/// building identity spans and summing/copying every premultiplied channel.
+/// At all other sizes use the existing high-quality fitter unchanged.
+fn fit_sample_pixels(rgba: Vec<u8>, width: u32, height: u32) -> Option<Vec<u8>> {
+    let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
+    if preview_rgba_bytes(cw, ch) != Some(rgba.len())
+        || !(16..=2048).contains(&width)
+        || !(16..=1024).contains(&height)
+        || preview_rgba_bytes(width, height).is_none()
+    {
+        return None;
+    }
+    #[cfg(test)]
+    PREVIEW_FIT_PROBE.with(|probe| {
+        if let Some(probe) = probe.borrow_mut().as_mut() {
+            probe(&rgba, rgba.capacity(), width, height);
+        }
+    });
+    Some(if (width, height) == (cw, ch) { rgba } else { preview::fit(&rgba, width, height) })
+}
+
 /// Held by the brush studio's ask for its sample stroke while it waits for its turn and draws it
 /// (see [`CanvasSession::studio_preview`]).
 static STUDIO_PREVIEW_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1313,7 +1353,7 @@ impl CanvasSession {
                 st.drawn_previews.find(key)?
             };
             let rgba = unpacked(cw, ch, &png)?;
-            let shown = ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) };
+            let shown = ThumbnailImage { width: w, height: h, rgba: fit_sample_pixels(rgba, w, h)? };
             preview_device_is_current(&self.shared.lock(), &gpu).then_some(shown)
         };
         if let Some(kept) = kept_stroke() {
@@ -1328,9 +1368,9 @@ impl CanvasSession {
         if let Some((dir, disk)) = &on_disk
             && let Some(read) = read_on_disk(dir, *disk)
         {
-            match unpacked(cw, ch, read.bytes()) {
+            match unpacked(cw, ch, read.bytes()).and_then(|rgba| fit_sample_pixels(rgba, w, h)) {
                 Some(rgba) => {
-                    let shown = ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) };
+                    let shown = ThumbnailImage { width: w, height: h, rgba };
                     #[cfg(test)]
                     preview_owner_point(PreviewOwnerPoint::DiskDecoded);
                     let mut st = self.shared.lock();
@@ -1455,6 +1495,11 @@ impl CanvasSession {
             return failed("part of it was left out");
         }
         let mut rgba = rgba?;
+        // Check the actual readback before packing, which could otherwise
+        // discard trailing incomplete channels in its white-stroke path.
+        if preview_rgba_bytes(cw, ch) != Some(rgba.len()) {
+            return failed("unexpected sample canvas pixel length"); // i18n: literal (internal renderer diagnostic)
+        }
         // kept, it shows as it will when taken again (a white stroke as its coverage): in memory,
         // and on disk for the next run; kept before the next is drawn, so an ask for it that waited
         // its turn finds it rather than drawing it again (the GPU can lay the same work a level
@@ -1466,7 +1511,7 @@ impl CanvasSession {
         } else {
             None
         };
-        let shown = ThumbnailImage { width: w, height: h, rgba: preview::fit(&rgba, w, h) };
+        let shown = ThumbnailImage { width: w, height: h, rgba: fit_sample_pixels(rgba, w, h)? };
         #[cfg(test)]
         preview_owner_point(PreviewOwnerPoint::Committing);
         {
@@ -1742,6 +1787,176 @@ mod tests {
     use crate::CanvasSession;
 
     #[test]
+    fn native_preview_exact_size_owned_canvas_matches_old_area_filter_without_copy() {
+        use menrva_engine::preview;
+        let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
+        let bytes = super::preview_rgba_bytes(cw, ch).unwrap();
+        assert_eq!(bytes, 1_373_760);
+        for white in [true, false] {
+            let mut source = Vec::with_capacity(bytes + 64);
+            for i in 0..bytes / 4 {
+                let a = (i % 256) as u8;
+                source.extend(if white { [a; 4] } else { [a / 3, a / 2, a.saturating_sub(7), a] });
+            }
+            assert_eq!(source.len(), bytes);
+            let old = preview::fit(&source, cw, ch);
+            assert_eq!(old, source);
+            let pointer = source.as_ptr();
+            let capacity = source.capacity();
+            let new = super::fit_sample_pixels(source, cw, ch).unwrap();
+            assert_eq!(new.as_ptr(), pointer, "same owned allocation");
+            assert_eq!(new.capacity(), capacity);
+            assert_eq!(new, old);
+            for (w, h) in [(680, 222), (265, 81), (1200, 300), (16, 16)] {
+                let old = preview::fit(&new, w, h);
+                let scaled = super::fit_sample_pixels(new.clone(), w, h).unwrap();
+                assert_eq!(scaled, old, "literal former filter at {w} by {h}");
+            }
+        }
+        for len in [0, bytes - 4, bytes - 1, bytes + 1, bytes + 4] {
+            assert!(super::fit_sample_pixels(vec![0; len], cw, ch).is_none());
+            assert!(super::fit_sample_pixels(vec![0; len], 265, 81).is_none());
+        }
+        for (w, h) in [(0, ch), (cw, 0), (15, ch), (cw, 1025), (2049, ch), (u32::MAX, u32::MAX)] {
+            assert!(super::fit_sample_pixels(vec![0; bytes], w, h).is_none());
+        }
+        println!("NATIVE PREVIEW OWNED IDENTITY AND EXACT RESIZE PARITY EXECUTED");
+    }
+
+    #[test]
+    fn native_studio_full_size_preview_moves_the_actual_drawn_and_cached_canvas_owner() {
+        use crate::drawn_previews::{disk_key, keep_on_disk, kept_on_disk, look_key, packed};
+        use menrva_engine::preview;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let (cw, ch) = (preview::CANVAS.0 as u32, preview::CANVAS.1 as u32);
+        let gpu = menrva_gpu::Gpu::headless().expect("actual native Studio preview GPU required");
+        let s = CanvasSession::new(64, 64);
+        s.use_gpu(gpu.clone());
+        s.show_in(200, 200);
+        let layer = s.layers()[0].id;
+        s.set_color(0.72, 0.31, 0.13);
+        assert!(s.fill_layer(layer));
+        let committed = s.copy_layer_contents(layer).expect("actual artwork pixels");
+        let set = s.brush_library().last().unwrap().id;
+        let brush_id = s.new_brush_by_id(set).unwrap();
+        assert!(s.select_brush_by_id(brush_id));
+        s.studio_begin();
+        let library = s.saved_brush_library();
+        s.set_studio_setting("preview_stamp".into(), 1.0);
+        s.set_studio_setting("preview_size".into(), 0.47);
+        s.set_studio_setting("max_size".into(), 0.30);
+        s.set_studio_setting("min_size".into(), 0.02);
+        assert!(s.shared.lock().brushes_dir.is_none());
+        #[derive(Debug)]
+        struct FitReceipt {
+            pointer: usize,
+            capacity: usize,
+            size: (u32, u32),
+            former: Vec<u8>,
+        }
+        let receipt = Rc::new(RefCell::new(Vec::<FitReceipt>::new()));
+        struct ClearFitProbe;
+        impl Drop for ClearFitProbe {
+            fn drop(&mut self) {
+                super::PREVIEW_FIT_PROBE.with(|p| *p.borrow_mut() = None);
+            }
+        }
+        let _clear_probe = ClearFitProbe;
+        super::PREVIEW_FIT_PROBE.with(|p| {
+            let receipt = Rc::clone(&receipt);
+            *p.borrow_mut() = Some(Box::new(move |source, capacity, w, h| {
+                assert_eq!(source.len(), (cw * ch * 4) as usize);
+                receipt.borrow_mut().push(FitReceipt {
+                    pointer: source.as_ptr() as usize,
+                    capacity,
+                    size: (w, h),
+                    // Actual readback/decode from this very request, fitted
+                    // through the old code, not a second GPU draw that
+                    // could differ because of scheduling/stamp rounding.
+                    former: preview::fit(source, w, h),
+                });
+            }));
+        });
+        let check = |actual: &crate::layers::ThumbnailImage, size: (u32, u32)| {
+            let mut receipts = receipt.borrow_mut();
+            assert_eq!(receipts.len(), 1);
+            let source = receipts.pop().unwrap();
+            assert_eq!((actual.width, actual.height), size);
+            assert_eq!(source.size, size);
+            assert_eq!(actual.rgba, source.former);
+            if size == (cw, ch) {
+                assert_eq!(actual.rgba.as_ptr() as usize, source.pointer);
+                assert_eq!(actual.rgba.capacity(), source.capacity);
+            } else {
+                assert_ne!(actual.rgba.as_ptr() as usize, source.pointer);
+            }
+        };
+        let misses = s.shared.lock().drawn_previews.missed;
+        let full = s.studio_preview(cw, ch).expect("real full Studio Preview card");
+        check(&full, (cw, ch));
+        assert!(full.rgba.chunks_exact(4).any(|p| p[3] != 0));
+        let scaled = s.studio_part_preview(false, 680, 222).expect("existing high-quality native part route");
+        check(&scaled, (680, 222));
+        {
+            let st = s.shared.lock();
+            assert_eq!(st.drawn_previews.missed, misses + 2);
+            assert_eq!(st.drawn_previews.held(), (0, 0), "ordinary Studio does not keep its drafts");
+        }
+        s.studio_end(false);
+        assert_eq!(s.saved_brush_library(), library);
+        assert_eq!(s.copy_layer_contents(layer).unwrap().rgba, committed.rgba);
+
+        // Actual packed native drawn sample, then the exact memory cache
+        // decoder, then the same renderer's valid persistent PNG. All
+        // three hand their exact full-size allocation to the same owner.
+        let brush = Brush { hardness: 0.47, ..Brush::round_pen() };
+        let drawn = s.drawn_preview(brush.clone(), cw, ch).expect("real retained preview");
+        check(&drawn, (cw, ch));
+        assert!(drawn.rgba.chunks_exact(4).any(|p| p[3] != 0));
+        let memory = s.drawn_preview(brush.clone(), cw, ch).expect("actual retained preview memory hit");
+        check(&memory, (cw, ch));
+        assert_eq!(drawn.rgba, memory.rgba);
+        {
+            let st = s.shared.lock();
+            assert_eq!(st.drawn_previews.held().0, 1);
+            assert_eq!(st.drawn_previews.found, 1);
+            assert_eq!(st.drawn_previews.missed, misses + 3);
+        }
+        let dir = std::env::temp_dir().join(format!("menrva-native-owned-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = disk_key(look_key(&brush), &gpu);
+        let (png, exact) = packed(cw, ch, drawn.rgba.clone());
+        let png = png.unwrap();
+        assert_eq!(exact, drawn.rgba);
+        keep_on_disk(&dir, key, &png);
+        {
+            let mut st = s.shared.lock();
+            st.brushes_dir = Some(dir.clone());
+            st.drawn_previews = Default::default();
+        }
+        let disk = s.drawn_preview(brush.clone(), cw, ch).expect("actual exact renderer disk hit");
+        check(&disk, (cw, ch));
+        assert_eq!(disk.rgba, drawn.rgba);
+        {
+            let st = s.shared.lock();
+            assert_eq!((st.drawn_previews.from_disk, st.drawn_previews.missed, st.drawn_previews.held().0), (1, 0, 1));
+        }
+        assert_eq!(kept_on_disk(&dir, key).unwrap().as_ref(), png.as_ref());
+        let memory = s.drawn_preview(brush, cw, ch).expect("disk then memory");
+        check(&memory, (cw, ch));
+        assert_eq!(memory.rgba, disk.rgba);
+        assert_eq!(s.shared.lock().drawn_previews.found, 1);
+        super::PREVIEW_FIT_PROBE.with(|p| *p.borrow_mut() = None);
+        assert_eq!(s.copy_layer_contents(layer).unwrap().rgba, committed.rgba);
+        assert_eq!(gpu.errors(), 0);
+        owner_cleanup(&s, &dir);
+        println!("NATIVE STUDIO FULL SIZE RGBA OWNERSHIP FROM DRAW MEMORY DISK EXECUTED");
+    }
+
+    #[test]
     fn native_studio_part_preview_cancelled_while_waiting_never_admits_the_sample() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::time::{Duration, Instant};
@@ -1985,6 +2200,59 @@ mod tests {
             assert_eq!((a.errors(), b.errors()), (0, 0));
             owner_cleanup(&s, &dir);
         }
+    }
+
+    #[test]
+    fn native_brush_preview_full_size_transfer_still_refuses_recovered_device_publication() {
+        use crate::drawn_previews::{disk_key, kept_on_disk, look_key, written};
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (s, a, b, dir) = preview_owner_session("full-size-owned-commit");
+        let brush = Brush { hardness: 0.64, ..Brush::round_pen() };
+        let old_key = disk_key(look_key(&brush), &a);
+        let new_key = disk_key(look_key(&brush), &b);
+        let (cw, ch) = (menrva_engine::preview::CANVAS.0 as u32, menrva_engine::preview::CANVAS.1 as u32);
+        let (reached, ready) = channel();
+        let (resume, go) = channel();
+        let job = {
+            let s = Arc::clone(&s);
+            let brush = brush.clone();
+            std::thread::spawn(move || {
+                // The real unresampled, packed full-size allocation has
+                // reached the existing commit gate, but owns no cache
+                // publication until the device is checked there.
+                super::PREVIEW_OWNER_PROBE.with(|probe| {
+                    *probe.borrow_mut() = Some(Box::new(move |at| {
+                        if at == super::PreviewOwnerPoint::Committing {
+                            reached.send(()).unwrap();
+                            go.recv_timeout(Duration::from_secs(60)).unwrap();
+                        }
+                    }));
+                });
+                let shown = s.drawn_preview(brush, cw, ch);
+                super::PREVIEW_OWNER_PROBE.with(|probe| *probe.borrow_mut() = None);
+                shown
+            })
+        };
+        ready.recv_timeout(Duration::from_secs(60)).expect("actual full-size commit gate");
+        assert_eq!(s.shared.lock().drawn_previews.held(), (0, 0));
+        s.shared.reopen_after_loss(b.clone()).unwrap();
+        resume.send(()).unwrap();
+        assert!(job.join().unwrap().is_none());
+        written();
+        assert!(kept_on_disk(&dir, old_key).is_none());
+        assert!(kept_on_disk(&dir, new_key).is_none());
+        assert_eq!(s.shared.lock().drawn_previews.held(), (0, 0));
+        let current = s.drawn_preview(brush.clone(), cw, ch).expect("replacement device's actual full preview");
+        let again = s.drawn_preview(brush, cw, ch).unwrap();
+        assert_eq!(current.rgba, again.rgba);
+        assert!(current.rgba.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        written();
+        let png = kept_on_disk(&dir, new_key).unwrap();
+        assert_eq!(crate::drawn_previews::unpacked(cw, ch, &png).unwrap(), current.rgba);
+        assert_eq!((a.errors(), b.errors()), (0, 0));
+        owner_cleanup(&s, &dir);
+        println!("NATIVE FULL SIZE OWNED PREVIEW DEVICE COMMIT REFUSAL EXECUTED");
     }
 
     #[test]
