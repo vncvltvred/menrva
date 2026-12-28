@@ -650,6 +650,14 @@ pub struct MeshView {
     uvs: Vec<[f32; 2]>,
     triangles: Vec<[u32; 3]>,
     projector: Option<Projector>,
+    #[cfg(test)]
+    former_eager_seen_depth: bool,
+    /// Fresh seen depth textures and uses of the existing screen depth.
+    #[cfg(test)]
+    seen_depth_work: (usize, usize),
+    /// Actual screen distance passes encoded by project_into.
+    #[cfg(test)]
+    distance_measurements: usize,
     /// Its vertices as a camera last saw them (clip space), for telling so.
     on_screen: Option<SeenVertices>,
     /// How the stroke being carried on was last carried, and the squares it has reached so far (a
@@ -1256,6 +1264,12 @@ impl MeshView {
             uvs: mesh.vertices.iter().map(|v| v.uv).collect(),
             triangles: mesh.triangles.clone(),
             projector: None,
+            #[cfg(test)]
+            former_eager_seen_depth: false,
+            #[cfg(test)]
+            seen_depth_work: (0, 0),
+            #[cfg(test)]
+            distance_measurements: 0,
             on_screen: None,
             carried: None,
             #[cfg(test)]
@@ -2510,17 +2524,7 @@ impl MeshView {
         let (painted, shown) = self.projection_ranges(part);
         // what hides it: every shown surface that isn't it, in the same order
         let hiding: Vec<std::ops::Range<u32>> = shown.into_iter().flat_map(|r| without(r, &painted)).collect();
-        let depth = gpu.texture(&wgpu::TextureDescriptor {
-            label: Some("seen depth"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = self.seen_depth(gpu, width, height, !gpu.is_lost() && gpu.errors() == 0);
         let projector = self.projector.get_or_insert_with(|| Projector::new(gpu));
         gpu.queue.write_buffer(
             &projector.uniform,
@@ -2564,6 +2568,47 @@ impl MeshView {
         for range in painted {
             pass.draw_indexed(range, 0, 0..1);
         }
+    }
+
+    /// Seen and screen-distance passes have identical single-sample depth
+    /// attachments. Both clear depth before any draw and discard it at
+    /// the end. The stored distance colour texture/receipt is independent;
+    /// leave it, the screen's extent and its owner entirely alone. If
+    /// no exact warm depth exists, create the same temporary view as before.
+    fn seen_depth(&mut self, gpu: &Gpu, width: u32, height: u32, device_healthy: bool) -> wgpu::TextureView {
+        #[cfg(test)]
+        let former = self.former_eager_seen_depth;
+        #[cfg(not(test))]
+        let former = false;
+        if !former
+            && device_healthy
+            && let Some((_, _, depth)) = self.projector.as_ref().and_then(|p| p.screen.as_ref())
+            && depth.texture().width() == width
+            && depth.texture().height() == height
+        {
+            #[cfg(test)]
+            {
+                self.seen_depth_work.1 += 1;
+            }
+            // Retain the handle for this encoded pass, not another
+            // GPU texture or any prior depth contents.
+            return depth.clone();
+        }
+        #[cfg(test)]
+        {
+            self.seen_depth_work.0 += 1;
+        }
+        let depth = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("seen depth"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        depth.create_view(&wgpu::TextureViewDescriptor::default())
     }
 
     /// Carries a stroke being drawn on the screen (as `carry` tells it) onto its part as the
@@ -2954,6 +2999,10 @@ impl MeshView {
         );
         // the nearest surface's distance for each screen pixel: the whole model's
         if !measured {
+            #[cfg(test)]
+            {
+                self.distance_measurements += 1;
+            }
             let bind = projector.bind(gpu, stroke, None);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("screen distance"),
@@ -7150,6 +7199,220 @@ mod tests {
         assert_eq!(paired(&mut view), revealed);
         assert_eq!(view.projection_range_work.snapshot_refills, 3);
         assert_eq!(view.projection_range_work.former_flatten_calls * 2, view.projection_range_work.calls);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_seen_reuses_only_exact_depth_without_overwriting_measured_distance_or_visibility() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE EXACT SEEN DEPTH");
+        };
+        const SIDE: u32 = 32;
+        const W: u32 = 96;
+        const H: u32 = 80;
+        let mut mesh = Mesh::default();
+        // Left and right back surfaces have disjoint UV islands; another
+        // material in front of the right surface actually occludes it.
+        for (index, (left, right, z, u, v, part)) in
+            [(-2.0, 0.0, 0.0, 0.08, 0.42, 0), (0.0, 2.0, 0.0, 0.58, 0.92, 0), (0.0, 2.0, 0.6, 0.1, 0.9, 1)]
+                .into_iter()
+                .enumerate()
+        {
+            let base = mesh.vertices.len() as u32;
+            for (position, uv) in [
+                ([left, -1.0, z], [u, 0.15]),
+                ([right, -1.0, z], [v, 0.15]),
+                ([right, 1.0, z], [v, 0.85]),
+                ([left, 1.0, z], [u, 0.85]),
+            ] {
+                mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+            }
+            mesh.submeshes.push(Submesh {
+                name: format!("actual seen surface {index}"),
+                part,
+                first: mesh.triangles.len(),
+                count: 2,
+            });
+            mesh.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+        }
+        mesh.parts.push(Part { material: "back".into(), first: 0, count: 4 });
+        mesh.parts.push(Part { material: "front".into(), first: 4, count: 2 });
+        let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+        view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+        let make = |label, format, usage, width, height| {
+            gpu.texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let source = make(
+            "exact seen layer source",
+            ALBEDO,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            SIDE,
+            SIDE,
+        );
+        let pattern: Vec<u8> = (0..SIDE)
+            .flat_map(|y| (0..SIDE).flat_map(move |x| [(17 + 5 * x) as u8, (32 + 4 * y) as u8, 117, 255]))
+            .collect();
+        gpu.write_texture(
+            source.as_image_copy(),
+            &pattern,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIDE * 4), rows_per_image: None },
+            wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+        );
+        let layer = source.create_view(&Default::default());
+        let depth_owner = |view: &MeshView| {
+            view.projector.as_ref().and_then(|p| p.screen.as_ref()).map(|(_, d, z)| (d.clone(), z.clone()))
+        };
+        let seen_receipt = |view: &MeshView| view.projector.as_ref().and_then(|p| p.seen.clone());
+        let draw = |view: &mut MeshView, former, width: u32, height: u32, parts: &[usize]| {
+            view.former_eager_seen_depth = former;
+            let (w, h) = (width.max(1), height.max(1));
+            let mut e =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("actual seen depth") });
+            let mut targets = Vec::new();
+            // Also exercise two sequential seen passes in one command
+            // buffer: the shared depth is cleared/discarded by each.
+            for &part in parts {
+                let target = make(
+                    "actual seen result",
+                    SEEN,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    w,
+                    h,
+                );
+                let output = target.create_view(&Default::default());
+                view.draw_seen(&gpu, &mut e, part, &layer, &output, width, height);
+                targets.push(target);
+            }
+            gpu.queue.submit([e.finish()]);
+            targets.into_iter().map(|t| read_texture(&gpu, &t, w, h).unwrap()).collect::<Vec<_>>()
+        };
+        let paired = |view: &mut MeshView, width, height, parts: &[usize], warm: bool| {
+            let owner = depth_owner(view);
+            let measured = seen_receipt(view);
+            let before = view.seen_depth_work;
+            let runs = view.distance_measurements;
+            let former = draw(view, true, width, height, parts);
+            let current = draw(view, false, width, height, parts);
+            assert_eq!(former, current, "full native seen RGBA on identical device");
+            let n = parts.len();
+            assert_eq!(
+                view.seen_depth_work,
+                (before.0 + n * (if warm { 1 } else { 2 }), before.1 + n * usize::from(warm))
+            );
+            assert_eq!(depth_owner(view), owner);
+            assert_eq!(seen_receipt(view), measured);
+            assert_eq!(view.distance_measurements, runs);
+            current
+        };
+        let project = |view: &mut MeshView, w, h, partial: bool| {
+            let source = make(
+                "actual projected coverage source",
+                wgpu::TextureFormat::R8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                w,
+                h,
+            );
+            let bytes: Vec<u8> =
+                (0..h).flat_map(|y| (0..w).map(move |x| (32 + ((x * 5 + y * 7) % 223)) as u8)).collect();
+            gpu.write_texture(
+                source.as_image_copy(),
+                &bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w), rows_per_image: None },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            let target = make(
+                "actual coverage result",
+                COVERAGE,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                SIDE,
+                SIDE,
+            );
+            let mut e = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("actual distance receipt") });
+            let rects = [IRect::from_size(SIDE, SIDE)];
+            assert!(view.project_into(
+                &gpu,
+                &mut e,
+                0,
+                &source.create_view(&Default::default()),
+                (w, h),
+                &target.create_view(&Default::default()),
+                Carried::Coverage,
+                partial.then_some(Only { parts: &rects, afresh: true }),
+            ));
+            gpu.queue.submit([e.finish()]);
+            read_texture(&gpu, &target, SIDE, SIDE).unwrap()
+        };
+        let opacity = |p: &[u8], x: u32| p[((H / 2 * W + x) * 4 + 3) as usize];
+        let cold = paired(&mut view, W, H, &[0], false);
+        assert_eq!(opacity(&cold[0], 38), 255);
+        assert_eq!(opacity(&cold[0], 58), 0);
+        assert!(depth_owner(&view).is_none());
+        let original = project(&mut view, W, H, false);
+        assert!(original.chunks_exact(4).any(|p| p[0] > 0));
+        assert_eq!(view.distance_measurements, 1);
+        let initial_owner = depth_owner(&view).unwrap();
+        assert_eq!(paired(&mut view, W, H, &[0], true), cold);
+        let both = paired(&mut view, W, H, &[0, 1], true);
+        assert_eq!(both[0], cold[0]);
+        assert_eq!(opacity(&both[1], 58), 255);
+        paired(&mut view, H, W, &[0], false); // same area, wrong ordered extent
+        assert_eq!(depth_owner(&view), Some(initial_owner.clone()));
+        let before = view.distance_measurements;
+        assert_eq!(project(&mut view, W, H, true), original, "actual stored distance remains valid after shared depth");
+        assert_eq!(view.distance_measurements, before, "warm partial projection did not rerender distance");
+
+        view.set_hidden(2, true);
+        let revealed = paired(&mut view, W, H, &[0], true);
+        assert_eq!(opacity(&revealed[0], 58), 255);
+        assert_ne!(revealed, cold);
+        let before = view.distance_measurements;
+        let changed = project(&mut view, W, H, true);
+        assert_eq!(view.distance_measurements, before + 1, "changed visibility still remeasures");
+        assert_ne!(changed, original, "actual disjoint back UV island is newly reachable");
+        assert_eq!(project(&mut view, W, H, false), changed);
+        view.set_painted(1, false);
+        let locked = paired(&mut view, W, H, &[0], true);
+        assert_eq!(opacity(&locked[0], 38), 255);
+        assert_eq!(opacity(&locked[0], 58), 0);
+        let before = view.distance_measurements;
+        let locked_coverage = project(&mut view, W, H, true);
+        assert_eq!(view.distance_measurements, before, "lock changes editable runs, not visible depth");
+        assert_ne!(locked_coverage, changed);
+        assert_eq!(project(&mut view, W, H, false), locked_coverage);
+        view.set_painted(1, true);
+
+        // Actual distance resize transfers the single screen depth owner.
+        // A mismatched seen request never evicts or replaces it.
+        project(&mut view, H, W, false);
+        let resized_owner = depth_owner(&view).unwrap();
+        assert_ne!(resized_owner, initial_owner);
+        paired(&mut view, H, W, &[0], true);
+        paired(&mut view, W, H, &[0], false);
+        assert_eq!(depth_owner(&view), Some(resized_owner.clone()));
+        // Controlled admission probe, not an actual lost device: the
+        // same size on an already unhealthy device still uses a fresh view.
+        view.former_eager_seen_depth = false;
+        let before = view.seen_depth_work;
+        let refused = view.seen_depth(&gpu, H, W, false);
+        assert_ne!(refused, resized_owner.1);
+        assert_eq!(view.seen_depth_work, (before.0 + 1, before.1));
+        let exact = view.seen_depth(&gpu, H, W, true);
+        assert_eq!(exact, resized_owner.1);
+        assert_eq!(view.seen_depth_work, (before.0 + 1, before.1 + 1));
+        project(&mut view, 1, 1, false);
+        paired(&mut view, 0, 0, &[0], true); // existing normalized extent
         assert_eq!(gpu.errors(), 0);
     }
 
