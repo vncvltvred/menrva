@@ -206,7 +206,7 @@ fn valid_generation(generation: &str) -> bool {
 
 /// The fresh identity is persisted with the grant before it is exposed. Do not allocate a
 /// namespace already occupied by an orphaned receipt (even a directory or a foreign link).
-fn generation_token() -> String {
+pub(crate) fn generation_token() -> String {
     use std::hash::{BuildHasher, Hasher};
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let half = |tag: u8| {
@@ -575,6 +575,40 @@ impl<'a> Place<'a> {
                 }
                 self.ensure_current()?;
                 Ok((file.0.clone(), Some(file)))
+            }
+        }
+    }
+
+    /// The Gallery import's local source. A remote provider writes into its own reserved
+    /// private stage; the ordinary own-file route and other Passing callers remain unchanged.
+    pub(crate) fn local_import(
+        &self,
+        scratch: &Path,
+    ) -> Result<(PathBuf, Option<crate::import_staging::PrivatePassing>), ApiError> {
+        match self {
+            Place::Own(path) if path.is_file() => Ok((path.clone(), None)),
+            // i18n: literal — existing plugin protocol error.
+            Place::Own(_) => Err(ApiError::not_found("no such file")),
+            Place::Folder { location, name, access, .. } => {
+                let mut stage = crate::import_staging::PrivatePassing::reserve(scratch)
+                    .map_err(|e| ApiError::refused(e.to_string()))?;
+                self.ensure_current()?;
+                stage.absent_source().map_err(|e| ApiError::refused(e.to_string()))?;
+                if let Err(e) = access.read_whole(location, name, stage.path()) {
+                    self.ensure_current()?;
+                    return Err(match e {
+                        FolderError::Failed(_)
+                            if !access.list(location).is_ok_and(|l| l.iter().any(|e| e.name == *name)) =>
+                        {
+                            // i18n: literal — existing plugin protocol error.
+                            ApiError::not_found(format!("no file `{name}` there"))
+                        }
+                        e => e.to_api(),
+                    });
+                }
+                stage.admit().map_err(|e| ApiError::refused(e.to_string()))?;
+                self.ensure_current()?;
+                Ok((stage.path().to_path_buf(), Some(stage)))
             }
         }
     }

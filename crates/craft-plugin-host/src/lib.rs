@@ -21,6 +21,7 @@ pub mod events;
 pub mod folders;
 pub mod format;
 pub mod gpu;
+mod import_staging;
 pub mod jobs;
 pub mod manifest;
 pub mod network;

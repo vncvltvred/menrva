@@ -141,12 +141,18 @@ pub fn sha256(data: &[u8]) -> String {
 /// Byte count and SHA-256 of a locally staged regular file, without reading the entire file
 /// into memory. The returned count is the actual stream length, not a provider's claim.
 pub fn file_sha256(path: &std::path::Path) -> std::io::Result<(u64, String)> {
-    use sha2::{Digest, Sha256};
-    use std::io::{Error, ErrorKind, Read};
-    let mut file = std::fs::File::open(path)?;
+    use std::io::{Error, ErrorKind};
+    let file = std::fs::File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::new(ErrorKind::InvalidData, "not a regular file"));
     }
+    reader_sha256(file)
+}
+
+/// Fingerprint a stream whose owner already admitted the actual opened source.
+pub(crate) fn reader_sha256(mut file: impl std::io::Read) -> std::io::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Error, ErrorKind};
     let mut hash = Sha256::new();
     let mut size = 0u64;
     let mut buffer = [0u8; 64 * 1024];

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::app::Storage;
-use crate::folders::{Grants, PlainFolderAccess};
+use crate::folders::{FolderAccess, FolderEntry, FolderError, Grants, PlainFolderAccess};
 
 struct Files;
 
@@ -336,4 +336,294 @@ fn a_file_comes_in_as_a_new_document_beside_another_or_in_its_place() {
         std::fs::read_dir(&f.folder).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     left.sort();
     assert_eq!(left, ["Bird.doc", "Cat.doc", "clip.mp4"]);
+}
+
+const IMPORT_SOURCE: &[u8] = b"DOC:Bird:tweet";
+const IMPORT_FOREIGN: &[u8] = b"DOC:Wolf:howl!";
+
+#[derive(Clone, Copy, Debug)]
+enum ReadStage {
+    Complete,
+    FailedWithLeaf,
+    SubstituteDirectory,
+    #[cfg(unix)]
+    LinkedSource,
+}
+
+struct StagedProvider {
+    scratch: PathBuf,
+    mode: ReadStage,
+    target: Mutex<Option<PathBuf>>,
+}
+
+impl StagedProvider {
+    fn new(scratch: PathBuf, mode: ReadStage) -> Self {
+        Self { scratch, mode, target: Mutex::new(None) }
+    }
+
+    fn target(&self) -> PathBuf {
+        self.target.lock().unwrap().as_ref().unwrap().clone()
+    }
+}
+
+fn substitute_source(path: &Path) -> PathBuf {
+    let moved = path.with_file_name("retained-source");
+    std::fs::rename(path, &moved).unwrap();
+    std::fs::write(path, IMPORT_FOREIGN).unwrap();
+    moved
+}
+
+impl FolderAccess for StagedProvider {
+    fn list(&self, location: &str) -> Result<Vec<FolderEntry>, FolderError> {
+        PlainFolderAccess.list(location)
+    }
+
+    fn read_whole(&self, location: &str, name: &str, to: &Path) -> Result<(), FolderError> {
+        assert!(!to.exists(), "the provider must receive an absent leaf, not a reserved file");
+        assert_eq!(to.parent().unwrap().parent(), Some(self.scratch.as_path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(std::fs::metadata(to.parent().unwrap()).unwrap().permissions().mode() & 0o077, 0);
+        }
+        *self.target.lock().unwrap() = Some(to.to_path_buf());
+        match self.mode {
+            ReadStage::FailedWithLeaf => {
+                // The failed provider gives no proof of ownership of this occupant.
+                std::fs::write(to, IMPORT_FOREIGN).unwrap();
+                // i18n: literal — synthetic provider error.
+                Err(FolderError::Failed("provider refused the read".into()))
+            }
+            #[cfg(unix)]
+            ReadStage::LinkedSource => {
+                std::os::unix::fs::symlink(Path::new(location).join(name), to).unwrap();
+                Ok(())
+            }
+            _ => {
+                // Actual desktop provider's partial-file-and-rename implementation.
+                PlainFolderAccess.read_whole(location, name, to)?;
+                if matches!(self.mode, ReadStage::SubstituteDirectory) {
+                    let parent = to.parent().unwrap();
+                    let moved = parent.with_extension("moved");
+                    std::fs::rename(parent, &moved).unwrap();
+                    std::fs::create_dir(parent).unwrap();
+                    std::fs::write(to, IMPORT_FOREIGN).unwrap();
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write_whole(&self, _: &str, _: &str, _: &Path) -> Result<FolderEntry, FolderError> {
+        panic!("import must not write the provider file")
+    }
+
+    fn rename(&self, _: &str, _: &str, _: &str) -> Result<FolderEntry, FolderError> {
+        panic!("import must not rename the provider file")
+    }
+}
+
+#[test]
+fn gallery_import_reserves_a_private_absent_leaf_and_keeps_source_receipts() {
+    let app = Fake::default();
+    let f = Folders::new("private-stage");
+    let scratch = f.scratch();
+    let source = f.folder.join("Source.doc");
+    std::fs::write(&source, IMPORT_SOURCE).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let foreign = scratch.join(format!(".passing-{}-1", std::process::id()));
+    std::fs::write(&foreign, IMPORT_FOREIGN).unwrap();
+    let provider = StagedProvider::new(scratch.clone(), ReadStage::Complete);
+    let at = FolderCall { grants: &f.grants, access: Some(&provider), scratch: &scratch, data: None, storage: &Files };
+    let entry = call("gallery.import", &json!({ "folder": "f1", "path": "Source.doc" }), Some(&app), &at).unwrap();
+    assert_eq!(entry["name"], "Bird");
+    assert_eq!(entry["source_size"].as_u64(), Some(IMPORT_SOURCE.len() as u64));
+    assert_eq!(entry["source_sha256"], crate::digest::sha256(IMPORT_SOURCE));
+    assert_eq!(app.docs.lock().unwrap()[0].bytes, b"tweet");
+    assert!(!provider.target().parent().unwrap().exists(), "only our completed stage was removed");
+    assert_eq!(std::fs::read(&source).unwrap(), IMPORT_SOURCE);
+    assert_eq!(std::fs::read(&foreign).unwrap(), IMPORT_FOREIGN);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
+}
+
+#[test]
+fn gallery_import_refuses_unadmitted_provider_failure_or_substituted_private_directory() {
+    for mode in [
+        ReadStage::FailedWithLeaf,
+        ReadStage::SubstituteDirectory,
+        #[cfg(unix)]
+        ReadStage::LinkedSource,
+    ] {
+        let app = Fake::default();
+        let f = Folders::new(&format!("private-stage-{mode:?}"));
+        let scratch = f.scratch();
+        let source = f.folder.join("Source.doc");
+        std::fs::write(&source, IMPORT_SOURCE).unwrap();
+        let provider = StagedProvider::new(scratch.clone(), mode);
+        let at =
+            FolderCall { grants: &f.grants, access: Some(&provider), scratch: &scratch, data: None, storage: &Files };
+        let result = call("gallery.import", &json!({ "folder": "f1", "path": "Source.doc" }), Some(&app), &at);
+        assert_eq!(result.map_err(|e| e.code), Err("refused"));
+        assert!(app.names().is_empty());
+        assert_eq!(std::fs::read(&source).unwrap(), IMPORT_SOURCE);
+        let target = provider.target();
+        match mode {
+            ReadStage::FailedWithLeaf => assert_eq!(std::fs::read(target).unwrap(), IMPORT_FOREIGN),
+            ReadStage::SubstituteDirectory => {
+                assert_eq!(std::fs::read(&target).unwrap(), IMPORT_FOREIGN);
+                let previous = target.parent().unwrap().with_extension("moved").join(target.file_name().unwrap());
+                assert_eq!(std::fs::read(previous).unwrap(), IMPORT_SOURCE);
+            }
+            #[cfg(unix)]
+            ReadStage::LinkedSource => {
+                assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_symlink());
+                assert_eq!(std::fs::read(target).unwrap(), IMPORT_SOURCE);
+            }
+            ReadStage::Complete => unreachable!(),
+        }
+    }
+}
+
+/// A same-path substitute appears after the source was fingerprinted, when the replacement's
+/// existing document is checked again. The app must not receive the substitute.
+struct BeforeImportSwap<'a> {
+    app: Fake,
+    provider: &'a StagedProvider,
+    lists: Mutex<usize>,
+}
+
+impl DocumentAccess for BeforeImportSwap<'_> {
+    fn list(&self) -> Result<Vec<DocumentEntry>, DocumentError> {
+        let mut calls = self.lists.lock().unwrap();
+        *calls += 1;
+        if *calls == 2 {
+            let target = self.provider.target();
+            assert_eq!(std::fs::read(&target).unwrap(), IMPORT_SOURCE);
+            substitute_source(&target);
+        }
+        self.app.list()
+    }
+
+    fn export(&self, id: Option<&str>, format: &str, to: &Path) -> Result<Exported, DocumentError> {
+        self.app.export(id, format, to)
+    }
+
+    fn import(
+        &self,
+        from: &Path,
+        file: &str,
+        placing: Placing<'_>,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        self.app.import(from, file, placing, naming)
+    }
+}
+
+#[test]
+fn gallery_import_rechecks_same_path_file_after_fingerprint_before_app_import() {
+    let f = Folders::new("private-stage-substitute");
+    let scratch = f.scratch();
+    let source = f.folder.join("Source.doc");
+    std::fs::write(&source, IMPORT_SOURCE).unwrap();
+    let provider = StagedProvider::new(scratch.clone(), ReadStage::Complete);
+    // i18n: literal — synthetic artwork.
+    let app = BeforeImportSwap { app: Fake::with(&[("a1", "Cat", "meow")]), provider: &provider, lists: Mutex::new(0) };
+    let at = FolderCall { grants: &f.grants, access: Some(&provider), scratch: &scratch, data: None, storage: &Files };
+    let result =
+        call("gallery.import", &json!({ "folder": "f1", "path": "Source.doc", "replace": "a1" }), Some(&app), &at);
+    assert_eq!(result.map_err(|e| e.code), Err("refused"));
+    assert_eq!(*app.lists.lock().unwrap(), 2);
+    // i18n: literal — synthetic artwork.
+    assert_eq!(app.app.names(), ["Cat"]);
+    assert_eq!(app.app.docs.lock().unwrap()[0].bytes, b"meow");
+    let target = provider.target();
+    assert_eq!(std::fs::read(&target).unwrap(), IMPORT_FOREIGN);
+    assert_eq!(std::fs::read(target.with_file_name("retained-source")).unwrap(), IMPORT_SOURCE);
+    assert_eq!(std::fs::read(source).unwrap(), IMPORT_SOURCE);
+}
+
+/// A foreign source substitutes at the old staging path just after the actual app has accepted
+/// the original bytes. It is already published: refusal must prevent a successful association
+/// without pretending nothing happened or deleting the foreign source.
+struct AfterImportSwap {
+    app: Fake,
+    target: Mutex<Option<PathBuf>>,
+}
+
+impl DocumentAccess for AfterImportSwap {
+    fn list(&self) -> Result<Vec<DocumentEntry>, DocumentError> {
+        self.app.list()
+    }
+
+    fn export(&self, id: Option<&str>, format: &str, to: &Path) -> Result<Exported, DocumentError> {
+        self.app.export(id, format, to)
+    }
+
+    fn import(
+        &self,
+        from: &Path,
+        file: &str,
+        placing: Placing<'_>,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        let entry = self.app.import(from, file, placing, naming)?;
+        substitute_source(from);
+        *self.target.lock().unwrap() = Some(from.to_path_buf());
+        Ok(entry)
+    }
+}
+
+#[test]
+fn gallery_import_reports_retained_when_admitted_source_substituted_after_publication() {
+    for handed in [false, true] {
+        let app = AfterImportSwap { app: Fake::default(), target: Mutex::new(None) };
+        let f = Folders::new(&format!("private-stage-published-{handed}"));
+        let scratch = f.scratch();
+        let source = f.folder.join("Source.doc");
+        std::fs::write(&source, IMPORT_SOURCE).unwrap();
+        let provider = StagedProvider::new(scratch.clone(), ReadStage::Complete);
+        let at =
+            FolderCall { grants: &f.grants, access: Some(&provider), scratch: &scratch, data: None, storage: &Files };
+        let args = if handed {
+            json!({ "file": "Source.doc", "data": crate::text::base64_encode(IMPORT_SOURCE) })
+        } else {
+            json!({ "folder": "f1", "path": "Source.doc" })
+        };
+        let result = call("gallery.import", &args, Some(&app), &at).unwrap_err();
+        assert_eq!(result.code, "retained");
+        assert!(result.message.contains("d100"));
+        assert_eq!(app.app.names(), ["Bird"]);
+        assert_eq!(app.app.docs.lock().unwrap()[0].bytes, b"tweet");
+        let target = app.target.lock().unwrap().take().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), IMPORT_FOREIGN);
+        assert_eq!(std::fs::read(target.with_file_name("retained-source")).unwrap(), IMPORT_SOURCE);
+        assert_eq!(std::fs::read(source).unwrap(), IMPORT_SOURCE);
+    }
+}
+
+#[test]
+fn direct_import_source_creation_is_exclusive_and_only_its_owned_file_is_removed() {
+    let f = Folders::new("private-stage-direct");
+    let scratch = f.scratch();
+    let mut stage = PrivatePassing::reserve(&scratch).unwrap();
+    let path = stage.path().to_path_buf();
+    stage.write_bytes(IMPORT_SOURCE).unwrap();
+    assert_eq!(stage.fingerprint().unwrap(), (IMPORT_SOURCE.len() as u64, crate::digest::sha256(IMPORT_SOURCE)));
+    drop(stage);
+    assert!(!path.parent().unwrap().exists());
+    let mut stage = PrivatePassing::reserve(&scratch).unwrap();
+    let path = stage.path().to_path_buf();
+    stage.write_bytes(IMPORT_SOURCE).unwrap();
+    let sibling = path.with_file_name("unadmitted-sibling");
+    std::fs::write(&sibling, IMPORT_FOREIGN).unwrap();
+    drop(stage);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(sibling).unwrap(), IMPORT_FOREIGN);
+
+    let mut stage = PrivatePassing::reserve(&scratch).unwrap();
+    let path = stage.path().to_path_buf();
+    std::fs::write(&path, IMPORT_FOREIGN).unwrap();
+    assert!(stage.write_bytes(IMPORT_SOURCE).is_err());
+    drop(stage);
+    assert_eq!(std::fs::read(path).unwrap(), IMPORT_FOREIGN);
 }

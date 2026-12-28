@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::app::{Answer, ApiError};
 use crate::folders::{FolderCall, Place, passing};
+use crate::import_staging::PrivatePassing;
 
 /// The most bytes of a document handed over as base64 (`document.export` without `to`, and
 /// `gallery.import` with `data`): past it, a file goes through a folder.
@@ -143,6 +144,30 @@ fn opt_text<'v>(args: &'v Value, key: &str) -> Result<Option<&'v str>, ApiError>
     }
 }
 
+/// Recheck an admitted source before the path-based app import and again before returning any
+/// association or source receipt. After a successful import, a changed source is not a fresh
+/// failed import: the app has already published an artwork. The future durable protocol still
+/// needs an independently verified publication/intent, not just this transient source receipt.
+fn import_staged(
+    access: &dyn DocumentAccess,
+    stage: &PrivatePassing,
+    file: &str,
+    placing: Placing<'_>,
+    naming: Naming<'_>,
+) -> Result<DocumentEntry, ApiError> {
+    stage.verify().map_err(|e| ApiError::refused(e.to_string()))?;
+    let entry = access.import(stage.path(), file, placing, naming).map_err(|e| e.to_api())?;
+    if stage.verify().is_err() {
+        return Err(DocumentError::Retained(format!(
+            // i18n: literal — plugin protocol diagnostic for its author
+            "the private import source changed after document `{}` was published. Review Gallery before retrying",
+            entry.document,
+        ))
+        .to_api());
+    }
+    Ok(entry)
+}
+
 /// `document.export { document?, format?, to? }`, `gallery.list { document? }` and
 /// `gallery.import { path, folder? | data, file, replace? | beside?, name? | suffix? }`: their
 /// answers, through the app's `access` (none: the app has no documents to reach) and the plugin's
@@ -214,10 +239,10 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                     if bytes.len() > MOST_DATA {
                         return Err(ApiError::new("too_big", "the file is too big to hand over: give `path`"));
                     }
-                    let local = passing(at.scratch)?;
-                    std::fs::write(local.path(), &bytes)
-                        .map_err(|e| ApiError::refused(format!("no room for the file: {e}")))?;
-                    access.import(local.path(), file, placing, naming)
+                    let mut stage =
+                        PrivatePassing::reserve(at.scratch).map_err(|e| ApiError::refused(e.to_string()))?;
+                    stage.write_bytes(&bytes).map_err(|e| ApiError::refused(format!("no room for the file: {e}")))?;
+                    import_staged(access, &stage, file, placing, naming)?
                 }
                 None => {
                     let from = Place::of(args, at)?;
@@ -229,19 +254,21 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                         Ok(listed.into_iter().find(|d| d.document == id).map(|d| d.revision))
                     };
                     let before = held()?;
-                    let (local, _passing) = from.local(at.scratch)?;
-                    if matches!(&from, Place::Folder { .. }) {
-                        fingerprint =
-                            Some(crate::digest::file_sha256(&local).map_err(|e| ApiError::refused(e.to_string()))?);
+                    let (local, staged) = from.local_import(at.scratch)?;
+                    if let Some(stage) = &staged {
+                        fingerprint = Some(stage.fingerprint().map_err(|e| ApiError::refused(e.to_string()))?);
                     }
                     if held()? != before {
                         return Err(DocumentError::Busy("it changed as the file was read".into()).to_api());
                     }
                     from.ensure_current()?;
-                    access.import(&local, &from.name(), placing, naming)
+                    match &staged {
+                        Some(stage) => import_staged(access, stage, &from.name(), placing, naming)?,
+                        None => access.import(&local, &from.name(), placing, naming).map_err(|e| e.to_api())?,
+                    }
                 }
             };
-            let mut answer = entry.map_err(|e| e.to_api())?.to_json();
+            let mut answer = entry.to_json();
             if let Some((size, sha256)) = fingerprint
                 && let Some(fields) = answer.as_object_mut()
             {

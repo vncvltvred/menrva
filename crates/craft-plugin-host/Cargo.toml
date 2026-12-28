@@ -26,9 +26,15 @@ log = "0.4"
 miniz_oxide = "0.8"
 # Streaming fingerprints of exact staged document bytes (already pinned in the app workspace).
 sha2 = "0.10.9"
+# Held file/directory identity for private import staging (already in the workspace).
+same-file = "=1.0.6"
 # The interpreter: no code is made at run time, which the iPad wouldn't allow. Portable dispatch: the
 # default's tail calls can overflow the stack on a long module, which ends the process.
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "stable", "portable-dispatch"] }
+
+[target.'cfg(unix)'.dependencies]
+# Directory-relative no-follow staging and cleanup.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
 [target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios"), not(all(windows, target_arch = "aarch64"))))'.dependencies]
 # The compiler. Its compiled modules are kept on disk by this crate (runtime/compiler.rs), not by
