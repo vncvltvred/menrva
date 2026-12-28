@@ -1,0 +1,314 @@
+//! Ideal smooth lossless dielectric boundary plus an independent
+//! hypothetical, completely depolarized escaped-return budget. The
+//! latter is not an optical stack, physical paint or camera model.
+pub const MAX_INCIDENCE: f64 = 89.9;
+pub const PROFILE_SAMPLES: usize = 181;
+const EPS: f64 = 2e-12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Index,
+    Incidence,
+    Analyzer,
+    ReturnShare,
+    Numerical,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Incident {
+    #[default]
+    Unpolarized,
+    S,
+    P,
+}
+impl Incident {
+    pub const ALL: [Self; 3] = [Self::Unpolarized, Self::S, Self::P];
+    fn s_weight(self) -> f64 {
+        match self {
+            Self::Unpolarized => 0.5,
+            Self::S => 1.,
+            Self::P => 0.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Input {
+    /// Degrees from the normal, strictly below grazing.
+    pub incidence: f64,
+    pub incident: Incident,
+    /// Fraction of the first-pass transmitted incident power assigned
+    /// to an already-escaped, fully depolarized hypothetical return.
+    pub escaped_share: f64,
+    /// Axis from reflected s toward reflected p; period 180 degrees.
+    pub analyzer: f64,
+}
+impl Default for Input {
+    fn default() -> Self {
+        Self { incidence: 35., incident: Incident::Unpolarized, escaped_share: 0.5, analyzer: 0. }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Angles {
+    /// No distinguished Brewster angle for identical indices.
+    pub brewster: Option<f64>,
+    /// Only when n1>n2. May lie above the admitted incidence range.
+    pub critical: Option<f64>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Boundary {
+    /// Specular reflected and forward transmitted power fractions for
+    /// pure s, and independently for pure p; not field amplitudes.
+    pub reflected: [f64; 2],
+    pub transmitted: [f64; 2],
+    pub refraction: Option<f64>,
+    /// Critical limit or greater; no propagating normal transmitted power.
+    pub critical_or_beyond: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Observation {
+    pub boundary: Boundary,
+    /// Already weighted by the selected incident polarization.
+    pub specular: [f64; 2],
+    pub transmitted: f64,
+    /// Independent ideal fully depolarized escaped return, never added
+    /// to the separate normal-interface backing experiment.
+    pub escaped_return: f64,
+    pub unreturned: f64,
+    pub returned: f64,
+    /// Separate orthogonal ideal analyzer readings; not simultaneous
+    /// physical detectors or a calibrated camera exposure.
+    pub analyzer_pair: [f64; 2],
+    /// Degree of linear polarization of this incoherent virtual return;
+    /// undefined when no light returns. No circular or phase component.
+    pub linear_polarization: Option<f64>,
+}
+
+fn bounded(x: f64, low: f64, high: f64) -> bool {
+    x.is_finite() && (low..=high).contains(&x)
+}
+fn valid_indices([n1, n2]: [f64; 2]) -> bool {
+    bounded(n1, 1., 4.) && bounded(n2, 1., 4.)
+}
+pub fn angles([n1, n2]: [f64; 2]) -> Result<Angles, Error> {
+    if !valid_indices([n1, n2]) {
+        return Err(Error::Index);
+    }
+    Ok(Angles {
+        brewster: (n1 != n2).then(|| (n2 / n1).atan().to_degrees()),
+        critical: (n1 > n2).then(|| (n2 / n1).asin().to_degrees()),
+    })
+}
+
+pub fn boundary(indices @ [n1, n2]: [f64; 2], incidence: f64) -> Result<Boundary, Error> {
+    let special = angles(indices)?;
+    if !bounded(incidence, 0., MAX_INCIDENCE) {
+        return Err(Error::Incidence);
+    }
+    let critical_or_beyond = special.critical.is_some_and(|c| incidence >= c);
+    let (reflected, refraction) = if n1 == n2 {
+        ([0.; 2], Some(incidence))
+    } else if critical_or_beyond {
+        // At the critical limit, refraction is tangent. Beyond it,
+        // no real propagating refracted direction exists.
+        ([1.; 2], (special.critical == Some(incidence)).then_some(90.))
+    } else if incidence == 0. {
+        // Exact parity with the existing scalar normal interface.
+        let f = ((n2 - n1) / (n2 + n1)).powi(2);
+        ([f; 2], Some(0.))
+    } else {
+        let (sin_i, cos_i) = incidence.to_radians().sin_cos();
+        // At a rounded subcritical boundary, a single fp overstep has
+        // the continuous critical limit, not an invalid imaginary cosine.
+        let sin_t = (n1 / n2 * sin_i).min(1.);
+        let cos_t = ((1. - sin_t) * (1. + sin_t)).sqrt();
+        let rs = ((n1 * cos_i - n2 * cos_t) / (n1 * cos_i + n2 * cos_t)).powi(2);
+        let rp = if special.brewster == Some(incidence) {
+            // The explicit analytical-angle control represents the
+            // exact theoretical p-null rather than its roundoff residual.
+            0.
+        } else {
+            ((n2 * cos_i - n1 * cos_t) / (n2 * cos_i + n1 * cos_t)).powi(2)
+        };
+        ([rs, rp], Some(sin_t.asin().to_degrees()))
+    };
+    if reflected.into_iter().any(|v| !bounded(v, 0., 1.)) {
+        return Err(Error::Numerical);
+    }
+    Ok(Boundary { reflected, transmitted: reflected.map(|r| 1. - r), refraction, critical_or_beyond })
+}
+
+pub fn observe(indices: [f64; 2], input: Input) -> Result<Observation, Error> {
+    let boundary = boundary(indices, input.incidence)?;
+    if !bounded(input.escaped_share, 0., 1.) {
+        return Err(Error::ReturnShare);
+    }
+    if !bounded(input.analyzer, 0., 180.) {
+        return Err(Error::Analyzer);
+    }
+    let w = input.incident.s_weight();
+    let [s, p] = [w * boundary.reflected[0], (1. - w) * boundary.reflected[1]];
+    // Use both power channels; the transmitted complement reserves the
+    // remaining incident energy without a double-counted body return.
+    let reflected = s + p;
+    let transmitted = 1. - reflected;
+    let escaped_return = transmitted * input.escaped_share;
+    let unreturned = transmitted - escaped_return;
+    let returned = reflected + escaped_return;
+    let a = if input.analyzer == 0. || input.analyzer == 180. {
+        1.
+    } else if input.analyzer == 90. {
+        0.
+    } else {
+        input.analyzer.to_radians().cos().powi(2)
+    };
+    let analyzer_pair = [s * a + p * (1. - a) + escaped_return * 0.5, s * (1. - a) + p * a + escaped_return * 0.5];
+    let linear_polarization = (returned > 0.).then(|| (s - p).abs() / returned);
+    if [transmitted, escaped_return, unreturned, returned]
+        .into_iter()
+        .chain(analyzer_pair)
+        .chain(linear_polarization)
+        .any(|v| !bounded(v, 0., 1.))
+        || (returned + unreturned - 1.).abs() > EPS
+        || (analyzer_pair.iter().sum::<f64>() - returned).abs() > EPS
+    {
+        return Err(Error::Numerical);
+    }
+    Ok(Observation {
+        boundary,
+        specular: [s, p],
+        transmitted,
+        escaped_return,
+        unreturned,
+        returned,
+        analyzer_pair,
+        linear_polarization,
+    })
+}
+
+/// Fixed illustrative profile; the current and analytical special angles
+/// are evaluated independently, not rounded to these sample positions.
+pub fn profile(indices: [f64; 2]) -> Result<[[f64; 2]; PROFILE_SAMPLES], Error> {
+    let mut values = [[0.; 2]; PROFILE_SAMPLES];
+    for (i, value) in values.iter_mut().enumerate() {
+        *value = boundary(indices, i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64)?.reflected;
+    }
+    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn near(a: f64, b: f64) {
+        assert!((a - b).abs() <= EPS, "{a} != {b}");
+    }
+
+    #[test]
+    fn polarization_boundary_normal_brewster_critical_and_equal_index() {
+        for indices in [[1., 1.5], [1.5, 1.], [1., 4.], [4., 1.], [1.8, 1.8]] {
+            let [n1, n2] = indices;
+            let old = crate::paint_film_lab::interface_study(n1, n2, [1.; 3], [0.; 3]).unwrap().f0;
+            assert_eq!(boundary(indices, 0.).unwrap().reflected, [old; 2]);
+            let angle = angles(indices).unwrap();
+            if let Some(b) = angle.brewster {
+                let f = boundary(indices, b).unwrap();
+                assert_eq!(f.reflected[1], 0.);
+                assert_eq!(f.transmitted[1], 1.);
+                near(f.reflected[0], ((n1 * n1 - n2 * n2) / (n1 * n1 + n2 * n2)).powi(2));
+            } else {
+                assert_eq!(boundary(indices, 89.9).unwrap().reflected, [0.; 2]);
+            }
+            if let Some(c) = angle.critical {
+                let at = boundary(indices, c).unwrap();
+                assert_eq!(at.reflected, [1.; 2]);
+                assert_eq!(at.refraction, Some(90.));
+                assert!(at.critical_or_beyond);
+                let above = boundary(indices, c + 1.).unwrap();
+                assert_eq!(above.reflected, [1.; 2]);
+                assert_eq!(above.transmitted, [0.; 2]);
+                assert_eq!(above.refraction, None);
+                assert!(above.critical_or_beyond);
+                assert!(!boundary(indices, c - 1.).unwrap().critical_or_beyond);
+            }
+        }
+        assert_eq!(angles([1.5, 1.5]).unwrap(), Angles { brewster: None, critical: None });
+    }
+
+    #[test]
+    fn polarization_observation_exact_crossed_and_unpolarized_ambiguity() {
+        let input = Input { incidence: 0., incident: Incident::S, escaped_share: 0.5, analyzer: 0. };
+        let s = observe([1., 1.5], input).unwrap();
+        near(s.specular[0], 0.04);
+        assert_eq!(s.specular[1], 0.);
+        near(s.transmitted, 0.96);
+        near(s.escaped_return, 0.48);
+        near(s.analyzer_pair[0], 0.28);
+        near(s.analyzer_pair[1], 0.24);
+        near(s.linear_polarization.unwrap(), 0.04 / 0.52);
+        let cross = observe([1., 1.5], Input { analyzer: 90., ..input }).unwrap();
+        assert_eq!(cross.analyzer_pair, [s.analyzer_pair[1], s.analyzer_pair[0]]);
+        assert_eq!(observe([1., 1.5], Input { analyzer: 180., ..input }).unwrap(), s);
+        let unpolarized = observe([1., 1.5], Input { incident: Incident::Unpolarized, ..input }).unwrap();
+        near(unpolarized.analyzer_pair[0], 0.26);
+        near(unpolarized.analyzer_pair[1], 0.26);
+        assert_eq!(unpolarized.linear_polarization, Some(0.));
+        // Crossed equals the ideal depolarized half only for pure
+        // incident axes here. A no-body unpolarized case still reflects
+        // into both orthogonal analyzers.
+        let residual =
+            observe([1., 1.5], Input { incident: Incident::Unpolarized, escaped_share: 0., analyzer: 90., ..input })
+                .unwrap();
+        near(residual.analyzer_pair[0], 0.02);
+        near(residual.analyzer_pair[1], 0.02);
+        let zero = observe([1.5, 1.5], Input { escaped_share: 0., ..input }).unwrap();
+        assert_eq!(zero.returned, 0.);
+        assert_eq!(zero.linear_polarization, None);
+        let tir = observe([1.5, 1.], Input { incidence: 60., ..input }).unwrap();
+        assert_eq!(tir.transmitted, 0.);
+        assert_eq!(tir.escaped_return, 0.);
+        assert_eq!(tir.analyzer_pair, [1., 0.]);
+    }
+
+    #[test]
+    fn polarization_bounded_profile_reciprocity_and_refusals() {
+        for indices in [[1., 1.5], [1.5, 1.], [1., 4.], [4., 1.], [1.333, 1.334], [4., 4.]] {
+            let p = profile(indices).unwrap();
+            for (i, sample) in p.into_iter().enumerate() {
+                let incidence = i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64;
+                let f = boundary(indices, incidence).unwrap();
+                assert_eq!(sample, f.reflected);
+                for (r, t) in f.reflected.into_iter().zip(f.transmitted) {
+                    near(r + t, 1.);
+                }
+                if let Some(transmitted) =
+                    f.refraction.filter(|a| *a <= MAX_INCIDENCE && !f.critical_or_beyond && *a < 85.)
+                {
+                    let reversed = boundary([indices[1], indices[0]], transmitted).unwrap();
+                    for (a, b) in f.reflected.into_iter().zip(reversed.reflected) {
+                        near(a, b);
+                    }
+                }
+                for incident in Incident::ALL {
+                    for escaped_share in [0., 0.5, 1.] {
+                        let input = Input { incidence, incident, escaped_share, analyzer: 37. };
+                        let result = observe(indices, input).unwrap();
+                        near(result.returned + result.unreturned, 1.);
+                        near(result.analyzer_pair.iter().sum(), result.returned);
+                        near(result.escaped_return + result.unreturned, result.transmitted);
+                        let quarter = observe(indices, Input { analyzer: 127., ..input }).unwrap();
+                        near(result.analyzer_pair[0], quarter.analyzer_pair[1]);
+                        near(result.analyzer_pair[1], quarter.analyzer_pair[0]);
+                    }
+                }
+            }
+        }
+        assert_eq!(boundary([f64::NAN, 1.], 0.), Err(Error::Index));
+        assert_eq!(boundary([1., 4.001], 0.), Err(Error::Index));
+        assert_eq!(boundary([1., 1.5], 90.), Err(Error::Incidence));
+        assert_eq!(boundary([1., 1.5], f64::INFINITY), Err(Error::Incidence));
+        let d = Input::default();
+        assert_eq!(observe([1., 1.5], Input { analyzer: -1., ..d }), Err(Error::Analyzer));
+        assert_eq!(observe([1., 1.5], Input { escaped_share: f64::NAN, ..d }), Err(Error::ReturnShare));
+    }
+}

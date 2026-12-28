@@ -12,6 +12,8 @@ pub mod cyanotype_curve;
 pub mod directional_gloss;
 /// Detached evaporation-induced concentration and local mobility study.
 pub mod drying_skin;
+/// Detached angular smooth dielectric reflection and ideal analyzer study.
+pub mod fresnel_polarization;
 /// Detached dimensional thin flexible-strip energy balance.
 pub mod kendall_peel;
 /// Detached finite surface admission and anisotropic lateral paper-pore transport.
