@@ -68,6 +68,21 @@ cohort withdrawal remains valid; existing binder elsewhere in the
 cohort or a genuinely pre-funded same-cohort deposit is respected.
 No newly picked material is redeposited in the same dab.
 
+Cohort retirement is decided from the complete retained film at a committed
+lift, not from one empty pixel or a temporary lot on the brush. Identical
+fresh chemistry at the same explicit birth tick can share a still-active
+cohort, including a single exchange that replaces its original paint with
+fresh stock and returns the old stock. The returned material still appears
+in the exact export ledger. Even byte-identical paint in that exchange may
+create a real material edit without advancing time. A globally empty cohort
+at a committed lift is retired, and fresh paint with identical chemistry in
+a later stroke creates a new cohort rather than resurrecting that ID.
+A locally empty cell does not retire surviving material elsewhere. The
+bound owner and retired export history persist through empty raw planes,
+save/reopen and undo/redo. Subsequent explicit model time never advances
+retired chemistry. These are numerical age and custody rules, not a
+claim that a digital contact represents complete physical paint withdrawal.
+
 Chronological model time retains the same chemistry substeps, global per-lot
 per-channel network targets, and prior fixed stock. Newly due fixed units
 are placed spatially by exact proportional midpoint deadlines rather than

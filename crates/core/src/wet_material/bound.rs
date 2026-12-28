@@ -15,6 +15,8 @@ use std::{collections::HashSet, sync::Arc};
 
 mod optical_study;
 #[cfg(test)]
+mod refill_tests;
+#[cfg(test)]
 mod volatile_gradient_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
