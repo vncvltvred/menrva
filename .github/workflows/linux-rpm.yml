@@ -38,7 +38,12 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .menrva-workflow-admission
-          sparse-checkout: packaging/linux/release_input.py
+          sparse-checkout: |
+            packaging/linux/release_input.py
+            packaging/linux/rpm/native-test.sh
+            packaging/linux/rpm/removal-inventory.py
+            packaging/linux/rpm/identity.sh
+            packaging/linux/verify-installed-release.sh
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Validate release identity and download exact payload
@@ -74,7 +79,7 @@ jobs:
           set -euo pipefail
           docker pull "$IMAGE"
           docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" > artifacts/container-image.txt
-          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$IMAGE" /bin/bash /src/packaging/linux/rpm/native-test.sh "$MENRVA_RPM_VERSION" "$ARCH" "/input/menrva-$MENRVA_RPM_VERSION-linux-$ARCH.tar.gz" /input/SHA256SUMS.txt /out/rpms
+          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$IMAGE" /bin/bash /src/.menrva-workflow-admission/packaging/linux/rpm/native-test.sh "$MENRVA_RPM_VERSION" "$ARCH" "/input/menrva-$MENRVA_RPM_VERSION-linux-$ARCH.tar.gz" /input/SHA256SUMS.txt /out/rpms
       - uses: actions/upload-artifact@v4
         with:
           name: rpm-${{ matrix.distro }}-${{ matrix.arch }}

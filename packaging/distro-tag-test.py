@@ -148,5 +148,73 @@ def main():
         print(f"Explicit distro release refs: {count} actual admission-block cases; qualified local shallow fetch, aliases, branch conflicts and refusal controls passed (stub gh only).")
 
 
+def rpm_native_verifier_owner():
+    """Run the actual native workflow block against a stub container runner."""
+    text = (ROOT / ".github/workflows/linux-rpm.yml").read_text()
+    assert 'ref: refs/tags/${{ inputs.tag }}' in text
+    assert 'ref: ${{ github.workflow_sha }}' in text
+    for path in ("rpm/native-test.sh", "rpm/removal-inventory.py", "rpm/identity.sh",
+                 "verify-installed-release.sh"):
+        assert f"            packaging/linux/{path}\n" in text
+    marker = "      - name: Native package build and disposable installation"
+    start = text.index("        run: |\n", text.index(marker)) + len("        run: |\n")
+    block = []
+    for line in text[start:].splitlines():
+        if not line.strip():
+            block.append("")
+        elif line.startswith("          "):
+            block.append(line[10:])
+        else:
+            break
+    with tempfile.TemporaryDirectory(prefix="menrva-rpm-verifier-owner-") as td:
+        root = Path(td)
+        (root / "input").mkdir()
+        (root / "artifacts").mkdir()
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        relative = Path("packaging/linux/rpm/native-test.sh")
+        old = root / relative
+        current = root / ".menrva-workflow-admission" / relative
+        for path, label in ((old, "old-selected"), (current, "current-workflow")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f'#!/bin/sh\nprintf "%s\\n" "{label}" > "$RECEIPT"\n'
+                            '[ "$MODE" != refuse ]\n')
+        docker = bin_dir / "docker"
+        docker.write_text("""#!/usr/bin/env python3
+import os, pathlib, sys, subprocess
+args = sys.argv[1:]
+if args[0] == "pull":
+    sys.exit(0)
+if args[:2] == ["image", "inspect"]:
+    print("fixture@sha256:fixture"); sys.exit(0)
+assert args[0] == "run" and args[1] == "--rm"
+where = args.index("/bin/bash")
+selected = args[where + 1]
+assert selected.startswith("/src/")
+root = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+source = root / selected.removeprefix("/src/")
+sys.exit(subprocess.run(["bash", str(source), *args[where+2:]]).returncode)
+""")
+        docker.chmod(0o755)
+        receipt = root / "native-receipt"
+        env = dict(os.environ, PATH=str(bin_dir)+os.pathsep+os.defpath,
+                   GITHUB_WORKSPACE=str(root), IMAGE="fixture", ARCH="x86_64",
+                   MENRVA_RPM_VERSION="1.2.3", RECEIPT=str(receipt))
+        for mode in ("accept", "refuse"):
+            result = subprocess.run(["bash", "-c", "\n".join(block)], cwd=root,
+                                    env=dict(env, MODE=mode), capture_output=True, text=True)
+            assert (result.returncode == 0) == (mode == "accept"), result.stderr
+            assert receipt.read_text().strip() == "current-workflow"
+        current.unlink()
+        receipt.unlink()
+        result = subprocess.run(["bash", "-c", "\n".join(block)], cwd=root,
+                                env=dict(env, MODE="accept"), capture_output=True, text=True)
+        assert result.returncode and not receipt.exists()
+        assert old.is_file()
+    print("RPM workflow: current native verifier, current refusal, and missing-current failure "
+          "passed (stub container, selected harness never invoked).")
+
+
 if __name__ == "__main__":
     main()
+    rpm_native_verifier_owner()
