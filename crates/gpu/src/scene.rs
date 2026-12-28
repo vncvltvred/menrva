@@ -896,6 +896,15 @@ fn distance_format(gpu: &Gpu) -> wgpu::TextureFormat {
     if gpu.draws(DISTANCE) && gpu.reads_floats_back(DISTANCE) { DISTANCE } else { wgpu::TextureFormat::Rgba8Unorm }
 }
 
+/// An exact part's immutable UV island view. Its unselected dilation
+/// binds only resources already owned by this same Projector: the
+/// shared scratch, this island and the everywhere mask.
+struct ProjectIsland {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    unselected_dilate: std::sync::OnceLock<wgpu::BindGroup>,
+}
+
 /// What carrying strokes onto the model takes: its pipelines, and the nearest surface's distance
 /// for each screen pixel (with a depth buffer to find it), the screen's size.
 struct Projector {
@@ -938,7 +947,15 @@ struct Projector {
     /// The stroke as projected, before it is grown past the islands (the texture's size).
     scratch: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// Each part's islands, once drawn.
-    islands: Vec<Option<(wgpu::Texture, wgpu::TextureView)>>,
+    islands: Vec<Option<ProjectIsland>>,
+    #[cfg(test)]
+    former_eager_dilation: bool,
+    #[cfg(test)]
+    dilate_calls: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    dilate_creations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    selected_dilate_creations: std::sync::atomic::AtomicUsize,
 }
 
 impl MeshView {
@@ -2893,7 +2910,7 @@ impl MeshView {
             return false;
         }
         let Some(projector) = self.projector.as_ref() else { return false };
-        let (Some((_, distance_view, depth_view)), Some((_, scratch)), Some(Some((_, islands)))) =
+        let (Some((_, distance_view, depth_view)), Some((_, scratch)), Some(Some(_))) =
             (&projector.screen, &projector.scratch, projector.islands.get(part))
         else {
             return false;
@@ -2990,7 +3007,7 @@ impl MeshView {
         // grown past the islands' edges into the target, inside what may be reached
         {
             let within = if coverage { None } else { self.within.as_ref() };
-            let bind = projector.bind_within(gpu, scratch, Some(islands), within);
+            let Some(bind) = projector.dilation_bind(gpu, part, within) else { return false };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("dilate stroke"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3008,7 +3025,7 @@ impl MeshView {
                 multiview_mask: None,
             });
             pass.set_pipeline(if coverage { &projector.coverage_pipeline } else { &projector.dilate_pipeline });
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, bind.as_ref(), &[]);
             match &drawn {
                 Some(parts) => draw_within(&mut pass, parts),
                 None => pass.draw(0..3, 0..1),
@@ -3082,7 +3099,7 @@ impl MeshView {
         self.count_drawn(drawn.as_deref());
         let space = self.grain_space(look.follows_camera);
         let Some(projector) = self.projector.as_ref() else { return };
-        let (Some((_, scratch)), Some(Some((_, islands))), Some(uniform)) =
+        let (Some((_, scratch)), Some(Some(_)), Some(uniform)) =
             (&projector.scratch, projector.islands.get(part), projector.material_uniforms.get(slot))
         else {
             return;
@@ -3133,7 +3150,7 @@ impl MeshView {
             projector.draw_in_parts(&mut pass, carry, &shown, drawn.as_deref(), self.texture_size);
         }
         // grown past the islands' edges into the target, as the colour was
-        let bind = projector.bind(gpu, scratch, Some(islands));
+        let Some(bind) = projector.dilation_bind(gpu, part, None) else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("dilate material"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3151,7 +3168,7 @@ impl MeshView {
             multiview_mask: None,
         });
         pass.set_pipeline(&projector.dilate_pipeline);
-        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(0, bind.as_ref(), &[]);
         match &drawn {
             Some(parts) => draw_within(&mut pass, parts),
             None => pass.draw(0..3, 0..1),
@@ -3283,7 +3300,7 @@ impl MeshView {
             projector.grain = Some((whole, array));
         }
         let projector = self.projector.as_ref()?;
-        let (Some((_, scratch)), Some(Some((_, islands))), Some((grain, array))) =
+        let (Some((_, scratch)), Some(Some(island)), Some((grain, array))) =
             (&projector.scratch, projector.islands.get(part), &projector.grain)
         else {
             return None;
@@ -3308,7 +3325,7 @@ impl MeshView {
         });
         // the part in its texture's space, each texel its surface's grain
         {
-            let bind = projector.bind(gpu, islands, None);
+            let bind = projector.bind(gpu, &island.view, None);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("stroke grain"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3335,7 +3352,7 @@ impl MeshView {
             }
         }
         // grown past the islands' edges, as strokes are
-        let bind = projector.bind(gpu, scratch, Some(islands));
+        let bind = projector.dilation_bind(gpu, part, None)?;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("dilate grain"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3353,7 +3370,7 @@ impl MeshView {
             multiview_mask: None,
         });
         pass.set_pipeline(&projector.grain_dilate_pipeline);
-        pass.set_bind_group(0, &bind, &[]);
+        pass.set_bind_group(0, bind.as_ref(), &[]);
         pass.draw(0..3, 0..1);
         drop(pass);
         Some(array.clone())
@@ -3413,7 +3430,7 @@ impl MeshView {
                 pass.draw_indexed(first..first + count, 0, 0..1);
             }
             if let Some(slot) = projector.islands.get_mut(part) {
-                *slot = Some((texture, view));
+                *slot = Some(ProjectIsland { _texture: texture, view, unselected_dilate: std::sync::OnceLock::new() });
             }
         }
         Some(())
@@ -4311,6 +4328,14 @@ impl Projector {
             clear_pipeline,
             scratch: None,
             islands: Vec::new(),
+            #[cfg(test)]
+            former_eager_dilation: false,
+            #[cfg(test)]
+            dilate_calls: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            dilate_creations: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            selected_dilate_creations: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -4344,6 +4369,46 @@ impl Projector {
         for part in round {
             scissor(pass, part);
             draw(pass);
+        }
+    }
+
+    /// Unselected dilation of colour, projected material or grain always
+    /// uses the very same resources for one part: get both from this owner,
+    /// not from an arbitrary caller. The Projector's scratch and islands
+    /// are made once, and the mask here is its own everywhere texel.
+    /// A real external selection never enters the retained group.
+    fn dilation_bind<'a>(
+        &'a self,
+        gpu: &Gpu,
+        part: usize,
+        within: Option<&wgpu::TextureView>,
+    ) -> Option<std::borrow::Cow<'a, wgpu::BindGroup>> {
+        let (_, scratch) = self.scratch.as_ref()?;
+        let island = self.islands.get(part)?.as_ref()?;
+        #[cfg(test)]
+        {
+            self.dilate_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        let former = self.former_eager_dilation;
+        #[cfg(not(test))]
+        let former = false;
+        let make = || {
+            #[cfg(test)]
+            {
+                self.dilate_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if within.is_some() {
+                    self.selected_dilate_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            self.bind_within(gpu, scratch, Some(&island.view), within)
+        };
+        // Keep the former actual attempted binding on a device already
+        // known unhealthy; do not certify an earlier group as reusable.
+        if within.is_some() || former || gpu.is_lost() || gpu.errors() != 0 {
+            Some(std::borrow::Cow::Owned(make()))
+        } else {
+            Some(std::borrow::Cow::Borrowed(island.unselected_dilate.get_or_init(make)))
         }
     }
 
@@ -7010,6 +7075,211 @@ mod tests {
         assert_eq!(paired(&mut view), revealed);
         assert_eq!(view.projection_range_work.snapshot_refills, 3);
         assert_eq!(view.projection_range_work.former_flatten_calls * 2, view.projection_range_work.calls);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_unselected_dilation_keeps_only_internal_part_owner_and_actual_paint_grain_bytes() {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::stroke::Stamp;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE INTERNAL DILATION BIND");
+        };
+        const SIDE: u32 = 32;
+        const SCREEN: u32 = 96;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -2 -1 0\nv -0.1 -1 0\nv -0.1 1 0\nv -2 1 0\n\
+             v 0.1 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.1 1 0\n\
+             vt 0.2 0.2\nvt 0.8 0.2\nvt 0.8 0.8\nvt 0.2 0.8\n\
+             vt 0.3 0.1\nvt 0.9 0.1\nvt 0.9 0.7\nvt 0.3 0.7\n\
+             usemtl A\nf 1/1 2/2 3/3 4/4\nusemtl B\nf 5/5 6/6 7/7 8/8\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mesh.parts.len(), 2);
+        let selection = material_source(&gpu, SIDE, &vec![0; (SIDE * SIDE) as usize]).unwrap();
+        let grain_source =
+            material_source(&gpu, 4, &[11, 95, 42, 230, 160, 52, 240, 77, 250, 81, 133, 34, 65, 210, 99, 188]).unwrap();
+        let read_grain = |texture: &wgpu::Texture| -> Vec<u8> {
+            let row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            assert!(SIDE <= row);
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("actual projected grain read"),
+                size: u64::from(row * SIDE),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut e =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("actual grain copy") });
+            gpu.copy_texture_to_buffer(
+                &mut e,
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(SIDE),
+                    },
+                },
+                wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit([e.finish()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            crate::poll(&gpu.device, wgpu::PollType::wait_indefinitely()).unwrap();
+            rx.try_recv().unwrap().unwrap();
+            let data = buffer.slice(..).get_mapped_range().unwrap();
+            let result = data.chunks_exact(row as usize).flat_map(|r| r[..SIDE as usize].iter().copied()).collect();
+            drop(data);
+            buffer.unmap();
+            result
+        };
+        let run = |former: bool| {
+            let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+            let mut projector = Projector::new(&gpu);
+            projector.former_eager_dilation = former;
+            view.projector = Some(projector);
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            view.show_environment(&gpu, false);
+            let mut groups: [Option<wgpu::BindGroup>; 2] = [None, None];
+            let mut results = Vec::new();
+            for (phase, (part, selected)) in
+                [(0, false), (0, false), (0, true), (1, true), (1, false), (0, false)].into_iter().enumerate()
+            {
+                // New screen/paint canvases each time. These are not in the
+                // retained binding, and the empty external selection uses
+                // the exact former temporary binding, not the everywhere mask.
+                let mut screen_doc = Document::new(SCREEN, SCREEN);
+                let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
+                let style = StrokeStyle::new(StrokeTool::Paint, [0.8, 0.2 + phase as f32 * 0.05, 0.1], 1.0);
+                screen.begin_stroke(screen_doc.current(), style);
+                screen.add_stamps(&[Stamp::round(Vec2::new(48.0, 48.0), 35.0, 1.0)]);
+                screen.render(&gpu, &mut screen_doc, None);
+                let new_target = || {
+                    let mut doc = Document::new(SIDE, SIDE);
+                    doc.background_visible = false;
+                    let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+                    canvas.begin_drawn_stroke(doc.current(), style);
+                    (doc, canvas)
+                };
+                let (mut doc, mut colour) = new_target();
+                let (mut rough_doc, mut rough) = new_target();
+                let (mut metal_doc, mut metal) = new_target();
+                view.within = selected.then(|| selection.clone());
+                let mut e = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("actual shared dilation") });
+                let reach = view.project_stroke(
+                    &gpu,
+                    &mut e,
+                    part,
+                    screen.stroke_view(),
+                    IRect::from_size(SCREEN, SCREEN),
+                    SCREEN,
+                    SCREEN,
+                    colour.stroke_target(),
+                );
+                assert!(!reach.is_empty());
+                let island = view.projector.as_ref().unwrap().islands[part].as_ref().unwrap();
+                if former || selected && groups[part].is_none() {
+                    assert!(
+                        island.unselected_dilate.get().is_none(),
+                        "external selection cannot initialize the internal-only slot"
+                    );
+                }
+                if let Some(old) = &groups[part] {
+                    assert_eq!(island.unselected_dilate.get(), Some(old));
+                }
+                view.project_material(
+                    &gpu,
+                    &mut e,
+                    part,
+                    0,
+                    colour.stroke_view(),
+                    &MaterialLook { amount: 0.45, source: None, tile: 100.0, follows_camera: false },
+                    rough.stroke_target(),
+                );
+                view.project_material(
+                    &gpu,
+                    &mut e,
+                    part,
+                    1,
+                    colour.stroke_view(),
+                    &MaterialLook { amount: 0.73, source: Some(&grain_source), tile: 140.0, follows_camera: true },
+                    metal.stroke_target(),
+                );
+                let grain = view
+                    .project_grain(
+                        &gpu,
+                        &mut e,
+                        part,
+                        &GrainLook { source: &grain_source, tile: 180.0, follows_camera: phase % 2 == 0 },
+                    )
+                    .unwrap();
+                gpu.queue.submit([e.finish()]);
+                let island = view.projector.as_ref().unwrap().islands[part].as_ref().unwrap();
+                if former {
+                    assert!(island.unselected_dilate.get().is_none());
+                } else {
+                    let actual = island.unselected_dilate.get().unwrap();
+                    if let Some(old) = &groups[part] {
+                        assert_eq!(actual, old);
+                    } else {
+                        groups[part] = Some(actual.clone());
+                    }
+                }
+                let grain_px = read_grain(grain.texture());
+                assert!(grain_px.iter().any(|v| *v > 0));
+                let finish = |canvas: &mut Canvas, doc: &mut Document| {
+                    canvas.stroke_drawn(reach);
+                    canvas.end_stroke();
+                    canvas.render(&gpu, doc, None);
+                    canvas.read_layer(&gpu, doc.current()).unwrap()
+                };
+                let color_px = finish(&mut colour, &mut doc);
+                let rough_px = finish(&mut rough, &mut rough_doc);
+                let metal_px = finish(&mut metal, &mut metal_doc);
+                if selected {
+                    assert!(color_px.iter().all(|&p| p == 0), "external zero selection must not become everywhere");
+                    assert!(rough_px.iter().all(|&p| p == 0));
+                    assert!(metal_px.iter().all(|&p| p == 0));
+                } else {
+                    assert!(color_px.chunks_exact(4).any(|p| p[3] > 0));
+                    assert!(rough_px.chunks_exact(4).any(|p| p[3] > 0));
+                    assert!(metal_px.chunks_exact(4).any(|p| p[3] > 0));
+                }
+                view.set_albedo_view(&gpu, part, colour.composite_view());
+                view.set_channel_view(&gpu, part, 1, Some(rough.composite_view()));
+                view.set_channel_view(&gpu, part, 2, Some(metal.composite_view()));
+                let picture = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
+                assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
+                results.push((reach, color_px, rough_px, metal_px, grain_px, picture));
+            }
+            if !former {
+                assert_ne!(groups[0], groups[1], "distinct exact island owners need distinct groups");
+            }
+            let p = view.projector.as_ref().unwrap();
+            let count = |x: &std::sync::atomic::AtomicUsize| x.load(std::sync::atomic::Ordering::Relaxed);
+            let work = (count(&p.dilate_calls), count(&p.dilate_creations), count(&p.selected_dilate_creations));
+            assert!(p.dilation_bind(&gpu, usize::MAX, None).is_none());
+            assert_eq!(work, (count(&p.dilate_calls), count(&p.dilate_creations), count(&p.selected_dilate_creations)));
+            (results, work)
+        };
+        let (former, before) = run(true);
+        let (current, after) = run(false);
+        assert_eq!(former, current, "actual color, both material channels, grain and full model pixels");
+        assert_eq!(before, (24, 24, 2));
+        assert_eq!(after, (24, 4, 2), "two exact internal island groups, two temporary selected groups");
         assert_eq!(gpu.errors(), 0);
     }
 
