@@ -31,6 +31,8 @@ mod lateral_paper;
 use lateral_paper::LateralPaperPanel;
 mod marangoni;
 use marangoni::MarangoniPanel;
+mod moisture_curl;
+use moisture_curl::MoistureCurlPanel;
 mod paper_strain;
 use paper_strain::PaperStrainPanel;
 mod rim_deposit;
@@ -75,9 +77,10 @@ enum Page {
     Counterflow,
     ContactLine,
     Hygroelastic,
+    MoistureCurl,
 }
 impl Page {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -102,6 +105,7 @@ impl Page {
         Self::Counterflow,
         Self::ContactLine,
         Self::Hygroelastic,
+        Self::MoistureCurl,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -128,6 +132,7 @@ impl Page {
             Self::Flocculation => tr("Pigment clusters"),
             Self::Counterflow => tr("Evaporation counterflow"),
             Self::ContactLine => tr("Contact-line geometry"),
+            Self::MoistureCurl => tr("Through-thickness curl"),
             Self::Hygroelastic => tr("Anisotropic moisture restraint"),
         }
     }
@@ -164,6 +169,7 @@ pub(crate) struct FilmPanel {
     flocculation: FlocculationPanel,
     counterflow: CounterflowPanel,
     contact_line: ContactLinePanel,
+    moisture_curl: MoistureCurlPanel,
     hygroelastic: HygroelasticPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
@@ -204,6 +210,7 @@ impl Default for FilmPanel {
             flocculation: FlocculationPanel::default(),
             counterflow: CounterflowPanel::default(),
             contact_line: ContactLinePanel::default(),
+            moisture_curl: MoistureCurlPanel::default(),
             hygroelastic: HygroelasticPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
@@ -279,6 +286,7 @@ impl FilmPanel {
             Page::Flocculation => self.flocculation.show(ui),
             Page::Counterflow => self.counterflow.show(ui),
             Page::ContactLine => self.contact_line.show(ui),
+            Page::MoistureCurl => self.moisture_curl.show(ui),
             Page::Hygroelastic => self.hygroelastic.show(ui),
         }
     }
@@ -530,6 +538,7 @@ mod tests {
         let population_before = panel.flocculation.evidence().clone();
         let counterflow_before = panel.counterflow.evidence();
         let contact_line_before = panel.contact_line.evidence();
+        let moisture_curl_before = panel.moisture_curl.evidence();
         let hygroelastic_before = panel.hygroelastic.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
@@ -558,6 +567,7 @@ mod tests {
             Page::Counterflow,
             Page::ContactLine,
             Page::Hygroelastic,
+            Page::MoistureCurl,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -573,6 +583,11 @@ mod tests {
             assert!(!output.shapes.is_empty());
             assert_eq!(panel.page, target);
             assert_eq!(panel.film, before, "navigation does not rewrite virtual sample");
+            assert_eq!(
+                panel.moisture_curl.evidence(),
+                moisture_curl_before,
+                "navigation does not evaluate curl geometry"
+            );
             assert_eq!(
                 panel.hygroelastic.evidence(),
                 hygroelastic_before,

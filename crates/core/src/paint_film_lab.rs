@@ -30,6 +30,8 @@ pub mod kendall_peel;
 pub mod lateral_paper;
 /// Detached area-weighted surface-tension-gradient and tracer study.
 pub mod marangoni;
+/// Detached matched-half-average one-axis preferred-strain curl study.
+pub mod moisture_curl;
 /// Detached two-state paper dimension/coordinate strain arithmetic.
 pub mod paper_strain;
 /// Detached evaporative radial pigment redistribution and deposition.

@@ -129,6 +129,11 @@ loop. It predicts neither a Marangoni velocity nor a final ring deposit.
 idealized spherical-cap profiles at equal prescribed volume, including a
 single declared pinned-to-receding switch. It does not compute drying
 time, wetting forces, flow or final pigment deposition.
+[Through-thickness curl](through-thickness-curl-study.md) compares
+matched half-average preferred-strain profiles in a homogeneous
+small-slope beam, both free to bend and held flat. The exact moment,
+elastic mismatch and energy ledger does not infer real paper curl or
+moisture transport.
 [Anisotropic moisture restraint](anisotropic-moisture-restraint-study.md)
 compares a prescribed uniform moisture change in four flat aligned
 normal-plane-stress restraint conditions. Reciprocal normal compliance
