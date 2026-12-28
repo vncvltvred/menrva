@@ -2015,23 +2015,174 @@ pub(crate) fn verify_earlier_copy(stage: &crate::gallery::EarlierCopyStage, capt
     Ok(())
 }
 
-/// The Gallery alone creates this fresh directory, holds its import journal
-/// and removes it on failure. No direct restore over any existing artwork.
+/// The actual exclusive restore members. A failed extraction can clean
+/// its own partial writes without relying on the manifest's destination
+/// names as deletion authority. No per-file whole-directory rescan.
+struct RestoreInventory {
+    root: PartParent,
+    directories: std::collections::BTreeMap<String, PartParent>,
+    files: std::collections::BTreeMap<String, crate::storage::OwnedPath>,
+}
+
+impl RestoreInventory {
+    fn new(stage: &crate::gallery::NativeRestoreStage) -> Result<Self> {
+        stage.verify()?;
+        let root = PartParent::open(stage.path())?;
+        stage.verify()?;
+        Ok(Self { root, directories: Default::default(), files: Default::default() })
+    }
+
+    fn create(&mut self, stage: &crate::gallery::NativeRestoreStage, name: &str, data: &[u8]) -> Result<()> {
+        if !safe_name(name) || self.files.contains_key(name) {
+            return Err(invalid("unsafe or repeated restore name")); // i18n: literal — archive validation diagnostic
+        }
+        stage.verify()?;
+        self.root.verify()?;
+        let (folder, leaf) = name.rsplit_once('/').map_or((None, name), |(folder, leaf)| (Some(folder), leaf));
+        let parent = if let Some(folder) = folder {
+            if !self.directories.contains_key(folder) {
+                let path = stage.path().join(folder);
+                // Never adopt an existing unknown directory even if empty.
+                fs::create_dir(&path)?;
+                let pin = PartParent::open(&path)?;
+                stage.verify()?;
+                self.directories.insert(folder.to_owned(), pin);
+            }
+            self.directories.get(folder).ok_or(NativeBackupError::Changed)?
+        } else {
+            &self.root
+        };
+        let leaf = std::ffi::OsStr::new(leaf);
+        let path = stage.path().join(name);
+        let mut file = parent.create_exclusive(leaf)?;
+        let written = file.write_all(data).and_then(|()| file.sync_all());
+        // Even a partial failed write has an actual file owner. If no
+        // receipt could be acquired, the exact-inventory gate will not
+        // authorize deleting this unknown path.
+        let owner = crate::storage::OwnedPath::from_open_file(&path, &file)?;
+        self.files.insert(name.to_owned(), owner);
+        written?;
+        self.files.get(name).ok_or(NativeBackupError::Changed)?.verify()?;
+        parent.verify()?;
+        stage.verify()?;
+        Ok(())
+    }
+
+    fn verify(&self, stage: &crate::gallery::NativeRestoreStage, journal: &str) -> Result<()> {
+        stage.verify()?;
+        self.root.verify()?;
+        let mut seen = BTreeSet::new();
+        let mut folders = BTreeSet::new();
+        let mut held_journal = false;
+        let file = |name: String, seen: &mut BTreeSet<String>| -> Result<()> {
+            if !seen.insert(name.clone()) {
+                return Err(NativeBackupError::Changed);
+            }
+            self.files.get(&name).ok_or(NativeBackupError::Changed)?.verify()?;
+            Ok(())
+        };
+        for e in fs::read_dir(stage.path())? {
+            let e = e?;
+            let name = e.file_name().into_string().map_err(|_| invalid("unexpected restore file"))?;
+            let kind = e.file_type()?;
+            if name == journal && kind.is_file() {
+                if held_journal {
+                    return Err(NativeBackupError::Changed);
+                }
+                held_journal = true;
+            } else if kind.is_dir() {
+                if !folders.insert(name.clone()) {
+                    return Err(NativeBackupError::Changed);
+                }
+                let pin = self.directories.get(&name).ok_or(NativeBackupError::Changed)?;
+                pin.verify()?;
+                for part in fs::read_dir(e.path())? {
+                    let part = part?;
+                    if !part.file_type()?.is_file() {
+                        return Err(NativeBackupError::Changed);
+                    }
+                    let leaf = part.file_name().into_string().map_err(|_| invalid("unexpected restore file"))?;
+                    file(format!("{name}/{leaf}"), &mut seen)?;
+                }
+                pin.verify()?;
+            } else if kind.is_file() {
+                file(name, &mut seen)?;
+            } else {
+                return Err(NativeBackupError::Changed);
+            }
+        }
+        if !held_journal || folders.len() != self.directories.len() || seen.len() != self.files.len() {
+            return Err(NativeBackupError::Changed);
+        }
+        self.root.verify()?;
+        stage.verify()?;
+        Ok(())
+    }
+
+    fn discard(self, stage: &crate::gallery::NativeRestoreStage, journal: &str) -> Result<()> {
+        // Do not even begin cleanup if an unadmitted entry or different
+        // owner is present. Reclaim only exact files, then empty pinned
+        // directories. Never recursively walk an unknown subtree.
+        self.verify(stage, journal)?;
+        for (name, owner) in self.files {
+            stage.verify()?;
+            self.root.verify()?;
+            if let Some((folder, _)) = name.rsplit_once('/') {
+                self.directories.get(folder).ok_or(NativeBackupError::Changed)?.verify()?;
+            }
+            owner.remove()?;
+        }
+        for (_, directory) in self.directories {
+            stage.verify()?;
+            self.root.verify()?;
+            directory.verify()?;
+            fs::remove_dir(&directory.path)?;
+        }
+        stage.verify()?;
+        Ok(())
+    }
+}
+
+/// The Gallery alone reserves the exact fresh directory and its dedicated
+/// held journal. The bool reports that exact failed extraction cleanup has
+/// left only that journal to remove; unknown contents remain retained.
 pub(crate) fn restore_into_new_gallery_folder(
     archive: &Path,
-    root: &Path,
+    stage: &crate::gallery::NativeRestoreStage,
+    journal: &str,
+    cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(f32),
+) -> (Result<NativeBackupReceipt>, bool) {
+    let mut inventory = match RestoreInventory::new(stage) {
+        Ok(inventory) => inventory,
+        Err(e) => return (Err(e), false),
+    };
+    let result = restore_gallery_files(archive, stage, &mut inventory, journal, cancelled, progress);
+    let empty = if result.is_err() {
+        match inventory.discard(stage, journal) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("native backup stage cleanup withheld or incomplete: {e}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    (result, empty)
+}
+
+fn restore_gallery_files(
+    archive: &Path,
+    stage: &crate::gallery::NativeRestoreStage,
+    inventory: &mut RestoreInventory,
     journal: &str,
     cancelled: &dyn Fn() -> bool,
     progress: &dyn Fn(f32),
 ) -> Result<NativeBackupReceipt> {
-    let initial = fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
-    if initial.len() != 1
-        || !initial
-            .iter()
-            .all(|e| e.file_name() == std::ffi::OsStr::new(journal) && e.file_type().is_ok_and(|t| t.is_file()))
-    {
-        return Err(invalid("restore requires a fresh, held Gallery import directory"));
-    }
+    let root = stage.path();
+    // The initial empty set plus actual owned held journal is admitted.
+    inventory.verify(stage, journal)?;
     let (zip, manifest, bytes) = read_archive(archive)?;
     let mut wrote = 0usize;
     // The document is written last; the import journal hides the entire
@@ -2043,52 +2194,30 @@ pub(crate) fn restore_into_new_gallery_folder(
         .chain(manifest.files.iter().filter(|e| e.name == "artwork.json"))
     {
         check_cancel(cancelled)?;
+        stage.verify()?;
         let data = entry_bytes(&zip, e)?;
-        create_verified_file(root, &e.name, &data)?;
+        inventory.create(stage, &e.name, &data)?;
         wrote += 1;
         progress(wrote as f32 / manifest.files.len() as f32 * 0.75);
+        stage.verify()?;
     }
     drop(zip);
+    inventory.verify(stage, journal)?;
     let actual = plan(root, cancelled)?;
     verify_files(root, &actual, &manifest, cancelled)?;
     check_cancel(cancelled)?;
+    inventory.verify(stage, journal)?;
     let thumbnail = verify_native_restore(root, &actual)?;
     // Staging the native reader must not modify the retained artwork files.
     verify_files(root, &actual, &manifest, cancelled)?;
-    let mut after = BTreeSet::new();
-    for e in fs::read_dir(root)? {
-        let e = e?;
-        let name = e.file_name().into_string().map_err(|_| invalid("unexpected restore file"))?;
-        if name == journal && e.file_type()?.is_file() {
-            continue;
-        }
-        if e.file_type()?.is_dir() && matches!(name.as_str(), "layers" | "history" | "about") {
-            for part in fs::read_dir(e.path())? {
-                let part = part?;
-                if !part.file_type()?.is_file() {
-                    return Err(invalid("unexpected restore subdirectory"));
-                }
-                let leaf = part.file_name().into_string().map_err(|_| invalid("unexpected restore file"))?;
-                after.insert(format!("{name}/{leaf}"));
-                if after.len() > MAX_FILES {
-                    return Err(NativeBackupError::Limit);
-                }
-            }
-        } else if e.file_type()?.is_file() {
-            after.insert(name);
-        } else {
-            return Err(invalid("unexpected restore owner"));
-        }
-        if after.len() > MAX_FILES {
-            return Err(NativeBackupError::Limit);
-        }
-    }
-    if after.iter().ne(actual.names.iter()) {
-        return Err(invalid("native restore changed its saved file set"));
-    }
     check_cancel(cancelled)?;
+    inventory.verify(stage, journal)?;
     publish_restored_thumbnail(root, thumbnail, manifest.files.iter().find(|e| e.name == "thumbnail.png"))?;
-    progress(1.0);
+    // The independently verified derived cover may have changed. The
+    // original saved marker and stage must still be the same; no external
+    // observer callback occurs before the actual Gallery publication.
+    inventory.files.get("artwork.json").ok_or(NativeBackupError::Changed)?.verify()?;
+    stage.verify()?;
     Ok(receipt(&manifest, &bytes))
 }
 
@@ -3269,6 +3398,237 @@ mod strict_archive_tests {
         publish_restored_thumbnail(&made, RestoredThumbnail::Private(None), Some(&prior)).unwrap();
         assert!(!made.join("thumbnail.png").exists());
         assert!(made.join("artwork.json").exists());
+        assert_eq!(gpu.errors(), 0);
+        drop(gallery);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn actual_native_backup_restore_refuses_changed_stage_keeps_unknown_contents_and_retries() {
+        use crate::history_size_tests::{gpu, new_canvas, opened};
+        use std::{
+            cell::{Cell, RefCell},
+            time::{Duration, SystemTime},
+        };
+        let gpu = gpu().expect("actual GPU for native backup restore");
+        let root = folder("backup-restore-owned-stage");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let archive = root.join("source.pcbak");
+        let s = new_canvas(&gpu, 12, 10);
+        let id = s.shared.lock().doc.current().0;
+        s.set_color(0.0, 0.0, 1.0);
+        assert!(s.fill_layer(id));
+        let blue = s.copy_layer_contents(id).unwrap().rgba;
+        assert_eq!(blue, [0, 0, 255, 255].repeat(120));
+        assert!(s.save_if_idle(text(&source)).unwrap());
+        drop(s);
+        let expected = export_saved_native_backup(&source, &archive, &|| false, &|_| {}).unwrap();
+        let archive_bytes = fs::read(&archive).unwrap();
+        let original = fs::read(source.join("artwork.json")).unwrap();
+        let one_stage = |gallery: &Path| {
+            let dirs: Vec<_> = fs::read_dir(gallery)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .filter(|entry| entry.file_type().unwrap().is_dir())
+                .map(|entry| entry.path())
+                .collect();
+            assert_eq!(dirs.len(), 1, "one actual reserved Gallery child");
+            dirs[0].clone()
+        };
+
+        // Ordinary cancellation after a real member was written removes
+        // exactly our owned partial stage, including its held journal.
+        let cancel_root = root.join("cancelled");
+        let gallery = crate::ArtworkStore::open(text(&cancel_root));
+        let cancel = Cell::new(false);
+        let outcome = gallery.restore_native_backup(&archive, None, &|| cancel.get(), &|done| {
+            assert!(done > 0.0 && done < 1.0);
+            assert!(one_stage(&cancel_root).join("making.run").is_file());
+            cancel.set(true);
+        });
+        assert!(matches!(outcome, Err(NativeBackupError::Cancelled)));
+        assert!(cancel.get());
+        assert_eq!(fs::read_dir(&cancel_root).unwrap().count(), 0);
+        drop(gallery);
+
+        // A stack ceases to be a valid Gallery container without moving
+        // its directory. Do not silently publish a child into it or root.
+        let stack_root = root.join("stack-target");
+        let gallery = crate::ArtworkStore::open_keeping_empty_stacks(text(&stack_root));
+        let stack = gallery.stack(Vec::new());
+        let stack_dir = PathBuf::from(&stack);
+        let marker = stack_dir.join("stack.json");
+        let name = fs::read(&marker).unwrap();
+        let failed = gallery.restore_native_backup(&archive, Some(stack.clone()), &|| false, &|done| {
+            if done == 0.75 {
+                fs::remove_file(&marker).unwrap();
+            }
+        });
+        assert!(failed.is_err() && !marker.exists());
+        let stage = one_stage(&stack_dir);
+        assert_eq!(fs::read(stage.join("artwork.json")).unwrap(), original);
+        assert_eq!(fs::read(stage.join("making.run")).unwrap(), b"menrva-native-backup-restore/1");
+        fs::write(&marker, &name).unwrap();
+        assert!(gallery.list(Some(stack)).is_empty());
+        drop(gallery);
+
+        #[cfg(unix)]
+        {
+            // An exact directory reservation has been moved after the actual
+            // last extracted member; a same-name foreign artwork takes its
+            // place. Refusal must not remove its files or admit it as success.
+            let replaced_root = root.join("replaced");
+            let retained = root.join("displaced-stage");
+            let gallery = crate::ArtworkStore::open(text(&replaced_root));
+            let changed = RefCell::new(None);
+            let outcome = gallery.restore_native_backup(&archive, None, &|| false, &|done| {
+                if done == 0.75 {
+                    let path = one_stage(&replaced_root);
+                    fs::rename(&path, &retained).unwrap();
+                    fs::create_dir(&path).unwrap();
+                    fs::write(path.join("artwork.json"), &original).unwrap();
+                    fs::write(path.join("foreign"), b"unrelated replacement bytes").unwrap();
+                    changed.replace(Some(path));
+                }
+            });
+            assert!(outcome.is_err());
+            let replaced = changed.into_inner().expect("actual completed extraction boundary");
+            assert_eq!(fs::read(replaced.join("foreign")).unwrap(), b"unrelated replacement bytes");
+            assert_eq!(fs::read(replaced.join("artwork.json")).unwrap(), original);
+            assert_eq!(fs::read(retained.join("artwork.json")).unwrap(), original);
+            assert!(retained.join("making.run").is_file());
+            drop(gallery);
+        }
+
+        // The same held directory may contain an unadmitted member, or a
+        // valid exact-byte/time replacement for our completed document.
+        // Neither an existing name nor a matching manifest grants deletion
+        // authority over that replacement; retain the original evidence.
+        for &substitute in if cfg!(unix) { &[false, true][..] } else { &[false][..] } {
+            let gallery_root = root.join(if substitute { "substitute" } else { "foreign-entry" });
+            let gallery = crate::ArtworkStore::open(text(&gallery_root));
+            let saved_marker = root.join("displaced-document");
+            let changed = RefCell::new(None);
+            let outcome = gallery.restore_native_backup(&archive, None, &|| false, &|done| {
+                if done == 0.75 {
+                    let path = one_stage(&gallery_root);
+                    if substitute {
+                        let marker = path.join("artwork.json");
+                        let modified = fs::metadata(&marker).unwrap().modified().unwrap();
+                        fs::rename(&marker, &saved_marker).unwrap();
+                        fs::write(&marker, &original).unwrap();
+                        fs::File::options().write(true).open(&marker).unwrap().set_modified(modified).unwrap();
+                    } else {
+                        fs::write(path.join("foreign"), b"unadmitted contents").unwrap();
+                    }
+                    changed.replace(Some(path));
+                }
+            });
+            assert!(outcome.is_err());
+            let stage = changed.into_inner().expect("actual complete extracted stage");
+            assert_eq!(fs::read(stage.join("artwork.json")).unwrap(), original);
+            assert_eq!(fs::read(stage.join("making.run")).unwrap(), b"menrva-native-backup-restore/1");
+            if substitute {
+                assert_eq!(fs::read(&saved_marker).unwrap(), original);
+            } else {
+                assert_eq!(fs::read(stage.join("foreign")).unwrap(), b"unadmitted contents");
+            }
+            assert!(gallery.list(None).is_empty());
+            drop(gallery);
+
+            // Unlike the dedicated restore marker, an ordinary abandoned
+            // incomplete import still has its existing expiry behavior.
+            let ordinary = gallery_root.join("ordinary-abandoned-import");
+            fs::create_dir(&ordinary).unwrap();
+            fs::write(ordinary.join("making.run"), b"not-the-current-run").unwrap();
+            let later = crate::ArtworkStore::opened_at(
+                gallery_root.clone(),
+                SystemTime::now() + Duration::from_secs(7 * 24 * 3600),
+            );
+            assert!(!ordinary.exists());
+            assert!(stage.join("making.run").is_file());
+            assert!(later.list(None).is_empty());
+            assert_eq!(fs::read(stage.join("artwork.json")).unwrap(), original);
+            if !substitute {
+                assert_eq!(fs::read(stage.join("foreign")).unwrap(), b"unadmitted contents");
+                // Restore from the untouched original archive, rather than
+                // authorizing a retained stage with unknown contents.
+                let completed = Cell::new(false);
+                let (path, receipt) = later
+                    .restore_native_backup(&archive, None, &|| false, &|done| {
+                        if done == 1.0 {
+                            let shown = later.list(None);
+                            assert_eq!(shown.len(), 1, "100% means the real verified copy is visible");
+                            completed.set(true);
+                        }
+                    })
+                    .unwrap();
+                assert!(completed.get());
+                assert_eq!(receipt, expected);
+                let path = PathBuf::from(path);
+                assert_ne!(path, stage);
+                let revived = opened(&path, &gpu);
+                assert_eq!(revived.copy_layer_contents(id).unwrap().rgba, blue);
+                drop(revived);
+                assert_eq!(fs::read(stage.join("foreign")).unwrap(), b"unadmitted contents");
+            }
+        }
+        assert_eq!(fs::read(&archive).unwrap(), archive_bytes);
+        assert_eq!(fs::read(source.join("artwork.json")).unwrap(), original);
+        assert_eq!(gpu.errors(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_native_backup_restore_completion_callback_cannot_adopt_a_replacement_artwork() {
+        use crate::history_size_tests::{gpu, new_canvas, opened};
+        use std::cell::RefCell;
+        let gpu = gpu().expect("actual GPU for native backup publication");
+        let root = folder("backup-restore-completed-owner");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("source");
+        let archive = root.join("source.pcbak");
+        let s = new_canvas(&gpu, 12, 10);
+        let id = s.shared.lock().doc.current().0;
+        s.set_color(1.0, 0.0, 0.0);
+        assert!(s.fill_layer(id));
+        let red = s.copy_layer_contents(id).unwrap().rgba;
+        assert!(s.save_if_idle(text(&source)).unwrap());
+        drop(s);
+        export_saved_native_backup(&source, &archive, &|| false, &|_| {}).unwrap();
+        let archive_bytes = fs::read(&archive).unwrap();
+        let original = fs::read(source.join("artwork.json")).unwrap();
+        let gallery_root = root.join("gallery");
+        let gallery = crate::ArtworkStore::open(text(&gallery_root));
+        let retained = root.join("published-original");
+        let replacement = RefCell::new(None);
+        let result = gallery.restore_native_backup(&archive, None, &|| false, &|done| {
+            if done == 1.0 {
+                let rows = gallery.list(None);
+                let [crate::GalleryEntry::Artwork { artwork }] = rows.as_slice() else {
+                    panic!("actual published native restore at completion");
+                };
+                let path = PathBuf::from(&artwork.dir);
+                assert!(!path.join("making.run").exists());
+                fs::rename(&path, &retained).unwrap();
+                fs::create_dir(&path).unwrap();
+                fs::write(path.join("artwork.json"), &original).unwrap();
+                fs::write(path.join("foreign"), b"replacement belongs to another owner").unwrap();
+                replacement.replace(Some(path));
+            }
+        });
+        assert!(result.is_err(), "completion receipt is not a later pathname lookup");
+        let replacement = replacement.into_inner().expect("actual final native progress");
+        assert_eq!(fs::read(replacement.join("foreign")).unwrap(), b"replacement belongs to another owner");
+        assert_eq!(fs::read(replacement.join("artwork.json")).unwrap(), original);
+        assert_eq!(fs::read(retained.join("artwork.json")).unwrap(), original);
+        let revived = opened(&retained, &gpu);
+        assert_eq!(revived.copy_layer_contents(id).unwrap().rgba, red);
+        drop(revived);
+        assert_eq!(fs::read(&archive).unwrap(), archive_bytes);
+        assert_eq!(fs::read(source.join("artwork.json")).unwrap(), original);
         assert_eq!(gpu.errors(), 0);
         drop(gallery);
         fs::remove_dir_all(root).unwrap();

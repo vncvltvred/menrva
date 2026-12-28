@@ -47,6 +47,10 @@ const MAX_ORDER_BYTES: usize = 16 * 1024 * 1024;
 /// a run that has ended (the app stopped mid-import) is taken away by the gallery a day on, unless
 /// it got to its end (see [`sweep_imports`]).
 const MAKING: &str = "making.run";
+/// Native backup restore is verified before publication. An uncertain or
+/// interrupted stage is retained hidden, never auto-published or expired
+/// by the generic import sweep. The original portable archive stays intact.
+const NATIVE_BACKUP_RESTORE: &str = "menrva-native-backup-restore/1";
 /// The note earlier versions keep instead of [`MAKING`], read as it is. They take away every folder
 /// another run left it in, whole or not: one this version left under that name (the app stopped just
 /// as an import ended), opened by one of them, was a whole artwork lost. Under a name of its own they
@@ -711,6 +715,7 @@ fn sweep_imports(root: &Path, now: SystemTime) {
     for dir in gallery_folders(root) {
         if let Some(run) = making_run(&dir)
             && run.trim() != own
+            && run != NATIVE_BACKUP_RESTORE
             && !is_link(&dir)
             && !note_held(&dir)
         {
@@ -1649,6 +1654,10 @@ struct DuplicateStage {
 
 impl DuplicateStage {
     fn reserve(path: &Path) -> std::io::Result<Self> {
+        Self::reserve_with_note(path, std::process::id().to_string().as_bytes())
+    }
+
+    fn reserve_with_note(path: &Path, journal: &[u8]) -> std::io::Result<Self> {
         use std::io::Write as _;
         fs::create_dir(path)?;
         let dir = DuplicateDir::capture(path)?;
@@ -1662,10 +1671,7 @@ impl DuplicateStage {
                 return Err(e);
             }
         };
-        let written = note
-            .write_all(std::process::id().to_string().as_bytes())
-            .and_then(|()| note.flush())
-            .and_then(|()| note.sync_new(&mark));
+        let written = note.write_all(journal).and_then(|()| note.flush()).and_then(|()| note.sync_new(&mark));
         let identity = note.owned_path(&mark);
         drop(note);
         let mark = match (written, identity) {
@@ -5663,6 +5669,81 @@ impl ArtworkStore {
     }
 }
 
+/// Actual fresh native-backup directory and its dedicated held journal.
+/// Keep the Gallery's original root and destination container throughout.
+pub(crate) struct NativeRestoreStage {
+    root: DuplicateDir,
+    parent: DuplicateDir,
+    stage: DuplicateStage,
+}
+
+fn verify_native_restore_parent(root: &DuplicateDir, parent: &DuplicateDir) -> std::io::Result<()> {
+    root.verify()?;
+    parent.verify()?;
+    if root.path != parent.path
+        && (parent.path.parent() != Some(root.path.as_path())
+            || listing_controls(&parent.path) != Some((false, true))
+            || being_made(&parent.path))
+    {
+        return Err(duplicate_error("original native restore stack changed")); // i18n: literal — internal custody diagnostic
+    }
+    Ok(())
+}
+
+impl NativeRestoreStage {
+    pub(crate) fn path(&self) -> &Path {
+        &self.stage.dir.path
+    }
+
+    pub(crate) fn verify(&self) -> std::io::Result<()> {
+        verify_native_restore_parent(&self.root, &self.parent)?;
+        self.stage.verify()?;
+        verify_native_restore_parent(&self.root, &self.parent)
+    }
+
+    // Native extraction has already reclaimed its exact admitted files
+    // and empty subdirectories. We own only this verified journal now,
+    // never authority to recursively erase a replacement or unknown entry.
+    fn discard_empty(self) -> std::io::Result<()> {
+        self.verify()?;
+        let mut entries = fs::read_dir(self.path())?;
+        match (entries.next(), entries.next()) {
+            (Some(Ok(entry)), None)
+                if entry.file_name() == std::ffi::OsStr::new(MAKING) && entry.file_type()?.is_file() =>
+            {
+                ()
+            }
+            _ => return Err(duplicate_error("restore stage is not empty apart from its journal")), // i18n: literal — internal custody diagnostic
+        }
+        drop(entries);
+        self.verify()?;
+        let NativeRestoreStage { root, parent, stage: DuplicateStage { dir, mark, held } } = self;
+        drop(held);
+        root.verify()?;
+        parent.verify()?;
+        dir.verify()?;
+        mark.remove()?;
+        let removed = root
+            .verify()
+            .and_then(|_| parent.verify())
+            .and_then(|_| dir.verify())
+            .and_then(|_| fs::remove_dir(&dir.path));
+        if let Err(e) = removed {
+            // An entry arrived or the nonrecursive removal refused. Only
+            // restore our dedicated marker in the same verified directory,
+            // and never overwrite any other journal. Leave contents alone.
+            if root.verify().is_ok() && parent.verify().is_ok() && dir.verify().is_ok() {
+                let path = dir.path.join(MAKING);
+                if let Err(keep) = crate::storage::write_new_export_bytes(&path, NATIVE_BACKUP_RESTORE.as_bytes()) {
+                    log::warn!("could not keep retained native restore marker: {keep}");
+                }
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
 /// Separate native saved-project backup admission, not a compatible image
 /// or layered-package import. A fresh Gallery import journal is acquired
 /// before extraction, and an unknown/stale requested stack is refused.
@@ -5676,7 +5757,7 @@ impl ArtworkStore {
     ) -> Result<(String, crate::NativeBackupReceipt), crate::NativeBackupError> {
         use crate::NativeBackupError as Error;
         let invalid = |s: &str| Error::Invalid(s.to_owned());
-        let dest = {
+        let restoring = {
             let _keeping = keeping();
             let root = fs::canonicalize(&self.root)?;
             let parent = match folder {
@@ -5693,39 +5774,78 @@ impl ArtworkStore {
                     }
                     path
                 }
-                None => root,
+                None => root.clone(),
             };
-            let dest = parent.join(fresh_name());
-            fs::create_dir(&dest)?;
-            dest
+            let root = DuplicateDir::capture(&root)?;
+            let parent = DuplicateDir::capture(&parent)?;
+            verify_native_restore_parent(&root, &parent)?;
+            let stage =
+                DuplicateStage::reserve_with_note(&parent.path.join(fresh_name()), NATIVE_BACKUP_RESTORE.as_bytes())?;
+            let restoring = NativeRestoreStage { root, parent, stage };
+            restoring.verify().inspect_err(|e| {
+                log::warn!("native backup reservation refused at {}: {e}", restoring.path().display());
+            })?;
+            restoring
         };
-        let importing = Importing::begin(&dest);
-        if importing.held.is_none() {
-            drop(importing);
-            let _ = fs::remove_dir_all(&dest);
-            return Err(invalid("could not hold a fresh Gallery import journal"));
-        }
-        match crate::project::native_backup::restore_into_new_gallery_folder(
-            archive, &dest, MAKING, cancelled, progress,
-        ) {
+        let destination = restoring.path().to_path_buf();
+        let (result, empty) = crate::project::native_backup::restore_into_new_gallery_folder(
+            archive, &restoring, MAKING, cancelled, progress,
+        );
+        match result {
             Ok(receipt) => {
-                importing.done();
-                if being_made(&dest) {
-                    // Keep the verified hidden folder, rather than deleting
-                    // a successfully restored project if publication fails.
-                    return Err(invalid("restored project retained, but the Gallery could not publish it"));
-                }
-                if read_artwork(&dest).is_none() {
+                // Capture the exact already verified member and document
+                // before clearing its actual held journal, never afterwards.
+                let kept = (|| -> Result<_, Error> {
+                    let _keeping = keeping();
+                    restoring.verify()?;
+                    let member = DuplicateDir::capture(restoring.path())?;
+                    if !restoring.stage.dir.same_owner(&member) {
+                        return Err(Error::Changed);
+                    }
+                    let marker = GalleryArtworkMarker::capture(&member)?;
+                    restoring.verify()?;
+                    marker.verify_at(&member.path.join(ARTWORK_FILE))?;
+                    let NativeRestoreStage { root, parent, stage } = restoring;
+                    stage.publish()?;
+                    Ok((root, parent, member, marker))
+                })()
+                .inspect_err(|e| {
+                    log::warn!("native backup publication refused at {}: {e}", destination.display());
+                })?;
+                let (root, parent, member, marker) = kept;
+                let verify_publication = || -> Result<(), Error> {
+                    let _keeping = keeping();
+                    verify_native_restore_parent(&root, &parent)?;
+                    member.verify()?;
+                    marker.verify_at(&member.path.join(ARTWORK_FILE))?;
+                    if being_made(&member.path) {
+                        return Err(invalid("restored project retained, but the Gallery could not publish it"));
+                    }
+                    member.verify()?;
+                    verify_native_restore_parent(&root, &parent)?;
+                    Ok(())
+                };
+                verify_publication()?;
+                if read_artwork(&member.path).is_none() {
                     return Err(invalid("restored project retained, but the Gallery could not read its header"));
                 }
-                Ok((dest.to_string_lossy().into_owned(), receipt))
+                verify_publication()?;
+                // Report completion only after actual publication. An
+                // observer at 100% cannot grant authority over a new occupant.
+                progress(1.0);
+                verify_publication().inspect_err(|e| {
+                    log::warn!("native backup completed owner changed at {}: {e}", destination.display());
+                })?;
+                Ok((member.path.to_string_lossy().into_owned(), receipt))
             }
             Err(e) => {
-                drop(importing);
-                // Only our freshly allocated private directory is removed.
-                // The archive, destination stack and old projects are not touched.
-                if let Err(clean) = fs::remove_dir_all(&dest) {
-                    log::warn!("native backup cleanup: {clean}");
+                let _keeping = keeping();
+                if empty {
+                    if let Err(clean) = restoring.discard_empty() {
+                        log::warn!("native backup cleanup retained at {}: {clean}", destination.display());
+                    }
+                } else {
+                    log::warn!("native backup restore retained uncertain stage at {}", restoring.path().display());
                 }
                 Err(e)
             }

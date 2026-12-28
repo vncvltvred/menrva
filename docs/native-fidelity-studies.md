@@ -17,6 +17,17 @@ fresh Gallery destination hidden until source and actual native renderer
 admission pass. An archive cannot write over another artwork or escape the
 new project folder. Keep a separate ordinary compatible export for sharing.
 
+A refused restore removes only the admitted partial files and its own empty
+staging directory. If ownership cannot be verified, or the app stops during
+restore, the dedicated `making.run` journal keeps that staging folder hidden
+and prevents automatic expiry or publication on restart. Keep the original
+`.pcbak` archive and retry its import into the Gallery. For a refused restore
+the log records the uncertain staging location; after a process interruption
+the dedicated journal identifies retained stages in the actual Gallery folder.
+Copy any retained folder for offline inspection before making changes;
+do not clear the journal to force an unverified artwork into the Gallery. This retention policy is specific to native-backup restores;
+ordinary imports keep their existing cleanup behavior.
+
 Initial admitted scope: ordinary 2D native documents up to 1024 × 1024,
 128 layers, 2048 files, and 256 MiB total stored payload. Model, Board,
 external plugin-owned data, retained crop and off-canvas layers are not
