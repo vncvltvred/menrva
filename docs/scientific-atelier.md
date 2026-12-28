@@ -144,6 +144,11 @@ infinitesimal sinusoidal stability of two thin stiff films on ideal
 elastic half-spaces. An exact onset classification and neutral-edge
 wavelength interval do not infer physical wrinkles, growth or paint
 curing and transport.
+[Cylindrical pore entry and history](capillary-pore-hysteresis-study.md)
+compares exact advancing/receding pressure thresholds and three
+paths to the same pressure, with cylinder-volume weighted liquid
+fractions and explicit marginal endpoints. It does not simulate
+actual paper absorption, flow or trapping.
 [Anisotropic moisture restraint](anisotropic-moisture-restraint-study.md)
 compares a prescribed uniform moisture change in four flat aligned
 normal-plane-stress restraint conditions. Reciprocal normal compliance

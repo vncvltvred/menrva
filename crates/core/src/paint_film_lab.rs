@@ -4,6 +4,8 @@
 //! calibrated surface, canvas mutation, profile inference or file I/O.
 use std::fmt;
 
+/// Detached quasistatic cylindrical pore entry and displacement history.
+pub mod capillary_hysteresis;
 /// Detached matched-elastic existing channel crack energy comparison.
 pub mod channel_energy;
 /// Detached equal-volume spherical-cap contact-line geometry.

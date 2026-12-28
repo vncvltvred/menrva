@@ -5,6 +5,8 @@ use menrva_core::{
     paint_film_lab::{self as lab, Film, LabError, MediumState},
     tr,
 };
+mod capillary_hysteresis;
+use capillary_hysteresis::CapillaryHysteresisPanel;
 mod channel_energy;
 use channel_energy::ChannelEnergyPanel;
 mod contact_line;
@@ -84,9 +86,10 @@ enum Page {
     MoistureCurl,
     Relaxation,
     Wrinkling,
+    CapillaryHysteresis,
 }
 impl Page {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 28] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -114,6 +117,7 @@ impl Page {
         Self::MoistureCurl,
         Self::Relaxation,
         Self::Wrinkling,
+        Self::CapillaryHysteresis,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -143,6 +147,7 @@ impl Page {
             Self::MoistureCurl => tr("Through-thickness curl"),
             Self::Relaxation => tr("Stress relaxation"),
             Self::Wrinkling => tr("Wrinkle onset"),
+            Self::CapillaryHysteresis => tr("Pore entry & history"),
             Self::Hygroelastic => tr("Anisotropic moisture restraint"),
         }
     }
@@ -182,6 +187,7 @@ pub(crate) struct FilmPanel {
     moisture_curl: MoistureCurlPanel,
     relaxation: RelaxationPanel,
     wrinkling: WrinklingPanel,
+    capillary_hysteresis: CapillaryHysteresisPanel,
     hygroelastic: HygroelasticPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
@@ -225,6 +231,7 @@ impl Default for FilmPanel {
             moisture_curl: MoistureCurlPanel::default(),
             relaxation: RelaxationPanel::default(),
             wrinkling: WrinklingPanel::default(),
+            capillary_hysteresis: CapillaryHysteresisPanel::default(),
             hygroelastic: HygroelasticPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
@@ -303,6 +310,7 @@ impl FilmPanel {
             Page::MoistureCurl => self.moisture_curl.show(ui),
             Page::Relaxation => self.relaxation.show(ui),
             Page::Wrinkling => self.wrinkling.show(ui),
+            Page::CapillaryHysteresis => self.capillary_hysteresis.show(ui),
             Page::Hygroelastic => self.hygroelastic.show(ui),
         }
     }
@@ -557,6 +565,7 @@ mod tests {
         let moisture_curl_before = panel.moisture_curl.evidence();
         let relaxation_before = panel.relaxation.evidence();
         let wrinkling_before = panel.wrinkling.evidence();
+        let capillary_hysteresis_before = panel.capillary_hysteresis.evidence();
         let hygroelastic_before = panel.hygroelastic.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
@@ -588,6 +597,7 @@ mod tests {
             Page::MoistureCurl,
             Page::Relaxation,
             Page::Wrinkling,
+            Page::CapillaryHysteresis,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -610,6 +620,11 @@ mod tests {
             );
             assert_eq!(panel.relaxation.evidence(), relaxation_before, "navigation does not evaluate stress histories");
             assert_eq!(panel.wrinkling.evidence(), wrinkling_before, "navigation does not evaluate wrinkle onset");
+            assert_eq!(
+                panel.capillary_hysteresis.evidence(),
+                capillary_hysteresis_before,
+                "navigation does not evaluate pore histories"
+            );
             assert_eq!(
                 panel.hygroelastic.evidence(),
                 hygroelastic_before,
