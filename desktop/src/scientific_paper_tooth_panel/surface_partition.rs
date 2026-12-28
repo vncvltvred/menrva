@@ -3,7 +3,7 @@ use super::{gray_image, short_hash};
 use egui::{Sense, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use menrva_core::{
     paper_tooth::{
-        CELLS, Fingerprint, Map, SIDE,
+        CELLS, Error, Field, Fingerprint, Map, SIDE,
         surface_partition::{self as study, Comparison, Curve, MAX_CUT, Partition},
     },
     tr,
@@ -41,7 +41,13 @@ impl Default for SurfacePartitionPanel {
     }
 }
 impl SurfacePartitionPanel {
-    fn refresh(&mut self, ctx: &egui::Context, map: &Map) -> Result<(), menrva_core::paper_tooth::Error> {
+    fn refresh(&mut self, ctx: &egui::Context, map: &Map) -> Result<(), Error> {
+        // The digest identifies the scalar samples, not their authored
+        // field. Uniform Height and Absorption can have identical bytes.
+        // Validate the field before either warmed numerical/texture key.
+        if map.field() != Field::Height {
+            return Err(Error::Field);
+        }
         let hash = map.fingerprint();
         if self.curve.as_ref().is_none_or(|c| c.source != hash) {
             self.curve = Some(study::curve(map)?);
@@ -86,7 +92,9 @@ impl SurfacePartitionPanel {
             return;
         }
         ui.small(tr("One rigid numerical height cut through the selected support map, independent of pressure, paint, stroke, absorption and fibers. White means at or above the cut; black means below. No real contact force or physical height is inferred."));
-        ui.small(format!("{} · SHA-256 {}…", tr("Study height source"), short_hash(map.fingerprint())));
+        if map.field() == Field::Height {
+            ui.small(format!("{} · SHA-256 {}…", tr("Study height source"), short_hash(map.fingerprint())));
+        }
         ui.add(egui::Slider::new(&mut self.cut, 0..=MAX_CUT).text(tr("Height cut code")));
         ui.horizontal_wrapped(|ui| {
             for (i, (cut, name)) in
@@ -197,15 +205,24 @@ fn table(ui: &mut Ui, a: &Partition, b: &Partition) {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
-    use menrva_core::paper_tooth::{Field, Preset};
+    use menrva_core::paper_tooth::{Maps, Preset};
 
-    fn frame(ctx: &Context, panel: &mut SurfacePartitionPanel, map: &Map, events: Vec<Event>) {
+    fn frame_output(
+        ctx: &Context,
+        panel: &mut SurfacePartitionPanel,
+        map: &Map,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
         let raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1100.))),
             events,
             ..Default::default()
         };
-        let mut out = ctx.clone().run_ui(raw, |ui| panel.show(ui, map));
+        ctx.clone().run_ui(raw, |ui| panel.show(ui, map))
+    }
+
+    fn frame(ctx: &Context, panel: &mut SurfacePartitionPanel, map: &Map, events: Vec<Event>) {
+        let mut out = frame_output(ctx, panel, map, events);
         out.textures_delta.clear();
     }
     fn click(ctx: &Context, panel: &mut SurfacePartitionPanel, map: &Map, index: usize) {
@@ -224,6 +241,134 @@ mod tests {
         }
         frame(ctx, panel, map, vec![]);
     }
+
+    #[test]
+    fn paper_surface_partition_native_warm_equal_digest_wrong_field_refusal_and_recovery() {
+        use egui::{Color32, FullOutput, ImageData, Shape, TextureId};
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut panel = SurfacePartitionPanel::default();
+        let height = Map::synthetic(Preset::Uniform, Field::Height);
+        let wrong = Map::synthetic(Preset::Uniform, Field::Absorption);
+        assert_eq!(height.field(), Field::Height);
+        assert_eq!(wrong.field(), Field::Absorption);
+        assert_ne!(height, wrong);
+        assert_eq!(height.pixels(), wrong.pixels());
+        assert_eq!(height.pixels(), &[128; CELLS]);
+        assert_eq!(height.fingerprint(), wrong.fingerprint());
+        assert_eq!(height.fingerprint().hex(), "9febfa442e392f042ed554036318921c8bbeb3192d4c4f23d5fa6c6ddb22aeb8");
+        assert!(matches!(study::curve(&wrong), Err(Error::Field)));
+        assert!(matches!(study::compare(&wrong, 128), Err(Error::Field)));
+        // Today's production PaperToothStudio always passes its Height
+        // slot, and Maps rejects cross-field replacement independently.
+        let mut maps = Maps::synthetic(Preset::Uniform);
+        let original = maps.clone();
+        assert!(matches!(maps.replace(Field::Height, wrong.clone()), Err(Error::Field)));
+        assert_eq!(maps, original);
+        assert_eq!(maps.get(Field::Height), &height);
+
+        fn draws(shape: &Shape, id: TextureId) -> bool {
+            match shape {
+                Shape::Mesh(mesh) => mesh.texture_id == id,
+                Shape::Rect(rect) => rect.fill_texture_id() == id,
+                Shape::Vec(children) => children.iter().any(|s| draws(s, id)),
+                _ => false,
+            }
+        }
+        fn text(shape: &Shape, query: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text().contains(query),
+                Shape::Vec(children) => children.iter().any(|s| text(s, query)),
+                _ => false,
+            }
+        }
+        let shows = |out: &FullOutput, id: TextureId| out.shapes.iter().any(|s| draws(&s.shape, id));
+        let has_label = |out: &FullOutput, query: &str| out.shapes.iter().any(|s| text(&s.shape, query));
+        let check_upload = |out: &FullOutput, id: TextureId, mask: &[u8]| {
+            let deltas = out.textures_delta.set.get(&id).expect("actual paper partition texture upload");
+            assert_eq!(deltas.len(), 1);
+            let d = &deltas[0];
+            let ImageData::Color(image) = &d.image;
+            assert_eq!(d.pos, None);
+            assert_eq!(d.options, TextureOptions::NEAREST);
+            assert_eq!(image.size, [SIDE; 2]);
+            assert_eq!(image.pixels, mask.iter().copied().map(Color32::from_gray).collect::<Vec<_>>());
+        };
+        frame(&ctx, &mut panel, &height, vec![]);
+        frame(&ctx, &mut panel, &height, vec![]);
+        let at = panel.buttons[0].unwrap().center();
+        frame(&ctx, &mut panel, &height, vec![Event::PointerMoved(at)]);
+        let pointer = |pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        frame(&ctx, &mut panel, &height, pointer(true));
+        let mut admitted = frame_output(&ctx, &mut panel, &height, pointer(false));
+        assert!(panel.enabled);
+        assert_eq!(panel.rebuilds, [1, 1]);
+        let curve = panel.curve.as_ref().unwrap().clone();
+        let ready = panel.ready.as_ref().unwrap();
+        let ids = [ready.actual.id(), ready.control.id()];
+        let comparison = ready.result.clone();
+        assert_eq!(ready.key, (height.fingerprint(), 128));
+        assert_eq!(comparison, study::compare(&height, 128).unwrap());
+        assert_eq!(comparison.actual.upper.cells, CELLS as u32);
+        check_upload(&admitted, ids[0], &comparison.actual.mask);
+        check_upload(&admitted, ids[1], &comparison.rank_bands.mask);
+        assert!(ids.into_iter().all(|id| shows(&admitted, id)));
+        admitted.textures_delta.clear();
+
+        // The former warmed cache had both exact digest/cut keys, so
+        // neither validating core calculation ran at all for Absorption.
+        assert_eq!(curve.source, wrong.fingerprint());
+        assert_eq!(panel.ready.as_ref().unwrap().key, (wrong.fingerprint(), 128));
+        assert!(matches!(panel.refresh(&ctx, &wrong), Err(Error::Field)));
+        assert_eq!(panel.curve.as_ref(), Some(&curve));
+        assert_eq!(panel.ready.as_ref().unwrap().result, comparison);
+        assert_eq!([panel.ready.as_ref().unwrap().actual.id(), panel.ready.as_ref().unwrap().control.id()], ids);
+        assert_eq!(panel.rebuilds, [1, 1]);
+        let mut unchanged = frame_output(&ctx, &mut panel, &height, vec![]);
+        assert!(ids.into_iter().all(|id| shows(&unchanged, id)
+            && !unchanged.textures_delta.set.contains_key(&id)
+            && !unchanged.textures_delta.free.contains(&id)));
+        assert_eq!(panel.rebuilds, [1, 1]);
+        unchanged.textures_delta.clear();
+
+        // Invoke the real panel UI with the invalid typed source. Refusal
+        // does not present the warmed Height result or a false height
+        // source digest. The pre-existing error path clears hidden cache.
+        let mut refused = frame_output(&ctx, &mut panel, &wrong, vec![]);
+        assert!(panel.enabled);
+        assert!(panel.curve.is_none() && panel.ready.is_none());
+        assert_eq!(panel.rebuilds, [1, 1]);
+        assert!(has_label(&refused, tr("Invalid surface height source or cut.")));
+        assert!(!has_label(&refused, tr("Study height source")));
+        assert!(ids.into_iter().all(|id| !shows(&refused, id) && !refused.textures_delta.set.contains_key(&id)));
+        refused.textures_delta.clear();
+
+        // Return to the original, exact, unchanged valid map. Recover
+        // both numerical products and actual nearest texture masks.
+        let mut recovered = frame_output(&ctx, &mut panel, &height, vec![]);
+        assert_eq!(panel.rebuilds, [2, 2]);
+        assert_eq!(panel.curve.as_ref(), Some(&curve));
+        let ready = panel.ready.as_ref().unwrap();
+        assert_eq!(ready.result, comparison);
+        let recovered_ids = [ready.actual.id(), ready.control.id()];
+        check_upload(&recovered, recovered_ids[0], &comparison.actual.mask);
+        check_upload(&recovered, recovered_ids[1], &comparison.rank_bands.mask);
+        assert!(recovered_ids.into_iter().all(|id| shows(&recovered, id)));
+        assert!(has_label(&recovered, tr("Study height source")));
+        assert!(!has_label(&recovered, tr("Invalid surface height source or cut.")));
+        recovered.textures_delta.clear();
+        assert_eq!(&height, maps.get(Field::Height));
+        assert_eq!(&wrong, maps.get(Field::Absorption));
+        eprintln!(
+            "NATIVE PAPER PARTITION IDENTICAL-DIGEST FIELD GUARD, UNCHANGED CACHED TEXTURES AND EXACT RECOVERY EXECUTED"
+        );
+    }
+
     #[test]
     fn paper_surface_partition_native_opt_in_exact_source_and_cache() {
         let ctx = Context::default();
