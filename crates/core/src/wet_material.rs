@@ -27,6 +27,8 @@ mod crowding_tests;
 #[cfg(test)]
 mod plugin_wait_tests;
 #[cfg(test)]
+mod preset_capture_tests;
+#[cfg(test)]
 mod pressure_squeeze_tests;
 #[cfg(test)]
 mod relief_contact_tests;
