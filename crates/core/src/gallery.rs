@@ -694,11 +694,32 @@ impl Importing {
     }
 }
 
+/// Only a journal from an understood ordinary process may authorize
+/// retiring an import. A current or future dedicated restore journal
+/// can contain recoverable artwork even without a final marker.
+#[derive(Clone, Copy)]
+enum SweepImportRun {
+    Process(u32),
+    NativeBackupRestore,
+}
+
+fn sweep_import_run(text: &str) -> Option<SweepImportRun> {
+    if text == NATIVE_BACKUP_RESTORE {
+        return Some(SweepImportRun::NativeBackupRestore);
+    }
+    // The producer writes process::id().to_string(). Continue accepting
+    // historical surrounding ASCII whitespace, but not signs, zero,
+    // overflowing, noncanonical or unknown journal text.
+    let text = text.trim_ascii();
+    let pid = text.parse::<u32>().ok()?;
+    (pid != 0 && text == pid.to_string()).then_some(SweepImportRun::Process(pid))
+}
+
 /// An observed actual import journal. Unknown/unreadable or newly
 /// substituted notes never authorize sweeping an import subtree.
 struct SweepImportNote {
     name: &'static str,
-    run: String,
+    run: SweepImportRun,
     mark: crate::storage::OwnedPath,
     _opened: fs::File,
 }
@@ -724,6 +745,7 @@ fn sweep_import_notes(dir: &DuplicateDir) -> std::io::Result<Vec<SweepImportNote
             return Err(duplicate_error("unavailable import journal")); // i18n: literal — internal sweep diagnostic
         }
         mark.verify()?;
+        let run = sweep_import_run(&run).ok_or_else(|| duplicate_error("unknown import journal"))?; // i18n: literal — internal sweep diagnostic
         notes.push(SweepImportNote { name, run, mark, _opened: f });
     }
     dir.verify()?;
@@ -757,7 +779,7 @@ fn abandoned_import_still_observed(dir: &DuplicateDir, notes: &[SweepImportNote]
 /// an absent-document import goes only once nothing in it has changed for [`IMPORT_KEPT`].
 /// A link is never followed.
 fn sweep_imports(root: &Path, now: SystemTime) {
-    let own = std::process::id().to_string();
+    let own = std::process::id();
     for dir in gallery_folders(root) {
         if !being_made(&dir) || is_link(&dir) {
             continue;
@@ -771,7 +793,7 @@ fn sweep_imports(root: &Path, now: SystemTime) {
             }
         };
         if notes.is_empty()
-            || notes.iter().any(|n| n.run.trim() == own || n.run == NATIVE_BACKUP_RESTORE)
+            || notes.iter().any(|n| !matches!(n.run, SweepImportRun::Process(pid) if pid != own))
             || !abandoned_import_still_observed(&owner, &notes)
         {
             continue;

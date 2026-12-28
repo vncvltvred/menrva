@@ -26,6 +26,11 @@ fn open(root: &Path) -> Arc<ArtworkStore> {
     ArtworkStore::open(root.to_string_lossy().into_owned())
 }
 
+/// Canonical positive decimal from a process other than this test's.
+fn ended_process_note() -> String {
+    (if std::process::id() == 1 { 2u32 } else { 1u32 }).to_string()
+}
+
 /// The app started again a day and more later: the notes of what the run before was making (an
 /// import, a copy) are a run's that has ended, held by none (see `gallery::sweep_imports`).
 fn start_again(root: &Path) -> Arc<ArtworkStore> {
@@ -34,8 +39,10 @@ fn start_again(root: &Path) -> Arc<ArtworkStore> {
             let path = entry.path();
             if path.is_dir() && depth < 3 {
                 note_ended(&path, depth + 1);
-            } else if path.file_name().is_some_and(|n| n == "making.run" || n == "import.run") {
-                fs::write(&path, "0").unwrap();
+            } else if path.file_name().is_some_and(|n| n == "making.run" || n == "import.run")
+                && fs::read_to_string(&path).is_ok_and(|run| run.trim_ascii() == std::process::id().to_string())
+            {
+                fs::write(&path, ended_process_note()).unwrap();
             }
         }
     }
@@ -723,7 +730,7 @@ fn a_gallery_an_earlier_version_worked_in_keeps_every_artwork_and_tells_what_it_
     // earlier version's copy left under the name it gives its notes
     let noted: Vec<String> = ["Loose 0", "Loose 1", "In 1"].iter().map(|n| shown_dir(&store, n)).collect();
     for (dir, note) in noted.iter().zip(["making.run", "import.run", "making.run"]) {
-        fs::write(Path::new(dir).join(note), "0").unwrap();
+        fs::write(Path::new(dir).join(note), ended_process_note()).unwrap();
     }
     // the earlier version worked in it: its document without what it doesn't know, its order, and a
     // save of its own cut short with only its document beside its place
@@ -741,7 +748,7 @@ fn a_gallery_an_earlier_version_worked_in_keeps_every_artwork_and_tells_what_it_
             let dir = PathBuf::from(store.new_folder(None));
             fs::create_dir_all(dir.join("layers")).unwrap();
             fs::write(dir.join("layers").join("1.png"), [1u8, 2, 3]).unwrap();
-            fs::write(dir.join(note), "0").unwrap();
+            fs::write(dir.join(note), ended_process_note()).unwrap();
             dir
         })
         .collect();
@@ -808,6 +815,68 @@ fn a_gallery_an_earlier_version_worked_in_keeps_every_artwork_and_tells_what_it_
 }
 
 #[test]
+fn expired_import_sweep_preserves_unrecognized_journals_and_mixed_owners() {
+    let root = root("unknown-import-journal");
+    let store = open(&root);
+    let partial = |note: &str, content: &[u8]| {
+        let dir = PathBuf::from(store.new_folder(None));
+        fs::create_dir_all(dir.join("layers")).unwrap();
+        crate::project::write_png(&dir.join("layers/1.png"), 2, 2, &[17, 29, 67, 255].repeat(4), &[]).unwrap();
+        fs::write(dir.join(note), content).unwrap();
+        dir
+    };
+    let unrecognized: &[&[u8]] = &[
+        b"menrva-native-backup-restore/2",
+        b"menrva-native-backup-restore/1",
+        b"not-a-process",
+        b"0",
+        b"+1",
+        b"-1",
+        b"01",
+        b"4294967296",
+        b"1 2",
+        b"",
+        b"\xff",
+    ];
+    let mut retained = Vec::new();
+    let mut ordinary = Vec::new();
+    for note in ["making.run", "import.run"] {
+        for &content in unrecognized {
+            let dir = partial(note, content);
+            let exact = files_in(&dir);
+            retained.push((dir, exact));
+        }
+        // Recognized positive ended process notes (including prior
+        // line-ending whitespace) still authorize ordinary expiry.
+        ordinary.push(partial(note, ended_process_note().as_bytes()));
+        ordinary.push(partial(note, format!("{}\r\n", ended_process_note()).as_bytes()));
+    }
+    let mixed = partial("making.run", ended_process_note().as_bytes());
+    fs::write(mixed.join("import.run"), b"menrva-native-backup-restore/2").unwrap();
+    retained.push((mixed.clone(), files_in(&mixed)));
+
+    // A readable complete artwork still doesn't authorize removing an
+    // unknown version's journal. Leave its exact data hidden for recovery.
+    let complete = PathBuf::from(store.new_folder(None));
+    painted("Unknown journal artwork", 85).save(complete.to_string_lossy().into_owned()).unwrap(); // i18n: literal — native fixture title
+    fs::write(complete.join("making.run"), b"menrva-native-backup-restore/2").unwrap();
+    retained.push((complete.clone(), files_in(&complete)));
+    drop(store);
+    for _ in 0..2 {
+        let restarted = open_later(&root);
+        assert!(all_shown(&restarted).is_empty());
+        for path in &ordinary {
+            assert!(!path.exists(), "recognized abandoned import expired: {}", path.display());
+        }
+        for (path, bytes) in &retained {
+            assert_eq!(&files_in(path), bytes, "unknown import journal retained: {}", path.display());
+        }
+        drop(restarted);
+    }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn expired_import_sweep_retains_whole_artwork_when_either_completion_read_refuses() {
     use crate::project::recovery_read_hook::with_error;
     use std::io::ErrorKind;
@@ -824,7 +893,7 @@ fn expired_import_sweep_retains_whole_artwork_when_either_completion_read_refuse
         let actual = files_in(&source);
         assert!(source.join("artwork.json").is_file());
         assert!(source.join("layers").is_dir());
-        fs::write(source.join(note), "0").unwrap();
+        fs::write(source.join(note), ended_process_note()).unwrap();
         let held = files_in(&source);
 
         // The other old import has no final document and should expire
@@ -832,10 +901,10 @@ fn expired_import_sweep_retains_whole_artwork_when_either_completion_read_refuse
         let absent = PathBuf::from(store.new_folder(None));
         fs::create_dir_all(absent.join("layers")).unwrap();
         fs::write(absent.join("layers/1.png"), b"partial import").unwrap(); // i18n: literal — native fixture
-        fs::write(absent.join(note), "0").unwrap();
+        fs::write(absent.join(note), ended_process_note()).unwrap();
         let malformed = PathBuf::from(store.new_folder(None));
         fs::write(malformed.join("artwork.json"), b"{\"name\":").unwrap();
-        fs::write(malformed.join(note), "0").unwrap();
+        fs::write(malformed.join(note), ended_process_note()).unwrap();
         let malformed_bytes = files_in(&malformed);
         drop(store);
 

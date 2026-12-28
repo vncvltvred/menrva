@@ -3541,7 +3541,8 @@ mod strict_archive_tests {
             // incomplete import still has its existing expiry behavior.
             let ordinary = gallery_root.join("ordinary-abandoned-import");
             fs::create_dir(&ordinary).unwrap();
-            fs::write(ordinary.join("making.run"), b"not-the-current-run").unwrap();
+            let ended = if std::process::id() == 1 { 2u32 } else { 1u32 };
+            fs::write(ordinary.join("making.run"), ended.to_string()).unwrap();
             let later = crate::ArtworkStore::opened_at(
                 gallery_root.clone(),
                 SystemTime::now() + Duration::from_secs(7 * 24 * 3600),
