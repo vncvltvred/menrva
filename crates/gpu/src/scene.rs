@@ -1175,6 +1175,12 @@ impl MeshView {
         self.texture_size
     }
 
+    /// The model's framing unit, computed once from the whole mesh when this
+    /// view was made. Camera zoom uses the same unit as its studio and lights.
+    pub fn framing_unit(&self) -> f32 {
+        self.unit
+    }
+
     /// Part `part`'s albedo: premultiplied RGBA8, the texture's size square, rows top down.
     /// False if there is no such part or the pixels aren't that size.
     pub fn set_albedo(&mut self, gpu: &Gpu, part: usize, rgba: &[u8]) -> bool {

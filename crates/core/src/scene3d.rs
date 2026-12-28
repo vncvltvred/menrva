@@ -2318,8 +2318,10 @@ impl CanvasSession {
     pub fn studio_zoom(&self, scale: f32) {
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return };
-        let unit = Orbit::unit(&scene.mesh);
         let Some(first) = scene.studio_orbit() else { return };
+        // A live view already computed this from the same scene mesh. Keep
+        // the old source for a retained studio camera without a live view.
+        let unit = scene.view.as_ref().map_or_else(|| Orbit::unit(&scene.mesh), MeshView::framing_unit);
         let orbit = scene.studio.get_or_insert(first);
         if scale.is_finite() && scale > 0.0 {
             orbit.distance = (orbit.distance / scale).clamp(NEAREST * unit * 20.0, FARTHEST * unit * 2.0);
@@ -4512,10 +4514,10 @@ impl State {
         let size = self.window_size;
         let side = size.0.min(size.1).max(1) as f32;
         let Some(scene) = self.scene.as_mut() else { return false };
-        let unit = Orbit::unit(&scene.mesh);
         let Some(view) = scene.view.as_mut() else { return false };
         let mut next = view.orbit;
         if scale.is_finite() && scale > 0.0 {
+            let unit = view.framing_unit();
             next.distance = (next.distance / scale).clamp(NEAREST * unit, FARTHEST * unit);
         }
         // the target moves in the screen's plane, as far as the fingers did at its distance
@@ -8539,6 +8541,117 @@ map_Kd blue.png
         frame(&again, 200);
         assert!(layer(&again).chunks(4).all(|p| p == [255, 0, 0, 255]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actual_model_zoom_and_studio_use_the_same_immutable_whole_mesh_framing_unit() {
+        use menrva_engine::geom::Vec2;
+        // Different displaced parts: the large part determines the whole-model
+        // framing even while it is hidden and the small texture set is painted.
+        let obj = b"v -12 -5 -4\nv 18 -5 -4\nv 18 9 -4\nv -12 9 -4\n\
+                    v 7 2 1\nv 8 2 1\nv 8 3 1\nv 7 3 1\n\
+                    vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+                    usemtl Large\no Large\nf 1/1 2/2 3/3 4/4\n\
+                    usemtl Small\no Small\nf 5/1 6/2 7/3 8/4\n";
+        let s = CanvasSession::open_model(obj.to_vec(), "two.obj".into(), Vec::new(), "Framing".into(), 64).unwrap();
+        assert_eq!(s.model_info().unwrap().texture_sets, ["Large", "Small"]);
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL RETAINED FRAMING UNIT GPU");
+        }
+        frame(&s, 200);
+        let geometry = s.shared.lock().scene.as_ref().unwrap().mesh.clone();
+        let old_unit = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let old = super::Orbit::unit(&scene.mesh);
+            assert_eq!(old.to_bits(), 7.5f32.to_bits());
+            assert_eq!(scene.view.as_ref().unwrap().framing_unit().to_bits(), old.to_bits());
+            assert_eq!(scene.mesh, geometry);
+            old
+        };
+        old_unit();
+        s.set_submesh_hidden(0, true);
+        s.choose_texture_set(1);
+        assert!(s.set_model_texture(1, 0, [90u8, 150, 210, 255].repeat(64 * 64)));
+        frame(&s, 200);
+        assert_eq!(s.submeshes_hidden(), [true, false]);
+        assert_eq!(s.texture_set(), 1);
+        old_unit();
+        let paint = s.model_pixels().unwrap().pixels;
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let c = st.canvas.as_ref().unwrap();
+            (
+                scene.current,
+                scene.channel,
+                scene.look.clone(),
+                st.doc.clone(),
+                c.id(),
+                c.steps_made(),
+                c.undo_step(),
+                c.redo_step(),
+                st.revision,
+                scene.light_turn,
+            )
+        };
+        let before = owner();
+        let orbit = || s.shared.lock().scene.as_ref().unwrap().orbit().unwrap();
+        let bits = |o: super::Orbit| {
+            (o.target.map(f32::to_bits), o.rotation.map(f32::to_bits), o.distance.to_bits(), o.fov.to_bits())
+        };
+
+        // Compare full camera bits to the previous actual whole-mesh rescanning
+        // formula, including both clamps and a valid pan with an invalid scale.
+        let mut expected = orbit();
+        for (pan, scale) in [
+            (Vec2::new(5.0, -2.0), 1.3),
+            (Vec2::new(-3.0, 4.0), f32::NAN),
+            (Vec2::ZERO, 1e-30),
+            (Vec2::ZERO, 1e-30),
+            (Vec2::ZERO, f32::MAX),
+            (Vec2::ZERO, f32::MAX),
+            (Vec2::new(3.0, 7.0), 0.8),
+        ] {
+            let unit = old_unit();
+            if scale.is_finite() && scale > 0.0 {
+                expected.distance = (expected.distance / scale).clamp(super::NEAREST * unit, super::FARTHEST * unit);
+            }
+            if pan != Vec2::ZERO {
+                let per = 2.0 * expected.distance * (expected.fov / 2.0).tan() / 200.0;
+                let (right, up) = (expected.right(), expected.up());
+                for k in 0..3 {
+                    expected.target[k] += (-pan.x * right[k] + pan.y * up[k]) * per;
+                }
+            }
+            assert!(super::usable_model_camera(&expected, (200, 200)));
+            s.view_gesture(100.0, 100.0, pan.x, pan.y, scale, 0.0);
+            assert_eq!(bits(orbit()), bits(expected));
+            assert_eq!(owner(), before);
+        }
+
+        // The separate studio distance clamps keep their own factors; their
+        // whole-mesh unit is the same, not the current visible part's bounds.
+        s.set_lighting_studio(true);
+        let studio = || s.shared.lock().scene.as_ref().unwrap().studio_orbit().unwrap();
+        let mut expected = studio();
+        for scale in [2.0f32, 0.25, 1e-30, 1e-30, f32::MAX, f32::MAX, f32::NAN, 1.4] {
+            let unit = old_unit();
+            if scale.is_finite() && scale > 0.0 {
+                expected.distance =
+                    (expected.distance / scale).clamp(super::NEAREST * unit * 20.0, super::FARTHEST * unit * 2.0);
+            }
+            s.studio_zoom(scale);
+            assert_eq!(bits(studio()), bits(expected));
+            assert_eq!(owner(), before);
+        }
+        s.set_lighting_studio(false);
+        old_unit();
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        eprintln!(
+            "ACTUAL MODEL RETAINED FRAMING UNIT NATIVE EXECUTED: entire asymmetric model, hidden part, both camera paths"
+        );
     }
 
     #[test]
