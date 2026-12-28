@@ -330,7 +330,11 @@ impl ContinuousBrush {
             let strain = ribbon_strain(self.ribbon_strain, base.velocity, pose.pressure, dt);
             (strain, RibbonWarp::from_strain(strain, self.ribbon_strength))
         };
-        let mut next = self.state;
+        // First contact, an explicit break or a gap is a fresh mechanical
+        // state. Using old + (target - old) at gain 1 can retain rounding
+        // from the old compression; starting from default matches a fresh
+        // brush bit-for-bit, including the original first-contact arithmetic.
+        let mut next = if dt == 0. { [Elastic::default(); BUNDLES] } else { self.state };
         let mut lobes = [Lobe::default(); BUNDLES];
         for (i, ((state, lobe), mark)) in
             next.iter_mut().zip(&mut lobes).zip(base.marks.iter().flat_map(|m| [m, m])).enumerate()
@@ -751,6 +755,62 @@ mod tests {
         assert_ne!(cohesive_gap, old_gap);
         cohesive.reset();
         assert_eq!(cohesive, ContinuousBrush::with_contact_controls(0, MAX_BUNDLE_COHESION).unwrap());
+    }
+
+    #[test]
+    fn actual_bundle_break_and_gap_reset_compression_exactly() {
+        // Use the real Flat coarse contact, not a forged contact mark. A
+        // large initial compression and small positive engagement after a
+        // discontinuity expose the old gain-one cancellation.
+        let params = Parameters { layout: Layout::Flat, ..Parameters::default() };
+        let high = Pose { tilt: 0., azimuth: 0., ferrule_angle: 0., ..pose(0., 0., 0.9) };
+        let mut old_mixing_would_differ = false;
+        for strength in [0, MAX_RIBBON_STRAIN] {
+            for is_gap in [false, true] {
+                for pressure in [0.14, 0.15, 0.16, 0.20, 0.25, 0.30] {
+                    let mut base = BrushContact::new(params).unwrap();
+                    let mut actual = ContinuousBrush::with_ribbon_strength(strength).unwrap();
+                    actual.advance(base.advance(high).unwrap()).unwrap();
+                    let before = actual.state;
+                    let low =
+                        Pose { time_ms: if is_gap { 400. } else { 40. }, pressure, break_before: !is_gap, ..high };
+                    let contact = base.advance(low).unwrap();
+                    assert_eq!(contact.continuity, if is_gap { Continuity::Gap } else { Continuity::ExplicitBreak });
+                    for (i, old) in before.iter().enumerate() {
+                        let target = contact.marks[i / 2].coverage * if i % 2 == 0 { 0.94 } else { 1. };
+                        old_mixing_would_differ |= target > 0. && ease(old.compression, target, 1.) != target;
+                    }
+                    let mut fresh = ContinuousBrush::with_ribbon_strength(strength).unwrap();
+                    let expected = fresh.advance(contact).unwrap();
+                    let result = actual.advance(contact).unwrap();
+                    assert_eq!(actual, fresh, "exact fresh mechanical state, not just approximate coverage");
+                    assert_eq!(result, expected);
+                    assert_eq!(
+                        result.raster([0.25, 0.75], 10., roi()).unwrap(),
+                        expected.raster([0.25, 0.75], 10., roi()).unwrap()
+                    );
+                }
+            }
+        }
+        assert!(old_mixing_would_differ, "actual coarse load sequence distinguishes the previous gain-one update");
+        // Ordinary continued input still retains history at the exact
+        // original relaxation gains, rather than snapping to the target.
+        let mut base = BrushContact::new(params).unwrap();
+        let mut active = ContinuousBrush::default();
+        active.advance(base.advance(high).unwrap()).unwrap();
+        let before = active.state;
+        let low = base.advance(Pose { time_ms: 40., pressure: 0.2, ..high }).unwrap();
+        assert_eq!(low.continuity, Continuity::Continued);
+        active.advance(low).unwrap();
+        let mut residual = false;
+        for (i, (old, new)) in before.iter().zip(active.state).enumerate() {
+            let tau = if i % 2 == 0 { 22. } else { 76. };
+            let target = low.marks[i / 2].coverage * if i % 2 == 0 { 0.94 } else { 1. };
+            let gain = -(-40_f64 / tau).exp_m1();
+            assert_eq!(new.compression, ease(old.compression, target, gain));
+            residual |= new.compression != target;
+        }
+        assert!(residual);
     }
 
     #[test]
