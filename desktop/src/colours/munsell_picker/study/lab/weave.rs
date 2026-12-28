@@ -1,11 +1,15 @@
 //! Matched-area patterned surrounds, an optional static painter exercise.
-use egui::{Id, Rect, Ui, pos2, vec2};
+use egui::{Id, Rect, Ui, vec2};
 use menrva_core::{
     munsell::weave::{CELLS, Cell, Pattern, Pitch, SIDE, Study, study},
     tr,
 };
 
-use super::{choices, control, halves, label, line, row, sample_label};
+use super::{
+    choices, control, halves, label, line,
+    plate_grid::{DevicePlate, paired},
+    row, sample_label,
+};
 use crate::{
     colours::{of_hex, srgb},
     look::Weight,
@@ -29,15 +33,25 @@ struct Hits {
     copy: Option<Rect>,
 }
 
-fn cell_rect(r: Rect, index: usize) -> Rect {
-    let step = r.width() / SIDE as f32;
-    let (x, y) = ((index % SIDE) as f32, (index / SIDE) as f32);
-    Rect::from_min_max(r.min + vec2(x * step, y * step), r.min + vec2((x + 1.) * step, (y + 1.) * step))
-}
-fn paint(ui: &Ui, rect: Rect, cells: &[Cell; CELLS], s: &Study) {
-    for (i, &cell) in cells.iter().enumerate() {
-        ui.painter().rect_filled(cell_rect(rect, i), 0., srgb(of_hex(s.rgb()[cell.index()])));
+/// Opaque integer-device-pixel cells. Merge adjacent equal roles in
+/// each row for a small untextured mesh with no feathered edges or
+/// interpolation between different source sRGB codes.
+fn paint(ui: &Ui, grid: DevicePlate<SIDE>, cells: &[Cell; CELLS], s: &Study) {
+    let mut mesh = egui::Mesh::default();
+    let colors = s.rgb().map(|code| srgb(of_hex(code)));
+    for y in 0..SIDE {
+        let mut x = 0;
+        while x < SIDE {
+            let role = cells[y * SIDE + x];
+            let left = x;
+            x += 1;
+            while x < SIDE && cells[y * SIDE + x] == role {
+                x += 1;
+            }
+            mesh.add_colored_rect(grid.span(left, y, x, y + 1), colors[role.index()]);
+        }
     }
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 impl State {
@@ -93,21 +107,33 @@ impl State {
         let [left, right] = halves(row(ui, width, 17.));
         label(ui, left, tr("Split"), 11., Weight::Medium);
         label(ui, right, tr("Pattern"), 11., Weight::Medium);
-        let size = ((width - 8.) / 2.).clamp(32., 124.);
-        let plate = row(ui, width, size + 4.);
-        let rects = [0.25, 0.75]
-            .map(|f| Rect::from_center_size(pos2(plate.left() + f * width, plate.center().y), vec2(size, size)));
-        #[cfg(test)]
-        {
-            self.hits.plates = Some(rects);
-        }
-        paint(ui, rects[0], s.split(), &s);
-        paint(ui, rects[1], s.patterned(), &s);
+        let complete = if let Some(grids) = paired::<SIDE>(ui, width) {
+            #[cfg(test)]
+            {
+                self.hits.plates = Some(grids.map(DevicePlate::rect));
+            }
+            paint(ui, grids[0], s.split(), &s);
+            paint(ui, grids[1], s.patterned(), &s);
+            true
+        } else {
+            false
+        };
         for (i, title) in [tr("Ground A"), tr("Ground B"), tr("Identical center")].into_iter().enumerate() {
             sample_label(ui, width, title, ids[i]);
         }
         line(ui, width, 17., tr("Each plate: 64 A + 64 B + 16 center cells."), 10.5, Weight::Regular);
-        line(ui, width, 17., tr("Equal area-weighted linear sRGB mean."), 10.5, Weight::Medium);
+        line(
+            ui,
+            width,
+            17.,
+            if complete {
+                tr("Equal area-weighted linear sRGB mean.")
+            } else {
+                tr("Nominal equal-cell mean; plates hidden.")
+            },
+            10.5,
+            Weight::Medium,
+        );
         let summary = row(ui, width, 22.);
         let patch = Rect::from_min_size(summary.min, vec2(20., 20.));
         ui.painter().rect_filled(patch, 2., srgb(of_hex(s.mean_preview())));
@@ -133,9 +159,164 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use super::super::plate_grid::{actual_fills, device_plates, native_pixels};
     use super::*;
-    use egui::{Context, Event, Modifiers, PointerButton, RawInput, epaint::Shape};
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, emath::TSTransform, pos2, vec2};
     use menrva_core::munsell::lookup_notation;
+    #[test]
+    fn patterned_surround_old_fractional_raster_changes_area_weighted_mean() {
+        let ids = ["5G 5/2", "N 8/", "5R 5/2"].map(|v| lookup_notation(v).unwrap());
+        let actual = study(ids, Pattern::Rows, Pitch::Fine).unwrap();
+        // Actual old independent RectShape rounding at a 124px square
+        // with a .25px origin. Geometry ties to exact source masks.
+        let edge: [i32; SIDE + 1] = std::array::from_fn(|i| (0.25 + i as f32 * (124. / SIDE as f32)).round() as i32);
+        let old_counts = |cells: &[Cell; CELLS]| {
+            let mut counts = [0usize; 3];
+            for (i, &cell) in cells.iter().enumerate() {
+                let (x, y) = (i % SIDE, i / SIDE);
+                counts[cell.index()] += ((edge[x + 1] - edge[x]) * (edge[y + 1] - edge[y])) as usize;
+            }
+            counts
+        };
+        let split = old_counts(actual.split());
+        let pattern = old_counts(actual.patterned());
+        assert_eq!(split, [6868, 6827, 1681]);
+        assert_eq!(pattern, [6827, 6868, 1681]);
+        let nominal_y = [0.19342982468895048, 0.5775804404296506, 0.19363960211566555];
+        let mean = |counts: [usize; 3]| {
+            counts.into_iter().zip(nominal_y).map(|(n, y)| n as f64 * y).sum::<f64>()
+                / (counts.iter().sum::<usize>() as f64)
+        };
+        assert!((mean(split) - 0.3640170313432213).abs() < 1e-12);
+        assert!((mean(pattern) - 0.3650413663617807).abs() < 1e-12);
+        assert!((actual.relative_y() - 0.3641867402877856).abs() < 1e-12);
+        let slots = [
+            Rect::from_min_size(pos2(0.25, 0.25), vec2(124., 124.)),
+            Rect::from_min_size(pos2(150.25, 0.25), vec2(124., 124.)),
+        ];
+        let grids = device_plates::<SIDE>(slots, 1., TSTransform::IDENTITY).unwrap();
+        assert_eq!(grids.map(|g| g.pitch), [10, 10]);
+        assert!((mean([6400, 6400, 1600]) - mean([64, 64, 16])).abs() < 1e-12);
+        eprintln!("NATIVE PATTERNED SURROUND FORMER UNEQUAL RASTER AND NOMINAL LINEAR Y EXECUTED");
+    }
+
+    #[test]
+    fn native_patterned_surround_all_layouts_exact_device_pixels_and_controls() {
+        use menrva_gpu::Gpu;
+        let gpu = Gpu::headless().expect("actual native GPU for patterned area comparison");
+        let ids = ["5G 5/2", "N 8/", "5R 5/2"].map(|v| lookup_notation(v).unwrap());
+        let size_points = vec2(420., 640.);
+        let mut cases = Vec::new();
+        for pattern in Pattern::ALL {
+            for pitch in Pitch::ALL {
+                cases.push((pattern, pitch, 1.25, TSTransform::new(vec2(11.375, 9.25), 0.9), 300., false));
+            }
+        }
+        cases.push((Pattern::Checker, Pitch::Fine, 1., TSTransform::IDENTITY, 42., true));
+        for (pattern, pitch, ppp, transform, width, one_pixel) in cases {
+            let ctx = Context::default();
+            crate::look::install_fonts_now(&ctx);
+            let mut state = State { open: true, pattern, pitch, ..Default::default() };
+            let mut raw =
+                RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size_points)), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+            let out = ctx.run_ui(raw, |ui| {
+                ui.ctx().set_transform_layer(ui.layer_id(), transform);
+                state.show(ui, width, Id::new("native weave device pixel grid"));
+            });
+            assert_eq!(out.pixels_per_point, ppp);
+            let rects = state.hits.plates.expect("complete matched-area pair");
+            let actual = study(ids, state.pattern, state.pitch).unwrap();
+            let (size, pixels) = native_pixels(&gpu, &ctx, out, size_points);
+            let colors = actual.rgb().map(|c| srgb(of_hex(c)).to_array());
+            assert!(colors[0] != colors[1] && colors[0] != colors[2] && colors[1] != colors[2]);
+            let mut totals = [0usize; 3];
+            for (i, (rect, cells)) in rects.into_iter().zip([actual.split(), actual.patterned()]).enumerate() {
+                let global = transform.mul_rect(rect);
+                let [left, top, right, bottom] =
+                    [global.left(), global.top(), global.right(), global.bottom()].map(|n| {
+                        let px = n * ppp;
+                        assert!((px - px.round()).abs() < 0.001);
+                        px.round() as usize
+                    });
+                assert!(right <= size[0] as usize && bottom <= size[1] as usize);
+                let side = right - left;
+                assert_eq!(bottom - top, side);
+                assert!(side > 0 && side % SIDE == 0);
+                let pitch_px = side / SIDE;
+                if one_pixel {
+                    assert_eq!(pitch_px, 1);
+                }
+                let mut count = [0usize; 3];
+                for y in 0..side {
+                    for x in 0..side {
+                        let role = cells[(y / pitch_px) * SIDE + x / pitch_px].index();
+                        let want = colors[role];
+                        let n = ((top + y) * size[0] as usize + left + x) * 4;
+                        let pixel = &pixels[n..n + 4];
+                        assert_eq!(pixel[3], 255);
+                        assert!(
+                            pixel[..3].iter().zip(want[..3].iter()).all(|(a, b)| a.abs_diff(*b) <= 1),
+                            "{pattern:?}/{pitch:?} plate {i} cell pixel {x},{y}: {pixel:?}, wanted {want:?}"
+                        );
+                        count[role] += 1;
+                    }
+                }
+                assert_eq!(count, [64, 64, 16].map(|n| n * pitch_px * pitch_px));
+                if i == 0 {
+                    totals = count;
+                } else {
+                    assert_eq!(count, totals);
+                }
+            }
+            assert!((actual.relative_y() - 0.3641867402877856).abs() < 1e-12);
+        }
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE PATTERNED SURROUND ALL NINE LAYOUTS AND ONE-PIXEL GRID ACTUAL WGPU READBACK EXECUTED");
+    }
+
+    #[test]
+    fn native_patterned_surround_clipped_pair_refuses_partial_stimulus() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let ids = ["5G 5/2", "N 8/", "5R 5/2"].map(|v| lookup_notation(v).unwrap());
+        let mut state = State { open: true, pattern: Pattern::Columns, pitch: Pitch::Medium, ..Default::default() };
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 640.));
+        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            state.show(ui, 300., Id::new("native weave clipping"))
+        });
+        let clip = Rect::from_min_max(pos2(0., state.hits.plates.unwrap()[0].center().y), screen.max);
+        let source = study(ids, state.pattern, state.pitch).unwrap().receipt();
+        let clipped = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            ui.set_clip_rect(clip);
+            state.show(ui, 300., Id::new("native weave clipping"));
+        });
+        // There must be no source-color grid mesh at all, not merely a
+        // missing test handle on a cropped stimulus.
+        let mut clipped_fills = Vec::new();
+        for shape in &clipped.shapes {
+            actual_fills(&shape.shape, &mut clipped_fills);
+        }
+        let codes = study(ids, state.pattern, state.pitch).unwrap().rgb().map(|c| srgb(of_hex(c)));
+        assert!(clipped_fills.iter().all(|(_, c)| !codes.contains(c)));
+        assert!(state.hits.plates.is_none());
+        let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            state.show(ui, 30., Id::new("native weave clipping"))
+        });
+        assert!(state.hits.plates.is_none());
+        let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            state.show(ui, 300., Id::new("native weave clipping"))
+        });
+        assert!(state.hits.plates.is_some());
+        let mut fills = Vec::new();
+        for shape in &out.shapes {
+            actual_fills(&shape.shape, &mut fills);
+        }
+        assert!(!fills.is_empty());
+        assert_eq!(study(ids, state.pattern, state.pitch).unwrap().receipt(), source);
+        eprintln!("NATIVE PATTERNED SURROUND PARTIAL AND TOO-SMALL REFUSAL AND RESTORATION EXECUTED");
+    }
+
     #[test]
     fn native_patterned_surround_actual_matched_rects_controls_copy_and_refusal() {
         let mut s = State::default();
@@ -170,22 +351,23 @@ mod tests {
         let verify = |s: &State, ids, out: &egui::FullOutput| {
             let actual = study(ids, s.pattern, s.pitch).unwrap();
             let rects = s.hits.plates.unwrap();
-            fn collect(shape: &Shape, fills: &mut Vec<(Rect, egui::Color32)>) {
-                match shape {
-                    Shape::Rect(r) => fills.push((r.rect, r.fill)),
-                    Shape::Vec(children) => children.iter().for_each(|s| collect(s, fills)),
-                    _ => {}
-                }
-            }
             let mut fills = vec![];
             for shape in &out.shapes {
-                collect(&shape.shape, &mut fills);
+                actual_fills(&shape.shape, &mut fills);
             }
             for (plate, cells) in rects.into_iter().zip([*actual.split(), *actual.patterned()]) {
+                let step = plate.width() / SIDE as f32;
                 for (i, cell) in cells.into_iter().enumerate() {
-                    let r = cell_rect(plate, i);
+                    let center = plate.min + vec2((i % SIDE) as f32 + 0.5, (i / SIDE) as f32 + 0.5) * step;
                     let want = srgb(of_hex(actual.rgb()[cell.index()]));
-                    assert_eq!(fills.iter().filter(|(p, c)| *p == r && *c == want).count(), 1, "actual cell {i}");
+                    assert_eq!(
+                        fills
+                            .iter()
+                            .filter(|(p, c)| plate.contains_rect(*p) && p.contains(center) && *c == want)
+                            .count(),
+                        1,
+                        "actual cell {i}"
+                    );
                 }
             }
             actual

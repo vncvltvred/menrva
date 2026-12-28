@@ -13,6 +13,7 @@ use crate::colours::{of_hex, srgb};
 use crate::look::Weight;
 
 mod memory;
+mod plate_grid;
 mod weave;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
