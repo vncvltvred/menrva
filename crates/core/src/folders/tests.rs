@@ -2531,9 +2531,10 @@ fn a_file_taken_out_of_the_folder_is_not_put_back_unless_its_artwork_changes() {
 fn saves_count_what_changed_an_artwork_not_its_being_saved() {
     use crate::tests::{sample, session};
     let Some(s) = session(32, 32) else { return };
-    let dir = std::env::temp_dir().join(format!("procraft-folders-changes-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let at = dir.to_string_lossy().into_owned();
+    let root = std::env::temp_dir().join(format!("procraft-folders-changes-{}", crate::gallery::fresh_name()));
+    let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+    let at = store.new_folder(None);
+    let dir = PathBuf::from(&at);
     s.save(at.clone()).unwrap();
     assert_eq!(crate::project::changes_in(&dir), Some(0), "a new artwork");
     s.save(at.clone()).unwrap();
@@ -2557,15 +2558,16 @@ fn saves_count_what_changed_an_artwork_not_its_being_saved() {
     assert!(again.set_name("Again".to_owned()));
     again.save(at.clone()).unwrap();
     assert_eq!(crate::project::changes_in(&dir), Some(3));
-    // renamed in the gallery: a change too
-    let store = ArtworkStore::open(
-        std::env::temp_dir().join("procraft-folders-changes-gallery").to_string_lossy().into_owned(),
-    );
+    // Leave the actual Gallery artwork before editing its saved title.
+    again.release_canvas();
+    drop(again);
+    s.release_canvas();
+    drop(s);
     store.rename(at.clone(), "From the gallery".to_owned());
     assert_eq!(crate::project::changes_in(&dir), Some(4));
     store.rename(at.clone(), "From the gallery".to_owned());
     assert_eq!(crate::project::changes_in(&dir), Some(4), "the same name: no change");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

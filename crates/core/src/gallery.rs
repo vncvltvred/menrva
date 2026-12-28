@@ -4125,6 +4125,163 @@ impl GalleryArtworkReceipt {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ARTWORK_RENAME_STAGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn artwork_rename_staged() {
+    if let Some(callback) = ARTWORK_RENAME_STAGED.with(std::cell::Cell::take) {
+        callback();
+    }
+}
+
+impl ArtworkStore {
+    /// The exact artwork revision shown when the native title field was opened.
+    pub fn capture_artwork_rename(&self, shown: &GalleryArtwork) -> Option<GalleryArtworkReceipt> {
+        let receipt = self.capture_published_artwork_receipt(&shown.dir)?;
+        (receipt.artwork(self).as_ref() == Some(shown)).then_some(receipt)
+    }
+
+    /// Dismiss an untouched title field, or show a successful edit, using the current actual
+    /// title of the same directory owner. A later directory at the same path is not this row.
+    pub fn artwork_after_rename(&self, offer: &GalleryArtworkReceipt) -> Option<GalleryArtwork> {
+        let _keeping = keeping();
+        let same_owner = || {
+            offer.root.path == self.root
+                && offer.member.path.parent() == Some(offer.parent.path.as_path())
+                && offer.root.verify().is_ok()
+                && offer.parent.verify().is_ok()
+                && offer.member.verify().is_ok()
+                && self.owns_listing(&offer.parent.path)
+        };
+        if !same_owner() {
+            return None;
+        }
+        let current = self.published_artwork_at(offer.path())?;
+        same_owner().then_some(current)
+    }
+
+    /// A Gallery title edit is a saved-artwork edit, not a request to overwrite a live session
+    /// or a different revision that happens to occupy the reviewed path.
+    pub fn rename_artwork_reviewed(&self, offer: &GalleryArtworkReceipt, name: &str) -> bool {
+        self.rename_artwork_checked(offer, name).inspect_err(|e| log::warn!("renaming artwork refused: {e}")).is_ok()
+    }
+
+    fn rename_artwork_checked(&self, offer: &GalleryArtworkReceipt, name: &str) -> std::io::Result<()> {
+        use std::io::{Seek as _, SeekFrom};
+        let path = Path::new(offer.path());
+        // Opening lease first, then the existing Gallery mutation lock. Desktop also holds
+        // the application's cross-window artwork lease while committing the field.
+        crate::folders::unless_in_use(path, || {
+            let _keeping = keeping();
+            if !offer.still_current(self) || crate::project::being_saved(path) {
+                return Err(duplicate_error("artwork title owner or revision changed")); // i18n: literal — internal custody diagnostic
+            }
+            let root = OrderDirectory::capture(&self.root)?;
+            let member = OrderDirectory::capture(path)?;
+            let recheck = || -> std::io::Result<()> {
+                if !offer.root.same_owner(&root.pin)
+                    || !offer.member.same_owner(&member.pin)
+                    || !offer.still_current(self)
+                    || crate::project::being_saved(path)
+                {
+                    return Err(duplicate_error("artwork title owner or revision changed")); // i18n: literal — internal custody diagnostic
+                }
+                root.verify()?;
+                member.verify()
+            };
+            struct Unlock(fs::File);
+            impl Drop for Unlock {
+                fn drop(&mut self) {
+                    let _ = self.0.unlock();
+                }
+            }
+            let _locked = Unlock(root.lock()?);
+            recheck()?;
+            // Parse the already-held artwork metadata, not a different file read by name.
+            let mut source = offer.marker.file.try_clone()?;
+            source.seek(SeekFrom::Start(0))?;
+            let mut json: serde_json::Value =
+                serde_json::from_reader(std::io::BufReader::new(source)).map_err(std::io::Error::other)?;
+            recheck()?;
+            let o = json.as_object_mut().ok_or_else(|| duplicate_error("artwork metadata is not an object"))?; // i18n: literal — internal custody diagnostic
+            let name = name.trim();
+            let old = o.get("name").and_then(serde_json::Value::as_str);
+            let generated = old.is_some_and(|raw| {
+                crate::artwork_title::generated(
+                    raw,
+                    o.get("generated_untitled_name").and_then(serde_json::Value::as_str),
+                )
+            });
+            if old == Some(name) && !o.contains_key("generated_untitled_name") {
+                return Ok(());
+            }
+            if old != Some(name) || generated {
+                let changes = o.get("changes").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                o.insert("changes".into(), changes.saturating_add(1).into());
+            }
+            // Explicit authorship can retire generated-title provenance even for the same raw name.
+            o.remove("generated_untitled_name");
+            o.insert("name".into(), name.into());
+            let bytes = serde_json::to_vec(&json).map_err(std::io::Error::other)?;
+
+            #[cfg(unix)]
+            {
+                use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+                let temp = format!(".artwork-rename-{}.tmp", fresh_name());
+                let fd = openat(
+                    &member.pin._file,
+                    temp.as_str(),
+                    OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR,
+                )?;
+                let file = fs::File::from(fd);
+                let write = crate::storage::write_opened(&member.pin.path.join(&temp), &file, &bytes);
+                #[cfg(test)]
+                artwork_rename_staged();
+                let owned = || -> std::io::Result<bool> {
+                    Ok(DuplicateStamp::from(file.metadata()?)?
+                        == DuplicateStamp::from(member.regular(&temp)?.metadata()?)?)
+                };
+                let result = write.and_then(|()| recheck()).and_then(|()| {
+                    if !owned()? {
+                        return Err(duplicate_error("staged artwork title changed")); // i18n: literal — internal custody diagnostic
+                    }
+                    renameat(&member.pin._file, temp.as_str(), &member.pin._file, ARTWORK_FILE)
+                        .map_err(std::io::Error::from)
+                });
+                if result.is_err() && owned().unwrap_or(false) {
+                    let _ = unlinkat(&member.pin._file, temp.as_str(), AtFlags::empty());
+                }
+                result.map_err(crate::storage::noted)
+            }
+            #[cfg(windows)]
+            {
+                use std::io::Write as _;
+                let temp = member.pin.path.join(format!(".artwork-rename-{}.tmp", fresh_name()));
+                let mut file = crate::storage::create_new(&temp)?;
+                let written = file.write_all(&bytes).and_then(|()| file.sync_new(&temp));
+                let owned = file.owned_path(&temp)?;
+                #[cfg(test)]
+                artwork_rename_staged();
+                let result = written.and_then(|()| recheck()).and_then(|()| {
+                    owned.verify()?;
+                    fs::rename(&temp, member.pin.path.join(ARTWORK_FILE))
+                });
+                if result.is_err() {
+                    let _ = owned.remove();
+                }
+                result.map_err(crate::storage::noted)
+            }
+            #[cfg(not(any(unix, windows)))]
+            Err(duplicate_error("reviewed artwork title publication unavailable")) // i18n: literal — internal custody diagnostic
+        })
+        .ok_or_else(|| duplicate_error("artwork is open or opening"))? // i18n: literal — internal custody diagnostic
+    }
+}
+
 // Earlier-copy staging is outside the Gallery sweep and the source artwork.
 // A reusable pathname alone is not authority to publish or recursively remove
 // an artwork. Keep the freshly reserved directory and its parent identity;
@@ -4845,35 +5002,13 @@ impl ArtworkStore {
         snapshot.commit(&moved(&snapshot.names, &name_of(&dir), 0), None);
     }
 
-    /// The artwork in `dir` named `name`.
+    /// The artwork in `dir` named `name`. The existing mobile-facing signature still performs
+    /// an immediate checked local edit; desktop retains the reviewed title receipt while typing.
     pub fn rename(&self, dir: String, name: String) {
-        let file = Path::new(&dir).join(ARTWORK_FILE);
-        let Some(mut json) = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        else {
-            return;
-        };
-        if let Some(o) = json.as_object_mut() {
-            // (a change of it, as a plugin's folder counts them: see `ArtworkFile::changes`)
-            let old = o.get("name").and_then(serde_json::Value::as_str);
-            let generated = old.is_some_and(|raw| {
-                crate::artwork_title::generated(
-                    raw,
-                    o.get("generated_untitled_name").and_then(serde_json::Value::as_str),
-                )
-            });
-            if old != Some(name.trim()) || generated {
-                let changes = o.get("changes").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                o.insert("changes".into(), changes.saturating_add(1).into());
-            }
-            // A Gallery rename is explicit authorship, even if the raw text is unchanged.
-            o.remove("generated_untitled_name");
-            o.insert("name".into(), name.trim().into());
-            // written whole or not at all: cut short, the artwork couldn't be opened
-            let text = json.to_string();
-            let _ = crate::project::write_atomically(&file, |p| {
-                crate::storage::write(p, &text)
-                    .map_err(|e| crate::project::file_error(crate::message!("renaming the artwork"), e))
-            });
+        if let Some(offer) = self.capture_published_artwork_receipt(&dir) {
+            self.rename_artwork_reviewed(&offer, &name);
+        } else {
+            log::warn!("artwork rename refused: no current published artwork");
         }
     }
 
@@ -7462,6 +7597,114 @@ mod tests {
     fn name_in(dir: &str) -> String {
         let text = fs::read_to_string(Path::new(dir).join(ARTWORK_FILE)).unwrap();
         serde_json::from_str::<serde_json::Value>(&text).unwrap()["name"].as_str().unwrap().to_owned()
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn actual_artwork_title_edit_rejects_a_later_save_and_a_live_session() {
+        use crate::history_size_tests::{gpu, new_canvas, opened, text};
+        let gpu = gpu().expect("actual native renderer required");
+        let root = std::env::temp_dir().join(format!("menrva-artwork-title-revision-{}", fresh_name()));
+        let store = ArtworkStore::open(text(&root));
+        let dir = PathBuf::from(store.new_folder(None));
+        {
+            let canvas = new_canvas(&gpu, 12, 10);
+            assert!(canvas.set_name("Original drawing".into())); // i18n: literal — fixture title
+            canvas.save(text(&dir)).unwrap();
+        }
+        let file = dir.join(ARTWORK_FILE);
+        let row = store.published_artwork_at(&text(&dir)).unwrap();
+        let stale = store.capture_artwork_rename(&row).unwrap();
+        let original = fs::read(&file).unwrap();
+        {
+            let canvas = opened(&dir, &gpu);
+            assert!(canvas.set_name("Other editor".into())); // i18n: literal — fixture title
+            canvas.save(text(&dir)).unwrap();
+        }
+        let current = fs::read(&file).unwrap();
+        assert_ne!(original, current);
+        let previous = dir.join(crate::previous::FOLDER).join(ARTWORK_FILE);
+        let kept = fs::read(&previous).unwrap();
+        assert_eq!(kept, original);
+        assert!(store.capture_artwork_rename(&row).is_none());
+        assert!(!store.rename_artwork_reviewed(&stale, "Stale field")); // i18n: literal — fixture title
+        assert_eq!(fs::read(&file).unwrap(), current);
+        assert_eq!(fs::read(&previous).unwrap(), kept);
+        assert_eq!(store.artwork_after_rename(&stale).unwrap().name, "Other editor"); // i18n: literal — fixture title
+
+        let exact = store.capture_published_artwork_receipt(&text(&dir)).unwrap();
+        let opening = crate::folders::Opening::begin(&dir);
+        assert!(!store.rename_artwork_reviewed(&exact, "Opening edit")); // i18n: literal — fixture title
+        drop(opening);
+        let live = opened(&dir, &gpu);
+        assert!(!store.rename_artwork_reviewed(&exact, "Live edit")); // i18n: literal — fixture title
+        store.rename(text(&dir), "Legacy live edit".into()); // i18n: literal — fixture title
+        assert_eq!(fs::read(&file).unwrap(), current);
+        assert_eq!(fs::read(&previous).unwrap(), kept);
+        drop(live);
+        // Opening may keep the current previous version. Title editing must not change any version
+        // the actual opener left behind, even if the opening itself advanced the keeper.
+        let prior_to_rename = fs::read(&previous).unwrap();
+        let changes = crate::project::changes_in(&dir).unwrap();
+        let exact = store.capture_published_artwork_receipt(&text(&dir)).unwrap();
+        assert!(store.rename_artwork_reviewed(&exact, " Reviewed title ")); // i18n: literal — fixture title
+        assert_eq!(store.artwork_after_rename(&exact).unwrap().name, "Reviewed title"); // i18n: literal — fixture title
+        assert_eq!(crate::project::changes_in(&dir), Some(changes + 1));
+        assert_eq!(fs::read(&previous).unwrap(), prior_to_rename);
+        let renamed = fs::read(&file).unwrap();
+        store.rename(text(&dir), "Reviewed title".into()); // i18n: literal — fixture title
+        assert_eq!(fs::read(&file).unwrap(), renamed);
+        assert_eq!(crate::project::changes_in(&dir), Some(changes + 1));
+        drop(exact);
+        drop(stale);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn reviewed_artwork_title_keeps_actual_saved_bytes_on_staging_failure_and_competing_edit() {
+        use crate::storage::{FullDisk, simulated};
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        simulated::fresh();
+        let root = std::env::temp_dir().join(format!("menrva-artwork-title-stage-{}", fresh_name()));
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = artwork(&store, "Original", None); // i18n: literal — fixture title
+        let path = Path::new(&dir);
+        let file = path.join(ARTWORK_FILE);
+        let original = fs::read(&file).unwrap();
+        let receipt = store.capture_published_artwork_receipt(&dir).unwrap();
+        let full = FullDisk::at(&root, 0);
+        assert!(!store.rename_artwork_reviewed(&receipt, "Disk refused")); // i18n: literal — fixture title
+        assert!(full.refused() > 0);
+        drop(full);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        let no_stage = || {
+            !fs::read_dir(path)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".artwork-rename-"))
+        };
+        assert!(no_stage());
+
+        // A valid competing metadata edit after our new file was staged must survive unchanged.
+        let mut other: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        other["name"] = "Other saved title".into(); // i18n: literal — fixture title
+        other["changes"] = 7.into();
+        let other = serde_json::to_vec(&other).unwrap();
+        let (external_file, external) = (file.clone(), other.clone());
+        ARTWORK_RENAME_STAGED
+            .with(|slot| slot.set(Some(Box::new(move || fs::write(external_file, external).unwrap()))));
+        assert!(!store.rename_artwork_reviewed(&receipt, "Staged stale edit")); // i18n: literal — fixture title
+        assert_eq!(fs::read(&file).unwrap(), other);
+        assert!(no_stage());
+        let renewed = store.capture_published_artwork_receipt(&dir).unwrap();
+        assert!(store.rename_artwork_reviewed(&renewed, "Renewed title")); // i18n: literal — fixture title
+        assert_eq!(name_in(&dir), "Renewed title"); // i18n: literal — fixture title
+        assert_eq!(crate::project::changes_in(path), Some(8));
+        assert!(no_stage());
+        drop(renewed);
+        drop(receipt);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -412,6 +412,8 @@ pub struct Gallery {
     renaming: Option<(GalleryArtwork, String, bool, String)>,
     /// The exact stack/title being renamed instead, shown as its top artwork.
     renaming_stack: Option<menrva_core::GalleryStackRename>,
+    /// The saved artwork and exact displayed revision admitted for the ordinary title field.
+    renaming_artwork: Option<menrva_core::GalleryArtworkReceipt>,
     /// When the renaming began (its picture rising from its cell), and one just done, fading
     /// away (its name as kept, since when).
     rename_since: Option<Instant>,
@@ -682,6 +684,7 @@ impl Gallery {
             dragged_out: None,
             renaming: None,
             renaming_stack: None,
+            renaming_artwork: None,
             rename_since: None,
             rename_fading: None,
             swiped: None,
@@ -1570,13 +1573,25 @@ impl Gallery {
                 } else {
                     self.refreshed_stack_rename(&stack);
                 }
-            } else {
-                // The ordinary artwork rename and dismissal path is unchanged.
-                self.rename_fading = Some((a.clone(), kept.clone(), Instant::now()));
-                if edited {
-                    self.store.rename(a.dir, kept);
+            } else if let Some(artwork) = self.renaming_artwork.take() {
+                // Hold the same strict artwork lease as other saved Gallery mutations, not a
+                // probe that is released before the write. The core also checks the exact revision.
+                let saved = !edited || {
+                    crate::held_artwork::hold_for_delete(std::iter::once(artwork.path()), &self.locks)
+                        .is_ok_and(|_held| self.store.rename_artwork_reviewed(&artwork, &kept))
+                };
+                if saved {
+                    self.rename_fading = None;
+                    self.refresh_stack_titles();
+                    if let Some(current) = self.store.artwork_after_rename(&artwork) {
+                        let title = current.display_name();
+                        self.rename_fading = Some((current, title, Instant::now()));
+                    }
+                } else {
+                    self.refused_artwork_rename();
                 }
-                self.refresh();
+            } else {
+                self.refused_artwork_rename();
             }
         } else {
             self.renaming = Some((a, name, focused, initial));
@@ -1603,9 +1618,24 @@ impl Gallery {
         }
     }
 
+    fn refused_artwork_rename(&mut self) {
+        self.renaming = None;
+        self.renaming_artwork = None;
+        self.renaming_stack = None;
+        self.rename_since = None;
+        self.rename_fading = None;
+        self.refresh_stack_titles();
+        self.elsewhere_alert.tell(
+            tr("Couldn't rename artwork"),
+            tr("The artwork changed, is open, or couldn't be saved. Your edit was not saved. Review the Gallery and try again."),
+            None,
+        );
+    }
+
     fn refused_stack_rename(&mut self) {
         self.renaming = None;
         self.renaming_stack = None;
+        self.renaming_artwork = None;
         self.rename_since = None;
         self.rename_fading = None;
         self.refresh_stack_titles();
@@ -2256,9 +2286,14 @@ impl Gallery {
                             if tapped && self.swiped.is_some() {
                                 self.swiped = None;
                             } else if tapped && on_name && !self.selecting {
-                                let initial = artwork.display_name();
-                                self.renaming = Some((artwork.clone(), initial.clone(), false, initial));
-                                self.renaming_stack = None;
+                                if let Some(offer) = self.store.capture_artwork_rename(artwork) {
+                                    let initial = artwork.display_name();
+                                    self.renaming = Some((artwork.clone(), initial.clone(), false, initial));
+                                    self.renaming_stack = None;
+                                    self.renaming_artwork = Some(offer);
+                                } else {
+                                    self.refused_artwork_rename();
+                                }
                             } else if tapped && self.selecting {
                                 self.toggle_pick(entry);
                             } else if tapped {
@@ -2308,6 +2343,7 @@ impl Gallery {
                                         GalleryArtwork { name: name.clone(), generated_untitled: false, ..top.clone() };
                                     self.renaming = Some((shown, name.clone(), false, name.clone()));
                                     self.renaming_stack = Some(offer);
+                                    self.renaming_artwork = None;
                                 } else {
                                     self.refused_stack_rename();
                                 }
@@ -6174,6 +6210,100 @@ mod tests {
         assert!(!shown.gallery.finder.is_open());
         assert!(Arc::ptr_eq(&entries, &shown.gallery.entries));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gallery_artwork_rename_retains_other_editor_title_and_requires_review_after_conflict() {
+        let root = std::env::temp_dir().join(format!("menrva-desk-artwork-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = store.new_folder(None);
+        let file = std::path::Path::new(&dir).join("artwork.json");
+        std::fs::write(&file, br#"{"name":"Original","document":{"width":64,"height":32},"changes":0}"#).unwrap();
+        let mut shown = Shown {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            gallery: Gallery::with_store(store),
+            time: 0.0,
+            size: vec2(1200., 900.),
+        };
+        shown.gallery.locks = root.join(".fixture-locks");
+        let store = Arc::clone(&shown.gallery.store);
+        let open = |shown: &mut Shown| {
+            shown.gallery.rename_fading = None;
+            shown.frame(Vec::new());
+            let cell = *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).map(|(_, c)| c).unwrap();
+            let at = pos2(cell.center().x, Gallery::thumb_box(cell).bottom() + 18.0);
+            assert!(cell.contains(at));
+            shown.click(at);
+            assert!(shown.gallery.renaming_artwork.is_some());
+            shown.whole(Vec::new());
+            shown.whole(Vec::new());
+            assert!(shown.gallery.renaming.as_ref().is_some_and(|(_, _, focused, _)| *focused));
+        };
+        let enter = |shown: &mut Shown| {
+            shown.whole(key_tap(egui::Key::Enter, egui::Modifiers::NONE));
+            shown.whole(Vec::new());
+            assert!(shown.gallery.renaming.is_none() && shown.gallery.renaming_artwork.is_none());
+        };
+        let title = |shown: &Shown| {
+            shown
+                .gallery
+                .entries
+                .iter()
+                .find_map(|e| match e {
+                    GalleryEntry::Artwork { artwork } if artwork.dir == dir => Some(artwork.name.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        open(&mut shown);
+        store.rename(dir.clone(), "Other editor".into()); // i18n: literal — fixture title
+        let other = std::fs::read(&file).unwrap();
+        enter(&mut shown);
+        assert_eq!(std::fs::read(&file).unwrap(), other);
+        assert_eq!(title(&shown), "Other editor"); // i18n: literal — fixture title
+        assert!(!shown.gallery.elsewhere_alert.is_open());
+        if let Some((_, name, _)) = &shown.gallery.rename_fading {
+            assert_eq!(name, "Other editor"); // i18n: literal — fixture title
+        }
+
+        // The typed field belongs to the visible earlier revision, not the next committed title.
+        open(&mut shown);
+        shown.whole(vec![Event::Text("My stale title".into())]); // i18n: literal — fixture title
+        store.rename(dir.clone(), "Newer editor".into()); // i18n: literal — fixture title
+        let newer = std::fs::read(&file).unwrap();
+        enter(&mut shown);
+        assert_eq!(std::fs::read(&file).unwrap(), newer);
+        assert_eq!(title(&shown), "Newer editor"); // i18n: literal — fixture title
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        assert!(shown.gallery.rename_fading.is_none());
+
+        // Another real desktop artwork lease also prevents the saved metadata edit.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        open(&mut shown);
+        shown.whole(vec![Event::Text("My busy title".into())]); // i18n: literal — fixture title
+        let mut another_window = crate::held_artwork::Held::default();
+        assert!(another_window.take(&dir, &shown.gallery.locks));
+        enter(&mut shown);
+        assert_eq!(std::fs::read(&file).unwrap(), newer);
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        assert!(shown.gallery.rename_fading.is_none());
+        drop(another_window);
+
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        open(&mut shown);
+        shown.whole(vec![Event::Text("Reviewed title".into())]); // i18n: literal — fixture title
+        enter(&mut shown);
+        assert_eq!(title(&shown), "Reviewed title"); // i18n: literal — fixture title
+        assert!(!shown.gallery.elsewhere_alert.is_open());
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(json["changes"], 3);
+        assert_eq!(json["document"]["width"], 64);
+        assert_eq!(json["document"]["height"], 32);
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
