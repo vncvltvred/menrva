@@ -306,10 +306,10 @@ fun MenuLayer(menu: MenuShown, foot: Dp = footButtons(), close: () -> Unit) {
 
 /** An alert over a shade: its title, its words, then Cancel (grey) and the act (red) as capsules. */
 @Composable
-fun AlertLayer(alert: AlertShown, close: () -> Unit) {
+fun AlertLayer(alert: AlertShown, isCurrent: () -> Boolean = { true }, close: () -> Unit) {
     val k = menuColors()
     val s = MenuSize
-    Box(Modifier.fillMaxSize().background(k.dim).pointerInput(alert) { detectTapGestures { if (alert.other != null) close() } }, contentAlignment = Alignment.Center) {
+    Box(Modifier.fillMaxSize().background(k.dim).pointerInput(alert) { detectTapGestures { if (isCurrent() && alert.other != null) close() } }, contentAlignment = Alignment.Center) {
         val shape = SmoothCornerShape(s.AlertCorner)
         Box(Modifier.size(s.AlertWidth, alertHeight(alert)).clip(shape).background(k.card).border(1.dp, k.rim, shape).pointerInput(Unit) { detectTapGestures { } }) {
             Row(Modifier.fillMaxWidth().offset(y = s.AlertTitleBaseline - 21.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
@@ -332,6 +332,7 @@ fun AlertLayer(alert: AlertShown, close: () -> Unit) {
                 val last = i == 1 && alert.middle == null || i == 2
                 val fill = if (i == 0) k.cancel else if (last && alert.danger) k.alertDanger else blue
                 AlertCapsule(label, fill, if (i == 0) k.cancelInk else Color.White, x, y, tall) {
+                    if (!isCurrent()) return@AlertCapsule
                     close()
                     when {
                         i == 0 -> alert.onOther()

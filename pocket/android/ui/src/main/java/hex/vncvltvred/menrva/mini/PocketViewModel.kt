@@ -32,6 +32,7 @@ import hex.vncvltvred.menrva.core.ArtworkStore
 import hex.vncvltvred.menrva.core.GalleryCreationDestination
 import hex.vncvltvred.menrva.core.GalleryEntry
 import hex.vncvltvred.menrva.core.GalleryMobileDragRow
+import hex.vncvltvred.menrva.core.GalleryMobileEarlierCopy
 import hex.vncvltvred.menrva.core.GalleryMobilePick
 import hex.vncvltvred.menrva.core.animationNextDue
 import hex.vncvltvred.menrva.core.animationNextStep
@@ -2629,41 +2630,49 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var earlierCopyBusy by mutableStateOf(false)
         private set
 
-    private fun canCopyEarlier(item: GalleryItem): Boolean = !item.isStack &&
-        screen == PocketScreen.Gallery && session == null && !busy && !earlierCopyBusy &&
-        items.any { it === item && !it.isStack }
+    private fun canCopyEarlier(owner: Any, item: GalleryItem): Boolean = !item.isStack &&
+        screen == PocketScreen.Gallery && session == null && !busy && !earlierCopyBusy && alert == null &&
+        ownsGalleryRow(owner, item)
 
     fun askEarlierCopy(item: GalleryItem) {
-        if (!canCopyEarlier(item)) return
+        val owner = galleryRowsOwner
+        val artwork = (item.nativeEntry as? GalleryEntry.Artwork)?.artwork ?: return
+        if (!canCopyEarlier(owner, item)) return
         earlierCopyBusy = true
         viewModelScope.launch {
-            val offer = try {
-                withContext(Dispatchers.IO) { runCatching { store.earlierCopyOffer(item.dir) }.getOrNull() }
+            val review = try {
+                withContext(Dispatchers.IO) { runCatching { store.captureMobileEarlierCopy(artwork) }.getOrNull() }
             } finally { earlierCopyBusy = false }
-            if (!canCopyEarlier(item)) return@launch
-            if (offer == null) {
+            if (!canCopyEarlier(owner, item)) {
+                review?.destroy()
+                return@launch
+            }
+            if (review == null) {
                 tell(tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed."))
                 return@launch
             }
-            val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(offer.keptMs.toLong()))
+            val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(review.offer().keptMs.toLong()))
             alert = AlertShown(
                 tr("Restore the earlier version of “{0}”?", item.displayName),
                 tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date),
                 tr("Create copy"), danger = false,
-                onAct = { copyEarlierVersion(item, offer) },
+                onAct = { copyEarlierVersion(owner, item, review) },
             )
         }
     }
 
-    private fun copyEarlierVersion(item: GalleryItem, offer: hex.vncvltvred.menrva.core.EarlierCopyOffer) {
-        if (!canCopyEarlier(item)) return
+    private fun copyEarlierVersion(owner: Any, item: GalleryItem, review: GalleryMobileEarlierCopy) {
+        if (!canCopyEarlier(owner, item)) {
+            tell(tr("The selected artworks changed. Select them again."))
+            return
+        }
         earlierCopyBusy = true
         viewModelScope.launch {
             val copied = try {
-                withContext(Dispatchers.IO) { runCatching { store.copyEarlierVersion(item.dir, offer) }.getOrNull() }
+                withContext(Dispatchers.IO) { runCatching { store.copyMobileEarlierVersion(review) }.getOrDefault(false) }
             } finally { earlierCopyBusy = false }
             refresh()
-            tell(if (copied == null) tr("The earlier version could not be safely copied. The artwork was not changed.")
+            tell(if (!copied) tr("The earlier version could not be safely copied. The artwork was not changed.")
                 else tr("Earlier version copied as a separate artwork."))
         }
     }

@@ -152,7 +152,7 @@ struct GalleryView: View {
     @State private var pdfFor: GalleryShare?
     @State private var renaming: Renaming?
     @State private var deleting: GalleryArtwork?
-    @State private var earlierCopy: (artwork: GalleryArtwork, offer: EarlierCopyOffer)?
+    @State private var earlierCopy: GalleryEarlierCopyQuestion?
     /// What Select's Delete is asking about, and a stack swiped to.
     @State private var deletingSelected: GalleryPick?
     @State private var deletingStack: GalleryPick?
@@ -302,6 +302,7 @@ struct GalleryView: View {
     }
 
     private func artworkCell(_ a: GalleryArtwork, cell: CellSize, columns: Int) -> some View {
+        let earlierListing = model.earlierCopyListing
         let open = swiped == a.dir
         let chosen = selected.contains(a.dir)
         return ArtworkCell(
@@ -324,7 +325,7 @@ struct GalleryView: View {
                     onDelete: { swiped = nil; deleting = a },
                     onEarlier: {
                         swiped = nil
-                        model.checkEarlierCopy(a) { offer in earlierCopy = (a, offer) }
+                        model.checkEarlierCopy(a, listing: earlierListing) { question in earlierCopy = question }
                     },
                     earlierBusy: model.earlierCopyBusy
                 )
@@ -352,7 +353,7 @@ struct GalleryView: View {
             if open && !selecting && cell.pocketUnit == nil {
                 Button {
                     swiped = nil
-                    model.checkEarlierCopy(a) { offer in earlierCopy = (a, offer) }
+                    model.checkEarlierCopy(a, listing: earlierListing) { question in earlierCopy = question }
                 } label: {
                     Text(verbatim: tr("Earlier copy"))
                         .font(.system(size: 13, weight: .semibold))
@@ -675,19 +676,24 @@ struct GalleryView: View {
 
     /// Everything that asks something over the gallery.
     @ViewBuilder private var alerts: some View {
+        let offered = earlierCopy
         galleryAlert(
-            content: earlierCopy.map { p in
-                let date = Date(timeIntervalSince1970: Double(p.offer.keptMs) / 1000).formatted(date: .abbreviated, time: .shortened)
+            content: offered.map { p in
+                let date = Date(timeIntervalSince1970: Double(p.keptMs) / 1000).formatted(date: .abbreviated, time: .shortened)
                 return AlertContent(
                     title: tr("Restore the earlier version of “{0}”?", p.artwork.displayName),
                     message: tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date),
                     action: tr("Create copy"), destructive: false
                 )
             },
-            onCancel: { earlierCopy = nil },
+            onCancel: {
+                if earlierCopy?.id == offered?.id { earlierCopy = nil }
+            },
             onAction: {
-                if let p = earlierCopy { model.copyEarlierVersion(p.artwork, offer: p.offer) }
-                earlierCopy = nil
+                if let offered, earlierCopy?.id == offered.id {
+                    earlierCopy = nil
+                    model.copyEarlierVersion(offered)
+                }
             }
         )
         galleryAlert(

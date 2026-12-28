@@ -4979,6 +4979,22 @@ impl GalleryRestoreReceipt {
     }
 }
 
+/// The actual offered earlier copy on mobile, not a pathname plus digest
+/// that could later be associated with different byte-identical folders.
+#[derive(uniffi::Object)]
+pub struct GalleryMobileEarlierCopy {
+    source: GalleryRestoreReceipt,
+    offered: crate::EarlierCopyOffer,
+    used: std::sync::atomic::AtomicBool,
+}
+
+#[uniffi::export]
+impl GalleryMobileEarlierCopy {
+    pub fn offer(&self) -> crate::EarlierCopyOffer {
+        self.offered.clone()
+    }
+}
+
 /// Restore refusal happens before the existing in-place swap is attempted. A swap failure
 /// is distinct because its historical implementation can be interrupted after starting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5504,7 +5520,7 @@ impl ArtworkStore {
         source: &GalleryRestoreReceipt,
         offer: crate::EarlierCopyOffer,
     ) -> Option<GalleryArtworkReceipt> {
-        self.copy_earlier_version_inner(Path::new(source.path()), &offer, Some(source))
+        self.copy_earlier_version_inner(Path::new(source.path()), &offer, Some(source), false)
             .inspect_err(|e| log::warn!("copying a reviewed earlier version: {e}"))
             .ok()
     }
@@ -5515,7 +5531,7 @@ impl ArtworkStore {
         dir: String,
         offer: crate::EarlierCopyOffer,
     ) -> Option<GalleryArtworkReceipt> {
-        self.copy_earlier_version_inner(Path::new(&dir), &offer, None)
+        self.copy_earlier_version_inner(Path::new(&dir), &offer, None, false)
             .inspect_err(|e| log::warn!("copying an earlier version: {e}"))
             .ok()
     }
@@ -5525,10 +5541,18 @@ impl ArtworkStore {
         dir: &Path,
         offer: &crate::EarlierCopyOffer,
         original: Option<&GalleryRestoreReceipt>,
+        exact_current: bool,
     ) -> Result<GalleryArtworkReceipt, crate::NativeBackupError> {
         use crate::NativeBackupError as Error;
-        let reviewed =
-            || original.is_none_or(|source| Path::new(source.path()) == dir && source.earlier_copy_owner_current(self));
+        // Desktop may separately reconfirm a renamed current title; the
+        // mobile question retires on a changed current document marker.
+        let reviewed = || {
+            original.is_none_or(|source| {
+                Path::new(source.path()) == dir
+                    && source.earlier_copy_owner_current(self)
+                    && (!exact_current || source.still_current(self))
+            })
+        };
         if !reviewed() || offer.identity.len() != 64 || !offer.identity.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Changed);
         }
@@ -6188,6 +6212,34 @@ impl ArtworkStore {
     /// or was cancelled): nobody is told if it can't be, but the log says so.
     pub fn discard(&self, dir: String) {
         self.delete(dir);
+    }
+
+    /// Mobile's one-shot question captures the displayed current artwork
+    /// and exact kept directory/marker before the bounded manifest review.
+    pub fn capture_mobile_earlier_copy(&self, shown: GalleryArtwork) -> Option<Arc<GalleryMobileEarlierCopy>> {
+        if !self.maintain_lists {
+            return None;
+        }
+        let source = self.previous_restore_offer(&shown.dir)?;
+        if source.artwork(self).as_ref() != Some(&shown) {
+            return None;
+        }
+        let offered = self.earlier_copy_review_from_restore(&source)?.offer;
+        if source.artwork(self).as_ref() != Some(&shown) {
+            return None;
+        }
+        Some(Arc::new(GalleryMobileEarlierCopy { source, offered, used: std::sync::atomic::AtomicBool::new(false) }))
+    }
+
+    /// Confirm only that native object. A second confirmation cannot copy
+    /// again, even if the source still has the same bytes.
+    pub fn copy_mobile_earlier_version(&self, review: Arc<GalleryMobileEarlierCopy>) -> bool {
+        if !self.maintain_lists || review.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return false;
+        }
+        self.copy_earlier_version_inner(Path::new(review.source.path()), &review.offered, Some(&review.source), true)
+            .inspect_err(|err| log::warn!("copying a reviewed mobile earlier version: {err}")) // i18n: literal — internal custody diagnostic
+            .is_ok()
     }
 
     /// Checks the bounded native earlier version, without changing it or
@@ -7423,10 +7475,15 @@ mod tests {
         let original = store.previous_restore_offer(&text(&source)).unwrap();
         let review = store.earlier_copy_review_from_restore(&original).unwrap();
         let offer = review.offer;
+        let mobile = store.capture_mobile_earlier_copy(original.artwork(&store).unwrap()).unwrap();
+        assert_eq!(mobile.offer(), offer);
         store.rename(text(&source), "Same current owner, new title".into()); // i18n: literal — native fixture
         assert!(original.artwork(&store).is_none(), "Restore still requires the old current marker");
         assert_eq!(original.earlier_copy_artwork(&store).unwrap().name, "Same current owner, new title");
         assert_eq!(store.earlier_copy_review_from_restore(&original).unwrap().offer, offer);
+        assert!(!store.copy_mobile_earlier_version(mobile.clone()), "mobile question has the old current marker");
+        assert!(!store.copy_mobile_earlier_version(mobile), "a refused confirmation does not revive");
+        let mobile = store.capture_mobile_earlier_copy(store.published_artwork_at(&text(&source)).unwrap()).unwrap();
         let current = fs::read(source.join(ARTWORK_FILE)).unwrap();
 
         // Equal exact historical document bytes at the same earlier path
@@ -7441,6 +7498,7 @@ mod tests {
         assert!(original.earlier_copy_artwork(&store).is_none());
         assert!(store.earlier_copy_review_from_restore(&original).is_none());
         assert!(store.copy_earlier_version_from_restore(&original, offer.clone()).is_none());
+        assert!(!store.copy_mobile_earlier_version(mobile), "equal kept bytes cannot replace the offered marker");
         assert_eq!(fs::read(&retained_marker).unwrap(), earlier);
         assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
         drop(original);
@@ -7481,12 +7539,14 @@ mod tests {
         // current and earlier bytes. A captured offer cannot copy it.
         let original = store.previous_restore_offer(&text(&source)).unwrap();
         let offer = store.earlier_copy_review_from_restore(&original).unwrap().offer;
+        let mobile = store.capture_mobile_earlier_copy(original.artwork(&store).unwrap()).unwrap();
         let retained_source = base.join("retained-source");
         fs::rename(&source, &retained_source).unwrap();
         clone_tree(&retained_source, &source);
         assert_eq!(store.earlier_copy_review(text(&source)).unwrap().offer, offer);
         assert!(original.earlier_copy_artwork(&store).is_none());
         assert!(store.copy_earlier_version_from_restore(&original, offer).is_none());
+        assert!(!store.copy_mobile_earlier_version(mobile), "equal current and kept tree cannot replace the original");
         assert_eq!(store.list(None).len(), 1);
         assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
         assert_eq!(fs::read(retained_source.join(ARTWORK_FILE)).unwrap(), current);
@@ -7510,6 +7570,34 @@ mod tests {
         assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), earlier);
         assert_eq!(fs::read(previous.join("kept.txt")).unwrap(), note);
         assert_eq!(fs::read(retained_source.join(ARTWORK_FILE)).unwrap(), current);
+        let mobile = store.capture_mobile_earlier_copy(store.published_artwork_at(&text(&source)).unwrap()).unwrap();
+        let listed = store.list(None).len();
+        let current_marker = source.join(ARTWORK_FILE);
+        let aside_current = base.join("retained-mobile-current.json");
+        let expected_current = current_after_rename.clone();
+        let observed = Rc::new(RefCell::new(None));
+        let observed_stage = observed.clone();
+        let aside = aside_current.clone();
+        let refused = earlier_copy_hook::with_before_publish(
+            Box::new(move |stage, dest| {
+                fs::rename(&current_marker, &aside).unwrap();
+                fs::write(&current_marker, &expected_current).unwrap();
+                *observed_stage.borrow_mut() = Some((stage.to_owned(), dest.to_owned()));
+            }),
+            || store.copy_mobile_earlier_version(mobile),
+        );
+        assert!(!refused);
+        let (stage, dest) = observed.borrow_mut().take().expect("actual mobile publication boundary");
+        assert!(!stage.exists() && !dest.exists());
+        assert_eq!(store.list(None).len(), listed);
+        assert_eq!(fs::read(aside_current).unwrap(), current_after_rename);
+        let mobile = store.capture_mobile_earlier_copy(store.published_artwork_at(&text(&source)).unwrap()).unwrap();
+        assert!(store.copy_mobile_earlier_version(mobile.clone()));
+        assert_eq!(store.list(None).len(), listed + 1);
+        assert!(!store.copy_mobile_earlier_version(mobile), "one confirmation makes at most one copy");
+        assert_eq!(store.list(None).len(), listed + 1);
+        assert_eq!(fs::read(source.join(ARTWORK_FILE)).unwrap(), current_after_rename);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), earlier);
         assert_eq!(gpu.errors(), 0);
         drop((publication, fresh, store));
         fs::remove_dir_all(base).unwrap();

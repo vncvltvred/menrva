@@ -98,6 +98,7 @@ import hex.vncvltvred.menrva.gallery.Artwork
 import hex.vncvltvred.menrva.gallery.GalleryEntry
 import hex.vncvltvred.menrva.gallery.CanvasPreset
 import hex.vncvltvred.menrva.gallery.GallerySelectionListing
+import hex.vncvltvred.menrva.gallery.GalleryEarlierCopyQuestion
 import hex.vncvltvred.menrva.gallery.GallerySelectionOwner
 import hex.vncvltvred.menrva.gallery.GallerySelectionRequest
 import androidx.compose.animation.core.animateFloatAsState
@@ -160,7 +161,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
     var recovery by remember { mutableStateOf<Float?>(null) }
     var recovered by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Artwork?>(null) }
-    var earlierCopy by remember { mutableStateOf<Pair<Artwork, hex.vncvltvred.menrva.core.EarlierCopyOffer>?>(null) }
+    var earlierCopy by remember { mutableStateOf<GalleryEarlierCopyQuestion?>(null) }
     // the artwork (by folder) whose actions a swipe left is showing
     var swiped by remember { mutableStateOf<String?>(null) }
     // a drag in the gallery: the artwork dragged, and the cell it would be stacked onto (by folder);
@@ -664,7 +665,7 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                                             .fillMaxWidth(0.8f).height(33.dp).clip(RoundedCornerShape(8.dp))
                                             .background(SwipePillFill).clickable(enabled = !vm.earlierCopyBusy) {
                                                 swiped = null
-                                                vm.checkEarlierCopy(a) { offer -> earlierCopy = a to offer }
+                                                vm.checkEarlierCopy(listing, a) { question -> earlierCopy = question }
                                             }, contentAlignment = Alignment.Center) {
                                             Text(tr("Earlier copy"), color = SwipePillInk, maxLines = 1,
                                                 autoSize = androidx.compose.foundation.text.TextAutoSize.StepBased(minFontSize = 10.sp, maxFontSize = 14.sp, stepSize = 0.5.sp))
@@ -923,19 +924,22 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
         RecoveryProgress(recovery, recovered)
     }
 
+    val offeredEarlierCopy = earlierCopy
     Alert(
-        earlierCopy,
-        title = { (a, _) -> tr("Restore the earlier version of “{0}”?", a.displayName) },
-        message = { (_, offer) ->
-            val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(offer.keptMs.toLong()))
+        offeredEarlierCopy,
+        title = { question -> tr("Restore the earlier version of “{0}”?", question.artwork.displayName) },
+        message = { question ->
+            val date = java.text.DateFormat.getDateTimeInstance().format(java.util.Date(question.keptMs.toLong()))
             tr("Kept {0}. A separate editable copy is made; the current artwork and earlier version stay unchanged. Time-lapse is not copied.", date)
         },
         action = tr("Create copy"),
         destructive = false,
-        onCancel = { earlierCopy = null },
-        onAction = { (a, offer) ->
-            earlierCopy = null
-            vm.copyEarlierVersion(a, offer)
+        onCancel = { if (earlierCopy === offeredEarlierCopy) earlierCopy = null },
+        onAction = { question ->
+            if (earlierCopy === question) {
+                earlierCopy = null
+                vm.copyEarlierVersion(question)
+            }
         },
     )
     // deleting what Select picked (a stack with its artworks), or one swiped to

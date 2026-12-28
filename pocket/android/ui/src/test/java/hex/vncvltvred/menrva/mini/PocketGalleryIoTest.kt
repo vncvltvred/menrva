@@ -54,9 +54,11 @@ class PocketGalleryIoTest {
         assertTrue(gallery.contains("listOfNotNull(onEarlier?.let { tr(\"Earlier copy\") to it })"))
         val vm = java.io.File("$base/PocketViewModel.kt").readText()
         val owner = vm.substringAfter("private fun canCopyEarlier(").substringBefore("fun duplicateArtworks(")
-        assertTrue(owner.contains("store.earlierCopyOffer(item.dir)"))
-        assertTrue(owner.contains("onAct = { copyEarlierVersion(item, offer) }"))
-        assertTrue(owner.contains("store.copyEarlierVersion(item.dir, offer)"))
+        assertTrue(owner.contains("val owner = galleryRowsOwner"))
+        assertTrue(owner.contains("ownsGalleryRow(owner, item)"))
+        assertTrue(owner.contains("store.captureMobileEarlierCopy(artwork)"))
+        assertTrue(owner.contains("onAct = { copyEarlierVersion(owner, item, review) }"))
+        assertTrue(owner.contains("store.copyMobileEarlierVersion(review)"))
         assertFalse(owner.contains("restorePreviousVersion("))
         // Four compact buttons fit in the old three-button extent.
         val last = GalleryPress.MenuTop.value - 15f + 3 * 33f + 31f

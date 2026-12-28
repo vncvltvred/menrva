@@ -24,6 +24,7 @@ import hex.vncvltvred.menrva.gallery.Artwork
 import hex.vncvltvred.menrva.gallery.ArtworkStore
 import hex.vncvltvred.menrva.gallery.CanvasPreset
 import hex.vncvltvred.menrva.gallery.GallerySelectionListing
+import hex.vncvltvred.menrva.gallery.GalleryEarlierCopyQuestion
 import hex.vncvltvred.menrva.gallery.GallerySelectionRequest
 import hex.vncvltvred.menrva.core.BackgroundInfo
 import hex.vncvltvred.menrva.core.BlendModeInfo
@@ -3069,35 +3070,38 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var earlierCopyBusy by mutableStateOf(false)
         private set
 
-    private fun canCopyEarlier(a: Artwork): Boolean = !earlierCopyBusy &&
+    private fun canCopyEarlier(listing: GallerySelectionListing, a: Artwork): Boolean = !earlierCopyBusy &&
         screen == Screen.GALLERY && session == null && !opening && closingSaves.get() == 0 &&
-        artworks.any { it.dir == a.dir }
+        gallerySelectionListing === listing && listing.owns(a)
 
     /** Read only the real retained version's exact receipt; never open or
      * copy an artwork before a separate explicit confirmation. */
-    fun checkEarlierCopy(a: Artwork, ready: (hex.vncvltvred.menrva.core.EarlierCopyOffer) -> Unit) {
-        if (!canCopyEarlier(a)) return
+    internal fun checkEarlierCopy(listing: GallerySelectionListing, a: Artwork, ready: (GalleryEarlierCopyQuestion) -> Unit) {
+        if (!canCopyEarlier(listing, a)) return
         earlierCopyBusy = true
         viewModelScope.launch {
-            val offer = try {
+            val review = try {
                 withContext(Dispatchers.IO) { runCatching { store.earlierCopyOffer(a) }.getOrNull() }
             } finally { earlierCopyBusy = false }
-            if (!canCopyEarlier(a)) return@launch
-            if (offer == null) message = tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed.")
-            else ready(offer)
+            if (!canCopyEarlier(listing, a)) {
+                review?.destroy()
+                return@launch
+            }
+            if (review == null) message = tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed.")
+            else ready(GalleryEarlierCopyQuestion(listing, a, review))
         }
     }
 
     /** The core rechecks the exact offered identity and publishes a new
      * verified artwork, never restoring in place over the original. */
-    fun copyEarlierVersion(a: Artwork, offer: hex.vncvltvred.menrva.core.EarlierCopyOffer) {
-        if (!canCopyEarlier(a)) return
+    internal fun copyEarlierVersion(question: GalleryEarlierCopyQuestion) {
+        if (!canCopyEarlier(question.listing, question.artwork)) { gallerySelectionChanged(); return }
         earlierCopyBusy = true
         viewModelScope.launch {
             val copied = try {
-                withContext(Dispatchers.IO) { runCatching { store.copyEarlierVersion(a, offer) }.getOrNull() }
+                withContext(Dispatchers.IO) { runCatching { store.copyEarlierVersion(question.review) }.getOrDefault(false) }
             } finally { earlierCopyBusy = false }
-            message = if (copied == null) tr("The earlier version could not be safely copied. The artwork was not changed.")
+            message = if (!copied) tr("The earlier version could not be safely copied. The artwork was not changed.")
                 else tr("Earlier version copied as a separate artwork.")
             galleryVersion++
             refreshGallery()

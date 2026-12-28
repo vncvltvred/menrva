@@ -3,6 +3,7 @@ package hex.vncvltvred.menrva.gallery
 import hex.vncvltvred.menrva.canvas.TimeLapseSettings
 import hex.vncvltvred.menrva.tr
 import hex.vncvltvred.menrva.core.GalleryArtwork
+import hex.vncvltvred.menrva.core.GalleryMobileEarlierCopy
 import java.io.File
 import hex.vncvltvred.menrva.core.ArtworkStore as CoreArtworkStore
 import hex.vncvltvred.menrva.core.GalleryEntry as CoreGalleryEntry
@@ -14,6 +15,15 @@ internal data class GalleryListingResult(
     val emptyStack: Boolean,
     val missingStack: Boolean,
 )
+
+/** Exact displayed list and native earlier-version confirmation authority. */
+internal class GalleryEarlierCopyQuestion(
+    val listing: GallerySelectionListing,
+    val artwork: Artwork,
+    val review: GalleryMobileEarlierCopy,
+) {
+    val keptMs = review.offer().keptMs
+}
 
 /** Something the gallery shows: an artwork, or a stack of them. */
 sealed interface GalleryEntry {
@@ -102,10 +112,9 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
     /** The folder [dir] of an artwork that didn't come to be taken away; the log says if it can't be. */
     fun discard(dir: File) = core.discard(dir.path)
 
-    /** Exact earlier-version offer/copy through the native closed-source owner. */
-    fun earlierCopyOffer(a: Artwork) = core.earlierCopyOffer(a.dir.path)
-    fun copyEarlierVersion(a: Artwork, offer: hex.vncvltvred.menrva.core.EarlierCopyOffer) =
-        core.copyEarlierVersion(a.dir.path, offer)
+    /** Keep both actual native owners throughout the confirmation. */
+    fun earlierCopyOffer(a: Artwork) = core.captureMobileEarlierCopy(core(a))
+    fun copyEarlierVersion(review: GalleryMobileEarlierCopy) = core.copyMobileEarlierVersion(review)
 
     /** A copy under the same name, right after the original. */
     fun duplicate(a: Artwork): File = File(core.duplicate(a.dir.path))

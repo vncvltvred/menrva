@@ -524,7 +524,11 @@ fun PocketGallery(vm: PocketViewModel) {
         previewing?.let { GalleryPreview(it) { previewing = null } }
         // a menu and the alert asking before something goes, over everything
         vm.menu?.let { MenuLayer(it) { vm.menu = null } }
-        vm.alert?.let { AlertLayer(it) { vm.alert = null } }
+        vm.alert?.let { shown ->
+            AlertLayer(shown, isCurrent = { vm.alert === shown }) {
+                if (vm.alert === shown) vm.alert = null
+            }
+        }
     }
 }
 

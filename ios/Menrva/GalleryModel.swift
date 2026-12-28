@@ -72,6 +72,36 @@ private enum Imported {
     case failed(String, reason: String? = nil)
 }
 
+/// An accepted list is a new owner even when its artwork values are equal.
+struct GalleryEarlierCopyListing {
+    private(set) var id = UUID()
+
+    mutating func published() { id = UUID() }
+
+    func owns(_ shown: GalleryArtwork, listing: UUID, artworks: [GalleryArtwork]) -> Bool {
+        id == listing && artworks.contains {
+            $0.dir == shown.dir && $0.name == shown.name && $0.generatedUntitled == shown.generatedUntitled &&
+                $0.width == shown.width && $0.height == shown.height && $0.modifiedMs == shown.modifiedMs &&
+                $0.turns == shown.turns
+        }
+    }
+}
+
+struct GalleryEarlierCopyQuestion {
+    let id = UUID()
+    let listing: UUID
+    let artwork: GalleryArtwork
+    let review: GalleryMobileEarlierCopy
+    let keptMs: UInt64
+
+    init(listing: UUID, artwork: GalleryArtwork, review: GalleryMobileEarlierCopy) {
+        self.listing = listing
+        self.artwork = artwork
+        self.review = review
+        self.keptMs = review.offer().keptMs
+    }
+}
+
 /// The gallery: what it shows, and what its buttons do with the store. An artwork's work goes on a
 /// queue of its own; the screen is told when it is done.
 @Observable
@@ -103,6 +133,14 @@ final class GalleryModel {
 
     /// What the gallery, or the stack open, shows, as the store orders it.
     private(set) var entries: [GalleryEntry] = []
+    private var earlierCopyListingOwner = GalleryEarlierCopyListing()
+    var earlierCopyListing: UUID { earlierCopyListingOwner.id }
+
+    private func publishGalleryEntries(_ shown: [GalleryEntry]) {
+        entries = shown
+        earlierCopyListingOwner.published()
+    }
+
     /// The stack open: its folder and name.
     private(set) var openStack: (dir: String, name: String)?
     /// Goes up when artworks are saved, so thumbnails read again.
@@ -171,14 +209,14 @@ final class GalleryModel {
     }
 
     func reload() {
-        entries = Gallery.store.list(folder: folder)
+        publishGalleryEntries(Gallery.store.list(folder: folder))
         // On iPad an emptied stack closes; Pocket keeps it, unless the stack itself is gone.
         if let opened = openStack, entries.isEmpty {
             var directory = ObjCBool(false)
             if !MenrvaEdition.isPocket ||
                 !FileManager.default.fileExists(atPath: opened.dir, isDirectory: &directory) || !directory.boolValue {
                 openStack = nil
-                entries = Gallery.store.list(folder: nil)
+                publishGalleryEntries(Gallery.store.list(folder: nil))
             }
         }
         // the home screen's widget shows the artwork worked on last
@@ -248,7 +286,7 @@ final class GalleryModel {
         // at once, so the cells move as the finger lifts
         var shown = entries.filter { $0.dir != entry.dir }
         shown.insert(entry, at: min(max(to, 0), shown.count))
-        entries = shown
+        publishGalleryEntries(shown)
         let into = folder ?? Gallery.store.root()
         changing { Gallery.store.moveEntry(dir: entry.dir, to: Int64(to), into: into) }
     }
@@ -331,37 +369,40 @@ final class GalleryModel {
         changing { _ = Gallery.store.duplicate(dir: a.dir) }
     }
 
-    private func canCopyEarlier(_ a: GalleryArtwork) -> Bool {
+    private func canCopyEarlier(_ a: GalleryArtwork, listing: UUID) -> Bool {
         !earlierCopyBusy && !loadingArtwork && !OpenCanvas.shared.opening &&
             OpenCanvas.shared.model == nil && Gallery.closingSaves == 0 &&
-            artworks.contains { $0.dir == a.dir }
+            earlierCopyListingOwner.owns(a, listing: listing, artworks: artworks)
     }
 
-    func checkEarlierCopy(_ a: GalleryArtwork, ready: @escaping (EarlierCopyOffer) -> Void) {
-        guard canCopyEarlier(a) else { return }
+    func checkEarlierCopy(_ a: GalleryArtwork, listing: UUID, ready: @escaping (GalleryEarlierCopyQuestion) -> Void) {
+        guard canCopyEarlier(a, listing: listing) else { return }
         earlierCopyBusy = true
         work.async { [weak self] in
-            let offer = onBigStack { Gallery.store.earlierCopyOffer(dir: a.dir) }
+            let review = onBigStack { Gallery.store.captureMobileEarlierCopy(shown: a) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.earlierCopyBusy = false
-                guard self.canCopyEarlier(a) else { return }
-                if let offer { ready(offer) }
+                guard self.canCopyEarlier(a, listing: listing) else { return }
+                if let review { ready(GalleryEarlierCopyQuestion(listing: listing, artwork: a, review: review)) }
                 else { self.message = tr("No complete earlier version could be verified. Earlier copies currently support ordinary 2D artwork up to 1024 × 1024 pixels, 128 layers and 256 MiB. The artwork was not changed.") }
             }
         }
     }
 
-    func copyEarlierVersion(_ a: GalleryArtwork, offer: EarlierCopyOffer) {
-        guard canCopyEarlier(a) else { return }
+    func copyEarlierVersion(_ question: GalleryEarlierCopyQuestion) {
+        guard canCopyEarlier(question.artwork, listing: question.listing) else {
+            message = tr("The selected artworks changed. Select them again.")
+            return
+        }
         earlierCopyBusy = true
         work.async { [weak self] in
-            let copied = onBigStack { Gallery.store.copyEarlierVersion(dir: a.dir, offer: offer) }
+            let copied = onBigStack { Gallery.store.copyMobileEarlierVersion(review: question.review) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.earlierCopyBusy = false
                 self.artworkSaved()
-                self.message = copied == nil
+                self.message = !copied
                     ? tr("The earlier version could not be safely copied. The artwork was not changed.")
                     : tr("Earlier version copied as a separate artwork.")
             }
