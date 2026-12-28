@@ -38,6 +38,11 @@ struct Report {
     lower: Slot,
     ground: Ground,
     result: Study,
+    // Exact receipt excerpts cached once from the evaluated source
+    // snapshots. Rendering a frozen report never hashes CSVs each frame
+    // or takes the visible support/condition from the current draft.
+    evaluated_sources: [String; 2],
+    evaluated_support: String,
 }
 impl Report {
     fn current(&self, admitted: bool, slots: &[Option<Slot>; SLOTS], ground: Option<&Ground>) -> bool {
@@ -67,6 +72,20 @@ impl Report {
             p.method_id(),
             route
         )
+    }
+    fn show_evaluated_sources(&self, ui: &mut Ui) {
+        ui.strong(tr("Evaluated inputs (frozen)"));
+        for (title, index, depth, source) in [
+            (tr("Evaluated upper slot"), self.top_index, self.result.upper_thickness, &self.evaluated_sources[0]),
+            (tr("Evaluated lower slot"), self.lower_index, self.result.lower_thickness, &self.evaluated_sources[1]),
+        ] {
+            ui.small(format!("{} {} · {} {}", title, index + 1, tr("Thickness"), receipt_number(depth)));
+            // These are verbatim scientific source-receipt data, including
+            // the admitted user declarations, not regenerated UI defaults.
+            ui.small(source.as_str());
+        }
+        ui.small(tr("Evaluated opaque support"));
+        ui.small(self.evaluated_support.as_str());
     }
     fn numbers(f: Shares) -> String {
         format!("{:.17e}\t{:.17e}\t{:.17e}\t{:.17e}", f.reflected, f.upper_loss, f.lower_loss, f.support_loss)
@@ -191,6 +210,8 @@ impl LayerPanel {
             let ground = ground.ok_or_else(|| tr("No admitted opaque support").to_owned())?;
             let result = layers::compare(top.pigment(), self.top_d, lower.pigment(), self.lower_d, &ground.values())
                 .map_err(|e| e.to_string())?;
+            let top_source = Report::source(top);
+            let lower_source = if self.top == self.lower { top_source.clone() } else { Report::source(lower) };
             Ok(Report {
                 top_index: self.top,
                 lower_index: self.lower,
@@ -198,6 +219,8 @@ impl LayerPanel {
                 lower: lower.clone(),
                 ground: ground.clone(),
                 result,
+                evaluated_sources: [top_source, lower_source],
+                evaluated_support: ground.label(),
             })
         })();
         match outcome {
@@ -231,6 +254,7 @@ impl LayerPanel {
         }
         ui.label(tr("Glaze or upper coat over a separate finite lower film and an opaque support. Compare to the upper coat on support alone, the same two films on ideal white, and the analytical infinitely thick lower film. Separate source spectra; never volume-mixed."));
         ui.small(tr("Select two independently admitted K/S slots above (the same slot is also valid for a split-layer comparison). Both are homogeneous passive diffuse films under common length units and declared origin. Select or import the opaque support in the backing controls above."));
+        ui.strong(tr("Current inputs for the next comparison"));
         let mut dirty = false;
         ui.horizontal_wrapped(|ui| {
             dirty |= Self::select(ui, tr("Upper source"), slots, &mut self.top);
@@ -275,6 +299,7 @@ impl LayerPanel {
                 lower.protocol().units().label()
             ));
         }
+        ui.small(tr("Current opaque support for the next comparison"));
         if let Some(g) = &ground {
             ui.small(g.label());
         } else {
@@ -302,7 +327,7 @@ impl LayerPanel {
         } else {
             ui.small(tr("Result matches current admitted source/support identities; still a detached study."));
         }
-        ui.small(format!("{} {}    {} {}", tr("Upper:"), r.top.name(), tr("Lower:"), r.lower.name()));
+        r.show_evaluated_sources(ui);
         let limit_difference =
             r.result.max_limit_difference().map(|x| format!("{x:.6e}")).unwrap_or_else(|| tr("Undefined").to_owned());
         ui.small(format!(
@@ -503,11 +528,14 @@ mod tests {
         let text = report.text();
         assert_eq!(report.top, slots[0].clone().unwrap());
         assert_eq!(report.lower, slots[1].clone().unwrap());
+        assert_eq!(report.evaluated_support, g.label());
+        assert_eq!(report.evaluated_sources[0], Report::source(slots[0].as_ref().unwrap()));
         assert_eq!(slots, original);
         assert!(report.current(true, &slots, Some(&g)));
         let different_g = Ground::Ideal(0.6);
         frame(&ctx, &mut p, &slots, different_g.clone(), vec![]);
         assert!(!p.report.as_ref().unwrap().current(true, &slots, Some(&different_g)));
+        assert_eq!(p.report.as_ref().unwrap().evaluated_support, g.label());
         let r = p.copy_rect.unwrap();
         assert!(
             click(&ctx, &mut p, &slots, different_g.clone(), r)
@@ -542,6 +570,220 @@ mod tests {
             slots[1].clone().unwrap(),
             "disabled stale source cannot recalculate or replace frozen report"
         );
+    }
+
+    #[test]
+    fn native_finite_backing_visible_frozen_support_and_source_receipts_after_replacement_and_refusal() {
+        fn positions(shape: &egui::Shape, clip: Rect, token: &str, ys: &mut Vec<f32>) {
+            match shape {
+                egui::Shape::Text(t)
+                    if t.galley.text().contains(token) && clip.contains(t.pos + t.galley.size() / 2.) =>
+                {
+                    ys.push(t.pos.y);
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        positions(s, clip, token, ys);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ys = |out: &egui::FullOutput, token: &str| {
+            let mut result = Vec::new();
+            for s in &out.shapes {
+                positions(&s.shape, s.clip_rect, token, &mut result);
+            }
+            result.sort_by(f32::total_cmp);
+            result
+        };
+        let one_y = |out: &egui::FullOutput, token: &str| {
+            let a = ys(out, token);
+            assert_eq!(a.len(), 1, "actual visible label: {token}");
+            a[0]
+        };
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1250., 2100.));
+        let mut time = 0.;
+        let mut parent = PigmentPanel::default();
+        let mut frame = |parent: &mut PigmentPanel, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| {
+                    // Same source extraction and actual child view as the
+                    // parent Pigment Lab's finite-backing collapsing section.
+                    let current = parent.protocol_current();
+                    let support = Ground::current(parent.ground_mode, parent.ideal_ground, parent.ground.as_ref());
+                    parent.finite_backing_panel.show(ui, current, &parent.pigments, support);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click_parent =
+            |p: &mut PigmentPanel,
+             which: fn(&LayerPanel) -> Option<Rect>,
+             frame: &mut dyn FnMut(&mut PigmentPanel, Vec<Event>) -> egui::FullOutput| {
+                frame(p, vec![]);
+                let at = which(&p.finite_backing_panel).expect("actual finite-backing widget").center();
+                assert!(screen.contains(at));
+                let events = |pressed| {
+                    vec![
+                        Event::PointerMoved(at),
+                        Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]
+                };
+                frame(p, events(true));
+                frame(p, events(false))
+            };
+        let copy = |p: &mut PigmentPanel, frame: &mut dyn FnMut(&mut PigmentPanel, Vec<Event>) -> egui::FullOutput| {
+            let out = click_parent(p, |p| p.copy_rect, frame);
+            let texts: Vec<_> = out
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts.len(), 1, "actual native Copy of frozen result");
+            texts.into_iter().next().unwrap()
+        };
+        let csv = |header: &str, tail: &str| {
+            let mut s = format!("{header}\n");
+            for nm in mix::wavelengths() {
+                let _ = writeln!(s, "{nm},{tail}");
+            }
+            s.into_bytes()
+        };
+        let old_upper = csv(Units::VirtualInverseLength.csv_header(), "0.2,0.9");
+        let new_upper = csv(Units::VirtualInverseLength.csv_header(), ".2,.9");
+        let lower = csv(Units::VirtualInverseLength.csv_header(), "0.8,1.7");
+        let old_ground = csv("wavelength_nm,reflectance_fraction", "0.25");
+        let new_ground = csv("wavelength_nm,reflectance_percent", "25");
+        let old_upper_sha = "a0fc43882182671ddeb48fb046376ca69b8c95b02cd7883846bd2182406460dc";
+        let new_upper_sha = "4feb11fcd8e1b6c6096eee713d0e476cbbc9ed39ed655bf1265f0cc27c7368f9";
+        let old_ground_sha = "dd2340c08cfefceda93c32efc50c0a75758ffbef3fbaccd06f25c65668e89a09";
+        let new_ground_sha = "8dc6fcadc79bd6d30e11a233098643b48f522d7e52f0aed45d105e903ab1c178";
+        // Original synthetic numerical fixtures, not measured paint.
+        // Use actual parent import owners called after file selection.
+        parent.import_coefficients(0, "Same upper.csv", &old_upper).unwrap();
+        parent.import_coefficients(1, "Lower.csv", &lower).unwrap();
+        parent.ground_geometry = Geometry::FortyFive0;
+        parent.ground_uv = Uv::Controlled;
+        parent.ground_setup = "Old opaque support setup".into();
+        parent.ground_origin = MeasureOrigin::Synthetic;
+        parent.ground_confirm = true;
+        parent.import_ground("Same support.csv", &old_ground).unwrap();
+        let first_slots = parent.pigments.clone();
+        let first_ground = parent.ground.clone().unwrap();
+        assert_eq!(first_ground.receipt().sha256(), old_ground_sha);
+        for _ in 0..3 {
+            frame(&mut parent, vec![]);
+        }
+        click_parent(&mut parent, |p| p.evaluate_rect, &mut frame);
+        let report = parent.finite_backing_panel.report.as_ref().unwrap();
+        let first = report.result.clone();
+        let old_text = report.text();
+        assert_eq!(report.evaluated_sources[0], Report::source(first_slots[0].as_ref().unwrap()));
+        assert_eq!(report.evaluated_support, first_ground.description());
+        assert!((first.bands[0].finite.reflected - 0.41870829755390715).abs() < 1e-10);
+        let out = frame(&mut parent, vec![]);
+        let current_support = tr("Current opaque support for the next comparison");
+        let evaluated = tr("Evaluated inputs (frozen)");
+        let evaluated_support = tr("Evaluated opaque support");
+        let stale = tr(
+            "Frozen prior result: current selected sources, applied protocol or support changed. Recalculate explicitly for the new inputs.",
+        );
+        let initial_ground_ys = ys(&out, old_ground_sha);
+        assert_eq!(initial_ground_ys.len(), 2, "live and evaluated support each identify admitted old bytes");
+        assert!(initial_ground_ys[0] > one_y(&out, current_support));
+        assert!(initial_ground_ys[1] > one_y(&out, evaluated_support));
+        assert!(one_y(&out, old_upper_sha) > one_y(&out, evaluated));
+        assert!(
+            one_y(&out, &format!("{} 1 · {} 0.25", tr("Evaluated upper slot"), tr("Thickness")))
+                > one_y(&out, evaluated)
+        );
+        assert!(ys(&out, stale).is_empty());
+        assert_eq!(copy(&mut parent, &mut frame), old_text);
+
+        // An edited import declaration alone is not the admitted support.
+        // Unconfirmed and then malformed replacements both refuse through
+        // the actual parent import owner, so current and evaluated remain old.
+        parent.ground_geometry = Geometry::D8Sce;
+        parent.ground_uv = Uv::Excluded;
+        parent.ground_setup = "New opaque support setup".into();
+        parent.ground_confirm = false;
+        let refusal = parent.import_ground("Same support.csv", &new_ground);
+        assert!(refusal.is_err());
+        parent.notice(refusal);
+        parent.ground_confirm = true;
+        let refusal = parent.import_ground("Same support.csv", b"wavelength_nm,reflectance_percent\n380,25\n");
+        assert!(refusal.is_err());
+        parent.notice(refusal);
+        assert_eq!(parent.ground.as_ref(), Some(&first_ground));
+        let out = frame(&mut parent, vec![]);
+        assert_eq!(ys(&out, old_ground_sha).len(), 2);
+        assert!(ys(&out, new_ground_sha).is_empty());
+        assert!(ys(&out, "New opaque support setup").is_empty());
+        assert!(ys(&out, stale).is_empty());
+        assert_eq!(copy(&mut parent, &mut frame), old_text);
+
+        // Same names and exact same numerical coefficients/reflectance,
+        // different original bytes, support units and declared condition.
+        parent.import_ground("Same support.csv", &new_ground).unwrap();
+        parent.import_coefficients(0, "Same upper.csv", &new_upper).unwrap();
+        assert_eq!(parent.ground.as_ref().unwrap().values(), first_ground.values());
+        assert_eq!(
+            parent.pigments[0].as_ref().unwrap().coefficients(),
+            first_slots[0].as_ref().unwrap().coefficients()
+        );
+        let out = frame(&mut parent, vec![]);
+        let warning_y = one_y(&out, stale);
+        let current_new_y = one_y(&out, new_ground_sha);
+        let old_evaluated_y = one_y(&out, old_ground_sha);
+        let old_upper_y = one_y(&out, old_upper_sha);
+        assert!(one_y(&out, current_support) < current_new_y && current_new_y < warning_y);
+        assert!(warning_y < one_y(&out, evaluated));
+        assert!(one_y(&out, evaluated_support) < old_evaluated_y);
+        assert!(one_y(&out, evaluated) < old_upper_y && old_upper_y < one_y(&out, evaluated_support));
+        assert!(one_y(&out, "New opaque support setup") < warning_y);
+        assert!(one_y(&out, "Old opaque support setup") > warning_y);
+        assert!(ys(&out, new_upper_sha).is_empty(), "new same-name slot is not attributed to the old result");
+        assert_eq!(parent.finite_backing_panel.report.as_ref().unwrap().result, first);
+        assert_eq!(copy(&mut parent, &mut frame), old_text);
+
+        // Refuse the next comparison when the active parent protocol is
+        // unconfirmed. Old data and its visible provenance remain copyable.
+        parent.confirmed = false;
+        click_parent(&mut parent, |p| p.evaluate_rect, &mut frame);
+        let out = frame(&mut parent, vec![]);
+        assert!(one_y(&out, old_ground_sha) > one_y(&out, stale));
+        assert_eq!(copy(&mut parent, &mut frame), old_text);
+        parent.confirmed = true;
+        click_parent(&mut parent, |p| p.evaluate_rect, &mut frame);
+        let next = parent.finite_backing_panel.report.as_ref().unwrap();
+        assert_eq!(next.result, first);
+        let new_text = next.text();
+        assert_ne!(new_text, old_text);
+        assert_eq!(old_text.split_once("\nnm\t").unwrap().1, new_text.split_once("\nnm\t").unwrap().1);
+        let out = frame(&mut parent, vec![]);
+        assert!(ys(&out, stale).is_empty());
+        assert!(ys(&out, old_ground_sha).is_empty() && ys(&out, old_upper_sha).is_empty());
+        assert!(one_y(&out, new_upper_sha) > one_y(&out, evaluated));
+        let new_ground_ys = ys(&out, new_ground_sha);
+        assert_eq!(new_ground_ys.len(), 2);
+        assert!(new_ground_ys[1] > one_y(&out, evaluated_support));
+        assert_eq!(copy(&mut parent, &mut frame), new_text);
+        assert!(parent.prepared_palette().is_none());
     }
 
     #[test]

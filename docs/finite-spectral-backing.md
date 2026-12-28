@@ -59,8 +59,16 @@ Reversing the finite layers changes the return to .275560.
 The report owns frozen clones of the two admitted source slots and the exact
 selected support; a changed source CSV (even when its coefficients are
 numerically identical), applied protocol, missing source or support makes it
-visibly stale and prevents treating it as a current result. Stale reports
-remain copyable with original inputs; explicit recalculation is required.
+visibly stale and prevents treating it as a current result. The current input
+controls/support are labelled for the next comparison. Beneath the stale
+warning (or the current-result notice), the evaluated inputs show the actual
+frozen upper/lower slot numbers, thicknesses, source/protocol identities,
+CSV digests or virtual source references, and the actual evaluated support
+receipt and condition. Thus an equal-valued same-name replacement or a
+different declared support setup cannot relabel the plotted old result.
+Refused imports do not replace a previously admitted support. Stale reports
+remain copyable with the original unchanged exact receipt; explicit
+recalculation is required.
 Changing the child source selections/order/thickness expires the local
 report. No GPU read, current canvas access, material mutation, palette
 preparation, CIE input change, brush preview or undo action is involved.
