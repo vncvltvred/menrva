@@ -3,10 +3,10 @@
 //! All picks remain staged; the original Munsell Use action owns commitment.
 use egui::{Align2, Color32, Id, Key, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use menrva_core::{
-    Palettes,
+    NativeAtlasStudyReference, NativeAtlasStudyRoute, NativeAtlasTarget, Palettes,
     munsell::{
         MunsellChip, Reference, chips, display_difference, hue_label, lookup_notation, lower_chroma_in_gamut,
-        nearest_in_gamut_reference, notation, reference_indices,
+        nearest_in_gamut_reference, nearest_index, notation, reference_indices,
     },
     tr,
 };
@@ -119,6 +119,7 @@ pub(super) struct StudyState {
     receipt: Option<String>,
     references: Option<(usize, Reference, Vec<usize>)>,
     difference: Option<(u32, u32, f64)>,
+    current_reference: CurrentReference,
     alternatives: Option<GamutAlternatives>,
     context: lab::ContextState,
     hue_paths: hue_paths::State,
@@ -138,6 +139,10 @@ pub(super) struct StudyState {
 }
 
 impl StudyState {
+    pub(super) fn reset_current_reference(&mut self) {
+        self.current_reference = CurrentReference::default();
+    }
+
     pub(super) fn candidate_changed(&mut self, index: Option<usize>) {
         self.query = index.and_then(|i| chips().get(i)).map(notation).unwrap_or_default();
         self.invalid = false;
@@ -178,6 +183,143 @@ impl StudyState {
         };
         self.alternatives = Some(a);
         a
+    }
+}
+
+#[derive(Default)]
+struct CurrentReference {
+    managed: bool,
+    // Target/profile change resets this state through follow_target_turn.
+    // The exact snapshot and input code own one detached CMS result.
+    cache: Option<(u32, Option<(NativeAtlasStudyReference, Option<usize>)>)>,
+    #[cfg(test)]
+    buttons: [Option<Rect>; 2],
+    #[cfg(test)]
+    copy: Option<Rect>,
+}
+#[derive(Clone, Copy)]
+struct StudyCurrent {
+    rgb: u32,
+    nearest: Option<usize>,
+    managed: bool,
+}
+
+fn reference_route(route: NativeAtlasStudyRoute) -> &'static str {
+    match route {
+        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false } => {
+            tr("Built-in D65 matrix · inside sRGB (matrix guard)")
+        }
+        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: true } => tr("Outside sRGB encoding · clipped preview"),
+        NativeAtlasStudyRoute::OwnedRgbIcc => tr("Owned RGB ICC, direct D50 PCS · gamut unestablished"),
+        NativeAtlasStudyRoute::PressIcc => tr("Press ICC round-trip, direct D50 PCS · gamut unestablished"),
+    }
+}
+fn current_receipt(sample: &NativeAtlasStudyReference) -> String {
+    // Canonical study report; translated interface labels do not become
+    // a new color identity.
+    let route = match sample.route {
+        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false } => {
+            "Built-in D65 RGB matrix; within sRGB encoding (matrix guard)" // i18n: literal — canonical receipt.
+        } // i18n: literal — canonical receipt.
+        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: true } => {
+            "Built-in D65 RGB matrix; outside sRGB encoding, clipped" // i18n: literal — canonical receipt.
+        } // i18n: literal — canonical receipt.
+        NativeAtlasStudyRoute::OwnedRgbIcc => "Owned RGB ICC, direct D50 PCS; gamut unestablished", // i18n: literal — canonical receipt.
+        NativeAtlasStudyRoute::PressIcc => "Press ICC round-trip, direct D50 PCS; gamut unestablished", // i18n: literal — canonical receipt.
+    };
+    format!(
+        // i18n: literal — canonical clipboard receipt.
+        "Encoded current RGB: #{:06X}\nOwned profile: {}\nRoute: {route}\nNominal sRGB reference: #{:06X}\nReference code only; not a calibrated monitor/press proof, gamut measurement, or paint conversion. ICC direct sample can differ from interpolated display LUT.",
+        sample.encoded_rgb, sample.profile, sample.srgb
+    ) // i18n: literal — canonical receipt.
+}
+impl CurrentReference {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        width: f32,
+        base: Id,
+        raw: u32,
+        raw_nearest: Option<usize>,
+        target: Option<&NativeAtlasTarget>,
+    ) -> Option<StudyCurrent> {
+        #[cfg(test)]
+        {
+            self.buttons = [None; 2];
+            self.copy = None;
+        }
+        if target.is_some() {
+            let r = row(ui, width, 26.);
+            let w = (r.width() - 2.) * 0.5;
+            for (i, managed, title) in [(0, false, tr("Encoded as sRGB")), (1, true, tr("Managed reference"))] {
+                let button = Rect::from_min_size(pos2(r.left() + i as f32 * (w + 2.), r.top()), vec2(w, r.height()));
+                #[cfg(test)]
+                {
+                    self.buttons[i] = Some(button);
+                }
+                let id = base.with(("current basis", i)); // i18n: literal — stable widget identity.
+                let hint = if managed {
+                    tr("Study only: use actual owned artwork RGB or press profile to form a nominal sRGB reference.")
+                } else {
+                    tr("Study the encoded numbers as sRGB without profile conversion.")
+                };
+                if control(ui, button, id, title, self.managed == managed, true).on_hover_text(hint).clicked() {
+                    self.managed = managed;
+                }
+            }
+        } else {
+            // No color profile is attributed to a mask's scalar code.
+            self.managed = false;
+            self.cache = None;
+        }
+        if !self.managed {
+            if target.is_none() {
+                line(ui, width, 17., tr("Encoded current numbers shown as nominal sRGB."), 10.5, Weight::Regular);
+            }
+            return Some(StudyCurrent { rgb: raw, nearest: raw_nearest, managed: false });
+        }
+        if self.cache.as_ref().is_none_or(|(old, _)| *old != raw) {
+            let result = target.and_then(|t| t.study_reference(raw)).map(|r| {
+                let nearest = nearest_index(r.srgb);
+                (r, nearest)
+            });
+            self.cache = Some((raw, result));
+        }
+        let Some((sample, nearest)) = self.cache.as_ref().and_then(|(_, r)| r.as_ref()) else {
+            line(ui, width, 17., tr("Managed current reference unavailable for this profile."), 10.5, Weight::Medium);
+            line(ui, width, 17., tr("Use Encoded as sRGB to study without profile conversion."), 10.5, Weight::Regular);
+            return None;
+        };
+        let source = format!("{}: {}", tr("Owned profile"), sample.profile);
+        let r = row(ui, width, 17.);
+        label(ui, r, &source, 10.5, Weight::Medium);
+        ui.interact(r, base.with("owned study profile"), Sense::hover()).on_hover_text(source); // i18n: literal — stable widget identity.
+        line(
+            ui,
+            width,
+            17.,
+            &format!("#{:06X} → #{:06X} sRGB", sample.encoded_rgb, sample.srgb),
+            10.5,
+            Weight::Regular,
+        ); // i18n: literal — numerical code route.
+        let status = reference_route(sample.route);
+        let r = row(ui, width, 17.);
+        label(ui, r, status, 10.5, Weight::Regular);
+        ui.interact(r, base.with("managed route"), Sense::hover()).on_hover_text(status); // i18n: literal — stable widget identity.
+        let note = tr("Nominal reference; ICC direct samples may differ from the display LUT.");
+        let r = row(ui, width, 17.);
+        label(ui, r, note, 10.5, Weight::Regular);
+        ui.interact(r, base.with("managed note"), Sense::hover()).on_hover_text(note); // i18n: literal — stable widget identity.
+        let r = row(ui, width, 26.);
+        #[cfg(test)]
+        {
+            self.copy = Some(r);
+        }
+        let id = base.with("copy current reference"); // i18n: literal — stable widget identity.
+        if control(ui, r, id, tr("Copy current reference"), false, true).clicked() {
+            ui.ctx().copy_text(current_receipt(sample));
+        }
+        Some(StudyCurrent { rgb: sample.srgb, nearest: *nearest, managed: true })
     }
 }
 
@@ -266,7 +408,14 @@ impl MunsellPicker {
         }
     }
 
-    pub(super) fn show_study(&mut self, ui: &mut Ui, rect: Rect, rgb: u32, palettes: &Palettes) -> Option<u32> {
+    pub(super) fn show_study(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        rgb: u32,
+        palettes: &Palettes,
+        target: Option<&NativeAtlasTarget>,
+    ) -> Option<u32> {
         let base = ui.scope_id().with("munsell study");
         #[cfg(test)]
         {
@@ -365,9 +514,27 @@ impl MunsellPicker {
                     if let Some(kind) = self.study.view.reference() {
                         self.ramp(ui, width, base, index, kind, palettes);
                     } else {
+                        let current = if matches!(
+                            self.study.view,
+                            StudyView::Compare | StudyView::Context | StudyView::Appearance
+                        ) {
+                            let Some(current) = self.study.current_reference.show(
+                                ui,
+                                width,
+                                base,
+                                rgb,
+                                self.closest.map(|(i, _)| i),
+                                target,
+                            ) else {
+                                return;
+                            };
+                            current
+                        } else {
+                            StudyCurrent { rgb, nearest: self.closest.map(|(i, _)| i), managed: false }
+                        };
                         match self.study.view {
-                            StudyView::Context => self.context_lab(ui, width, base, index, rgb),
-                            StudyView::Appearance => self.appearance_lab(ui, width, base, index, rgb),
+                            StudyView::Context => self.context_lab(ui, width, base, index, current.rgb),
+                            StudyView::Appearance => self.appearance_lab(ui, width, base, index, current.rgb),
                             StudyView::Path => self.study.path.show(ui, index, palettes),
                             StudyView::Shadow => self.study.shadow.show(ui, index),
                             StudyView::Measurement => {
@@ -383,7 +550,7 @@ impl MunsellPicker {
                                     self.study.measurement.show(ui, index);
                                 }
                             }
-                            _ => self.compare(ui, width, base, index, rgb),
+                            _ => self.compare(ui, width, base, index, current),
                         }
                     }
                 });
@@ -391,7 +558,8 @@ impl MunsellPicker {
         self.footer(ui, rect, base)
     }
 
-    fn compare(&mut self, ui: &mut Ui, width: f32, base: Id, index: usize, rgb: u32) {
+    fn compare(&mut self, ui: &mut Ui, width: f32, base: Id, index: usize, current: StudyCurrent) {
+        let rgb = current.rgb;
         let Some(chip) = chips().get(index) else {
             return;
         };
@@ -451,13 +619,14 @@ impl MunsellPicker {
             Weight::Regular,
         );
         let delta = self.study.display_delta(rgb, chip.rgb);
-        let status = if chip.in_gamut { tr("Displayed colors ΔE00") } else { tr("Current vs clipped preview ΔE00") };
+        let status =
+            if chip.in_gamut { tr("sRGB reference codes ΔE00") } else { tr("Current vs clipped preview ΔE00") };
         line(ui, width, 19.0, &format!("{status}: {delta:.2}"), 12.0, Weight::Medium);
         line(ui, width, 19.0, &format!("{} {}", tr("Neutral backing"), notation(back)), 11.0, Weight::Regular);
 
         // Value isolation describes the actual nearest atlas coordinate of
         // the arbitrary current paint, not a claim of exact Munsell value.
-        let current_neutral = self.closest.and_then(|(i, _)| chips().get(i)).and_then(|c| neutral(c.value_tenths));
+        let current_neutral = current.nearest.and_then(|i| chips().get(i)).and_then(|c| neutral(c.value_tenths));
         let target_neutral = neutral(chip.value_tenths);
         let vrow = row(ui, width, 24.0);
         for (i, neutral) in [current_neutral, target_neutral].into_iter().enumerate() {
@@ -475,7 +644,12 @@ impl MunsellPicker {
                 );
             }
         }
-        line(ui, width, 18.0, tr("Nearest-current vs candidate: neutral values only"), 10.5, Weight::Regular);
+        let basis = if current.managed {
+            tr("Nearest sRGB reference vs candidate: neutral values only")
+        } else {
+            tr("Nearest-current vs candidate: neutral values only")
+        };
+        line(ui, width, 18., basis, 10.5, Weight::Regular);
         let copy = row(ui, width, 26.0);
         if control(ui, copy, base.with("copy notation"), tr("Copy candidate notation"), false, true).clicked() {
             ui.ctx().copy_text(notation(chip));
@@ -801,6 +975,153 @@ mod tests {
     }
 
     #[test]
+    fn munsell_native_managed_current_reference_study_is_opt_in_and_never_commits() {
+        use menrva_engine::profile::Profile;
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let session = CanvasSession::new(32, 32);
+        assert!(session.set_new_profile(Profile::DisplayP3.name().to_owned()));
+        let raw = 0xA06040;
+        let mut c = Colours::default();
+        c.mode = Mode::Munsell;
+        c.set_rgb(&session, raw);
+        session.set_brush_opacity(0.37);
+        let before = (session.color(), session.info().opacity, session.edits(), c.history.colours(), c.palettes.list());
+        let target = lookup_notation("5R 5/2").unwrap();
+        let rect = Rect::from_min_size(pos2(20., 20.), vec2(340., 820.));
+        let mut turn = 0;
+        let mut frame = |c: &mut Colours, events| {
+            turn += 1;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(750., 1000.))),
+                    time: Some(turn as f64 / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    // Exact docked/floating shared owner, including target
+                    // generation, actual current code and final apply path.
+                    if let Some(rgb) = c.show_munsell_owned(ui, rect, &session) {
+                        c.set_rgb(&session, rgb);
+                    }
+                },
+            )
+        };
+        let _ = frame(&mut c, vec![]);
+        let _ = frame(&mut c, vec![]);
+        let nearest = c.munsell.closest;
+        c.munsell.open_study();
+        c.munsell.study_jump(target);
+        let _ = frame(&mut c, vec![]);
+        let _ = frame(&mut c, vec![]);
+        assert!(!c.munsell.study.current_reference.managed);
+        assert!(c.munsell.study.current_reference.cache.is_none());
+        assert_eq!(c.munsell.study.difference.unwrap().0, raw);
+        let managed = c.munsell.study.current_reference.buttons[1].unwrap().center();
+        let _ = frame(&mut c, pointer(managed, true));
+        let out = frame(&mut c, pointer(managed, false));
+        let sample = match &c.munsell.study.current_reference.cache {
+            Some((input, Some((sample, near)))) => {
+                assert_eq!(*input, raw);
+                assert_eq!(*near, nearest_index(0xAA5C38));
+                sample.clone()
+            }
+            _ => panic!("actual owned current reference cache missing"),
+        };
+        assert_eq!(sample.srgb, 0xAA5C38);
+        assert_eq!(sample.route, NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false });
+        assert_eq!(
+            c.munsell.study.difference,
+            Some((sample.srgb, chips()[target].rgb, display_difference(sample.srgb, chips()[target].rgb)))
+        );
+        fn has_fill(shape: &egui::Shape, code: u32) -> bool {
+            match shape {
+                egui::Shape::Rect(r) => r.fill == srgb(of_hex(code)),
+                egui::Shape::Circle(r) => r.fill == srgb(of_hex(code)),
+                egui::Shape::Vec(children) => children.iter().any(|s| has_fill(s, code)),
+                _ => false,
+            }
+        }
+        assert!(out.shapes.iter().any(|s| has_fill(&s.shape, sample.srgb)));
+        assert_eq!(c.munsell.closest, nearest);
+        assert_eq!(c.munsell.current, Some(raw));
+        assert_eq!(c.munsell.candidate, Some(target));
+        let at = c.munsell.study.current_reference.copy.unwrap().center();
+        let _ = frame(&mut c, pointer(at, true));
+        let out = frame(&mut c, pointer(at, false));
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|v| matches!(v,egui::OutputCommand::CopyText(t) if t==&current_receipt(&sample)))
+        );
+        // Real Appearance and Context view buttons use the same selected
+        // study basis; neither changes the original Atlas identity.
+        let appearance = pos2(rect.center().x, rect.top() + 68.);
+        let _ = frame(&mut c, pointer(appearance, true));
+        let out = frame(&mut c, pointer(appearance, false));
+        assert!(c.munsell.study.view == StudyView::Appearance);
+        assert!(out.shapes.iter().any(|s| has_fill(&s.shape, sample.srgb)));
+        let context = pos2(rect.left() + rect.width() / 6., rect.top() + 68.);
+        let _ = frame(&mut c, pointer(context, true));
+        let _ = frame(&mut c, pointer(context, false));
+        assert!(c.munsell.study.view == StudyView::Context);
+        // The actual Context first row follows the managed controls and
+        // receipt button. Use the visible current/candidate button.
+        let copy = c.munsell.study.current_reference.copy.unwrap();
+        let pair = pos2(copy.left() + copy.width() * 0.75, copy.bottom() + 15.);
+        let _ = frame(&mut c, pointer(pair, true));
+        let out = frame(&mut c, pointer(pair, false));
+        assert!(out.shapes.iter().any(|s| has_fill(&s.shape, sample.srgb)));
+        assert_eq!(
+            (session.color(), session.info().opacity, session.edits(), c.history.colours(), c.palettes.list()),
+            before
+        );
+        assert_eq!(c.munsell.candidate, Some(target));
+        let compare = pos2(rect.left() + rect.width() / 8., rect.top() + 41.);
+        let _ = frame(&mut c, pointer(compare, true));
+        let _ = frame(&mut c, pointer(compare, false));
+        let nominal = c.munsell.study.current_reference.buttons[0].unwrap().center();
+        let _ = frame(&mut c, pointer(nominal, true));
+        let _ = frame(&mut c, pointer(nominal, false));
+        assert_eq!(c.munsell.study.difference.unwrap().0, raw);
+        assert!(!c.munsell.study.current_reference.managed);
+        let managed = c.munsell.study.current_reference.buttons[1].unwrap().center();
+        let _ = frame(&mut c, pointer(managed, true));
+        let _ = frame(&mut c, pointer(managed, false));
+        assert!(c.munsell.study.current_reference.managed);
+        // Known profile change invalidates the scratch reference even
+        // with same raw code; the new target can choose again.
+        assert!(session.set_new_profile(Profile::Srgb.name().to_owned()));
+        let _ = frame(&mut c, vec![]);
+        assert!(!c.munsell.study.open && !c.munsell.study.current_reference.managed);
+        assert!(c.munsell.study.current_reference.cache.is_none());
+        assert_eq!(c.munsell.current, Some(raw));
+        c.munsell.open_study();
+        c.munsell.study_jump(target);
+        let _ = frame(&mut c, vec![]);
+        let use_at = c.munsell.use_rect.unwrap().center();
+        let _ = frame(&mut c, pointer(use_at, true));
+        let _ = frame(&mut c, pointer(use_at, false));
+        assert_eq!(crate::colours::to_hex(c.rgb()), chips()[target].rgb);
+        assert_eq!(session.color(), c.rgb().to_vec());
+
+        // A real mask role must not be interpreted through the artwork
+        // profile; the ordinary encoded code study remains available.
+        let paint = session.layers().iter().find(|l| l.current && l.kind == menrva_core::LayerType::Paint).unwrap().id;
+        let _mask = session.add_mask(paint).unwrap();
+        c.follow_mask(&session, true);
+        let _ = frame(&mut c, vec![]);
+        c.munsell.open_study();
+        c.munsell.study_jump(target);
+        let _ = frame(&mut c, vec![]);
+        assert_eq!(c.munsell.study.current_reference.buttons, [None; 2]);
+        assert!(!c.munsell.study.current_reference.managed);
+        eprintln!("NATIVE MUNSELL MANAGED CURRENT REFERENCE ACTUAL STUDY, COPY, TARGET AND MASK CUSTODY EXECUTED");
+    }
+
+    #[test]
     fn munsell_native_exact_find_complete_paste_and_sticky_refusal() {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
@@ -832,6 +1153,7 @@ mod tests {
                         Rect::from_min_size(pos2(20., 20.), vec2(320., 800.)),
                         current,
                         &palettes,
+                        None,
                     );
                 },
             )

@@ -395,7 +395,9 @@ pub use brush_library::{
 pub use brushes::{BrushInfo, BrushSetInfo, CursorLook, HoverFill, LibraryScroll, RecentBrush, brush_previews_kept};
 pub use button_repeat::{BUTTON_EVERY, BUTTON_HOLD, button_repeats, button_tapped};
 pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};
-pub use colour::{NativeAtlasTarget, ProfileCapabilityProof, ProfileProof};
+pub use colour::{
+    NativeAtlasStudyReference, NativeAtlasStudyRoute, NativeAtlasTarget, ProfileCapabilityProof, ProfileProof,
+};
 pub use colour::{
     cmyk_profiles, color_profiles, colours_in_p3, convert_color, import_profile, is_cmyk_profile, set_profile_folder,
 };

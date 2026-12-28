@@ -366,6 +366,78 @@ pub struct NativeAtlasTarget {
     icc: Option<CanvasIcc>,
 }
 
+/// Provenance for a detached, nominal sRGB study of the current paint.
+/// Built-in matrix gamut is a known encoding cube; ICC transformations
+/// do not establish an actual device or destination gamut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeAtlasStudyRoute {
+    BuiltinRgb { outside_srgb: bool },
+    OwnedRgbIcc,
+    PressIcc,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAtlasStudyReference {
+    pub encoded_rgb: u32,
+    pub srgb: u32,
+    pub profile: String,
+    pub route: NativeAtlasStudyRoute,
+}
+impl NativeAtlasTarget {
+    /// Read-only reference sample from the same exact owned encoding
+    /// snapshot as the atlas destination. This transforms a code, not a
+    /// painted/composited pixel, and never assigns or converts the canvas.
+    pub fn study_reference(&self, rgb: u32) -> Option<NativeAtlasStudyReference> {
+        use menrva_engine::cms::{IccPath, builtin};
+        let encoded_rgb = rgb & 0xff_ffff;
+        let (srgb, profile, route) = if let Some(owned) = &self.icc {
+            let icc = &owned.0;
+            let cap = icc.capability();
+            if cap.generated_fallback || cap.directory_limited {
+                return None;
+            }
+            // Direct native D50 PCS path, as sampled by the display LUT
+            // (not claiming its interpolated screen pixels). Source white
+            // keeps the native compositor's explicit paper-white rule.
+            let (xyz, route) = match icc.space {
+                Space::Rgb
+                    if matches!(cap.to_pcs, IccPath::MatrixTrc | IccPath::Table { .. })
+                        && cap.from_pcs != IccPath::MatrixIdentityFallback =>
+                {
+                    (icc.to_xyz(&unpack(encoded_rgb)), NativeAtlasStudyRoute::OwnedRgbIcc)
+                }
+                Space::Cmyk
+                    if matches!(cap.to_pcs, IccPath::Table { .. }) && matches!(cap.from_pcs, IccPath::Table { .. }) =>
+                {
+                    let xyz = builtin(Profile::DisplayP3).to_xyz(&unpack(encoded_rgb));
+                    if !xyz.into_iter().all(f64::is_finite) {
+                        return None;
+                    }
+                    let inks = icc.from_xyz(xyz);
+                    if inks.len() != 4 || !inks.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+                        return None;
+                    }
+                    (icc.to_xyz(&inks), NativeAtlasStudyRoute::PressIcc)
+                }
+                _ => return None,
+            };
+            if !xyz.into_iter().all(f64::is_finite) {
+                return None;
+            }
+            let shown =
+                if encoded_rgb == 0xffffff { 0xffffff } else { proof_pack(&builtin(Profile::Srgb).from_xyz(xyz))? };
+            (shown, icc.name.clone(), route)
+        } else {
+            let normalized = [16, 8, 0].map(|s| ((encoded_rgb >> s) & 255) as f32 / 255.);
+            let gamut = self.profile.preclip_gamut(normalized, Profile::Srgb)?;
+            (
+                self.profile.convert_rgb(encoded_rgb, Profile::Srgb),
+                self.profile.name().to_owned(),
+                NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: gamut.outside() },
+            )
+        };
+        Some(NativeAtlasStudyReference { encoded_rgb, srgb, profile, route })
+    }
+}
 impl PartialEq for NativeAtlasTarget {
     fn eq(&self, other: &Self) -> bool {
         self.canvas.ptr_eq(&other.canvas)
@@ -530,6 +602,80 @@ mod tests {
         drop(a);
         assert!(weak.upgrade().is_none(), "native atlas receipts cannot retain a document");
         eprintln!("NATIVE ATLAS TARGET SESSION AND EXACT OWNED ICC IDENTITY EXECUTED");
+    }
+
+    #[test]
+    fn native_atlas_study_reference_uses_exact_rgb_and_press_routes() {
+        use menrva_engine::cms::{IccPath, Lut, builtin};
+        let s = CanvasSession::new(8, 8);
+        let raw = 0xA06040;
+        s.set_color(160. / 255., 96. / 255., 64. / 255.);
+        for (profile, want) in [(Profile::Srgb, raw), (Profile::DisplayP3, 0xAA5C38), (Profile::SrgbV4Appearance, raw)]
+        {
+            assert!(s.set_new_profile(profile.name().to_owned()));
+            let before = (s.color(), s.edits(), s.profile());
+            let target = s.native_atlas_target();
+            let q = target.study_reference(raw).unwrap();
+            assert_eq!((q.encoded_rgb, q.srgb, q.profile.as_str()), (raw, want, profile.name()));
+            assert_eq!(q.route, NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false });
+            let primary = target.study_reference(0xff0000).unwrap();
+            assert_eq!(primary.srgb, 0xff0000);
+            assert_eq!(
+                primary.route,
+                NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: profile == Profile::DisplayP3 }
+            );
+            assert_eq!((s.color(), s.edits(), s.profile()), before);
+        }
+        // Exact document-owned RGB bytes override the nearest built-in
+        // P3 profile and do not depend on a registry name.
+        let icc = Arc::new(IccProfile::parse(&menrva_engine::icc::icc(Profile::Srgb)).unwrap());
+        s.shared.lock().doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(icc.clone())));
+        let q = s.native_atlas_target().study_reference(raw).unwrap();
+        assert_eq!((q.srgb, q.route), (raw, NativeAtlasStudyRoute::OwnedRgbIcc));
+        assert_eq!(q.profile, icc.name);
+        assert_ne!(q.srgb, Profile::DisplayP3.convert_rgb(raw, Profile::Srgb));
+
+        // Native display-LUT grid point independently checks the exact
+        // PCS press round trip. It is not the inverse RGB picker or gamut proof.
+        assert!(s.set_new_profile(menrva_engine::cmyk::NAME.to_owned()));
+        let press = generic_cmyk().unwrap();
+        let before = (s.color(), s.edits(), s.profile());
+        let q = s.native_atlas_target().study_reference(0xff0000).unwrap();
+        let grid = Lut::build(&builtin(Profile::DisplayP3), &builtin(Profile::Srgb), Some(&press), 2);
+        let oracle = grid.apply([1., 0., 0.]).into_iter().map(f64::from).collect::<Vec<_>>();
+        let grid_code = proof_pack(&oracle).unwrap();
+        for shift in [16, 8, 0] {
+            // LUT stores f32; direct PCS calculation retains f64 until the
+            // final RGB8 quantization. A half-code tie may differ by one.
+            assert!(((q.srgb >> shift) & 255).abs_diff((grid_code >> shift) & 255) <= 1);
+        }
+        let direct_pcs = builtin(Profile::DisplayP3).to_xyz(&[1., 0., 0.]);
+        let direct = builtin(Profile::Srgb).from_xyz(press.to_xyz(&press.from_xyz(direct_pcs)));
+        assert_eq!(q.srgb, proof_pack(&direct).unwrap());
+        assert_eq!(q.route, NativeAtlasStudyRoute::PressIcc);
+        assert_eq!(q.profile, press.name);
+        assert_eq!(s.native_atlas_target().study_reference(0xffffff).unwrap().srgb, 0xffffff);
+        assert_eq!((s.color(), s.edits(), s.profile()), before);
+
+        // The legacy ICC parser accepts a singular inverse. The new
+        // reference must not label that fallback as a managed sample.
+        let mut bytes = menrva_engine::icc::icc(Profile::Srgb);
+        let count = u32::from_be_bytes(bytes[128..132].try_into().unwrap()) as usize;
+        let offset = |b: &[u8], tag: &[u8; 4]| {
+            let row = b[132..132 + count * 12].chunks_exact(12).find(|r| &r[..4] == tag).unwrap();
+            u32::from_be_bytes(row[4..8].try_into().unwrap()) as usize
+        };
+        let at = offset(&bytes, b"rXYZ");
+        let red = bytes[at + 8..at + 20].to_vec();
+        for tag in [b"gXYZ", b"bXYZ"] {
+            let at = offset(&bytes, tag);
+            bytes[at + 8..at + 20].copy_from_slice(&red);
+        }
+        let invalid = Arc::new(IccProfile::parse(&bytes).unwrap());
+        assert_eq!(invalid.capability().from_pcs, IccPath::MatrixIdentityFallback);
+        s.shared.lock().doc.assign_profile(Profile::Srgb, Some(CanvasIcc(invalid)));
+        assert!(s.native_atlas_target().study_reference(raw).is_none());
+        eprintln!("NATIVE ATLAS STUDY EXACT PROFILE, CLIPPING, ICC PRESS AND REFUSAL EXECUTED");
     }
 
     #[test]

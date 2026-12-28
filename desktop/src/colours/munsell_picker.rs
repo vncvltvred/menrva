@@ -8,7 +8,7 @@ mod study;
 
 use egui::{Align2, Color32, Id, Key, Modifiers, Rect, Response, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use menrva_core::{
-    Palettes,
+    NativeAtlasTarget, Palettes,
     munsell::{MunsellChip, chips, hue_label, nearest, notation},
     tr,
 };
@@ -162,6 +162,7 @@ impl MunsellPicker {
         self.reveal = true;
         self.study.open = false;
         self.study.candidate_changed(None);
+        self.study.reset_current_reference();
         self.solid.open = false;
     }
 
@@ -272,6 +273,17 @@ impl MunsellPicker {
     /// Returns a color only on explicit action; caller owns the real color,
     /// tool/document history and alpha/opacity.
     pub(crate) fn show(&mut self, ui: &mut Ui, rect: Rect, rgb: u32, palettes: &Palettes) -> Option<u32> {
+        self.show_with_target(ui, rect, rgb, palettes, None)
+    }
+
+    pub(crate) fn show_with_target(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        rgb: u32,
+        palettes: &Palettes,
+        target: Option<&NativeAtlasTarget>,
+    ) -> Option<u32> {
         if chips().is_empty() {
             text_in(
                 ui.painter(),
@@ -287,7 +299,7 @@ impl MunsellPicker {
         }
         self.sync(rgb);
         if self.study.open {
-            return self.show_study(ui, rect, rgb, palettes);
+            return self.show_study(ui, rect, rgb, palettes, target);
         }
         if self.solid.open {
             return self.show_solid(ui, rect, palettes);

@@ -669,7 +669,10 @@ impl Colours {
         let clip = ui.clip_rect();
         let mut owned = ui.new_child(UiBuilder::new().id_salt(("munsell owner", owner, turn)).max_rect(area)); // i18n: literal — stable widget identity.
         owned.set_clip_rect(clip);
-        self.munsell.show(&mut owned, area, current, self.palettes.as_ref())
+        // A mask's scalar code has no document RGB/press interpretation.
+        // Background and brush retain independent stage and study owners.
+        let target = if self.on_mask && !self.background { None } else { self.munsell_target.as_ref() };
+        self.munsell.show_with_target(&mut owned, area, current, self.palettes.as_ref(), target)
     }
     pub(crate) fn swap_reference_lab(&mut self, other: &mut reference_lab::ReferenceLab) {
         std::mem::swap(&mut self.pickers.reference_lab, other);
