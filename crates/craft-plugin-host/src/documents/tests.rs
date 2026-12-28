@@ -91,6 +91,30 @@ impl DocumentAccess for Fake {
         placing: Placing<'_>,
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError> {
+        self.import_expected(from, file, placing, naming, None)
+    }
+
+    fn import_checked(
+        &self,
+        from: &Path,
+        file: &str,
+        document: &str,
+        expected_revision: &str,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        self.import_expected(from, file, Placing::Replace(document), naming, Some(expected_revision))
+    }
+}
+
+impl Fake {
+    fn import_expected(
+        &self,
+        from: &Path,
+        file: &str,
+        placing: Placing<'_>,
+        naming: Naming<'_>,
+        expected: Option<&str>,
+    ) -> Result<DocumentEntry, DocumentError> {
         if !file.ends_with(".doc") {
             return Err(DocumentError::Unsupported(format!("{file} is no document")));
         }
@@ -115,8 +139,9 @@ impl DocumentAccess for Fake {
             }
             Placing::Replace(other) => {
                 let at = docs.iter().position(|d| d.id == other).ok_or(DocumentError::NotFound(other.into()))?;
-                if docs[at].open {
-                    return Err(DocumentError::Busy("it is open".into()));
+                if docs[at].open || expected.is_some_and(|r| Fake::entry(&docs[at]).revision != r) {
+                    // i18n: literal — synthetic adapter diagnostic.
+                    return Err(DocumentError::Busy("the observed closed revision changed".into()));
                 }
                 doc.stack.clone_from(&docs[at].stack);
                 docs[at] = doc.clone();
@@ -199,6 +224,160 @@ macro_rules! at {
             storage: &Files,
         }
     };
+}
+
+#[test]
+fn checked_gallery_import_refuses_the_stale_caller_revision_before_reading() {
+    let f = Folders::new("checked-stale");
+    let scratch = f.scratch();
+    std::fs::write(f.folder.join("Source.doc"), IMPORT_SOURCE).unwrap();
+    let provider = StagedProvider::new(scratch.clone(), ReadStage::Complete);
+    let at = FolderCall { grants: &f.grants, access: Some(&provider), scratch: &scratch, data: None, storage: &Files };
+    // i18n: literal — synthetic artwork.
+    let app = Fake::with(&[("a1", "Original", "old")]);
+    let observed = app.list().unwrap()[0].revision.clone();
+    app.docs.lock().unwrap()[0].bytes.extend_from_slice(b" edited");
+    let expected = app.list().unwrap()[0].revision.clone();
+    let folder = json!({"folder":"f1", "path":"Source.doc", "replace":"a1", "expected_revision":observed});
+    let base64 = json!({
+        "data":crate::text::base64_encode(IMPORT_SOURCE), "file":"Source.doc", "replace":"a1", "expected_revision":observed
+    });
+    for args in [&folder, &base64] {
+        assert_eq!(call("gallery.import_checked", args, Some(&app), &at).map_err(|e| e.code), Err("busy"));
+        assert!(provider.target.lock().unwrap().is_none());
+        assert!(!scratch.exists(), "a stale checked request should not stage a source");
+        assert_eq!(app.docs.lock().unwrap()[0].bytes, b"old edited");
+    }
+    for args in [
+        json!({"folder":"f1", "path":"Source.doc", "replace":"a1"}),
+        json!({"folder":"f1", "path":"Source.doc", "replace":"a1", "expected_revision":""}),
+        json!({"folder":"f1", "path":"Source.doc", "replace":"a1", "expected_revision":7}),
+        json!({"folder":"f1", "path":"Source.doc", "beside":"a1", "expected_revision":expected}),
+        json!({"folder":"f1", "path":"Source.doc", "expected_revision":expected}),
+    ] {
+        assert_eq!(call("gallery.import_checked", &args, Some(&app), &at).map_err(|e| e.code), Err("bad_arguments"));
+    }
+    assert!(provider.target.lock().unwrap().is_none());
+    let mut current = folder.clone();
+    current["expected_revision"] = json!(expected);
+    let entry = call("gallery.import_checked", &current, Some(&app), &at).unwrap();
+    assert_eq!(entry["source_sha256"], crate::digest::sha256(IMPORT_SOURCE));
+    assert_eq!(entry["source_size"].as_u64(), Some(IMPORT_SOURCE.len() as u64));
+    assert_eq!(app.docs.lock().unwrap()[0].bytes, b"tweet");
+    assert_eq!(app.docs.lock().unwrap().len(), 1);
+    // Legacy callers still replace the baseline they observe at call time, not the earlier
+    // snapshot (and their existing argument semantics have not changed).
+    // i18n: literal — synthetic artwork.
+    let legacy = Fake::with(&[("a1", "Original", "old edited")]);
+    let mut old = folder;
+    old.as_object_mut().unwrap().remove("expected_revision");
+    assert!(call("gallery.import", &old, Some(&legacy), &at).is_ok());
+    assert_eq!(legacy.docs.lock().unwrap()[0].bytes, b"tweet");
+}
+
+#[test]
+fn checked_gallery_import_refuses_equal_revision_duplicate_ids_without_reading() {
+    let f = Folders::new("checked-ambiguous");
+    let scratch = f.scratch();
+    let provider = StagedProvider::new(scratch.clone(), ReadStage::Complete);
+    let at = FolderCall { grants: &f.grants, access: Some(&provider), scratch: &scratch, data: None, storage: &Files };
+    // i18n: literal — synthetic artwork.
+    let app = Fake::with(&[("a1", "Original", "same1"), ("a1", "Other", "same2")]);
+    app.docs.lock().unwrap()[1].stack = Some("stack".into());
+    let listed = app.list().unwrap();
+    assert_eq!(listed[0].revision, listed[1].revision);
+    let args = json!({
+        "folder":"f1", "path":"Source.doc", "replace":"a1", "expected_revision":listed[0].revision
+    });
+    assert_eq!(call("gallery.import_checked", &args, Some(&app), &at).map_err(|e| e.code), Err("refused"));
+    assert!(provider.target.lock().unwrap().is_none());
+    assert!(!scratch.exists());
+    assert_eq!(app.docs.lock().unwrap()[0].bytes, b"same1");
+    assert_eq!(app.docs.lock().unwrap()[1].bytes, b"same2");
+}
+
+/// The host's last listing is still valid, but a new edit is admitted just before the adapter
+/// gets the actual original. Only the checked adapter may decide whether that revision is safe.
+struct ChangedAtAdmission {
+    app: Fake,
+    checked: Mutex<u32>,
+}
+
+impl DocumentAccess for ChangedAtAdmission {
+    fn list(&self) -> Result<Vec<DocumentEntry>, DocumentError> {
+        self.app.list()
+    }
+
+    fn export(&self, document: Option<&str>, format: &str, to: &Path) -> Result<Exported, DocumentError> {
+        self.app.export(document, format, to)
+    }
+
+    fn import(
+        &self,
+        from: &Path,
+        file: &str,
+        placing: Placing<'_>,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        self.app.import(from, file, placing, naming)
+    }
+
+    fn import_checked(
+        &self,
+        from: &Path,
+        file: &str,
+        document: &str,
+        expected_revision: &str,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        *self.checked.lock().unwrap() += 1;
+        self.app.docs.lock().unwrap()[0].bytes.extend_from_slice(b" edited");
+        self.app.import_checked(from, file, document, expected_revision, naming)
+    }
+}
+
+#[test]
+fn checked_gallery_import_passes_the_observed_revision_to_actual_admission() {
+    let f = Folders::new("checked-handoff");
+    let (data, scratch) = (f.data(), f.scratch());
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(f.folder.join("Source.doc"), IMPORT_SOURCE).unwrap();
+    std::fs::write(data.join("Source.doc"), IMPORT_SOURCE).unwrap();
+    let at = at!(f, data, scratch);
+    for args in [
+        json!({"folder": "f1", "path": "Source.doc"}),
+        json!({"path": "Source.doc"}),
+        json!({"data": crate::text::base64_encode(IMPORT_SOURCE), "file": "Source.doc"}),
+    ] {
+        // i18n: literal — synthetic artwork.
+        let app = ChangedAtAdmission { app: Fake::with(&[("a1", "Original", "old")]), checked: Mutex::new(0) };
+        let expected = app.list().unwrap()[0].revision.clone();
+        let mut args = args;
+        args["replace"] = json!("a1");
+        args["expected_revision"] = json!(expected);
+        assert_eq!(call("gallery.import_checked", &args, Some(&app), &at).map_err(|e| e.code), Err("busy"));
+        assert_eq!(*app.checked.lock().unwrap(), 1);
+        assert_eq!(app.app.docs.lock().unwrap()[0].bytes, b"old edited");
+        assert_eq!(app.app.docs.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn checked_gallery_import_never_delegates_to_an_unaware_adapter_unchecked() {
+    let f = Folders::new("checked-unaware");
+    let (data, scratch) = (f.data(), f.scratch());
+    let at = at!(f, data, scratch);
+    // WrittenOn implements the old adapter contract only; the new method's default is refusal.
+    // i18n: literal — synthetic artwork.
+    let app = WrittenOn(Fake::with(&[("a1", "Original", "old")]));
+    let revision = app.0.list().unwrap()[0].revision.clone();
+    let args = json!({
+        "data":crate::text::base64_encode(IMPORT_SOURCE), "file":"Source.doc", "replace":"a1", "expected_revision":revision
+    });
+    assert_eq!(call("gallery.import_checked", &args, Some(&app), &at).map_err(|e| e.code), Err("unsupported"));
+    assert_eq!(app.0.docs.lock().unwrap()[0].bytes, b"old!");
+    assert_eq!(app.0.docs.lock().unwrap().len(), 1);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
 }
 
 #[test]

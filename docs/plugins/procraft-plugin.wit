@@ -179,6 +179,9 @@ interface gallery {
     /// A file (in a place, or handed over and named) brought in: new, beside a document, or in its
     /// place; named as it came, given a name, or with a suffix in brackets.
     %import: func(%from: place, replace: option<string>, beside: option<string>, name: option<string>, suffix: option<string>) -> result<entry, error>;
+    /// Optional replacement bound to a previously observed nonempty opaque revision.
+    /// Older hosts return unknown_method; stale/open originals return busy before publication.
+    import-checked: func(%from: place, replace: string, expected-revision: string, name: option<string>, suffix: option<string>) -> result<entry, error>;
 }
 
 interface layers {

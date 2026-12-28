@@ -131,6 +131,21 @@ pub trait DocumentAccess {
         placing: Placing<'_>,
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError>;
+
+    /// Replace only the previously observed revision of `document`. Implementations must
+    /// compare it when admitting the actual original, not obtain a new replacement baseline.
+    /// Older adapters may refuse this optional capability, never silently replace unchecked.
+    fn import_checked(
+        &self,
+        _from: &Path,
+        _file: &str,
+        _document: &str,
+        _expected_revision: &str,
+        _naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        // i18n: literal — optional plugin protocol capability.
+        Err(DocumentError::Unsupported("checked document replacement unavailable".into()))
+    }
 }
 
 /// The formats `document.export` writes.
@@ -144,6 +159,21 @@ fn opt_text<'v>(args: &'v Value, key: &str) -> Result<Option<&'v str>, ApiError>
     }
 }
 
+fn import_source(
+    access: &dyn DocumentAccess,
+    path: &Path,
+    file: &str,
+    placing: Placing<'_>,
+    naming: Naming<'_>,
+    checked: Option<(&str, &str)>,
+) -> Result<DocumentEntry, ApiError> {
+    match checked {
+        Some((document, expected)) => access.import_checked(path, file, document, expected, naming),
+        None => access.import(path, file, placing, naming),
+    }
+    .map_err(|e| e.to_api())
+}
+
 /// Recheck an admitted source before the path-based app import and again before returning any
 /// association or source receipt. After a successful import, a changed source is not a fresh
 /// failed import: the app has already published an artwork. The future durable protocol still
@@ -154,9 +184,10 @@ fn import_staged(
     file: &str,
     placing: Placing<'_>,
     naming: Naming<'_>,
+    checked: Option<(&str, &str)>,
 ) -> Result<DocumentEntry, ApiError> {
     stage.verify().map_err(|e| ApiError::refused(e.to_string()))?;
-    let entry = access.import(stage.path(), file, placing, naming).map_err(|e| e.to_api())?;
+    let entry = import_source(access, stage.path(), file, placing, naming, checked)?;
     if stage.verify().is_err() {
         return Err(DocumentError::Retained(format!(
             // i18n: literal — plugin protocol diagnostic for its author
@@ -169,9 +200,9 @@ fn import_staged(
 }
 
 /// `document.export { document?, format?, to? }`, `gallery.list { document? }` and
-/// `gallery.import { path, folder? | data, file, replace? | beside?, name? | suffix? }`: their
-/// answers, through the app's `access` (none: the app has no documents to reach) and the plugin's
-/// folders `at`.
+/// `gallery.import { path, folder? | data, file, replace? | beside?, name? | suffix? }`.
+/// `gallery.import_checked` additionally requires `replace` and `expected_revision`. All answers
+/// reach the app's `access` (none: no documents available) and the plugin's folders `at`.
 pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at: &FolderCall<'_>) -> Answer {
     let access = access.ok_or_else(|| ApiError::unsupported("this app's documents can't be reached by plugins"))?;
     match method {
@@ -218,12 +249,27 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
             }
             Ok(answer)
         }
-        "gallery.import" => {
+        "gallery.import" | "gallery.import_checked" => {
             let placing = match (opt_text(args, "replace")?, opt_text(args, "beside")?) {
                 (Some(_), Some(_)) => return Err(ApiError::bad("`replace` or `beside`, not both")),
                 (Some(id), None) => Placing::Replace(id),
                 (None, Some(id)) => Placing::Beside(id),
                 (None, None) => Placing::New,
+            };
+            // A separate method is intentional: an older host rejects it rather than silently
+            // ignoring an added argument and replacing a newer artwork.
+            let checked = if method == "gallery.import_checked" {
+                let Placing::Replace(id) = placing else {
+                    // i18n: literal — plugin protocol argument.
+                    return Err(ApiError::bad("`replace` is required for checked import"));
+                };
+                let expected = opt_text(args, "expected_revision")?
+                    .filter(|r| !r.is_empty())
+                    // i18n: literal — plugin protocol argument.
+                    .ok_or_else(|| ApiError::bad("`expected_revision` is required for checked import"))?;
+                Some((id, expected))
+            } else {
+                None
             };
             let naming = match (opt_text(args, "name")?, opt_text(args, "suffix")?) {
                 (Some(_), Some(_)) => return Err(ApiError::bad("`name` or `suffix`, not both")),
@@ -231,9 +277,34 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                 (None, Some(suffix)) => Naming::Suffixed(suffix),
                 (None, None) => Naming::AsItCame,
             };
+            // Before and after a potentially slow provider read; checked callers also bind the
+            // earlier revision in the app's actual import admission, not just this host listing.
+            let held = || -> Result<Option<String>, ApiError> {
+                let Placing::Replace(id) = placing else { return Ok(None) };
+                let listed = access.list().map_err(|e| e.to_api())?;
+                let mut matching = listed.into_iter().filter(|d| d.document == id);
+                let found = matching.next();
+                if let Some((_, expected)) = checked {
+                    if matching.next().is_some() {
+                        // i18n: literal — duplicate IDs do not authorize a replacement or retry.
+                        return Err(ApiError::refused("the document ID is ambiguous in the gallery"));
+                    }
+                    // i18n: literal — plugin protocol diagnostic.
+                    let document = found.as_ref().ok_or_else(|| ApiError::not_found(format!("no document `{id}`")))?;
+                    if document.open || document.revision != expected {
+                        // i18n: literal — optional plugin protocol capability.
+                        let why = "it no longer matches the expected closed revision";
+                        return Err(DocumentError::Busy(why.into()).to_api());
+                    }
+                }
+                Ok(found.map(|d| d.revision))
+            };
             let mut fingerprint = None;
             let entry = match opt_text(args, "data")? {
                 Some(data) => {
+                    if checked.is_some() {
+                        let _ = held()?;
+                    }
                     let file = opt_text(args, "file")?.ok_or_else(|| ApiError::bad("`file` names what `data` is"))?;
                     let bytes = crate::text::base64_decode(data).ok_or_else(|| ApiError::bad("`data` isn't base64"))?;
                     if bytes.len() > MOST_DATA {
@@ -242,17 +313,10 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                     let mut stage =
                         PrivatePassing::reserve(at.scratch).map_err(|e| ApiError::refused(e.to_string()))?;
                     stage.write_bytes(&bytes).map_err(|e| ApiError::refused(format!("no room for the file: {e}")))?;
-                    import_staged(access, &stage, file, placing, naming)?
+                    import_staged(access, &stage, file, placing, naming, checked)?
                 }
                 None => {
                     let from = Place::of(args, at)?;
-                    // (what the document replaced holds, before and after the file is read, which
-                    // takes a while with a big one or a folder far away: changed meanwhile, it stays)
-                    let held = || -> Result<Option<String>, ApiError> {
-                        let Placing::Replace(id) = placing else { return Ok(None) };
-                        let listed = access.list().map_err(|e| e.to_api())?;
-                        Ok(listed.into_iter().find(|d| d.document == id).map(|d| d.revision))
-                    };
                     let before = held()?;
                     let (local, staged) = from.local_import(at.scratch)?;
                     if let Some(stage) = &staged {
@@ -263,8 +327,8 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                     }
                     from.ensure_current()?;
                     match &staged {
-                        Some(stage) => import_staged(access, stage, &from.name(), placing, naming)?,
-                        None => access.import(&local, &from.name(), placing, naming).map_err(|e| e.to_api())?,
+                        Some(stage) => import_staged(access, stage, &from.name(), placing, naming, checked)?,
+                        None => import_source(access, &local, &from.name(), placing, naming, checked)?,
                     }
                 }
             };

@@ -876,6 +876,159 @@ fn newer_there_comes_in_over_the_gallerys_copy_in_its_place() {
     });
 }
 
+#[test]
+fn checked_app_document_import_never_captures_a_newer_original_revision_as_intent() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Naming};
+
+    let app = App::bare("checked-native-admission");
+    // i18n: literal — synthetic artwork.
+    let original = app.artwork("Dragon", [2, 2, 2, 255]);
+    let id = folder_name(&original);
+    let folders = app.folders();
+    let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+    let observed = documents.list().unwrap().into_iter().find(|d| d.document == id).unwrap().revision;
+    // i18n: literal — synthetic artwork.
+    app.save_over(&original, "Dragon", [11, 12, 13, 255]);
+    let actual = revision_of(&original).unwrap();
+    assert_ne!(actual, observed);
+    let package = app.root.join("Checked.procraft");
+    // i18n: literal — synthetic artwork.
+    let bytes = package_bytes("Dragon", [40, 50, 60, 255]);
+    std::fs::write(&package, &bytes).unwrap();
+    assert!(matches!(
+        documents.import_checked(&package, "Checked.procraft", &id, &observed, Naming::AsItCame),
+        Err(DocumentError::Busy(_))
+    ));
+    assert_eq!(app.gallery().len(), 1);
+    assert_eq!(artwork_colour(&original), [11, 12, 13, 255]);
+    assert_eq!(folders.take_brought(), FolderBroughtIn::default());
+    let published = documents.import_checked(&package, "Checked.procraft", &id, &actual, Naming::AsItCame).unwrap();
+    assert_ne!(published.document, id);
+    let gallery = app.gallery();
+    assert_eq!(gallery.len(), 1);
+    assert!(!original.exists());
+    assert_eq!(artwork_colour(&gallery[0].1), [40, 50, 60, 255]);
+    assert_eq!(folders.take_brought(), FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() });
+    assert_eq!(std::fs::read(package).unwrap(), bytes);
+}
+
+#[test]
+fn checked_app_document_import_refuses_same_revision_duplicate_gallery_ids() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Naming};
+
+    for late in [false, true] {
+        let app = App::bare(&format!("checked-duplicate-{late}"));
+        // i18n: literal — synthetic artwork.
+        let original = app.artwork("Dragon", [2, 2, 2, 255]);
+        // i18n: literal — synthetic artwork.
+        let other = app.artwork("Bird", [31, 32, 33, 255]);
+        let id = folder_name(&original);
+        let stack = PathBuf::from(app.store.stack(vec![other.to_string_lossy().into_owned()]));
+        assert!(!stack.as_os_str().is_empty());
+        let other = stack.join(other.file_name().unwrap());
+        let duplicate = stack.join(&id);
+        let expected = revision_of(&original).unwrap();
+        assert_eq!(revision_of(&other).as_ref(), Some(&expected));
+        let package = app.root.join("Checked.procraft");
+        // i18n: literal — synthetic artwork.
+        let bytes = package_bytes("Dragon", [40, 50, 60, 255]);
+        std::fs::write(&package, &bytes).unwrap();
+        let folders = app.folders();
+        let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+        let published = Arc::new(Mutex::new(None));
+        if late {
+            let (from, to, seen) = (other.clone(), duplicate.clone(), Arc::clone(&published));
+            crate::documents::brought_hook::on_brought(Box::new(move |new| {
+                std::fs::rename(from, to).unwrap();
+                *seen.lock().unwrap() = Some(new.to_path_buf());
+            }));
+        } else {
+            std::fs::rename(&other, &duplicate).unwrap();
+        }
+        let result = documents.import_checked(&package, "Checked.procraft", &id, &expected, Naming::AsItCame);
+        let error = result.unwrap_err();
+        assert_eq!(error.to_api().code, if late { "retained" } else { "refused" });
+        assert_eq!(artwork_colour(&original), [2, 2, 2, 255]);
+        assert_eq!(artwork_colour(&duplicate), [31, 32, 33, 255]);
+        assert_eq!(revision_of(&original), revision_of(&duplicate));
+        if late {
+            let incoming = published.lock().unwrap().take().unwrap();
+            assert_eq!(artwork_colour(&incoming), [40, 50, 60, 255]);
+            assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
+        } else {
+            assert_eq!(folders.take_brought(), FolderBroughtIn::default());
+            assert!(published.lock().unwrap().is_none());
+        }
+        assert_eq!(std::fs::read(package).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn checked_app_document_import_keeps_same_path_equal_revision_substituted_original() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Naming};
+
+    let app = App::bare("checked-original-owner");
+    // i18n: literal — synthetic artwork.
+    let original = app.artwork("Dragon", [2, 2, 2, 255]);
+    // i18n: literal — synthetic artwork.
+    let substitute = app.artwork("Bird", [31, 32, 33, 255]);
+    let expected = revision_of(&original).unwrap();
+    assert_eq!(revision_of(&substitute).as_ref(), Some(&expected));
+    let id = folder_name(&original);
+    let package = app.root.join("Checked.procraft");
+    // i18n: literal — synthetic artwork.
+    let bytes = package_bytes("Dragon", [40, 50, 60, 255]);
+    std::fs::write(&package, &bytes).unwrap();
+    let preserved = app.root.join("preserved-original");
+    let (old, away) = (original.clone(), preserved.clone());
+    let published = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&published);
+    crate::documents::brought_hook::on_brought(Box::new(move |new| {
+        std::fs::rename(&old, away).unwrap();
+        std::fs::rename(substitute, old).unwrap();
+        *seen.lock().unwrap() = Some(new.to_path_buf());
+    }));
+    let folders = app.folders();
+    let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+    let result = documents.import_checked(&package, "Checked.procraft", &id, &expected, Naming::AsItCame);
+    assert!(matches!(result, Err(DocumentError::Retained(_))));
+    assert_eq!(revision_of(&original).as_ref(), Some(&expected));
+    assert_eq!(artwork_colour(&original), [31, 32, 33, 255]);
+    assert_eq!(artwork_colour(&preserved), [2, 2, 2, 255]);
+    let incoming = published.lock().unwrap().take().unwrap();
+    assert_eq!(artwork_colour(&incoming), [40, 50, 60, 255]);
+    assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
+    assert_eq!(std::fs::read(package).unwrap(), bytes);
+}
+
+#[test]
+fn checked_app_document_import_refuses_to_retire_a_legacy_stamp_only_original() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Naming};
+
+    let app = App::bare("checked-legacy-revision");
+    // i18n: literal — synthetic artwork.
+    let original = app.artwork("Dragon", [2, 2, 2, 255]);
+    let metadata = original.join("artwork.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&metadata).unwrap()).unwrap();
+    assert!(saved.as_object_mut().unwrap().remove("changes").is_some());
+    std::fs::write(&metadata, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let legacy_revision = revision_of(&original).unwrap();
+    assert!(legacy_revision.contains(':'));
+    let id = folder_name(&original);
+    let package = app.root.join("Checked.procraft");
+    // i18n: literal — synthetic artwork.
+    let bytes = package_bytes("Dragon", [40, 50, 60, 255]);
+    std::fs::write(&package, &bytes).unwrap();
+    let folders = app.folders();
+    let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+    let result = documents.import_checked(&package, "Checked.procraft", &id, &legacy_revision, Naming::AsItCame);
+    assert!(matches!(result, Err(DocumentError::Busy(_))));
+    assert_eq!(app.gallery().len(), 1);
+    assert_eq!(artwork_colour(&original), [2, 2, 2, 255]);
+    assert_eq!(folders.take_brought(), FolderBroughtIn::default());
+    assert_eq!(std::fs::read(package).unwrap(), bytes);
+}
+
 /// An artwork opened while its newer package is read out of the folder (the gallery was looked at
 /// before that) is never brought in over: its folder stays, and what came is kept beside it.
 #[test]

@@ -58,6 +58,56 @@ fn retained(dir: &Path, why: &str) -> DocumentError {
     ))
 }
 
+/// Unlike the legacy first-match lookup, a checked destructive replacement has no authority
+/// when the same ID occurs more than once. Inspect each potential direct member, without
+/// following linked stack/member directories or treating enumeration errors as absence.
+fn checked_original(root: &Path, id: &str) -> Result<PathBuf, DocumentError> {
+    use std::fs;
+    use std::io::ErrorKind;
+
+    if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+        // i18n: literal — plugin protocol diagnostic.
+        return Err(DocumentError::NotFound(format!("no artwork `{id}`")));
+    }
+    let uncertain = || {
+        // i18n: literal — plugin protocol diagnostic for its author.
+        DocumentError::Failed("the original artwork's unique Gallery location could not be confirmed".into())
+    };
+    let mut found = None;
+    let mut consider = |path: PathBuf| -> Result<(), DocumentError> {
+        let member = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(uncertain()),
+        };
+        if member.file_type().is_symlink() {
+            return Err(uncertain());
+        }
+        if !member.is_dir() {
+            return Ok(());
+        }
+        let saved = match fs::symlink_metadata(path.join("artwork.json")) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(uncertain()),
+        };
+        if !saved.file_type().is_file() || found.is_some() {
+            return Err(uncertain());
+        }
+        found = Some(path);
+        Ok(())
+    };
+    consider(root.join(id))?;
+    for child in fs::read_dir(root).map_err(|_| uncertain())? {
+        let child = child.map_err(|_| uncertain())?;
+        if child.file_type().map_err(|_| uncertain())?.is_dir() && !crate::gallery::is_deleted(&child.path()) {
+            consider(child.path().join(id))?;
+        }
+    }
+    // i18n: literal — plugin protocol diagnostic.
+    found.ok_or_else(|| DocumentError::NotFound(format!("no artwork `{id}`")))
+}
+
 impl AppDocuments<'_> {
     fn store(&self) -> Option<ArtworkStore> {
         self.folders.gallery().map(ArtworkStore::reading)
@@ -116,6 +166,30 @@ impl DocumentAccess for AppDocuments<'_> {
         placing: Placing<'_>,
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError> {
+        self.import_expected(from, file, placing, naming, None)
+    }
+
+    fn import_checked(
+        &self,
+        from: &Path,
+        file: &str,
+        document: &str,
+        expected_revision: &str,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        self.import_expected(from, file, Placing::Replace(document), naming, Some(expected_revision))
+    }
+}
+
+impl AppDocuments<'_> {
+    fn import_expected(
+        &self,
+        from: &Path,
+        file: &str,
+        placing: Placing<'_>,
+        naming: Naming<'_>,
+        expected_revision: Option<&str>,
+    ) -> Result<DocumentEntry, DocumentError> {
         let store = self.store().ok_or_else(|| DocumentError::Unsupported("the gallery wasn't read yet".into()))?;
         let ext = Path::new(file).extension().map(|x| x.to_string_lossy().to_lowercase());
         if !ext.is_some_and(|x| BROUGHT_EXTENSIONS.contains(&x.as_str())) {
@@ -130,13 +204,46 @@ impl DocumentAccess for AppDocuments<'_> {
             Placing::New => (root.clone(), None),
             Placing::Beside(id) => (local(id)?.parent().map_or_else(|| root.clone(), Path::to_path_buf), None),
             Placing::Replace(id) => {
-                let old = local(id)?;
+                let old = if expected_revision.is_some() { checked_original(&root, id)? } else { local(id)? };
                 // an open one is never brought in over
-                let held = folders::unless_in_use(&old, || revision_of(&old))
-                    .ok_or_else(in_use)?
-                    // i18n: literal — plugin protocol diagnostic for its author
-                    .ok_or_else(|| DocumentError::NotFound("it isn't saved yet".into()))?;
-                (old.parent().map_or_else(|| root.clone(), Path::to_path_buf), Some((old, held)))
+                let (held, original_receipt) = folders::unless_in_use(&old, || {
+                    // Do not use a more recent baseline than the revision the plugin actually
+                    // observed and chose to replace. Keep the legacy path unchanged.
+                    let revision = revision_of(&old)
+                        // i18n: literal — plugin protocol diagnostic for its author
+                        .ok_or_else(|| DocumentError::NotFound("it isn't saved yet".into()))?;
+                    if expected_revision.is_some_and(|expected| revision != expected) {
+                        // i18n: literal — plugin protocol diagnostic for its author
+                        return Err(DocumentError::Busy("it no longer matches the expected closed revision".into()));
+                    }
+                    let receipt = if expected_revision.is_some() {
+                        // The old stamp-based format has no current saved identity receipt. A
+                        // unique legacy artwork can be kept beside instead of being retired.
+                        if revision.contains(':') {
+                            // i18n: literal — plugin protocol diagnostic for its author.
+                            return Err(DocumentError::Busy("the original has only a legacy saved revision".into()));
+                        }
+                        if checked_original(&root, id)? != old {
+                            // i18n: literal — plugin protocol diagnostic for its author.
+                            let why = "the original artwork's Gallery location changed";
+                            return Err(DocumentError::Failed(why.into()));
+                        }
+                        let receipt = store
+                            .capture_import_publication(&old)
+                            .filter(|r| r.matches_revision(&revision) && r.still_expected(&store))
+                            .ok_or_else(|| {
+                                // i18n: literal — plugin protocol diagnostic for its author.
+                                let why = "the original artwork's saved identity could not be confirmed";
+                                DocumentError::Failed(why.into())
+                            })?;
+                        Some(receipt)
+                    } else {
+                        None
+                    };
+                    Ok((revision, receipt))
+                })
+                .ok_or_else(in_use)??;
+                (old.parent().map_or_else(|| root.clone(), Path::to_path_buf), Some((old, held, original_receipt)))
             }
         };
         let (new, publication) =
@@ -144,12 +251,17 @@ impl DocumentAccess for AppDocuments<'_> {
         #[cfg(test)]
         brought_hook::brought(&new);
         match (&old, placing) {
-            (Some((old, held)), _) => {
+            (Some((old, held, original_receipt)), _) => {
                 // (nor one opened while the package was read, which takes seconds with a big one, or
                 // painted on and shut again meanwhile)
                 if folders::put_over_if(&store, old, &new, || {
                     publication.as_ref().is_some_and(|p| p.still_expected(&store))
                         && revision_of(old).as_ref() == Some(held)
+                        && original_receipt.as_ref().is_none_or(|r| {
+                            r.still_expected(&store)
+                                && checked_original(&root, &folder_name(old))
+                                    .is_ok_and(|path| path.as_path() == old.as_path())
+                        })
                 })
                 .is_none()
                 {
