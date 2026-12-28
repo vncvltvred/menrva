@@ -332,7 +332,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
     )
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose {
-            vm.pickedBrushes.clear()
+            vm.clearPickedBrushes()
             vm.renamingBrush = null
             vm.brushQuestionOpen = false
         }
@@ -450,7 +450,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                         Spacer(Modifier.width(4.dp))
                     }
                     Box(
-                        Modifier.size(63.dp, 32.dp).clickable { deleting = tr("Delete these brushes?") to { vm.deletePickedBrushes() } },
+                        Modifier.size(63.dp, 32.dp).clickable { vm.askPickedBrushDeletion() },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(tr("Delete"), color = SwipeInk, fontSize = 15.sp, maxLines = 1)
@@ -912,7 +912,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
                                             }
                                             // and with brushes picked, only lets them go
                                             if (vm.pickedBrushes.isNotEmpty()) {
-                                                vm.pickedBrushes.clear()
+                                                vm.clearPickedBrushes()
                                                 return@clickable
                                             }
                                             // the brush in use opens in the studio; another becomes the brush
@@ -1114,8 +1114,9 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
         if (sets.none { set -> set.brushes.any { it.id == brushMenu } }) brushMenu = null
     }
     // meanwhile brushes read from a file wait to join the library
+    val deletingPicked = vm.pickedBrushDeletion
     val held = libraryHoldsPlace(
-        question = deleting != null || resetting != null, menu = brushMenu != null || setMenu != null,
+        question = deletingPicked != null || deleting != null || resetting != null, menu = brushMenu != null || setMenu != null,
         renaming = vm.renamingBrush != null || vm.renamingSet != null, dragging = dragged != null || draggedSet != null,
     )
     LaunchedEffect(held) { vm.brushQuestionOpen = held }
@@ -1130,6 +1131,19 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
             vm.resetBrush(b)
         },
     )
+    val pickedDeleteKey = remember { arrayOfNulls<Any>(1) }
+    if (deletingPicked != null) pickedDeleteKey[0] = deletingPicked.identity
+    androidx.compose.runtime.key(pickedDeleteKey[0]) {
+        Alert(
+            deletingPicked,
+            title = { tr("Delete these brushes?") },
+            message = { tr("It can't be brought back.") },
+            action = tr("Delete"),
+            icon = PcIcons.Trash,
+            onCancel = { deletingPicked?.let(vm::cancelPickedBrushDeletion) },
+            onAction = { vm.deletePickedBrushes(it) },
+        )
+    }
     Alert(
         deleting,
         title = { (title, _) -> title },

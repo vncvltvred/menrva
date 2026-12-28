@@ -492,6 +492,30 @@ impl CanvasSession {
             .collect()
     }
 
+    /// A confirmed batch of stable brush IDs, only in the library that
+    /// owned the question. Validate every distinct target before changing
+    /// any brush, then resolve each ID in the original requested order.
+    pub fn delete_brushes_in_library_by_id(&self, library: u64, brushes: Vec<u64>) -> bool {
+        let mut st = self.shared.lock();
+        if brushes.is_empty() || library == 0 || app_number(&st.libraries.held) != library {
+            return false;
+        }
+        if brushes.len() > st.library.iter().map(|set| set.brushes.len()).sum::<usize>() {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(brushes.len());
+        if brushes.iter().any(|&id| !seen.insert(id) || st.brush_place(id).is_none()) {
+            return false;
+        }
+        for id in brushes {
+            let Some(at) = st.brush_place(id) else { return false };
+            if !st.delete_brush(at) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// A brush of the library at `library` drawn as [`CanvasSession::brush_preview`] draws one of
     /// the library in use (another's brushes read from its files once, and kept a while); none if
     /// there is no such brush or it can't be drawn.
@@ -1109,6 +1133,69 @@ impl CanvasSession {
         let card = sets.iter().map(|set| CardSet::of_set(set, &[], None)).collect();
         let entry = Entry { id: id.clone(), name, stock_name: Some(false), stock: false, sets: card };
         (self.update_index(&dir, |list, _| list.push(entry)) && self.bring_into_use(&dir, &id)).then_some(0)
+    }
+}
+
+#[cfg(test)]
+mod reviewed_bulk_delete_tests {
+    use super::*;
+
+    #[test]
+    fn exact_bulk_brush_delete_refuses_wrong_library_or_incomplete_ids_and_keeps_unselected_on_reopen() {
+        let dir = std::env::temp_dir().join(format!("menrva-reviewed-bulk-brush-{}", crate::gallery::fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let s = CanvasSession::new(32, 32);
+        s.open_brushes(path.clone());
+        let set = s.new_brush_set();
+        for name in ["Retain C", "Remove B", "Remove A"] {
+            let at = s.new_brush(set).unwrap();
+            let id = s.brush_library()[set as usize].brushes[at as usize].id;
+            assert!(s.rename_brush_by_id(id, name.into()));
+        }
+        let ids = |s: &CanvasSession, name: &str| {
+            s.brush_library().into_iter().flat_map(|set| set.brushes).find(|b| b.name == name).unwrap().id
+        };
+        let names = |s: &CanvasSession| {
+            s.brush_library().into_iter().flat_map(|set| set.brushes).map(|b| b.name).collect::<Vec<_>>()
+        };
+        let source_id = s.brush_libraries().into_iter().find(|l| l.current).unwrap().id;
+        let original_ids = vec![ids(&s, "Remove A"), ids(&s, "Remove B")];
+        assert!(s.keep_brushes(path.clone()));
+        let copied_at = s.duplicate_brush_library_by_id(source_id).unwrap();
+        let copied_id = s.brush_libraries()[copied_at as usize].id;
+        assert!(s.open_brush_library_by_id(copied_id));
+        let other_before = s.brush_library();
+        assert!(!s.delete_brushes_in_library_by_id(source_id, original_ids));
+        assert_eq!(s.brush_library(), other_before);
+
+        assert!(s.open_brush_library_by_id(source_id));
+        let captured = vec![ids(&s, "Remove A"), ids(&s, "Remove B")];
+        let source_before = s.brush_library();
+        assert!(!s.delete_brushes_in_library_by_id(source_id, vec![captured[0], 0]));
+        assert!(!s.delete_brushes_in_library_by_id(source_id, vec![captured[0], captured[0]]));
+        assert_eq!(s.brush_library(), source_before);
+        assert!(s.delete_brushes_in_library_by_id(source_id, captured.clone()));
+        assert!(!s.delete_brushes_in_library_by_id(source_id, captured));
+        let expected = names(&s);
+        assert!(expected.iter().any(|name| name == "Retain C"));
+        assert!(!expected.iter().any(|name| name == "Remove A" || name == "Remove B"));
+        assert!(s.keep_brushes(path.clone()));
+
+        let reopened = CanvasSession::new(32, 32);
+        reopened.open_brushes(path);
+        assert_eq!(names(&reopened), expected);
+        assert!(reopened.open_brush_library_by_id(copied_id));
+        let preserved_copy = names(&reopened);
+        assert!(preserved_copy.iter().any(|name| name == "Remove A"));
+        assert!(preserved_copy.iter().any(|name| name == "Remove B"));
+        assert!(preserved_copy.iter().any(|name| name == "Retain C"));
     }
 }
 

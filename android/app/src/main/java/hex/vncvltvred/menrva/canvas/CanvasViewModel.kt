@@ -5039,6 +5039,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * more video (only once saved: the storage full, they stay pictures).
      */
     private fun leave(s: CanvasSession, dir: File?, saved: Boolean, then: (() -> Unit)?) {
+        clearPickedBrushes()
         sharedLayerDelete.retire()
         recordingPurge.retire()
         strokeSound.follow(null, false)
@@ -5455,6 +5456,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [lapse]: the artwork's time-lapse, if it was opened off the app's thread (else opened here). */
     private fun start(s: CanvasSession, dir: File, lapse: TimeLapse? = null) {
+        clearPickedBrushes()
         sharedLayerDelete.retire()
         recordingPurge.retire()
         // Gradient Map maps by the library
@@ -6675,7 +6677,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     fun showSet(index: Int) {
         shownSet = index
-        pickedBrushes.clear()
+        clearPickedBrushes()
         if (index == RECENT_SET) {
             readRecentBrushes()
             return
@@ -7957,7 +7959,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         // (sample strokes being drawn go by place, which may hold another brush now)
-        pickedBrushes.clear()
+        clearPickedBrushes()
         previewRound++
         brushSets = s.brushLibrary()
         // a brush or set gone meanwhile takes the name being typed for it with it
@@ -8000,11 +8002,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The brushes of the shown set picked by a swipe right, by number. */
-    val pickedBrushes = androidx.compose.runtime.mutableStateListOf<ULong>()
+    private val brushDeleteSelection = BrushDeleteSelectionOwner<CanvasSession>()
+    val pickedBrushes: List<ULong> get() = brushDeleteSelection.picks
+    internal val pickedBrushDeletion get() = brushDeleteSelection.question
 
-    fun togglePickedBrush(b: BrushInfo) {
-        if (!pickedBrushes.remove(b.id)) pickedBrushes.add(b.id)
+    fun togglePickedBrush(b: BrushInfo) = brushDeleteSelection.toggle(b.id)
+
+    fun clearPickedBrushes() = brushDeleteSelection.clear()
+
+    internal fun askPickedBrushDeletion() {
+        val s = session ?: return
+        brushDeleteSelection.ask(s, libraryInUse)
     }
+
+    internal fun cancelPickedBrushDeletion(question: BrushDeleteSelectionOwner.Question<CanvasSession>) =
+        brushDeleteSelection.cancel(question)
 
     /** One brush is picked, in the current brush's set (which counts as picked): two, so Combine shows. */
     val canCombinePicked: Boolean
@@ -8029,18 +8041,27 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             showNotice(it)
             return@whenCanvasFree
         }
-        pickedBrushes.clear()
+        clearPickedBrushes()
         if (s.combineBrushesById(c.id, picked)) {
             currentBrush = s.currentBrush()
             libraryChanged()
         }
     }
 
-    fun deletePickedBrushes() = whenCanvasFree {
-        val s = session ?: return@whenCanvasFree
-        val picked = pickedBrushes.toList()
-        pickedBrushes.clear()
-        if (picked.count { s.deleteBrushById(it) } > 0) libraryChanged()
+    internal fun deletePickedBrushes(question: BrushDeleteSelectionOwner.Question<CanvasSession>) {
+        // The prompt already owns its IDs, and the answer is consumed before
+        // waiting for the canvas. Never read a new selection inside the turn.
+        if (!brushDeleteSelection.admit(question, session, libraryInUse)) return
+        whenCanvasFree {
+            val outcome = brushDeleteSelection.execute(question, session, libraryInUse) { ids ->
+                question.canvas.deleteBrushesInLibraryById(question.library, ids)
+            }
+            when (outcome) {
+                BrushDeleteSelectionOwner.Outcome.Deleted -> libraryChanged()
+                BrushDeleteSelectionOwner.Outcome.Failed -> message = tr("Couldn't be deleted")
+                BrushDeleteSelectionOwner.Outcome.Retired -> Unit
+            }
+        }
     }
 
     /**
@@ -12402,6 +12423,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        clearPickedBrushes()
         sharedLayerDelete.retire()
         recordingPurge.retire()
         palettePicks.abandon()
