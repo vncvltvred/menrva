@@ -3284,18 +3284,11 @@ impl MeshView {
             pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
         }
         encoder.copy_buffer_to_buffer(&f.marks, 0, &f.read, 0, FOOTPRINT_BYTES);
+        let mark = gpu.mark(&mut encoder, &f.read, FOOTPRINT_BYTES)?;
         gpu.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        f.read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        gpu.wait().ok()?;
-        rx.recv().ok()?.ok()?;
-        let words: Vec<u32> = {
-            let mapped = f.read.slice(..).get_mapped_range().ok()?;
-            mapped.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
-        };
-        f.read.unmap();
+        let words: Vec<u32> = read_footprint_payload(gpu, &f.read, FOOTPRINT_BYTES, mark, |payload| {
+            Some(payload.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
+        })?;
         Some(self.tile_rectangles(&words, across, tile))
     }
 
@@ -3611,7 +3604,7 @@ impl Footprint {
         );
         let read = buffer(
             "stroke footprint read",
-            FOOTPRINT_BYTES,
+            FOOTPRINT_BYTES + crate::proof::MARK_BYTES,
             wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         );
         Footprint { pipeline, layout, uniform, marks, read }
@@ -3711,7 +3704,7 @@ impl FootprintMarks {
         });
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stroke footprint marks read"),
-            size: u64::from(MARKS_ROW * FOOTPRINT_TILES),
+            size: u64::from(MARKS_ROW * FOOTPRINT_TILES) + crate::proof::MARK_BYTES,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -3771,29 +3764,58 @@ impl FootprintMarks {
             },
             wgpu::Extent3d { width: FOOTPRINT_TILES, height: FOOTPRINT_TILES, depth_or_array_layers: 1 },
         );
+        let bytes = u64::from(MARKS_ROW * FOOTPRINT_TILES);
+        let mark = gpu.mark(&mut encoder, &self.read, bytes)?;
         gpu.queue.submit([encoder.finish()]);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        gpu.wait().ok()?;
-        rx.recv().ok()?.ok()?;
-        let mut words = vec![0u32; (FOOTPRINT_TILES * FOOTPRINT_TILES).div_ceil(32) as usize];
-        {
-            let mapped = self.read.slice(..).get_mapped_range().ok()?;
+        read_footprint_payload(gpu, &self.read, bytes, mark, |payload| {
+            let mut words = vec![0u32; (FOOTPRINT_TILES * FOOTPRINT_TILES).div_ceil(32) as usize];
             for y in 0..across {
                 for x in 0..across {
-                    let marked = mapped.get((y * MARKS_ROW + x) as usize).is_some_and(|&b| b > 127);
+                    let marked = payload.get((y * MARKS_ROW + x) as usize).is_some_and(|&b| b > 127);
                     let t = y * across + x;
                     if let (true, Some(w)) = (marked, words.get_mut((t / 32) as usize)) {
                         *w |= 1 << (t % 32);
                     }
                 }
             }
-        }
-        self.read.unmap();
-        Some(words)
+            Some(words)
+        })
     }
+}
+
+/// Like a pixel readback, the footprint is a custody receipt. A silently
+/// refused command can leave this reusable buffer holding an earlier
+/// stroke's marks (or zero on its first use). Require the same-command
+/// proof before interpreting only the fixed-size payload. None tells
+/// the caller to preserve the whole geometric stroke bounds for undo.
+fn read_footprint_payload<T>(
+    gpu: &Gpu,
+    read: &wgpu::Buffer,
+    bytes: u64,
+    mark: crate::proof::Mark,
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let end = mark.end();
+    if end != bytes.checked_add(crate::proof::MARK_BYTES)? || end > read.size() {
+        return None;
+    }
+    let bytes = usize::try_from(bytes).ok()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.slice(..end).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    gpu.wait().ok()?;
+    rx.recv().ok()?.ok()?;
+    let decoded = read.slice(..end).get_mapped_range().ok().and_then(|mapped| {
+        if !mark.found(&mapped) {
+            return None;
+        }
+        decode(mapped.get(..bytes)?)
+    });
+    // This owner keeps the buffer for the next stroke, including after
+    // a refused proof. Release the successful map even on a mismatch.
+    read.unmap();
+    decoded
 }
 
 /// The tiles marked in `words` (a bit each, row by row, `across` to a row; each `tile` texels
@@ -7853,6 +7875,182 @@ mod tests {
         assert_eq!(before, (24, 24, 2));
         assert_eq!(after, (24, 4, 2), "two exact internal island groups, two temporary selected groups");
         assert_eq!(gpu.errors(), 0);
+    }
+
+    fn native_refused_footprint_retains_full_undo(gpu: &Gpu) {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        const SIDE: u32 = 257;
+        const SCREEN: u32 = 64;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\n\
+             usemtl Paint\nf 1/1/1 2/2/1 3/3/1 4/4/1\n",
+            None,
+        )
+        .unwrap();
+        let mut view = MeshView::with_samples(gpu, &mesh, SIDE, ALBEDO, 1);
+        view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+        let texture = |side, data: &[u8]| {
+            gpu.texture_with_data(
+                &wgpu::TextureDescriptor {
+                    label: Some("actual footprint refusal source"),
+                    size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: ALBEDO,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                data,
+            )
+            .create_view(&Default::default())
+        };
+        let blank = vec![0u8; (SIDE * SIDE * 4) as usize];
+        let mut earlier_bytes = blank.clone();
+        earlier_bytes[..4].copy_from_slice(&[0, 177, 0, 255]);
+        let earlier = texture(SIDE, &earlier_bytes);
+        let empty = texture(SIDE, &blank);
+        // Flush source initialization, independently of later refused
+        // readback commands.
+        assert!(gpu.takes_work().is_ok());
+        let full = IRect::from_size(SIDE, SIDE);
+        let want_earlier = vec![IRect::new(0, 0, 16, 16)];
+        let want_last = vec![IRect::new(256, 256, 257, 257)];
+        let read_owner = |view: &MeshView| {
+            if gpu.computes() {
+                (view.footprint.as_ref().unwrap().read.clone(), FOOTPRINT_BYTES)
+            } else {
+                (view.footprint_marks.as_ref().unwrap().read.clone(), u64::from(MARKS_ROW * FOOTPRINT_TILES))
+            }
+        };
+        let raw_payload = |buffer: &wgpu::Buffer, bytes| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            buffer.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            gpu.wait().unwrap();
+            rx.recv().unwrap().unwrap();
+            let mapped = buffer.slice(..bytes).get_mapped_range().unwrap();
+            let data = mapped.to_vec();
+            drop(mapped);
+            buffer.unmap();
+            data
+        };
+
+        // First use: an empty readback buffer is not evidence of an
+        // empty stroke when the actual work was refused.
+        gpu.refuse_work(true);
+        let denied_cold = view.footprint(gpu, &earlier, full);
+        gpu.refuse_work(false);
+        assert_eq!(denied_cold, None);
+        let (owner, bytes) = read_owner(&view);
+        assert_eq!(owner.size(), bytes + crate::proof::MARK_BYTES);
+        assert_eq!(view.footprint(gpu, &earlier, full), Some(want_earlier.clone()));
+        assert_eq!(read_owner(&view), (owner.clone(), bytes));
+        let warm_payload = raw_payload(&owner, bytes);
+        assert!(warm_payload.iter().any(|&b| b != 0));
+
+        let screen = texture(SCREEN, &[255u8, 0, 0, 255].repeat((SCREEN * SCREEN) as usize));
+        let mut selection = vec![0; (SIDE * SIDE) as usize];
+        *selection.last_mut().unwrap() = 255;
+        view.within = Some(material_source(gpu, SIDE, &selection).unwrap());
+        let mut doc = Document::new(SIDE, SIDE);
+        doc.background_visible = false;
+        let mut paint = Canvas::new(gpu, &doc).unwrap();
+        let id = doc.current();
+        paint.render(gpu, &mut doc, None);
+        assert_eq!(paint.read_layer(gpu, id).unwrap(), blank);
+        let style = StrokeStyle::new(StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0);
+        paint.begin_drawn_stroke(id, style);
+        let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("actual stroke before refused footprint"),
+        });
+        let reach = view.project_stroke(
+            gpu,
+            &mut e,
+            0,
+            &screen,
+            IRect::from_size(SCREEN, SCREEN),
+            SCREEN,
+            SCREEN,
+            paint.stroke_target(),
+        );
+        gpu.queue.submit([e.finish()]);
+        assert_eq!(reach, full);
+        // Refuse only the footprint submission, not the native projected
+        // stroke. The original buffer still holds the unrelated first
+        // corner's marks. Unproved decoding would claim it reached there.
+        gpu.refuse_work(true);
+        let denied = view.footprint(gpu, paint.stroke_view(), reach);
+        gpu.refuse_work(false);
+        assert_eq!(denied, None);
+        assert_eq!(read_owner(&view), (owner.clone(), bytes));
+        assert_eq!(raw_payload(&owner, bytes), warm_payload, "real stale marks remain in the same buffer");
+        assert_eq!(view.footprint(gpu, paint.stroke_view(), reach), Some(want_last.clone()));
+        assert_eq!(read_owner(&view), (owner.clone(), bytes));
+
+        // The actual caller's None branch preserves broad bounds. It
+        // must snapshot the real final texel even when the earlier mark
+        // would have named a disjoint tile.
+        paint.stroke_drawn(reach);
+        let steps = paint.steps_made();
+        match denied {
+            Some(rects) => paint.end_stroke_within(rects),
+            None => paint.end_stroke(),
+        }
+        paint.render(gpu, &mut doc, None);
+        let mut final_bytes = blank.clone();
+        final_bytes[(SIDE * SIDE * 4 - 4) as usize..].copy_from_slice(&[255, 0, 0, 255]);
+        assert_eq!(paint.steps_made(), steps + 1);
+        assert_eq!(paint.read_layer(gpu, id).unwrap(), final_bytes);
+        assert!(paint.undo_step().is_some());
+        paint.undo();
+        paint.render(gpu, &mut doc, None);
+        assert_eq!(paint.read_layer(gpu, id).unwrap(), blank);
+        assert!(paint.redo_step().is_some());
+        paint.redo();
+        paint.render(gpu, &mut doc, None);
+        assert_eq!(paint.read_layer(gpu, id).unwrap(), final_bytes);
+
+        // Repeated opposite and genuinely empty reads: a refused one
+        // stays None, a proven empty one is Some(empty), and the exact
+        // retained readback buffer can still be mapped after mismatch.
+        for source in [&earlier, &empty, &earlier] {
+            gpu.refuse_work(true);
+            let denied = view.footprint(gpu, source, full);
+            gpu.refuse_work(false);
+            assert_eq!(denied, None);
+            let expected = if source == &empty { Vec::new() } else { want_earlier.clone() };
+            assert_eq!(view.footprint(gpu, source, full), Some(expected));
+            assert_eq!(read_owner(&view), (owner.clone(), bytes));
+        }
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE REFUSED FOOTPRINT, EXACT BUFFER RECOVERY AND WHOLE UNDO EXECUTED: compute={}",
+            gpu.computes()
+        );
+    }
+
+    #[test]
+    fn native_refused_projected_footprint_compute_retains_full_undo() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE REFUSED COMPUTE FOOTPRINT: no GPU");
+        };
+        if !gpu.computes() {
+            return eprintln!("SKIPPED NATIVE REFUSED COMPUTE FOOTPRINT: no compute support");
+        }
+        native_refused_footprint_retains_full_undo(&gpu);
+    }
+
+    #[test]
+    fn native_refused_projected_footprint_fragment_retains_full_undo() {
+        let Ok(gpu) = Gpu::headless_old() else {
+            return eprintln!("SKIPPED NATIVE REFUSED FRAGMENT FOOTPRINT: no old GPU");
+        };
+        assert!(!gpu.computes());
+        native_refused_footprint_retains_full_undo(&gpu);
     }
 
     #[test]
