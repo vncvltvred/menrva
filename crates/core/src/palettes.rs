@@ -21,6 +21,15 @@ pub struct PaletteInfo {
     pub colors: Vec<Option<u32>>,
 }
 
+/// One coherent native list/default publication. The row epoch belongs only to this live store
+/// owner: it is retained for a default-only choice, and changes whenever row continuity is lost.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct MobilePaletteSnapshot {
+    pub rows: Vec<PaletteInfo>,
+    pub active: u32,
+    pub rows_epoch: u64,
+}
+
 type PaletteMessages = std::collections::HashMap<&'static str, &'static str>;
 
 fn study_sample(c: &crate::munsell::MunsellChip) -> MunsellStudySample {
@@ -183,7 +192,7 @@ fn with_other_runs(
     held: &(Vec<Palette>, usize),
     ours: &(Vec<Palette>, usize),
     preference: DefaultPreference,
-) -> io::Result<(Vec<Palette>, usize)> {
+) -> io::Result<((Vec<Palette>, usize), bool)> {
     let theirs = match storage::read_soon(|| read_file(file)) {
         Ok(theirs) => theirs,
         Err(Unread::NotNow) => return Err(io::ErrorKind::PermissionDenied.into()),
@@ -191,14 +200,23 @@ fn with_other_runs(
             if why == Unread::Damaged {
                 keep_damaged_aside(file)?;
             }
-            return Ok(ours.clone());
+            return Ok((ours.clone(), true));
         }
     };
-    let merged = merge_palette_lists(held, ours, &theirs, preference);
+    let (merged, retained_rows) = if theirs == *held {
+        (ours.clone(), true)
+    } else {
+        let merged = merge_palette_lists(held, ours, &theirs, preference);
+        // A default changed by another owner need not retire rows. An independent raw row change,
+        // or a different merge result, cannot prove occurrence continuity, even with equal
+        // displayed names/swatches (native notes and study provenance are not shown on mobile).
+        let retained = theirs.0 == held.0 && merged.0 == ours.0;
+        (merged, retained)
+    };
     if merged.0.is_empty() {
         return Err(io::Error::other("concurrent palette deletions leave no palette")); // i18n: literal — private I/O diagnosis.
     }
-    Ok(merged)
+    Ok((merged, retained_rows))
 }
 
 /// Source tags travel with each occurrence through the existing multiset merge. Equality still
@@ -459,6 +477,10 @@ pub struct Palettes {
     file: Option<PathBuf>,
     preparation_owner: Arc<()>,
     kept: Mutex<(Vec<Palette>, usize)>,
+    /// Incremented while holding kept: local row mutation and external row adoption are separate
+    /// changes. Thus a default-only choice preserves exact rows, and one known insertion can
+    /// preserve its preceding rows only when no independent row change was also adopted.
+    rows_epoch: AtomicU64,
     /// What was kept as the file was last read or written: another run of the app (two windows on a
     /// computer) may have changed it since ([`merged_lists`]).
     held: Mutex<(Vec<Palette>, usize)>,
@@ -500,6 +522,7 @@ impl Palettes {
             preparation_owner: Arc::new(()),
             held: Mutex::new(kept.clone()),
             kept: Mutex::new(kept),
+            rows_epoch: AtomicU64::new(0),
             failure: Mutex::default(),
             unread,
             replaced: damaged.into(),
@@ -524,6 +547,15 @@ impl Palettes {
         self.read_again();
         let kept = self.kept();
         crate::i18n::with_messages(|messages| kept.0.iter().map(|p| palette_info(p, messages)).collect())
+    }
+
+    /// The mobile row objects and their default come from the same native lock and row epoch.
+    /// Existing list/default methods remain available to the other hosts.
+    pub fn mobile_palette_snapshot(&self) -> MobilePaletteSnapshot {
+        self.read_again();
+        let kept = self.kept();
+        let rows = crate::i18n::with_messages(|messages| kept.0.iter().map(|p| palette_info(p, messages)).collect());
+        MobilePaletteSnapshot { rows, active: kept.1 as u32, rows_epoch: self.rows_epoch.load(Relaxed) }
     }
 
     /// The palette shown under the colour pickers.
@@ -1116,6 +1148,7 @@ impl Palettes {
             file: None,
             preparation_owner: Arc::new(()),
             kept: Mutex::new((palette::starters(), 0)),
+            rows_epoch: AtomicU64::new(0),
             held: Mutex::default(),
             failure: Mutex::default(),
             unread: AtomicBool::new(false),
@@ -1161,6 +1194,9 @@ impl Palettes {
                     *kept = read.clone();
                     *state = PaletteWriteState::default();
                 }
+                // Recovery has replaced or merged the provisional rows. Matching displayed
+                // colours/names do not identify which native row was recovered.
+                self.rows_epoch.fetch_add(1, Relaxed);
                 *held = read;
             }
             Err(Unread::Gone) => {}
@@ -1223,6 +1259,11 @@ impl Palettes {
         if !changed && !(retry && pending) {
             return PaletteSaveStatus::Unchanged;
         }
+        // Only Choose is exclusively a default-index mutation. Any other admitted row edit
+        // retires the prior list, even an equal-looking reorder of duplicate occurrences.
+        if changed && !matches!(selection, DefaultChange::Choose(_)) {
+            self.rows_epoch.fetch_add(1, Relaxed);
+        }
         *default = (*default).min(list.len().saturating_sub(1));
         preference = match selection {
             DefaultChange::InsertFirst => DefaultPreference::Front,
@@ -1248,13 +1289,18 @@ impl Palettes {
             if self.unread.load(Relaxed) && storage::holds_something(file) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            let merged = with_other_runs(file, &held, &ours, preference)?;
+            let (merged, retained_rows) = with_other_runs(file, &held, &ours, preference)?;
             write(file, palette::write_store(&merged.0, merged.1))?;
-            Ok::<_, io::Error>(merged)
+            Ok::<_, io::Error>((merged, retained_rows))
         })();
         let mut state = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         match written {
-            Ok(merged) => {
+            Ok((merged, retained_rows)) => {
+                // An independent raw row change must retire old row handles separately from a
+                // local insertion. A failed write below never adopts that external merge.
+                if !retained_rows {
+                    self.rows_epoch.fetch_add(1, Relaxed);
+                }
                 // Both the live UI and the next three-way merge start from the exact snapshot
                 // whose bytes were just written, including any other owner's changes.
                 *held = merged.clone();
@@ -2137,6 +2183,103 @@ mod tests {
         assert_eq!(already.persistence, PaletteSaveStatus::Unchanged);
         assert!(!already.added && already.persistence_notice().is_none());
         assert!(no_tmp());
+        drop(disk);
+        fresh();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_mobile_palette_epoch_preserves_default_only_and_retires_equal_occurrence_edits() {
+        let owner = Palettes::in_memory();
+        let before = owner.mobile_palette_snapshot();
+        assert_eq!(before.rows, owner.list());
+        assert_eq!(before.active, owner.default_palette());
+        owner.choose_default(1);
+        let selected = owner.mobile_palette_snapshot();
+        assert_eq!(selected.rows, before.rows);
+        assert_eq!(selected.rows_epoch, before.rows_epoch);
+        assert_eq!(selected.active, 1);
+
+        assert!(owner.add_named_first("Same".into()));
+        assert!(owner.add_named_first("Same".into()));
+        let duplicates = owner.mobile_palette_snapshot();
+        assert_ne!(duplicates.rows_epoch, selected.rows_epoch);
+        assert_eq!(duplicates.rows[0], duplicates.rows[1]);
+        owner.choose_default(1);
+        let chosen = owner.mobile_palette_snapshot();
+        assert_eq!(chosen.rows_epoch, duplicates.rows_epoch);
+        assert_eq!(chosen.active, 1);
+        // The displayed list is byte-for-byte equal, but a real reorder changed its occurrences.
+        owner.move_palette(0, 1);
+        let moved = owner.mobile_palette_snapshot();
+        assert_eq!(moved.rows, chosen.rows);
+        assert_ne!(moved.rows_epoch, chosen.rows_epoch);
+        assert_eq!(moved.active, 0);
+        owner.delete(0);
+        let deleted = owner.mobile_palette_snapshot();
+        assert_eq!(deleted.rows.len(), moved.rows.len() - 1);
+        assert_ne!(deleted.rows_epoch, moved.rows_epoch);
+    }
+
+    #[test]
+    fn native_mobile_palette_default_retry_and_independent_hidden_row_merge_have_distinct_epochs() {
+        use crate::storage::simulated::{FullDisk, ONE_AT_A_TIME, fresh};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        fresh();
+        let dir = palette_test_path("mobile-palette-row-epoch");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("palettes.json");
+        let open = || Palettes::open(file.to_string_lossy().into_owned());
+        let local = open();
+        local.choose_default(0);
+        let initial = local.mobile_palette_snapshot();
+        let original = std::fs::read(&file).unwrap();
+
+        let disk = FullDisk::at(&dir, 64);
+        local.choose_default(1);
+        let pending = local.mobile_palette_snapshot();
+        assert_eq!(pending.rows_epoch, initial.rows_epoch);
+        assert_eq!(pending.rows, initial.rows);
+        assert_eq!(pending.active, 1);
+        assert!(disk.refused() > 0 && local.take_failure().is_some());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+
+        disk.make_room(1 << 20);
+        local.choose_default(1);
+        let retried = local.mobile_palette_snapshot();
+        assert_eq!(retried, pending);
+        assert_eq!(open().default_palette(), 1);
+
+        // The other owner changes only its default; our exact raw rows still continue.
+        let external = open();
+        external.choose_default(0);
+        local.choose_default(1);
+        let same = local.mobile_palette_snapshot();
+        assert_eq!(same, retried);
+
+        // The other owner now modifies metadata that the mobile row projection does not carry.
+        // The observed displayed list is unchanged, but preserving row identity would be unsafe.
+        let foreign = open();
+        let draft = foreign.note_draft(1).unwrap();
+        assert!(foreign.commit_note(&draft, "Independent artist note"));
+        assert_eq!(foreign.list(), same.rows);
+        local.choose_default(0);
+        let merged = local.mobile_palette_snapshot();
+        assert_eq!(merged.rows, same.rows);
+        assert_ne!(merged.rows_epoch, same.rows_epoch);
+        assert_eq!(merged.active, 0);
+        assert_eq!(local.note_draft(1).unwrap().note(), "Independent artist note");
+
+        // Even equal-looking recovery is an independent native adoption. Enter the real recovery
+        // path deterministically as though the owner's formerly unreadable file became readable.
+        local.unread.store(true, Relaxed);
+        let recovered = local.mobile_palette_snapshot();
+        assert_eq!(recovered.rows, merged.rows);
+        assert_eq!(recovered.active, merged.active);
+        assert_ne!(recovered.rows_epoch, merged.rows_epoch);
+        drop(foreign);
+        drop(external);
+        drop(local);
         drop(disk);
         fresh();
         let _ = std::fs::remove_dir_all(dir);

@@ -485,7 +485,8 @@ pub use open_marks::{
     set_open_marks_file,
 };
 pub use palettes::{
-    MunsellPaletteReceipt, PaletteInfo, PaletteNoteDraft, PaletteSaveStatus, Palettes, PreparedPalette, colour_name,
+    MobilePaletteSnapshot, MunsellPaletteReceipt, PaletteInfo, PaletteNoteDraft, PaletteSaveStatus, Palettes,
+    PreparedPalette, colour_name,
 };
 pub use pick::Pick;
 pub use pickers::{
