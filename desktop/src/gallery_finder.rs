@@ -189,6 +189,29 @@ enum Capture {
     Failed(FinderError),
 }
 
+/// The last actually laid-out row viewport, excluding scroll bars. Its
+/// virtualized row range also contains an overscan row, so that range's
+/// length is not the number of complete rows in a visible page.
+#[derive(Clone, Copy)]
+struct RowsViewport {
+    height: f32,
+    gap: f32,
+}
+
+impl RowsViewport {
+    fn page_rows(self) -> usize {
+        (((self.height + self.gap) / (ROW_HEIGHT + self.gap)).floor() as usize).max(1)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KeyboardMove {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+}
+
 pub(super) struct FinderSearch {
     open: bool,
     capture: Capture,
@@ -221,6 +244,7 @@ pub(super) struct FinderSearch {
     focus: bool,
     scroll: Option<f32>,
     visible_rows: std::ops::Range<usize>,
+    rows_viewport: Option<RowsViewport>,
     #[cfg(test)]
     drawn_rows: usize,
     #[cfg(test)]
@@ -267,6 +291,7 @@ impl Default for FinderSearch {
             focus: false,
             scroll: None,
             visible_rows: 0..0,
+            rows_viewport: None,
             #[cfg(test)]
             drawn_rows: 0,
             #[cfg(test)]
@@ -803,6 +828,7 @@ impl FinderSearch {
         self.clear_preview();
         self.scroll = Some(0.0);
         self.visible_rows = 0..0;
+        self.rows_viewport = None;
     }
 
     fn filter_dimensions(&self) -> Result<Option<(u32, u32)>, ()> {
@@ -1163,7 +1189,7 @@ impl FinderSearch {
     /// Consume query-owned navigation before TextEdit handles the same
     /// keys. This is only intent: no old result may be selected or verified
     /// until the current frame's committed editor/filter changes are known.
-    fn take_keyboard(&self, ui: &Ui) -> Option<(bool, bool, bool)> {
+    fn take_keyboard(&self, ui: &Ui) -> Option<(Option<KeyboardMove>, bool)> {
         if self.status != Status::Ready || self.rows.is_empty() {
             return None;
         }
@@ -1174,21 +1200,41 @@ impl FinderSearch {
             return None;
         }
         Some(ui.input_mut(|input| {
-            (
-                input.consume_key(Modifiers::NONE, Key::ArrowUp),
-                input.consume_key(Modifiers::NONE, Key::ArrowDown),
-                input.consume_key(Modifiers::NONE, Key::Enter),
-            )
+            let up = input.consume_key(Modifiers::NONE, Key::ArrowUp);
+            let down = input.consume_key(Modifiers::NONE, Key::ArrowDown);
+            let page_up = input.consume_key(Modifiers::NONE, Key::PageUp);
+            let page_down = input.consume_key(Modifiers::NONE, Key::PageDown);
+            let movement = if page_up {
+                Some(KeyboardMove::PageUp)
+            } else if page_down {
+                Some(KeyboardMove::PageDown)
+            } else if up {
+                Some(KeyboardMove::Up)
+            } else if down {
+                Some(KeyboardMove::Down)
+            } else {
+                None
+            };
+            (movement, input.consume_key(Modifiers::NONE, Key::Enter))
         }))
     }
 
-    fn apply_keyboard(&mut self, (up, down, enter): (bool, bool, bool)) {
-        if up || down {
+    fn apply_keyboard(&mut self, ctx: &Context, (movement, enter): (Option<KeyboardMove>, bool)) {
+        if let Some(movement) = movement {
             let last = self.rows.len() - 1;
-            let at = self
-                .selected
-                .map_or(if up { last } else { 0 }, |at| if up { at.saturating_sub(1) } else { (at + 1).min(last) });
+            let page = matches!(movement, KeyboardMove::PageUp | KeyboardMove::PageDown);
+            let up = matches!(movement, KeyboardMove::Up | KeyboardMove::PageUp);
+            let step = if page { self.rows_viewport.map_or(1, RowsViewport::page_rows) } else { 1 };
+            let at = self.selected.map_or(if up { last } else { 0 }, |at| {
+                if up { at.saturating_sub(step) } else { at.saturating_add(step).min(last) }
+            });
             self.choose(at, true);
+            if page && self.selected == Some(at) {
+                // Overscan can contain the target without actually revealing it.
+                // A page navigation explicitly presents its selected row.
+                self.scroll = Some(at as f32);
+                ctx.request_repaint();
+            }
         }
         if enter {
             self.verify();
@@ -1311,7 +1357,7 @@ impl FinderSearch {
                                 // when text, dimensions, print size or sort changed.
                                 self.query_changed();
                             } else if let Some(intent) = keyboard {
-                                self.apply_keyboard(intent);
+                                self.apply_keyboard(ui.ctx(), intent);
                             }
                         }
                         if !refresh_pressed && !close_pressed && !self.preview_in_flight {
@@ -1389,14 +1435,14 @@ impl FinderSearch {
                             ui.separator();
                             let mut scroll = egui::ScrollArea::vertical().id_salt("gallery finder rows") // i18n: literal
                                 .auto_shrink([false, false]);
+                            let gap = ui.spacing().item_spacing.y;
                             if let Some(offset) = self.scroll.take() {
-                                let pitch = ROW_HEIGHT + ui.spacing().item_spacing.y;
-                                scroll = scroll.vertical_scroll_offset(offset * pitch);
+                                scroll = scroll.vertical_scroll_offset(offset * (ROW_HEIGHT + gap));
                             }
                             #[cfg(test)]
                             { self.drawn_rows = 0; }
                             if let Some(index) = &self.index {
-                                scroll.show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, range| {
+                                let shown = scroll.show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, range| {
                                     self.visible_rows = range.clone();
                                     for at in range {
                                         let row = &index.rows()[self.rows[at]];
@@ -1441,6 +1487,7 @@ impl FinderSearch {
                                         { self.drawn_rows += 1; }
                                     }
                                 });
+                                self.rows_viewport = Some(RowsViewport { height: shown.inner_rect.height(), gap });
                             }
                         }
                     });
@@ -3010,6 +3057,128 @@ mod tests {
         assert_eq!(search.rows, rows);
         assert_eq!(index.query("EAST", None, FinderSort::GalleryOrder).unwrap(), [rows[east]]);
         assert_eq!(index.query("WEST", None, FinderSort::GalleryOrder).unwrap(), [rows[west]]);
+        assert_eq!(contents(&root.0), before);
+    }
+
+    #[test]
+    fn native_finder_page_keys_use_actual_viewport_not_overscan_and_keep_owned_verify() {
+        let root = Scratch::new("page-keys");
+        for n in 0..18 {
+            root.artwork(&format!("art-{n:03}"), &format!("Title {n:03}"), 32);
+        }
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        search.sort = FinderSort::Title;
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert_eq!(search.rows.len(), 18);
+        let ctx = Context::default();
+        let time = std::cell::Cell::new(0.0);
+        let frame = |search: &mut FinderSearch, height: f32, events| {
+            time.set(time.get() + 1. / 60.);
+            let mut output = ctx.clone().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., height))),
+                    events,
+                    time: Some(time.get()),
+                    ..Default::default()
+                },
+                |ui| search.show(ui.ctx(), root.root(), 0),
+            );
+            output.textures_delta.clear();
+        };
+        let key = |key| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Calibrate only the outer window height: retain the real Finder
+        // header, measured ScrollArea inner_rect, and actual native row pitch.
+        let mut height = 480.;
+        for _ in 0..4 {
+            frame(&mut search, height, vec![]);
+            height += 186. - search.rows_viewport.unwrap().height;
+        }
+        frame(&mut search, height, vec![]);
+        let viewport = search.rows_viewport.unwrap();
+        assert!((viewport.height - 186.).abs() < 0.01, "actual inner viewport {}", viewport.height);
+        assert_eq!(viewport.gap, 3.);
+        assert_eq!(viewport.page_rows(), 4);
+        assert_eq!(search.visible_rows, 0..5, "fifth laid-out row is overscan, not a fifth complete row");
+        assert_eq!(search.drawn_rows, 5);
+        assert!(search.selected.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+
+        // Initial selection follows the existing arrow admission. The next
+        // PageDown must scroll to row four even though overscan already drew it.
+        frame(&mut search, height, key(Key::PageDown));
+        assert_eq!(search.selected, Some(0));
+        frame(&mut search, height, key(Key::PageDown));
+        assert_eq!(search.selected, Some(4));
+        assert_eq!(search.visible_rows.start, 4, "actual explicit reveal, not just membership in the overscan range");
+        assert_eq!(search.drawn_rows, 5);
+        frame(&mut search, height, key(Key::PageDown));
+        assert_eq!(search.selected, Some(8));
+        assert_eq!(search.visible_rows.start, 8);
+        frame(&mut search, height, key(Key::PageUp));
+        assert_eq!(search.selected, Some(4));
+        assert_eq!(search.visible_rows.start, 4);
+        frame(&mut search, height, key(Key::PageUp));
+        assert_eq!(search.selected, Some(0));
+        frame(&mut search, height, key(Key::PageUp));
+        assert_eq!(search.selected, Some(0), "first-row clamp");
+        for at in [4, 8, 12, 16, 17, 17] {
+            frame(&mut search, height, key(Key::PageDown));
+            assert_eq!(search.selected, Some(at), "last-row clamp");
+        }
+        for at in [13, 9, 5, 1, 0] {
+            frame(&mut search, height, key(Key::PageUp));
+            assert_eq!(search.selected, Some(at));
+        }
+
+        let ticket = search.ticket;
+        let mut events = key(Key::PageDown);
+        events.extend(key(Key::Enter));
+        frame(&mut search, height, events);
+        assert_eq!(search.selected, Some(4));
+        assert_eq!(search.index.as_ref().unwrap().rows()[search.rows[4]].title, "Title 004");
+        assert_eq!(search.ticket, ticket + 1, "one actual Verify for the new selection");
+        wait(&mut search, |s| s.verification.is_some());
+        assert_eq!(search.verification, Some(Ok(())));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
+
+        // Numeric editors own their native keys without moving or verifying
+        // an artwork. Return to the query, then edit+page+Enter in one pass:
+        // exactly the new query is queued, never a previous-row Verify.
+        let ticket = search.ticket;
+        let revision = search.revision;
+        ctx.memory_mut(|m| m.request_focus(dimension_id(true)));
+        for page in [Key::PageDown, Key::PageUp] {
+            frame(&mut search, height, key(page));
+            assert_eq!(ctx.memory(|m| m.focused()), Some(dimension_id(true)));
+            assert_eq!(search.selected, Some(4));
+            assert_eq!(search.ticket, ticket);
+            assert_eq!(search.revision, revision);
+            assert!(search.width.is_empty() && search.height.is_empty());
+        }
+        ctx.memory_mut(|m| m.request_focus(query_id()));
+        let mut events = key(Key::PageDown);
+        events.extend(key(Key::Enter));
+        events.push(egui::Event::Text("Not present".into()));
+        frame(&mut search, height, events);
+        assert_eq!(search.committed_query(), "Not present");
+        assert_eq!(search.revision, revision + 1);
+        assert_eq!(search.ticket, ticket + 1);
+        assert!(search.selected.is_none() && search.verification.is_none());
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert!(search.rows.is_empty());
         assert_eq!(contents(&root.0), before);
     }
 
