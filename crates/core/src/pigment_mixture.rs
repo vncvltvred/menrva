@@ -17,6 +17,7 @@ use std::fmt;
 
 pub mod backing_layers;
 pub mod coherent_film;
+pub mod concentration_basis;
 pub mod conditioning;
 pub mod fluorescence;
 pub mod fluorescence_lifetime;

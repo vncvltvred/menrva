@@ -17,7 +17,11 @@ calculation and copied receipt distinguish the admitted CSV's original byte
 length and SHA-256 from its parsed coefficients; same names and numerically
 equivalent CSVs need not be identical byte sources. Virtual constituents
 instead retain their original V1 profile number, not a fabricated CSV hash.
-Zero-volume slots do not get listed as constituents. Failed source replacement
+Zero-volume slots do not get listed as constituents. The independent
+[Mass versus volume basis study](pigment-concentration-basis-study.md)
+compares the direct mass-number proxy and an exact ratio of density-converted
+volumes, using the same model, declared bulk densities and shared film/backing;
+no measured model accuracy is inferred. Failed source replacement
 preserves the existing admitted slot and result; valid replacement requires
 recalculation. The worksheet's source hash is not instrument calibration,
 measurement uncertainty or physical pigment authentication. Exact original

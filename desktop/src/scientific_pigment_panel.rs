@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 mod backing_layers;
 mod coherent_film;
+mod concentration_basis;
 mod conditioning;
 mod fluorescence;
 mod fluorescence_lifetime;
@@ -227,6 +228,7 @@ pub(crate) struct PigmentPanel {
     conditioning: conditioning::ConditioningPanel,
     fluorescence: fluorescence::FluorescencePanel,
     lifetime: fluorescence_lifetime::LifetimePanel,
+    basis: concentration_basis::BasisPanel,
     #[cfg(test)]
     conditioning_rect: Option<Rect>,
     #[cfg(test)]
@@ -276,6 +278,7 @@ impl Default for PigmentPanel {
             conditioning: Default::default(),
             fluorescence: Default::default(),
             lifetime: Default::default(),
+            basis: Default::default(),
             #[cfg(test)]
             conditioning_rect: None,
             light_bytes: None,
@@ -912,6 +915,8 @@ impl PigmentPanel {
             self.observer.as_ref(),
         );
         self.lifetime.show(ui);
+        let basis_admitted = self.protocol_current();
+        self.basis.show(ui, basis_admitted, &self.pigments);
         let Some(report) = &self.report else {
             return None;
         };
@@ -1057,6 +1062,35 @@ mod tests {
         let result = frame(ctx, p, allow, events(false));
         let _ = frame(ctx, p, allow, vec![]);
         result
+    }
+
+    #[test]
+    fn native_mass_volume_basis_opt_in_preserves_main_mixture() {
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut p = PigmentPanel::default();
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        let at = p.calculate_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let slots = p.pigments.clone();
+        let weights = p.weights;
+        let original = p.report.as_ref().unwrap().mixture.clone();
+        let film = p.report.as_ref().unwrap().film.clone();
+        let at = p.basis.fixture_enable_rect().unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        for _ in 0..4 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        let basis = p.basis.fixture_study();
+        assert_eq!(basis.mass_as_volume_proxy.parts.values(), [1, 1]);
+        assert_eq!(basis.density_converted.parts.values(), [2, 1]);
+        assert_eq!(p.pigments, slots);
+        assert_eq!(p.weights, weights);
+        assert_eq!(p.report.as_ref().unwrap().mixture, original);
+        assert_eq!(p.report.as_ref().unwrap().film, film);
+        assert!(p.prepared_palette().is_none());
     }
 
     #[test]
