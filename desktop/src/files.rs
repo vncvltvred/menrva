@@ -2765,25 +2765,86 @@ pub(crate) fn prepare_animation_file(
     Ok(file)
 }
 
-fn drag_file_in(a: &menrva_core::GalleryArtwork, format: Format, parent: &Path) -> Result<DraggedFile, String> {
-    let name = export_file_name(a.name.clone(), false);
-    prepare_drag_file(parent, &format!("{name}.{}", format.extension()), |path| {
-        let path = path.to_str().ok_or_else(|| "drag destination name is not UTF-8".to_owned())?; // i18n: literal — internal custody diagnostic
-        write_artwork(a, format, path, 100)
-    })
-}
-
-/// An artwork lifted out of the Gallery. Two artworks may share names; two native drag
-/// operations must never share the same path, while keeping the correct filename at the leaf.
+/// One fully written, exact owned file and its optional preview acquired
+/// while the original saved artwork was checked and leased. Its consumer
+/// never reopens the source by pathname; the output is an immutable snapshot.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
-pub(crate) fn drag_file(a: &menrva_core::GalleryArtwork, format: Format) -> Result<DraggedFile, String> {
-    drag_file_in(a, format, &std::env::temp_dir())
+pub(crate) struct CompletedGalleryDrag {
+    pub(crate) file: DraggedFile,
+    pub(crate) picture: Vec<u8>,
 }
 
-/// A dragged artwork's picture: its thumbnail fitted in `side` pixels, on white, as a PNG.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn drag_picture(dir: &str, side: u32) -> Option<Vec<u8>> {
-    let thumbnail = image::open(Path::new(dir).join("thumbnail.png")).ok()?.thumbnail(side, side).to_rgba8();
+#[cfg(test)]
+std::thread_local! {
+    static NATIVE_DRAG_ENCODED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+fn drag_file_in(
+    source: &crate::gallery::ReviewedDragOut,
+    format: Format,
+    parent: &Path,
+    locks: &Path,
+) -> Result<CompletedGalleryDrag, String> {
+    let a = source.artwork();
+    let changed = || crate::gallery::changed_gallery_drag().to_owned();
+    let _lease =
+        crate::held_artwork::hold_for_delete(std::iter::once(a.dir.as_str()), locks).map_err(|why| match why {
+            crate::held_artwork::DeleteLockFailure::Busy => {
+                tr("It is open in another Menrva window. Close it there first.").to_owned()
+            }
+            crate::held_artwork::DeleteLockFailure::Unavailable => changed(),
+        })?;
+    if !source.still_current() {
+        return Err(changed());
+    }
+    // A modal during the native drag would lose its pointer gesture. Use
+    // Share for explicit compatible material-copy approval; check under
+    // the actual original source lease, not a newly retrieved pathname.
+    if gallery_package_needs_material_notice(std::slice::from_ref(a), format) {
+        return Err(tr("This artwork has native material store data. Use Share to confirm exporting a compatible pixel-layer copy; the Gallery files are unchanged.").to_owned());
+    }
+    let name = export_file_name(a.name.clone(), false);
+    let file = prepare_drag_file(parent, &format!("{name}.{}", format.extension()), |path| {
+        if !source.still_current() {
+            return Err(changed());
+        }
+        let path = path.to_str().ok_or_else(|| "drag destination name is not UTF-8".to_owned())?; // i18n: literal — internal custody diagnostic
+        write_artwork(a, format, path, 100)?;
+        #[cfg(test)]
+        if let Some(after_encode) = NATIVE_DRAG_ENCODED.with(std::cell::Cell::take) {
+            after_encode();
+        }
+        if !source.still_current() {
+            return Err(changed());
+        }
+        Ok(())
+    })?;
+    let picture = drag_picture(a, 256).unwrap_or_default();
+    if !source.still_current() {
+        // The unhanded completed file still owns only its exact private
+        // output and will remove that on drop, never the Gallery source.
+        return Err(changed());
+    }
+    Ok(CompletedGalleryDrag { file, picture })
+}
+
+/// Two artworks may share names; two native drag operations must never
+/// share the same path, while keeping the correct filename at the leaf.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) fn drag_file(
+    source: &crate::gallery::ReviewedDragOut,
+    format: Format,
+) -> Result<CompletedGalleryDrag, String> {
+    drag_file_in(source, format, &std::env::temp_dir(), &crate::held_artwork::locks())
+}
+
+/// A dragged artwork's reviewed thumbnail fitted in `side` pixels, on white, as a PNG.
+fn drag_picture(artwork: &menrva_core::GalleryArtwork, side: u32) -> Option<Vec<u8>> {
+    let decoded = crate::gallery::drag_thumbnail(artwork)?;
+    let [w, h] = decoded.size;
+    let rgba: Vec<u8> = decoded.pixels.into_iter().flat_map(|p| p.to_srgba_unmultiplied()).collect();
+    let pixels = image::RgbaImage::from_raw(u32::try_from(w).ok()?, u32::try_from(h).ok()?, rgba)?;
+    let thumbnail = image::DynamicImage::ImageRgba8(pixels).thumbnail(side, side).to_rgba8();
     let mut on_white =
         image::RgbaImage::from_pixel(thumbnail.width(), thumbnail.height(), image::Rgba([255, 255, 255, 255]));
     image::imageops::overlay(&mut on_white, &thumbnail, 0, 0);
@@ -3747,11 +3808,15 @@ the run before's line
             assert_eq!(artwork.name, "Same"); // i18n: literal — fixture title
             artworks.push(artwork);
         }
-        let first = drag_file_in(&artworks[0], Format::Png, &temp).unwrap().hand_off().unwrap();
+        let gallery = crate::gallery::Gallery::with_store(store.clone());
+        let locks = root.join("fixture-locks");
+        let red = gallery.reviewed_drag_fixture(&artworks[0].dir).unwrap();
+        let blue = gallery.reviewed_drag_fixture(&artworks[1].dir).unwrap();
+        let first = drag_file_in(&red, Format::Png, &temp, &locks).unwrap().file.hand_off().unwrap();
         let first_bytes = std::fs::read(&first).unwrap();
-        let cancelled = drag_file_in(&artworks[1], Format::Png, &temp).unwrap();
-        let pending = cancelled.file.path.clone();
-        let pending_directory = cancelled.directory.owner.path.clone();
+        let cancelled = drag_file_in(&blue, Format::Png, &temp, &locks).unwrap();
+        let pending = cancelled.file.file.path.clone();
+        let pending_directory = cancelled.file.directory.owner.path.clone();
         assert_ne!(first, pending);
         assert_eq!(first.file_name(), pending.file_name());
         assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
@@ -3759,7 +3824,7 @@ the run before's line
         assert!(!pending.exists());
         assert!(!pending_directory.exists());
         assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
-        let second = drag_file_in(&artworks[1], Format::Png, &temp).unwrap().hand_off().unwrap();
+        let second = drag_file_in(&blue, Format::Png, &temp, &locks).unwrap().file.hand_off().unwrap();
         assert_ne!(first, second);
         assert_eq!(first.file_name(), second.file_name());
         assert_eq!(first.file_name().unwrap().to_str(), Some("Same.png"));
@@ -3771,7 +3836,111 @@ the run before's line
         assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
         assert_eq!(std::fs::read(&old).unwrap(), b"older handed-off bytes");
         assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 3);
+        drop((red, blue, gallery, store));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_drag_review_refuses_replaced_source_and_keeps_completed_file_preview_snapshot() {
+        use std::fs;
+        let root = folder("native-drag-reviewed-source");
+        let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let alternate = menrva_core::ArtworkStore::open(root.join("alternate").to_string_lossy().into_owned());
+        let temp = root.join("temporary");
+        let locks = root.join("fixture-locks");
+        fs::create_dir(&temp).unwrap();
+        let seed = |store: &menrva_core::ArtworkStore, color: [u8; 4]| {
+            let canvas = CanvasSession::from_image(
+                menrva_core::ThumbnailImage { width: 16, height: 12, rgba: color.repeat(192) },
+                "Same".to_owned(),
+            );
+            assert!(canvas.prepare_offscreen(), "actual native drag source required");
+            let dir = store.new_folder(None);
+            canvas.save(dir.clone()).unwrap();
+            dir
+        };
+        let red = seed(&store, [255, 0, 0, 255]);
+        let blue = seed(&alternate, [0, 0, 255, 255]);
+        let path = Path::new(&red);
+        let document = path.join("artwork.json");
+        let blue_doc = Path::new(&blue).join("artwork.json");
+        let red_bytes = fs::read(&document).unwrap();
+        let blue_bytes = fs::read(&blue_doc).unwrap();
+        let modified = fs::metadata(&document).unwrap().modified().unwrap();
+        fs::File::options().write(true).open(&blue_doc).unwrap().set_modified(modified).unwrap();
+        let displayed = store.published_artwork_at(&red).unwrap();
+        let mut gallery = crate::gallery::Gallery::with_store(store.clone());
+        let stale = gallery.reviewed_drag_fixture(&red).unwrap();
+        let retained_red = root.join("retained-red");
+        fs::rename(path, &retained_red).unwrap();
+        fs::rename(&blue, path).unwrap();
+        assert_eq!(store.published_artwork_at(&red), Some(displayed));
+        assert!(drag_file_in(&stale, Format::Png, &temp, &locks).is_err());
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        assert_eq!(fs::read(retained_red.join("artwork.json")).unwrap(), red_bytes);
+        assert_eq!(fs::read(&document).unwrap(), blue_bytes);
+        drop(stale);
+
+        // An unavailable lock directory never permits a fail-open worker.
+        gallery.refresh();
+        let source = gallery.reviewed_drag_fixture(&red).unwrap();
+        let obstructed = root.join("foreign-lock-path");
+        fs::write(&obstructed, b"foreign lock path").unwrap();
+        assert!(drag_file_in(&source, Format::Png, &temp, &obstructed).is_err());
+        assert_eq!(fs::read(&obstructed).unwrap(), b"foreign lock path");
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&red, &locks));
+        assert!(drag_file_in(&source, Format::Png, &temp, &locks).is_err());
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        other.keep_only(&[]);
+
+        // The actual native renderer finishes encoding before this fixture
+        // changes the saved marker. The old output still must not publish
+        // to a native recipient or leave an unowned path behind.
+        let marker = document.clone();
+        let retained_marker = root.join("retained-blue-marker.json");
+        let old_marker = retained_marker.clone();
+        let exact = blue_bytes.clone();
+        let stamp = fs::metadata(&document).unwrap().modified().unwrap();
+        NATIVE_DRAG_ENCODED.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                fs::rename(&marker, &old_marker).unwrap();
+                fs::write(&marker, &exact).unwrap();
+                fs::File::options().write(true).open(&marker).unwrap().set_modified(stamp).unwrap();
+            })))
+        });
+        assert!(drag_file_in(&source, Format::Png, &temp, &locks).is_err());
+        assert!(NATIVE_DRAG_ENCODED.with(|hook| hook.take().is_none()), "actual native writer ran");
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 0);
+        assert_eq!(fs::read(&document).unwrap(), blue_bytes);
+        assert_eq!(fs::read(&retained_marker).unwrap(), blue_bytes);
+        drop(source);
+
+        gallery.refresh();
+        let fresh = gallery.reviewed_drag_fixture(&red).unwrap();
+        let completed = drag_file_in(&fresh, Format::Png, &temp, &locks).expect("actual original drag snapshot");
+        let picture = completed.picture.clone();
+        let preview = image::load_from_memory(&picture).unwrap().to_rgba8();
+        assert!(preview.pixels().all(|p| p.0 == [0, 0, 255, 255]));
+        let file_bytes = fs::read(&completed.file.file.path).unwrap();
+
+        // The completed output no longer needs to reread the saved artwork
+        // or thumbnail by path at hand-off. Subsequent source changes must
+        // not swap either the original blue file or its matching preview.
+        let retained_blue = root.join("retained-blue");
+        fs::rename(path, &retained_blue).unwrap();
+        fs::rename(&retained_red, path).unwrap();
+        assert!(!fresh.still_current());
+        assert_eq!(fs::read(&document).unwrap(), red_bytes);
+        assert_eq!(fs::read(retained_blue.join("artwork.json")).unwrap(), blue_bytes);
+        assert_eq!(completed.picture, picture);
+        let handed = completed.file.hand_off().unwrap();
+        assert_eq!(fs::read(&handed).unwrap(), file_bytes);
+        let encoded = image::open(&handed).unwrap().to_rgba8();
+        assert!(encoded.pixels().all(|p| p.0 == [0, 0, 255, 255]));
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
+        drop((fresh, other, gallery, alternate, store));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

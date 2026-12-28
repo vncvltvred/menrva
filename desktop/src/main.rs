@@ -744,7 +744,7 @@ struct App {
     last_frame: Instant,
     again: Option<Instant>,
     /// An artwork dragged out of the window being written as a file, to go on being dragged as that.
-    dragging_out: Option<(String, std::thread::JoinHandle<Result<files::DraggedFile, String>>)>,
+    dragging_out: Option<std::thread::JoinHandle<Result<files::CompletedGalleryDrag, String>>>,
     /// Input came that wants a frame sooner than the screen shows another after the last (see
     /// [`frame_gap`]): drawn once it does. And that gap, as the last frame found it.
     input_frame: bool,
@@ -1823,7 +1823,7 @@ impl App {
             Some(gallery::Asked::SharePdf(list, quality, group)) => {
                 files::share_pdf(list, quality, &group, &mut self.ui.export_card);
             }
-            Some(gallery::Asked::DragOut(artwork)) => self.drag_out(&artwork),
+            Some(gallery::Asked::DragOut(source)) => self.drag_out(source),
             // opened (read as Open reads it), then shared
             Some(gallery::Asked::NativeBackup(source)) => {
                 if !busy && self.session.is_none() {
@@ -2208,23 +2208,12 @@ impl App {
     /// An artwork dragged out of the window: written as Drag and Drop export's file format says, on
     /// a thread of its own (a big one takes seconds), then dragged on as that file ([`Self::drag_written`]).
     #[cfg(any(windows, target_os = "macos"))]
-    fn drag_out(&mut self, artwork: &menrva_core::GalleryArtwork) {
+    fn drag_out(&mut self, source: gallery::ReviewedDragOut) {
         if self.dragging_out.is_some() {
             return;
         }
         let format = self.ui.drag_format();
-        // A modal during a held native drag would lose its pointer gesture.
-        // Do not silently make a lossy package: direct material users to
-        // the same explicit Share approval. Ordinary legacy drag remains.
-        if files::gallery_package_needs_material_notice(std::slice::from_ref(artwork), format) {
-            files::say(tr(
-                "This artwork has native material store data. Use Share to confirm exporting a compatible pixel-layer copy; the Gallery files are unchanged.",
-            ));
-            return;
-        }
-        let artwork = artwork.clone();
-        let dir = artwork.dir.clone();
-        self.dragging_out = Some((dir, std::thread::spawn(move || files::drag_file(&artwork, format))));
+        self.dragging_out = Some(std::thread::spawn(move || files::drag_file(&source, format)));
         self.drag_written();
     }
 
@@ -2232,7 +2221,7 @@ impl App {
     /// let go. Let go of before that, it goes nowhere.
     #[cfg(any(windows, target_os = "macos"))]
     fn drag_written(&mut self) {
-        let Some((dir, writing)) = self.dragging_out.take_if(|(_, w)| w.is_finished()) else {
+        let Some(writing) = self.dragging_out.take_if(|w| w.is_finished()) else {
             if self.dragging_out.is_some() {
                 self.again = Some(Instant::now() + Duration::from_millis(30));
             }
@@ -2240,8 +2229,8 @@ impl App {
         };
         let written = writing.join().unwrap_or_else(|_| Err(tr("Can't drag it out").to_owned()));
         let Some(screen) = self.screen.as_mut() else { return };
-        let file = match written {
-            Ok(file) => file,
+        let files::CompletedGalleryDrag { file, picture } = match written {
+            Ok(completed) => completed,
             Err(e) => {
                 files::tell(tr("Can't drag it out"), &e);
                 return;
@@ -2252,7 +2241,7 @@ impl App {
             // Dropping the unhanded result cleans only its exact owned output.
             return;
         }
-        let image = drag::Image::Raw(files::drag_picture(&dir, 256).unwrap_or_default());
+        let image = drag::Image::Raw(picture);
         let path = match file.hand_off() {
             Ok(path) => path,
             Err(e) => {
@@ -2279,7 +2268,7 @@ impl App {
     }
 
     #[cfg(not(any(windows, target_os = "macos")))]
-    fn drag_out(&mut self, _artwork: &menrva_core::GalleryArtwork) {}
+    fn drag_out(&mut self, _source: gallery::ReviewedDragOut) {}
 
     #[cfg(not(any(windows, target_os = "macos")))]
     fn drag_written(&mut self) {}

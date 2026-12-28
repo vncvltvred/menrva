@@ -205,8 +205,8 @@ pub enum Asked {
     ShareAnimated(ReviewedArtwork, Animated),
     /// A separate exact saved-project archive, from one closed artwork.
     NativeBackup(ReviewedArtwork),
-    /// The artwork lifted and dragged out of the window: handed to the system as a file.
-    DragOut(GalleryArtwork),
+    /// The reviewed artwork originally lifted and dragged out of the window.
+    DragOut(ReviewedDragOut),
 }
 
 /// Share's formats (`size`, arrow left out) beside a swiped artwork's Share `pill`, pointing at it:
@@ -367,6 +367,16 @@ pub struct ReviewedArtwork {
 }
 
 impl ReviewedArtwork {
+    /// Capture the model/source stamp for the actual held saved row, not a
+    /// new revision that happens to occupy the held path at window exit.
+    fn from_lift(artwork: &GalleryArtwork, title: &crate::trash::ReviewedCardTitle) -> Option<Self> {
+        if title.path() != artwork.dir || !title.still_current() {
+            return None;
+        }
+        let source = ShareSourceReceipt::observe(artwork)?;
+        title.still_current().then_some(Self { artwork: artwork.clone(), source })
+    }
+
     pub(crate) fn artwork(&self) -> &GalleryArtwork {
         &self.artwork
     }
@@ -374,6 +384,27 @@ impl ReviewedArtwork {
     pub(crate) fn still_current(&self) -> bool {
         self.source.still_current(&self.artwork)
     }
+}
+
+/// A native drag moves the original title/directory pins and the source
+/// stamp captured when the artwork lifted into the actual export worker.
+pub struct ReviewedDragOut {
+    artwork: ReviewedArtwork,
+    title: crate::trash::ReviewedCardTitle,
+}
+
+impl ReviewedDragOut {
+    pub(crate) fn artwork(&self) -> &GalleryArtwork {
+        self.artwork.artwork()
+    }
+
+    pub(crate) fn still_current(&self) -> bool {
+        self.title.still_current() && self.artwork.still_current()
+    }
+}
+
+pub(crate) fn changed_gallery_drag() -> &'static str {
+    tr("The artwork changed or couldn't be checked. Lift it again before dragging it out.")
 }
 
 fn share_sources_current(artworks: &[GalleryArtwork], sources: &[ShareSourceReceipt]) -> bool {
@@ -542,7 +573,7 @@ pub struct Gallery {
     pdf_alert: crate::alert::Alert,
     pdf_for: Option<Sharing>,
     /// An artwork lifted and dragged out past the window's edge.
-    dragged_out: Option<GalleryArtwork>,
+    dragged_out: Option<ReviewedDragOut>,
     /// The artwork being renamed, its name as typed, and whether its field has had the focus.
     renaming: Option<(GalleryArtwork, String, bool, String)>,
     /// The exact stack/title being renamed instead, shown as its top artwork.
@@ -593,6 +624,7 @@ pub struct Gallery {
     lifted_entry: Option<LiftedEntry>,
     lifted_owner: Option<menrva_core::GalleryDragSource>,
     lifted_onto_source: Option<crate::trash::ReviewedCardTitle>,
+    lifted_drag_export: Option<ReviewedArtwork>,
     lifted_onto: Option<LiftedOnto>,
     lifted_into_stack: Option<OntoCardReceipt>,
     lifted_gap: Option<LiftedGap>,
@@ -901,6 +933,7 @@ impl Gallery {
             lifted_entry: None,
             lifted_owner: None,
             lifted_onto_source: None,
+            lifted_drag_export: None,
             lifted_onto: None,
             lifted_into_stack: None,
             lifted_gap: None,
@@ -2557,6 +2590,18 @@ impl Gallery {
                             self.lifted = Some((entry_dir(entry).to_owned(), at));
                             self.lifted_entry = Some(LiftedEntry::from_entry(entry));
                             self.lifted_onto_source = self.review_drawn_card(entry);
+                            // Native edge dragging is supported by this
+                            // Gallery gesture on Windows. No extra share
+                            // observation for an ordinary Linux/macOS lift.
+                            self.lifted_drag_export = if cfg!(any(windows, test))
+                                && let GalleryEntry::Artwork { artwork } = entry
+                            {
+                                self.lifted_onto_source
+                                    .as_ref()
+                                    .and_then(|title| ReviewedArtwork::from_lift(artwork, title))
+                            } else {
+                                None
+                            };
                             self.lifted_owner = self.store.capture_gallery_drag(entry);
                             self.lifted_onto = None;
                             self.lifted_into_stack = None;
@@ -2870,8 +2915,40 @@ impl Gallery {
 
     fn clear_onto_drag(&mut self) {
         self.lifted_onto_source = None;
+        self.lifted_drag_export = None;
         self.lifted_onto = None;
         self.lifted_into_stack = None;
+    }
+
+    fn finish_native_drag_out(&mut self) {
+        let review = (|| {
+            if !self.lifted_owner.as_ref()?.still_current(&self.store) {
+                return None;
+            }
+            let review =
+                ReviewedDragOut { artwork: self.lifted_drag_export.take()?, title: self.lifted_onto_source.take()? };
+            review.still_current().then_some(review)
+        })();
+        self.lifted = None;
+        self.lifted_entry = None;
+        self.lifted_owner = None;
+        self.lifted_gap = None;
+        self.clear_onto_drag();
+        self.rest = DragRest::default();
+        self.dragged_out = review;
+        if self.dragged_out.is_none() {
+            self.refresh_stack_titles();
+            self.elsewhere_alert.tell(tr("Can't drag it out"), changed_gallery_drag(), None);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reviewed_drag_fixture(&self, dir: &str) -> Option<ReviewedDragOut> {
+        let entry = self.entries.iter().find(|entry| entry_dir(entry) == dir)?;
+        let GalleryEntry::Artwork { artwork } = entry else { return None };
+        let title = self.review_drawn_card(entry)?;
+        let artwork = ReviewedArtwork::from_lift(artwork, &title)?;
+        Some(ReviewedDragOut { artwork, title })
     }
 
     fn finish_onto_drop(
@@ -2989,17 +3066,12 @@ impl Gallery {
         let (pointer, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
         // an artwork taken past the window's edge leaves it, as a file for wherever it is let go
         // (the pointer outside, or gone as the window lost it)
-        if let LiftedEntry::Artwork(artwork) = &entry
+        if matches!(&self.lifted_entry, Some(LiftedEntry::Artwork(_)))
             && down
             && cfg!(windows)
             && pointer.is_none_or(|p| !ui.ctx().content_rect().contains(p))
         {
-            self.dragged_out = Some(artwork.clone());
-            self.lifted = None;
-            self.lifted_entry = None;
-            self.lifted_owner = None;
-            self.lifted_gap = None;
-            self.clear_onto_drag();
+            self.finish_native_drag_out();
             return;
         }
         let stacking = self.stack.is_none() && matches!(&entry, LiftedEntry::Artwork(_));
@@ -3153,6 +3225,7 @@ impl Gallery {
         self.lifted_entry = None;
         let owner = self.lifted_owner.take();
         let source_review = self.lifted_onto_source.take();
+        self.lifted_drag_export = None;
         let onto_aim = self.lifted_onto.take();
         let entered = self.lifted_into_stack.take();
         let aimed = self.lifted_gap.take();
@@ -5666,6 +5739,16 @@ fn read_thumbnail_request(
     decode: &impl Fn(std::fs::File) -> Result<Option<egui::ColorImage>, ()>,
 ) -> ThumbnailRead {
     read_thumbnail_observed(&request.dir, request.modified, request.hint.as_ref(), decode)
+}
+
+/// A native drag's optional image comes from the same bounded,
+/// receipt-checked Gallery thumbnail reader, inside its source worker.
+/// Never look up a reusable artwork pathname after the completed export.
+pub(crate) fn drag_thumbnail(artwork: &GalleryArtwork) -> Option<egui::ColorImage> {
+    let (image, _) = read_thumbnail_observed(&artwork.dir, artwork.modified_ms, None, &decode_gallery_thumbnail)
+        .current(&artwork.dir, artwork.modified_ms)
+        .ok()?;
+    image
 }
 
 #[cfg(test)]
@@ -8375,6 +8458,69 @@ mod tests {
         drop(store);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_drag_out_admission_transfers_only_the_original_held_saved_source() {
+        use std::{fs, path::Path};
+        let (mut shown, stack, root) = with_a_stack("reviewed-drag-out");
+        let store = Arc::clone(&shown.gallery.store);
+        shown.gallery.stack = Some((stack, "Pair".into()));
+        shown.gallery.refresh();
+        shown.frame(Vec::new());
+        let dir = entry_dir(&shown.gallery.entries[0]).to_owned();
+        let marker = Path::new(&dir).join("artwork.json");
+        let bytes = fs::read(&marker).unwrap();
+        let modified = fs::metadata(&marker).unwrap().modified().unwrap();
+        let hold = |shown: &mut Shown| {
+            shown.frame(Vec::new());
+            let cell = *shown.gallery.drawn_cells.iter().find(|(entry, _)| entry_dir(entry) == dir).unwrap().1;
+            let at = Gallery::thumb_box(cell).center();
+            shown.frame(vec![Event::PointerMoved(at), Shown::button(at, true)]);
+            for _ in 0..((HOLD_S + 0.1) * 60.0).ceil() as usize {
+                shown.frame(vec![Event::PointerMoved(at)]);
+            }
+            assert_eq!(shown.gallery.lifted.as_ref().map(|(d, _)| d.as_str()), Some(dir.as_str()));
+            assert!(shown.gallery.lifted_drag_export.as_ref().unwrap().still_current());
+            at
+        };
+        let displayed = store.published_artwork_at(&dir).unwrap();
+        let point = hold(&mut shown);
+        // The held row may still be painted from a newly refreshed view,
+        // but the native edge-export request belongs to the original lift.
+        fs::rename(&marker, root.join("retained-before-edge.json")).unwrap();
+        fs::write(&marker, &bytes).unwrap();
+        fs::File::options().write(true).open(&marker).unwrap().set_modified(modified).unwrap();
+        shown.gallery.refresh();
+        assert_eq!(store.published_artwork_at(&dir), Some(displayed.clone()));
+        // Same actual terminal admission helper the Windows edge branch
+        // calls. No OS drag dispatch is attempted on the test platform.
+        shown.gallery.finish_native_drag_out();
+        assert!(shown.gallery.dragged_out.is_none() && shown.gallery.elsewhere_alert.is_open());
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.lifted_drag_export.is_none());
+        shown.frame(vec![Shown::button(point, false)]);
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+
+        let point = hold(&mut shown);
+        shown.gallery.finish_native_drag_out();
+        let request = shown.gallery.dragged_out.take().expect("fresh actual native drag owner");
+        assert!(request.still_current());
+        assert_eq!(request.artwork().dir, dir);
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.lifted_onto_source.is_none());
+        // The typed request has the actual held title pins, not merely
+        // the reusable dir, and survives the normal lift-state cleanup.
+        fs::rename(&marker, root.join("retained-after-edge.json")).unwrap();
+        fs::write(&marker, &bytes).unwrap();
+        fs::File::options().write(true).open(&marker).unwrap().set_modified(modified).unwrap();
+        assert_eq!(store.published_artwork_at(&dir), Some(displayed));
+        assert!(!request.still_current());
+        assert_eq!(fs::read(root.join("retained-before-edge.json")).unwrap(), bytes);
+        assert_eq!(fs::read(root.join("retained-after-edge.json")).unwrap(), bytes);
+        shown.frame(vec![Shown::button(point, false)]);
+        drop(request);
+        drop(shown);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
