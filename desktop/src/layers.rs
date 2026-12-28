@@ -119,6 +119,24 @@ struct VersionMapWork {
     row_values: usize,
 }
 
+/// Closed group rows borrow the immutable per-show LayerInfo snapshot.
+enum ClosedContents<'a> {
+    Borrowed(HashMap<u64, Vec<(&'a LayerInfo, u32)>>),
+    #[cfg(test)]
+    Former(HashMap<u64, Vec<(LayerInfo, u32)>>),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ClosedContentsWork {
+    prepared: usize,
+    prepared_clones: usize,
+    draw_vectors: usize,
+    draw_clones: usize,
+    cloned_name_bytes: usize,
+    painted: usize,
+}
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum ThumbKey {
     Layer(u64, u64),
@@ -307,9 +325,12 @@ pub struct Layers {
     /// Where the dragged row was drawn last (for the tests to see it under the pointer).
     #[cfg(test)]
     dragged_drawn: Option<Rect>,
-    /// Each closed group's layers, as the list would show them open, with how far in each sits
-    /// under it: drawn small in its window.
-    closed_contents: HashMap<u64, Vec<(LayerInfo, u32)>>,
+    #[cfg(test)]
+    former_closed_contents: bool,
+    #[cfg(test)]
+    closed_contents_work: ClosedContentsWork,
+    #[cfg(test)]
+    miniature_trace: Vec<(u64, u32, Rect, bool, bool, bool)>,
     last_rows: HashMap<u64, Rect>,
     list: Option<Rect>,
     list_can_scroll: bool,
@@ -627,7 +648,25 @@ impl Layers {
             false
         };
         let shown: Vec<&LayerInfo> = layers.iter().filter(|l| !hidden(l)).collect();
-        self.closed_contents = closed_contents(&layers);
+        // The source snapshot already lives through all ordinary, pinched
+        // and dragged row painting. Keep miniature references in this pass
+        // only, never cloned LayerInfo rows in the mutable panel owner.
+        #[cfg(not(test))]
+        let miniatures = ClosedContents::Borrowed(closed_contents(&layers, |l| l));
+        #[cfg(test)]
+        let miniatures = if self.former_closed_contents {
+            ClosedContents::Former(closed_contents(&layers, |l| {
+                self.closed_contents_work.prepared += 1;
+                self.closed_contents_work.prepared_clones += 1;
+                self.closed_contents_work.cloned_name_bytes += l.name.len();
+                (*l).clone()
+            }))
+        } else {
+            ClosedContents::Borrowed(closed_contents(&layers, |l| {
+                self.closed_contents_work.prepared += 1;
+                l
+            }))
+        };
         let masked = |l: &LayerInfo| layers.iter().any(|m| m.kind == LayerType::Mask && m.parent == Some(l.id));
         // a closed group's row grows as it closes
         let height_of = |l: &LayerInfo| match l.kind {
@@ -867,7 +906,17 @@ impl Layers {
                                 }
                                 let mut row_ui = ui.new_child(UiBuilder::new().max_rect(row));
                                 row_ui.set_clip_rect(row.intersect(ui.clip_rect()));
-                                if self.draw_row(&mut row_ui, look, session, l, at, looks, &modes, &mut read) {
+                                if self.draw_row(
+                                    &mut row_ui,
+                                    look,
+                                    session,
+                                    l,
+                                    at,
+                                    looks,
+                                    &modes,
+                                    &miniatures,
+                                    &mut read,
+                                ) {
                                     blend_tapped = Some(l.id);
                                 }
                                 // a tap, not a slide or a hold
@@ -911,7 +960,7 @@ impl Layers {
                         squeezed.sort_by_key(|s| s.3);
                         for (l, at, looks, _) in squeezed {
                             let mut row_ui = ui.new_child(UiBuilder::new().max_rect(at));
-                            self.draw_row(&mut row_ui, look, session, l, at, looks, &modes, &mut read);
+                            self.draw_row(&mut row_ui, look, session, l, at, looks, &modes, &miniatures, &mut read);
                         }
                         // the dragged rows under the pointer, wherever the list lays them
                         let moved = self.press.zip(pointer).map_or(0.0, |(p, at)| at.y - p.origin.y);
@@ -922,7 +971,7 @@ impl Layers {
                                 self.dragged_drawn = Some(at);
                             }
                             let mut row_ui = ui.new_child(UiBuilder::new().max_rect(at));
-                            self.draw_row(&mut row_ui, look, session, l, at, looks, &modes, &mut read);
+                            self.draw_row(&mut row_ui, look, session, l, at, looks, &modes, &miniatures, &mut read);
                         }
                     });
                 self.list_can_scroll = layout.content_size.y > layout.inner_rect.height();
@@ -1120,6 +1169,7 @@ impl Layers {
         at: Rect,
         looks: RowLook,
         modes: &[BlendModeInfo],
+        miniatures: &ClosedContents<'_>,
         read: &mut usize,
     ) -> bool {
         let (t, b) = looks.corners;
@@ -1151,6 +1201,7 @@ impl Layers {
                 box_fill,
                 looks.held,
                 modes,
+                miniatures,
             )
         } else {
             self.layer_row(ui, look, session, l, at, ink, box_fill, looks, modes, read)
@@ -2351,6 +2402,7 @@ impl Layers {
         box_fill: Color32,
         held: bool,
         modes: &[BlendModeInfo],
+        miniatures: &ClosedContents<'_>,
     ) -> bool {
         let x = row.left() + GROUP_INDENT * l.depth as f32;
         // 0 open, 1 closed: the line's 20 above and below become 4, the line the window between
@@ -2360,7 +2412,25 @@ impl Layers {
         let line = Rect::from_min_max(pos2(x + 4.0, row.top() + inset), pos2(x + 4.0 + THUMB.0, row.bottom() - inset));
         ui.painter().rect_filled(line, corner, argb(GROUP_LINE));
         if closed > 0.0 {
-            self.group_contents(ui, look, session, l.id, line);
+            match miniatures {
+                ClosedContents::Borrowed(contents) => {
+                    if let Some(rows) = contents.get(&l.id) {
+                        self.group_contents(ui, look, session, rows, line);
+                    }
+                }
+                #[cfg(test)]
+                ClosedContents::Former(contents) => {
+                    // Literal former second deep clone, before clipping any
+                    // miniature rows. Only the comparison path does this.
+                    if let Some(rows) = contents.get(&l.id).cloned() {
+                        self.closed_contents_work.draw_vectors += 1;
+                        self.closed_contents_work.draw_clones += rows.len();
+                        self.closed_contents_work.cloned_name_bytes +=
+                            rows.iter().map(|(l, _)| l.name.len()).sum::<usize>();
+                        self.group_contents(ui, look, session, &rows, line);
+                    }
+                }
+            }
         }
         if held {
             ui.painter().rect_stroke(line, corner, egui::Stroke::new(2.0, HELD_OUTLINE), egui::StrokeKind::Inside);
@@ -2413,17 +2483,29 @@ impl Layers {
     /// A closed group's layers' rows in its `window`, drawn small to fit its width less 1 on each
     /// side, from its top: their fills, thumbnails, names, blend letters and boxes, as their rows
     /// look in the list.
-    fn group_contents(&mut self, ui: &mut Ui, look: &mut Look, session: &CanvasSession, group: u64, window: Rect) {
-        let Some(rows) = self.closed_contents.get(&group).cloned() else { return };
+    fn group_contents<R: std::borrow::Borrow<LayerInfo>>(
+        &mut self,
+        ui: &mut Ui,
+        look: &mut Look,
+        session: &CanvasSession,
+        rows: &[(R, u32)],
+        window: Rect,
+    ) {
         let mut mini = ui.new_child(UiBuilder::new().max_rect(window));
         mini.set_clip_rect(window.intersect(ui.clip_rect()));
         let width = self.list.map_or(LAYERS_WIDTH - 24.0, |l| l.width());
         let scale = (window.width() - 2.0) / width;
         let modes = menrva_core::blend_modes();
-        let masked = |l: &LayerInfo| rows.iter().any(|(m, _)| m.kind == LayerType::Mask && m.parent == Some(l.id));
+        let masked = |l: &LayerInfo| {
+            rows.iter().any(|(m, _)| {
+                let m: &LayerInfo = m.borrow();
+                m.kind == LayerType::Mask && m.parent == Some(l.id)
+            })
+        };
         let mut y = window.top() + 1.0;
         let mut read = 0;
-        for (l, depth) in &rows {
+        for (l, depth) in rows {
+            let l: &LayerInfo = l.borrow();
             let group = l.kind == LayerType::Group;
             let mask = l.kind == LayerType::Mask;
             let full = if group {
@@ -2437,6 +2519,11 @@ impl Layers {
             y += (full + ROW_GAP) * scale;
             if row.top() > window.bottom() {
                 break;
+            }
+            #[cfg(test)]
+            {
+                self.closed_contents_work.painted += 1;
+                self.miniature_trace.push((l.id, *depth, row, l.current, l.picked, l.visible && !l.soloed_out));
             }
             let quiet = layer_mark(l.current, l.picked, false).and_then(|m| layer_treatment(mini.ctx(), m));
             let fill = quiet.map_or_else(
@@ -2725,7 +2812,10 @@ fn shown_rows(rows: &HashMap<u64, Rect>) -> Vec<ShownRow> {
 
 /// Each closed group's layers as the list would show them open (a group closed inside it keeps
 /// its own out), top first, each with how many groups in it sits under the closed one.
-fn closed_contents(layers: &[LayerInfo]) -> HashMap<u64, Vec<(LayerInfo, u32)>> {
+fn closed_contents<'a, R>(
+    layers: &'a [LayerInfo],
+    mut record: impl FnMut(&'a LayerInfo) -> R,
+) -> HashMap<u64, Vec<(R, u32)>> {
     let parent = |id: u64| layers.iter().find(|l| l.id == id).and_then(|l| l.parent);
     // the groups `l` is in, innermost first (a mask by its layer's)
     let groups = |l: &LayerInfo| {
@@ -2741,7 +2831,7 @@ fn closed_contents(layers: &[LayerInfo]) -> HashMap<u64, Vec<(LayerInfo, u32)>> 
         out
     };
     let closed = |id: u64| layers.iter().any(|g| g.id == id && g.kind == LayerType::Group && g.collapsed);
-    let mut contents: HashMap<u64, Vec<(LayerInfo, u32)>> = HashMap::new();
+    let mut contents: HashMap<u64, Vec<(R, u32)>> = HashMap::new();
     for l in layers {
         let around = groups(l);
         for (k, g) in around.iter().enumerate() {
@@ -2750,7 +2840,7 @@ fn closed_contents(layers: &[LayerInfo]) -> HashMap<u64, Vec<(LayerInfo, u32)>> 
             }
             // shown in the window only if no group between it and this one is closed
             if around.iter().take(k).all(|inner| !closed(*inner)) {
-                contents.entry(*g).or_default().push((l.clone(), k as u32));
+                contents.entry(*g).or_default().push((record(l), k as u32));
             }
         }
     }
@@ -4105,6 +4195,156 @@ mod tests {
             collect(&s.shape, s.clip_rect, id, &mut found);
         }
         found
+    }
+
+    #[test]
+    fn native_closed_group_miniatures_borrow_actual_rows_without_reclone_and_keep_geometry() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native miniature thumbnail GPU");
+        let session = CanvasSession::new(32, 32);
+        let mut ids = vec![session.layers()[0].id];
+        for _ in 1..24 {
+            let id = session.add_layer();
+            assert_ne!(id, 0);
+            ids.push(id);
+        }
+        for (n, &id) in ids.iter().enumerate() {
+            assert!(session.rename_layer(id, format!("Actual nested miniature artwork row {n}")));
+        }
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        let closed_inner = session.combine_down(ids[23]).unwrap();
+        let open_inner = session.combine_down(ids[18]).unwrap();
+        let owner = ids[21];
+        let picked = ids[20];
+        assert!(session.select_layer(owner));
+        session.set_color(0.82, 0.26, 0.17);
+        assert!(session.fill_layer(owner));
+        let mask = session.add_mask(owner).unwrap();
+        assert!(session.set_layer_alpha_lock(owner, true));
+        assert!(session.select_layer(picked));
+        session.set_color(0.13, 0.54, 0.94);
+        assert!(session.fill_layer(picked));
+        assert!(session.set_layer_visible(picked, false));
+        assert!(session.set_layer_locked(picked, true));
+        // Group all actual root units, including the two nested groups.
+        assert!(session.select_layer(closed_inner));
+        for row in session.layers().iter().filter(|l| l.parent.is_none() && l.id != closed_inner) {
+            assert!(session.pick_layer(row.id));
+        }
+        let outer = session.group_picked();
+        assert_ne!(outer, 0);
+        assert!(session.set_group_collapsed(closed_inner, true));
+        assert!(session.set_group_collapsed(open_inner, false));
+        assert!(session.set_group_collapsed(outer, true));
+        assert!(session.select_layer(owner));
+        assert!(session.pick_layer(picked));
+        let originals = session.layers();
+        let edits = session.edits();
+        gpu.flush();
+        assert!(session.desktop_thumbnail_work_allowed());
+
+        // Ordered ancestry independently checked using actual layer IDs.
+        let contents = closed_contents(&originals, |l| l);
+        let outer_rows = &contents[&outer];
+        let expected_order = originals
+            .iter()
+            .filter(|l| l.id != outer && ![ids[23], ids[22]].contains(&l.id))
+            .map(|l| l.id)
+            .collect::<Vec<_>>();
+        assert_eq!(outer_rows.iter().map(|(l, _)| l.id).collect::<Vec<_>>(), expected_order);
+        assert_eq!(outer_rows[0].0.id, closed_inner);
+        let row_depth = |id| outer_rows.iter().find(|(l, _)| l.id == id).unwrap().1;
+        assert_eq!((row_depth(owner), row_depth(mask), row_depth(closed_inner), row_depth(open_inner)), (0, 0, 0, 0));
+        assert_eq!((row_depth(ids[18]), row_depth(ids[17])), (1, 1));
+        assert_eq!(contents[&closed_inner].iter().map(|(l, _)| l.id).collect::<Vec<_>>(), [ids[23], ids[22]]);
+        assert!(!contents.contains_key(&open_inner));
+        // Every admitted record is an actual reference into that snapshot.
+        for rows in contents.values() {
+            for &(l, _) in rows {
+                assert!(std::ptr::eq(l, originals.iter().find(|original| original.id == l.id).unwrap()));
+            }
+        }
+        assert!(std::mem::size_of::<(&LayerInfo, u32)>() < std::mem::size_of::<(LayerInfo, u32)>());
+        let prepared: usize = contents.values().map(Vec::len).sum();
+        let outer_count = outer_rows.len();
+        assert_eq!((prepared, outer_count), (27, 25));
+
+        let mut former = PanelRun::unshown(std::sync::Arc::clone(&session));
+        former.layers.former_closed_contents = true;
+        let mut borrowed = PanelRun::unshown(std::sync::Arc::clone(&session));
+        let wanted = [mask, owner];
+        let (mut old_images, mut new_images) = (HashMap::new(), HashMap::new());
+        let frame = |run: &mut PanelRun| {
+            let output = run.frame_output(Vec::new());
+            (
+                output,
+                std::mem::take(&mut run.layers.closed_contents_work),
+                std::mem::take(&mut run.layers.miniature_trace),
+            )
+        };
+        for _ in 0..16 {
+            let (old, _, _) = frame(&mut former);
+            let (new, _, _) = frame(&mut borrowed);
+            thumbnail_receipts(&former, &old, wanted, &mut old_images);
+            thumbnail_receipts(&borrowed, &new, wanted, &mut new_images);
+        }
+        for id in wanted {
+            let exact = actual_thumbnail_texels(&session, id);
+            assert_eq!(old_images.get(&id), Some(&exact));
+            assert_eq!(new_images.get(&id), Some(&exact));
+        }
+        let old_ids = wanted.map(|id| former.layers.thumbnails[&id].1.id());
+        let new_ids = wanted.map(|id| borrowed.layers.thumbnails[&id].1.id());
+        for _ in 0..6 {
+            let (old, old_work, old_trace) = frame(&mut former);
+            let (new, new_work, new_trace) = frame(&mut borrowed);
+            assert!(former.layers.thumb_frame.ready && borrowed.layers.thumb_frame.ready);
+            assert_eq!(old_work.prepared, prepared);
+            assert_eq!(old_work.prepared_clones, prepared);
+            assert_eq!(old_work.draw_vectors, 1);
+            assert_eq!(old_work.draw_clones, outer_count);
+            assert!(old_work.cloned_name_bytes > 1000);
+            assert_eq!(new_work.prepared, prepared);
+            assert_eq!(
+                (new_work.prepared_clones, new_work.draw_vectors, new_work.draw_clones, new_work.cloned_name_bytes),
+                (0, 0, 0, 0)
+            );
+            assert_eq!(new_work.painted, old_work.painted);
+            assert!(new_work.painted >= 4 && new_work.painted < outer_count, "most cloned rows were never painted");
+            assert_eq!(new_trace, old_trace, "same miniature depth, order, hit geometry and selection/visibility");
+            assert!(new_trace.iter().any(|row| row.0 == owner && row.3));
+            assert!(new_trace.iter().any(|row| row.0 == picked && row.4 && !row.5));
+            assert_eq!(former.layers.last_rows, borrowed.layers.last_rows);
+            assert_eq!(former.layers.thumb_frame.attempted, 0);
+            assert_eq!(borrowed.layers.thumb_frame.attempted, 0);
+            for (a, b) in old_ids.into_iter().zip(new_ids) {
+                assert!(!old.textures_delta.set.contains_key(&a) && !new.textures_delta.set.contains_key(&b));
+                let old_mesh = thumbnail_meshes(&old, a);
+                assert!(!old_mesh.is_empty());
+                assert_eq!(thumbnail_meshes(&new, b), old_mesh);
+            }
+        }
+        assert_eq!(session.layers(), originals);
+        assert_eq!(session.edits(), edits);
+        // A miniature is paint only: a real tap belongs to the ordinary
+        // outer group, never to a hidden child. The fold's existing actual
+        // hit rectangle still opens only that group.
+        let row = borrowed.row(outer);
+        assert!(row.is_positive());
+        assert_eq!(borrowed.row(owner), Rect::NOTHING);
+        borrowed.tap(pos2(row.left() + 25.0, row.center().y));
+        assert!(session.layers().iter().any(|l| l.id == outer && l.current));
+        let row = borrowed.row(outer);
+        borrowed.tap(pos2(row.right() - 66.0, row.center().y));
+        for _ in 0..12 {
+            borrowed.frame(Vec::new());
+        }
+        let after = session.layers();
+        assert!(after.iter().any(|l| l.id == outer && !l.collapsed));
+        assert!(after.iter().any(|l| l.id == closed_inner && l.collapsed));
+        assert!(borrowed.row(owner).is_positive());
+        assert_eq!(borrowed.row(ids[23]), Rect::NOTHING);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
