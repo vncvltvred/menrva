@@ -4681,6 +4681,218 @@ fn actual_invalid_mask_request_preserves_ordinary_pen_and_real_white_mask() {
     assert_eq!(g.errors(), 0);
 }
 
+// The only paint rows consumed are lower and upper, and their own
+// masks. For the group case a third locked child remains entirely outside
+// that pair. Make both masks nontrivial actual native raster sources.
+fn locked_merge_mask_rows(s: &CanvasSession, grouped: bool, lock_upper: bool) -> ([LayerId; 5], LayerId, LayerId) {
+    let unrelated = s.shared.lock().doc.current();
+    let lower = LayerId(s.add_layer());
+    s.set_color(0.15, 0.35, 0.8);
+    assert!(s.fill_layer(lower.0));
+    let group = grouped.then(|| LayerId(s.combine_down(lower.0).unwrap()));
+    let upper = LayerId(s.add_layer());
+    let upper_mask = LayerId(s.add_mask(upper.0).unwrap());
+    s.set_color(0.3, 0.3, 0.3);
+    assert!(s.fill_layer(upper_mask.0));
+    let lower_mask = LayerId(s.add_mask(lower.0).unwrap());
+    s.set_color(0.7, 0.7, 0.7);
+    assert!(s.fill_layer(lower_mask.0));
+    let locked = if lock_upper { upper_mask } else { lower_mask };
+    assert!(s.set_layer_locked(unrelated.0, true));
+    assert!(s.set_layer_locked(locked.0, true));
+    assert!(s.select_layer(upper.0));
+    let request = group.unwrap_or(upper);
+    let st = s.shared.lock();
+    assert_eq!(st.doc.merge_down_pair(request), Some((upper, lower)));
+    assert_eq!(st.doc.admitted_merge_down_pair(request), None);
+    assert!(!st.doc.is_locked(upper) && !st.doc.is_locked(lower));
+    assert!(st.doc.is_locked(locked));
+    if let Some(group) = group {
+        assert!(st.doc.destructive_unit_locked(group) && !st.doc.is_locked(group));
+    }
+    ([unrelated, lower, upper, lower_mask, upper_mask], request, locked)
+}
+
+fn locked_merge_mask_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    use crate::layers::LayerOption;
+    let g = gpu().expect("native locked Merge Down mask custody requires GPU"); // i18n: literal
+    for (grouped, lock_upper) in [(false, true), (true, false)] {
+        let s = new_canvas(&g, 96, 96);
+        let ([unrelated, lower, upper, lower_mask, upper_mask], request, locked) =
+            locked_merge_mask_rows(&s, grouped, lock_upper);
+        assert!(!s.layer_options(request.0).iter().any(|r| r.option == LayerOption::MergeDown));
+        s.set_brush_size(0.19);
+        s.set_brush_opacity(0.84);
+        let recipe = WetSettings {
+            continuous_contact: true,
+            stroke_load: 100_000,
+            binder_share: 512,
+            deposit: 340,
+            mobility: 0,
+            pickup: 0,
+            drag: 0,
+            leveling: 0,
+            ..WetSettings::default()
+        };
+        let activate = || {
+            assert!(if palette.is_some() {
+                s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+            } else {
+                s.set_wet_material_settings(Some(recipe))
+            })
+        };
+        activate();
+        draw(&s, points(21., 100.));
+        if curing.is_some() {
+            assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+        }
+        let seeded = actual(&s);
+        for mask in [lower_mask, upper_mask] {
+            assert!(seeded.layers.iter().find(|r| r.0 == mask).unwrap().2.iter().any(|&v| v != 255));
+        }
+        let next = points(43., 500.);
+        draw(&s, next);
+        let reference = actual(&s);
+        let receipt = s.wet_material_receipt().unwrap();
+        let age = s.wet_cohort_receipt();
+        assert!(receipt.deposited > 0);
+        assert!(s.undo().is_some());
+        activate();
+        let before = actual(&s);
+        same_material(&before, &seeded, upper);
+        assert_eq!(before.history.1, 1);
+        let prior_receipt = s.wet_material_receipt();
+        let prior_age = s.wet_cohort_receipt();
+
+        s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+        s.shared.set_frames_take_pen(true);
+        s.stroke_add(next[1..3].to_vec());
+        s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+        let waiting = queue(&s);
+        let pending = || {
+            let st = s.shared.lock();
+            let p = st.wet_pending.as_ref().unwrap();
+            (
+                (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+                p.samples.clone(),
+                p.input.clone(),
+                p.pressing,
+                p.preparation.clone(),
+                p.binding.clone(),
+                p.refused,
+                st.wet_notice.clone(),
+            )
+        };
+        let captured = pending();
+        assert!(!s.merge_down(request.0));
+        assert_eq!(actual(&s), before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_receipt);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+        assert_eq!(s.shared.lock().doc.mask_of(upper), Some(upper_mask));
+        assert_eq!(s.shared.lock().doc.mask_of(lower), Some(lower_mask));
+
+        // The genuine pen that a refused Merge Down must not cancel.
+        assert!(!s.stroke_lift(vec![next[3]]));
+        let painted = actual(&s);
+        s.shared.set_frames_take_pen(false);
+        let _ = s.shared.take_lift_ended();
+        same_material(&painted, &reference, upper);
+        assert_eq!(painted.history.0, before.history.0 + 1);
+        assert_eq!(painted.history.1, 0);
+        assert_eq!(s.wet_material_receipt(), Some(receipt));
+        assert_eq!(s.wet_cohort_receipt(), age);
+
+        // Unlocking exactly the consumed mask allows the old merge,
+        // even while the requested group contains an unrelated locked row.
+        assert!(s.set_layer_locked(locked.0, false));
+        assert!(s.layer_options(request.0).iter().any(|r| r.option == LayerOption::MergeDown));
+        let before_merge = actual(&s);
+        let image = composite(&s);
+        let mut expected = before_merge.document.clone();
+        assert!(expected.finish_merge_down(request));
+        assert!(s.merge_down(request.0));
+        let merged = actual(&s);
+        assert_eq!(merged.document, expected);
+        assert_eq!(merged.history.0, before_merge.history.0 + 1);
+        assert!(merged.document.layer(unrelated).is_some_and(|l| l.locked));
+        for removed in [upper, upper_mask, lower_mask] {
+            assert!(merged.document.layer(removed).is_none());
+            assert!(!merged.layers.iter().any(|r| r.0 == removed));
+        }
+        assert!(merged.layers.iter().find(|r| r.0 == lower).unwrap().3.is_none());
+        assert!(s.undo().is_some());
+        let restored = actual(&s);
+        let mut expected = before_merge.document.clone();
+        expected.keep_ids_from(&restored.document);
+        assert_eq!(restored.document, expected);
+        assert_eq!(restored.document.mask_of(lower), Some(lower_mask));
+        assert_eq!(restored.document.mask_of(upper), Some(upper_mask));
+        row_bytes_equal(&restored, &before_merge);
+        same_material(&restored, &before_merge, upper);
+        assert_eq!(composite(&s), image);
+        assert!(s.redo().is_some());
+        let redone = actual(&s);
+        assert_eq!(redone.document, merged.document);
+        row_bytes_equal(&redone, &merged);
+        assert_eq!(g.errors(), 0);
+    }
+}
+
+#[test]
+fn actual_locked_merge_down_masks_preserve_legacy_material_pen_and_restore_both_masks() {
+    locked_merge_mask_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_locked_merge_down_masks_preserve_aged_material_pen_and_restore_both_masks() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    locked_merge_mask_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_locked_merge_down_masks_preserve_ordinary_pen_and_redo() {
+    let g = gpu().expect("native ordinary Merge Down mask admission requires GPU"); // i18n: literal
+    for (grouped, lock_upper) in [(false, false), (true, true)] {
+        let s = new_canvas(&g, 96, 96);
+        crate::tests::no_streamline(&s);
+        let ([_, _, upper, _, _], request, _) = locked_merge_mask_rows(&s, grouped, lock_upper);
+        s.set_brush_size(0.19);
+        s.set_color(0.8, 0.1, 0.2);
+        draw(&s, points(21., 100.));
+        assert!(s.undo().is_some());
+        let before = actual(&s);
+        assert_eq!(before.history.1, 1);
+        let p = points(43., 500.);
+        s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+        s.stroke_add(vec![p[1]]);
+        let (history, revision) = {
+            let st = s.shared.lock();
+            assert!(st.stroke.is_some());
+            (st.canvas.as_ref().unwrap().history_at(), st.revision)
+        };
+        assert!(!s.merge_down(request.0));
+        {
+            let st = s.shared.lock();
+            assert!(st.stroke.is_some());
+            assert_eq!(st.doc, before.document);
+            assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+            assert_eq!(st.revision, revision);
+        }
+        s.stroke_add(vec![p[2]]);
+        s.stroke_end(vec![p[3]]);
+        let after = actual(&s);
+        assert_eq!(after.history.0, before.history.0 + 1);
+        assert_eq!(after.history.1, 0);
+        let row = |pic: &Actual| pic.layers.iter().position(|r| r.0 == upper).unwrap();
+        assert_ne!(after.layers[row(&after)].2, before.layers[row(&before)].2);
+        assert_eq!(g.errors(), 0);
+    }
+}
+
 #[test]
 fn actual_unshown_new_mask_has_white_pixels_on_initial_canvas_and_save_reopen() {
     use crate::history_size_tests::{folder, opened, show, text};

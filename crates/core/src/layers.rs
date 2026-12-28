@@ -650,8 +650,12 @@ impl CanvasSession {
                 label: st.hooks.as_ref().and_then(|hooks| hooks.layer_label(&l.marks)),
                 depth: u32::try_from(st.doc.depth(l.id)).unwrap_or(u32::MAX),
                 soloed_out: st.doc.soloed_out(l.id),
-                // as measured, not onto a locked layer: both left out of its menu then
-                can_merge: st.doc.merge_target(l.id).is_some_and(|b| !st.doc.is_locked(b)),
+                // Merge Down consumes both actual masks as well as paint.
+                // Keep the old menu's group filter restrictions.
+                can_merge: st.doc.admitted_merge_down_pair(l.id).is_some_and(|(upper, lower)| {
+                    l.kind != LayerKind::Group
+                        || [upper, lower].into_iter().all(|id| st.doc.layer(id).is_some_and(|l| l.filter.is_none()))
+                }),
                 can_combine: l.kind != LayerKind::Mask && st.doc.below(l.id).is_some_and(|b| !st.doc.is_locked(b)),
                 can_clip: st.doc.can_clip(l.id),
                 filter: l.filter.as_ref().map(|f| st.filter_label(f)),
@@ -1219,22 +1223,26 @@ impl CanvasSession {
 
     /// Blends layer or group `id` into the layer below and removes it.
     pub fn merge_down(&self, id: u64) -> bool {
-        if self.shared.lock().doc.merge_down_pair(LayerId(id)).is_none() {
-            return false;
-        }
+        let id = LayerId(id);
+        // Resolve exactly the pair and both attached masks before an
+        // unrelated pen or edit is settled. The requested group stays;
+        // an unrelated locked child of it must not prevent this merge.
+        let Some(pair) = self.shared.lock().doc.admitted_merge_down_pair(id) else { return false };
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if st.doc.admitted_merge_down_pair(id) != Some(pair) {
+            return false;
+        }
         st.finish_stroke();
         st.settle();
         if st.pixels_waiting() {
             return false;
         }
         st.flush();
-        let id = LayerId(id);
         // a group's takes its top layer into the one under that, in the group or not
-        let Some((upper, lower)) = st.doc.merge_down_pair(id) else { return false };
-        if [id, upper, lower].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l)) {
+        let (upper, lower) = pair;
+        if st.doc.admitted_merge_down_pair(id) != Some(pair) {
             return false;
         }
         // a layer changes the one below only where it is painted: only that much is kept for undo
@@ -1242,9 +1250,7 @@ impl CanvasSession {
         // nowhere, changes it wherever it is, all of it kept
         let filter = st.doc.layer(upper).is_some_and(|l| l.filter.is_some());
         let within = (!filter).then(|| st.painted_box(upper).unwrap_or(menrva_engine::geom::IRect::new(0, 0, 0, 0)));
-        if st.doc.merge_down_pair(id) != Some((upper, lower))
-            || [id, upper, lower].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l))
-        {
+        if st.doc.admitted_merge_down_pair(id) != Some(pair) {
             return false;
         }
         let before = st.doc.clone();

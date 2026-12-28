@@ -2350,11 +2350,20 @@ impl Document {
         }
     }
 
+    /// Exact Merge Down admission. Both paint owners are consumed or
+    /// rasterized along with their attached masks. A requested group's other
+    /// descendants do not participate in the top-layer merge.
+    pub fn admitted_merge_down_pair(&self, id: LayerId) -> Option<(LayerId, LayerId)> {
+        let (upper, lower) = self.merge_down_pair(id)?;
+        (!self.is_locked(id) && !self.destructive_unit_locked(upper) && !self.destructive_unit_locked(lower))
+            .then_some((upper, lower))
+    }
+
     /// Removes `id` after it was merged down; the layer below becomes current. For a group, its
     /// top layer was merged (see [`Document::group_merge_pair`]): that goes, and the group stays
     /// current.
     pub fn finish_merge_down(&mut self, id: LayerId) -> bool {
-        let Some((upper, lower)) = self.merge_down_pair(id) else { return false };
+        let Some((upper, lower)) = self.admitted_merge_down_pair(id) else { return false };
         let current = if self.layer(id).is_some_and(|l| l.kind == LayerKind::Group) { id } else { lower };
         self.finish_merge_into(upper, lower, current)
     }
@@ -3139,6 +3148,44 @@ mod tests {
         assert!(d.finish_merge_down(g));
         assert_eq!((ids(&d), d.current()), (vec![a, g], g));
         assert!(d.layer(a_mask).is_none());
+    }
+
+    #[test]
+    fn merge_down_admission_protects_both_actual_masks_not_unrelated_group_descendants() {
+        for grouped in [false, true] {
+            let mut doc = Document::new(16, 16);
+            let unrelated = doc.current();
+            let lower = doc.add_layer();
+            let group = grouped.then(|| doc.combine_down(lower).unwrap());
+            let upper = doc.add_layer();
+            let upper_mask = doc.add_mask(upper).unwrap();
+            let lower_mask = doc.add_mask(lower).unwrap();
+            let request = group.unwrap_or(upper);
+            assert_eq!(doc.merge_down_pair(request), Some((upper, lower)));
+            assert!(doc.set_locked(unrelated, true));
+            if let Some(group) = group {
+                assert!(doc.destructive_unit_locked(group));
+                assert!(!doc.is_locked(group));
+            }
+            for mask in [upper_mask, lower_mask] {
+                assert!(doc.set_locked(mask, true));
+                assert!(!doc.is_locked(upper) && !doc.is_locked(lower));
+                assert_eq!(doc.merge_down_pair(request), Some((upper, lower)));
+                assert_eq!(doc.admitted_merge_down_pair(request), None);
+                let before = doc.clone();
+                assert!(!doc.finish_merge_down(request));
+                assert_eq!(doc, before);
+                assert!(doc.set_locked(mask, false));
+            }
+            assert_eq!(doc.admitted_merge_down_pair(request), Some((upper, lower)));
+            assert!(doc.finish_merge_down(request));
+            assert_eq!(doc.current(), group.unwrap_or(lower));
+            assert!(doc.layer(unrelated).is_some_and(|l| l.locked));
+            assert!(doc.layer(lower).is_some());
+            for removed in [upper, upper_mask, lower_mask] {
+                assert!(doc.layer(removed).is_none());
+            }
+        }
     }
 
     #[test]
