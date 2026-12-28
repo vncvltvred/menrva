@@ -11,6 +11,9 @@ const COLORS: [Color32; 2] = [Color32::from_rgb(93, 166, 174), Color32::from_rgb
 #[derive(Default)]
 struct Hits {
     fields: [Option<egui::Id>; 5],
+    inspect_slider: Option<egui::Id>,
+    inspect_label: Option<egui::Id>,
+    inspect_buttons: [Option<Rect>; 3],
     evaluate: Option<Rect>,
     copy: Option<Rect>,
 }
@@ -201,13 +204,29 @@ impl RayleighParticlesPanel {
         ui.small(tr("At nonzero contrast, per-sphere cross section scales with radius to the sixth power and inverse vacuum wavelength to the fourth power. With the same positive amount of particle volume, number density scales as inverse radius cubed, so the independent bulk coefficient scales as radius cubed. Ratios where both quantities are zero are undefined, not one."));
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("{} {} nm", tr("Inspect admitted vacuum wavelength"), lab::wavelength(self.inspect)));
-            ui.add(egui::Slider::new(&mut self.inspect, 0..=lab::BANDS - 1).show_value(false));
-            for (i, label) in [(0, "380"), (34, "550"), (80, "780")] {
-                if ui.button(label).clicked() {
+            for (_j, (i, label)) in [(0, "380"), (34, "550"), (80, "780")].into_iter().enumerate() {
+                let button = ui.button(label);
+                #[cfg(test)]
+                {
+                    self.hits.inspect_buttons[_j] = Some(button.rect);
+                }
+                if button.clicked() {
                     self.inspect = i;
                 }
             }
+            // Presets settle before the native slider paints and announces its value.
+            let slider = ui.add(egui::Slider::new(&mut self.inspect, 0..=lab::BANDS - 1).show_value(false));
+            // The live readout is placed after the mutating controls in
+            // this same native row. Its label, both plot markers, selected
+            // numbers and the receipt all see one index on the input frame.
+            let label =
+                ui.label(format!("{} {} nm", tr("Inspect admitted vacuum wavelength"), lab::wavelength(self.inspect)));
+            #[cfg(test)]
+            {
+                self.hits.inspect_slider = Some(slider.id);
+                self.hits.inspect_label = Some(label.id);
+            }
+            let _ = slider.labelled_by(label.id);
         });
         ui.small(tr("A/B curves share a linear scale within each quantity; the same wavelength marker appears in both plots. The vertical axis in the first graph is total scattering cross section per sphere, not a fraction of emitted light. The second is the independently summed scattering coefficient per metre, not a Kubelka–Munk coefficient or layer transmission."));
         spectrum_plot(ui, c, self.inspect, tr("Single-sphere scattering cross section (nm²)"), |b| {
@@ -305,6 +324,133 @@ fn spectrum_plot(ui: &mut Ui, c: &Comparison, inspect: usize, label: &str, quant
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_rayleigh_inspect_controls_show_exact_same_frame_readout_markers_values_and_receipt() {
+        use egui::{
+            Event, FullOutput, Modifiers, OutputCommand, PointerButton, Pos2, RawInput,
+            accesskit::{Action, ActionData, ActionRequest, TreeId},
+        };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 2600.));
+        let mut p = RayleighParticlesPanel::default();
+        let initial = p.evaluated;
+        let mut time = 0.;
+        let mut frame = |p: &mut RayleighParticlesPanel, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui)
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |p: &mut RayleighParticlesPanel,
+                     at: Pos2,
+                     frame: &mut dyn FnMut(&mut RayleighParticlesPanel, Vec<Event>) -> FullOutput| {
+            assert!(screen.contains(at));
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(p, pointer(true));
+            // Inspect the actual release frame, not a subsequent repair.
+            frame(p, pointer(false))
+        };
+        fn has_text(shape: &Shape, expected: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text() == expected,
+                Shape::Vec(shapes) => shapes.iter().any(|s| has_text(s, expected)),
+                _ => false,
+            }
+        }
+        let verify = |p: &RayleighParticlesPanel, out: &FullOutput, inspect: usize, previous: Option<usize>| {
+            assert_eq!(p.inspect, inspect);
+            assert_eq!(p.evaluated, initial);
+            let contains = |text: &str| out.shapes.iter().any(|s| has_text(&s.shape, text));
+            let readout = format!("{} {} nm", tr("Inspect admitted vacuum wavelength"), lab::wavelength(inspect));
+            assert!(contains(&readout));
+            if let Some(previous) = previous {
+                assert!(!contains(&format!(
+                    "{} {} nm",
+                    tr("Inspect admitted vacuum wavelength"),
+                    lab::wavelength(previous)
+                )));
+            }
+            let slider = p.hits.inspect_slider.unwrap().accesskit_id();
+            let label = p.hits.inspect_label.unwrap().accesskit_id();
+            let access = out.platform_output.accesskit_update.as_ref().unwrap();
+            let (_, label_node) = access.nodes.iter().find(|(id, _)| *id == label).unwrap();
+            let (_, slider_node) = access.nodes.iter().find(|(id, _)| *id == slider).unwrap();
+            assert_eq!(label_node.value(), Some(readout.as_str()));
+            assert!(slider_node.labelled_by().contains(&label));
+            assert_eq!(slider_node.numeric_value(), Some(inspect as f64));
+
+            let paths: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Path(path) if path.points.len() == lab::BANDS => Some(path),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(paths.len(), 4);
+            for (i, path) in paths.iter().enumerate() {
+                let point = path.points[inspect];
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(circle)
+                    if circle.center == point && circle.radius == 3. && circle.fill == COLORS[i % 2])));
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { points, stroke }
+                    if points[0].x == point.x && points[1].x == point.x
+                        && points[0].y <= point.y && point.y <= points[1].y
+                        && *stroke == Stroke::new(1., ctx.style().visuals.weak_text_color()))));
+            }
+            for row in &initial.rows {
+                let b = row.bands[inspect];
+                for (label, value) in [
+                    (tr("Scattering efficiency: optical / geometric cross section"), b.efficiency),
+                    (tr("Selected per-sphere scattering cross section (nm²)"), b.cross_section_nm2),
+                    (tr("Selected independent bulk scattering coefficient (m⁻¹)"), b.independent_bulk_per_m),
+                ] {
+                    assert!(contains(&format!("{label} · {value:.6e}")));
+                }
+            }
+            assert!(p.receipt().contains(&format!("inspected_vacuum_wavelength_nm\t{}\n", lab::wavelength(inspect))));
+        };
+        let start = frame(&mut p, vec![]);
+        verify(&p, &start, 34, None);
+        let at = p.hits.inspect_buttons[2].unwrap().center();
+        let released = click(&mut p, at, &mut frame);
+        verify(&p, &released, 80, Some(34));
+        // A native accessibility slider mutation is likewise reflected on
+        // its own event frame, including the label linked to that slider.
+        let slider = p.hits.inspect_slider.unwrap();
+        let output = frame(
+            &mut p,
+            vec![Event::AccessKitActionRequest(ActionRequest {
+                action: Action::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: slider.accesskit_id(),
+                data: Some(ActionData::NumericValue(0.)),
+            })],
+        );
+        verify(&p, &output, 0, Some(80));
+        let at = p.hits.inspect_buttons[1].unwrap().center();
+        let released = click(&mut p, at, &mut frame);
+        verify(&p, &released, 34, Some(0));
+        let at = p.hits.copy.unwrap().center();
+        let copy = click(&mut p, at, &mut frame);
+        assert!(
+            copy.platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyText(t) if t == &p.receipt()))
+        );
+    }
+
     #[test]
     fn native_rayleigh_spectra_identity_and_conservative_size_refusal() {
         use egui::{
