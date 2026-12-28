@@ -95,6 +95,10 @@ coverage versus hiding, normal-incidence interface reflection, layer-order
 comparisons, and virtual curing/rewetting conserve their stated quantities. No
 named pigment is calibrated; these are independent linear-sRGB bands, not
 spectral reflectance or a predictive physical watercolor/oil solver.
+The optional [Angular reflection and ideal polarization study](oil-angular-interface-polarization.md)
+uses the same declared clear-interface indices while keeping its lossless
+angular boundary and hypothetical escaped-return/analyzer model distinct
+from the normal-incidence backing comparison and actual material optics.
 Its separate [Oil sag · incline study](oil-sag-study.md) explores explicit
 gravity-driven yield-limited transport in a closed homogeneous scratch
 strip, with fixed stock, original receiver capacity and exact conserved

@@ -11,6 +11,8 @@ mod cyanotype_curve;
 use cyanotype_curve::CyanotypeCurvePanel;
 mod directional_gloss;
 use directional_gloss::DirectionalGlossPanel;
+mod fresnel_polarization;
+use fresnel_polarization::AngularInterfacePanel;
 mod drying_skin;
 use drying_skin::DryingSkinPanel;
 mod kendall_peel;
@@ -125,6 +127,7 @@ pub(crate) struct FilmPanel {
     shrinkage: ShrinkagePanel,
     specimen_bending: SpecimenBendingPanel,
     directional_gloss: DirectionalGlossPanel,
+    angular_interface: AngularInterfacePanel,
     settling: SettlingPanel,
     drying_skin: DryingSkinPanel,
     rim_deposit: RimDepositPanel,
@@ -159,6 +162,7 @@ impl Default for FilmPanel {
             shrinkage: ShrinkagePanel::default(),
             specimen_bending: SpecimenBendingPanel::default(),
             directional_gloss: DirectionalGlossPanel::default(),
+            angular_interface: AngularInterfacePanel::default(),
             settling: SettlingPanel::default(),
             drying_skin: DryingSkinPanel::default(),
             rim_deposit: RimDepositPanel::default(),
@@ -287,6 +291,8 @@ impl FilmPanel {
                 ui.small(tr("Contribution vectors are linear terms; the total swatch is their encoded display preview, not a surface measurement."));
             }
         }
+        ui.separator();
+        self.angular_interface.show(ui, self.indices);
     }
     fn order(&mut self, ui: &mut Ui) {
         ui.small(tr("Two full-coverage diffuse films on one identical opaque ground. Reverse layer order, then compare with an independent spatial patch average."));
@@ -559,6 +565,99 @@ mod tests {
         let r = lab::rewet_study(4., 8., 5., 0.55).unwrap();
         assert_eq!(r.rewettable_after.pigment(), r.locked_after.pigment());
         assert!(r.rewettable_after.suspended > r.locked_after.suspended);
+    }
+
+    #[test]
+    fn native_film_angular_polarization_opt_in_brewster_critical_and_independent_body_budget() {
+        use lab::fresnel_polarization::{self as polar, Incident, Input};
+        let mut panel = FilmPanel::default();
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 2000.));
+        let mut time = 0.;
+        let mut frame = |p: &mut FilmPanel, events: Vec<egui::Event>| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| p.show(ui),
+            );
+            out.textures_delta.clear();
+        };
+        let click = |p: &mut FilmPanel, at: egui::Pos2, frame: &mut dyn FnMut(&mut FilmPanel, Vec<egui::Event>)| {
+            assert!(screen.contains(at));
+            frame(p, vec![egui::Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                frame(
+                    p,
+                    vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            frame(p, vec![]);
+        };
+        let page = |p: &mut FilmPanel, target: Page, frame: &mut dyn FnMut(&mut FilmPanel, Vec<egui::Event>)| {
+            frame(p, vec![]);
+            let at = p.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
+            click(p, at, frame);
+            assert_eq!(p.page, target);
+        };
+        let button = |p: &mut FilmPanel, i: usize, frame: &mut dyn FnMut(&mut FilmPanel, Vec<egui::Event>)| {
+            let at = p.angular_interface.button_rect(i).unwrap().center();
+            click(p, at, frame);
+        };
+        frame(&mut panel, vec![]);
+        let before = (panel.film, panel.one_way, panel.backing, panel.a, panel.b, panel.ground);
+        let normal = lab::interface_study(1., 1.5, panel.one_way, panel.backing).unwrap();
+        page(&mut panel, Page::Interface, &mut frame);
+        assert_eq!(panel.angular_interface.evidence(panel.indices), (Input::default(), None, 0));
+        button(&mut panel, 0, &mut frame);
+        button(&mut panel, 1, &mut frame);
+        button(&mut panel, 4, &mut frame);
+        button(&mut panel, 8, &mut frame);
+        let (input, observed, count) = panel.angular_interface.evidence(panel.indices);
+        assert_eq!((input.incidence, input.incident, input.analyzer), (0., Incident::S, 90.));
+        assert_eq!(count, 1);
+        let observed = observed.unwrap();
+        assert_eq!(observed.boundary.reflected, [normal.f0; 2]);
+        assert!((observed.analyzer_pair[0] - 0.24).abs() < 2e-12);
+        assert!((observed.analyzer_pair[1] - 0.28).abs() < 2e-12);
+        assert_eq!(lab::interface_study(1., 1.5, panel.one_way, panel.backing).unwrap(), normal);
+        // Use the same parent-owned indices in the opposite direction.
+        panel.indices = [1.5, 1.];
+        frame(&mut panel, vec![]);
+        button(&mut panel, 2, &mut frame);
+        button(&mut panel, 5, &mut frame);
+        let (input, observed, count) = panel.angular_interface.evidence(panel.indices);
+        assert_eq!(input.incidence, polar::angles(panel.indices).unwrap().brewster.unwrap());
+        assert_eq!(input.incident, Incident::P);
+        assert_eq!(observed.unwrap().specular, [0., 0.]);
+        assert_eq!(count, 2);
+        button(&mut panel, 3, &mut frame);
+        let (input, observed, count) = panel.angular_interface.evidence(panel.indices);
+        assert_eq!(input.incidence, polar::angles(panel.indices).unwrap().critical.unwrap());
+        let observed = observed.unwrap();
+        assert!(observed.boundary.critical_or_beyond);
+        assert_eq!(observed.analyzer_pair, [1., 0.]);
+        assert_eq!(observed.escaped_return, 0.);
+        assert_eq!(count, 2);
+        let selected = panel.angular_interface.evidence(panel.indices);
+        page(&mut panel, Page::Hiding, &mut frame);
+        page(&mut panel, Page::Interface, &mut frame);
+        assert_eq!(panel.angular_interface.evidence(panel.indices), selected);
+        assert_eq!((panel.film, panel.one_way, panel.backing, panel.a, panel.b, panel.ground), before);
+        button(&mut panel, 0, &mut frame);
+        assert!(panel.angular_interface.evidence(panel.indices).1.is_none());
+        let reset = panel.virtual_reset_rect.unwrap().center();
+        click(&mut panel, reset, &mut frame);
+        assert_eq!(panel.angular_interface.evidence(panel.indices), (Input::default(), None, 0));
+        assert_eq!(panel.indices, [1., 1.5]);
     }
 
     #[test]

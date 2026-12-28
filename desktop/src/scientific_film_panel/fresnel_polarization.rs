@@ -1,0 +1,278 @@
+//! Optional smooth lossless angular dielectric boundary. The independent
+//! depolarized-return budget is not the adjacent normal-interface stack.
+use egui::{Color32, Sense, Stroke, Ui, pos2, vec2};
+use menrva_core::{
+    paint_film_lab::fresnel_polarization::{
+        self as lab, Angles, Incident, Input, MAX_INCIDENCE, Observation, PROFILE_SAMPLES,
+    },
+    tr,
+};
+
+const S: Color32 = Color32::from_rgb(91, 169, 212);
+const P: Color32 = Color32::from_rgb(222, 174, 91);
+
+#[derive(Default)]
+pub(super) struct AngularInterfacePanel {
+    enabled: bool,
+    input: Input,
+    // The curve depends only on both existing declared indices, not
+    // the incident polarization, angle, return budget or analyzer.
+    curve: Option<([u64; 2], [[f64; 2]; PROFILE_SAMPLES])>,
+    #[cfg(test)]
+    rebuilds: usize,
+    #[cfg(test)]
+    buttons: [Option<egui::Rect>; 10],
+}
+impl AngularInterfacePanel {
+    #[cfg(test)]
+    pub(super) fn evidence(&self, indices: [f64; 2]) -> (Input, Option<Observation>, usize) {
+        (self.input, self.enabled.then(|| lab::observe(indices, self.input)).and_then(Result::ok), self.rebuilds)
+    }
+    #[cfg(test)]
+    pub(super) fn button_rect(&self, i: usize) -> Option<egui::Rect> {
+        self.buttons.get(i).copied().flatten()
+    }
+    fn refresh_curve(&mut self, indices: [f64; 2]) -> Result<(), lab::Error> {
+        let key = indices.map(f64::to_bits);
+        if self.curve.as_ref().is_none_or(|(old, _)| *old != key) {
+            self.curve = Some((key, lab::profile(indices)?));
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, indices: [f64; 2]) {
+        let enable = ui.checkbox(&mut self.enabled, tr("Explore angular reflection and ideal polarization"));
+        #[cfg(test)]
+        {
+            self.buttons = [None; 10];
+            self.buttons[0] = Some(enable.rect);
+        }
+        if !self.enabled {
+            self.curve = None;
+            return;
+        }
+        ui.small(tr("The same two declared refractive indices above define one smooth lossless boundary. Angle is from the normal; s is perpendicular to the incidence plane, p is in that plane. This excludes pigment, roughness, wavelength dependence, phase and real varnish behavior."));
+        let a = match lab::angles(indices) {
+            Ok(a) => a,
+            Err(e) => {
+                self.curve = None;
+                ui.colored_label(ui.visuals().warn_fg_color, error(e));
+                return;
+            }
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Angle of incidence °"));
+            ui.add(
+                egui::DragValue::new(&mut self.input.incidence).range(0.0..=MAX_INCIDENCE).speed(0.1).max_decimals(6),
+            );
+            let normal = ui.button(tr("Normal"));
+            #[cfg(test)]
+            {
+                self.buttons[1] = Some(normal.rect);
+            }
+            if normal.clicked() {
+                self.input.incidence = 0.;
+            }
+            let b = ui.add_enabled(a.brewster.is_some(), egui::Button::new(tr("Brewster angle")));
+            #[cfg(test)]
+            {
+                self.buttons[2] = Some(b.rect);
+            }
+            if b.clicked()
+                && let Some(v) = a.brewster
+            {
+                self.input.incidence = v;
+            }
+            let c =
+                ui.add_enabled(a.critical.is_some_and(|v| v <= MAX_INCIDENCE), egui::Button::new(tr("Critical angle")));
+            #[cfg(test)]
+            {
+                self.buttons[3] = Some(c.rect);
+            }
+            if c.clicked()
+                && let Some(v) = a.critical.filter(|v| *v <= MAX_INCIDENCE)
+            {
+                self.input.incidence = v;
+            }
+        });
+        let angle_text = |name: &str, value: Option<f64>| match value {
+            Some(v) => format!("{name}: {v:.6}°"),
+            None => format!("{name}: {}", tr("not defined for this case")),
+        };
+        ui.small(angle_text(tr("Analytical Brewster angle"), a.brewster));
+        ui.small(angle_text(tr("Analytical critical angle"), a.critical));
+        if a.critical.is_some_and(|v| v > MAX_INCIDENCE) {
+            ui.small(tr("Critical angle is beyond this study's admitted incidence range."));
+        }
+        ui.small(tr("The matching-index limit has no distinguished Brewster or critical angle. Exact analytical buttons do not round to the plotted angles."));
+
+        ui.separator();
+        ui.strong(tr("Independent hypothetical analyzer observations"));
+        ui.small(tr("The return fraction below is an independent budget of the first-pass transmitted power assumed already escaped and fully depolarized. It is not the attenuation or backing model above; no extra Fresnel passes or scattering law are being solved."));
+        ui.horizontal_wrapped(|ui| {
+            for (i, (kind, name)) in [
+                (Incident::S, tr("Pure incident s")),
+                (Incident::P, tr("Pure incident p")),
+                (Incident::Unpolarized, tr("Unpolarized incidence")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = ui.selectable_label(self.input.incident == kind, name);
+                #[cfg(test)]
+                {
+                    self.buttons[4 + i] = Some(r.rect);
+                }
+                #[cfg(not(test))]
+                let _ = i;
+                if r.clicked() {
+                    self.input.incident = kind;
+                }
+            }
+        });
+        ui.add(
+            egui::Slider::new(&mut self.input.escaped_share, 0.0..=1.)
+                .text(tr("Hypothetical depolarized return share")),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tr("Analyzer axis from reflected s °"));
+            ui.add(egui::DragValue::new(&mut self.input.analyzer).range(0.0..=180.).speed(0.1).max_decimals(3));
+            let s = ui.button(tr("Analyzer s (0°)"));
+            #[cfg(test)]
+            {
+                self.buttons[7] = Some(s.rect);
+            }
+            if s.clicked() {
+                self.input.analyzer = 0.;
+            }
+            let p = ui.button(tr("Analyzer p (90°)"));
+            #[cfg(test)]
+            {
+                self.buttons[8] = Some(p.rect);
+            }
+            if p.clicked() {
+                self.input.analyzer = 90.;
+            }
+            let no_body = ui.button(tr("No depolarized return"));
+            #[cfg(test)]
+            {
+                self.buttons[9] = Some(no_body.rect);
+            }
+            if no_body.clicked() {
+                self.input.escaped_share = 0.;
+            }
+        });
+        let result = match lab::observe(indices, self.input) {
+            Ok(v) => v,
+            Err(e) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error(e));
+                return;
+            }
+        };
+        if let Err(e) = self.refresh_curve(indices) {
+            self.curve = None;
+            ui.colored_label(ui.visuals().warn_fg_color, error(e));
+            return;
+        }
+        ui.separator();
+        ui.strong(tr("Smooth boundary · separate pure-axis power fractions"));
+        let f = result.boundary;
+        egui::Grid::new("angular-interface-power").striped(true).show(ui, |ui| {
+            ui.label(tr("Incident axis"));
+            ui.label(tr("Reflected"));
+            ui.label(tr("Transmitted"));
+            ui.end_row();
+            for (i, (name, color)) in [(tr("s axis"), S), (tr("p axis"), P)].into_iter().enumerate() {
+                ui.colored_label(color, name);
+                ui.monospace(format!("{:.8}", f.reflected[i]));
+                ui.monospace(format!("{:.8}", f.transmitted[i]));
+                ui.end_row();
+            }
+        });
+        if f.critical_or_beyond {
+            ui.strong(tr("Critical limit or total internal reflection: no forward propagating normal power."));
+        }
+        ui.small(angle_text(tr("Refracted direction"), f.refraction));
+        if let Some((_, profile)) = &self.curve {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(S, tr("s reflectance"));
+                ui.colored_label(P, tr("p reflectance"));
+            });
+            ui.small(tr("Incidence 0° to 89.9° · reflected fraction 0 to 1. Dots are the exact current values; sampled curve is only a guide."));
+            chart(ui, profile, self.input.incidence, result, a);
+        }
+        ui.separator();
+        ui.strong(tr("Virtual return budget · normalized incident power"));
+        for (caption, value) in [
+            (tr("Reflected s contribution"), result.specular[0]),
+            (tr("Reflected p contribution"), result.specular[1]),
+            (tr("First-pass transmitted"), result.transmitted),
+            (tr("Already-escaped depolarized return"), result.escaped_return),
+            (tr("Unreturned"), result.unreturned),
+            (tr("Total return"), result.returned),
+        ] {
+            metric(ui, caption, value);
+        }
+        ui.small(tr("Total return plus unreturned equals one. First-pass transmission is a separate intermediate amount, not a fourth final contribution."));
+        ui.strong(tr("Two orthogonal ideal analyzer readings"));
+        metric(ui, tr("Selected analyzer"), result.analyzer_pair[0]);
+        metric(ui, tr("Orthogonal analyzer"), result.analyzer_pair[1]);
+        if let Some(d) = result.linear_polarization {
+            metric(ui, tr("Virtual degree of linear polarization"), d);
+        } else {
+            ui.small(tr("Degree of linear polarization is undefined without returned power."));
+        }
+        ui.small(tr("The two ideal analyzer readings sum to the modeled return. With pure incident s or p the crossed axis removes that specular term; with unpolarized incidence either reflected component can survive. Real paint can depolarize or retain polarization differently, and rough multi-angle surfaces and nonideal cameras are not modeled."));
+        ui.hyperlink_to(
+            tr("Oil-painting polarization measurements · Grillini et al. (2024)"),
+            "https://doi.org/10.1371/journal.pone.0303018",
+        );
+        ui.hyperlink_to(
+            tr("Reflection component separation · Nayar et al. (1997)"),
+            "https://cave.cs.columbia.edu/old/publications/pdfs/Nayar_IJCV97.pdf",
+        );
+    }
+}
+
+fn error(e: lab::Error) -> &'static str {
+    match e {
+        lab::Error::Index => tr("Invalid virtual refractive index; use finite values from 1 to 4."),
+        lab::Error::Incidence => tr("Invalid incidence; use a finite angle from 0° to 89.9°."),
+        lab::Error::Analyzer => tr("Invalid analyzer; use a finite angle from 0° to 180°."),
+        lab::Error::ReturnShare => tr("Invalid virtual return share; use a finite value from 0 to 1."),
+        lab::Error::Numerical => tr("Angular interface calculation outside the admitted numerical bounds."),
+    }
+}
+fn metric(ui: &mut Ui, label: &str, value: f64) {
+    ui.label(format!("{label}: {value:.8}"));
+}
+fn chart(ui: &mut Ui, profile: &[[f64; 2]; PROFILE_SAMPLES], incidence: f64, current: Observation, angles: Angles) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 480.), 128.), Sense::hover());
+    let painter = ui.painter_at(r);
+    painter.rect_filled(r, 1., ui.visuals().extreme_bg_color);
+    let x = |angle: f64| r.left() + r.width() * (angle / MAX_INCIDENCE) as f32;
+    let y = |v: f64| r.bottom() - r.height() * v as f32;
+    let point = |i: usize, v: f64| pos2(x(i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64), y(v));
+    for (axis, ink) in [(0, S), (1, P)] {
+        for (i, pair) in profile.windows(2).enumerate() {
+            painter.line_segment([point(i, pair[0][axis]), point(i + 1, pair[1][axis])], Stroke::new(1.5, ink));
+        }
+    }
+    for angle in [angles.brewster, angles.critical].into_iter().flatten().filter(|v| *v <= MAX_INCIDENCE) {
+        painter.line_segment(
+            [pos2(x(angle), r.top()), pos2(x(angle), r.bottom())],
+            Stroke::new(1., ui.visuals().widgets.noninteractive.bg_stroke.color),
+        );
+    }
+    let marker = x(incidence);
+    painter.line_segment(
+        [pos2(marker, r.top()), pos2(marker, r.bottom())],
+        Stroke::new(1., ui.visuals().selection.stroke.color),
+    );
+    painter.circle_filled(pos2(marker, y(current.boundary.reflected[0])), 3.5, S);
+    painter.circle_stroke(pos2(marker, y(current.boundary.reflected[1])), 4., Stroke::new(1.5, P));
+}
