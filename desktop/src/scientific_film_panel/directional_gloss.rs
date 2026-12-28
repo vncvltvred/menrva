@@ -19,17 +19,51 @@ pub(super) struct DirectionalGlossPanel {
     #[cfg(test)]
     rebuilds: u64,
     #[cfg(test)]
+    full_rebuilds: u64,
+    #[cfg(test)]
+    sweep_rebuilds: u64,
+    #[cfg(test)]
     buttons: [Option<Rect>; 5],
 }
 impl DirectionalGlossPanel {
     fn refresh_profile(&mut self) {
         let key = self.input.profile_key();
-        if self.cache.as_ref().is_none_or(|(old, _)| *old != key) {
+        if self.cache.as_ref().is_some_and(|(old, _)| *old == key) {
+            return;
+        }
+        if let Some((old, loaded)) = &mut self.cache
+            && old.surface == key.surface
+            && old.light == key.light
+            && loaded.as_ref().is_ok_and(|profile| profile.key == *old)
+        {
+            // A successful profile of this exact surface/light already
+            // owns the fixed contour and projected hemisphere mean.
+            // Re-admit only the changed viewer-polar sweep. A refusal
+            // retires the old result exactly like a full rebuild.
+            match lab::profile_sweep(key) {
+                Ok(sweep) => {
+                    if let Ok(profile) = loaded {
+                        profile.sweep = sweep;
+                        profile.key = key;
+                    }
+                }
+                Err(e) => *loaded = Err(e),
+            }
+            *old = key;
+            #[cfg(test)]
+            {
+                self.sweep_rebuilds += 1;
+            }
+        } else {
             self.cache = Some((key, lab::profile(key)));
             #[cfg(test)]
             {
-                self.rebuilds += 1;
+                self.full_rebuilds += 1;
             }
+        }
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
         }
     }
     #[cfg(test)]
@@ -364,6 +398,124 @@ fn energy_readout(ui: &mut Ui, e: EnergyEstimate) {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+    #[test]
+    fn native_directional_viewer_polar_update_reuses_exact_fixed_profile_and_preserves_actual_view() {
+        let (former_ctx, current_ctx) = (Context::default(), Context::default());
+        crate::look::install_fonts_now(&former_ctx);
+        crate::look::install_fonts_now(&current_ctx);
+        let (mut former, mut current) = (DirectionalGlossPanel::default(), DirectionalGlossPanel::default());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.5, 1800.));
+        let mut time = 0.;
+        let draw = |ctx: &Context, p: &mut DirectionalGlossPanel, time, events| {
+            ctx.clone()
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui)
+                })
+        };
+        let mut pair = |former: &mut DirectionalGlossPanel, current: &mut DirectionalGlossPanel, input: Input| {
+            time += 1. / 60.;
+            former.input = input;
+            current.input = input;
+            let key = input.profile_key();
+            // Literal former full profile calculation, admitted for this
+            // exact input key before drawing the same native controls.
+            former.cache = Some((key, lab::profile(key)));
+            let a = draw(&former_ctx, former, time, vec![]);
+            let b = draw(&current_ctx, current, time, vec![]);
+            assert_eq!(a.shapes, b.shapes, "actual chart geometry, scalar controls and fixed energy readout");
+            assert_eq!(former.buttons, current.buttons);
+            assert_eq!(former.evidence(), current.evidence());
+            let (old_key, old) = former.cache.as_ref().unwrap();
+            let (new_key, new) = current.cache.as_ref().unwrap();
+            assert_eq!(*old_key, *new_key);
+            assert_eq!(old, new);
+            let (old, new) = (old.as_ref().unwrap(), new.as_ref().unwrap());
+            for (a, b) in old.sweep.iter().zip(&new.sweep) {
+                assert_eq!((*a).map(f64::to_bits), (*b).map(f64::to_bits));
+            }
+            for (a, b) in old.contours.iter().flatten().zip(new.contours.iter().flatten()) {
+                assert_eq!((*a).map(f64::to_bits), (*b).map(f64::to_bits));
+            }
+            assert_eq!(old.projected_means.map(f64::to_bits), new.projected_means.map(f64::to_bits));
+            let a_jobs = former_ctx.tessellate(a.shapes, a.pixels_per_point);
+            let b_jobs = current_ctx.tessellate(b.shapes, b.pixels_per_point);
+            assert!(!a_jobs.is_empty());
+            assert_eq!(a_jobs.len(), b_jobs.len());
+            for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                assert_eq!(a.clip_rect, b.clip_rect);
+                let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) = (&a.primitive, &b.primitive)
+                else {
+                    panic!("actual directional plots and text use ordinary meshes");
+                };
+                assert_eq!(a.texture_id, b.texture_id);
+                assert_eq!(a.indices, b.indices);
+                assert_eq!(a.vertices, b.vertices);
+            }
+        };
+        let base = Input::default();
+        pair(&mut former, &mut current, base);
+        pair(&mut former, &mut current, base);
+        assert_eq!((current.rebuilds, current.full_rebuilds, current.sweep_rebuilds), (1, 1, 0));
+        let first = current.cache.as_ref().unwrap().1.as_ref().unwrap().clone();
+        let moved = Input { viewer: Direction { polar: 700, ..base.viewer }, ..base };
+        pair(&mut former, &mut current, moved);
+        assert_eq!((current.rebuilds, current.full_rebuilds, current.sweep_rebuilds), (2, 1, 1));
+        let held = current.cache.as_ref().unwrap().1.as_ref().unwrap().clone();
+        assert_ne!(held.sweep, first.sweep);
+        assert_eq!(held.contours, first.contours);
+        assert_eq!(held.projected_means, first.projected_means);
+        let view_budget = Input {
+            viewer: Direction { azimuth: 150, ..moved.viewer },
+            budget: lab::Budget { reflectance_ceiling: 0.31, directional_share: 0.82 },
+            ..moved
+        };
+        pair(&mut former, &mut current, view_budget);
+        assert_eq!((current.rebuilds, current.full_rebuilds, current.sweep_rebuilds), (2, 1, 1));
+        let changed_light = Input { light: Direction { polar: 500, ..view_budget.light }, ..view_budget };
+        pair(&mut former, &mut current, changed_light);
+        assert_eq!((current.rebuilds, current.full_rebuilds, current.sweep_rebuilds), (3, 2, 1));
+        let changed_shape =
+            Input { surface: lab::Surface { longitudinal: 0.27, ..changed_light.surface }, ..changed_light };
+        pair(&mut former, &mut current, changed_shape);
+        assert_eq!((current.rebuilds, current.full_rebuilds, current.sweep_rebuilds), (4, 3, 1));
+
+        // Real mirror-aligned viewer button changes only the viewer
+        // direction for the current exact shape/light profile. The
+        // native view may move its sample marker, never its fixed energy.
+        let before_mirror = current.cache.as_ref().unwrap().1.as_ref().unwrap().clone();
+        let at = current.buttons[3].unwrap().center();
+        let click_time = 2.;
+        let pointer = |pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        draw(&current_ctx, &mut current, click_time, pointer(true));
+        draw(&current_ctx, &mut current, click_time + 1. / 60., pointer(false));
+        assert_eq!(current.input.viewer.polar, current.input.light.polar);
+        assert_eq!((current.rebuilds, current.full_rebuilds, current.sweep_rebuilds), (5, 3, 2));
+        let mirror = current.cache.as_ref().unwrap().1.as_ref().unwrap();
+        assert_eq!(mirror, &lab::profile(current.input.profile_key()).unwrap());
+        assert_eq!(mirror.contours, before_mirror.contours);
+        assert_eq!(mirror.projected_means, before_mirror.projected_means);
+        assert_eq!(current.evidence().1.unwrap().current.lobe.highlight, 1.);
+
+        // Exercise refresh admission also directly: the normal UI rejects
+        // invalid inputs before this call, but a failed sweep must still
+        // replace the old cache with the same full-profile refusal, never
+        // relabel old bands as the refused viewer. A subsequent valid key
+        // cannot reuse an error as a successful fixed profile.
+        current.input.viewer.polar = lab::MAX_POLAR + 1;
+        current.refresh_profile();
+        assert_eq!(current.cache.as_ref().unwrap().1, Err(lab::Error::Viewer));
+        assert_eq!((current.rebuilds, current.full_rebuilds, current.sweep_rebuilds), (6, 3, 3));
+        current.input.viewer.polar = 350;
+        current.refresh_profile();
+        assert_eq!((current.rebuilds, current.full_rebuilds, current.sweep_rebuilds), (7, 4, 3));
+        assert_eq!(current.cache.as_ref().unwrap().1, lab::profile(current.input.profile_key()));
+    }
+
     #[test]
     fn native_directional_axes_view_budget_and_exact_cached_shape_study() {
         let mut p = DirectionalGlossPanel::default();

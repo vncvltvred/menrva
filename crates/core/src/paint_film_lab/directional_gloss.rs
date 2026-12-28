@@ -19,6 +19,12 @@ pub const ENERGY_RINGS: usize = 48;
 pub const ENERGY_AZIMUTHS: usize = 144;
 pub const ENERGY_SAMPLES: usize = ENERGY_RINGS * ENERGY_AZIMUTHS;
 
+#[cfg(test)]
+std::thread_local! {
+    // Actual sweep lobes, contour points and projected quadrature lobes.
+    static PROFILE_BUILD_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surface {
     /// Independent illustrative widths in the longitudinal/transverse slope
@@ -342,7 +348,7 @@ impl Profile {
         })
     }
 }
-pub fn profile(key: ProfileKey) -> Result<Profile, Error> {
+fn profile_context(key: ProfileKey) -> Result<([f64; 3], [Kernel; 2]), Error> {
     key.surface.valid()?;
     if !key.light.valid() {
         return Err(Error::Light);
@@ -350,15 +356,20 @@ pub fn profile(key: ProfileKey) -> Result<Profile, Error> {
     if key.viewer_polar > MAX_POLAR {
         return Err(Error::Viewer);
     }
-    let light = key.light.vector();
-    let kernels = [Kernel::new(key.surface), Kernel::new(key.surface.rotated_90())];
+    Ok((key.light.vector(), [Kernel::new(key.surface), Kernel::new(key.surface.rotated_90())]))
+}
+fn sweep_at(viewer_polar: u16, light: [f64; 3], kernels: [Kernel; 2]) -> Result<[[f64; 2]; SWEEP_POINTS], Error> {
     let mut sweep = [[0.; 2]; SWEEP_POINTS];
     for (j, row) in sweep.iter_mut().take(SWEEP_STEPS).enumerate() {
         let view =
-            Direction { polar: key.viewer_polar, azimuth: (j * usize::from(AZIMUTH_PERIOD) / SWEEP_STEPS) as u16 }
-                .vector();
+            Direction { polar: viewer_polar, azimuth: (j * usize::from(AZIMUTH_PERIOD) / SWEEP_STEPS) as u16 }.vector();
         let half = half_slope(light, view);
         for (value, kernel) in row.iter_mut().zip(kernels) {
+            #[cfg(test)]
+            PROFILE_BUILD_WORK.with(|work| {
+                let [sweep, contours, quadrature] = work.get();
+                work.set([sweep + 1, contours, quadrature]);
+            });
             let lobe = kernel.lobe(half);
             if !lobe.admitted() {
                 return Err(Error::Numerical);
@@ -367,9 +378,29 @@ pub fn profile(key: ProfileKey) -> Result<Profile, Error> {
         }
     }
     sweep[SWEEP_STEPS] = sweep[0];
+    Ok(sweep)
+}
+
+/// Exact independently admitted sweep for a new viewer polar angle.
+/// Contours and projected-disk quadrature are functions of the admitted
+/// surface/light only; the caller must retain those from a successful
+/// profile of the same exact shape/light, not an unrelated or refused one.
+pub fn profile_sweep(key: ProfileKey) -> Result<[[f64; 2]; SWEEP_POINTS], Error> {
+    let (light, kernels) = profile_context(key)?;
+    sweep_at(key.viewer_polar, light, kernels)
+}
+
+pub fn profile(key: ProfileKey) -> Result<Profile, Error> {
+    let (light, kernels) = profile_context(key)?;
+    let sweep = sweep_at(key.viewer_polar, light, kernels)?;
     let contours = kernels.map(|kernel| {
         let mut points = [[0.; 2]; SWEEP_POINTS];
         for (j, point) in points.iter_mut().take(SWEEP_STEPS).enumerate() {
+            #[cfg(test)]
+            PROFILE_BUILD_WORK.with(|work| {
+                let [sweep, contours, quadrature] = work.get();
+                work.set([sweep, contours + 1, quadrature]);
+            });
             let (s, c) = sin_cos_tenths((j * usize::from(AZIMUTH_PERIOD) / SWEEP_STEPS) as u16);
             let u = kernel.longitudinal * c;
             let v = kernel.transverse * s;
@@ -396,6 +427,11 @@ pub fn profile(key: ProfileKey) -> Result<Profile, Error> {
             let view = [radial * c, radial * s, z];
             let half = half_slope(light, view);
             for (sum, kernel) in sums.iter_mut().zip(kernels) {
+                #[cfg(test)]
+                PROFILE_BUILD_WORK.with(|work| {
+                    let [sweep, contours, quadrature] = work.get();
+                    work.set([sweep, contours, quadrature + 1]);
+                });
                 let lobe = kernel.lobe(half);
                 if !lobe.admitted() {
                     return Err(Error::Numerical);
@@ -441,6 +477,74 @@ mod tests {
         assert_eq!(x.current.envelope_per_sr, y.current.envelope_per_sr);
         assert_ne!(x.current.incident_weighted_index, y.current.incident_weighted_index);
     }
+    #[test]
+    fn native_directional_profile_polar_sweep_matches_full_exact_profile_without_contour_or_quadrature_work() {
+        fn pairs_bits(actual: &[[f64; 2]; SWEEP_POINTS], expected: &[[f64; 2]; SWEEP_POINTS]) {
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!((*a).map(f64::to_bits), (*b).map(f64::to_bits));
+            }
+        }
+        let base = Input::default();
+        for (surface, light) in [
+            (base.surface, base.light),
+            (Surface { longitudinal: 0.28, transverse: 0.28, orientation: 0 }, base.light),
+            (
+                Surface { longitudinal: MIN_ROUGHNESS, transverse: MAX_ROUGHNESS, orientation: 1799 },
+                Direction { polar: MAX_POLAR, azimuth: AZIMUTH_PERIOD - 1 },
+            ),
+            (base.surface.rotated_90(), Direction { polar: 0, azimuth: 0 }),
+        ] {
+            let initial_key = ProfileKey { surface, light, viewer_polar: 400 };
+            PROFILE_BUILD_WORK.with(|work| work.set([0; 3]));
+            let held = profile(initial_key).unwrap();
+            assert_eq!(
+                PROFILE_BUILD_WORK.with(std::cell::Cell::get),
+                [2 * SWEEP_STEPS, 2 * SWEEP_STEPS, 2 * ENERGY_SAMPLES]
+            );
+            for viewer_polar in [0, 1, 350, 400, 701, MAX_POLAR] {
+                let key = ProfileKey { viewer_polar, ..initial_key };
+                PROFILE_BUILD_WORK.with(|work| work.set([0; 3]));
+                let full = profile(key).unwrap();
+                assert_eq!(
+                    PROFILE_BUILD_WORK.with(std::cell::Cell::get),
+                    [2 * SWEEP_STEPS, 2 * SWEEP_STEPS, 2 * ENERGY_SAMPLES]
+                );
+                PROFILE_BUILD_WORK.with(|work| work.set([0; 3]));
+                let sweep = profile_sweep(key).unwrap();
+                assert_eq!(PROFILE_BUILD_WORK.with(std::cell::Cell::get), [2 * SWEEP_STEPS, 0, 0]);
+                pairs_bits(&sweep, &full.sweep);
+                for (a, b) in held.contours.iter().zip(&full.contours) {
+                    pairs_bits(a, b);
+                }
+                assert_eq!(held.projected_means.map(f64::to_bits), full.projected_means.map(f64::to_bits));
+                let reused = Profile { key, sweep, contours: held.contours, projected_means: held.projected_means };
+                assert_eq!(reused, full);
+                for budget in [
+                    Budget::default(),
+                    Budget { reflectance_ceiling: 0., directional_share: 1. },
+                    Budget { reflectance_ceiling: 1., directional_share: 1. },
+                ] {
+                    assert_eq!(reused.energy(budget), full.energy(budget));
+                }
+            }
+            assert_eq!(held.key, initial_key);
+        }
+        let key = base.profile_key();
+        for invalid in [
+            ProfileKey { viewer_polar: MAX_POLAR + 1, ..key },
+            ProfileKey { light: Direction { polar: MAX_POLAR + 1, azimuth: 0 }, viewer_polar: MAX_POLAR + 1, ..key },
+            ProfileKey {
+                surface: Surface { longitudinal: f64::NAN, ..key.surface },
+                viewer_polar: MAX_POLAR + 1,
+                ..key
+            },
+        ] {
+            PROFILE_BUILD_WORK.with(|work| work.set([0; 3]));
+            assert_eq!(profile_sweep(invalid).err(), profile(invalid).err());
+            assert_eq!(PROFILE_BUILD_WORK.with(std::cell::Cell::get), [0; 3]);
+        }
+    }
+
     #[test]
     fn equal_width_is_exactly_isotropic_and_axis_swap_quarter_turn_is_exact() {
         let base = Input::default();
