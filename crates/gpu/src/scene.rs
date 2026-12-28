@@ -238,7 +238,8 @@ struct MaterialUniform {
     /// Grain space from the model's (columns): framing units about its middle, or about the
     /// camera.
     space: [[f32; 4]; 4],
-    /// The amount, a source tile's side (grain space units), 1 with a source.
+    /// The amount, a source tile's side (grain space units), 1 with a source,
+    /// and 1 to keep the scalar for selected material's destination coverage.
     look: [f32; 4],
 }
 
@@ -927,6 +928,7 @@ struct Projector {
     seen_hiding_pipeline: wgpu::RenderPipeline,
     islands_pipeline: wgpu::RenderPipeline,
     dilate_pipeline: wgpu::RenderPipeline,
+    material_dilate_pipeline: wgpu::RenderPipeline,
     coverage_pipeline: wgpu::RenderPipeline,
     /// What may be reached when there is no selection: everywhere.
     everywhere: wgpu::TextureView,
@@ -946,6 +948,8 @@ struct Projector {
     white: wgpu::TextureView,
     #[cfg(test)]
     former_eager_material_look: bool,
+    #[cfg(test)]
+    former_material_destination_coverage: bool,
     #[cfg(test)]
     material_look_calls: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -975,7 +979,7 @@ struct Projector {
     #[cfg(test)]
     dilate_creations: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    selected_dilate_creations: std::sync::atomic::AtomicUsize,
+    external_dilate_creations: std::sync::atomic::AtomicUsize,
 }
 
 impl MeshView {
@@ -3166,10 +3170,19 @@ impl MeshView {
         };
         let has_source = if look.source.is_some() { 1.0 } else { 0.0 };
         let tile = (look.tile * TILE_UNITS_PER_PIXEL).max(1e-4);
+        // Color has already applied its selection to destination texels,
+        // after growing outside the islands. An unselected projection
+        // retains the former exact scalar/coverage path and internal bind.
+        let destination_coverage = self.within.is_some();
+        #[cfg(test)]
+        let destination_coverage = destination_coverage && !projector.former_material_destination_coverage;
         gpu.queue.write_buffer(
             uniform,
             0,
-            bytemuck::bytes_of(&MaterialUniform { space, look: [look.amount.clamp(0.0, 1.0), tile, has_source, 0.0] }),
+            bytemuck::bytes_of(&MaterialUniform {
+                space,
+                look: [look.amount.clamp(0.0, 1.0), tile, has_source, if destination_coverage { 1.0 } else { 0.0 }],
+            }),
         );
         let Some(look_bind) = projector.material_look_bind(gpu, slot, look.source, !gpu.is_lost() && gpu.errors() == 0)
         else {
@@ -3198,8 +3211,11 @@ impl MeshView {
             let carry = &projector.material_pipeline;
             projector.draw_in_parts(&mut pass, carry, &shown, drawn.as_deref(), self.texture_size);
         }
-        // grown past the islands' edges into the target, as the colour was
-        let Some(bind) = projector.dilation_bind(gpu, part, None) else { return };
+        // Grow the scalar at the same nearest island as Color. On a
+        // selected stroke binding 3 is the actual destination Color
+        // coverage, not its selection a second time or an unrestricted
+        // texel. This external view is bound for this pass only.
+        let Some(bind) = projector.dilation_bind(gpu, part, destination_coverage.then_some(coverage)) else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("dilate material"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3216,7 +3232,11 @@ impl MeshView {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&projector.dilate_pipeline);
+        pass.set_pipeline(if destination_coverage {
+            &projector.material_dilate_pipeline
+        } else {
+            &projector.dilate_pipeline
+        });
         pass.set_bind_group(0, bind.as_ref(), &[]);
         match &drawn {
             Some(parts) => draw_within(&mut pass, parts),
@@ -4163,31 +4183,35 @@ impl Projector {
             })
         };
         // drawn over the whole texture, with no model
-        let dilate_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("dilate stroke"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_full"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_dilate"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: stroke_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let dilation = |label, fragment| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_full"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: stroke_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let dilate_pipeline = dilation("dilate stroke", "fs_dilate");
+        let material_dilate_pipeline = dilation("dilate selected material", "fs_dilate_material");
         // nothing, over what was there
         let clear_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("clear stroke"),
@@ -4396,6 +4420,7 @@ impl Projector {
             seen_hiding_pipeline: pipeline("seen hiding", "vs_seen", "fs_seen_hiding", SEEN, true, None),
             islands_pipeline: pipeline("islands", "vs_islands", "fs_islands", ISLANDS, false, None),
             dilate_pipeline,
+            material_dilate_pipeline,
             coverage_pipeline,
             everywhere,
             layout,
@@ -4406,6 +4431,8 @@ impl Projector {
             plain_material_looks: std::array::from_fn(|_| std::sync::OnceLock::new()),
             #[cfg(test)]
             former_eager_material_look: false,
+            #[cfg(test)]
+            former_material_destination_coverage: false,
             #[cfg(test)]
             material_look_calls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -4430,7 +4457,7 @@ impl Projector {
             #[cfg(test)]
             dilate_creations: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            selected_dilate_creations: std::sync::atomic::AtomicUsize::new(0),
+            external_dilate_creations: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -4521,7 +4548,8 @@ impl Projector {
     /// uses the very same resources for one part: get both from this owner,
     /// not from an arbitrary caller. The Projector's scratch and islands
     /// are made once, and the mask here is its own everywhere texel.
-    /// A real external selection never enters the retained group.
+    /// Neither a real external selection nor the selected material's
+    /// destination Color coverage enters the retained group.
     fn dilation_bind<'a>(
         &'a self,
         gpu: &Gpu,
@@ -4543,7 +4571,7 @@ impl Projector {
             {
                 self.dilate_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if within.is_some() {
-                    self.selected_dilate_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.external_dilate_creations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             self.bind_within(gpu, scratch, Some(&island.view), within)
@@ -7671,6 +7699,255 @@ mod tests {
         assert_eq!(gpu.errors(), 0);
     }
 
+    fn native_selected_material_destination(gpu: &Gpu) {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        const SIDE: u32 = 64;
+        const SCREEN: u32 = 96;
+        // This geometrically visible quad ends its UV island exactly at
+        // x=16: the next two destination texels take its nearest edge
+        // texel (15,32) when Color is grown past the island.
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+             vt 0.0625 0.25\nvt 0.25 0.25\nvt 0.25 0.75\nvt 0.0625 0.75\nvn 0 0 1\n\
+             usemtl Paint\nf 1/1/1 2/2/1 3/3/1 4/4/1\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mesh.parts.len(), 1);
+        let brush_source =
+            material_source(gpu, 4, &[11, 95, 42, 230, 160, 52, 240, 77, 250, 81, 133, 34, 65, 210, 99, 188]).unwrap();
+        let blank = vec![0u8; (SIDE * SIDE * 4) as usize];
+        let mask = |values: [u8; 3]| {
+            let mut m = vec![0; (SIDE * SIDE) as usize];
+            let at = (32 * SIDE + 15) as usize;
+            m[at..at + 3].copy_from_slice(&values);
+            m
+        };
+        #[derive(Debug, PartialEq)]
+        struct Work {
+            pixels: Vec<Vec<u8>>,
+            undone: Vec<Vec<u8>>,
+            redone: Vec<Vec<u8>>,
+            footprint: Vec<IRect>,
+        }
+        let run = |selection: Option<&[u8]>, screen_alpha: u8, opacity: f32, patterned: bool, former: bool| {
+            let mut view = MeshView::with_samples(gpu, &mesh, SIDE, ALBEDO, 1);
+            let mut p = Projector::new(gpu);
+            p.former_material_destination_coverage = former;
+            view.projector = Some(p);
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            view.within = selection.map(|mask| material_source(gpu, SIDE, mask).unwrap());
+            let pixels: Vec<u8> = (0..SCREEN)
+                .flat_map(|y| {
+                    (0..SCREEN).flat_map(move |x| {
+                        let a = if patterned { (32 + ((x * 5 + y * 7) % 223)) as u8 } else { screen_alpha };
+                        [a, 0, 0, a]
+                    })
+                })
+                .collect();
+            let screen = gpu.texture_with_data(
+                &wgpu::TextureDescriptor {
+                    label: Some("actual projected material destination source"),
+                    size: wgpu::Extent3d { width: SCREEN, height: SCREEN, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: ALBEDO,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                &pixels,
+            );
+            let source = screen.create_view(&Default::default());
+            let target = |rgb| {
+                let mut doc = Document::new(SIDE, SIDE);
+                doc.background_visible = false;
+                let mut canvas = Canvas::new(gpu, &doc).unwrap();
+                canvas.render(gpu, &mut doc, None);
+                assert_eq!(canvas.read_layer(gpu, doc.current()).unwrap(), blank);
+                canvas.begin_drawn_stroke(doc.current(), StrokeStyle::new(StrokeTool::Paint, rgb, opacity));
+                (doc, canvas)
+            };
+            let mut targets = [target([1.0, 0.0, 0.0]), target([0.25; 3]), target([0.75; 3])];
+            let mut e = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("actual destination Color") });
+            let reach = view.project_stroke(
+                gpu,
+                &mut e,
+                0,
+                &source,
+                IRect::from_size(SCREEN, SCREEN),
+                SCREEN,
+                SCREEN,
+                targets[0].1.stroke_target(),
+            );
+            gpu.queue.submit([e.finish()]);
+            assert!(reach.x1 >= 18 && reach.y0 < 32 && reach.y1 > 32);
+            let footprint = view.footprint(gpu, targets[0].1.stroke_view(), reach).unwrap();
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("actual linked destination material"),
+            });
+            for slot in 0..2 {
+                let look = MaterialLook {
+                    amount: [0.25, 0.75][slot],
+                    source: patterned.then_some(&brush_source),
+                    tile: 110.0 + slot as f32 * 37.0,
+                    follows_camera: slot == 1,
+                };
+                if slot == 1 && !patterned {
+                    // Also test the real partial carry/scissor/halo
+                    // path around the destination selection edge.
+                    view.carry_material(
+                        gpu,
+                        &mut e,
+                        0,
+                        slot,
+                        targets[0].1.stroke_view(),
+                        &look,
+                        targets[slot + 1].1.stroke_target(),
+                        &[IRect::new(8, 24, 24, 40)],
+                        true,
+                    );
+                } else {
+                    view.project_material(
+                        gpu,
+                        &mut e,
+                        0,
+                        slot,
+                        targets[0].1.stroke_view(),
+                        &look,
+                        targets[slot + 1].1.stroke_target(),
+                    );
+                }
+            }
+            gpu.queue.submit([e.finish()]);
+            // The same Color footprint is used for all three channels,
+            // exactly as the core linking path does at pen lift.
+            let mut work = Work { pixels: Vec::new(), undone: Vec::new(), redone: Vec::new(), footprint };
+            for (doc, canvas) in &mut targets {
+                let id = doc.current();
+                let prior = canvas.steps_made();
+                canvas.stroke_drawn(reach);
+                canvas.end_stroke_within(work.footprint.clone());
+                canvas.render(gpu, doc, None);
+                let pixels = canvas.read_layer(gpu, id).unwrap();
+                if work.footprint.is_empty() {
+                    assert_eq!(canvas.steps_made(), prior);
+                    assert!(canvas.undo_step().is_none());
+                    assert_eq!(pixels, blank);
+                    work.undone.push(pixels.clone());
+                    work.redone.push(pixels.clone());
+                } else {
+                    assert_eq!(canvas.steps_made(), prior + 1);
+                    assert!(canvas.undo_step().is_some());
+                    canvas.undo();
+                    canvas.render(gpu, doc, None);
+                    work.undone.push(canvas.read_layer(gpu, id).unwrap());
+                    assert!(canvas.redo_step().is_some());
+                    canvas.redo();
+                    canvas.render(gpu, doc, None);
+                    work.redone.push(canvas.read_layer(gpu, id).unwrap());
+                }
+                work.pixels.push(pixels);
+            }
+            assert_eq!(gpu.errors(), 0);
+            work
+        };
+        let at = |bytes: &[u8], x: u32| {
+            let i = ((32 * SIDE + x) * 4) as usize;
+            <[u8; 4]>::try_from(&bytes[i..i + 4]).unwrap()
+        };
+        let first = mask([255, 0, 0]);
+        let old = run(Some(&first), 255, 1.0, false, true);
+        assert_eq!(old.footprint, vec![IRect::new(8, 32, 16, 40)]);
+        assert_eq!(at(&old.pixels[0], 15), [255, 0, 0, 255]);
+        for x in [16, 17] {
+            assert_eq!(at(&old.pixels[0], x), [0; 4]);
+            assert_eq!(at(&old.pixels[1], x), [64, 64, 64, 255]);
+            assert_eq!(at(&old.pixels[2], x), [191, 191, 191, 255]);
+            // This is the actual former undo failure: leaked material
+            // lies beyond the Color snapshot and remains on undo.
+            assert_eq!(at(&old.undone[1], x), [64, 64, 64, 255]);
+            assert_eq!(at(&old.undone[2], x), [191, 191, 191, 255]);
+        }
+        let reverse = mask([0, 255, 0]);
+        let old_reverse = run(Some(&reverse), 255, 1.0, false, true);
+        assert_eq!(at(&old_reverse.pixels[0], 16), [255, 0, 0, 255]);
+        assert_eq!(at(&old_reverse.pixels[1], 16), [0; 4], "former reverse edge loses material entirely");
+
+        // Mixed / reversed / zero selections, plus actual stroke opacity
+        // and partial selection multiplying Color coverage once.
+        for (values, screen_alpha, opacity, expected) in [
+            ([255, 0, 0], 255, 1.0, [255, 0, 0]),
+            ([128, 255, 0], 255, 1.0, [128, 255, 0]),
+            ([0, 128, 255], 255, 1.0, [0, 128, 255]),
+            ([0, 0, 255], 255, 1.0, [0, 0, 255]),
+            ([0, 0, 0], 255, 1.0, [0, 0, 0]),
+            ([0, 128, 0], 128, 0.5, [0, 32, 0]),
+        ] {
+            let current = run(Some(&mask(values)), screen_alpha, opacity, false, false);
+            for (i, a) in expected.into_iter().enumerate() {
+                let x = 15 + i as u32;
+                assert_eq!(at(&current.pixels[0], x), [a, 0, 0, a]);
+                let rough = (a as f32 * 0.25).round() as u8;
+                let metal = (a as f32 * 0.75).round() as u8;
+                // The existing half-float or byte stroke scratch may
+                // quantize the source amount by one byte, but coverage
+                // must be exactly that of Color, never multiplied twice.
+                for (slot, v) in [(1, rough), (2, metal)] {
+                    let p = at(&current.pixels[slot], x);
+                    assert_eq!(p[3], a);
+                    assert!(p[..3].iter().all(|&c| c.abs_diff(v) <= 1 && c <= a));
+                    if a == 0 {
+                        assert_eq!(p, [0; 4]);
+                    }
+                }
+            }
+            for (k, color) in current.pixels[0].chunks_exact(4).enumerate() {
+                for slot in [1, 2] {
+                    let p = &current.pixels[slot][k * 4..k * 4 + 4];
+                    assert_eq!(p[3], color[3], "every linked destination has the exact Color alpha");
+                    if color[3] == 0 {
+                        assert_eq!(p, &[0; 4]);
+                    } else {
+                        let x = (k as u32 % SIDE) as i32;
+                        let y = (k as u32 / SIDE) as i32;
+                        assert!(current.footprint.iter().any(|r| r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1));
+                    }
+                }
+            }
+            assert!(current.undone.iter().all(|p| p == &blank));
+            assert_eq!(current.redone, current.pixels);
+        }
+        // Full selection is numerically identical to no selection,
+        // including all interior and seam-growth bytes with varying
+        // stroke alpha, source pattern, material amount and camera flag.
+        let all = vec![255; (SIDE * SIDE) as usize];
+        let unrestricted = run(None, 255, 1.0, true, true);
+        assert_eq!(run(None, 255, 1.0, true, false), unrestricted);
+        assert_eq!(run(Some(&all), 255, 1.0, true, false), unrestricted);
+        eprintln!("NATIVE SELECTED MATERIAL DESTINATION AND EXACT UNDO EXECUTED: half={}", gpu.draws_half_floats());
+    }
+
+    #[test]
+    fn native_selected_material_destination_coverage_and_linked_undo() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE SELECTED MATERIAL DESTINATION");
+        };
+        native_selected_material_destination(&gpu);
+    }
+
+    #[test]
+    fn native_selected_material_destination_coverage_old_gpu_and_linked_undo() {
+        let Ok(gpu) = Gpu::headless_old() else {
+            return eprintln!("SKIPPED NATIVE SELECTED MATERIAL DESTINATION OLD GPU");
+        };
+        assert!(!gpu.draws_half_floats());
+        native_selected_material_destination(&gpu);
+    }
+
     #[test]
     fn native_unselected_dilation_keeps_only_internal_part_owner_and_actual_paint_grain_bytes() {
         use crate::{Canvas, StrokeStyle, StrokeTool};
@@ -7863,16 +8140,16 @@ mod tests {
             }
             let p = view.projector.as_ref().unwrap();
             let count = |x: &std::sync::atomic::AtomicUsize| x.load(std::sync::atomic::Ordering::Relaxed);
-            let work = (count(&p.dilate_calls), count(&p.dilate_creations), count(&p.selected_dilate_creations));
+            let work = (count(&p.dilate_calls), count(&p.dilate_creations), count(&p.external_dilate_creations));
             assert!(p.dilation_bind(&gpu, usize::MAX, None).is_none());
-            assert_eq!(work, (count(&p.dilate_calls), count(&p.dilate_creations), count(&p.selected_dilate_creations)));
+            assert_eq!(work, (count(&p.dilate_calls), count(&p.dilate_creations), count(&p.external_dilate_creations)));
             (results, work)
         };
         let (former, before) = run(true);
         let (current, after) = run(false);
         assert_eq!(former, current, "actual color, both material channels, grain and full model pixels");
-        assert_eq!(before, (24, 24, 2));
-        assert_eq!(after, (24, 4, 2), "two exact internal island groups, two temporary selected groups");
+        assert_eq!(before, (24, 24, 6));
+        assert_eq!(after, (24, 8, 6), "two internal islands, two temporary masks and four temporary Color coverages");
         assert_eq!(gpu.errors(), 0);
     }
 

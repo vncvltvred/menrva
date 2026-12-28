@@ -248,6 +248,43 @@ fn fs_dilate(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return best * kept(p);
 }
 
+// Linked material dilation when Color has a selection. The Color
+// stroke is already masked at its destination, not at the nearest
+// island texel. Keep the exact nearest-island traversal and fetch the
+// destination coverage from binding 3 (the Color stroke, not a mask).
+// R is the previous premultiplied amount, G the unassociated amount,
+// A the already-masked coverage at that island texel.
+@fragment
+fn fs_dilate_material(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    var found = textureLoad(nearest, p, 0).r > 0.5;
+    var best = vec4<f32>(0.0);
+    if (found) {
+        best = textureLoad(stroke, p, 0);
+    } else {
+        let size = vec2<i32>(textureDimensions(stroke));
+        var best_d = 1000000;
+        for (var dy = -DILATE; dy <= DILATE; dy++) {
+            for (var dx = -DILATE; dx <= DILATE; dx++) {
+                let q = p + vec2<i32>(dx, dy);
+                let d = dx * dx + dy * dy;
+                if (all(q >= vec2<i32>(0)) && all(q < size) && d < best_d && textureLoad(nearest, q, 0).r > 0.5) {
+                    best = textureLoad(stroke, q, 0);
+                    best_d = d;
+                    found = true;
+                }
+            }
+        }
+    }
+    let cover = textureLoad(within, p, 0).a;
+    // Where coverage agrees (including inside an island), keep the
+    // exact former quantized premultiplied value. Otherwise use the
+    // separately kept scalar against destination alpha once. It remains
+    // available even when the nearest texel's own selection was zero.
+    let v = select(best.g * cover, best.r, cover == best.a);
+    return select(vec4<f32>(0.0), vec4<f32>(v, v, v, cover), found && cover > 0.0);
+}
+
 // ---- a stroke's roughness or metalness: the colour's coverage (binding 1, in the texture's
 // space) carrying the brush's amount, through its source seen from the model's three axes; and
 // a stroke's grain, read the same way -----------------------------------------------------------
@@ -256,7 +293,8 @@ struct Material {
     // grain space from the model's (columns): framing units about the model's middle, or about
     // the camera and turned with it when the grain follows the camera
     space: mat4x4<f32>,
-    // the amount, one source tile's side (grain space units), and 1 when there is a source
+    // the amount, one source tile's side (grain space units), 1 when there is a source,
+    // and 1 when material dilation needs the unassociated scalar for destination coverage
     look: vec4<f32>,
 }
 
@@ -310,8 +348,9 @@ fn fs_material(i: MaterialOut) -> @location(0) vec4<f32> {
         let n = normalize(i.normal);
         amount = amount * from_three_axes(i.framed, n, max(material.look.y, 1e-4));
     }
-    let v = clamp(amount, 0.0, 1.0) * cover;
-    return vec4<f32>(v, v, v, cover);
+    let scalar = clamp(amount, 0.0, 1.0);
+    let v = scalar * cover;
+    return vec4<f32>(v, select(v, scalar, material.look.w > 0.5), v, cover);
 }
 
 // each texel the grain where its surface is (the source read along the model's three axes),
