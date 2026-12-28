@@ -97,9 +97,17 @@ even with E=0. These are exact mechanism-discriminating controls.
 
 An explicit Load/replay admits the draft, then compares up to 256 pulses.
 Negative/invalid height, ratio or rates remain refused, and the prior
-admitted comparison is unchanged. Returning or resetting uses the original
-profile, not real elapsed drying time. No automatic simulation occurs on
-idle frames. A pulse uses bounded arrays for old-source demands and at
+admitted comparison is unchanged. The labelled loaded reference conditions
+retain the actual admitted annular count, peak height and retention cap,
+and the validated authored pigment distribution and active ratios even
+when the draft changes or is refused. **Copy loaded rim chart data (TSV)**
+exports those exact inputs, the per-annulus initial height and authored
+ratio, integer seed and current/control stock ledgers, and the current
+loaded pulse count and rates. The authored ratio is not inferred from the
+floored initial mobile stock; an inactive other ratio remains inactive.
+This is chart data, not measured precision or a full pulse-history archive.
+Returning or resetting uses the original profile, not real elapsed drying
+time. No automatic simulation occurs on idle frames. A pulse uses bounded arrays for old-source demands and at
 most 64 cells/63 faces, not a canvas-size field.
 
 The charts use discrete radial bins. Solvent height has fixed 0–1024

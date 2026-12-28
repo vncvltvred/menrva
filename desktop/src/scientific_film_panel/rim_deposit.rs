@@ -24,6 +24,12 @@ impl Shape {
             Self::Tapered => tr("Tapered reference"),
         }
     }
+    fn receipt_name(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",       // i18n: literal — canonical TSV selector.
+            Self::Tapered => "tapered", // i18n: literal — canonical TSV selector.
+        }
+    }
     fn height(self, peak: u16, i: usize, n: usize) -> u16 {
         match self {
             Self::Flat => peak,
@@ -45,6 +51,13 @@ impl Pigment {
             Self::Uniform => tr("Uniform pigment ratio"),
             Self::Center => tr("Pigment-rich center"),
             Self::Rim => tr("Pigment-rich rim"),
+        }
+    }
+    fn receipt_name(self) -> &'static str {
+        match self {
+            Self::Uniform => "uniform", // i18n: literal — canonical TSV selector.
+            Self::Center => "center",   // i18n: literal — canonical TSV selector.
+            Self::Rim => "rim",         // i18n: literal — canonical TSV selector.
         }
     }
 }
@@ -74,6 +87,15 @@ impl Default for Draft {
     }
 }
 impl Draft {
+    fn ratio_at(self, i: usize, n: usize) -> u16 {
+        let rich = match self.pigment {
+            Pigment::Uniform => true,
+            Pigment::Center => i < n.div_ceil(2),
+            Pigment::Rim => i >= n.div_ceil(2),
+        };
+        if rich { self.rich } else { self.other }
+    }
+
     fn seed(self) -> Result<Field, lab::Error> {
         let n = usize::from(self.count);
         if !(2..=lab::MAX_CELLS).contains(&n) {
@@ -83,15 +105,32 @@ impl Draft {
         let mut ps = Vec::with_capacity(n);
         for i in 0..n {
             hs.push(self.shape.height(self.peak, i, n));
-            let rich = match self.pigment {
-                Pigment::Uniform => true,
-                Pigment::Center => i < n.div_ceil(2),
-                Pigment::Rim => i >= n.div_ceil(2),
-            };
-            ps.push(if rich { self.rich } else { self.other });
+            ps.push(self.ratio_at(i, n));
         }
         Field::from_profile(&hs, &ps, self.retention)
     }
+}
+/// The validated source beside the chart, not the editable draft.
+/// Authored ratios and actual rounded integer stocks are distinct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoadedSource {
+    annuli: usize,
+    shape: Shape,
+    peak: u32,
+    retention: u16,
+    pigment: Pigment,
+    rich: u16,
+    other: Option<u16>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct SourceHits {
+    shape: [Option<Rect>; 2],
+    pigment: [Option<Rect>; 3],
+    // Count, peak, rich, other, retention.
+    values: [Option<egui::Id>; 5],
+    copy: Option<Rect>,
 }
 pub(super) struct RimDepositPanel {
     draft: Draft,
@@ -103,6 +142,8 @@ pub(super) struct RimDepositPanel {
     notice: Option<lab::Error>,
     #[cfg(test)]
     buttons: [Option<Rect>; 5],
+    #[cfg(test)]
+    source_hits: SourceHits,
 }
 impl Default for RimDepositPanel {
     fn default() -> Self {
@@ -119,6 +160,8 @@ impl Default for RimDepositPanel {
             notice: None,
             #[cfg(test)]
             buttons: [None; 5],
+            #[cfg(test)]
+            source_hits: SourceHits::default(),
         }
     }
 }
@@ -154,6 +197,89 @@ impl RimDepositPanel {
             Err(e) => self.notice = Some(e),
         }
     }
+    fn loaded_height(&self, i: usize) -> u32 {
+        self.seed.reference()[i] / self.seed.annular_area(i).unwrap()
+    }
+
+    fn loaded_source(&self) -> LoadedSource {
+        let annuli = self.seed.cells().len();
+        LoadedSource {
+            annuli,
+            shape: self.loaded.shape,
+            peak: (0..annuli).map(|i| self.loaded_height(i)).max().unwrap_or_default(),
+            retention: self.seed.retention(),
+            pigment: self.loaded.pigment,
+            rich: self.loaded.rich,
+            other: (self.loaded.pigment != Pigment::Uniform).then_some(self.loaded.other),
+        }
+    }
+
+    fn loaded_chart_receipt(&self) -> String {
+        use std::fmt::Write as _;
+        let source = self.loaded_source();
+        let rates = self.loaded.rates;
+        let other = source.other.map_or_else(|| "inactive".to_owned(), |v| v.to_string()); // i18n: literal — canonical TSV value.
+        let mut out = format!(
+            "Evaporative rim — loaded source and chart data, exact virtual stock units; not artwork, measured time, height or pigment chemistry.\nLoaded pulses\t{}\nAnnuli\t{}\nProjected total area (pi omitted)\t{}\nHeight profile\t{}\nInitial peak height (virtual)\t{}\nMobile retention ratio (per 1024 solvent)\t{}\nPigment distribution\t{}\nAuthored rich/uniform pigment ratio (per 1024 solvent)\t{}\nAuthored other pigment ratio (per 1024 solvent)\t{}\nBase loss demand per area\t{}\nAdditional rim loss demand per area\t{}\nActive replenishment weight (per 1024)\t{}\nControl replenishment weight (per 1024)\t0\nShared deposit density scale\t{}\n", // i18n: literal — canonical scientific TSV schema.
+            self.current.receipts.len(),
+            source.annuli,
+            self.seed.total_area(),
+            source.shape.receipt_name(),
+            source.peak,
+            source.retention,
+            source.pigment.receipt_name(),
+            source.rich,
+            other,
+            rates.base,
+            rates.edge,
+            rates.replenishment,
+            shared_deposit_scale(&self.current.after, &self.control.after)
+        );
+        out.push_str("Authored initial ratio is not re-inferred from floored initial mobile stock. Both columns use the same admitted seed and loss demand; the control removes replenishment alone.\n"); // i18n: literal — canonical scientific TSV provenance.
+        out.push_str("annulus_from_center\tarea\tinitial_height\tauthored_pigment_ratio_per_1024\tseed_solvent\tseed_mobile\tseed_deposit\tactive_solvent\tactive_mobile\tactive_deposit\tcontrol_solvent\tcontrol_mobile\tcontrol_deposit\n"); // i18n: literal — canonical scientific TSV schema.
+        for i in 0..source.annuli {
+            let s = self.seed.cells()[i];
+            let a = self.current.after.cells()[i];
+            let b = self.control.after.cells()[i];
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                i + 1,
+                self.seed.annular_area(i).unwrap(),
+                self.loaded_height(i),
+                self.loaded.ratio_at(i, source.annuli),
+                s.solvent,
+                s.mobile,
+                s.deposited,
+                a.solvent,
+                a.mobile,
+                a.deposited,
+                b.solvent,
+                b.mobile,
+                b.deposited
+            );
+        }
+        out.push_str("inventory\tinitial_solvent\tretained_solvent\temitted_solvent\tinitial_pigment\tmobile_pigment\tdeposited_pigment\n"); // i18n: literal — canonical scientific TSV schema.
+        for (label, field) in [
+            ("seed", &self.seed),
+            ("with_replenishment", &self.current.after),
+            ("without_replenishment", &self.control.after),
+        ] {
+            let i = field.inventory();
+            let _ = writeln!(
+                out,
+                "{label}\t{}\t{}\t{}\t{}\t{}\t{}",
+                i.initial_solvent,
+                i.retained_solvent,
+                i.emitted_solvent,
+                i.initial_pigment,
+                i.mobile_pigment,
+                i.deposited_pigment
+            );
+        }
+        out
+    }
+
     #[cfg(test)]
     pub(super) fn evidence(&self) -> (Field, Rates, Study, Study) {
         (self.seed.clone(), self.loaded.rates, self.current.clone(), self.control.clone())
@@ -163,31 +289,57 @@ impl RimDepositPanel {
         self.buttons.get(i).copied().flatten()
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
+        #[cfg(test)]
+        {
+            self.source_hits = SourceHits::default();
+        }
         ui.strong(tr("Evaporative pigment rim · fixed footprint"));
         ui.small(tr("A detached annular experiment inspired by the coffee-ring phenomenon. Differential solvent loss can request radial replenishment, transporting mobile pigment before local capture. The comparison removes replenishment alone. Neither column solves an actual pinned meniscus, vapor field, coating preparation, measured drying time, or a painting layer."));
         ui.separator();
         ui.strong(tr("Virtual footprint draft"));
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Annuli"));
-            ui.add(egui::DragValue::new(&mut self.draft.count).range(2..=lab::MAX_CELLS as u16));
-            for s in Shape::ALL {
-                ui.selectable_value(&mut self.draft.shape, s, s.name());
+            let _count = ui.add(egui::DragValue::new(&mut self.draft.count).range(2..=lab::MAX_CELLS as u16));
+            for (_i, s) in Shape::ALL.into_iter().enumerate() {
+                let _shape = ui.selectable_value(&mut self.draft.shape, s, s.name());
+                #[cfg(test)]
+                {
+                    self.source_hits.shape[_i] = Some(_shape.rect);
+                }
             }
             ui.label(tr("Reference peak height"));
-            ui.add(egui::DragValue::new(&mut self.draft.peak).range(0..=lab::MAX_HEIGHT).speed(4));
+            let _peak = ui.add(egui::DragValue::new(&mut self.draft.peak).range(0..=lab::MAX_HEIGHT).speed(4));
+            #[cfg(test)]
+            {
+                self.source_hits.values[0] = Some(_count.id);
+                self.source_hits.values[1] = Some(_peak.id);
+            }
         });
         ui.horizontal_wrapped(|ui| {
-            for p in Pigment::ALL {
-                ui.selectable_value(&mut self.draft.pigment, p, p.name());
+            for (_i, p) in Pigment::ALL.into_iter().enumerate() {
+                let _pigment = ui.selectable_value(&mut self.draft.pigment, p, p.name());
+                #[cfg(test)]
+                {
+                    self.source_hits.pigment[_i] = Some(_pigment.rect);
+                }
             }
             ui.label(tr("Rich / uniform pigment ratio"));
-            ui.add(egui::DragValue::new(&mut self.draft.rich).range(0..=lab::ONE));
+            let _rich = ui.add(egui::DragValue::new(&mut self.draft.rich).range(0..=lab::ONE));
             ui.add_enabled_ui(self.draft.pigment != Pigment::Uniform, |ui| {
                 ui.label(tr("Other pigment ratio"));
-                ui.add(egui::DragValue::new(&mut self.draft.other).range(0..=lab::ONE));
+                let _other = ui.add(egui::DragValue::new(&mut self.draft.other).range(0..=lab::ONE));
+                #[cfg(test)]
+                {
+                    self.source_hits.values[3] = Some(_other.id);
+                }
             });
             ui.label(tr("Mobile retention ratio"));
-            ui.add(egui::DragValue::new(&mut self.draft.retention).range(0..=lab::ONE));
+            let _retention = ui.add(egui::DragValue::new(&mut self.draft.retention).range(0..=lab::ONE));
+            #[cfg(test)]
+            {
+                self.source_hits.values[2] = Some(_rich.id);
+                self.source_hits.values[4] = Some(_retention.id);
+            }
         });
         ui.small(tr("Annulus i, from zero, has projected area 2i+1 with the common π factor omitted. Solvent height is stock divided by area. Pigment ratios are virtual stock per 1024 solvent; after each pulse any mobile excess above the local solvent-dependent retention limit is placed in its immutable deposit."));
         ui.horizontal_wrapped(|ui| {
@@ -258,12 +410,13 @@ impl RimDepositPanel {
         }
         let a = self.current.after.inventory();
         let b = self.control.after.inventory();
+        let source = self.loaded_source();
         ui.monospace(format!(
             "{} {}/{} · {} · {} {}",
             tr("Loaded pulses"),
             self.current.receipts.len(),
             lab::MAX_PULSES,
-            self.loaded.shape.name(),
+            source.shape.name(),
             tr("Projected total area"),
             self.seed.total_area()
         ));
@@ -275,6 +428,36 @@ impl RimDepositPanel {
             tr("Replenishment"),
             self.loaded.rates.replenishment
         ));
+        ui.strong(tr("Loaded reference conditions"));
+        ui.monospace(format!(
+            "{} {} · {} {} · {} {}/{}",
+            tr("Loaded annuli"),
+            source.annuli,
+            tr("Initial peak height"),
+            source.peak,
+            tr("Loaded mobile retention ratio"),
+            source.retention,
+            lab::ONE
+        ));
+        let other = source.other.map_or_else(|| tr("Inactive").to_owned(), |v| format!("{v}/{}", lab::ONE));
+        ui.monospace(format!(
+            "{}: {} · {} {}/{} · {} {}",
+            tr("Loaded pigment distribution"),
+            source.pigment.name(),
+            tr("Authored rich / uniform ratio"),
+            source.rich,
+            lab::ONE,
+            tr("Authored other ratio"),
+            other
+        ));
+        let copy = ui.button(tr("Copy loaded rim chart data (TSV)"));
+        #[cfg(test)]
+        {
+            self.source_hits.copy = Some(copy.rect);
+        }
+        if copy.clicked() {
+            ui.ctx().copy_text(self.loaded_chart_receipt());
+        }
         ui.small(tr("The second sample retains the same seed, virtual capture rule and authored loss demand with replenishment zero. Actual admitted evaporation can differ because local solvent stocks differ. This is not a model of a receding contact line."));
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(SEED, tr("Reference seed"));
@@ -515,6 +698,264 @@ fn deposit_maps(ui: &mut Ui, p: &RimDepositPanel, scale: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_rim_loaded_source_conditions_and_exact_chart_clipboard_survive_draft_and_refusal() {
+        use egui::{
+            Event, FullOutput, Modifiers, OutputCommand, PointerButton, Pos2, RawInput, Shape as EguiShape,
+            accesskit::{Action, ActionData, ActionRequest, TreeId},
+        };
+        let mut p = RimDepositPanel::default();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 2300.));
+        let mut time = 0.;
+        let mut frame = |p: &mut RimDepositPanel, events| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui)
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |p: &mut RimDepositPanel,
+                     at: Pos2,
+                     frame: &mut dyn FnMut(&mut RimDepositPanel, Vec<Event>) -> FullOutput| {
+            assert!(screen.contains(at));
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let _ = frame(p, pointer(true));
+            let out = frame(p, pointer(false));
+            let _ = frame(p, vec![]);
+            out
+        };
+        let set = |p: &mut RimDepositPanel,
+                   field: usize,
+                   value: u16,
+                   frame: &mut dyn FnMut(&mut RimDepositPanel, Vec<Event>) -> FullOutput| {
+            let id = p.source_hits.values[field].unwrap();
+            let _ = frame(
+                p,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetValue,
+                    target_tree: TreeId::ROOT,
+                    target_node: id.accesskit_id(),
+                    data: Some(ActionData::NumericValue(f64::from(value))),
+                })],
+            );
+            let _ = frame(p, vec![]);
+        };
+        let copy = |p: &mut RimDepositPanel, frame: &mut dyn FnMut(&mut RimDepositPanel, Vec<Event>) -> FullOutput| {
+            let at = p.source_hits.copy.unwrap().center();
+            click(p, at, frame)
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .expect("actual native loaded rim clipboard action")
+        };
+        fn has_text(shape: &EguiShape, query: &str) -> bool {
+            match shape {
+                EguiShape::Text(t) => t.galley.text() == query,
+                EguiShape::Vec(children) => children.iter().any(|s| has_text(s, query)),
+                _ => false,
+            }
+        }
+        let visible = |out: &FullOutput, expected: &str| out.shapes.iter().any(|s| has_text(&s.shape, expected));
+        let original_height = "Loaded annuli 16 · Initial peak height 768 · Loaded mobile retention ratio 256/1024";
+        let original_pigment = "Loaded pigment distribution: Uniform pigment ratio · Authored rich / uniform ratio 96/1024 · Authored other ratio Inactive";
+        let _ = frame(&mut p, vec![]);
+        let _ = frame(&mut p, vec![]);
+        let at = p.button_rect(1).unwrap().center();
+        click(&mut p, at, &mut frame);
+        let original = p.evidence();
+        let original_source = p.loaded_source();
+        assert_eq!(original.2.receipts.len(), 1);
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, original_height));
+        assert!(visible(&out, original_pigment));
+        let previous = copy(&mut p, &mut frame);
+        assert_eq!(previous, p.loaded_chart_receipt());
+        assert!(previous.contains("Authored other pigment ratio (per 1024 solvent)\tinactive\n"));
+        let initial_stock = p.seed.inventory();
+        assert_eq!((initial_stock.initial_solvent, initial_stock.initial_pigment), (106488, 9978));
+        let mut rows = previous.lines().skip_while(|line| !line.starts_with("annulus_from_center\t"));
+        let second_row: Vec<u32> = rows.nth(2).unwrap().split('\t').map(|v| v.parse().unwrap()).collect();
+        // Actual default tapered annulus 2 height 765; ratio 96 was
+        // authored, while floor(2295*96/1024)=215 is the admitted stock.
+        assert_eq!(&second_row[..7], &[2, 3, 765, 96, 2295, 215, 0]);
+        assert_ne!(f64::from(second_row[5]) * 1024. / f64::from(second_row[4]), 96.);
+
+        // Native selectors and numeric controls author a substantially
+        // different draft. No admitted field or clipboard source changes.
+        let at = p.source_hits.shape[0].unwrap().center();
+        click(&mut p, at, &mut frame);
+        let at = p.source_hits.pigment[2].unwrap().center();
+        click(&mut p, at, &mut frame);
+        for (field, value) in [(0, 4), (1, 512), (2, 256), (3, 32), (4, 128)] {
+            set(&mut p, field, value, &mut frame);
+        }
+        assert_eq!(
+            (
+                p.draft.count,
+                p.draft.shape,
+                p.draft.peak,
+                p.draft.pigment,
+                p.draft.rich,
+                p.draft.other,
+                p.draft.retention
+            ),
+            (4, Shape::Flat, 512, Pigment::Rim, 256, 32, 128)
+        );
+        assert_eq!(p.evidence(), original);
+        assert_eq!(p.loaded_source(), original_source);
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, original_height) && visible(&out, original_pigment));
+        assert_eq!(copy(&mut p, &mut frame), previous);
+        let at = p.button_rect(0).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert_eq!(p.notice, Some(lab::Error::Concentration));
+        assert_eq!(p.evidence(), original);
+        assert_eq!(p.loaded_source(), original_source);
+        assert_eq!(copy(&mut p, &mut frame), previous);
+
+        // Navigation is valid on the old admitted source even while
+        // the new draft was refused; it cannot relabel the chart.
+        let at = p.button_rect(1).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert_eq!(p.loaded_source(), original_source);
+        assert_eq!(p.current, original.0.replay(original.1, 2).unwrap());
+        assert_eq!(p.control, original.0.replay(original.1.without_replenishment(), 2).unwrap());
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, original_height) && visible(&out, original_pigment));
+        assert!(copy(&mut p, &mut frame).contains("Loaded pulses\t2\n"));
+
+        // Admit the corrected actual same draft. Its virtual seed is four
+        // annuli of height 512: area [1,3,5,7], 32/1024 inner and 256/1024
+        // outer. Independent integer stock witness [16,48,640,896].
+        set(&mut p, 4, 512, &mut frame);
+        let at = p.button_rect(0).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert!(p.notice.is_none());
+        assert_eq!(
+            p.loaded_source(),
+            LoadedSource {
+                annuli: 4,
+                shape: Shape::Flat,
+                peak: 512,
+                retention: 512,
+                pigment: Pigment::Rim,
+                rich: 256,
+                other: Some(32)
+            }
+        );
+        assert_eq!(p.seed.reference(), &[512, 1536, 2560, 3584]);
+        assert_eq!(p.seed.cells().iter().map(|c| c.mobile).collect::<Vec<_>>(), [16, 48, 640, 896]);
+        let inv = p.seed.inventory();
+        assert_eq!((inv.initial_solvent, inv.initial_pigment), (8192, 1600));
+        let source_height = "Loaded annuli 4 · Initial peak height 512 · Loaded mobile retention ratio 512/1024";
+        let source_pigment = "Loaded pigment distribution: Pigment-rich rim · Authored rich / uniform ratio 256/1024 · Authored other ratio 32/1024";
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, source_height) && visible(&out, source_pigment));
+        assert!(!visible(&out, original_height));
+        let report = copy(&mut p, &mut frame);
+        assert_ne!(report, previous);
+        for exact in [
+            "Loaded pulses\t2\n",
+            "Annuli\t4\n",
+            "Projected total area (pi omitted)\t16\n",
+            "Height profile\tflat\n",
+            "Initial peak height (virtual)\t512\n",
+            "Mobile retention ratio (per 1024 solvent)\t512\n",
+            "Pigment distribution\trim\n",
+            "Authored rich/uniform pigment ratio (per 1024 solvent)\t256\n",
+            "Authored other pigment ratio (per 1024 solvent)\t32\n",
+        ] {
+            assert!(report.contains(exact), "{exact}");
+        }
+        let mut lines = report.lines().skip_while(|line| !line.starts_with("annulus_from_center\t"));
+        assert_eq!(lines.next().unwrap().split('\t').count(), 13);
+        for (i, ratio) in [32_u32, 32, 256, 256].into_iter().enumerate() {
+            let row: Vec<u32> = lines.next().unwrap().split('\t').map(|v| v.parse().unwrap()).collect();
+            let s = p.seed.cells()[i];
+            let a = p.current.after.cells()[i];
+            let b = p.control.after.cells()[i];
+            assert_eq!(
+                row,
+                [
+                    i as u32 + 1,
+                    2 * i as u32 + 1,
+                    512,
+                    ratio,
+                    s.solvent,
+                    s.mobile,
+                    s.deposited,
+                    a.solvent,
+                    a.mobile,
+                    a.deposited,
+                    b.solvent,
+                    b.mobile,
+                    b.deposited
+                ]
+            );
+        }
+        assert!(lines.next().unwrap().starts_with("inventory\t"));
+        for (kind, field) in
+            [("seed", &p.seed), ("with_replenishment", &p.current.after), ("without_replenishment", &p.control.after)]
+        {
+            let row: Vec<_> = lines.next().unwrap().split('\t').collect();
+            assert_eq!(row[0], kind);
+            let v: Vec<u32> = row[1..].iter().map(|v| v.parse().unwrap()).collect();
+            let inv = field.inventory();
+            assert_eq!(
+                v,
+                [
+                    inv.initial_solvent,
+                    inv.retained_solvent,
+                    inv.emitted_solvent,
+                    inv.initial_pigment,
+                    inv.mobile_pigment,
+                    inv.deposited_pigment
+                ]
+            );
+        }
+        assert!(lines.next().is_none());
+
+        // A later native Uniform edit hides its other-ratio input, not
+        // the still-admitted rim's distinct chart provenance.
+        let admitted = p.evidence();
+        let at = p.source_hits.pigment[0].unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert_eq!(p.draft.pigment, Pigment::Uniform);
+        let out = frame(&mut p, vec![]);
+        assert!(visible(&out, source_pigment));
+        assert_eq!(p.evidence(), admitted);
+        assert_eq!(copy(&mut p, &mut frame), report);
+        let at = p.button_rect(0).unwrap().center();
+        click(&mut p, at, &mut frame);
+        assert!(p.loaded_source().other.is_none());
+        let uniform = copy(&mut p, &mut frame);
+        assert!(
+            uniform.contains("Pigment distribution\tuniform\n")
+                && uniform.contains("Authored other pigment ratio (per 1024 solvent)\tinactive\n")
+        );
+        eprintln!(
+            "NATIVE EVAPORATIVE RIM LOADED CHART CONDITIONS, DRAFT REFUSAL, NAVIGATION AND EXACT CLIPBOARD EXECUTED"
+        );
+    }
+
     #[test]
     fn native_rim_replay_exact_comparator_refusal_and_reset() {
         let mut p = RimDepositPanel::default();
