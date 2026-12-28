@@ -599,7 +599,7 @@ pub(crate) fn call(state: &mut HostState, method: &str, args: Value) -> Answer {
             not_counted(state, |state| folder_call(state, method, &args))
         }
         "gallery.list" => not_counted(state, |state| documents_call(state, method, &args)),
-        "document.export" | "gallery.import" | "gallery.import_checked" => {
+        "document.export" | "gallery.import" | "gallery.import_checked" | "gallery.import_checked_at" => {
             state.before_long_call();
             not_counted(state, |state| documents_call(state, method, &args))
         }
@@ -1479,7 +1479,8 @@ fn folder_call(state: &HostState, method: &str, args: &Value) -> Answer {
 }
 
 /// `method` on the artworks (`gallery.list`, `document.export`, `gallery.import`,
-/// `gallery.import_checked`): through the shared host, as `documents.rs` reaches them.
+/// `gallery.import_checked`, `gallery.import_checked_at`): through the shared host, as
+/// `documents.rs` reaches them.
 fn documents_call(state: &HostState, method: &str, args: &Value) -> Answer {
     let plugins = state.shared.plugins.upgrade().ok_or_else(|| ApiError::refused("the app is closing"))?;
     let folders = plugins.folders();

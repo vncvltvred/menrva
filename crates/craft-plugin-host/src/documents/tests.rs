@@ -91,7 +91,7 @@ impl DocumentAccess for Fake {
         placing: Placing<'_>,
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError> {
-        self.import_expected(from, file, placing, naming, None)
+        self.import_expected(from, file, placing, naming, None, None)
     }
 
     fn import_checked(
@@ -102,7 +102,26 @@ impl DocumentAccess for Fake {
         expected_revision: &str,
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError> {
-        self.import_expected(from, file, Placing::Replace(document), naming, Some(expected_revision))
+        self.import_expected(from, file, Placing::Replace(document), naming, Some(expected_revision), None)
+    }
+
+    fn import_checked_at(
+        &self,
+        from: &Path,
+        file: &str,
+        document: &str,
+        expected_revision: &str,
+        expected_stack: Option<&str>,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        self.import_expected(
+            from,
+            file,
+            Placing::Replace(document),
+            naming,
+            Some(expected_revision),
+            Some(expected_stack),
+        )
     }
 }
 
@@ -114,6 +133,7 @@ impl Fake {
         placing: Placing<'_>,
         naming: Naming<'_>,
         expected: Option<&str>,
+        expected_stack: Option<Option<&str>>,
     ) -> Result<DocumentEntry, DocumentError> {
         if !file.ends_with(".doc") {
             return Err(DocumentError::Unsupported(format!("{file} is no document")));
@@ -139,7 +159,10 @@ impl Fake {
             }
             Placing::Replace(other) => {
                 let at = docs.iter().position(|d| d.id == other).ok_or(DocumentError::NotFound(other.into()))?;
-                if docs[at].open || expected.is_some_and(|r| Fake::entry(&docs[at]).revision != r) {
+                if docs[at].open
+                    || expected.is_some_and(|r| Fake::entry(&docs[at]).revision != r)
+                    || expected_stack.is_some_and(|stack| docs[at].stack.as_deref() != stack)
+                {
                     // i18n: literal — synthetic adapter diagnostic.
                     return Err(DocumentError::Busy("the observed closed revision changed".into()));
                 }
@@ -334,6 +357,22 @@ impl DocumentAccess for ChangedAtAdmission {
         self.app.docs.lock().unwrap()[0].bytes.extend_from_slice(b" edited");
         self.app.import_checked(from, file, document, expected_revision, naming)
     }
+
+    fn import_checked_at(
+        &self,
+        from: &Path,
+        file: &str,
+        document: &str,
+        expected_revision: &str,
+        expected_stack: Option<&str>,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        *self.checked.lock().unwrap() += 1;
+        let mut docs = self.app.docs.lock().unwrap();
+        docs[0].stack = if docs[0].stack.is_none() { Some("new-parent".into()) } else { None };
+        drop(docs);
+        self.app.import_checked_at(from, file, document, expected_revision, expected_stack, naming)
+    }
 }
 
 #[test]
@@ -360,6 +399,157 @@ fn checked_gallery_import_passes_the_observed_revision_to_actual_admission() {
         assert_eq!(app.app.docs.lock().unwrap()[0].bytes, b"old edited");
         assert_eq!(app.app.docs.lock().unwrap().len(), 1);
     }
+}
+
+#[test]
+fn location_checked_gallery_import_requires_the_observed_parent_even_with_equal_revision() {
+    let f = Folders::new("checked-parent");
+    let scratch = f.scratch();
+    std::fs::write(f.folder.join("Source.doc"), IMPORT_SOURCE).unwrap();
+    let provider = StagedProvider::new(scratch.clone(), ReadStage::Complete);
+    let at = FolderCall { grants: &f.grants, access: Some(&provider), scratch: &scratch, data: None, storage: &Files };
+    for (before, after) in [(None, Some("stack-b")), (Some("stack-a"), None), (Some("stack-a"), Some("stack-b"))] {
+        // i18n: literal — synthetic artwork.
+        let app = Fake::with(&[("a1", "Original", "old")]);
+        app.docs.lock().unwrap()[0].stack = before.map(str::to_owned);
+        let observed = app.list().unwrap()[0].clone();
+        app.docs.lock().unwrap()[0].stack = after.map(str::to_owned);
+        assert_eq!(app.list().unwrap()[0].revision, observed.revision);
+        let args = json!({
+            "folder":"f1", "path":"Source.doc", "replace":"a1",
+            "expected_revision":observed.revision, "expected_stack":observed.stack
+        });
+        assert_eq!(call("gallery.import_checked_at", &args, Some(&app), &at).map_err(|e| e.code), Err("busy"));
+        assert!(provider.target.lock().unwrap().is_none());
+        assert!(!scratch.exists());
+        assert_eq!(app.docs.lock().unwrap()[0].stack.as_deref(), after);
+        assert_eq!(app.docs.lock().unwrap()[0].bytes, b"old");
+
+        let mut no_parent = args.clone();
+        no_parent.as_object_mut().unwrap().remove("expected_stack");
+        assert_eq!(
+            call("gallery.import_checked_at", &no_parent, Some(&app), &at).map_err(|e| e.code),
+            Err("bad_arguments")
+        );
+        for invalid in [json!(""), json!(true), json!(1), json!([])] {
+            let mut malformed = args.clone();
+            malformed["expected_stack"] = invalid;
+            assert_eq!(
+                call("gallery.import_checked_at", &malformed, Some(&app), &at).map_err(|e| e.code),
+                Err("bad_arguments")
+            );
+        }
+        assert!(provider.target.lock().unwrap().is_none());
+
+        // A now-current parent with the same original revision is admissible. Base64 doesn't
+        // touch the provider; the earlier stale-folder refusals must remain read-free.
+        let current = json!({
+            "data":crate::text::base64_encode(IMPORT_SOURCE), "file":"Source.doc", "replace":"a1",
+            "expected_revision":observed.revision, "expected_stack":after
+        });
+        let entry = call("gallery.import_checked_at", &current, Some(&app), &at).unwrap();
+        assert_eq!(entry["stack"], json!(after));
+        assert_eq!(app.docs.lock().unwrap()[0].bytes, b"tweet");
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        std::fs::remove_dir(&scratch).unwrap();
+
+        // Existing revision-only checked callers retain their previous explicit capability.
+        // i18n: literal — synthetic artwork.
+        let legacy = Fake::with(&[("a1", "Original", "old")]);
+        legacy.docs.lock().unwrap()[0].stack = after.map(str::to_owned);
+        let mut old = current.clone();
+        old.as_object_mut().unwrap().remove("expected_stack");
+        assert!(call("gallery.import_checked", &old, Some(&legacy), &at).is_ok());
+        assert_eq!(legacy.docs.lock().unwrap()[0].bytes, b"tweet");
+        std::fs::remove_dir(&scratch).unwrap();
+    }
+}
+
+#[test]
+fn location_checked_gallery_import_hands_the_parent_to_actual_admission() {
+    let f = Folders::new("checked-parent-handoff");
+    let (data, scratch) = (f.data(), f.scratch());
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(f.folder.join("Source.doc"), IMPORT_SOURCE).unwrap();
+    std::fs::write(data.join("Source.doc"), IMPORT_SOURCE).unwrap();
+    let at = at!(f, data, scratch);
+    for initial in [None, Some("stack-a")] {
+        for args in [
+            json!({"folder":"f1", "path":"Source.doc"}),
+            json!({"path":"Source.doc"}),
+            json!({"data":crate::text::base64_encode(IMPORT_SOURCE), "file":"Source.doc"}),
+        ] {
+            // i18n: literal — synthetic artwork.
+            let app = ChangedAtAdmission { app: Fake::with(&[("a1", "Original", "old")]), checked: Mutex::new(0) };
+            app.app.docs.lock().unwrap()[0].stack = initial.map(str::to_owned);
+            let observed = app.list().unwrap()[0].clone();
+            let mut args = args;
+            args["replace"] = json!("a1");
+            args["expected_revision"] = json!(observed.revision);
+            args["expected_stack"] = json!(observed.stack);
+            assert_eq!(call("gallery.import_checked_at", &args, Some(&app), &at).map_err(|e| e.code), Err("busy"));
+            assert_eq!(*app.checked.lock().unwrap(), 1);
+            let docs = app.app.docs.lock().unwrap();
+            assert_eq!(docs.len(), 1);
+            assert_ne!(docs[0].stack.as_deref(), initial);
+            assert_eq!(Fake::entry(&docs[0]).revision, observed.revision);
+            assert_eq!(docs[0].bytes, b"old");
+        }
+    }
+}
+
+/// An adapter with R111's revision check, but no R113 parent-aware capability.
+struct RevisionOnly(Fake);
+
+impl DocumentAccess for RevisionOnly {
+    fn list(&self) -> Result<Vec<DocumentEntry>, DocumentError> {
+        self.0.list()
+    }
+
+    fn export(&self, document: Option<&str>, format: &str, to: &Path) -> Result<Exported, DocumentError> {
+        self.0.export(document, format, to)
+    }
+
+    fn import(
+        &self,
+        from: &Path,
+        file: &str,
+        placing: Placing<'_>,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        self.0.import(from, file, placing, naming)
+    }
+
+    fn import_checked(
+        &self,
+        from: &Path,
+        file: &str,
+        document: &str,
+        expected_revision: &str,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        self.0.import_checked(from, file, document, expected_revision, naming)
+    }
+}
+
+#[test]
+fn location_checked_gallery_import_never_downgrades_to_a_revision_only_adapter() {
+    let f = Folders::new("checked-parent-unaware");
+    let (data, scratch) = (f.data(), f.scratch());
+    let at = at!(f, data, scratch);
+    // i18n: literal — synthetic artwork.
+    let app = RevisionOnly(Fake::with(&[("a1", "Original", "old")]));
+    let observed = app.list().unwrap()[0].clone();
+    let mut args = json!({
+        "data":crate::text::base64_encode(IMPORT_SOURCE), "file":"Source.doc", "replace":"a1",
+        "expected_revision":observed.revision, "expected_stack":observed.stack
+    });
+    assert_eq!(call("gallery.import_checked_at", &args, Some(&app), &at).map_err(|e| e.code), Err("unsupported"));
+    assert_eq!(app.0.docs.lock().unwrap()[0].bytes, b"old");
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    args.as_object_mut().unwrap().remove("expected_stack");
+    assert!(call("gallery.import_checked", &args, Some(&app), &at).is_ok());
+    assert_eq!(app.0.docs.lock().unwrap()[0].bytes, b"tweet");
 }
 
 #[test]

@@ -724,6 +724,7 @@ fn a_plugin_writing_out_files_after_a_change_keeps_no_stroke_waiting_for_them() 
         "document.export",
         "gallery.import",
         "gallery.import_checked",
+        "gallery.import_checked_at",
     ] {
         assert!(plugin.changing().is_some());
         assert_eq!(s.shared.lock().plugin_stepping, 1);

@@ -146,6 +146,22 @@ pub trait DocumentAccess {
         // i18n: literal — optional plugin protocol capability.
         Err(DocumentError::Unsupported("checked document replacement unavailable".into()))
     }
+
+    /// Like checked replacement, also bound to the previously listed direct Gallery parent.
+    /// None means the root Gallery, not "ignore the parent". An old adapter must refuse rather
+    /// than silently reduce this to checked revision-only replacement.
+    fn import_checked_at(
+        &self,
+        _from: &Path,
+        _file: &str,
+        _document: &str,
+        _expected_revision: &str,
+        _expected_stack: Option<&str>,
+        _naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        // i18n: literal — optional plugin protocol capability.
+        Err(DocumentError::Unsupported("location-bound document replacement unavailable".into()))
+    }
 }
 
 /// The formats `document.export` writes.
@@ -159,16 +175,30 @@ fn opt_text<'v>(args: &'v Value, key: &str) -> Result<Option<&'v str>, ApiError>
     }
 }
 
+/// A None stack constraint is an older revision-only request; Some(None) explicitly binds
+/// the root Gallery, and Some(Some(id)) explicitly binds that direct stack.
+#[derive(Clone, Copy)]
+struct CheckedReplacement<'a> {
+    document: &'a str,
+    revision: &'a str,
+    stack: Option<Option<&'a str>>,
+}
+
 fn import_source(
     access: &dyn DocumentAccess,
     path: &Path,
     file: &str,
     placing: Placing<'_>,
     naming: Naming<'_>,
-    checked: Option<(&str, &str)>,
+    checked: Option<CheckedReplacement<'_>>,
 ) -> Result<DocumentEntry, ApiError> {
     match checked {
-        Some((document, expected)) => access.import_checked(path, file, document, expected, naming),
+        Some(CheckedReplacement { document, revision, stack: Some(parent) }) => {
+            access.import_checked_at(path, file, document, revision, parent, naming)
+        }
+        Some(CheckedReplacement { document, revision, stack: None }) => {
+            access.import_checked(path, file, document, revision, naming)
+        }
         None => access.import(path, file, placing, naming),
     }
     .map_err(|e| e.to_api())
@@ -184,7 +214,7 @@ fn import_staged(
     file: &str,
     placing: Placing<'_>,
     naming: Naming<'_>,
-    checked: Option<(&str, &str)>,
+    checked: Option<CheckedReplacement<'_>>,
 ) -> Result<DocumentEntry, ApiError> {
     stage.verify().map_err(|e| ApiError::refused(e.to_string()))?;
     let entry = import_source(access, stage.path(), file, placing, naming, checked)?;
@@ -201,8 +231,9 @@ fn import_staged(
 
 /// `document.export { document?, format?, to? }`, `gallery.list { document? }` and
 /// `gallery.import { path, folder? | data, file, replace? | beside?, name? | suffix? }`.
-/// `gallery.import_checked` additionally requires `replace` and `expected_revision`. All answers
-/// reach the app's `access` (none: no documents available) and the plugin's folders `at`.
+/// `gallery.import_checked` requires `replace` and `expected_revision`. The location-bound
+/// `gallery.import_checked_at` additionally requires `expected_stack` (explicit null for root).
+/// All answers reach the app's `access` (none: no documents available) and folders `at`.
 pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at: &FolderCall<'_>) -> Answer {
     let access = access.ok_or_else(|| ApiError::unsupported("this app's documents can't be reached by plugins"))?;
     match method {
@@ -249,7 +280,7 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
             }
             Ok(answer)
         }
-        "gallery.import" | "gallery.import_checked" => {
+        "gallery.import" | "gallery.import_checked" | "gallery.import_checked_at" => {
             let placing = match (opt_text(args, "replace")?, opt_text(args, "beside")?) {
                 (Some(_), Some(_)) => return Err(ApiError::bad("`replace` or `beside`, not both")),
                 (Some(id), None) => Placing::Replace(id),
@@ -258,7 +289,7 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
             };
             // A separate method is intentional: an older host rejects it rather than silently
             // ignoring an added argument and replacing a newer artwork.
-            let checked = if method == "gallery.import_checked" {
+            let checked = if matches!(method, "gallery.import_checked" | "gallery.import_checked_at") {
                 let Placing::Replace(id) = placing else {
                     // i18n: literal — plugin protocol argument.
                     return Err(ApiError::bad("`replace` is required for checked import"));
@@ -267,7 +298,19 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                     .filter(|r| !r.is_empty())
                     // i18n: literal — plugin protocol argument.
                     .ok_or_else(|| ApiError::bad("`expected_revision` is required for checked import"))?;
-                Some((id, expected))
+                let stack = if method == "gallery.import_checked_at" {
+                    Some(match args.get("expected_stack") {
+                        Some(Value::Null) => None,
+                        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+                        _ => {
+                            // i18n: literal — plugin protocol argument.
+                            return Err(ApiError::bad("`expected_stack` must be explicit null or a nonempty stack ID"));
+                        }
+                    })
+                } else {
+                    None
+                };
+                Some(CheckedReplacement { document: id, revision: expected, stack })
             } else {
                 None
             };
@@ -284,16 +327,21 @@ pub fn call(method: &str, args: &Value, access: Option<&dyn DocumentAccess>, at:
                 let listed = access.list().map_err(|e| e.to_api())?;
                 let mut matching = listed.into_iter().filter(|d| d.document == id);
                 let found = matching.next();
-                if let Some((_, expected)) = checked {
+                if let Some(checked) = checked {
                     if matching.next().is_some() {
                         // i18n: literal — duplicate IDs do not authorize a replacement or retry.
                         return Err(ApiError::refused("the document ID is ambiguous in the gallery"));
                     }
                     // i18n: literal — plugin protocol diagnostic.
                     let document = found.as_ref().ok_or_else(|| ApiError::not_found(format!("no document `{id}`")))?;
-                    if document.open || document.revision != expected {
+                    if document.open || document.revision != checked.revision {
                         // i18n: literal — optional plugin protocol capability.
                         let why = "it no longer matches the expected closed revision";
+                        return Err(DocumentError::Busy(why.into()).to_api());
+                    }
+                    if checked.stack.is_some_and(|stack| document.stack.as_deref() != stack) {
+                        // i18n: literal — plugin protocol diagnostic.
+                        let why = "it moved from the expected Gallery location";
                         return Err(DocumentError::Busy(why.into()).to_api());
                     }
                 }

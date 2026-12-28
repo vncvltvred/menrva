@@ -108,6 +108,21 @@ fn checked_original(root: &Path, id: &str) -> Result<PathBuf, DocumentError> {
     found.ok_or_else(|| DocumentError::NotFound(format!("no artwork `{id}`")))
 }
 
+/// Compare the actual direct member's parent with the earlier listed stack ID. Do not construct
+/// a path from the plugin's input or compare a mutable stack display name.
+fn matches_checked_parent(root: &Path, member: &Path, expected_stack: Option<&str>) -> bool {
+    let Some(parent) = member.parent() else { return false };
+    match expected_stack {
+        None => parent == root,
+        Some(id) => parent.parent() == Some(root) && parent.file_name().and_then(|name| name.to_str()) == Some(id),
+    }
+}
+
+fn original_moved() -> DocumentError {
+    // i18n: literal — plugin protocol diagnostic for its author.
+    DocumentError::Busy("it moved from the expected Gallery location".into())
+}
+
 impl AppDocuments<'_> {
     fn store(&self) -> Option<ArtworkStore> {
         self.folders.gallery().map(ArtworkStore::reading)
@@ -166,7 +181,7 @@ impl DocumentAccess for AppDocuments<'_> {
         placing: Placing<'_>,
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError> {
-        self.import_expected(from, file, placing, naming, None)
+        self.import_expected(from, file, placing, naming, None, None)
     }
 
     fn import_checked(
@@ -177,7 +192,26 @@ impl DocumentAccess for AppDocuments<'_> {
         expected_revision: &str,
         naming: Naming<'_>,
     ) -> Result<DocumentEntry, DocumentError> {
-        self.import_expected(from, file, Placing::Replace(document), naming, Some(expected_revision))
+        self.import_expected(from, file, Placing::Replace(document), naming, Some(expected_revision), None)
+    }
+
+    fn import_checked_at(
+        &self,
+        from: &Path,
+        file: &str,
+        document: &str,
+        expected_revision: &str,
+        expected_stack: Option<&str>,
+        naming: Naming<'_>,
+    ) -> Result<DocumentEntry, DocumentError> {
+        self.import_expected(
+            from,
+            file,
+            Placing::Replace(document),
+            naming,
+            Some(expected_revision),
+            Some(expected_stack),
+        )
     }
 }
 
@@ -189,6 +223,7 @@ impl AppDocuments<'_> {
         placing: Placing<'_>,
         naming: Naming<'_>,
         expected_revision: Option<&str>,
+        expected_stack: Option<Option<&str>>,
     ) -> Result<DocumentEntry, DocumentError> {
         let store = self.store().ok_or_else(|| DocumentError::Unsupported("the gallery wasn't read yet".into()))?;
         let ext = Path::new(file).extension().map(|x| x.to_string_lossy().to_lowercase());
@@ -207,6 +242,12 @@ impl AppDocuments<'_> {
                 let old = if expected_revision.is_some() { checked_original(&root, id)? } else { local(id)? };
                 // an open one is never brought in over
                 let (held, original_receipt) = folders::unless_in_use(&old, || {
+                    if let Some(expected) = expected_stack {
+                        let current = checked_original(&root, id)?;
+                        if current != old || !matches_checked_parent(&root, &current, expected) {
+                            return Err(original_moved());
+                        }
+                    }
                     // Do not use a more recent baseline than the revision the plugin actually
                     // observed and chose to replace. Keep the legacy path unchanged.
                     let revision = revision_of(&old)
@@ -224,6 +265,9 @@ impl AppDocuments<'_> {
                             return Err(DocumentError::Busy("the original has only a legacy saved revision".into()));
                         }
                         if checked_original(&root, id)? != old {
+                            if expected_stack.is_some() {
+                                return Err(original_moved());
+                            }
                             // i18n: literal — plugin protocol diagnostic for its author.
                             let why = "the original artwork's Gallery location changed";
                             return Err(DocumentError::Failed(why.into()));

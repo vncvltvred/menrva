@@ -1148,6 +1148,132 @@ fn checked_app_document_import_refuses_to_retire_a_legacy_stamp_only_original() 
     assert_eq!(std::fs::read(package).unwrap(), bytes);
 }
 
+#[test]
+fn location_checked_app_document_import_refuses_real_moves_with_same_saved_revision() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Naming};
+
+    for mode in ["root-stack", "stack-root", "stack-stack"] {
+        let app = App::bare(&format!("checked-parent-{mode}"));
+        let root = PathBuf::from(app.store.root());
+        // i18n: literal — synthetic artwork.
+        let mut original = app.artwork("Dragon", [2, 2, 2, 255]);
+        // i18n: literal — synthetic artwork.
+        let anchor_a = app.artwork("Anchor A", [11, 12, 13, 255]);
+        // i18n: literal — synthetic artwork.
+        let anchor_b = app.artwork("Anchor B", [21, 22, 23, 255]);
+        let a = PathBuf::from(app.store.stack(vec![anchor_a.to_string_lossy().into_owned()]));
+        let b = PathBuf::from(app.store.stack(vec![anchor_b.to_string_lossy().into_owned()]));
+        let id = folder_name(&original);
+        if mode != "root-stack" {
+            app.store.move_entry(original.to_string_lossy().into_owned(), 1, Some(a.to_string_lossy().into_owned()));
+            original = a.join(&id);
+        }
+        let folders = app.folders();
+        let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+        let listed = documents.list().unwrap().into_iter().find(|doc| doc.document == id).unwrap();
+        assert_eq!(listed.stack, (mode != "root-stack").then(|| folder_name(&a)));
+        let saved = std::fs::read(original.join("artwork.json")).unwrap();
+        let dest = match mode {
+            "root-stack" => &a,
+            "stack-root" => &root,
+            _ => &b,
+        };
+        app.store.move_entry(original.to_string_lossy().into_owned(), 0, Some(dest.to_string_lossy().into_owned()));
+        let moved = dest.join(&id);
+        assert!(!original.exists());
+        assert_eq!(std::fs::read(moved.join("artwork.json")).unwrap(), saved);
+        assert_eq!(revision_of(&moved).as_ref(), Some(&listed.revision));
+        let current = documents.list().unwrap().into_iter().find(|doc| doc.document == id).unwrap();
+        assert_ne!(current.stack, listed.stack);
+
+        let package = app.root.join("Checked.procraft");
+        // i18n: literal — synthetic artwork.
+        let bytes = package_bytes("Dragon", [40, 50, 60, 255]);
+        std::fs::write(&package, &bytes).unwrap();
+        assert!(matches!(
+            documents.import_checked_at(
+                &package,
+                "Checked.procraft",
+                &id,
+                &listed.revision,
+                listed.stack.as_deref(),
+                Naming::AsItCame,
+            ),
+            Err(DocumentError::Busy(_))
+        ));
+        assert_eq!(app.gallery().len(), 3);
+        assert_eq!(artwork_colour(&moved), [2, 2, 2, 255]);
+        assert_eq!(folders.take_brought(), FolderBroughtIn::default());
+
+        // A stack's display name and the member's order change no replacement location.
+        if dest != &root {
+            // i18n: literal — synthetic stack display name.
+            app.store.rename_stack(dest.to_string_lossy().into_owned(), "Renamed stack".into());
+            let renamed = documents.list().unwrap().into_iter().find(|doc| doc.document == id).unwrap();
+            assert_eq!(renamed.stack, current.stack);
+        }
+        app.store.move_entry(moved.to_string_lossy().into_owned(), 1, None);
+        let published = documents
+            .import_checked_at(
+                &package,
+                "Checked.procraft",
+                &id,
+                &current.revision,
+                current.stack.as_deref(),
+                Naming::AsItCame,
+            )
+            .unwrap();
+        assert_eq!(published.stack, current.stack);
+        assert_ne!(published.document, id);
+        assert_eq!(app.gallery().len(), 3);
+        assert!(!moved.exists());
+        assert_eq!(artwork_colour(&dest.join(&published.document)), [40, 50, 60, 255]);
+        assert_eq!(folders.take_brought(), FolderBroughtIn { updated: 1, ..FolderBroughtIn::default() });
+        assert_eq!(std::fs::read(package).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn location_checked_app_document_import_keeps_published_copy_if_original_moves_late() {
+    use craft_plugin_host::documents::{DocumentAccess, DocumentError, Naming};
+
+    let app = App::bare("checked-parent-late");
+    // i18n: literal — synthetic artwork.
+    let original = app.artwork("Dragon", [2, 2, 2, 255]);
+    // i18n: literal — synthetic artwork.
+    let anchor = app.artwork("Anchor", [11, 12, 13, 255]);
+    let stack = PathBuf::from(app.store.stack(vec![anchor.to_string_lossy().into_owned()]));
+    let id = folder_name(&original);
+    let moved = stack.join(&id);
+    let folders = app.folders();
+    let documents = crate::documents::AppDocuments { folders: &folders, open: None };
+    let listed = documents.list().unwrap().into_iter().find(|doc| doc.document == id).unwrap();
+    assert_eq!(listed.stack, None);
+    let package = app.root.join("Checked.procraft");
+    // i18n: literal — synthetic artwork.
+    let bytes = package_bytes("Dragon", [40, 50, 60, 255]);
+    std::fs::write(&package, &bytes).unwrap();
+    let (store, source, dest) = (Arc::clone(&app.store), original.clone(), stack.clone());
+    let published = Arc::new(Mutex::new(None));
+    let seen = Arc::clone(&published);
+    crate::documents::brought_hook::on_brought(Box::new(move |new| {
+        store.move_entry(source.to_string_lossy().into_owned(), 0, Some(dest.to_string_lossy().into_owned()));
+        *seen.lock().unwrap() = Some(new.to_path_buf());
+    }));
+    let result =
+        documents.import_checked_at(&package, "Checked.procraft", &id, &listed.revision, None, Naming::AsItCame);
+    assert!(matches!(result, Err(DocumentError::Retained(_))));
+    assert!(!original.exists());
+    assert_eq!(artwork_colour(&moved), [2, 2, 2, 255]);
+    assert_eq!(revision_of(&moved).as_ref(), Some(&listed.revision));
+    let new = published.lock().unwrap().take().unwrap();
+    assert_eq!(artwork_colour(&new), [40, 50, 60, 255]);
+    assert_eq!(new.parent(), Some(Path::new(&app.store.root())));
+    assert_eq!(app.gallery().len(), 3);
+    assert_eq!(folders.take_brought(), FolderBroughtIn { copies: 1, ..FolderBroughtIn::default() });
+    assert_eq!(std::fs::read(package).unwrap(), bytes);
+}
+
 /// An artwork opened while its newer package is read out of the folder (the gallery was looked at
 /// before that) is never brought in over: its folder stays, and what came is kept beside it.
 #[test]

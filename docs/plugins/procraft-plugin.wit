@@ -182,6 +182,8 @@ interface gallery {
     /// Optional replacement bound to a previously observed nonempty opaque revision.
     /// Older hosts return unknown_method; stale/open originals return busy before publication.
     import-checked: func(%from: place, replace: string, expected-revision: string, name: option<string>, suffix: option<string>) -> result<entry, error>;
+    /// Also bound to the earlier listed parent; none explicitly means the root Gallery.
+    import-checked-at: func(%from: place, replace: string, expected-revision: string, expected-stack: option<string>, name: option<string>, suffix: option<string>) -> result<entry, error>;
 }
 
 interface layers {

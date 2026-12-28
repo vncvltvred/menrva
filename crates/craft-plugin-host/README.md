@@ -47,7 +47,8 @@ copied into each app (ProCraft: `crates/craft-plugin-host`) by its `tools/sync_c
   person's choice and makes the plugin's `network` message.
 - `documents`: the app's documents as a plugin reaches them (`DocumentAccess`): `gallery.list`,
   `document.export` (the file Share makes, into a folder or handed over), `gallery.import`, and the
-  optional `gallery.import_checked` replacement bound to an explicitly observed revision.
+  optional `gallery.import_checked` replacement bound to an explicitly observed revision, and
+  `gallery.import_checked_at` also bound to the previously listed direct Gallery parent.
 - `registry`: the plugin store (each app's `docs/plugin-store.md`): each app's own list, in a
   repository of the app's own (`Sources::github`, which the app gives `Store::new`); the list
   (`plugins.json`) and its downloads (`stats.json`) read, an entry that breaks a rule skipped and
