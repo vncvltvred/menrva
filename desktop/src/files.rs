@@ -2434,10 +2434,12 @@ fn open_drag_owner(path: &Path, directory: bool) -> std::io::Result<std::fs::Fil
             FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         let flags = FILE_FLAG_OPEN_REPARSE_POINT.0 | if directory { FILE_FLAG_BACKUP_SEMANTICS.0 } else { 0 };
-        options
-            .access_mode(FILE_READ_ATTRIBUTES.0)
-            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
-            .custom_flags(flags);
+        // Completed animation payloads must be copied through the retained file handle.
+        // A directory still needs only its metadata handle.
+        if directory {
+            options.access_mode(FILE_READ_ATTRIBUTES.0);
+        }
+        options.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0).custom_flags(flags);
     }
     let file = options.open(path)?;
     drag_metadata(&file.metadata()?, directory)?;
@@ -2524,7 +2526,7 @@ impl DragOwner {
         let held = DragStamp::opened(&self.file, self.directory)?;
         let named = DragStamp::opened(&open_drag_owner(&self.path, self.directory)?, self.directory)?;
         if !expected(held) || !expected(named) {
-            return Err(std::io::Error::other("drag file or folder changed")); // i18n: literal — internal custody diagnostic
+            return Err(std::io::Error::other("temporary export file or folder changed")); // i18n: literal — internal custody diagnostic
         }
         Ok(())
     }
@@ -2538,9 +2540,9 @@ struct DragDirectory {
 }
 
 impl DragDirectory {
-    fn reserve(parent: &Path) -> std::io::Result<Self> {
+    fn reserve(parent: &Path, kind: TransientExportKind) -> std::io::Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        // The native drag API requires absolute paths. Resolve the existing temp parent only.
+        // Native drags require absolute paths; both drivers resolve their existing temp parent only.
         let parent = std::fs::canonicalize(parent)?;
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
@@ -2550,14 +2552,14 @@ impl DragDirectory {
         }
         for _ in 0..128 {
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = parent.join(format!("menrva-drag-{}-{}-{n}", std::process::id(), seed()));
+            let path = parent.join(format!("menrva-{}-{}-{}-{n}", kind.tag(), std::process::id(), seed()));
             match builder.create(&path) {
                 Ok(()) => return Ok(Self { owner: DragOwner::capture(path, true)?, handed_off: false }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
         }
-        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "drag directory namespace exhausted")) // i18n: literal — internal custody diagnostic
+        Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "temporary export directory namespace exhausted")) // i18n: literal — internal custody diagnostic
     }
 }
 
@@ -2598,7 +2600,22 @@ impl Drop for DraggedFile {
         if self.directory.owner.verify().is_ok() && self.file.verify().is_ok() {
             let _ = std::fs::remove_file(&self.file.path);
         } else {
-            log::warn!("leaving unverified drag output alone");
+            log::warn!("leaving unverified temporary export output alone");
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TransientExportKind {
+    Drag,
+    Animation,
+}
+
+impl TransientExportKind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Drag => "drag",
+            Self::Animation => "animation",
         }
     }
 }
@@ -2608,14 +2625,23 @@ fn prepare_drag_file(
     name: &str,
     write: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<DraggedFile, String> {
+    prepare_transient_export(parent, TransientExportKind::Drag, name, write)
+}
+
+fn prepare_transient_export(
+    parent: &Path,
+    kind: TransientExportKind,
+    name: &str,
+    write: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<DraggedFile, String> {
     let mut components = Path::new(name).components();
     if !matches!((components.next(), components.next()), (Some(std::path::Component::Normal(_)), None)) {
         return Err("invalid drag file name".to_owned()); // i18n: literal — internal custody diagnostic
     }
-    let directory = DragDirectory::reserve(parent).map_err(|e| e.to_string())?;
+    let directory = DragDirectory::reserve(parent, kind).map_err(|e| e.to_string())?;
     let path = directory.owner.path.join(name);
     // Use the same exclusive no-clobber publication as Gallery exports. The nested staging
-    // directory owns only its writer's incomplete files, not this final drag directory.
+    // directory owns only its writer's incomplete files, not this completed output's directory.
     let staged = StagedExport::single(ExportTarget { path: path.clone(), replace: None }).map_err(|e| e.to_string())?;
     write(staged.single_path().map_err(|e| e.to_string())?)?;
     directory.owner.verify().map_err(|e| e.to_string())?;
@@ -2627,6 +2653,74 @@ fn prepare_drag_file(
     let file = DragOwner::capture(path, false).map_err(|e| e.to_string())?;
     directory.owner.verify().map_err(|e| e.to_string())?;
     Ok(DraggedFile { file, directory })
+}
+
+/// A particular completed animation job's privately retained file, never handed to a
+/// platform path-backed recipient. Reuse the drag owner, whose unhanded drop cleans only
+/// its exact completed file and empty owned folder.
+pub(crate) struct CompletedAnimationFile(DraggedFile);
+
+impl CompletedAnimationFile {
+    pub(crate) fn name(&self) -> String {
+        self.0.file.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.file.stamp.len
+    }
+
+    pub(crate) fn verify(&self) -> std::io::Result<()> {
+        self.0.directory.owner.verify()?;
+        self.0.file.verify()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.file.path
+    }
+
+    /// Copy the particular completed export, through its own held source handle, after
+    /// the destination picker. No whole-video allocation and no second read by an old path.
+    /// The caller supplies the still-current canvas/settings decision across the copy.
+    pub(crate) fn publish_to(&self, picked: PathBuf, reviewed: impl Fn() -> bool) -> std::io::Result<()> {
+        use std::io::{Seek as _, SeekFrom};
+        self.verify()?;
+        if !reviewed() {
+            return Err(std::io::Error::other(tr("The animation source changed. Export it again.")));
+        }
+        // Do not turn the owned temporary itself into a user-selected output that its
+        // later cancellation/drop could clean. A true alias also refuses.
+        if picked == self.0.file.path || std::fs::canonicalize(&picked).is_ok_and(|path| path == self.0.file.path) {
+            return Err(std::io::Error::other(tr("Choose a different destination from the temporary animation.")));
+        }
+        let stage = StagedExport::single(ExportTarget::chosen(picked))?;
+        let mut from = self.0.file.file.try_clone()?;
+        from.seek(SeekFrom::Start(0))?;
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(stage.single_path()?)?;
+        let copied = std::io::copy(&mut from, &mut out)?;
+        if copied != self.bytes() {
+            return Err(std::io::Error::other("completed animation length changed")); // i18n: literal — internal custody diagnostic
+        }
+        out.sync_all()?;
+        drop(out);
+        self.verify()?;
+        if !reviewed() {
+            return Err(std::io::Error::other(tr("The animation source changed. Export it again.")));
+        }
+        stage.publish()
+    }
+}
+
+pub(crate) fn prepare_animation_file(
+    parent: &Path,
+    name: &str,
+    write: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<CompletedAnimationFile, String> {
+    let file = CompletedAnimationFile(prepare_transient_export(parent, TransientExportKind::Animation, name, write)?);
+    if file.bytes() == 0 {
+        return Err("animation encoder produced an empty file".to_owned()); // i18n: literal — internal custody diagnostic
+    }
+    Ok(file)
 }
 
 fn drag_file_in(a: &menrva_core::GalleryArtwork, format: Format, parent: &Path) -> Result<DraggedFile, String> {

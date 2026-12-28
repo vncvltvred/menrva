@@ -8,10 +8,10 @@
 
 use menrva_core::tr;
 
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use egui::{Align2, Color32, Id, Order, Rect, Sense, Stroke, TextureHandle, pos2, vec2};
@@ -86,8 +86,46 @@ impl Animated {
 /// The settings a file is made with: Web Ready, dithering, a palette per frame, a transparent
 /// background, the frames a second; on a model, how its turntable goes and its size.
 type Settings = (bool, bool, bool, bool, f32, Option<(Turntable, usize)>);
-/// A file being made: its settings, and where it went and how big it is, once made.
-type Making = (Settings, Receiver<Option<(PathBuf, u64)>>);
+/// The source session and its actual edit revision, distinct from a display title or settings.
+#[derive(Clone)]
+struct AnimationSource {
+    session: Weak<CanvasSession>,
+    edits: u64,
+}
+
+impl AnimationSource {
+    fn capture(session: &Arc<CanvasSession>) -> Self {
+        Self { session: Arc::downgrade(session), edits: session.edits() }
+    }
+
+    fn same_session(&self, session: &Arc<CanvasSession>) -> bool {
+        self.session.ptr_eq(&Arc::downgrade(session))
+    }
+
+    fn still_current(&self, session: &Arc<CanvasSession>) -> bool {
+        self.same_session(session) && self.edits == session.edits()
+    }
+}
+
+/// A particular generation and its actual completed private output.
+struct Made {
+    settings: Settings,
+    source: AnimationSource,
+    output: crate::files::CompletedAnimationFile,
+}
+
+impl Made {
+    fn current(&self, session: &Arc<CanvasSession>, settings: Settings) -> bool {
+        self.settings == settings && self.source.still_current(session) && self.output.verify().is_ok()
+    }
+}
+
+struct Making {
+    settings: Settings,
+    source: AnimationSource,
+    cancelled: Arc<AtomicBool>,
+    rx: Receiver<Option<crate::files::CompletedAnimationFile>>,
+}
 /// What the preview's frames are read for: a transparent background or not, what side, and on a
 /// model how its turntable goes.
 type Framing = (bool, u32, Option<Turntable>);
@@ -103,11 +141,11 @@ pub struct AnimatedExport {
     /// Where the frame rate slider is (0..1); none until the screen first shows, when it is put
     /// at the artwork's own rate.
     fps_at: Option<f32>,
-    /// The file made, the settings it was made with and its size; the one being made.
-    made: Option<(Settings, PathBuf, u64)>,
+    /// The actual completed generation, and the one being made.
+    made: Option<Made>,
     making: Option<Making>,
-    /// The settings a file couldn't be made with (not tried again).
-    failed: Option<Settings>,
+    /// A failed generation is not retried automatically for that session's same revision/settings.
+    failed: Option<(Settings, AnimationSource)>,
     /// The preview's frames, what they were read for (transparent, side), and the read running.
     frames: Vec<TextureHandle>,
     frames_for: Option<Framing>,
@@ -167,7 +205,9 @@ impl AnimatedExport {
     /// environment behind it, 720p.
     pub fn model(format: Animated) -> AnimatedExport {
         let turntable = Turntable { swing: false, seconds: 2.0, zoom: 0.5, ease: 1.0, environment: true };
-        AnimatedExport { turntable: Some((turntable, 0)), ..AnimatedExport::new(format) }
+        let mut export = AnimatedExport::new(format);
+        export.turntable = Some((turntable, 0));
+        export
     }
 
     fn can_transparent(&self) -> bool {
@@ -183,94 +223,107 @@ impl AnimatedExport {
         self.fps_at.map_or(ANIMATION_FPS as f32, menrva_core::export_fps_at)
     }
 
-    /// The file made for the settings now, made again (off the window's thread) when they
-    /// changed; one at a time, as they write the same file.
+    fn discard_stale(&mut self, session: &Arc<CanvasSession>) {
+        let wanted = self.settings();
+        if self.made.as_ref().is_some_and(|made| !made.current(session, wanted)) {
+            self.made = None;
+        }
+        if self.failed.as_ref().is_some_and(|(s, source)| *s != wanted || !source.still_current(session)) {
+            self.failed = None;
+        }
+    }
+
+    /// A closed export screen has no recipient. Do not keep its late result alive. The
+    /// video frame supplier also sees cancellation; GIF/PNG may finish their already-started
+    /// core call but that result is never admitted or handed to a later operation.
+    fn cancel_making(&mut self) {
+        if let Some(making) = &self.making {
+            making.cancelled.store(true, Ordering::Relaxed);
+        }
+        self.made = None;
+    }
+
+    fn failed_current(&self, session: &Arc<CanvasSession>) -> bool {
+        let wanted = self.settings();
+        self.failed.as_ref().is_some_and(|(settings, source)| *settings == wanted && source.still_current(session))
+    }
+
+    /// The file made for the settings now, made again off the window's thread when they change.
+    /// Each generation owns a different private file, including identical-title other windows.
     fn make_file(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
-        if let Some((settings, rx)) = &self.making {
-            match rx.try_recv() {
-                Ok(Some((path, bytes))) => self.made = Some((*settings, path, bytes)),
-                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.failed = Some(*settings),
+        if let Some(making) = &self.making {
+            let result = match making.rx.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(50));
                     return;
                 }
+            };
+            let making = self.making.take().unwrap();
+            if !making.cancelled.load(Ordering::Relaxed)
+                && making.settings == self.settings()
+                && making.source.still_current(session)
+            {
+                if let Some(output) = result.filter(|output| output.verify().is_ok()) {
+                    self.made = Some(Made { settings: making.settings, source: making.source, output });
+                    self.failed = None;
+                } else {
+                    self.failed = Some((making.settings, making.source));
+                }
             }
-            self.making = None;
+            // A superseded, canceled, or changed-source result falls out of scope here.
         }
         let wanted = self.settings();
-        if self.made.as_ref().is_some_and(|(s, _, _)| *s == wanted) || self.failed == Some(wanted) {
+        // The preview size estimate may stay cached on passive frames; before Done we
+        // validate its saved source revision and file again, without idle filesystem scans.
+        if self.saving {
+            self.discard_stale(session);
+        }
+        if self.made.as_ref().is_some_and(|m| m.settings == wanted && m.source.same_session(session))
+            || self.failed.as_ref().is_some_and(|(s, source)| *s == wanted && source.same_session(session))
+        {
             return;
         }
-        // a model's turntable is made once Done is pressed
+        self.made = None;
+        self.failed = None;
+        // A model's turntable is made once Done is pressed.
         if wanted.5.is_some() && !self.saving {
             return;
         }
         let (tx, rx) = channel();
+        let source = AnimationSource::capture(session);
+        let worker_source = source.clone();
         let session = Arc::clone(session);
         let format = self.format;
-        let (web_ready, dither, per_frame_palette, transparent, fps, turntable) = wanted;
         let video_done = Arc::clone(&self.video_done);
         video_done.store(0, Ordering::Relaxed);
-        // among the files being written (the app waits for them as it ends; the panel over the
-        // canvas keeps presses off it meanwhile)
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        // Among the files being written (the app waits as it ends). If the UI has gone
+        // away before delivery, a failed channel send also drops the private result.
         crate::files::write_meanwhile(false, move || {
-            let dir = std::env::temp_dir().join("procraft-exports");
-            let base = menrva_core::export_file_name(session.name(), false);
-            let path = dir.join(format!("{base}.{}", format.extension()));
-            let side = if web_ready { WEB_READY_SIDE } else { 0 };
-            let file = path.to_string_lossy().into_owned();
-            let made = std::fs::create_dir_all(&dir).map_err(|e| e.to_string());
-            let made = made.and_then(|()| match turntable {
-                Some((t, size)) => turntable_file(&session, format, &path, t, size, &video_done),
-                None => Ok(()),
-            });
-            let made = made.and_then(|()| match format {
-                _ if turntable.is_some() => Ok(()),
-                Animated::Gif => session
-                    .export_gif(file, side, fps, dither, per_frame_palette, transparent)
-                    .map_err(|e| e.to_string()),
-                Animated::Png => session.export_apng(file, side, fps, transparent).map_err(|e| e.to_string()),
-                Animated::Mp4 | Animated::Hevc => {
-                    let info = session.info();
-                    let order = session.animation_play_order();
-                    let most = if web_ready { WEB_READY_SIDE } else { MAX_VIDEO_SIDE };
-                    let hevc = format == Animated::Hevc;
-                    crate::video::write_mp4(
-                        &path,
-                        info.width,
-                        info.height,
-                        most,
-                        fps,
-                        hevc,
-                        4,
-                        None,
-                        order.len(),
-                        |i, w, h| {
-                            video_done.store((i as f32 / order.len() as f32).to_bits(), Ordering::Relaxed);
-                            let t = session.animation_frame(*order.get(i)?, false, w.max(h))?;
-                            let picture = image::RgbaImage::from_raw(t.width, t.height, t.rgba)?;
-                            let picture = if picture.dimensions() == (w, h) {
-                                picture
-                            } else {
-                                image::imageops::resize(&picture, w, h, image::imageops::FilterType::Triangle)
-                            };
-                            Some(picture.into_raw())
-                        },
-                    )
-                    .map(|_| ())
-                }
-            });
-            let result = match made {
-                Ok(()) => std::fs::metadata(&path).ok().map(|m| (path, m.len())),
+            let result = make_animation_file(
+                &session,
+                &worker_source,
+                format,
+                wanted,
+                &video_done,
+                &worker_cancelled,
+                &std::env::temp_dir(),
+            );
+            let result = match result {
+                Ok(output) => Some(output),
                 Err(e) => {
-                    log::warn!("exporting an animation: {e}");
+                    if !worker_cancelled.load(Ordering::Relaxed) {
+                        log::warn!("exporting an animation: {e}");
+                    }
                     None
                 }
             };
             let _ = tx.send(result);
         });
-        self.made = None;
-        self.making = Some((wanted, rx));
+        self.making = Some(Making { settings: wanted, source, cancelled, rx });
         ctx.request_repaint_after(Duration::from_millis(50));
     }
 
@@ -353,7 +406,7 @@ impl AnimatedExport {
         self.preview(ctx, session, side);
         let mut cancel = false;
         let mut done = false;
-        let size = self.made.as_ref().filter(|_| self.turntable.is_none()).map(|(_, _, bytes)| file_size(*bytes));
+        let size = self.made.as_ref().filter(|_| self.turntable.is_none()).map(|made| file_size(made.output.bytes()));
         egui::Area::new(Id::unique("animated export")).fixed_pos(screen.min).order(Order::Foreground).show(ctx, |ui| {
             // the whole window: nothing under it takes a press
             let beside = ui.allocate_rect(screen, Sense::click_and_drag());
@@ -484,10 +537,13 @@ impl AnimatedExport {
             }
         });
         if cancel || (ui_escape(ctx) && !self.card.busy()) {
+            self.cancel_making();
             return Some(Ended::Closed);
         }
         if done {
+            self.discard_stale(session);
             self.saving = true;
+            ctx.request_repaint();
             // the card follows the file being made: a video by its frames, else as the core tells
             let video = matches!(self.format, Animated::Mp4 | Animated::Hevc);
             // from the start, not where the last export left it
@@ -502,7 +558,7 @@ impl AnimatedExport {
             self.saving = false;
             self.exporting = None;
         }
-        if self.saving && self.failed == Some(self.settings()) {
+        if self.saving && self.failed_current(session) {
             self.saving = false;
             if let Some(exporting) = self.exporting.take() {
                 exporting.ended(false);
@@ -510,19 +566,24 @@ impl AnimatedExport {
             return Some(Ended::Failed);
         }
         // Done: once the file for the settings is made, the card shows its check
-        if self.saving && self.made.as_ref().is_some_and(|(settings, _, _)| *settings == self.settings()) {
+        if self.saving && self.made.as_ref().is_some_and(|made| made.current(session, self.settings())) {
             self.saving = false;
             if let Some(exporting) = self.exporting.take() {
                 exporting.ended(true);
             }
         }
         // and as it goes, the file is saved where asked
-        if self.card.show(ctx, look) == Some(crate::export_card::Ended::Made)
-            && let Some((settings, path, _)) = &self.made
-            && *settings == self.settings()
-            && save_as(path, self.format)
-        {
-            return Some(Ended::Closed);
+        if self.card.show(ctx, look) == Some(crate::export_card::Ended::Made) {
+            let settings = self.settings();
+            if let Some(made) = &self.made
+                && made.settings == settings
+                && save_as(made, self.format, settings, session)
+            {
+                return Some(Ended::Closed);
+            }
+            // A chooser cancellation may keep a valid completed estimate for the next Done,
+            // while a stale source/file is no longer an eligible result.
+            self.discard_stale(session);
         }
         None
     }
@@ -687,6 +748,84 @@ impl AnimatedExport {
     }
 }
 
+impl Drop for AnimatedExport {
+    fn drop(&mut self) {
+        self.cancel_making();
+    }
+}
+
+/// The actual encoder route for one private generation, independent of the window and
+/// destination chooser. The same source revision must still own the result after rendering.
+fn make_animation_file(
+    session: &Arc<CanvasSession>,
+    source: &AnimationSource,
+    format: Animated,
+    settings: Settings,
+    video_done: &AtomicU32,
+    cancelled: &AtomicBool,
+    parent: &Path,
+) -> Result<crate::files::CompletedAnimationFile, String> {
+    let check_source = || {
+        if cancelled.load(Ordering::Relaxed) {
+            Err(tr("The animation export was cancelled.").to_owned())
+        } else if !source.still_current(session) {
+            Err(tr("The animation source changed. Export it again.").to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    check_source()?;
+    let base = menrva_core::export_file_name(session.name(), false);
+    let (web_ready, dither, per_frame_palette, transparent, fps, turntable) = settings;
+    let side = if web_ready { WEB_READY_SIDE } else { 0 };
+    crate::files::prepare_animation_file(parent, &format!("{base}.{}", format.extension()), |path| {
+        check_source()?;
+        if let Some((t, size)) = turntable {
+            turntable_file(session, format, path, t, size, video_done, cancelled)?;
+        } else {
+            let file = path.to_str().ok_or_else(|| "animation destination is not UTF-8".to_owned())?.to_owned(); // i18n: literal — internal custody diagnostic
+            match format {
+                Animated::Gif => session
+                    .export_gif(file, side, fps, dither, per_frame_palette, transparent)
+                    .map_err(|e| e.to_string())?,
+                Animated::Png => session.export_apng(file, side, fps, transparent).map_err(|e| e.to_string())?,
+                Animated::Mp4 | Animated::Hevc => {
+                    let info = session.info();
+                    let order = session.animation_play_order();
+                    let most = if web_ready { WEB_READY_SIDE } else { MAX_VIDEO_SIDE };
+                    let hevc = format == Animated::Hevc;
+                    crate::video::write_mp4(
+                        path,
+                        info.width,
+                        info.height,
+                        most,
+                        fps,
+                        hevc,
+                        4,
+                        None,
+                        order.len(),
+                        |i, w, h| {
+                            if cancelled.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            video_done.store((i as f32 / order.len() as f32).to_bits(), Ordering::Relaxed);
+                            let t = session.animation_frame(*order.get(i)?, false, w.max(h))?;
+                            let picture = image::RgbaImage::from_raw(t.width, t.height, t.rgba)?;
+                            let picture = if picture.dimensions() == (w, h) {
+                                picture
+                            } else {
+                                image::imageops::resize(&picture, w, h, image::imageops::FilterType::Triangle)
+                            };
+                            Some(picture.into_raw())
+                        },
+                    )?;
+                }
+            }
+        }
+        check_source()
+    })
+}
+
 /// A model's turntable `t` at size `size` (of [`TURNTABLE_SIZES`]) written as `format` to `path`.
 fn turntable_file(
     session: &CanvasSession,
@@ -695,9 +834,10 @@ fn turntable_file(
     t: Turntable,
     size: usize,
     video_done: &AtomicU32,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let (w, h, _) = TURNTABLE_SIZES.get(size).copied().unwrap_or((1280, 720, "720p"));
-    let file = path.to_string_lossy().into_owned();
+    let file = path.to_str().ok_or_else(|| "animation destination is not UTF-8".to_owned())?.to_owned(); // i18n: literal — internal custody diagnostic
     match format {
         Animated::Gif => session.export_model_gif(file, t, w, h, TURNTABLE_FPS).map_err(|e| e.to_string()),
         Animated::Png => session.export_model_apng(file, t, w, h, TURNTABLE_FPS).map_err(|e| e.to_string()),
@@ -705,6 +845,9 @@ fn turntable_file(
             let count = ((t.seconds * TURNTABLE_FPS).round() as u32).max(1);
             let hevc = format == Animated::Hevc;
             crate::video::write_mp4(path, w, h, w.max(h), TURNTABLE_FPS, hevc, 4, None, count as usize, |i, vw, vh| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return None;
+                }
                 video_done.store((i as f32 / count as f32).to_bits(), Ordering::Relaxed);
                 session.model_turntable_picture(i as u32, count, t, vw, vh, false).map(|p| p.rgba)
             })
@@ -733,21 +876,190 @@ fn file_size(bytes: u64) -> String {
 }
 
 /// The file made copied where the person picks; true once saved (false if they cancelled).
-fn save_as(made: &std::path::Path, format: Animated) -> bool {
-    let name = made.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+fn save_as(made: &Made, format: Animated, settings: Settings, session: &Arc<CanvasSession>) -> bool {
+    if !made.current(session, settings) {
+        crate::files::tell(tr("Can't export"), tr("The animation source changed. Export it again."));
+        return false;
+    }
     let Some(to) = crate::files::dialog()
         .set_title(menrva_core::trf("Share as {0}", &[("0", &format.title())]))
-        .set_file_name(name)
+        .set_file_name(made.output.name())
         .add_filter(format.title(), &[format.extension()])
         .save_file()
     else {
         return false;
     };
-    match crate::files::copy_whole(made, &to) {
+    match made.output.publish_to(to, || made.source.still_current(session) && made.settings == settings) {
         Ok(()) => true,
         Err(e) => {
             crate::files::tell(tr("Can't export"), &e.to_string());
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn native_same_title_animation_jobs_keep_exact_frames_receipts_and_cancelled_outputs() {
+        let root = std::env::temp_dir().join(format!("menrva-animation-output-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let temp = root.join("temporary");
+        std::fs::create_dir(&temp).unwrap();
+        let former_shared = temp.join("procraft-exports");
+        std::fs::create_dir(&former_shared).unwrap();
+        let sentinel = former_shared.join("Same animation.gif");
+        std::fs::write(&sentinel, b"earlier native recipient's bytes").unwrap();
+
+        let session = CanvasSession::new(24, 24);
+        assert!(session.prepare_offscreen(), "actual native animation GPU required");
+        assert!(session.set_name("Same animation".into())); // i18n: literal — fixture title
+        for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            session
+                .insert_frame(menrva_core::ThumbnailImage { width: 24, height: 24, rgba: color.repeat(24 * 24) }, false)
+                .unwrap();
+        }
+        assert_eq!(session.animation_frame_count(), 2);
+        let ordinary_frames: Vec<Vec<u8>> =
+            (0..2).map(|i| session.animation_frame(i, false, 0).unwrap().rgba).collect();
+        assert!(ordinary_frames[0].chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+        assert!(ordinary_frames[1].chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+
+        let source = AnimationSource::capture(&session);
+        let other = CanvasSession::new(24, 24);
+        assert!(other.set_name("Same animation".into())); // i18n: literal — fixture title
+        assert!(!source.still_current(&other), "same title is not the same source session");
+        drop(other);
+        let progress = AtomicU32::new(0);
+        let cancel = AtomicBool::new(false);
+        let slow = (false, false, true, false, 10.0, None);
+        let fast = (false, false, true, false, 20.0, None);
+        let first = make_animation_file(&session, &source, Animated::Gif, slow, &progress, &cancel, &temp).unwrap();
+        let first_bytes = std::fs::read(first.path()).unwrap();
+        let second = make_animation_file(&session, &source, Animated::Gif, fast, &progress, &cancel, &temp).unwrap();
+        let second_bytes = std::fs::read(second.path()).unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_eq!(first.name(), second.name());
+        assert_eq!(first.name(), "Same animation.gif");
+        assert_ne!(first_bytes, second_bytes);
+        assert_eq!(std::fs::read(first.path()).unwrap(), first_bytes);
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"earlier native recipient's bytes");
+
+        // Decode both real produced files. The two generations have the exact intended
+        // pictures and different frame delays; neither simply names a later overwritten file.
+        for (bytes, delay) in [(&first_bytes, 100), (&second_bytes, 50)] {
+            let mut frames = Vec::new();
+            let mut delays = Vec::new();
+            assert_eq!(
+                menrva_engine::gif::frames(bytes, |rgba, ms| {
+                    frames.push(rgba.to_vec());
+                    delays.push(ms);
+                    true
+                }),
+                Some((24, 24, 2))
+            );
+            assert_eq!(frames, ordinary_frames);
+            assert_eq!(delays, [delay, delay]);
+        }
+        let png = make_animation_file(&session, &source, Animated::Png, slow, &progress, &cancel, &temp).unwrap();
+        let bytes = std::fs::read(png.path()).unwrap();
+        let mut reader = png::Decoder::new(std::io::BufReader::new(std::io::Cursor::new(bytes))).read_info().unwrap();
+        assert_eq!(reader.info().animation_control.as_ref().unwrap().num_frames, 2);
+        let mut rgba = vec![0; reader.output_buffer_size().unwrap()];
+        for expected in &ordinary_frames {
+            let frame = reader.next_frame(&mut rgba).unwrap();
+            assert_eq!((frame.width, frame.height), (24, 24));
+            assert_eq!(&rgba[..frame.buffer_size()], expected);
+        }
+        drop(png);
+
+        let made = Made { settings: slow, source: source.clone(), output: first };
+        assert!(made.current(&session, slow));
+        assert!(!made.current(&session, fast));
+        let chosen = root.join("Chosen.gif");
+        std::fs::write(&chosen, b"old chosen file").unwrap();
+        made.output.publish_to(chosen.clone(), || made.current(&session, slow)).unwrap();
+        assert_eq!(std::fs::read(&chosen).unwrap(), first_bytes);
+        assert!(made.output.publish_to(made.output.path().to_path_buf(), || true).is_err());
+        assert_eq!(std::fs::read(made.output.path()).unwrap(), first_bytes);
+
+        // The end of a native chooser's actual staged copy checks the original session again.
+        // Use a real edit between the start/end observation, not an invented stale flag.
+        let prior = root.join("Unchanged.gif");
+        std::fs::write(&prior, b"prior selected file").unwrap();
+        let checks = Cell::new(0);
+        assert!(
+            second
+                .publish_to(prior.clone(), || {
+                    let n = checks.get() + 1;
+                    checks.set(n);
+                    if n == 2 {
+                        assert!(session.set_name("Changed while saving".into())); // i18n: literal — fixture title
+                    }
+                    source.still_current(&session)
+                })
+                .is_err()
+        );
+        assert_eq!(checks.get(), 2);
+        assert_eq!(std::fs::read(&prior).unwrap(), b"prior selected file");
+        assert!(
+            !std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(".procraft-export-"))
+        );
+        assert!(!made.current(&session, slow));
+        assert_eq!(std::fs::read(&chosen).unwrap(), first_bytes);
+
+        // Even a byte-identical replacement at a completed job's path cannot take its receipt
+        // after the chooser. The original and the unrelated substitute remain untouched.
+        let second_path = second.path().to_path_buf();
+        let retained = second_path.with_file_name("retained-old.gif");
+        std::fs::rename(&second_path, &retained).unwrap();
+        std::fs::write(&second_path, &second_bytes).unwrap();
+        assert!(second.publish_to(prior.clone(), || true).is_err());
+        assert_eq!(std::fs::read(&prior).unwrap(), b"prior selected file");
+        drop(second);
+        assert_eq!(std::fs::read(&second_path).unwrap(), second_bytes);
+        assert_eq!(std::fs::read(&retained).unwrap(), second_bytes);
+
+        // A cancelled generation has no result; an actual completed UI result that is
+        // abandoned before the chooser also cleans its own temporary. A failed producer
+        // cannot clobber any previously completed equal-title file.
+        let now = AnimationSource::capture(&session);
+        let before = std::fs::read_dir(&temp).unwrap().count();
+        let stopped = AtomicBool::new(true);
+        assert!(make_animation_file(&session, &now, Animated::Gif, slow, &progress, &stopped, &temp).is_err());
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), before);
+        assert!(
+            crate::files::prepare_animation_file(&temp, "Same animation.gif", |path| {
+                std::fs::write(path, b"partial producer bytes").unwrap();
+                Err("encoding failed".into()) // i18n: literal — controlled fixture failure
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), before);
+        assert_eq!(std::fs::read(made.output.path()).unwrap(), first_bytes);
+        let output = make_animation_file(&session, &now, Animated::Gif, slow, &progress, &cancel, &temp).unwrap();
+        let unhanded = output.path().to_path_buf();
+        let mut export = AnimatedExport::new(Animated::Gif);
+        export.made = Some(Made { settings: slow, source: now, output });
+        export.cancel_making();
+        assert!(!unhanded.exists());
+        assert!(!unhanded.parent().unwrap().exists());
+        drop(export);
+        let first_path = made.output.path().to_path_buf();
+        drop(made);
+        assert!(!first_path.exists());
+        assert_eq!(std::fs::read(&chosen).unwrap(), first_bytes);
+        assert_eq!(std::fs::read(&prior).unwrap(), b"prior selected file");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"earlier native recipient's bytes");
+        session.release_canvas();
+        drop(session);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
