@@ -1135,6 +1135,9 @@ pub(crate) struct State {
     /// active mode or reviving a past one.
     wet_epoch: std::sync::Arc<()>,
     wet_pending: Option<wet_material::Pending>,
+    /// A kept-material callback is running outside State; its nested plugin step
+    /// and any replay must not recursively dispatch the same queue.
+    wet_kept_dispatching: bool,
     wet_notice: Option<(String, bool)>,
     material_recovery: material_status::Recovery,
     wet_receipt: Option<wet_material::WetReceipt>,
@@ -2623,6 +2626,9 @@ pub(crate) struct Shared {
     lift: std::sync::atomic::AtomicU8,
     /// Plugins are still to be told that the stroke whose end a frame took was kept.
     kept_to_tell: std::sync::atomic::AtomicBool,
+    /// One receipt per changed Wet Material commit. Updated under State;
+    /// the ordinary lift boolean cannot represent multiple held strokes.
+    wet_kept_to_tell: std::sync::atomic::AtomicU64,
     /// The stroke begun last dabs on while its pen holds still (an airbrush's: see
     /// [`State::airbrush`]): the touches look at the canvas for its next dab only then.
     airbrush_on: std::sync::atomic::AtomicBool,
@@ -4185,6 +4191,7 @@ impl CanvasSession {
             wet_settings: None,
             wet_epoch: std::sync::Arc::new(()),
             wet_pending: None,
+            wet_kept_dispatching: false,
             wet_notice: None,
             material_recovery: Default::default(),
             wet_receipt: None,
@@ -4404,6 +4411,7 @@ impl CanvasSession {
                 turn_queued: std::sync::atomic::AtomicBool::new(false),
                 lift: std::sync::atomic::AtomicU8::new(LIFT_NONE),
                 kept_to_tell: std::sync::atomic::AtomicBool::new(false),
+                wet_kept_to_tell: std::sync::atomic::AtomicU64::new(0),
                 airbrush_on: std::sync::atomic::AtomicBool::new(false),
                 trim_wanted: std::sync::atomic::AtomicBool::new(false),
                 touch_mail: parking_lot::Mutex::new(touch::mail::Mail::default()),
@@ -5105,7 +5113,14 @@ impl Shared {
         st.press(None, &mut samples);
         st.airbrush = None;
         if st.wet_settings.is_some() {
-            st.wet_end(&samples);
+            if st.wet_end(&samples) && st.hooks.as_ref().is_some_and(|h| h.listens(plugin_run::Hook::StrokeKept)) {
+                // Held replay may keep several material strokes before
+                // releasing the canvas, even while another pen is down.
+                // Do not collapse their exact receipts into its dry boolean.
+                use std::sync::atomic::Ordering;
+                let n = self.wet_kept_to_tell.load(Ordering::Relaxed);
+                self.wet_kept_to_tell.store(n.saturating_add(1), Ordering::Release);
+            }
             self.frame(st);
             return false;
         }
@@ -5308,26 +5323,8 @@ impl Shared {
     }
 }
 
-#[uniffi::export]
 impl CanvasSession {
-    /// The stroke ends (the pen or finger lifted) after `samples`.
-    pub fn stroke_end(&self, samples: Vec<PenSample>) {
-        log_notes::ink_arrived();
-        self.shared.lag_arrived(&samples);
-        let mut guard = self.shared.lock();
-        let told = self.stroke_end_held(&mut guard, samples);
-        drop(guard);
-        // how the drawing kept pace, once a while
-        log_notes::tell_pace(false);
-        if told {
-            self.tell_plugins(plugin_run::Hook::StrokeKept);
-        }
-    }
-
-    /// Drops the stroke (a second finger turned it into a gesture).
-    pub fn stroke_cancel(&self) {
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
+    fn stroke_cancel_held(&self, st: &mut State) {
         self.shared.forget_painted_turn();
         self.shared.stroke_open.store(false, std::sync::atomic::Ordering::Release);
         self.shared.drop_queued_input();
@@ -5376,6 +5373,30 @@ impl CanvasSession {
             st.redraw_painted_on();
             self.shared.frame(st);
         }
+    }
+}
+
+#[uniffi::export]
+impl CanvasSession {
+    /// The stroke ends (the pen or finger lifted) after `samples`.
+    pub fn stroke_end(&self, samples: Vec<PenSample>) {
+        log_notes::ink_arrived();
+        self.shared.lag_arrived(&samples);
+        let mut guard = self.shared.lock();
+        let told = self.stroke_end_held(&mut guard, samples);
+        drop(guard);
+        // how the drawing kept pace, once a while
+        log_notes::tell_pace(false);
+        if told {
+            self.tell_plugins(plugin_run::Hook::StrokeKept);
+        }
+        self.tell_wet_kept_events();
+    }
+
+    /// Drops the stroke (a second finger turned it into a gesture).
+    pub fn stroke_cancel(&self) {
+        self.stroke_cancel_held(&mut self.shared.lock());
+        self.tell_wet_kept_events();
     }
 
     /// A step of a two-finger gesture (see `View::gesture`).

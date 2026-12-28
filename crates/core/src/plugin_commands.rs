@@ -335,6 +335,16 @@ impl Drop for PluginStep<'_> {
     }
 }
 
+/// Keeps exact material receipt dispatch nonrecursive even when the callback's
+/// plugin step releases more held strokes. Dropped after that step.
+struct WetKeptDispatch<'a>(&'a CanvasSession);
+
+impl Drop for WetKeptDispatch<'_> {
+    fn drop(&mut self) {
+        self.0.shared.lock().wet_kept_dispatching = false;
+    }
+}
+
 /// [`PluginStep`] holding its artwork, for a version 2 plugin's message (see `plugin_host.rs`): begun
 /// as the message first changes the artwork, and one step once the message is done.
 pub(crate) struct OwnedPluginStep(Arc<CanvasSession>);
@@ -446,6 +456,50 @@ impl CanvasSession {
         PluginStep(self)
     }
 
+    /// Delivers kept Wet Material receipts one by one, only when taking a
+    /// plugin step cannot finish/cancel a newer pen. Reserve that step under
+    /// the same lock as admission: a new stroke then waits in the usual way.
+    /// The hook API has no historical layer or stroke payload, just as for dry
+    /// strokes; deferred callbacks see the current session when it is safe.
+    pub(crate) fn tell_wet_kept_events(&self) {
+        use std::sync::atomic::Ordering;
+        let pending = &self.shared.wet_kept_to_tell;
+        while pending.load(Ordering::Acquire) != 0 {
+            let mut st = self.shared.lock();
+            let n = pending.load(Ordering::Relaxed);
+            if n == 0 || st.wet_kept_dispatching {
+                return;
+            }
+            if st.closed {
+                pending.store(0, Ordering::Release);
+                return;
+            }
+            if st.plugin_stepping != 0
+                || self.shared.stroke_open.load(Ordering::Acquire)
+                || self.shared.lift_untold()
+                || !st.held_pen.is_empty()
+                || self.wet_pen_unsettled_for_plugin(&st)
+                || st.stroke.is_some()
+                || st.shape.is_some()
+                || st.filling.is_some()
+            {
+                return;
+            }
+            let hook = crate::plugin_run::Hook::StrokeKept;
+            let (Some(hooks), Some(me)) = (st.hooks.clone().filter(|h| h.listens(hook)), self.me.upgrade()) else {
+                pending.store(0, Ordering::Release);
+                return;
+            };
+            pending.store(n - 1, Ordering::Release);
+            st.wet_kept_dispatching = true;
+            self.mark_plugin_step(&mut st);
+            drop(st);
+            let _dispatch = WetKeptDispatch(self);
+            let _step = PluginStep(self);
+            hooks.tell(hook, me);
+        }
+    }
+
     /// [`CanvasSession::plugin_step`]'s mark, the canvas held.
     fn mark_plugin_step(&self, st: &mut crate::State) {
         st.finish_stroke();
@@ -478,6 +532,7 @@ impl CanvasSession {
         self.shared.frame(st);
         // then what the painter did meanwhile
         self.let_held_pen_go(guard);
+        self.tell_wet_kept_events();
     }
 
     /// `part` (premultiplied RGBA8, its rows) written over layer `id` inside `rect`.

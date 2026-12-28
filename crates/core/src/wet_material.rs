@@ -907,17 +907,19 @@ impl State {
         }
         pending.samples.extend(points);
     }
-    pub(crate) fn wet_end(&mut self, samples: &[PenSample]) {
-        self.wet_end_using(samples, StrokeBuilder::add_quietly);
+    /// Whether this exact lift committed a changed material owner.
+    /// A previous receipt is not evidence of a new kept stroke.
+    pub(crate) fn wet_end(&mut self, samples: &[PenSample]) -> bool {
+        self.wet_end_using(samples, StrokeBuilder::add_quietly)
     }
     // A private, monomorphized sample sink. The earlier provisional-output
     // behavior can drive the very same commit owner in regression tests.
-    fn wet_end_using<F>(&mut self, samples: &[PenSample], append: F)
+    fn wet_end_using<F>(&mut self, samples: &[PenSample], append: F) -> bool
     where
         F: FnMut(&mut StrokeBuilder, &[Sample]),
     {
         self.wet_add(samples);
-        let Some(pending) = self.wet_pending.take() else { return };
+        let Some(pending) = self.wet_pending.take() else { return false };
         match self.wet_commit(pending, append) {
             Ok(Some(receipt)) => {
                 self.wet_receipt = Some(receipt);
@@ -928,9 +930,13 @@ impl State {
                     ),
                     false,
                 ));
+                true
             }
-            Ok(None) => {}
-            Err(why) => self.wet_error(why),
+            Ok(None) => false,
+            Err(why) => {
+                self.wet_error(why);
+                false
+            }
         }
     }
     fn wet_commit<F>(&mut self, p: Pending, append: F) -> Result<Option<WetReceipt>, String>

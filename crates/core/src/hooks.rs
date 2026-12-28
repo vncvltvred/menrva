@@ -2699,6 +2699,404 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Actual synchronous legacy event listener: every kept stroke
+    // increments an owner-scoped layer mark, not a test-only counter.
+    // The stored mark's undo behavior establishes callback custody.
+    const MARK_KEPT: &str = r#"(module
+        (import "procraft" "current_layer" (func $current (result i64)))
+        (import "procraft" "layer_mark" (func $mark (param i64) (result i64)))
+        (import "procraft" "set_layer_mark" (func $set (param i64 i64) (result i32)))
+        (func (export "procraft_event") (param $kind i32) (result i32)
+            (if (i32.ne (local.get $kind) (i32.const 1)) (then unreachable))
+            (drop (call $set (call $current) (i64.add (call $mark (call $current)) (i64.const 1))))
+            (i32.const 0)))"#;
+
+    #[derive(Debug, PartialEq)]
+    struct KeptMaterial {
+        doc: menrva_engine::document::Document,
+        history: (usize, usize, u64),
+        revision: u64,
+        strokes: u64,
+        visible: Vec<u8>,
+        store: Option<menrva_gpu::LayerStore>,
+        raw: Vec<Vec<u8>>,
+    }
+
+    fn kept_material(s: &CanvasSession, owner: menrva_engine::document::LayerId) -> KeptMaterial {
+        let mut st = s.shared.lock();
+        st.flush();
+        let (canvas, gpu) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+        let store = canvas.store(owner).cloned();
+        let raw = store
+            .as_ref()
+            .map(|s| s.planes.iter().map(|p| canvas.read_layer(gpu, *p).unwrap()).collect())
+            .unwrap_or_default();
+        KeptMaterial {
+            doc: st.doc.clone(),
+            history: canvas.history_at(),
+            revision: st.revision,
+            strokes: st.info.strokes,
+            visible: canvas.read_layer(gpu, owner).unwrap(),
+            store,
+            raw,
+        }
+    }
+
+    fn kept_wet_event_fixture(
+        palette: Option<Arc<crate::spectral_palette::Palette>>,
+        curing: Option<crate::wet_material::CureSettings>,
+    ) {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use crate::plugin_host::{HostShared, PluginEvent};
+        use crate::touch::TouchCommand;
+        use crate::wet_material::WetSettings;
+
+        let gpu = gpu().expect("native material stroke event requires GPU"); // i18n: literal
+        let s = new_canvas(&gpu, 96, 96);
+        let owner = s.shared.lock().doc.current();
+        let dir = store("wet-kept-event");
+        let module = wat::parse_str(MARK_KEPT).unwrap();
+        let plugins = Plugins::with_store(dir.clone());
+        let mut manifest = coded(ID, &module);
+        manifest["compat"]["procraft"]["interface"] = json!(10);
+        manifest["hooks"] = json!(["stroke_kept"]);
+        manifest["permissions"] = json!(["artwork.read", "artwork.write"]);
+        assert_eq!(plugins.install(file(&manifest, &module)), None);
+        assert!(plugins.set_on(ID.to_owned(), true));
+        s.use_plugins(Arc::clone(&plugins));
+        // In addition to the live legacy WASM writer, observe the real
+        // v2 host queue, as the existing event tests do. It has no
+        // executing worker, so its receipt count is deterministic.
+        let v2 = HostShared::new(
+            "jane.wet.events".into(),
+            "1.0.0".into(),
+            None,
+            Arc::downgrade(&plugins),
+            Default::default(),
+        );
+        v2.set_events(PluginEvent::StrokeEnd.bit());
+        plugins.hooks().put_on_v2(Arc::clone(&v2));
+        let events = || {
+            v2.take_waiting()
+                .into_iter()
+                .filter(|m| m["type"] == "event" && m["event"] == "stroke.end")
+                .collect::<Vec<_>>()
+        };
+        assert!(events().is_empty());
+        let mark = || s.layer_mark(ID, owner.0);
+        assert_eq!(mark(), 0);
+        s.set_brush_size(0.19);
+        s.set_brush_opacity(0.84);
+        let recipe = WetSettings {
+            continuous_contact: true,
+            stroke_load: 100_000,
+            binder_share: 512,
+            deposit: 340,
+            mobility: 0,
+            pickup: 0,
+            drag: 0,
+            leveling: 0,
+            ..WetSettings::default()
+        };
+        let activate = || {
+            assert!(if palette.is_some() {
+                s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+            } else {
+                s.set_wet_material_settings(Some(recipe))
+            })
+        };
+        let points = |y: f32, time: f64| {
+            let pen = |x, pressure, dt| PenSample {
+                x,
+                y,
+                pressure,
+                tilt: 0.47,
+                orientation: 0.6,
+                roll: 0.1,
+                time_ms: time + dt,
+            };
+            [pen(26., 0.42, 0.), pen(32., 0.9, 10.), pen(39., 0.55, 20.), pen(47., 0.83, 30.)]
+        };
+        let same_store = |a: &KeptMaterial, b: &KeptMaterial| {
+            assert_eq!(a.visible, b.visible);
+            assert_eq!(a.store, b.store);
+            assert_eq!(a.raw, b.raw);
+        };
+        // The actual immediate and frame-queued lift dispatch paths.
+        // A queued commit alone has no listener history yet; its one
+        // real UI lift receipt dispatches only after releasing State.
+        for (index, queued) in [false, true].into_iter().enumerate() {
+            activate();
+            let before = kept_material(&s, owner);
+            let old_mark = mark();
+            let p = points(21. + index as f32 * 22., 100. + index as f64 * 400.);
+            s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+            if queued {
+                s.shared.set_frames_take_pen(true);
+            }
+            s.stroke_add(p[1..3].to_vec());
+            assert!(events().is_empty());
+            if queued {
+                s.stroke_predict(vec![PenSample { x: 90., y: 90., pressure: 1., ..p[2] }]);
+                assert!(!s.stroke_lift(vec![p[3]]));
+                assert!(s.shared.lift_waits());
+                let committed = kept_material(&s, owner);
+                assert!(committed.store.is_some() && s.wet_material_receipt().is_some());
+                assert_eq!(committed.history.0, before.history.0 + 1);
+                assert_eq!(committed.strokes, before.strokes + 1);
+                assert_eq!(committed.doc, before.doc);
+                assert_eq!(mark(), old_mark);
+                assert!(events().is_empty());
+                s.shared.set_frames_take_pen(false);
+                assert_eq!(s.lift_ended_told(), [TouchCommand::StrokeEnded]);
+                assert!(s.lift_ended_told().is_empty());
+            } else {
+                s.stroke_end(vec![p[3]]);
+                assert!(s.lift_ended_told().is_empty());
+            }
+            assert_eq!(events(), [json!({ "type": "event", "event": "stroke.end" })]);
+            assert!(s.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+            let kept = kept_material(&s, owner);
+            assert_eq!(mark(), old_mark + 1);
+            let mut expected = before.doc.clone();
+            assert!(expected.set_mark(owner, ID, old_mark + 1));
+            assert_eq!(kept.doc, expected);
+            assert_eq!(kept.history.0, before.history.0 + 2);
+            assert_eq!(kept.strokes, before.strokes + 1);
+            assert_eq!(kept.raw.len(), 7);
+            assert_ne!(kept.raw, before.raw);
+
+            // The actual listener edit must be the separate top undo,
+            // then the independent native finite-stock stroke. History
+            // replay restores the mark, but is not another kept stroke.
+            assert!(s.undo().is_some());
+            let ink_only = kept_material(&s, owner);
+            assert_eq!(ink_only.doc, before.doc);
+            assert_eq!(ink_only.history.0, before.history.0 + 1);
+            assert_eq!(mark(), old_mark);
+            same_store(&ink_only, &kept);
+            assert!(s.undo().is_some());
+            let undone = kept_material(&s, owner);
+            assert_eq!(undone.doc, before.doc);
+            assert_eq!(undone.history.0, before.history.0);
+            same_store(&undone, &before);
+            assert!(s.redo().is_some());
+            let redone_ink = kept_material(&s, owner);
+            assert_eq!(redone_ink.doc, before.doc);
+            same_store(&redone_ink, &kept);
+            assert_eq!(mark(), old_mark);
+            assert!(s.redo().is_some());
+            let redone = kept_material(&s, owner);
+            assert_eq!(redone.doc, kept.doc);
+            same_store(&redone, &kept);
+            assert_eq!(mark(), old_mark + 1);
+            assert!(events().is_empty());
+        }
+
+        // A prior nonzero receipt exists. Neither that retained
+        // receipt nor physical lift alone is a new kept material edit.
+        for (index, queued) in [false, true].into_iter().enumerate() {
+            activate();
+            let prior = kept_material(&s, owner);
+            let prior_receipt = s.wet_material_receipt();
+            let prior_age = s.wet_cohort_receipt();
+            assert!(prior_receipt.is_some());
+            let old_mark = mark();
+            let p = points(64., 1000. + index as f64 * 800.);
+            let finish = |samples: Vec<PenSample>| {
+                if queued {
+                    assert!(!s.stroke_lift(samples));
+                    assert!(s.shared.lift_waits());
+                    assert!(kept_material(&s, owner) == prior);
+                    assert!(events().is_empty());
+                    s.shared.set_frames_take_pen(false);
+                    assert_eq!(s.lift_ended_told(), [TouchCommand::StrokeEnded]);
+                    assert!(s.lift_ended_told().is_empty());
+                } else {
+                    s.stroke_end(samples);
+                }
+                assert!(kept_material(&s, owner) == prior);
+                assert_eq!(mark(), old_mark);
+                assert_eq!(s.wet_material_receipt(), prior_receipt);
+                assert_eq!(s.wet_cohort_receipt(), prior_age);
+                assert!(events().is_empty());
+            };
+            // A truly measured zero-pressure tap, then an admitted
+            // positive pen whose entire footprint misses the canvas.
+            s.stroke_begin(PointerKind::Stylus, vec![PenSample { pressure: 0., ..p[0] }]);
+            s.shared.set_frames_take_pen(queued);
+            finish(Vec::new());
+            let outside = p.map(|p| PenSample { x: p.x - 130., y: p.y - 175., ..p });
+            s.stroke_begin(PointerKind::Stylus, vec![outside[0]]);
+            s.shared.set_frames_take_pen(queued);
+            s.stroke_add(outside[1..3].to_vec());
+            finish(vec![outside[3]]);
+            // Actual rejected input after a real Begin, not a fake
+            // pending state or an inferred zero paint result.
+            s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+            s.shared.set_frames_take_pen(queued);
+            s.stroke_add(vec![PenSample { x: 5000., ..p[1] }]);
+            finish(Vec::new());
+            assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("refused")));
+            // Refused Begin with the eraser never creates Pending.
+            s.stroke_begin(PointerKind::StylusEraser, vec![p[0]]);
+            assert!(s.shared.lock().wet_pending.is_none());
+            s.shared.set_frames_take_pen(queued);
+            finish(Vec::new());
+            // Actual cancel with physical input, including queued
+            // samples/prediction before lift, cannot produce a hook.
+            s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+            s.shared.set_frames_take_pen(queued);
+            s.stroke_add(p[1..3].to_vec());
+            if queued {
+                s.stroke_predict(vec![p[3]]);
+            }
+            s.stroke_cancel();
+            s.shared.set_frames_take_pen(false);
+            assert!(s.lift_ended_told().is_empty());
+            s.stroke_end(Vec::new());
+            assert!(kept_material(&s, owner) == prior);
+            assert_eq!(mark(), old_mark);
+            assert_eq!(s.wet_material_receipt(), prior_receipt);
+            assert!(events().is_empty());
+        }
+
+        // Replay A and B under one real plugin step. A can already be
+        // committed when release replays B's still-open pen; neither a
+        // collapsed boolean nor a callback's finish_stroke may lose B.
+        for (index, cancel_b) in [false, true].into_iter().enumerate() {
+            activate();
+            let before = kept_material(&s, owner);
+            let old_mark = mark();
+            let a = points(10. + index as f32 * 45., 2800. + index as f64 * 400.);
+            let b = points(73. + index as f32 * 10., 2860. + index as f64 * 400.);
+            let step = s.plugin_step();
+            s.stroke_begin(PointerKind::Stylus, vec![a[0]]);
+            s.stroke_add(a[1..3].to_vec());
+            s.stroke_end(vec![a[3]]);
+            s.stroke_begin(PointerKind::Stylus, vec![b[0]]);
+            s.stroke_add(b[1..3].to_vec());
+            assert!(kept_material(&s, owner) == before && events().is_empty());
+            drop(step);
+            let a_only = kept_material(&s, owner);
+            assert_eq!(a_only.history.0, before.history.0 + 1);
+            assert_eq!(a_only.strokes, before.strokes + 1);
+            assert_ne!(a_only.raw, before.raw);
+            assert_eq!(mark(), old_mark);
+            assert_eq!(s.shared.wet_kept_to_tell.load(std::sync::atomic::Ordering::Acquire), 1);
+            assert!(s.shared.lock().wet_pending.is_some());
+            assert!(events().is_empty());
+            if cancel_b {
+                s.stroke_cancel();
+                let after = kept_material(&s, owner);
+                assert_eq!(after.history.0, before.history.0 + 2);
+                assert_eq!(after.strokes, before.strokes + 1);
+                same_store(&after, &a_only);
+                assert_eq!(mark(), old_mark + 1);
+                assert_eq!(events(), [json!({ "type": "event", "event": "stroke.end" })]);
+            } else {
+                s.stroke_end(vec![b[3]]);
+                let after = kept_material(&s, owner);
+                assert_eq!(after.history.0, before.history.0 + 4);
+                assert_eq!(after.strokes, before.strokes + 2);
+                assert_ne!(after.raw, a_only.raw);
+                assert_eq!(mark(), old_mark + 2);
+                assert_eq!(
+                    events(),
+                    [
+                        json!({ "type": "event", "event": "stroke.end" }),
+                        json!({ "type": "event", "event": "stroke.end" }),
+                    ]
+                );
+                // Two independent callback edits, then the two
+                // independent actual retained material strokes.
+                for wanted in [old_mark + 1, old_mark] {
+                    assert!(s.undo().is_some());
+                    let ink = kept_material(&s, owner);
+                    assert_eq!(mark(), wanted);
+                    same_store(&ink, &after);
+                }
+                assert!(s.undo().is_some());
+                same_store(&kept_material(&s, owner), &a_only);
+                assert!(s.undo().is_some());
+                same_store(&kept_material(&s, owner), &before);
+                for _ in 0..4 {
+                    assert!(s.redo().is_some());
+                }
+                same_store(&kept_material(&s, owner), &after);
+                assert_eq!(mark(), old_mark + 2);
+            }
+            assert_eq!(s.shared.wet_kept_to_tell.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert!(!s.shared.lock().wet_kept_dispatching);
+            assert!(s.shared.lock().wet_pending.is_none());
+            assert!(s.lift_ended_told().is_empty() && events().is_empty());
+        }
+
+        // A frame takes A before its UI receipt; B begins first through
+        // the direct native API. Consuming A's UI receipt may not finish B.
+        activate();
+        let before = kept_material(&s, owner);
+        let old_mark = mark();
+        let a = points(32., 3600.);
+        let b = points(60., 3660.);
+        s.stroke_begin(PointerKind::Stylus, vec![a[0]]);
+        s.shared.set_frames_take_pen(true);
+        s.stroke_add(a[1..3].to_vec());
+        assert!(!s.stroke_lift(vec![a[3]]));
+        assert!(s.shared.lift_waits());
+        let a_only = kept_material(&s, owner);
+        assert_eq!(a_only.history.0, before.history.0 + 1);
+        s.shared.set_frames_take_pen(false);
+        s.stroke_begin(PointerKind::Stylus, vec![b[0]]);
+        s.stroke_add(b[1..3].to_vec());
+        assert_eq!(s.lift_ended_told(), [TouchCommand::StrokeEnded]);
+        assert!(s.shared.lock().wet_pending.is_some());
+        assert_eq!(mark(), old_mark);
+        assert!(events().is_empty());
+        s.stroke_cancel();
+        let after = kept_material(&s, owner);
+        same_store(&after, &a_only);
+        assert_eq!(after.history.0, before.history.0 + 2);
+        assert_eq!(after.strokes, before.strokes + 1);
+        assert_eq!(mark(), old_mark + 1);
+        assert_eq!(events(), [json!({ "type": "event", "event": "stroke.end" })]);
+        assert!(s.lift_ended_told().is_empty() && events().is_empty());
+
+        // A v2-only listener is sufficient; legacy has() alone must
+        // not determine whether the actual successful lift is routed.
+        assert!(plugins.set_on(ID.to_owned(), false));
+        assert!(plugins.hooks().v2_listens(PluginEvent::StrokeEnd));
+        activate();
+        let before = kept_material(&s, owner);
+        let old_mark = mark();
+        let p = points(79., 3800.);
+        s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+        s.stroke_add(p[1..3].to_vec());
+        s.stroke_end(vec![p[3]]);
+        let after = kept_material(&s, owner);
+        assert_eq!(after.history.0, before.history.0 + 1);
+        assert_eq!(after.strokes, before.strokes + 1);
+        assert_ne!(after.raw, before.raw);
+        assert_eq!(mark(), old_mark);
+        assert_eq!(events(), [json!({ "type": "event", "event": "stroke.end" })]);
+        assert!(s.lift_ended_told().is_empty() && events().is_empty());
+        assert_eq!(gpu.errors(), 0);
+        v2.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actual_kept_legacy_wet_lift_notifies_real_listeners_once_after_unlock() {
+        kept_wet_event_fixture(None, None);
+    }
+
+    #[test]
+    #[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+    fn actual_kept_aged_wet_lift_notifies_real_listeners_once_after_unlock() {
+        let [palette, _] = crate::oil_render::spectral_fixture_pair();
+        kept_wet_event_fixture(Some(palette), Some(crate::wet_material::CureSettings::default()));
+    }
+
     /// On `stroke_kept` and `opacity_together`: told a stroke, it sets the current layer's opacity
     /// to a half, which asks its own `opacity_together`.
     const HALVES: &str = r#"(module

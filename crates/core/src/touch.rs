@@ -1510,13 +1510,14 @@ impl CanvasSession {
     }
 
     /// [`CanvasSession::lift_told`], of an end a frame has taken; nothing while it waits for one.
-    /// The canvas is never asked for.
+    /// No canvas wait unless a kept stroke has a plugin receipt to deliver.
     pub(crate) fn lift_ended_told(&self) -> Vec<TouchCommand> {
         let Some(kept) = self.shared.take_lift_ended() else { return Vec::new() };
         self.touches().lift_wait = None;
         if kept {
             self.tell_plugins(crate::plugin_run::Hook::StrokeKept);
         }
+        self.tell_wet_kept_events();
         vec![TouchCommand::StrokeEnded]
     }
 
