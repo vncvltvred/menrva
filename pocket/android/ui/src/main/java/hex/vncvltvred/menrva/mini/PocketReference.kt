@@ -72,6 +72,8 @@ import hex.vncvltvred.menrva.core.ReferenceSizes
 import hex.vncvltvred.menrva.core.ReferenceView
 import hex.vncvltvred.menrva.core.ReferenceWindowState
 import hex.vncvltvred.menrva.ui.PcIcons
+import hex.vncvltvred.menrva.ui.ReferencePictureActions
+import hex.vncvltvred.menrva.ui.detectReferencePictureGestures
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -677,66 +679,29 @@ private const val BARS_SLIDE_MS = 200
  * the window into one on the screen, for the eyedropper's ring.
  */
 private suspend fun PointerInputScope.pictureGestures(vm: PocketViewModel, w: PocketReference, picture: ImageBitmap?, toRoot: (Offset) -> Offset) {
-    awaitEachGesture {
-        val first = awaitFirstDown(requireUnconsumed = false)
-        first.consume()
-        val sizes = picture?.let { ReferenceSizes(size.width.toFloat(), size.height.toFloat(), it.width.toFloat(), it.height.toFloat()) }
+    val session = vm.session
+    val mode = w.mode
+    fun owns() = session != null && vm.session === session && w.on && w.mode == mode &&
+        vm.references.any { it === w }
+    detectReferencePictureGestures(
+        onTap = { if (owns()) w.toggleBars() },
+        onFit = { if (owns()) w.fit() },
+    ) { area ->
+        val sizes = picture?.let { ReferenceSizes(area.width.toFloat(), area.height.toFloat(), it.width.toFloat(), it.height.toFloat()) }
         val hold = if (picture == null) Long.MAX_VALUE else (vm.delays.eyedropper * 1000f).toLong().coerceAtLeast(1L)
-        val slop = viewConfiguration.touchSlop
-        var fingers = 1
-        var moved = false
-        val ended = withTimeoutOrNull(hold) {
-            while (true) {
-                val e = awaitPointerEvent()
-                e.changes.forEach { it.consume() }
-                val down = e.changes.filter { it.pressed }
-                fingers = down.size
-                moved = down.size > 1 || down.any { (it.position - first.position).getDistance() > slop }
-                if (down.size != 1 || moved) break
-            }
-            true
-        }
-        if (ended == null && picture != null && sizes != null) {
-            fun pickAt(p: Offset) {
+        ReferencePictureActions(
+            holdMs = hold,
+            pickAt = if (picture != null && sizes != null) pick@{ p, _ ->
                 val view = if (w.mode == ReferenceMode.Image) w.imageView else w.canvasView
-                val point = hex.vncvltvred.menrva.core.referencePicturePoint(view, sizes, p.x, p.y) ?: return
+                val point = hex.vncvltvred.menrva.core.referencePicturePoint(view, sizes, p.x, p.y) ?: return@pick
                 val bitmap = picture.asAndroidBitmap()
-                val px = point.getOrNull(0)?.toInt()?.coerceIn(0, bitmap.width - 1) ?: return
-                val py = point.getOrNull(1)?.toInt()?.coerceIn(0, bitmap.height - 1) ?: return
+                val px = point.getOrNull(0)?.toInt()?.coerceIn(0, bitmap.width - 1) ?: return@pick
+                val py = point.getOrNull(1)?.toInt()?.coerceIn(0, bitmap.height - 1) ?: return@pick
                 val on = toRoot(p)
                 vm.showPick(on.x, on.y, bitmap.getPixel(px, py) and 0xFFFFFF)
-            }
-            pickAt(first.position)
-            while (true) {
-                val e = awaitPointerEvent()
-                e.changes.forEach { it.consume() }
-                val finger = e.changes.firstOrNull { it.id == first.id }
-                if (finger == null || !finger.pressed) break
-                pickAt(finger.position)
-            }
-            if (vm.picking != null) vm.finishPick()
-            return@awaitEachGesture
-        }
-        // lifted where it landed: a tap, or the first of two
-        if (!moved && fingers == 0) {
-            val second = withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis) { awaitFirstDown(requireUnconsumed = false) }
-            second?.consume()
-            if (second == null) w.toggleBars() else w.fit()
-            return@awaitEachGesture
-        }
-        // until every finger lets go, they move the picture and two zoom it
-        while (fingers > 0) {
-            val e = awaitPointerEvent()
-            e.changes.forEach { it.consume() }
-            val down = e.changes.filter { it.pressed }
-            fingers = down.size
-            val both = down.filter { it.previousPressed }
-            if (both.isEmpty() || sizes == null) continue
-            val before = both.fold(Offset.Zero) { a, ch -> a + ch.previousPosition } / both.size.toFloat()
-            val after = both.fold(Offset.Zero) { a, ch -> a + ch.position } / both.size.toFloat()
-            val apartBefore = both.sumOf { (it.previousPosition - before).getDistance().toDouble() }.toFloat()
-            val apartAfter = both.sumOf { (it.position - after).getDistance().toDouble() }.toFloat()
-            w.pinch(sizes, before, after, if (apartBefore > 0f) apartAfter / apartBefore else 1f)
-        }
+            } else null,
+            finishPick = { if (vm.picking != null) vm.finishPick() },
+            move = if (sizes != null) { before, after, spread -> w.pinch(sizes, before, after, spread) } else null,
+        )
     }
 }

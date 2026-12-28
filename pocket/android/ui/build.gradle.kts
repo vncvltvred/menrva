@@ -71,6 +71,7 @@ val sharedFromApp = listOf(
     "hex/vncvltvred/menrva/ui/PanelButtons.kt",
     // taps on a slider's knob: a double-tap takes it back to its start
     "hex/vncvltvred/menrva/ui/KnobTaps.kt",
+    "hex/vncvltvred/menrva/ui/ReferenceGestures.kt",
     // which plugins' settings are unfolded on their cards
     "hex/vncvltvred/menrva/ui/PluginFolds.kt",
     "hex/vncvltvred/menrva/ui/PluginBadges.kt",
