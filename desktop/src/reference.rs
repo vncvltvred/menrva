@@ -228,8 +228,9 @@ pub struct Reference {
     pub can_add: bool,
     pub asked: Option<Asked>,
     mode: Mode,
-    /// How far the model has been turned since it was last drawn (pixels).
-    turned: (f32, f32),
+    /// The queued model turn (dx, dy) and the actually shown area's width, in the same points.
+    /// The next frame may have a different window size.
+    turned: Option<(f32, f32, f32)>,
     turn_from: Option<Pos2>,
     /// Where the window is (its top left, points), once placed, and its picture's size.
     at: Option<Pos2>,
@@ -276,7 +277,7 @@ impl Default for Reference {
             can_add: false,
             asked: None,
             mode: Mode::Canvas,
-            turned: (0.0, 0.0),
+            turned: None,
             turn_from: None,
             at: None,
             size: START,
@@ -530,6 +531,18 @@ impl Reference {
         true
     }
 
+    /// Carries a measured model turn to the core, then requests the new picture. The width
+    /// belongs to the interaction that queued the turn, not the stored preferred size or the
+    /// possibly resized next frame.
+    fn send_model_turn(&mut self, send: impl FnOnce(f32, f32, f32)) {
+        if let Some((dx, dy, side)) = self.turned.take()
+            && (dx != 0.0 || dy != 0.0)
+        {
+            send(dx, dy, side);
+            self.read_again();
+        }
+    }
+
     /// Shows the window while Reference is on; the eyedropper held on its picture (`hold` held
     /// still opens it) says what it picks.
     pub fn show(
@@ -545,11 +558,7 @@ impl Reference {
         }
         let mut picked = None;
         // the model turned since it was last drawn: drawn again at once
-        let (dx, dy) = std::mem::take(&mut self.turned);
-        if dx != 0.0 || dy != 0.0 {
-            session.reference_model_turn(dx, dy, self.size.x);
-            self.read_again();
-        }
+        self.send_model_turn(|dx, dy, side| session.reference_model_turn(dx, dy, side));
         if matches!(self.mode, Mode::Canvas | Mode::Model) {
             self.read_canvas(ctx, session);
         }
@@ -892,7 +901,8 @@ impl Reference {
                 ui.input(|i| i.pointer.press_origin().filter(|p| i.pointer.primary_down() && area.contains(*p)));
             let at = ui.input(|i| i.pointer.interact_pos()).filter(|_| pressed.is_some());
             if let (Some(at), Some(from)) = (at, self.turn_from) {
-                self.turned = (self.turned.0 + at.x - from.x, self.turned.1 + at.y - from.y);
+                let (dx, dy) = self.turned.map_or((0.0, 0.0), |(dx, dy, _)| (dx, dy));
+                self.turned = Some((dx + at.x - from.x, dy + at.y - from.y, area.width()));
             }
             self.turn_from = at;
         }
@@ -1082,6 +1092,91 @@ mod tests {
         assert_eq!(on_screen(pos2(100.0, 30.0), vec2(size.x, tall), screen), pos2(100.0, 30.0));
         // a big screen keeps the size given
         assert_eq!(shown_size(START, Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0))), START);
+    }
+
+    #[test]
+    fn actual_model_reference_pointer_turn_uses_drawn_width_not_stored_or_next_width() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0.5 1\nf 1/1 2/2 3/3\n";
+        let session =
+            CanvasSession::open_model(obj.to_vec(), "sheet.obj".into(), Vec::new(), "Reference".into(), 64).unwrap();
+        let state = session.reference_window_at(0);
+        let before = (session.color(), session.edits(), session.model_info());
+        for (preferred, screen_width, shown) in [(350.0, 1000.0, 350.0), (650.0, 300.0, 300.0)] {
+            let (ctx, mut look) = (egui::Context::default(), Look::default());
+            crate::look::install_fonts(&ctx);
+            // Keep a deliberately pending read so the genuine input/paint
+            // widget can run without a GPU or timing a background thread.
+            let (_pending, receive) = std::sync::mpsc::channel();
+            let mut reference = Reference {
+                on: true,
+                mode: Mode::Model,
+                at: Some(Pos2::ZERO),
+                size: vec2(preferred, 350.0),
+                canvas_edits: Some(session.edits()),
+                reading: Some(Reading {
+                    edits: session.edits(),
+                    model: true,
+                    side: MODEL_PIXELS,
+                    again: false,
+                    done: receive,
+                }),
+                ..Reference::default()
+            };
+            reference.take_canvas(
+                &ctx,
+                Read::of(ThumbnailImage { width: 2, height: 2, rgba: [120, 80, 40, 255].repeat(4) }, &session),
+            );
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(screen_width, 700.0));
+            assert_eq!(shown_size(reference.size, screen).x, shown);
+            let from = pos2(100.0, 150.0);
+            let to = from + vec2(40.0, 12.0);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            for (step, events) in [
+                vec![],
+                vec![],
+                vec![Event::PointerMoved(from)],
+                vec![button(from, true)],
+                vec![Event::PointerMoved(to)],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let raw = RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(step as f64 / 60.0),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.clone().run_ui(raw, |ui| {
+                    reference.show(ui.ctx(), &mut look, &session, Duration::from_secs(30));
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(reference.size.x, preferred, "constrained display does not overwrite saved size");
+            assert_eq!(reference.turn_from, Some(to), "actual model pointer owner");
+            assert_eq!(reference.turned, Some((40.0, 12.0, shown)));
+
+            // The measured packet is delivered once, even if a new size
+            // arrives before the frame consuming it. It is the very same
+            // dispatch method called by Reference::show with the core API.
+            reference.size.x = 500.0;
+            let mut sent = None;
+            reference.send_model_turn(|dx, dy, side| sent = Some((dx, dy, side)));
+            assert_eq!(sent, Some((40.0, 12.0, shown)));
+            assert!(reference.turned.is_none());
+            assert!(reference.canvas_edits.is_none());
+            assert!(reference.reading.as_ref().unwrap().again);
+            reference.send_model_turn(|_, _, _| panic!("an already consumed turn"));
+            assert_eq!(session.reference_window_at(0), state);
+            assert_eq!((session.color(), session.edits(), session.model_info()), before);
+        }
+        eprintln!("NATIVE REFERENCE MODEL POINTER GEOMETRY EXECUTED: actual drawn and delayed dispatch widths");
     }
 
     fn reference_png16(width: u32, height: u32, pattern: &[[u16; 4]], icc: Vec<u8>) -> Vec<u8> {
