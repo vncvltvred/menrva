@@ -1159,6 +1159,38 @@ impl CanvasSession {
         }
     }
 
+    /// The stable ID of the actual brush open in the studio, not the current
+    /// tool's brush, which can change while the studio is open.
+    pub fn studio_brush_id(&self) -> Option<u64> {
+        let st = self.shared.lock();
+        let at = st.studio_at()?;
+        let id = st.brush_id(at);
+        (id != 0).then_some(id)
+    }
+
+    /// Keep the edited studio brush and part its two brushes as one reviewed
+    /// native operation. Refusal leaves the current studio and library intact.
+    pub fn uncombine_studio_brush_in_library_by_id(&self, library: u64, brush: u64) -> bool {
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if library == 0 || crate::brush_libraries::app_number(st.libraries.held()) != library {
+            return false;
+        }
+        let Some(at) = st.studio_at() else { return false };
+        if brush == 0 || st.brush_id(at) != brush || st.brush_place(brush) != Some(at) {
+            return false;
+        }
+        if !st.library.get(at.0).and_then(|set| set.brushes.get(at.1)).is_some_and(|b| b.secondary.is_some()) {
+            return false;
+        }
+        let Some((_, before)) = st.studio.take() else { return false };
+        st.studio_second = false;
+        keep_studio_thumbnail(&mut st.library[at.0].brushes[at.1], before);
+        let changed = st.uncombine_brush(at);
+        self.shared.desk_seen(st);
+        changed
+    }
+
     /// Closes the studio: `keep` keeps the edits, otherwise the brush goes back to how it opened.
     pub fn studio_end(&self, keep: bool) {
         let mut guard = self.shared.lock();

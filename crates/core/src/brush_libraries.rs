@@ -348,7 +348,7 @@ fn number(id: &str) -> Option<u32> {
 
 /// The number the apps know library `id` by (see [`BrushLibraryInfo`]): the first library's 1, then
 /// each its own number's next.
-fn app_number(id: &str) -> u64 {
+pub(crate) fn app_number(id: &str) -> u64 {
     number(id).map_or(1, |n| u64::from(n) + 1)
 }
 
@@ -514,6 +514,22 @@ impl CanvasSession {
             }
         }
         true
+    }
+
+    /// The displayed current brush is the first, not whichever brush a delayed
+    /// caller's tool uses now. Validate the library, primary and both stable IDs
+    /// under the same lock as their combination.
+    pub fn combine_brushes_in_library_by_id(&self, library: u64, first: u64, second: u64) -> bool {
+        let mut st = self.shared.lock();
+        if library == 0
+            || app_number(st.libraries.held()) != library
+            || first == second
+            || st.brush_id(st.brush_ref(st.tool)) != first
+        {
+            return false;
+        }
+        let (Some(a), Some(b)) = (st.brush_place(first), st.brush_place(second)) else { return false };
+        a.0 == b.0 && st.combine_brushes(a.0, a.1, b.1)
     }
 
     /// A brush of the library at `library` drawn as [`CanvasSession::brush_preview`] draws one of
@@ -1133,6 +1149,71 @@ impl CanvasSession {
         let card = sets.iter().map(|set| CardSet::of_set(set, &[], None)).collect();
         let entry = Entry { id: id.clone(), name, stock_name: Some(false), stock: false, sets: card };
         (self.update_index(&dir, |list, _| list.push(entry)) && self.bring_into_use(&dir, &id)).then_some(0)
+    }
+}
+
+#[cfg(test)]
+mod reviewed_brush_pair_tests {
+    use super::*;
+
+    #[test]
+    fn reviewed_pair_keeps_replacement_primary_and_parts_only_the_opened_brush() {
+        let dir = std::env::temp_dir().join(format!("menrva-reviewed-brush-pair-{}", crate::gallery::fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let s = CanvasSession::new(32, 32);
+        s.open_brushes(dir.to_string_lossy().into_owned());
+        let set = s.new_brush_set();
+        for name in ["Retained C", "Secondary B", "Primary A"] {
+            let at = s.new_brush(set).unwrap();
+            let id = s.brush_library()[set as usize].brushes[at as usize].id;
+            assert!(s.rename_brush_by_id(id, name.into()));
+        }
+        let ids =
+            |name: &str| s.brush_library().into_iter().flat_map(|set| set.brushes).find(|b| b.name == name).unwrap().id;
+        let a = ids("Primary A");
+        let b = ids("Secondary B");
+        let c = ids("Retained C");
+        let lib = s.brush_libraries().into_iter().find(|l| l.current).unwrap().id;
+        assert!(s.select_brush_by_id(c));
+        let before = s.brush_library();
+        assert!(!s.combine_brushes_in_library_by_id(lib, a, b));
+        assert_eq!(s.brush_library(), before);
+        assert_eq!(s.current_brush().id, c);
+        assert!(s.select_brush_by_id(a));
+        let before = s.brush_library();
+        assert!(!s.combine_brushes_in_library_by_id(0, a, b));
+        assert_eq!(s.brush_library(), before);
+        assert!(s.combine_brushes_in_library_by_id(lib, a, b));
+        assert!(!s.combine_brushes_in_library_by_id(lib, a, b));
+        assert!(s.shared.lock().brush_place(b).is_none());
+
+        s.studio_begin();
+        assert_eq!(s.studio_brush_id(), Some(a));
+        assert!(s.studio_is_dual());
+        assert!(s.select_brush_by_id(c));
+        let paired = s.brush_library();
+        assert!(!s.uncombine_studio_brush_in_library_by_id(lib, c));
+        assert!(!s.uncombine_studio_brush_in_library_by_id(0, a));
+        assert_eq!(s.brush_library(), paired);
+        assert_eq!(s.studio_brush_id(), Some(a));
+        assert!(s.studio_is_dual());
+        assert!(s.uncombine_studio_brush_in_library_by_id(lib, a));
+        assert_eq!(s.studio_brush_id(), None);
+        assert!(!s.uncombine_studio_brush_in_library_by_id(lib, a));
+        assert_eq!(s.current_brush().id, c);
+        let rows = &s.brush_library()[set as usize].brushes;
+        assert_eq!(
+            rows.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            vec!["Primary A", "Secondary B", "Retained C"]
+        );
+        assert_eq!(rows[0].id, a);
+        assert_eq!(rows[2].id, c);
     }
 }
 

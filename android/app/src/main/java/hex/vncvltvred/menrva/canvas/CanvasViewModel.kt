@@ -2551,8 +2551,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     var brushSets by mutableStateOf<List<BrushSetInfo>>(emptyList())
         private set
-    var currentBrush by mutableStateOf<BrushInfo?>(null)
-        private set
+    private var currentBrushState by mutableStateOf<BrushInfo?>(null)
+    private var currentBrushVisit by mutableStateOf(Any())
+    var currentBrush: BrushInfo?
+        get() = currentBrushState
+        private set(value) {
+            if (currentBrushState?.id != value?.id) currentBrushVisit = Any()
+            currentBrushState = value
+        }
     var shownSet by mutableStateOf(0)
         private set
     /** The Recent set: the pinned brushes, then those last painted with, the latest first. */
@@ -5039,6 +5045,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * more video (only once saved: the storage full, they stay pictures).
      */
     private fun leave(s: CanvasSession, dir: File?, saved: Boolean, then: (() -> Unit)?) {
+        studioSplitOwner.retire()
         clearPickedBrushes()
         sharedLayerDelete.retire()
         recordingPurge.retire()
@@ -5456,6 +5463,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [lapse]: the artwork's time-lapse, if it was opened off the app's thread (else opened here). */
     private fun start(s: CanvasSession, dir: File, lapse: TimeLapse? = null) {
+        studioSplitOwner.retire()
         clearPickedBrushes()
         sharedLayerDelete.retire()
         recordingPurge.retire()
@@ -8019,12 +8027,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     internal fun cancelPickedBrushDeletion(question: BrushDeleteSelectionOwner.Question<CanvasSession>) =
         brushDeleteSelection.cancel(question)
 
-    /** One brush is picked, in the current brush's set (which counts as picked): two, so Combine shows. */
-    val canCombinePicked: Boolean
+    /** The exact pair for this displayed Combine action, not a later current brush. */
+    internal val pickedBrushCombination: BrushDeleteSelectionOwner.Combination<CanvasSession>?
         get() {
-            val c = currentBrush ?: return false
-            val picked = pickedBrushes.singleOrNull() ?: return false
-            return brushSets.getOrNull(c.set.toInt())?.brushes.orEmpty().any { it.id == picked }
+            val s = session ?: return null
+            val c = currentBrush ?: return null
+            val picked = pickedBrushes.singleOrNull() ?: return null
+            if (brushSets.getOrNull(c.set.toInt())?.brushes.orEmpty().none { it.id == picked }) return null
+            return brushDeleteSelection.combination(s, libraryInUse, c.id, currentBrushVisit)
         }
 
     /** The place (set, index) a sample stroke is held by, from its key ("set-index"). */
@@ -8033,19 +8043,21 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         return set to index
     }
 
-    /** The picked brush becomes the current brush's second; a tool on either has the pair. Either a pair already, or one the app comes with: said so, nothing done. */
-    fun combinePicked() = whenCanvasFree {
-        val s = session ?: return@whenCanvasFree
-        val c = currentBrush ?: return@whenCanvasFree
-        val picked = pickedBrushes.singleOrNull() ?: return@whenCanvasFree
-        s.combineRefusalById(c.id, picked)?.let {
-            showNotice(it)
-            return@whenCanvasFree
-        }
-        clearPickedBrushes()
-        if (s.combineBrushesById(c.id, picked)) {
-            currentBrush = s.currentBrush()
-            libraryChanged()
+    /** The picked brush becomes the displayed current brush's second; a tool on either has the pair. */
+    internal fun combinePicked(pair: BrushDeleteSelectionOwner.Combination<CanvasSession>) {
+        if (!brushDeleteSelection.admitCombination(pair, session, libraryInUse, currentBrush?.id, currentBrushVisit)) return
+        whenCanvasFree {
+            val combined = brushDeleteSelection.executeCombination(pair, session, libraryInUse, currentBrush?.id, currentBrushVisit) { first, second ->
+                val refusal = pair.canvas.combineRefusalById(first, second)
+                if (refusal != null) {
+                    showNotice(refusal)
+                    false
+                } else pair.canvas.combineBrushesInLibraryById(pair.library, first, second)
+            }
+            if (combined) {
+                currentBrush = pair.canvas.currentBrush()
+                libraryChanged()
+            }
         }
     }
 
@@ -8759,6 +8771,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private val studioSplitOwner = BrushStudioSplitOwner<CanvasSession>()
+    internal val studioSplitVisit get() = studioSplitOwner.visit
+    internal val studioSplitQuestion get() = studioSplitOwner.question
+
+    internal fun askStudioSplit(visit: BrushStudioSplitOwner.Visit<CanvasSession>) = studioSplitOwner.ask(visit)
+    internal fun cancelStudioSplit(question: BrushStudioSplitOwner.Question<CanvasSession>) = studioSplitOwner.cancel(question)
+
     /** Opens the studio on the current tool's brush. */
     fun openStudio() = whenCanvasFree {
         val s = session ?: return@whenCanvasFree
@@ -8771,6 +8790,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         if (panel != Panel.BRUSHES) closePanels()
         studioName = s.studioBegin()
         studioDual = s.studioIsDual()
+        studioSplitOwner.begin(s, libraryInUse, if (studioDual) s.studioBrushId() else null)
         studioSecond = false
         otherPartTab = 0
         studioCombineMode = s.studioCombineMode().toInt()
@@ -9080,19 +9100,23 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         padMenuOpen = false
     }
 
-    /** The dual brush the studio has open parted into its two brushes: the studio closes keeping its edits, and the second follows the first in the set. */
-    fun uncombineStudio() = whenCanvasFree {
-        val s = session ?: return@whenCanvasFree
-        val brush = currentBrush ?: return@whenCanvasFree
-        studioClosed(keep = true)
-        if (s.uncombineBrushById(brush.id)) libraryChanged()
+    /** The reviewed studio brush is parted, keeping its edits, then its host is closed. */
+    internal fun uncombineStudio(question: BrushStudioSplitOwner.Question<CanvasSession>) {
+        if (!studioSplitOwner.admit(question, session, libraryInUse)) return
+        whenCanvasFree {
+            val split = studioSplitOwner.execute(question, session, libraryInUse) { visit ->
+                visit.canvas.uncombineStudioBrushInLibraryById(visit.library, visit.brush)
+            }
+            if (split) studioClosed(keep = true, nativeClosed = true)
+        }
     }
 
     /** Closes the studio: [keep] keeps the edits, otherwise the brush goes back to how it opened. */
     fun closeStudio(keep: Boolean) = whenCanvasFree { studioClosed(keep) }
 
-    private fun studioClosed(keep: Boolean) {
-        session?.studioEnd(keep)
+    private fun studioClosed(keep: Boolean, nativeClosed: Boolean = false) {
+        studioSplitOwner.retire()
+        if (!nativeClosed) session?.studioEnd(keep)
         // a new brush cancelled is thrown away
         if (!keep) studioNew?.let { session?.deleteBrushById(it) }
         studioNew = null
@@ -12424,6 +12448,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        studioSplitOwner.retire()
         clearPickedBrushes()
         sharedLayerDelete.retire()
         recordingPurge.retire()

@@ -17,6 +17,14 @@ internal class BrushDeleteSelectionOwner<S : Any> {
         internal var completed = false
     }
 
+    class Combination<S : Any> internal constructor(
+        val canvas: S, val library: ULong, val first: ULong, val second: ULong,
+        internal val generation: Any, internal val primaryVisit: Any,
+    ) {
+        internal var admitted = false
+        internal var completed = false
+    }
+
     enum class Outcome { Retired, Failed, Deleted }
 
     private var generation = Any()
@@ -38,6 +46,34 @@ internal class BrushDeleteSelectionOwner<S : Any> {
     fun clear() {
         changed()
         selected.clear()
+    }
+
+    fun combination(canvas: S, library: ULong, first: ULong, primaryVisit: Any): Combination<S>? {
+        val second = selected.singleOrNull() ?: return null
+        if (library == 0uL || first == 0uL || first == second) return null
+        return Combination(canvas, library, first, second, generation, primaryVisit)
+    }
+
+    private fun matchesCombination(pair: Combination<S>, canvas: S?, library: ULong, first: ULong?, primaryVisit: Any): Boolean =
+        pair.canvas === canvas && pair.library == library && pair.first == first &&
+            pair.primaryVisit === primaryVisit && pair.generation === generation && selected.singleOrNull() == pair.second
+
+    fun admitCombination(pair: Combination<S>, canvas: S?, library: ULong, first: ULong?, primaryVisit: Any): Boolean {
+        if (pair.admitted || !matchesCombination(pair, canvas, library, first, primaryVisit)) return false
+        pair.admitted = true
+        return true
+    }
+
+    fun executeCombination(
+        pair: Combination<S>, canvas: S?, library: ULong, first: ULong?, primaryVisit: Any,
+        combine: (ULong, ULong) -> Boolean,
+    ): Boolean {
+        if (!pair.admitted || pair.completed) return false
+        pair.completed = true
+        if (!matchesCombination(pair, canvas, library, first, primaryVisit)) return false
+        if (!combine(pair.first, pair.second)) return false
+        clear()
+        return true
     }
 
     fun ask(canvas: S, library: ULong): Question<S>? {

@@ -439,21 +439,28 @@ private val CombineListLeft = 368.dp
 @Composable
 private fun StudioParts(vm: CanvasViewModel) {
     var cards by remember { mutableStateOf(false) }
-    // Uncombine, asking first
-    var parting by remember { mutableStateOf<Unit?>(null) }
-    Alert(
-        parting,
-        title = { tr("Uncombine these brushes?") },
-        message = { tr("The pair becomes two brushes again, side by side in the set. It can't be undone.") },
-        action = tr("Uncombine"),
-        destructive = false,
-        icon = PcIcons.AlertQuestion,
-        onCancel = { parting = null },
-        onAction = {
-            parting = null
-            vm.uncombineStudio()
-        },
-    )
+    // Uncombine, asking first for the exact displayed studio visit.
+    val splitVisit = vm.studioSplitVisit
+    val parting = vm.studioSplitQuestion
+    val splitAlertKey = remember { arrayOfNulls<Any>(1) }
+    if (parting != null) splitAlertKey[0] = parting
+    androidx.compose.runtime.key(splitAlertKey[0]) {
+        Alert(
+            parting,
+            title = { tr("Uncombine these brushes?") },
+            message = { tr("The pair becomes two brushes again, side by side in the set. It can't be undone.") },
+            action = tr("Uncombine"),
+            destructive = false,
+            icon = PcIcons.AlertQuestion,
+            onCancel = { parting?.let(vm::cancelStudioSplit) },
+            onAction = { vm.uncombineStudio(it) },
+        )
+    }
+    androidx.compose.runtime.DisposableEffect(splitVisit) {
+        onDispose {
+            vm.studioSplitQuestion?.takeIf { it.visit === splitVisit }?.let(vm::cancelStudioSplit)
+        }
+    }
     var list by remember { mutableStateOf(false) }
     var at by remember { mutableStateOf(IntOffset.Zero) }
     var rowY by remember { mutableFloatStateOf(0f) }
@@ -520,7 +527,7 @@ private fun StudioParts(vm: CanvasViewModel) {
                 Modifier.size(CalloutWidth, CalloutHeight).clip(RoundedCornerShape(CalloutHeight / 2)).background(CalloutFill).tap {
                     callout = null
                     cards = false
-                    parting = Unit
+                    splitVisit?.let(vm::askStudioSplit)
                 },
                 contentAlignment = Alignment.Center,
             ) {

@@ -443,8 +443,9 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
             ) {
                 // brushes picked: Delete in the plus's place, and Combine for one with the current brush
                 if (vm.pickedBrushes.isNotEmpty()) Row(Modifier.padding(top = 16.dp)) {
-                    if (vm.canCombinePicked) {
-                        Box(Modifier.size(80.dp, 32.dp).clickable { vm.combinePicked() }, contentAlignment = Alignment.Center) {
+                    val combination = vm.pickedBrushCombination
+                    if (combination != null) {
+                        Box(Modifier.size(80.dp, 32.dp).clickable { vm.combinePicked(combination) }, contentAlignment = Alignment.Center) {
                             Text(tr("Combine"), color = SwipeInk, fontSize = 15.sp, maxLines = 1)
                         }
                         Spacer(Modifier.width(4.dp))

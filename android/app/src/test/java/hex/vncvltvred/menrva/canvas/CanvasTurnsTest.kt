@@ -69,6 +69,121 @@ class CanvasTurnsTest {
     }
 
     @Test
+    fun queuedPairUsesDisplayedPrimaryAndRejectsChangedPrimaryOrPickedVisit() {
+        val selection = BrushDeleteSelectionOwner<Any>()
+        val session = Any()
+        val library = 7uL
+        var primary: ULong = 11uL
+        var primaryVisit = Any()
+        var combined: Pair<ULong, ULong>? = null
+        fun combine(first: ULong, second: ULong): Boolean {
+            combined = first to second
+            return true
+        }
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holder = thread {
+            canvas.withLock {
+                held.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        assertTrue(held.await(5, TimeUnit.SECONDS))
+        try {
+            onApp {
+                selection.toggle(22uL)
+                // A prior queued Choose C is run before the delayed Combine A+B.
+                take("choose C") { primary = 33uL; primaryVisit = Any() }
+                val pair = selection.combination(session, library, primary, primaryVisit)!!
+                assertTrue(selection.admitCombination(pair, session, library, primary, primaryVisit))
+                take("combine A+B") {
+                    assertFalse(selection.executeCombination(pair, session, library, primary, primaryVisit, ::combine))
+                }
+            }
+        } finally {
+            release.countDown()
+        }
+        holder.join()
+        assertEquals(listOf("choose C", "combine A+B"), doneBy(2))
+        onApp {
+            assertNull(combined)
+            assertEquals(33uL, primary)
+            assertEquals(listOf(22uL), selection.picks)
+            primary = 11uL
+            primaryVisit = Any()
+            val stale = selection.combination(session, library, primary, primaryVisit)!!
+            assertTrue(selection.admitCombination(stale, session, library, primary, primaryVisit))
+            // A→C→A is a new primary visit even with the same picked B.
+            primaryVisit = Any()
+            assertFalse(selection.executeCombination(stale, session, library, primary, primaryVisit, ::combine))
+            val oldPick = selection.combination(session, library, primary, primaryVisit)!!
+            assertTrue(selection.admitCombination(oldPick, session, library, primary, primaryVisit))
+            // Picked B→none→B is a new selection even with the same primary.
+            selection.toggle(22uL)
+            selection.toggle(22uL)
+            assertFalse(selection.executeCombination(oldPick, session, library, primary, primaryVisit, ::combine))
+            assertNull(combined)
+            val fresh = selection.combination(session, library, primary, primaryVisit)!!
+            assertTrue(selection.admitCombination(fresh, session, library, primary, primaryVisit))
+            assertTrue(selection.executeCombination(fresh, session, library, primary, primaryVisit, ::combine))
+            assertEquals(11uL to 22uL, combined)
+            assertTrue(selection.picks.isEmpty())
+            assertFalse(selection.executeCombination(fresh, session, library, primary, primaryVisit, ::combine))
+        }
+    }
+
+    @Test
+    fun studioSplitQuestionCannotCloseOrPartAnotherOrReopenedVisit() {
+        onApp {
+            val owner = BrushStudioSplitOwner<Any>()
+            val canvas = Any()
+            val lib = 7uL
+            owner.begin(canvas, lib, 11uL)
+            owner.ask(owner.visit!!)
+            val a = owner.question!!
+            assertTrue(owner.admit(a, canvas, lib))
+            owner.begin(canvas, lib, 33uL)
+            owner.ask(owner.visit!!)
+            val c = owner.question!!
+            owner.cancel(a)
+            assertSame(c, owner.question)
+            assertFalse(owner.execute(a, canvas, lib) { error("a retired split must not close C") })
+            assertEquals(33uL, owner.visit?.brush)
+            assertTrue(owner.admit(c, canvas, lib))
+            owner.begin(canvas, lib, 33uL)
+            assertFalse(owner.execute(c, canvas, lib) { error("reopened C is a new studio visit") })
+            owner.begin(canvas, lib, 11uL)
+            owner.ask(owner.visit!!)
+            val fresh = owner.question!!
+            assertTrue(owner.admit(fresh, canvas, lib))
+            var parted: ULong? = null
+            assertTrue(owner.execute(fresh, canvas, lib) { parted = it.brush; true })
+            assertEquals(11uL, parted)
+            assertNull(owner.visit)
+            assertFalse(owner.execute(fresh, canvas, lib) { error("one answer was consumed") })
+        }
+    }
+
+    @Test
+    fun actualPairAndStudioCallbacksCarryReviewedNativeOwners() {
+        val base = "src/main/java/hex/vncvltvred/menrva"
+        val vm = java.io.File("$base/canvas/CanvasViewModel.kt").readText()
+        val library = java.io.File("$base/ui/BrushLibrary.kt").readText()
+        val studio = java.io.File("$base/ui/BrushStudio.kt").readText()
+        val combine = vm.substringAfter("internal fun combinePicked(").substringBefore("\n    }")
+        val split = vm.substringAfter("internal fun uncombineStudio(").substringBefore("\n    }")
+        assertTrue(library.contains("vm.combinePicked(combination)"))
+        assertTrue(combine.contains("brushDeleteSelection.admitCombination(pair, session, libraryInUse, currentBrush?.id, currentBrushVisit)"))
+        assertTrue(combine.contains("pair.canvas.combineBrushesInLibraryById(pair.library, first, second)"))
+        assertFalse(combine.contains("pickedBrushes.singleOrNull()"))
+        assertTrue(studio.contains("vm.uncombineStudio(it)"))
+        assertTrue(split.contains("studioSplitOwner.admit(question, session, libraryInUse)"))
+        assertTrue(split.contains("visit.canvas.uncombineStudioBrushInLibraryById(visit.library, visit.brush)"))
+        assertTrue(split.contains("studioClosed(keep = true, nativeClosed = true)"))
+        assertFalse(split.contains("currentBrush"))
+    }
+
+    @Test
     fun queuedBulkBrushDeleteNeverTargetsOrClearsASelectionMadeWhileCanvasIsHeld() {
         val selection = BrushDeleteSelectionOwner<Any>()
         val session = Any()
