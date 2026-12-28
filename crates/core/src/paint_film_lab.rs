@@ -42,6 +42,8 @@ pub mod relaxation;
 pub mod rim_deposit;
 /// Independent explicit virtual gravity/yield material-flow study.
 pub mod sag;
+/// Detached dilute sedimentation–diffusion equilibrium in a finite column.
+pub mod sediment_equilibrium;
 /// Detached pigment sedimentation and counter-displacement storage column.
 pub mod settling;
 /// Detached virtual elastic shrinkage and restraint comparison.

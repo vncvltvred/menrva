@@ -149,6 +149,11 @@ compares exact advancing/receding pressure thresholds and three
 paths to the same pressure, with cylinder-volume weighted liquid
 fractions and explicit marginal endpoints. It does not simulate
 actual paper absorption, flow or trapping.
+[Finite-column sediment equilibrium](sediment-diffusion-equilibrium-study.md)
+contrasts two dilute noninteracting sphere populations under a
+declared signed thermal buoyancy bias, with exact dilution admission
+and normalized integrated volume fractions. It does not infer actual
+sedimentation time, pigment deposition or granulation.
 [Anisotropic moisture restraint](anisotropic-moisture-restraint-study.md)
 compares a prescribed uniform moisture change in four flat aligned
 normal-plane-stress restraint conditions. Reciprocal normal compliance

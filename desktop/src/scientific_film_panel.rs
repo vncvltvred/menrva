@@ -43,6 +43,8 @@ mod rim_deposit;
 use rim_deposit::RimDepositPanel;
 mod sag;
 use sag::SagPanel;
+mod sediment_equilibrium;
+use sediment_equilibrium::SedimentEquilibriumPanel;
 mod settling;
 use settling::SettlingPanel;
 mod shrinkage;
@@ -87,9 +89,10 @@ enum Page {
     Relaxation,
     Wrinkling,
     CapillaryHysteresis,
+    SedimentEquilibrium,
 }
 impl Page {
-    const ALL: [Self; 28] = [
+    const ALL: [Self; 29] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -118,6 +121,7 @@ impl Page {
         Self::Relaxation,
         Self::Wrinkling,
         Self::CapillaryHysteresis,
+        Self::SedimentEquilibrium,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -148,6 +152,7 @@ impl Page {
             Self::Relaxation => tr("Stress relaxation"),
             Self::Wrinkling => tr("Wrinkle onset"),
             Self::CapillaryHysteresis => tr("Pore entry & history"),
+            Self::SedimentEquilibrium => tr("Sediment equilibrium"),
             Self::Hygroelastic => tr("Anisotropic moisture restraint"),
         }
     }
@@ -188,6 +193,7 @@ pub(crate) struct FilmPanel {
     relaxation: RelaxationPanel,
     wrinkling: WrinklingPanel,
     capillary_hysteresis: CapillaryHysteresisPanel,
+    sediment_equilibrium: SedimentEquilibriumPanel,
     hygroelastic: HygroelasticPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
@@ -232,6 +238,7 @@ impl Default for FilmPanel {
             relaxation: RelaxationPanel::default(),
             wrinkling: WrinklingPanel::default(),
             capillary_hysteresis: CapillaryHysteresisPanel::default(),
+            sediment_equilibrium: SedimentEquilibriumPanel::default(),
             hygroelastic: HygroelasticPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
@@ -311,6 +318,7 @@ impl FilmPanel {
             Page::Relaxation => self.relaxation.show(ui),
             Page::Wrinkling => self.wrinkling.show(ui),
             Page::CapillaryHysteresis => self.capillary_hysteresis.show(ui),
+            Page::SedimentEquilibrium => self.sediment_equilibrium.show(ui),
             Page::Hygroelastic => self.hygroelastic.show(ui),
         }
     }
@@ -566,6 +574,7 @@ mod tests {
         let relaxation_before = panel.relaxation.evidence();
         let wrinkling_before = panel.wrinkling.evidence();
         let capillary_hysteresis_before = panel.capillary_hysteresis.evidence();
+        let sediment_equilibrium_before = panel.sediment_equilibrium.evidence();
         let hygroelastic_before = panel.hygroelastic.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
@@ -598,6 +607,7 @@ mod tests {
             Page::Relaxation,
             Page::Wrinkling,
             Page::CapillaryHysteresis,
+            Page::SedimentEquilibrium,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -624,6 +634,11 @@ mod tests {
                 panel.capillary_hysteresis.evidence(),
                 capillary_hysteresis_before,
                 "navigation does not evaluate pore histories"
+            );
+            assert_eq!(
+                panel.sediment_equilibrium.evidence(),
+                sediment_equilibrium_before,
+                "navigation does not evaluate sediment equilibrium"
             );
             assert_eq!(
                 panel.hygroelastic.evidence(),
