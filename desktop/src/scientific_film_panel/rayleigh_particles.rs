@@ -409,7 +409,7 @@ mod tests {
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::LineSegment { points, stroke }
                     if points[0].x == point.x && points[1].x == point.x
                         && points[0].y <= point.y && point.y <= points[1].y
-                        && *stroke == Stroke::new(1., ctx.style().visuals.weak_text_color()))));
+                        && *stroke == Stroke::new(1., ctx.global_style().visuals.weak_text_color()))));
             }
             for row in &initial.rows {
                 let b = row.bands[inspect];
