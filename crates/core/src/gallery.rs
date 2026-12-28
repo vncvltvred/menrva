@@ -2514,6 +2514,11 @@ pub struct GalleryDragSource {
 }
 
 impl GalleryDragSource {
+    /// Native host may verify the exact held card before navigating into it.
+    pub fn still_current(&self, store: &ArtworkStore) -> bool {
+        self.current(store).is_some()
+    }
+
     fn current(&self, store: &ArtworkStore) -> Option<GalleryMoveSource> {
         if self.root.path != store.root || self.root.verify().is_err() {
             return None;
@@ -2623,7 +2628,35 @@ impl ArtworkStore {
     /// False means the admission/move refused; a completed physical move
     /// remains a move even if subsequent order publication cannot finish.
     pub fn move_gallery_drag(&self, receipt: &GalleryDragSource, gap: Option<&GalleryDropGap>) -> bool {
+        self.move_gallery_drag_checked(receipt, gap, || true)
+    }
+
+    /// A gap inside a stack deliberately opened by dwelling on its card
+    /// must still belong to that actual originally aimed native stack.
+    pub fn move_gallery_drag_into_reviewed(
+        &self,
+        receipt: &GalleryDragSource,
+        gap: &GalleryDropGap,
+        target: &GalleryDragSource,
+        reviewed: impl Fn() -> bool,
+    ) -> bool {
         let _keeping = keeping();
+        if !target.stack || !target.member.same_owner(&gap.into) || !target.root.same_owner(&receipt.root) {
+            return false;
+        }
+        self.move_gallery_drag_checked(receipt, Some(gap), || target.still_current(self) && reviewed())
+    }
+
+    fn move_gallery_drag_checked(
+        &self,
+        receipt: &GalleryDragSource,
+        gap: Option<&GalleryDropGap>,
+        reviewed: impl Fn() -> bool,
+    ) -> bool {
+        let _keeping = keeping();
+        if !reviewed() {
+            return false;
+        }
         let Some(source) = receipt.current(self) else { return false };
         let into = gap.map_or(self.root.as_path(), |gap| gap.into.path.as_path());
         if source.stack && into != self.root {
@@ -2675,7 +2708,7 @@ impl ArtworkStore {
             0
         };
         let Ok(position) = i64::try_from(position) else { return false };
-        if snapshot.admission.still_matches(&snapshot.names, None).is_err() || source.verify().is_err() {
+        if snapshot.admission.still_matches(&snapshot.names, None).is_err() || source.verify().is_err() || !reviewed() {
             return false;
         }
         let desired = moved(&snapshot.names, &name, position);
@@ -2690,13 +2723,64 @@ impl ArtworkStore {
         committed || !same_parent
     }
 
-    /// Onto-card stacking is unchanged, but a held source must first still
-    /// be its initiating owner. Keep the process lock through dispatch.
-    pub fn put_onto_from_drag(&self, receipt: &GalleryDragSource, onto: String) -> bool {
+    /// Native onto-card drop retains both original drawn card owners.
+    /// Never send a target pathname through the unreviewed mobile move.
+    /// The host holds the original saved-marker review and mover leases.
+    pub fn put_onto_from_drag(
+        &self,
+        receipt: &GalleryDragSource,
+        onto: &GalleryDragSource,
+        all: impl Fn() -> bool,
+        member: impl Fn(&Path) -> bool,
+    ) -> bool {
         let _keeping = keeping();
+        if !all() || !receipt.root.same_owner(&onto.root) {
+            return false;
+        }
         let Some(source) = receipt.current(self) else { return false };
-        self.put_onto(source.member.path.to_string_lossy().into_owned(), onto);
-        true
+        let Some(target) = onto.current(self) else { return false };
+        if source.stack
+            || source.parent.pin.path != self.root
+            || target.parent.pin.path != self.root
+            || source.member.path == target.member.path
+            || !all()
+        {
+            return false;
+        }
+        let source_path = source.member.path.clone();
+        let target_path = target.member.path.clone();
+        if !target.stack {
+            // Existing two-artwork stack semantics and order, with the
+            // original reviewed markers checked before stack creation and
+            // each physical move through the actual native plan.
+            let no_old_stack = |_: &Path| true;
+            let review = StackSourceReview { all: &all, member: &member, target: &no_old_stack };
+            let made =
+                self.make_stack_checked(&[source_path.clone(), target_path.clone()], Some(&target_path), Some(&review));
+            if made.as_os_str().is_empty() {
+                return false;
+            }
+            // A named but empty/partial newly created stack is not a
+            // successful onto drop. Retain actual physical moves as ever.
+            return source.member.verify_at(&made.join(name_of(&source_path))).is_ok()
+                && target.member.verify_at(&made.join(name_of(&target_path))).is_ok();
+        }
+        let Some(snapshot) = self.order(&target_path) else { return false };
+        if !target.member.same_owner(&snapshot.admission.dir().pin)
+            || !receipt.root.same_owner(&snapshot.admission.root.pin)
+            || snapshot.admission.still_matches(&snapshot.names, None).is_err()
+            || source.verify().is_err()
+            || target.verify().is_err()
+            || !all()
+        {
+            return false;
+        }
+        if let Err(e) = source.move_into(&snapshot.admission) {
+            log::warn!("reviewed onto-card move refused: {e}");
+            return false;
+        }
+        snapshot.commit(&moved(&snapshot.names, &name_of(&source_path), 0), None);
+        true // actual physical move, even if subsequent ordering failed
     }
 }
 
@@ -7884,6 +7968,74 @@ mod tests {
         assert!(no_stage());
         drop((offer, retry));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_onto_native_artwork_target_refuses_reused_path_and_fresh_pair_moves_exactly() {
+        let root = std::env::temp_dir().join(format!("menrva-native-onto-target-{}", fresh_name()));
+        let outside = root.with_extension("retained-onto-target");
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let a = artwork(&store, "Held source", None); // i18n: literal — native fixture
+        let b = artwork(&store, "Same target", None); // i18n: literal — native fixture
+        store.move_entry(a.clone(), 0, None);
+        store.move_entry(b.clone(), 1, None);
+        let ap = Path::new(&a);
+        let bp = Path::new(&b);
+        let a_doc = fs::read(ap.join(ARTWORK_FILE)).unwrap();
+        let b_doc = fs::read(bp.join(ARTWORK_FILE)).unwrap();
+        fs::write(bp.join("visible-pixels"), b"original target").unwrap();
+        let before = store.list(None);
+        let source = store.capture_gallery_drag(before.iter().find(|entry| entry.dir() == a).unwrap()).unwrap();
+        let target = store.capture_gallery_drag(before.iter().find(|entry| entry.dir() == b).unwrap()).unwrap();
+        let order = fs::read(root.join(ORDER_FILE)).unwrap();
+        let modified = fs::metadata(bp.join(ARTWORK_FILE)).unwrap().modified().unwrap();
+        fs::rename(bp, &outside).unwrap();
+        fs::create_dir(bp).unwrap();
+        fs::write(bp.join(ARTWORK_FILE), &b_doc).unwrap();
+        fs::File::options().write(true).open(bp.join(ARTWORK_FILE)).unwrap().set_modified(modified).unwrap();
+        fs::write(bp.join("visible-pixels"), b"replacement target").unwrap();
+        let current = ArtworkStore::for_reading(store.root()).list(None);
+        assert_eq!(current, before);
+        // Even a permissive host callback cannot authorize the reused
+        // actual native target directory pinned by the old card receipt.
+        assert!(!store.put_onto_from_drag(&source, &target, || true, |_| true));
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
+        assert_eq!(fs::read(ap.join(ARTWORK_FILE)).unwrap(), a_doc);
+        assert_eq!(fs::read(bp.join(ARTWORK_FILE)).unwrap(), b_doc);
+        assert_eq!(fs::read(outside.join("visible-pixels")).unwrap(), b"original target");
+
+        // Fresh review must also pass actual make-stack admission before
+        // creating a named stack for the two pinned artworks.
+        let new_target = store.capture_gallery_drag(current.iter().find(|entry| entry.dir() == b).unwrap()).unwrap();
+        let checks = std::cell::Cell::new(0);
+        assert!(!store.put_onto_from_drag(
+            &source,
+            &new_target,
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n < 2
+            },
+            |_| true
+        ));
+        assert_eq!(checks.get(), 3);
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
+        assert_eq!(store.list(None), before);
+        assert!(store.put_onto_from_drag(&source, &new_target, || true, |_| true));
+        let visible = store.list(None);
+        assert_eq!(visible.len(), 1);
+        let GalleryEntry::Stack { dir, artworks, .. } = &visible[0] else { panic!("expected new stack") };
+        assert_eq!(artworks.len(), 2);
+        let made = Path::new(dir);
+        assert_eq!(fs::read(made.join(name_of(ap)).join(ARTWORK_FILE)).unwrap(), a_doc);
+        assert_eq!(fs::read(made.join(name_of(bp)).join(ARTWORK_FILE)).unwrap(), b_doc);
+        assert_eq!(fs::read(made.join(name_of(bp)).join("visible-pixels")).unwrap(), b"replacement target");
+        assert!(!ap.exists() && !bp.exists());
+        drop(source);
+        drop(target);
+        drop(new_target);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]

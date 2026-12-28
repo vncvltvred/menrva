@@ -360,6 +360,19 @@ struct LiftedGap {
     receipt: Option<menrva_core::GalleryDropGap>,
 }
 
+struct OntoCardReceipt {
+    native: menrva_core::GalleryDragSource,
+    review: crate::trash::ReviewedCardTitle,
+}
+
+/// A card aimed at while held. A negative receipt is also retained so a
+/// stationary pointer or unchanged card name never acquires a replacement.
+struct LiftedOnto {
+    dir: String,
+    pointer: Pos2,
+    receipt: Option<OntoCardReceipt>,
+}
+
 impl LiftedEntry {
     fn from_entry(entry: &GalleryEntry) -> Self {
         match entry {
@@ -506,6 +519,9 @@ pub struct Gallery {
     /// drag rests on.
     lifted_entry: Option<LiftedEntry>,
     lifted_owner: Option<menrva_core::GalleryDragSource>,
+    lifted_onto_source: Option<crate::trash::ReviewedCardTitle>,
+    lifted_onto: Option<LiftedOnto>,
+    lifted_into_stack: Option<OntoCardReceipt>,
     lifted_gap: Option<LiftedGap>,
     lifted_picture: Rect,
     rest: DragRest,
@@ -809,6 +825,9 @@ impl Gallery {
             back: Rect::NOTHING,
             lifted_entry: None,
             lifted_owner: None,
+            lifted_onto_source: None,
+            lifted_onto: None,
+            lifted_into_stack: None,
             lifted_gap: None,
             lifted_picture: Rect::NOTHING,
             rest: DragRest::default(),
@@ -2406,7 +2425,14 @@ impl Gallery {
                             let at = response.interact_pointer_pos().unwrap_or_else(|| cell.center());
                             self.lifted = Some((entry_dir(entry).to_owned(), at));
                             self.lifted_entry = Some(LiftedEntry::from_entry(entry));
+                            self.lifted_onto_source = if matches!(entry, GalleryEntry::Artwork { .. }) {
+                                self.review_drawn_card(entry)
+                            } else {
+                                None
+                            };
                             self.lifted_owner = self.store.capture_gallery_drag(entry);
+                            self.lifted_onto = None;
+                            self.lifted_into_stack = None;
                             self.lifted_gap = None;
                             self.rest = DragRest::default();
                             self.clear_swipe();
@@ -2664,6 +2690,90 @@ impl Gallery {
         self.lifted_gap.as_ref().is_some_and(|aim| aim.receipt.is_some())
     }
 
+    fn review_drawn_card(&self, entry: &GalleryEntry) -> Option<crate::trash::ReviewedCardTitle> {
+        let dir = entry_dir(entry);
+        let review = self.title_rows.get(dir)?.clone();
+        crate::trash::ReviewedCardTitle::capture(
+            std::path::Path::new(&self.store.root()),
+            dir.to_owned(),
+            matches!(entry, GalleryEntry::Stack { .. }),
+            review,
+        )
+    }
+
+    /// Capture only on a new deliberate card aim, before release. A later
+    /// listing at the same card pathname is not new consent.
+    fn aim_onto_card(&mut self, entries: &[GalleryEntry], dir: &str, index: usize, pointer: Pos2) -> bool {
+        if let Some(aim) = &mut self.lifted_onto {
+            if aim.dir == dir {
+                aim.pointer = pointer;
+                return aim.receipt.is_some();
+            }
+            if aim.pointer == pointer {
+                return false;
+            }
+        }
+        if self.lifted_gap.as_ref().is_some_and(|aim| aim.pointer == pointer) {
+            return false;
+        }
+        let receipt = entries.get(index).filter(|entry| entry_dir(entry) == dir).and_then(|entry| {
+            let review = self.review_drawn_card(entry)?;
+            let native = self.store.capture_gallery_drag(entry)?;
+            (review.still_current() && native.still_current(&self.store)).then_some(OntoCardReceipt { native, review })
+        });
+        self.lifted_onto = Some(LiftedOnto { dir: dir.to_owned(), pointer, receipt });
+        self.lifted_onto.as_ref().is_some_and(|aim| aim.receipt.is_some())
+    }
+
+    fn clear_onto_drag(&mut self) {
+        self.lifted_onto_source = None;
+        self.lifted_onto = None;
+        self.lifted_into_stack = None;
+    }
+
+    fn finish_onto_drop(
+        &self,
+        owner: Option<&menrva_core::GalleryDragSource>,
+        source: Option<&crate::trash::ReviewedCardTitle>,
+        aim: Option<&LiftedOnto>,
+        onto: &str,
+    ) -> Result<bool, crate::trash::Blocked> {
+        use crate::trash::Blocked;
+        let owner = owner.ok_or(Blocked::Changed)?;
+        let source = source.ok_or(Blocked::Changed)?;
+        let target = aim.filter(|aim| aim.dir == onto).and_then(|aim| aim.receipt.as_ref()).ok_or(Blocked::Changed)?;
+        let _lease = source.lease_onto(&target.review, &self.locks)?;
+        Ok(self.store.put_onto_from_drag(
+            owner,
+            &target.native,
+            || source.still_current() && target.review.still_current(),
+            |path| {
+                if path == std::path::Path::new(source.path()) {
+                    source.member_still_current(path)
+                } else {
+                    target.review.member_still_current(path)
+                }
+            },
+        ))
+    }
+
+    fn finish_entered_stack_drop(
+        &self,
+        owner: Option<&menrva_core::GalleryDragSource>,
+        source: Option<&crate::trash::ReviewedCardTitle>,
+        entered: &OntoCardReceipt,
+        gap: Option<&menrva_core::GalleryDropGap>,
+    ) -> Result<bool, crate::trash::Blocked> {
+        use crate::trash::Blocked;
+        let owner = owner.ok_or(Blocked::Changed)?;
+        let source = source.ok_or(Blocked::Changed)?;
+        let gap = gap.ok_or(Blocked::Changed)?;
+        let _lease = source.lease(&self.locks)?;
+        Ok(self.store.move_gallery_drag_into_reviewed(owner, gap, &entered.native, || {
+            source.still_current() && entered.review.still_current()
+        }))
+    }
+
     fn refused_gallery_drop(&mut self) {
         // A refused source or gap does not normalize either saved order.
         let reading = ArtworkStore::for_reading(self.store.root());
@@ -2708,6 +2818,7 @@ impl Gallery {
             self.lifted_entry = None;
             self.lifted_owner = None;
             self.lifted_gap = None;
+            self.clear_onto_drag();
             return;
         };
         let (pointer, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.any_down()));
@@ -2723,12 +2834,29 @@ impl Gallery {
             self.lifted_entry = None;
             self.lifted_owner = None;
             self.lifted_gap = None;
+            self.clear_onto_drag();
             return;
         }
         let stacking = self.stack.is_none() && matches!(&entry, LiftedEntry::Artwork(_));
         let target = pointer.and_then(|p| Self::drop_at(entries, cells, &dir, p, stacking));
         let back = self.stack.is_some() && pointer.is_some_and(|p| self.back.contains(p));
-        let reviewed_gap = if !back && let (Some((None, slot)), Some(at)) = (&target, pointer) {
+        let reviewed_onto = if !back && let (Some((Some(dir), index)), Some(at)) = (&target, pointer) {
+            self.aim_onto_card(entries, dir, *index, at)
+        } else {
+            if self.lifted_onto.as_ref().is_some_and(|aim| pointer.is_some_and(|p| p != aim.pointer)) {
+                self.lifted_onto = None;
+            }
+            false
+        };
+        // If the old card vanished or a different card/gap came under a
+        // stationary pointer, that is not a new deliberate drop.
+        let lost_onto = self.lifted_onto.as_ref().is_some_and(|aim| {
+            pointer == Some(aim.pointer) && !matches!(&target, Some((Some(dir), _)) if dir == &aim.dir)
+        });
+        let reviewed_gap = if !back
+            && !lost_onto
+            && let (Some((None, slot)), Some(at)) = (&target, pointer)
+        {
             self.aim_drop_gap(entries, &dir, *slot, at, root)
         } else {
             if self.lifted_gap.as_ref().is_some_and(|aim| pointer.is_some_and(|p| p != aim.pointer)) {
@@ -2742,7 +2870,8 @@ impl Gallery {
         } else {
             match &target {
                 Some((Some(onto), _))
-                    if entries.iter().any(|e| matches!(e, GalleryEntry::Stack { dir, .. } if dir == onto)) =>
+                    if reviewed_onto
+                        && entries.iter().any(|e| matches!(e, GalleryEntry::Stack { dir, .. } if dir == onto)) =>
                 {
                     Some(onto.clone())
                 }
@@ -2752,8 +2881,33 @@ impl Gallery {
         let now_ms = (ui.input(|i| i.time) * 1000.0) as i64;
         if down && self.rest.over(rests_on.as_deref(), now_ms) {
             match rests_on.as_deref() {
-                Some("") => self.leave_stack(),
+                Some("") => {
+                    self.lifted_onto = None;
+                    self.lifted_into_stack = None;
+                    self.leave_stack();
+                }
                 Some(stack) => {
+                    let reviewed = self
+                        .lifted_onto
+                        .as_ref()
+                        .filter(|aim| aim.dir == stack)
+                        .and_then(|aim| aim.receipt.as_ref())
+                        .is_some_and(|target| {
+                            target.review.still_current() && target.native.still_current(&self.store)
+                        })
+                        && self.lifted_onto_source.as_ref().is_some_and(crate::trash::ReviewedCardTitle::still_current)
+                        && self.lifted_owner.as_ref().is_some_and(|source| source.still_current(&self.store));
+                    if !reviewed {
+                        // Keep the invalid aim until explicit pointer motion
+                        // or release. Ending the held gesture here could
+                        // reacquire a card while its button is still down.
+                        if let Some(aim) = &mut self.lifted_onto {
+                            aim.receipt = None;
+                        }
+                        self.rest = DragRest::default();
+                        ui.ctx().request_repaint();
+                        return;
+                    }
                     let opened = cells.iter().find_map(|&(i, cell)| match entries.get(i) {
                         Some(GalleryEntry::Stack { dir, name, .. }) if dir == stack => {
                             Some((dir.clone(), name.clone(), cell))
@@ -2761,6 +2915,8 @@ impl Gallery {
                         _ => None,
                     });
                     if let Some((dir, name, cell)) = opened {
+                        self.lifted_into_stack = self.lifted_onto.take().and_then(|aim| aim.receipt);
+                        self.lifted_gap = None;
                         self.stack = Some((dir, name));
                         self.opening_stack = Some((cell, Instant::now()));
                         self.refresh();
@@ -2822,42 +2978,73 @@ impl Gallery {
         self.lifted = None;
         self.lifted_entry = None;
         let owner = self.lifted_owner.take();
+        let source_review = self.lifted_onto_source.take();
+        let onto_aim = self.lifted_onto.take();
+        let entered = self.lifted_into_stack.take();
         let aimed = self.lifted_gap.take();
         self.rest = DragRest::default();
-        // (put elsewhere in the same folder, its folder stays as it is)
-        let moves = back || matches!((&target, here), (Some((Some(_), _)), _) | (Some((None, _)), None));
-        let mut moved = vec![dir.clone()];
-        // (an artwork let go onto another goes with it into a new stack: that one's folder moves too)
-        if !back
-            && let Some((Some(onto), _)) = &target
-            && entries.iter().any(|e| matches!(e, GalleryEntry::Artwork { artwork } if artwork.dir == *onto))
+        // Ordinary gap/back routes retain their existing semantics. A
+        // reviewed card drop or entered-stack transfer uses a strict lease
+        // through native publication instead of a test-and-release probe.
+        let onto = !back && matches!(&target, Some((Some(_), _)));
+        let entered_current = entered.as_ref().is_none_or(|entered| {
+            self.folder().as_deref() == Some(entered.review.path())
+                && entered.review.still_current()
+                && entered.native.still_current(&self.store)
+        });
+        let moves = back || matches!((&target, here), (Some((None, _)), None));
+        if moves
+            && !onto
+            && (back || entered.is_none())
+            && self.not_open_elsewhere(vec![dir.clone()], tr("Menrva")).is_empty()
         {
-            moved.push(onto.clone());
-        }
-        let all = moved.len();
-        if moves && self.not_open_elsewhere(moved, tr("Menrva")).len() < all {
             return;
         }
-        let accepted = if back {
-            owner.as_ref().is_some_and(|source| self.store.move_gallery_drag(source, None))
+        let gap = aimed.as_ref().and_then(|a| a.receipt.as_ref());
+        let result: Result<bool, crate::trash::Blocked> = if lost_onto || (!back && !entered_current) {
+            Ok(false)
+        } else if back {
+            Ok(owner.as_ref().is_some_and(|source| self.store.move_gallery_drag(source, None)))
         } else {
             match (target, here) {
                 (Some((Some(onto), _)), _) => {
-                    owner.as_ref().is_some_and(|source| self.store.put_onto_from_drag(source, onto))
+                    self.finish_onto_drop(owner.as_ref(), source_review.as_ref(), onto_aim.as_ref(), &onto)
                 }
-                (Some((None, slot)), Some(at)) if (if slot > at { slot - 1 } else { slot }) == at => true,
-                // An actual new between-row drop, within this container or
-                // carried into/out of a stack. Resolve the reviewed visible
-                // gap against its complete physical order, never its index.
-                (Some((None, _)), _) => {
-                    reviewed_gap
-                        && owner
-                            .as_ref()
-                            .zip(aimed.as_ref().and_then(|a| a.receipt.as_ref()))
-                            .is_some_and(|(source, gap)| self.store.move_gallery_drag(source, Some(gap)))
+                (Some((None, slot)), Some(at)) if (if slot > at { slot - 1 } else { slot }) == at => Ok(true),
+                // If this stack was deliberately entered by hovering a
+                // card, commit only a gap of that still-retained owner.
+                (Some((None, _)), _) if entered.is_some() => {
+                    if reviewed_gap {
+                        self.finish_entered_stack_drop(
+                            owner.as_ref(),
+                            source_review.as_ref(),
+                            entered.as_ref().unwrap(),
+                            gap,
+                        )
+                    } else {
+                        Ok(false)
+                    }
                 }
-                (None, _) => true,
+                // Existing ordinary gap, within or between containers.
+                (Some((None, _)), _) => Ok(reviewed_gap
+                    && owner
+                        .as_ref()
+                        .zip(gap)
+                        .is_some_and(|(source, gap)| self.store.move_gallery_drag(source, Some(gap)))),
+                (None, _) => Ok(true),
             }
+        };
+        let accepted = match result {
+            Ok(accepted) => accepted,
+            Err(crate::trash::Blocked::Busy) => {
+                self.elsewhere_alert.tell(
+                    tr("Menrva"),
+                    tr("It is open in another Menrva window. Close it there first."),
+                    None,
+                );
+                return;
+            }
+            Err(crate::trash::Blocked::Changed) => false,
         };
         if accepted {
             self.refresh();
@@ -7534,6 +7721,274 @@ mod tests {
         drop(shown);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_onto_drag_keeps_original_card_target_and_held_artwork_before_release() {
+        use std::{fs, path::Path};
+        let (mut shown, stack, root) = with_a_stack("onto-reviewed-target");
+        let outside = root.with_extension("prior-onto-owners");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir(&outside).unwrap();
+        let store = Arc::clone(&shown.gallery.store);
+        let source = store.new_folder(None);
+        let source_path = Path::new(&source);
+        let source_doc = source_path.join("artwork.json");
+        let old_source = br#"{"name":"Held","document":{"width":64,"height":32},"changes":1}"#;
+        let new_source = br#"{"name":"Held","document":{"width":64,"height":32},"changes":2}"#;
+        fs::write(&source_doc, old_source).unwrap();
+        fs::write(source_path.join("held-pixels"), b"held artwork bytes").unwrap();
+        store.move_entry(stack.clone(), 0, None);
+        store.move_entry(source.clone(), 1, None);
+        let read = ArtworkStore::for_reading(store.root());
+        let target_path = Path::new(&stack);
+        let title = fs::read(target_path.join("stack.json")).unwrap();
+        let order = fs::read(target_path.join("order.txt")).unwrap();
+        let mut children = Vec::new();
+        for entry in read.list(Some(stack.clone())) {
+            let dir = Path::new(entry_dir(&entry));
+            let doc = dir.join("artwork.json");
+            let bytes = fs::read(&doc).unwrap();
+            let modified = fs::metadata(&doc).unwrap().modified().unwrap();
+            fs::write(dir.join("child-pixels"), b"old target pixels").unwrap();
+            children.push((dir.file_name().unwrap().to_owned(), bytes, modified));
+        }
+        let preserve_time = |file: &Path, modified| {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        };
+        let cell =
+            |shown: &Shown, dir: &str| *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1;
+        let hold = |shown: &mut Shown| {
+            shown.frame(Vec::new());
+            let from = Gallery::thumb_box(cell(shown, &source)).center();
+            shown.frame(vec![Event::PointerMoved(from), Shown::button(from, true)]);
+            for _ in 0..((HOLD_S + 0.1) * 60.0).ceil() as usize {
+                shown.frame(vec![Event::PointerMoved(from)]);
+            }
+            assert_eq!(shown.gallery.lifted.as_ref().map(|(d, _)| d.as_str()), Some(source.as_str()));
+            assert!(shown.gallery.lifted_onto_source.is_some());
+            let onto = Gallery::thumb_box(cell(shown, &stack)).center();
+            shown.frame(vec![Event::PointerMoved(onto)]);
+            assert_eq!(shown.gallery.lifted_onto.as_ref().unwrap().dir, stack);
+            assert!(shown.gallery.lifted_onto.as_ref().unwrap().receipt.is_some());
+            onto
+        };
+        shown.gallery.refresh();
+        let displayed = read.list(None);
+        let pointer = hold(&mut shown);
+        fs::rename(target_path, outside.join("original-stack")).unwrap();
+        fs::create_dir(target_path).unwrap();
+        fs::write(target_path.join("stack.json"), &title).unwrap();
+        fs::write(target_path.join("order.txt"), &order).unwrap();
+        for (name, bytes, modified) in &children {
+            let dir = target_path.join(name);
+            fs::create_dir(&dir).unwrap();
+            let doc = dir.join("artwork.json");
+            fs::write(&doc, bytes).unwrap();
+            preserve_time(&doc, *modified);
+            fs::write(dir.join("child-pixels"), b"new target pixels").unwrap();
+        }
+        shown.gallery.refresh();
+        assert_eq!(read.list(None), displayed);
+        // No movement of the pointer: even the exact same card projection
+        // must not acquire the replacement native target at release.
+        shown.frame(Vec::new());
+        let retained = shown.gallery.lifted_onto.as_ref().unwrap().receipt.as_ref().unwrap();
+        assert!(!retained.review.still_current());
+        let root_order = fs::read(root.join("order.txt")).unwrap();
+        shown.frame(vec![Shown::button(pointer, false)]);
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(fs::read(root.join("order.txt")).unwrap(), root_order);
+        assert_eq!(fs::read(target_path.join("order.txt")).unwrap(), order);
+        assert_eq!(fs::read(&source_doc).unwrap(), old_source);
+
+        // A fresh hover is allowed on the current target. Replacing only
+        // that stack descriptor while the pointer dwells must not open
+        // another owner or reacquire the aim while the button is still held.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        let pointer = hold(&mut shown);
+        fs::rename(target_path.join("stack.json"), outside.join("second-target-descriptor.json")).unwrap();
+        fs::write(target_path.join("stack.json"), &title).unwrap();
+        for _ in 0..((menrva_core::GALLERY_SPRING_MS as f64 / 1000.0 + 0.1) * 60.0).ceil() as usize {
+            shown.frame(vec![Event::PointerMoved(pointer)]);
+        }
+        assert!(shown.gallery.folder().is_none());
+        assert!(shown.gallery.lifted.is_some());
+        assert!(shown.gallery.lifted_onto.as_ref().unwrap().receipt.is_none());
+        shown.frame(vec![Shown::button(pointer, false)]);
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(fs::read(&source_doc).unwrap(), old_source);
+        assert_eq!(fs::read(outside.join("second-target-descriptor.json")).unwrap(), title);
+        assert_eq!(fs::read(root.join("order.txt")).unwrap(), root_order);
+
+        // Freshly aim at B, but change the actual held source marker only.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        let pointer = hold(&mut shown);
+        let modified = fs::metadata(&source_doc).unwrap().modified().unwrap();
+        fs::rename(&source_doc, outside.join("old-held.json")).unwrap();
+        fs::write(&source_doc, new_source).unwrap();
+        preserve_time(&source_doc, modified);
+        shown.gallery.refresh();
+        assert_eq!(read.list(None), displayed);
+        shown.frame(Vec::new());
+        assert!(!shown.gallery.lifted_onto_source.as_ref().unwrap().still_current());
+        shown.frame(vec![Shown::button(pointer, false)]);
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(fs::read(&source_doc).unwrap(), new_source);
+        assert_eq!(fs::read(root.join("order.txt")).unwrap(), root_order);
+
+        // Another explicit lift and aim may now add the exact current
+        // source to the exact new, current destination.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        // Receiving one artwork does not move the existing stack members,
+        // even a child currently open in another desktop window.
+        let mut other = crate::held_artwork::Held::default();
+        let child = target_path.join(&children[0].0).to_string_lossy().into_owned();
+        assert!(other.take(&child, &shown.gallery.locks));
+        let pointer = hold(&mut shown);
+        shown.frame(vec![Shown::button(pointer, false)]);
+        assert!(shown.gallery.lifted.is_none() && !shown.gallery.elsewhere_alert.is_open());
+        other.keep_only(&[]);
+        assert_eq!(read.list(None).len(), 1);
+        let inside = read.list(Some(stack.clone()));
+        assert_eq!(inside.len(), 3);
+        let moved = target_path.join(source_path.file_name().unwrap());
+        assert_eq!(Path::new(entry_dir(&inside[0])), moved.as_path());
+        assert_eq!(fs::read(moved.join("artwork.json")).unwrap(), new_source);
+        assert_eq!(fs::read(moved.join("held-pixels")).unwrap(), b"held artwork bytes");
+        assert_eq!(fs::read(outside.join("old-held.json")).unwrap(), old_source);
+        for (name, bytes, _) in children {
+            assert_eq!(fs::read(target_path.join(&name).join("artwork.json")).unwrap(), bytes);
+            assert_eq!(fs::read(target_path.join(&name).join("child-pixels")).unwrap(), b"new target pixels");
+            assert_eq!(
+                fs::read(outside.join("original-stack").join(&name).join("child-pixels")).unwrap(),
+                b"old target pixels"
+            );
+        }
+        drop(shown);
+        drop(read);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_dwell_stack_cannot_be_replaced_between_open_and_gap_release() {
+        use std::{fs, path::Path};
+        let (mut shown, stack, root) = with_a_stack("onto-dwell-retained");
+        let outside = root.with_extension("prior-dwell-stack");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir(&outside).unwrap();
+        let store = Arc::clone(&shown.gallery.store);
+        let source = store.new_folder(None);
+        let src = Path::new(&source);
+        let saved = br#"{"name":"Carry","document":{"width":64,"height":32}}"#;
+        fs::write(src.join("artwork.json"), saved).unwrap();
+        store.move_entry(stack.clone(), 0, None);
+        store.move_entry(source.clone(), 1, None);
+        let read = ArtworkStore::for_reading(store.root());
+        let target = Path::new(&stack);
+        let title = fs::read(target.join("stack.json")).unwrap();
+        let order = fs::read(target.join("order.txt")).unwrap();
+        let mut children = Vec::new();
+        for entry in read.list(Some(stack.clone())) {
+            let dir = Path::new(entry_dir(&entry));
+            let doc = dir.join("artwork.json");
+            children.push((
+                dir.file_name().unwrap().to_owned(),
+                fs::read(&doc).unwrap(),
+                fs::metadata(&doc).unwrap().modified().unwrap(),
+            ));
+        }
+        let cell =
+            |shown: &Shown, dir: &str| *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1;
+        let enter = |shown: &mut Shown| {
+            shown.frame(Vec::new());
+            let from = Gallery::thumb_box(cell(shown, &source)).center();
+            shown.frame(vec![Event::PointerMoved(from), Shown::button(from, true)]);
+            for _ in 0..((HOLD_S + 0.1) * 60.0).ceil() as usize {
+                shown.frame(vec![Event::PointerMoved(from)]);
+            }
+            let onto = Gallery::thumb_box(cell(shown, &stack)).center();
+            shown.frame(vec![Event::PointerMoved(onto)]);
+            assert!(shown.gallery.lifted_onto.as_ref().unwrap().receipt.is_some());
+            for _ in 0..((menrva_core::GALLERY_SPRING_MS as f64 / 1000.0 + 0.1) * 60.0).ceil() as usize {
+                if shown.gallery.folder().as_deref() == Some(stack.as_str()) {
+                    break;
+                }
+                shown.frame(vec![Event::PointerMoved(onto)]);
+            }
+            assert_eq!(shown.gallery.folder().as_deref(), Some(stack.as_str()));
+            assert!(shown.gallery.lifted_into_stack.as_ref().unwrap().review.still_current());
+            if let Some((_, since)) = shown.gallery.opening_stack.as_mut() {
+                *since = Instant::now() - Duration::from_secs(2);
+            }
+            shown.frame(Vec::new());
+        };
+        let gap = |shown: &Shown| {
+            let (_, cell) = shown.gallery.drawn_cells.iter().next().unwrap();
+            pos2(cell.right() - 2.0, cell.center().y)
+        };
+        shown.gallery.refresh();
+        enter(&mut shown);
+        let displayed = read.list(Some(stack.clone()));
+        // The target was positively admitted and opened by actual dwell.
+        // A new stack at its path appears before the pointer aims inside.
+        fs::rename(target, outside.join("original-stack")).unwrap();
+        fs::create_dir(target).unwrap();
+        fs::write(target.join("stack.json"), &title).unwrap();
+        fs::write(target.join("order.txt"), &order).unwrap();
+        for (name, bytes, modified) in &children {
+            let dir = target.join(name);
+            fs::create_dir(&dir).unwrap();
+            let doc = dir.join("artwork.json");
+            fs::write(&doc, bytes).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&doc)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(*modified))
+                .unwrap();
+        }
+        shown.gallery.refresh();
+        assert_eq!(read.list(Some(stack.clone())), displayed);
+        assert!(!shown.gallery.lifted_into_stack.as_ref().unwrap().review.still_current());
+        shown.frame(Vec::new());
+        let pointer = gap(&shown);
+        shown.frame(vec![Event::PointerMoved(pointer)]);
+        shown.frame(vec![Shown::button(pointer, false)]);
+        assert!(shown.gallery.lifted.is_none() && shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(fs::read(src.join("artwork.json")).unwrap(), saved);
+        assert_eq!(read.list(Some(stack.clone())).len(), 2);
+        assert_eq!(fs::read(target.join("order.txt")).unwrap(), order);
+
+        // Leave and explicitly re-enter the now-current stack by the same
+        // actual dwell gesture, then commit a current verified gap.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.gallery.leave_stack();
+        shown.gallery.leaving_stack = None;
+        enter(&mut shown);
+        let pointer = gap(&shown);
+        shown.frame(vec![Event::PointerMoved(pointer)]);
+        assert!(shown.gallery.lifted_gap.as_ref().unwrap().receipt.is_some());
+        shown.frame(vec![Shown::button(pointer, false)]);
+        assert!(shown.gallery.lifted.is_none() && !shown.gallery.elsewhere_alert.is_open());
+        assert_eq!(read.list(Some(stack.clone())).len(), 3);
+        assert!(!src.exists());
+        assert_eq!(fs::read(target.join(src.file_name().unwrap()).join("artwork.json")).unwrap(), saved);
+        for (name, bytes, _) in children {
+            assert_eq!(fs::read(outside.join("original-stack").join(name).join("artwork.json")).unwrap(), bytes);
+        }
+        drop(shown);
+        drop(read);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     /// An artwork open in another ProCraft stays where it is, which that one saves into: neither one let

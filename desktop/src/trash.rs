@@ -361,20 +361,99 @@ impl GalleryTitleObservation {
         capture: impl FnOnce() -> Option<T>,
         current: impl FnOnce(&T) -> bool,
     ) -> Option<T> {
+        let pins = self.pin(root, dir, stack)?;
+        let offer = capture()?;
+        (pins.still_current(self) && current(&offer)).then_some(offer)
+    }
+
+    fn pin(&self, root: &Path, dir: &Path, stack: bool) -> Option<TitlePins> {
         let (root, parent, target) = deletion_location(root, dir, stack).ok()?;
         if !self.matches_location(&root, parent.as_ref(), &target, stack) {
             return None;
         }
         let marker =
             ReviewedMarker::capture(&dir.join(if stack { "stack.json" } else { "artwork.json" }), &self.marker)?;
-        let offer = capture()?;
-        (root.verify().is_ok()
-            && parent.as_ref().is_none_or(|p| p.verify().is_ok())
-            && target.verify().is_ok()
-            && marker.still_current()
-            && Self::read(&root.path, dir, stack).ok().as_ref() == Some(self)
-            && current(&offer))
-        .then_some(offer)
+        let pins = TitlePins { root, parent, target, marker };
+        pins.still_current(self).then_some(pins)
+    }
+}
+
+/// At a deliberate drag card aim, retain the same exact title and regular
+/// marker proof as Rename uses, but for the lifetime of that aim. A stack
+/// receiving one artwork is its title owner, not a selection of all its
+/// contents; unrelated changes to its membership are allowed.
+struct TitlePins {
+    root: DirectoryPin,
+    parent: Option<DirectoryPin>,
+    target: DirectoryPin,
+    marker: ReviewedMarker,
+}
+
+impl TitlePins {
+    fn still_current(&self, title: &GalleryTitleObservation) -> bool {
+        self.root.verify().is_ok()
+            && self.parent.as_ref().is_none_or(|p| p.verify().is_ok())
+            && self.target.verify().is_ok()
+            && self.marker.still_current()
+            && GalleryTitleObservation::read(&self.root.path, &self.target.path, title.stack).ok().as_ref()
+                == Some(title)
+    }
+}
+
+pub(crate) struct ReviewedCardTitle {
+    dir: String,
+    observation: std::sync::Arc<GalleryTitleObservation>,
+    pins: TitlePins,
+}
+
+impl ReviewedCardTitle {
+    pub(crate) fn capture(
+        root: &Path,
+        dir: String,
+        stack: bool,
+        observation: std::sync::Arc<GalleryTitleObservation>,
+    ) -> Option<Self> {
+        let pins = observation.pin(root, Path::new(&dir), stack)?;
+        Some(Self { dir, observation, pins })
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.dir
+    }
+
+    pub(crate) fn still_current(&self) -> bool {
+        self.pins.still_current(&self.observation)
+    }
+
+    pub(crate) fn member_still_current(&self, path: &Path) -> bool {
+        !self.observation.stack && Path::new(&self.dir) == path && self.still_current()
+    }
+
+    /// Acquire only actual moved-artwork locks. The receiving existing
+    /// stack does not need all its unrelated children closed.
+    fn lease_rows(&self, target: Option<&Self>, locks: &Path) -> Result<Vec<std::fs::File>, Blocked> {
+        let current = || !self.observation.stack && self.still_current() && target.is_none_or(Self::still_current);
+        if !current() {
+            return Err(Blocked::Changed);
+        }
+        let dirs =
+            std::iter::once(self.path()).chain(target.filter(|target| !target.observation.stack).map(Self::path));
+        let lease = crate::held_artwork::hold_for_delete(dirs, locks).map_err(|why| match why {
+            crate::held_artwork::DeleteLockFailure::Busy => Blocked::Busy,
+            crate::held_artwork::DeleteLockFailure::Unavailable => Blocked::Changed,
+        })?;
+        if !current() {
+            return Err(Blocked::Changed);
+        }
+        Ok(lease)
+    }
+
+    pub(crate) fn lease_onto(&self, target: &Self, locks: &Path) -> Result<Vec<std::fs::File>, Blocked> {
+        self.lease_rows(Some(target), locks)
+    }
+
+    pub(crate) fn lease(&self, locks: &Path) -> Result<Vec<std::fs::File>, Blocked> {
+        self.lease_rows(None, locks)
     }
 }
 
