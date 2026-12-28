@@ -3993,8 +3993,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 if (!importCancelled) {
                     val tooLarge = failure is PaletteSourceTooLarge
                     logRefused(
-                        from, null, null, name, listOf("capturing the selected file"),
-                        if (copyNoRoom) "no room to copy it" else if (tooLarge) "palette file too big" else "its source couldn't be read",
+                        from, null, null, name, listOf("capturing the selected file"), // i18n: literal (import diagnostic log)
+                        if (copyNoRoom) "no room to copy it" else if (tooLarge) "palette file too big" else "its source couldn't be read", // i18n: literal (import diagnostic log)
                         capturedHead = observedHead, capturedSize = reportedSize,
                     )
                     message = when {
@@ -4043,7 +4043,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
                 // The stage was transferred and released; retain its known facts, never reopen the URI for the log.
                 logRefused(
                     from, null, null, name, listOf("palettes"),
-                    if (tooLarge) "palette file too big" else "the palette can't be read",
+                    if (tooLarge) "palette file too big" else "the palette can't be read", // i18n: literal (import diagnostic log)
                     capturedHead = head, capturedSize = size,
                 )
                 message = if (tooLarge) tr("This file is too big for {0} on this device.", tr("Palettes")) else tr("This palette can't be read.")
