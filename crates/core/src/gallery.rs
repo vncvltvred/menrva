@@ -5166,6 +5166,103 @@ impl ArtworkStore {
     }
 }
 
+impl ArtworkStore {
+    /// Rust-only queued Gallery duplicate. The native host retains its exact
+    /// reviewed source receipt and exclusive artwork lease across this call.
+    /// Unlike the historical mobile String result, None supplies no verified
+    /// successful publication; an already-existing path is not a success receipt.
+    pub fn duplicate_reviewed(&self, dir: String, still_reviewed: impl Fn() -> bool) -> Option<String> {
+        let (copy, published) = self.duplicate_inner(dir, still_reviewed);
+        published.then_some(copy)
+    }
+
+    fn duplicate_inner(&self, dir: String, still_reviewed: impl Fn() -> bool) -> (String, bool) {
+        let dir = PathBuf::from(dir);
+        // Failure still returns a non-created local candidate (the existing API returns String).
+        // No raw caller pathname is used as a destination before local source admission.
+        let mut copy = self.root.join(fresh_name());
+        let prepared = (|| -> std::io::Result<(DuplicatePlan, DuplicateStage)> {
+            let _keeping = keeping();
+            if !still_reviewed() {
+                return Err(duplicate_error("reviewed duplicate source changed")); // i18n: literal — internal source diagnostic
+            }
+            let plan = DuplicatePlan::capture(self, &dir)?;
+            if !still_reviewed() {
+                return Err(duplicate_error("reviewed duplicate source changed during admission")); // i18n: literal — internal source diagnostic
+            }
+            copy = plan.parent().join(fresh_name());
+            let stage = DuplicateStage::reserve(&copy)?;
+            Ok((plan, stage))
+        })();
+        let (plan, stage) = match prepared {
+            Ok(pair) => pair,
+            Err(e) => {
+                log::warn!("duplicate not admitted: {e}");
+                if !duplicate_missing(&copy) {
+                    // A failed reservation may collide or retain an uncertain journal. Never
+                    // return that existing path as a new successful-looking destination.
+                    return (String::new(), false);
+                }
+                return (copy.to_string_lossy().into_owned(), false);
+            }
+        };
+        let built = plan.build(&stage);
+        // Long streaming copy above is outside the Gallery order lock; Recovery can run meanwhile
+        // but must not enter the marked subtree. Publication and placement are short and serialized.
+        let _keeping = keeping();
+        let publishable = built.and_then(|made| {
+            plan.verify()?;
+            plan.verify_copy(&stage, &made)?;
+            if let Some(stack) = &plan.stack {
+                let names: Vec<String> = made.iter().map(|(p, _)| name_of(p)).collect();
+                let text: String = names.iter().map(|n| format!("{n}\n")).collect();
+                crate::project::write_atomically(&copy.join(ORDER_FILE), |p| {
+                    crate::storage::write(p, &text)
+                        .map_err(|e| crate::project::file_error(crate::message!("keeping the order"), e))
+                })
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                // The stack's name is the LAST file: startup sweep may keep a marked stack
+                // with a name file only after all admitted child bytes and their order are present.
+                crate::project::write_atomically(&copy.join(STACK_FILE), |p| {
+                    crate::storage::write(p, &stack.name)
+                        .map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e))
+                })
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                crate::project::cut_short::step();
+            }
+            // The original desktop row is still the authority after the full
+            // stream and its independent native copy checks, immediately before
+            // clearing the outer publication journal. Never adopt a new saved
+            // source solely because the queued path was valid at worker start.
+            if !still_reviewed() {
+                return Err(duplicate_error("reviewed duplicate source changed before publication")); // i18n: literal — internal source diagnostic
+            }
+            Ok(())
+        });
+        if let Err(e) = publishable {
+            log::warn!("duplicate refused: {e}");
+            stage.discard();
+            if !duplicate_missing(&copy) {
+                return (String::new(), false);
+            }
+            return (copy.to_string_lossy().into_owned(), false);
+        }
+        if let Err(e) = stage.publish() {
+            // A whole but still journaled copy remains hidden for the existing startup sweep;
+            // do not normalize placement/pretend success or delete uncertain contents.
+            log::warn!("duplicate could not be published: {e}");
+            return (String::new(), false);
+        }
+        let at = plan.parent();
+        if let Some(snapshot) = self.order(at) {
+            let order: Vec<String> = snapshot.names.iter().filter(|n| **n != name_of(&copy)).cloned().collect();
+            let place = order.iter().position(|n| *n == name_of(&dir)).map_or(0, |i| i + 1);
+            snapshot.commit(&moved(&order, &name_of(&copy), place as i64), None);
+        }
+        (copy.to_string_lossy().into_owned(), true)
+    }
+}
+
 #[uniffi::export]
 impl ArtworkStore {
     /// The artworks kept in `root` (made if it isn't there). What runs of the app that ended left
@@ -5351,76 +5448,7 @@ impl ArtworkStore {
     /// published stack. A fresh strictly-held journal covers all children; the copy only becomes
     /// visible after its complete plan, source and destination have been checked.
     pub fn duplicate(&self, dir: String) -> String {
-        let dir = PathBuf::from(dir);
-        // Failure still returns a non-created local candidate (the existing API returns String).
-        // No raw caller pathname is used as a destination before local source admission.
-        let mut copy = self.root.join(fresh_name());
-        let prepared = (|| -> std::io::Result<(DuplicatePlan, DuplicateStage)> {
-            let _keeping = keeping();
-            let plan = DuplicatePlan::capture(self, &dir)?;
-            copy = plan.parent().join(fresh_name());
-            let stage = DuplicateStage::reserve(&copy)?;
-            Ok((plan, stage))
-        })();
-        let (plan, stage) = match prepared {
-            Ok(pair) => pair,
-            Err(e) => {
-                log::warn!("duplicate not admitted: {e}");
-                if !duplicate_missing(&copy) {
-                    // A failed reservation may collide or retain an uncertain journal. Never
-                    // return that existing path as a new successful-looking destination.
-                    return String::new();
-                }
-                return copy.to_string_lossy().into_owned();
-            }
-        };
-        let built = plan.build(&stage);
-        // Long streaming copy above is outside the Gallery order lock; Recovery can run meanwhile
-        // but must not enter the marked subtree. Publication and placement are short and serialized.
-        let _keeping = keeping();
-        let publishable = built.and_then(|made| {
-            plan.verify()?;
-            plan.verify_copy(&stage, &made)?;
-            if let Some(stack) = &plan.stack {
-                let names: Vec<String> = made.iter().map(|(p, _)| name_of(p)).collect();
-                let text: String = names.iter().map(|n| format!("{n}\n")).collect();
-                crate::project::write_atomically(&copy.join(ORDER_FILE), |p| {
-                    crate::storage::write(p, &text)
-                        .map_err(|e| crate::project::file_error(crate::message!("keeping the order"), e))
-                })
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-                // The stack's name is the LAST file: startup sweep may keep a marked stack
-                // with a name file only after all admitted child bytes and their order are present.
-                crate::project::write_atomically(&copy.join(STACK_FILE), |p| {
-                    crate::storage::write(p, &stack.name)
-                        .map_err(|e| crate::project::file_error(crate::message!("naming the stack"), e))
-                })
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-                crate::project::cut_short::step();
-            }
-            Ok(())
-        });
-        if let Err(e) = publishable {
-            log::warn!("duplicate refused: {e}");
-            stage.discard();
-            if !duplicate_missing(&copy) {
-                return String::new();
-            }
-            return copy.to_string_lossy().into_owned();
-        }
-        if let Err(e) = stage.publish() {
-            // A whole but still journaled copy remains hidden for the existing startup sweep;
-            // do not normalize placement/pretend success or delete uncertain contents.
-            log::warn!("duplicate could not be published: {e}");
-            return String::new();
-        }
-        let at = plan.parent();
-        if let Some(snapshot) = self.order(at) {
-            let order: Vec<String> = snapshot.names.iter().filter(|n| **n != name_of(&copy)).cloned().collect();
-            let place = order.iter().position(|n| *n == name_of(&dir)).map_or(0, |i| i + 1);
-            snapshot.commit(&moved(&order, &name_of(&copy), place as i64), None);
-        }
-        copy.to_string_lossy().into_owned()
+        self.duplicate_inner(dir, || true).0
     }
 
     /// The artwork or stack in `dir` moved to `to` (its place in the order without it) in

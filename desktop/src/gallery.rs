@@ -400,7 +400,8 @@ pub struct Gallery {
     thumbnail_request: u64,
     /// Artworks being duplicated on threads of their own (a big one's files take a while): the
     /// gallery is read again as each batch is done.
-    duplicating: Vec<std::sync::mpsc::Receiver<()>>,
+    duplicating: Vec<std::sync::mpsc::Receiver<DuplicateBatchResult>>,
+    duplicate_notice_pending: bool,
     /// Artworks and stacks on their way into the system's trash; those it didn't take, and the alert
     /// asking whether to delete them for good (see `trash.rs`).
     deletes: crate::trash::Deletes,
@@ -664,7 +665,16 @@ impl EarlierCopyJob {
     }
 }
 
+// The listing-review evidence is shared by Delete and queued Duplicate.
 type DeleteRows = HashMap<String, Arc<crate::trash::DeleteObservation>>;
+
+static DUPLICATE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Default)]
+struct DuplicateBatchResult {
+    published: usize,
+    refused: bool,
+}
 
 /// Bind receipt creation to the actual native header read, rather than the
 /// cached display label. No handles are retained for unselected rows and no
@@ -724,6 +734,7 @@ impl Gallery {
             thumbnail_frame: None,
             thumbnail_request: 0,
             duplicating: Vec::new(),
+            duplicate_notice_pending: false,
             // (no test goes near the system's own trash: each says what it answers)
             locks: crate::held_artwork::locks(),
             deletes: crate::trash::Deletes::new(Box::new(|path| {
@@ -979,6 +990,7 @@ impl Gallery {
             && self.sharing.is_none()
             && self.pdf_for.is_none()
             && !self.share_notice_pending
+            && !self.duplicate_notice_pending
             && !self.deletes.under_way()
             && self.bringing.is_none()
             && self.duplicating.is_empty()
@@ -1011,6 +1023,7 @@ impl Gallery {
             || self.sharing.is_some()
             || self.pdf_for.is_some()
             || self.share_notice_pending
+            || self.duplicate_notice_pending
             || self.deletes.under_way()
             || [&self.alert, &self.restore_alert, &self.pdf_alert, &self.refused_alert, &self.elsewhere_alert]
                 .iter()
@@ -1229,6 +1242,7 @@ impl Gallery {
             self.refused_answered(answer);
         }
         self.show_share_notice();
+        self.show_duplicate_notice();
         let _ = self.elsewhere_alert.show(ctx, look);
         if let Some(answer) = self.restore_alert.show(ctx, look) {
             self.restore_answered(answer);
@@ -1367,8 +1381,12 @@ impl Gallery {
             }
             // a stack whole, beside itself
             SelectAction::Duplicate => {
-                self.duplicate(pick.dirs);
-                self.end_selecting();
+                if let Some(sources) = self.capture_duplicate(pick.dirs, |dir| self.delete_picks.get(dir).cloned()) {
+                    self.duplicate(sources);
+                    self.end_selecting();
+                } else {
+                    self.refused_duplicate_offer();
+                }
             }
             SelectAction::Delete => {
                 if let Some(offer) = self.capture_delete(pick.dirs, |dir| self.delete_picks.get(dir).cloned()) {
@@ -2935,6 +2953,7 @@ impl Gallery {
             && self.preview.is_none()
             && self.sharing.is_none()
             && !self.share_notice_pending
+            && !self.duplicate_notice_pending
             && !self.new_open
             && self.custom.is_none()
             && !self.about
@@ -3067,8 +3086,8 @@ impl Gallery {
         }
     }
 
-    /// Swipe actions other than Delete keep their established current-row semantics.
-    /// Destructive consent may only upgrade the source reviewed when the swipe opened.
+    /// Swipe Share keeps its established current-row semantics. Delete and
+    /// queued Duplicate may only upgrade the source reviewed when the swipe opened.
     fn swipe_to(&mut self, dir: Option<&str>) {
         self.swiped = dir.map(str::to_owned);
         self.swipe_delete_review =
@@ -3117,8 +3136,18 @@ impl Gallery {
             if ui.interact(pill, ui.scope_id().with(("swiped", label)), Sense::click()).clicked() {
                 match label {
                     "Duplicate" => {
+                        let sources = self.capture_duplicate(vec![on.dir.to_owned()], |dir| {
+                            self.swipe_delete_review
+                                .as_ref()
+                                .filter(|(picked, _)| picked == dir)
+                                .map(|(_, r)| Arc::clone(r))
+                        });
                         self.clear_swipe();
-                        self.duplicate(vec![on.dir.to_owned()]);
+                        if let Some(sources) = sources {
+                            self.duplicate(sources);
+                        } else {
+                            self.refused_duplicate_offer();
+                        }
                     }
                     "Delete" => {
                         let offer = self.capture_delete(vec![on.dir.to_owned()], |dir| {
@@ -3397,28 +3426,96 @@ impl Gallery {
             .map(TextureHandle::id)
     }
 
-    /// The artworks in `dirs` duplicated, each beside itself, on a thread of their own (one batch
-    /// at a time, so each finds the order the last left); the copies show once made.
-    fn duplicate(&mut self, dirs: Vec<String>) {
-        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Queue only the exact reviewed rows. In particular, do not refresh
+    /// identity from a pathname when the serial worker eventually wakes up.
+    fn capture_duplicate(
+        &self,
+        dirs: Vec<String>,
+        review: impl Fn(&str) -> Option<Arc<crate::trash::DeleteObservation>>,
+    ) -> Option<Vec<crate::trash::ReviewedGallerySource>> {
+        let root = self.store.root();
+        dirs.into_iter()
+            .map(|dir| {
+                let receipt = review(&dir)?;
+                let stack = matches!(self.entries.iter().find(|e| entry_dir(e) == dir)?, GalleryEntry::Stack { .. });
+                crate::trash::ReviewedGallerySource::capture(std::path::Path::new(&root), dir, stack, receipt)
+            })
+            .collect()
+    }
+
+    /// One batch at a time, so every successful copy is placed beside its
+    /// originally reviewed source in the established Gallery order. The
+    /// exact strict opener locks live through actual native publication.
+    fn duplicate(&mut self, sources: Vec<crate::trash::ReviewedGallerySource>) {
         let (store, (done, duplicating)) = (Arc::clone(&self.store), std::sync::mpsc::channel());
+        let locks = self.locks.clone();
         std::thread::spawn(move || {
-            let _one = ONE_AT_A_TIME.lock();
-            for dir in dirs {
-                store.duplicate(dir);
+            let _one = DUPLICATE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut result = DuplicateBatchResult::default();
+            for source in sources {
+                let copy = source
+                    .lease(&locks)
+                    .ok()
+                    .and_then(|_lease| store.duplicate_reviewed(source.path().to_owned(), || source.still_current()));
+                if copy.is_some() {
+                    result.published += 1;
+                } else {
+                    result.refused = true;
+                }
             }
-            let _ = done.send(());
+            let _ = done.send(result);
         });
         self.duplicating.push(duplicating);
     }
 
-    /// Duplicates made since the last frame shown (the gallery read again); looked at again soon
-    /// while more are being made.
+    fn refused_duplicate_offer(&mut self) {
+        self.clear_picks();
+        self.clear_swipe();
+        self.refresh_stack_titles();
+        self.duplicate_notice_pending = true;
+    }
+
+    fn show_duplicate_notice(&mut self) {
+        if self.duplicate_notice_pending
+            && self.sharing.is_none()
+            && self.pdf_for.is_none()
+            && ![&self.alert, &self.restore_alert, &self.refused_alert, &self.pdf_alert, &self.elsewhere_alert]
+                .iter()
+                .any(|alert| alert.is_visible())
+        {
+            self.duplicate_notice_pending = false;
+            self.elsewhere_alert.tell(
+                tr("Duplicate"),
+                tr("Some items could not be duplicated. Close any open artworks and select the current items again."),
+                None,
+            );
+        }
+    }
+
+    /// Report actual completed publications and refusals, never a successful
+    /// receipt for an uncreated legacy fallback path or a vanished worker.
     fn duplicated(&mut self, ctx: &egui::Context) {
         let before = self.duplicating.len();
-        self.duplicating.retain(|d| matches!(d.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        let mut finished = DuplicateBatchResult::default();
+        self.duplicating.retain(|d| match d.try_recv() {
+            Ok(result) => {
+                finished.published += result.published;
+                finished.refused |= result.refused;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                finished.refused = true;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+        });
         if self.duplicating.len() < before {
-            self.refresh();
+            if finished.published != 0 {
+                self.refresh();
+            } else {
+                self.refresh_stack_titles();
+            }
+            self.duplicate_notice_pending |= finished.refused;
         }
         if !self.duplicating.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -4664,7 +4761,7 @@ std::thread_local! {
     static PREVIEW_OPEN_COUNTS: std::cell::Cell<(usize,usize)> = const { std::cell::Cell::new((0,0)) };
 }
 
-fn open_preview_source(path: &std::path::Path, directory: bool) -> Option<std::fs::File> {
+pub(crate) fn open_preview_source(path: &std::path::Path, directory: bool) -> Option<std::fs::File> {
     let before = std::fs::symlink_metadata(path).ok()?;
     if (directory && !before.file_type().is_dir()) || (!directory && !before.file_type().is_file()) {
         return None;
@@ -4768,7 +4865,7 @@ pub(crate) struct ThumbnailFileStamp {
     changed: (i64, i64),
 }
 impl ThumbnailFileStamp {
-    fn opened(file: &std::fs::File) -> Option<Self> {
+    pub(crate) fn opened(file: &std::fs::File) -> Option<Self> {
         let meta = file.metadata().ok()?;
         if !meta.is_file() {
             return None;
@@ -7515,6 +7612,148 @@ mod tests {
         shown.click(delete_at(&shown));
         assert!(shown.gallery.alert.is_open() && shown.gallery.delete_offer.len() == 1);
         drop(shown);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_queued_duplicate_preserves_reviewed_marker_and_same_title_saved_source() {
+        use std::{fs, path::Path};
+        let (mut shown, _, root) = with_a_stack("duplicate-queued-review");
+        let outside = root.with_extension("queued-source");
+        let _ = fs::remove_dir_all(&outside);
+        let alternate = ArtworkStore::open(outside.to_string_lossy().into_owned());
+        let store = Arc::clone(&shown.gallery.store);
+        let save = |store: &ArtworkStore, color: [f32; 3]| {
+            let dir = store.new_folder(None);
+            let s = menrva_core::CanvasSession::new(12, 10);
+            assert!(s.prepare_offscreen());
+            assert!(s.set_name("Same saved title".into())); // i18n: literal — native fixture
+            assert!(s.set_background_color(color[0], color[1], color[2], true));
+            s.save(dir.clone()).unwrap();
+            dir
+        };
+        let a = save(&store, [1.0, 0.0, 0.0]);
+        let b = save(&alternate, [0.0, 0.0, 1.0]);
+        let path = Path::new(&a);
+        let doc = path.join("artwork.json");
+        let red = fs::read(&doc).unwrap();
+        let blue = fs::read(Path::new(&b).join("artwork.json")).unwrap();
+        assert_ne!(red, blue);
+        let stamp = fs::metadata(&doc).unwrap().modified().unwrap();
+        let same_time = |path: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(stamp))
+                .unwrap();
+        };
+        same_time(&Path::new(&b).join("artwork.json"));
+        let read = ArtworkStore::for_reading(store.root());
+        let row = || read.list(None).into_iter().find(|e| entry_dir(e) == a).unwrap();
+        let displayed = row();
+        let visible_count = read.list(None).len();
+        let cell_of = |shown: &Shown| *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == a).unwrap().1;
+        let begin_select = |shown: &mut Shown| {
+            shown.gallery.begin_selecting();
+            shown.frame(Vec::new());
+            shown.click(cell_of(shown).center());
+            assert_eq!(shown.gallery.picked, [a.clone()]);
+        };
+        let open_swipe = |shown: &mut Shown| {
+            shown.frame(Vec::new());
+            shown.drag(cell_of(shown).center(), vec2(-120.0, 0.0));
+            shown.settle();
+            assert_eq!(shown.gallery.swiped.as_deref(), Some(a.as_str()));
+        };
+        let swipe_duplicate = |shown: &mut Shown| {
+            let cell = cell_of(shown);
+            let frame = Gallery::thumb_box(cell);
+            let left = cell.center().x - (SWIPE_PILL.0 * 3.0 + 6.0) / 2.0;
+            shown.click(pos2(left + SWIPE_PILL.0 + 3.0 + SWIPE_PILL.0 / 2.0, frame.center().y));
+        };
+        let finish = |shown: &mut Shown| {
+            let until = Instant::now() + Duration::from_secs(90);
+            while !shown.gallery.duplicating.is_empty() {
+                assert!(Instant::now() < until, "native duplicate worker completion");
+                shown.gallery.duplicated(&shown.ctx.clone());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            shown.gallery.show_duplicate_notice();
+        };
+        let notice = |shown: &mut Shown| {
+            assert!(shown.gallery.elsewhere_alert.is_open());
+            shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        };
+        shown.gallery.refresh();
+        // Hold the real batch serialization mutex, not a simulated worker.
+        // A is explicitly selected and queued before its saved marker changes.
+        begin_select(&mut shown);
+        let serial = DUPLICATE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        shown.gallery.act(SelectAction::Duplicate);
+        assert_eq!(shown.gallery.duplicating.len(), 1);
+        fs::rename(&doc, outside.join("original-marker.json")).unwrap();
+        fs::write(&doc, &red).unwrap();
+        same_time(&doc);
+        assert_eq!(row(), displayed, "same directory and identical visible saved revision");
+        drop(serial);
+        finish(&mut shown);
+        notice(&mut shown);
+        assert_eq!(read.list(None).len(), visible_count);
+        assert_eq!(fs::read(&doc).unwrap(), red);
+        assert_eq!(fs::read(outside.join("original-marker.json")).unwrap(), red);
+
+        // Fresh swipe of the current red source, queued by the actual middle
+        // pill. A complete blue native artwork then replaces its directory
+        // while the queued worker still has not acquired its artwork lease.
+        shown.gallery.refresh();
+        open_swipe(&mut shown);
+        let serial = DUPLICATE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        swipe_duplicate(&mut shown);
+        assert_eq!(shown.gallery.duplicating.len(), 1);
+        fs::rename(path, outside.join("retained-red")).unwrap();
+        fs::rename(&b, path).unwrap();
+        assert_eq!(row(), displayed, "same visible native row, distinct saved source");
+        drop(serial);
+        finish(&mut shown);
+        notice(&mut shown);
+        assert_eq!(read.list(None).len(), visible_count);
+        assert_eq!(fs::read(&doc).unwrap(), blue);
+        assert_eq!(fs::read(outside.join("retained-red/artwork.json")).unwrap(), red);
+
+        // A deliberate fresh selection still works. A busy lock must not
+        // be treated as authorization to duplicate a closed saved source.
+        shown.gallery.refresh();
+        begin_select(&mut shown);
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&a, &shown.gallery.locks));
+        shown.gallery.act(SelectAction::Duplicate);
+        finish(&mut shown);
+        notice(&mut shown);
+        assert_eq!(read.list(None).len(), visible_count);
+        other.keep_only(&[]);
+        shown.gallery.refresh();
+        begin_select(&mut shown);
+        shown.gallery.act(SelectAction::Duplicate);
+        finish(&mut shown);
+        assert!(!shown.gallery.elsewhere_alert.is_open());
+        let rows = read.list(None);
+        assert_eq!(rows.len(), visible_count + 1);
+        let at = rows.iter().position(|e| entry_dir(e) == a).unwrap();
+        let copy = entry_dir(&rows[at + 1]).to_owned();
+        assert_eq!(fs::read(Path::new(&copy).join("artwork.json")).unwrap(), blue);
+        let reopened = menrva_core::CanvasSession::open(copy).unwrap();
+        assert!(reopened.prepare_offscreen());
+        let pixels = reopened.canvas_thumbnail(12).unwrap();
+        assert_eq!((pixels.width, pixels.height), (12, 10));
+        assert_eq!(pixels.rgba, [0, 0, 255, 255].repeat(120));
+        drop(reopened);
+        assert_eq!(fs::read(&doc).unwrap(), blue);
+        assert_eq!(fs::read(outside.join("retained-red/artwork.json")).unwrap(), red);
+        drop(shown);
+        drop(alternate);
+        drop(store);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(outside).unwrap();
     }

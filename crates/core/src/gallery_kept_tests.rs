@@ -1312,6 +1312,71 @@ fn duplicate_publication_refuses_a_missing_completed_child_without_publishing_su
     fs::remove_dir_all(root).unwrap();
 }
 
+/// The reviewed desktop source gate must survive the actual native duplicate
+/// construction; an initially valid receipt is not enough to publish even
+/// when the independently checked source/destination bytes remain intact.
+#[test]
+fn reviewed_duplicate_rechecks_original_authority_after_native_stream_and_keeps_original() {
+    use crate::gallery::duplicate_hook::with_child;
+    let root = root("reviewed-duplicate-publication");
+    let store = open(&root);
+    let source = store.new_folder(None);
+    let doc = Document::new(12, 10);
+    let layer = doc.current();
+    let rgba = [0, 0, 255, 255].repeat(120);
+    {
+        let session =
+            CanvasSession::with_document(doc, "Reviewed native duplicate".to_owned(), vec![(layer, rgba.clone())]); // i18n: literal — native fixture
+        session.save(source.clone()).unwrap();
+    }
+    let path = Path::new(&source);
+    let old_doc = fs::read(path.join("artwork.json")).unwrap();
+    let png_path = PathBuf::from(format!("layers/{}.png", layer.0));
+    let old_png = fs::read(path.join(&png_path)).unwrap();
+    let order = root.join("order.txt");
+    assert_eq!(all_shown(&store), ["Reviewed native duplicate"]);
+    let before_order = fs::read(&order).unwrap();
+    let approved = Arc::new(AtomicBool::new(true));
+    let accept = Arc::clone(&approved);
+    let staged = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+    let record = Arc::clone(&staged);
+    let expected = old_png.clone();
+    let png = png_path.clone();
+    let refused = with_child(
+        Box::new(move |outer, child| {
+            assert!(outer.join("making.run").is_file());
+            assert_eq!(fs::read(child.join(&png)).unwrap(), expected);
+            *record.lock().unwrap() = Some(outer.to_path_buf());
+            // Revoke only the retained user's authority. The normal source
+            // inventory and copied bytes remain fully valid.
+            accept.store(false, Ordering::SeqCst);
+        }),
+        || store.duplicate_reviewed(source.clone(), || approved.load(Ordering::SeqCst)),
+    );
+    assert!(refused.is_none());
+    let stage = staged.lock().unwrap().take().expect("actual complete native stage"); // i18n: literal — native test fixture
+    assert!(!stage.exists());
+    assert_eq!(fs::read(&order).unwrap(), before_order);
+    assert_eq!(fs::read(path.join("artwork.json")).unwrap(), old_doc);
+    assert_eq!(fs::read(path.join(&png_path)).unwrap(), old_png);
+    assert_eq!(all_shown(&store), ["Reviewed native duplicate"]);
+
+    // Explicitly renewed review of exactly the same saved original succeeds,
+    // including complete native layer bytes, and is placed beside its source.
+    approved.store(true, Ordering::SeqCst);
+    let copy = store.duplicate_reviewed(source.clone(), || approved.load(Ordering::SeqCst)).unwrap();
+    let copy = Path::new(&copy);
+    assert_ne!(copy, path);
+    assert_eq!(fs::read(copy.join("artwork.json")).unwrap(), old_doc);
+    assert_eq!(fs::read(copy.join(&png_path)).unwrap(), old_png);
+    let reopened = CanvasSession::open(copy.to_string_lossy().into_owned()).unwrap();
+    assert!(reopened.prepare_offscreen());
+    assert_eq!(reopened.canvas_thumbnail(12).unwrap().rgba, rgba);
+    drop(reopened);
+    assert_eq!(all_shown(&store), ["Reviewed native duplicate", "Reviewed native duplicate"]);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A source that is actively saving, is not a local Gallery item, or changes during a stack
 /// duplicate cannot authorize publication. Unknown data is not touched to make admission pass.
 #[test]

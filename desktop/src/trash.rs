@@ -380,6 +380,95 @@ impl DeleteOwner {
         }
         Ok(())
     }
+
+    fn hold_members(&self, locks: &Path) -> Result<Vec<std::fs::File>, Blocked> {
+        let dirs = std::iter::once(self.target.path.to_str())
+            .chain(self.members.iter().map(|p| p.path.to_str()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Blocked::Changed)?;
+        crate::held_artwork::hold_for_delete(dirs.into_iter(), locks).map_err(|why| match why {
+            crate::held_artwork::DeleteLockFailure::Busy => Blocked::Busy,
+            crate::held_artwork::DeleteLockFailure::Unavailable => Blocked::Changed,
+        })
+    }
+}
+
+/// Pin the actual saved marker while a non-destructive Duplicate queues.
+/// The original metadata witness was compact; once deliberately reviewed,
+/// retaining the open file prevents its identity from being recycled.
+struct ReviewedMarker {
+    file: std::fs::File,
+    stamp: crate::gallery::ThumbnailFileStamp,
+}
+
+impl ReviewedMarker {
+    fn capture(path: &Path, stamp: &crate::gallery::ThumbnailFileStamp) -> Option<Self> {
+        let file = crate::gallery::open_preview_source(path, false)?;
+        (crate::gallery::ThumbnailFileStamp::opened(&file).as_ref() == Some(stamp))
+            .then(|| Self { file, stamp: stamp.clone() })
+    }
+
+    fn still_current(&self) -> bool {
+        crate::gallery::ThumbnailFileStamp::opened(&self.file).as_ref() == Some(&self.stamp)
+    }
+}
+
+/// Exact listing review upgraded at a deliberate queued Duplicate action.
+/// Share the directory custody and compact displayed evidence with Delete,
+/// but pin the original saved marker(s) through the actual non-destructive copy.
+pub(crate) struct ReviewedGallerySource {
+    dir: String,
+    owner: std::sync::Arc<DeleteOwner>,
+    review: std::sync::Arc<DeleteObservation>,
+    markers: Vec<ReviewedMarker>,
+}
+
+impl ReviewedGallerySource {
+    pub(crate) fn capture(
+        root: &Path,
+        dir: String,
+        stack: bool,
+        review: std::sync::Arc<DeleteObservation>,
+    ) -> Option<Self> {
+        let owner = DeleteOwner::capture(root, Path::new(&dir), stack).ok()?;
+        if !review.matches(&owner) {
+            return None;
+        }
+        let mut markers = vec![ReviewedMarker::capture(
+            &owner.target.path.join(if stack { "stack.json" } else { "artwork.json" }),
+            &review.marker,
+        )?];
+        for (path, _, expected) in &review.members {
+            if let Some(expected) = expected {
+                markers.push(ReviewedMarker::capture(&path.join("artwork.json"), expected)?);
+            }
+        }
+        let source = Self { dir, owner: std::sync::Arc::new(owner), review, markers };
+        source.still_current().then_some(source)
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.dir
+    }
+
+    pub(crate) fn still_current(&self) -> bool {
+        Path::new(&self.dir) == self.owner.target.path
+            && self.markers.iter().all(ReviewedMarker::still_current)
+            && self.review.matches(&self.owner)
+    }
+
+    /// The exact strict desktop opener locks, not a test-and-release probe.
+    /// Hold the result through actual native Duplicate publication.
+    pub(crate) fn lease(&self, locks: &Path) -> Result<Vec<std::fs::File>, Blocked> {
+        if !self.still_current() {
+            return Err(Blocked::Changed);
+        }
+        let lease = self.owner.hold_members(locks)?;
+        if !self.still_current() {
+            return Err(Blocked::Changed);
+        }
+        Ok(lease)
+    }
 }
 
 /// The exact artwork or stack named by the deletion question, not just its reusable pathname.
@@ -452,14 +541,7 @@ impl Doomed {
         if !self.owner_current(owner) {
             return Err(Blocked::Changed);
         }
-        let dirs = std::iter::once(Some(self.dir.as_str()))
-            .chain(owner.members.iter().map(|p| p.path.to_str()))
-            .collect::<Option<Vec<_>>>()
-            .ok_or(Blocked::Changed)?;
-        let lease = crate::held_artwork::hold_for_delete(dirs.into_iter(), locks).map_err(|why| match why {
-            crate::held_artwork::DeleteLockFailure::Busy => Blocked::Busy,
-            crate::held_artwork::DeleteLockFailure::Unavailable => Blocked::Changed,
-        })?;
+        let lease = owner.hold_members(locks)?;
         if !self.owner_current(owner) {
             return Err(Blocked::Changed);
         }
