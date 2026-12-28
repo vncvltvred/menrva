@@ -261,7 +261,7 @@ fn deletion_location(
 
 /// A title belongs to this exact saved member and its marker, not just the
 /// displayed label. Rename does not claim authority over other stack members.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GalleryTitleObservation {
     root: DirectoryKey,
     parent: Option<DirectoryKey>,

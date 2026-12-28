@@ -183,8 +183,8 @@ enum SelectAction {
 
 /// What a tap in the gallery asked for.
 pub enum Asked {
-    /// The artwork in this folder, to open.
-    Open(String),
+    /// The exact displayed saved artwork, to open.
+    Open(ReviewedOpen),
     /// A new artwork as the preset says, in this folder (the gallery's or a stack's).
     New(CanvasPreset, Option<String>),
     /// A new artwork the screen's size, in this folder.
@@ -300,6 +300,26 @@ impl ReviewedShare {
     pub(crate) fn into_artworks(self) -> impl Iterator<Item = ReviewedArtwork> {
         self.artworks.into_iter().zip(self.sources).map(|(artwork, source)| ReviewedArtwork { artwork, source })
     }
+}
+
+/// A normal editor-open carries the exact displayed saved title owner
+/// through any crash question, native opener lock, worker and admission.
+pub struct ReviewedOpen {
+    title: crate::trash::ReviewedCardTitle,
+}
+
+impl ReviewedOpen {
+    pub(crate) fn path(&self) -> &str {
+        self.title.path()
+    }
+
+    pub(crate) fn still_current(&self) -> bool {
+        self.title.still_current()
+    }
+}
+
+pub(crate) fn changed_ordinary_open() -> &'static str {
+    tr("The selected artwork changed or couldn't be checked. Select it again to open.")
 }
 
 /// A single immutable association between one visible Gallery row and its reviewed source.
@@ -1097,6 +1117,40 @@ impl Gallery {
             modified_ms: artwork.modified_ms,
             refresh: self.thumbnail_refresh,
         })
+    }
+
+    /// Upgrade only a direct saved row actually observed in this listing.
+    /// Do not capture a replacement solely because its path still exists.
+    pub(crate) fn review_open(&self, dir: &str) -> Option<ReviewedOpen> {
+        let observation = self.title_rows.get(dir)?.clone();
+        let title = crate::trash::ReviewedCardTitle::capture(
+            std::path::Path::new(&self.store.root()),
+            dir.to_owned(),
+            false,
+            observation,
+        )?;
+        Some(ReviewedOpen { title })
+    }
+
+    fn refused_ordinary_open(&mut self) {
+        self.refresh_stack_titles();
+        self.elsewhere_alert.tell(tr("Can't open the artwork"), changed_ordinary_open(), None);
+    }
+
+    /// A completed held-layer spring must still designate the actual drawn
+    /// artwork in this frame. It gets the same saved-owner admission as Open.
+    pub(crate) fn review_held_open(&mut self, dir: &str, modified_ms: i64, refresh: u64) -> Option<ReviewedOpen> {
+        let visible = refresh == self.thumbnail_refresh
+            && Arc::ptr_eq(&self.drawn_cells.entries, &self.entries)
+            && self.drawn_cells.iter().any(|(entry, _)| {
+                matches!(entry, GalleryEntry::Artwork { artwork }
+                if artwork.dir == dir && artwork.modified_ms == modified_ms)
+            });
+        if visible && let Some(source) = self.review_open(dir) {
+            return Some(source);
+        }
+        self.refused_ordinary_open();
+        None
     }
 
     /// Where the artwork in folder `dir` (its canvas `size` pixels) will be drawn once it shows
@@ -2423,8 +2477,12 @@ impl Gallery {
                     if let GalleryEntry::Stack { dir, .. } = entry {
                         self.stack_cells.insert(dir.clone(), cell);
                     }
-                    let response =
-                        ui.interact(cell, gallery_cell_id(ui.scope_id(), &root, entry), Sense::click_and_drag());
+                    let revision = self.title_rows.get(entry_dir(entry)).map(Arc::as_ref);
+                    let response = ui.interact(
+                        cell,
+                        gallery_cell_id(ui.scope_id(), &root, entry, revision),
+                        Sense::click_and_drag(),
+                    );
                     #[cfg(test)]
                     self.cell_widget_ids.insert(entry_dir(entry).to_owned(), response.id);
                     cells.push((i, cell));
@@ -2522,7 +2580,11 @@ impl Gallery {
                             } else if tapped && self.selecting {
                                 self.toggle_pick(entry);
                             } else if tapped {
-                                asked = Some(Asked::Open(artwork.dir.clone()));
+                                if let Some(source) = self.review_open(&artwork.dir) {
+                                    asked = Some(Asked::Open(source));
+                                } else {
+                                    self.refused_ordinary_open();
+                                }
                             }
                             // right-clicked (a mouse's own way, beside what the gallery does), the
                             // version the save before kept is offered back, if one is
@@ -4463,10 +4525,17 @@ fn earlier_copy_view(mut root: Vec<GalleryEntry>, destination: &str) -> Option<E
 /// A keyboard-focus/click owner is the current artwork in this source root, not
 /// the position a different artwork may later occupy. Reorder keeps focus on the
 /// same artwork revision; a removed/revised row cannot lend focus to its successor.
-fn gallery_cell_id(scope: Id, root: &str, entry: &GalleryEntry) -> Id {
+/// The actual saved-marker witness distinguishes same-millisecond substitutions
+/// even if the displayed title, dimensions and timestamp are unchanged.
+fn gallery_cell_id(
+    scope: Id,
+    root: &str,
+    entry: &GalleryEntry,
+    revision: Option<&crate::trash::GalleryTitleObservation>,
+) -> Id {
     match entry {
         GalleryEntry::Artwork { artwork } => {
-            scope.with(("gallery artwork cell", root, artwork.dir.as_str(), artwork.modified_ms))
+            scope.with(("gallery artwork cell", root, artwork.dir.as_str(), artwork.modified_ms, revision))
         }
         GalleryEntry::Stack { dir, .. } => scope.with(("gallery stack cell", root, dir.as_str())),
     }
@@ -5149,7 +5218,7 @@ fn preview_source_key(_: &std::fs::File) -> Option<(ThumbnailIdentity, (i64, i64
     None
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ThumbnailFileStamp {
     len: u64,
     modified: std::time::SystemTime,
@@ -6588,31 +6657,31 @@ mod tests {
         assert_ne!(b_id, shown.gallery.cell_widget_ids[&c]);
         let b_entry = shown.gallery.entries.iter().find(|e| entry_dir(e) == b.as_str()).unwrap();
         assert_ne!(
-            gallery_cell_id(Id::new("test"), "root A", b_entry),
-            gallery_cell_id(Id::new("test"), "root B", b_entry)
+            gallery_cell_id(Id::new("test"), "root A", b_entry, None),
+            gallery_cell_id(Id::new("test"), "root B", b_entry, None)
         );
         shown.ctx.memory_mut(|m| m.request_focus(b_id));
         let enter = || key_tap(egui::Key::Enter, egui::Modifiers::NONE);
-        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(source)) if source.path() == b));
 
         // A current result reordered B; the owner follows B, not its old row index.
         store.move_entry(b.clone(), 0, None);
         shown.gallery.refresh();
         assert_eq!(entry_dir(&shown.gallery.entries[0]), b);
-        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(source)) if source.path() == b));
         assert_eq!(shown.gallery.cell_widget_ids[&b], b_id);
 
         store.move_entry(b.clone(), 1, None);
         shown.gallery.refresh();
         assert_eq!(entry_dir(&shown.gallery.entries[1]), b);
-        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(source)) if source.path() == b));
 
         // Alt+Enter is the existing fullscreen chord on non-Mac platforms, never a
         // second invitation to open the currently focused artwork.
         if !cfg!(target_os = "macos") {
             let alt = egui::Modifiers { alt: true, ..egui::Modifiers::NONE };
             assert!(shown.frame(key_tap(egui::Key::Enter, alt)).is_none());
-            assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == b));
+            assert!(matches!(shown.frame(enter()), Some(Asked::Open(source)) if source.path() == b));
         }
 
         // B vanishes while focused; same-named C immediately recycles its slot.
@@ -6627,24 +6696,49 @@ mod tests {
         // The visible replacement can be explicitly focused and opened.
         let c_id = shown.gallery.cell_widget_ids[&c];
         shown.ctx.memory_mut(|m| m.request_focus(c_id));
-        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == c));
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(source)) if source.path() == c));
 
-        // A new revision of the very same C source cannot retain a stale action.
-        let mut revision = shown.gallery.entries.as_ref().clone();
-        let artwork = revision
-            .iter_mut()
-            .find_map(|entry| match entry {
-                GalleryEntry::Artwork { artwork } if artwork.dir == c => Some(artwork),
-                _ => None,
-            })
-            .expect("expected artwork");
-        artwork.modified_ms += 1;
-        shown.gallery.publish_entries(revision);
+        // A real new saved owner at the same path, with the same title,
+        // dimensions, exact original bytes and preserved modified time.
+        let doc = std::path::Path::new(&c).join("artwork.json");
+        let bytes = std::fs::read(&doc).unwrap();
+        let modified = std::fs::metadata(&doc).unwrap().modified().unwrap();
+        let displayed = store.published_artwork_at(&c).unwrap();
+        let replace = |retained: &str| {
+            std::fs::rename(&doc, root.join(retained)).unwrap();
+            std::fs::write(&doc, &bytes).unwrap();
+            std::fs::File::options().write(true).open(&doc).unwrap().set_modified(modified).unwrap();
+            assert_eq!(store.published_artwork_at(&c), Some(displayed.clone()));
+        };
+        // Old visible evidence refuses even without a listing refresh.
+        replace("retained-before-open.json");
         assert!(shown.frame(enter()).is_none());
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
         let refreshed = shown.gallery.cell_widget_ids[&c];
         assert_ne!(refreshed, c_id);
         shown.ctx.memory_mut(|m| m.request_focus(refreshed));
-        assert!(matches!(shown.frame(enter()), Some(Asked::Open(path)) if path == c));
+        let Some(Asked::Open(reviewed)) = shown.frame(enter()) else { panic!("fresh exact source must open") };
+        assert_eq!(reviewed.path(), c);
+        assert!(reviewed.still_current());
+
+        // Refresh is allowed while a real press is held, but the same
+        // displayed projection must not lend the old pointer or focus to B.
+        let picture = *shown.gallery.drawn_cells.iter().find(|(entry, _)| entry_dir(entry) == c).unwrap().1;
+        let point = Gallery::thumb_box(picture).center();
+        assert!(shown.frame(vec![Event::PointerMoved(point), Shown::button(point, true)]).is_none());
+        replace("retained-during-press.json");
+        assert!(!reviewed.still_current());
+        shown.gallery.refresh();
+        assert!(shown.frame(vec![Shown::button(point, false)]).is_none());
+        let latest = shown.gallery.cell_widget_ids[&c];
+        assert_ne!(latest, refreshed);
+        assert!(shown.frame(enter()).is_none());
+
+        // The current exact record can be explicitly clicked again.
+        shown.ctx.memory_mut(|m| m.request_focus(latest));
+        assert!(matches!(shown.frame(enter()), Some(Asked::Open(source)) if source.path() == c));
 
         // Existing Escape handling is a separate native overlay action; it does not
         // dispatch Open or mutate the source listing.
@@ -10044,6 +10138,25 @@ mod tests {
         assert!(shown.whole_asked(vec![Shown::button(at, false)]).is_none());
         shown.gallery.held_input(false, false);
         assert!(shown.gallery.renaming.is_none());
+        shown.whole(Vec::new());
+        let crate::held_layers::Spring::Artwork { dir, modified_ms, refresh } =
+            shown.gallery.held_artwork_at(&shown.ctx, at).unwrap()
+        else {
+            panic!("expected visible artwork spring")
+        };
+        let admitted = shown.gallery.review_held_open(&dir, modified_ms, refresh).unwrap();
+        assert_eq!(admitted.path(), target);
+        assert!(admitted.still_current());
+        let marker = std::path::Path::new(&dir).join("artwork.json");
+        let bytes = std::fs::read(&marker).unwrap();
+        let modified = std::fs::metadata(&marker).unwrap().modified().unwrap();
+        std::fs::rename(&marker, root.join("prior-held-open.json")).unwrap();
+        std::fs::write(&marker, &bytes).unwrap();
+        std::fs::File::options().write(true).open(&marker).unwrap().set_modified(modified).unwrap();
+        assert!(!admitted.still_current());
+        assert!(shown.gallery.review_held_open(&dir, modified_ms, refresh).is_none());
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        drop(admitted);
         drop(shown);
         std::fs::remove_dir_all(root).unwrap();
     }

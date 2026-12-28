@@ -132,10 +132,10 @@ const FALLBACK_CANVAS: (u32, u32) = (1920, 1080);
 /// A picture being made a new artwork: since when, the gallery folder it goes in, and its reading.
 type ReadingPhoto = (Instant, Option<String>, std::thread::JoinHandle<Result<Arc<CanvasSession>, String>>);
 
-/// One exact artwork-open request. Ordinary Open is unchanged; animated
-/// Share carries the original reviewed row, never a newly captured one.
+/// One exact artwork-open request. Both normal Open and animated Share
+/// carry their original reviewed saved row, never a newly captured one.
 enum ArtworkOpen {
-    Ordinary(String),
+    Ordinary(gallery::ReviewedOpen),
     Animated(gallery::ReviewedArtwork, animated_export::Animated),
 }
 
@@ -146,29 +146,36 @@ fn changed_animated_share() -> &'static str {
 impl ArtworkOpen {
     fn dir(&self) -> &str {
         match self {
-            Self::Ordinary(dir) => dir,
+            Self::Ordinary(source) => source.path(),
             Self::Animated(source, _) => &source.artwork().dir,
         }
     }
 
-    fn check_source(&self) -> Result<(), String> {
+    fn changed(&self) -> String {
         match self {
-            Self::Animated(source, _) if !source.still_current() => Err(changed_animated_share().to_owned()),
-            _ => Ok(()),
+            Self::Ordinary(_) => gallery::changed_ordinary_open(),
+            Self::Animated(..) => changed_animated_share(),
         }
+        .to_owned()
+    }
+
+    fn check_source(&self) -> Result<(), String> {
+        let current = match self {
+            Self::Ordinary(source) => source.still_current(),
+            Self::Animated(source, _) => source.still_current(),
+        };
+        if current { Ok(()) } else { Err(self.changed()) }
     }
 
     fn hold(&self, held: &mut held_artwork::Held, locks: &std::path::Path) -> Result<(), String> {
         self.check_source()?;
-        let busy = || tr("It is open in another Menrva window. Close it there first.").to_owned();
-        match self {
-            Self::Ordinary(dir) if !held.take(dir, locks) => Err(busy()),
-            Self::Ordinary(_) => Ok(()),
-            Self::Animated(..) => held.take_strict(self.dir(), locks).map_err(|why| match why {
-                held_artwork::DeleteLockFailure::Busy => busy(),
-                held_artwork::DeleteLockFailure::Unavailable => changed_animated_share().to_owned(),
-            }),
-        }
+        held.take_strict(self.dir(), locks).map_err(|why| match why {
+            held_artwork::DeleteLockFailure::Busy => {
+                tr("It is open in another Menrva window. Close it there first.").to_owned()
+            }
+            held_artwork::DeleteLockFailure::Unavailable => self.changed(),
+        })?;
+        self.check_source()
     }
 
     fn read(&self) -> Result<Arc<CanvasSession>, String> {
@@ -188,8 +195,8 @@ impl ArtworkOpen {
     /// The last saved-source admission, just before the live edit session
     /// starts autosaves, plugin setup and its own time-lapse housekeeping.
     fn admit(&self, held: &held_artwork::Held) -> Result<(), String> {
-        if matches!(self, Self::Animated(..)) && !held.holds_strict(self.dir()) {
-            return Err(changed_animated_share().to_owned());
+        if !held.holds_strict(self.dir()) {
+            return Err(self.changed());
         }
         self.check_source()
     }
@@ -1709,8 +1716,10 @@ impl App {
                     None
                 };
                 match held.frame(ui.ctx(), sample, under, false) {
-                    held_layers::Outcome::Open(held_layers::Spring::Artwork { dir, .. }) if asked.is_none() => {
-                        asked = Some(gallery::Asked::Open(dir));
+                    held_layers::Outcome::Open(held_layers::Spring::Artwork { dir, modified_ms, refresh })
+                        if asked.is_none() =>
+                    {
+                        asked = gallery.review_held_open(&dir, modified_ms, refresh).map(gallery::Asked::Open);
                     }
                     held_layers::Outcome::Holding | held_layers::Outcome::Open(_) => {}
                     held_layers::Outcome::Dropped(_) | held_layers::Outcome::Gone => interface.held = None,
@@ -1755,9 +1764,9 @@ impl App {
         }
         match asked {
             // read on a thread of its own; one at a time
-            Some(gallery::Asked::Open(dir)) => {
+            Some(gallery::Asked::Open(source)) => {
                 if !busy {
-                    self.read_artwork(ArtworkOpen::Ordinary(dir));
+                    self.read_artwork(ArtworkOpen::Ordinary(source));
                 }
             }
             Some(gallery::Asked::New(preset, folder)) => {
@@ -2607,56 +2616,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Use the real native Open Anyway alert and its Share Log reopening
+    // behavior, with the same typed payload as App. No process-global
+    // crash mark or real log sharing is needed in this fixture.
+    fn gallery_open_question_answer(
+        request: super::ArtworkOpen,
+        action: usize,
+        while_open: impl FnOnce(),
+    ) -> Option<super::ArtworkOpen> {
+        use super::{ArtworkOpen, questions};
+        use egui::Event;
+        let mut question = questions::OpenAnyway::default();
+        let mut window = questions::tests::Window::new();
+        let buttons = ["Open Anyway", "Share Log", "Cancel"];
+        let mut logs = 0;
+        question.ask(request, menrva_core::opening_ended_app_said(false));
+        let frame = |window: &mut questions::tests::Window,
+                     events,
+                     question: &mut questions::OpenAnyway<ArtworkOpen>,
+                     logs: &mut i32| {
+            window.frame(events, &buttons, |ctx, look| question.show(ctx, look, || *logs += 1))
+        };
+        let tap = |window: &mut questions::tests::Window,
+                   point,
+                   question: &mut questions::OpenAnyway<ArtworkOpen>,
+                   logs: &mut i32| {
+            let mut result = None;
+            for events in [
+                vec![Event::PointerMoved(point)],
+                vec![questions::tests::press(point, true)],
+                vec![questions::tests::press(point, false)],
+                vec![],
+            ] {
+                result = result.or(frame(window, events, question, logs).0);
+            }
+            result
+        };
+        frame(&mut window, vec![], &mut question, &mut logs);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let (_, drawn) = frame(&mut window, vec![], &mut question, &mut logs);
+        assert!(tap(&mut window, drawn[1].unwrap(), &mut question, &mut logs).is_none());
+        assert_eq!(logs, 1, "Share Log keeps the original pending request");
+        while_open();
+        frame(&mut window, vec![], &mut question, &mut logs);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let (_, drawn) = frame(&mut window, vec![], &mut question, &mut logs);
+        tap(&mut window, drawn[action].unwrap(), &mut question, &mut logs).expect("native modal answer")
+    }
+
     #[test]
     fn native_gallery_animated_open_keeps_review_through_crash_question_worker_and_exact_session() {
         use super::{
             ArtworkOpen, CanvasSession, PendingGalleryAnimation, animated_export::Animated, files,
-            gallery::ReviewedShare, held_artwork::Held, questions,
+            gallery::ReviewedShare, held_artwork::Held,
         };
-        use egui::Event;
         use std::path::Path;
-
-        // Use the real native Open Anyway alert and its Share Log reopening
-        // behavior, with the same typed payload as App. No process-global
-        // crash mark or real log sharing is needed in this fixture.
-        fn answer(request: ArtworkOpen, action: usize, while_open: impl FnOnce()) -> Option<ArtworkOpen> {
-            let mut question = questions::OpenAnyway::default();
-            let mut window = questions::tests::Window::new();
-            let buttons = ["Open Anyway", "Share Log", "Cancel"];
-            let mut logs = 0;
-            question.ask(request, menrva_core::opening_ended_app_said(false));
-            let frame = |window: &mut questions::tests::Window,
-                         events,
-                         question: &mut questions::OpenAnyway<ArtworkOpen>,
-                         logs: &mut i32| {
-                window.frame(events, &buttons, |ctx, look| question.show(ctx, look, || *logs += 1))
-            };
-            let tap = |window: &mut questions::tests::Window,
-                       point,
-                       question: &mut questions::OpenAnyway<ArtworkOpen>,
-                       logs: &mut i32| {
-                let mut result = None;
-                for events in [
-                    vec![Event::PointerMoved(point)],
-                    vec![questions::tests::press(point, true)],
-                    vec![questions::tests::press(point, false)],
-                    vec![],
-                ] {
-                    result = result.or(frame(window, events, question, logs).0);
-                }
-                result
-            };
-            frame(&mut window, vec![], &mut question, &mut logs);
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            let (_, drawn) = frame(&mut window, vec![], &mut question, &mut logs);
-            assert!(tap(&mut window, drawn[1].unwrap(), &mut question, &mut logs).is_none());
-            assert_eq!(logs, 1, "Share Log keeps the original pending request");
-            while_open();
-            frame(&mut window, vec![], &mut question, &mut logs);
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            let (_, drawn) = frame(&mut window, vec![], &mut question, &mut logs);
-            tap(&mut window, drawn[action].unwrap(), &mut question, &mut logs).expect("native modal answer")
-        }
 
         let root = std::env::temp_dir().join(format!("menrva-reviewed-animation-open-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2687,12 +2701,12 @@ mod tests {
         let mut held = Held::default();
 
         // Cancel the actual crash question: it never acquires an edit lock.
-        assert!(answer(review(&red), 2, || {}).is_none());
+        assert!(gallery_open_question_answer(review(&red), 2, || {}).is_none());
         assert!(!held.holds_strict(&red));
 
         // An ordinary edit/save while Open Anyway is asking cannot be
         // silently admitted as the older selected artwork.
-        let request = answer(review(&red), 0, || {
+        let request = gallery_open_question_answer(review(&red), 0, || {
             let edited = CanvasSession::open(red.clone()).unwrap();
             assert!(edited.prepare_offscreen());
             assert!(edited.set_name("Revised".to_owned()));
@@ -2707,7 +2721,7 @@ mod tests {
         // An unchanged explicitly reviewed row is held by the ordinary
         // desktop file lock even before the actual asynchronous read. A
         // competing window cannot take that lock until the edit owner leaves.
-        let request = answer(review(&red), 0, || {}).unwrap();
+        let request = gallery_open_question_answer(review(&red), 0, || {}).unwrap();
         let mut other = Held::default();
         assert!(other.take(&red, &locks));
         assert!(request.hold(&mut held, &locks).is_err());
@@ -2791,6 +2805,133 @@ mod tests {
         current.admit(&held).unwrap();
         drop((held, other, store));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_ordinary_open_keeps_original_saved_row_through_question_worker_and_admission() {
+        use super::{ArtworkOpen, CanvasSession, files, gallery::Gallery, held_artwork::Held};
+        use std::{fs, path::Path};
+        let root = std::env::temp_dir().join(format!("menrva-reviewed-ordinary-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let locks = root.join("fixture-locks");
+        let original = root.join("red.png");
+        image::RgbaImage::from_pixel(24, 16, image::Rgba([255, 0, 0, 255])).save(&original).unwrap();
+        let (session, _) = files::open_artwork_files(vec![original]).unwrap();
+        assert!(session.prepare_offscreen());
+        let dir = store.new_folder(None);
+        session.save(dir.clone()).unwrap();
+        drop(session);
+        let mut gallery = Gallery::with_store(store.clone());
+        let review = |gallery: &Gallery| ArtworkOpen::Ordinary(gallery.review_open(&dir).unwrap());
+        let doc = Path::new(&dir).join("artwork.json");
+        let bytes = fs::read(&doc).unwrap();
+        let modified = fs::metadata(&doc).unwrap().modified().unwrap();
+        let displayed = store.published_artwork_at(&dir).unwrap();
+        let mut held = Held::default();
+
+        assert!(gallery_open_question_answer(review(&gallery), 2, || {}).is_none());
+        assert!(!held.holds_strict(&dir));
+        let request = gallery_open_question_answer(review(&gallery), 0, || {
+            fs::rename(&doc, root.join("retained-before-question.json")).unwrap();
+            fs::write(&doc, &bytes).unwrap();
+            fs::File::options().write(true).open(&doc).unwrap().set_modified(modified).unwrap();
+        })
+        .unwrap();
+        // The ordinary row projection (including saved timestamp) is still
+        // exactly the same; the retained saved marker now has another owner.
+        assert_eq!(store.published_artwork_at(&dir), Some(displayed.clone()));
+        assert!(request.hold(&mut held, &locks).is_err());
+        assert!(request.read_with(|_| panic!("stale ordinary request must not open")).is_err());
+        assert!(!held.holds_strict(&dir));
+        assert_eq!(fs::read(root.join("retained-before-question.json")).unwrap(), bytes);
+        assert!(gallery.review_open(&dir).is_none());
+        drop(request);
+
+        // A fresh explicitly reviewed regular source needs a real opener
+        // lock, even when the lock directory cannot be created.
+        gallery.refresh();
+        let request = review(&gallery);
+        let unavailable = root.join("not-a-lock-directory");
+        fs::write(&unavailable, b"foreign lock sentinel").unwrap();
+        assert!(request.hold(&mut held, &unavailable).is_err());
+        assert!(!held.holds_strict(&dir));
+        assert_eq!(fs::read(&unavailable).unwrap(), b"foreign lock sentinel");
+        let mut other = Held::default();
+        assert!(other.take(&dir, &locks));
+        assert!(request.hold(&mut held, &locks).is_err());
+        other.keep_only(&[]);
+        request.hold(&mut held, &locks).unwrap();
+        assert!(!other.take(&dir, &locks));
+        let (request, result) = std::thread::spawn(move || {
+            let result = request.read();
+            (request, result)
+        })
+        .join()
+        .unwrap();
+        let opened = result.unwrap();
+        request.admit(&held).unwrap();
+        assert!(opened.prepare_offscreen());
+        let exported = root.join("admitted.png");
+        opened.export_png(exported.to_string_lossy().into_owned()).unwrap();
+        assert!(image::open(&exported).unwrap().to_rgba8().pixels().all(|p| p.0 == [255, 0, 0, 255]));
+        assert!(!other.take(&dir, &locks));
+        drop((request, opened));
+        held.keep_only(&[]);
+
+        // The actual worker read may finish, then the original same-path
+        // marker be replaced before the UI admits autosave. Do not open it.
+        let request = review(&gallery);
+        request.hold(&mut held, &locks).unwrap();
+        let (request, result) = std::thread::spawn(move || {
+            let result = request.read();
+            (request, result)
+        })
+        .join()
+        .unwrap();
+        let pending = result.unwrap();
+        fs::rename(&doc, root.join("retained-after-worker.json")).unwrap();
+        fs::write(&doc, &bytes).unwrap();
+        fs::File::options().write(true).open(&doc).unwrap().set_modified(modified).unwrap();
+        assert!(request.admit(&held).is_err());
+        assert_eq!(fs::read(&doc).unwrap(), bytes);
+        assert_eq!(fs::read(root.join("retained-after-worker.json")).unwrap(), bytes);
+        drop((pending, request));
+        held.keep_only(&[]);
+
+        // A stale directory/marker during the native read likewise cannot
+        // turn a successfully decoded session into another saved owner.
+        gallery.refresh();
+        let request = review(&gallery);
+        request.hold(&mut held, &locks).unwrap();
+        let saved = doc.clone();
+        let retained = root.join("retained-during-worker.json");
+        let old = bytes.clone();
+        let (request, result) = std::thread::spawn(move || {
+            let result = request.read_with(|dir| {
+                let session = CanvasSession::open(dir.to_owned()).map_err(|e| e.to_string())?;
+                fs::rename(&saved, &retained).unwrap();
+                fs::write(&saved, old).unwrap();
+                fs::File::options().write(true).open(&saved).unwrap().set_modified(modified).unwrap();
+                Ok(session)
+            });
+            (request, result)
+        })
+        .join()
+        .unwrap();
+        assert!(result.is_err());
+        assert!(request.admit(&held).is_err());
+        assert_eq!(fs::read(root.join("retained-during-worker.json")).unwrap(), bytes);
+        drop(request);
+        held.keep_only(&[]);
+        gallery.refresh();
+        let current = review(&gallery);
+        assert!(current.admit(&held).is_err());
+        current.hold(&mut held, &locks).unwrap();
+        current.admit(&held).unwrap();
+        drop((current, held, other, gallery, store));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
