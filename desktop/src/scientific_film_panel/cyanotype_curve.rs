@@ -1,5 +1,7 @@
 //! Detached sensitometric comparison. Only local text and a synthetic example
 //! enter it; no painting, instrument, light source, pigment, or file is owned.
+use std::borrow::Cow;
+
 use egui::{Color32, Rect, Sense, Stroke, TextEdit, Ui, pos2, vec2};
 use menrva_core::{
     paint_film_lab::cyanotype_curve::{self as lab, Curve, Evaluation, Interval, Trace},
@@ -7,6 +9,34 @@ use menrva_core::{
 };
 const MAX_METADATA_CHARS: usize = 256;
 const SOURCE_URL: &str = "https://resources.culturalheritage.org/pmgtopics/2003-volume-ten/10_02_Ware.html";
+
+#[cfg(test)]
+std::thread_local! {
+    static ROLLBACK_TEXT_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+// egui's native Cow TextBuffer borrows without copying through layout and
+// idle/read-only input. Mutating operations own the edited text on demand;
+// the original remains intact until the same whole-edit admission as before.
+fn staged_text_edit(
+    text: &mut String,
+    too_long: impl FnOnce(&str) -> bool,
+    edit: impl FnOnce(&mut dyn egui::TextBuffer) -> egui::Response,
+) -> (egui::Response, bool) {
+    let mut staged = Cow::Borrowed(text.as_str());
+    let response = edit(&mut staged);
+    let refused = response.changed() && too_long(staged.as_ref());
+    #[cfg(test)]
+    ROLLBACK_TEXT_WORK.with(|work| {
+        let mut counts = work.get();
+        counts[usize::from(matches!(&staged, Cow::Owned(_)))] += 1;
+        work.set(counts);
+    });
+    if !refused && let Cow::Owned(value) = staged {
+        *text = value;
+    }
+    (response, refused)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Origin {
@@ -284,27 +314,33 @@ impl CyanotypeCurvePanel {
         ui.small(tr("Use increasing positive ratios to a declared common exposure reference and decimal points. Use spaces or tabs; 2–64 rows. Density D is dimensionless, 0–6 in this study. Both traces must use the same declared density channel and reference."));
         // Reject an oversized edit atomically instead of truncating a paste
         // into what might appear to be a valid but incomplete measurement table.
-        let old_source = self.draft.data.clone();
-        let source = ui.add(TextEdit::multiline(&mut self.draft.data).desired_width(f32::INFINITY).desired_rows(6));
+        let (source, oversized) = staged_text_edit(
+            &mut self.draft.data,
+            |text| text.len() > lab::MAX_TEXT_BYTES,
+            |text| ui.add(TextEdit::multiline(text).desired_width(f32::INFINITY).desired_rows(6)),
+        );
         edited |= source.changed();
-        if source.changed() && self.draft.data.len() > lab::MAX_TEXT_BYTES {
-            self.draft.data = old_source;
+        if oversized {
             refused = Some(Problem::SourceEditTooLong);
         }
         ui.label(tr("Declared relative exposure reference"));
-        let old_reference = self.draft.exposure_reference.clone();
-        let reference = ui.add(TextEdit::singleline(&mut self.draft.exposure_reference).desired_width(f32::INFINITY));
+        let (reference, oversized) = staged_text_edit(
+            &mut self.draft.exposure_reference,
+            |text| text.chars().count() > MAX_METADATA_CHARS,
+            |text| ui.add(TextEdit::singleline(text).desired_width(f32::INFINITY)),
+        );
         edited |= reference.changed();
-        if reference.changed() && self.draft.exposure_reference.chars().count() > MAX_METADATA_CHARS {
-            self.draft.exposure_reference = old_reference;
+        if oversized {
             refused = Some(Problem::MetadataEditTooLong);
         }
         ui.label(tr("Declared density channel/reference and context"));
-        let old_context = self.draft.density_context.clone();
-        let context = ui.add(TextEdit::singleline(&mut self.draft.density_context).desired_width(f32::INFINITY));
+        let (context, oversized) = staged_text_edit(
+            &mut self.draft.density_context,
+            |text| text.chars().count() > MAX_METADATA_CHARS,
+            |text| ui.add(TextEdit::singleline(text).desired_width(f32::INFINITY)),
+        );
         edited |= context.changed();
-        if context.changed() && self.draft.density_context.chars().count() > MAX_METADATA_CHARS {
-            self.draft.density_context = old_context;
+        if oversized {
             refused = Some(Problem::MetadataEditTooLong);
         }
         ui.horizontal_wrapped(|ui| {
@@ -323,11 +359,13 @@ impl CyanotypeCurvePanel {
             }
         });
         ui.label(if self.draft.mode == Mode::Forward { tr("Query relative H") } else { tr("Query density") });
-        let old_query = self.draft.query().to_owned();
-        let query = ui.add(TextEdit::singleline(self.draft.query_mut()).desired_width(170.));
+        let (query, oversized) = staged_text_edit(
+            self.draft.query_mut(),
+            |text| text.len() > lab::MAX_NUMBER_BYTES,
+            |text| ui.add(TextEdit::singleline(text).desired_width(170.)),
+        );
         edited |= query.changed();
-        if query.changed() && self.draft.query().len() > lab::MAX_NUMBER_BYTES {
-            *self.draft.query_mut() = old_query;
+        if oversized {
             refused = Some(Problem::QueryEditTooLong);
         }
         #[cfg(test)]
@@ -495,6 +533,188 @@ fn draw_curve(ui: &mut Ui, report: &Report) {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, RawInput};
+    #[test]
+    fn native_tonal_idle_panel_borrows_all_four_maximum_fields_and_keeps_frozen_receipt() {
+        let mut p = CyanotypeCurvePanel::default();
+        for i in 1..=lab::MAX_ROWS {
+            let row = format!("{i} 0.1");
+            p.draft.data.push_str(&row);
+            p.draft.data.push_str(&" ".repeat(lab::MAX_TEXT_BYTES / lab::MAX_ROWS - row.len() - 1));
+            p.draft.data.push('\n');
+        }
+        p.draft.exposure_reference = "𝄞".repeat(MAX_METADATA_CHARS);
+        p.draft.density_context = "🌱".repeat(MAX_METADATA_CHARS);
+        p.draft.forward_query = format!("{}1", " ".repeat(lab::MAX_NUMBER_BYTES - 1));
+        assert_eq!(p.draft.data.len(), lab::MAX_TEXT_BYTES);
+        assert_eq!(p.draft.exposure_reference.len(), MAX_METADATA_CHARS * 4);
+        assert_eq!(p.draft.density_context.len(), MAX_METADATA_CHARS * 4);
+        assert_eq!(p.draft.forward_query.len(), lab::MAX_NUMBER_BYTES);
+        p.calculate();
+        let first = p.current_report().unwrap().text();
+        let pointers = |p: &CyanotypeCurvePanel| {
+            [
+                p.draft.data.as_ptr(),
+                p.draft.exposure_reference.as_ptr(),
+                p.draft.density_context.as_ptr(),
+                p.draft.forward_query.as_ptr(),
+            ]
+        };
+        let original = pointers(&p);
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        let passes = std::cell::Cell::new(0);
+        ROLLBACK_TEXT_WORK.with(|work| work.set([0; 2]));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 1600.));
+        for i in 0..4 {
+            let mut out = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(i as f64 / 60.), ..Default::default() },
+                |ui| {
+                    passes.set(passes.get() + 1);
+                    p.show(ui);
+                },
+            );
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+            assert_eq!(pointers(&p), original);
+            assert_eq!(p.current_report().unwrap().text(), first);
+            assert!(p.error.is_none());
+        }
+        assert!(passes.get() >= 4);
+        assert_eq!(ROLLBACK_TEXT_WORK.with(std::cell::Cell::get), [passes.get() * 4, 0]);
+    }
+
+    #[test]
+    fn native_tonal_staged_text_preserves_former_native_edits_selection_history_and_whole_refusal() {
+        use egui::{Id, ImeEvent, text::CCursorRange};
+
+        #[derive(Debug, PartialEq)]
+        struct Observed {
+            rect: Rect,
+            changed: bool,
+            refused: bool,
+            focused: bool,
+            selection: Option<CCursorRange>,
+            commands: Vec<OutputCommand>,
+            shapes: Vec<egui::epaint::ClippedShape>,
+        }
+        struct Editor {
+            ctx: egui::Context,
+            text: String,
+            time: f64,
+        }
+        impl Editor {
+            fn new() -> Self {
+                let ctx = egui::Context::default();
+                crate::look::install_fonts(&ctx);
+                Self { ctx, text: "éλ".to_owned(), time: 0. }
+            }
+            fn frame(&mut self, former: bool, multiline: bool, characters: bool, events: Vec<Event>) -> Observed {
+                self.time += 1. / 60.;
+                let id = Id::new("tonal-text-admission-native");
+                let limit = |value: &str| {
+                    if characters { value.chars().count() > 8 } else { value.len() > 16 }
+                };
+                let mut observed = None;
+                let mut out = self.ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 400.))),
+                        time: Some(self.time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut widget = |text: &mut dyn egui::TextBuffer| {
+                            let control = if multiline {
+                                TextEdit::multiline(text).desired_rows(3)
+                            } else {
+                                TextEdit::singleline(text)
+                            };
+                            ui.add(control.id(id).desired_width(300.))
+                        };
+                        let (response, refused) = if former {
+                            // Literal eager rollback behavior from the old
+                            // panel, before the new staged Cow helper.
+                            let old = self.text.clone();
+                            let response = widget(&mut self.text);
+                            let refused = response.changed() && limit(&self.text);
+                            if refused {
+                                self.text = old;
+                            }
+                            (response, refused)
+                        } else {
+                            staged_text_edit(&mut self.text, limit, widget)
+                        };
+                        observed = Some((response.rect, response.changed(), refused, response.has_focus()));
+                    },
+                );
+                out.textures_delta.clear();
+                let (rect, changed, refused, focused) = observed.unwrap();
+                Observed {
+                    rect,
+                    changed,
+                    refused,
+                    focused,
+                    selection: TextEdit::load_state(&self.ctx, id).and_then(|s| s.cursor.char_range()),
+                    commands: out.platform_output.commands,
+                    shapes: out.shapes,
+                }
+            }
+        }
+        let key = |key: Key, modifiers: Modifiers| {
+            [true, false].map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers })
+        };
+        let command = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let select = || key(Key::A, command).to_vec();
+        for (multiline, characters) in [(true, false), (false, false), (false, true)] {
+            let mut old = Editor::new();
+            let mut new = Editor::new();
+            let mut pair = |events: Vec<Event>| {
+                let a = old.frame(true, multiline, characters, events.clone());
+                let b = new.frame(false, multiline, characters, events);
+                assert_eq!(a, b);
+                assert_eq!(old.text, new.text);
+                (b.rect, b.changed, b.refused, b.focused, new.text.clone())
+            };
+            let (rect, _, _, _, _) = pair(vec![]);
+            let pos = rect.center();
+            for pressed in [true, false] {
+                pair(vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ]);
+            }
+            assert!(pair(vec![]).3);
+
+            let mut events = select();
+            events.push(Event::Paste("é".repeat(8)));
+            let (_, changed, refused, _, exact) = pair(events);
+            assert!(changed && !refused);
+            assert_eq!(exact, "é".repeat(8));
+            let mut events = select();
+            events.push(Event::Paste("é".repeat(9)));
+            let (_, changed, refused, _, retained) = pair(events);
+            assert!(changed && refused);
+            assert_eq!(retained, exact);
+
+            let mut events = select();
+            events.push(Event::Paste("漢a".to_owned()));
+            assert_eq!(pair(events).4, "漢a");
+            pair(vec![Event::Text("λ".to_owned())]);
+            pair(key(Key::Backspace, Modifiers::NONE).to_vec());
+            pair(vec![Event::Ime(ImeEvent::Preedit { text: "字".to_owned(), active_range_chars: Some(0..1) })]);
+            pair(vec![Event::Ime(ImeEvent::Commit("字".to_owned()))]);
+            pair(vec![Event::Ime(ImeEvent::Preedit { text: "語".to_owned(), active_range_chars: None })]);
+            pair(vec![Event::Ime(ImeEvent::Preedit { text: String::new(), active_range_chars: None })]);
+            pair(key(Key::Z, command).to_vec());
+            pair(key(Key::Y, command).to_vec());
+            let mut events = select();
+            events.push(Event::Copy);
+            pair(events);
+            pair(vec![Event::Cut]);
+            pair(vec![Event::Paste("Aζ".to_owned())]);
+        }
+    }
+
     #[test]
     fn metadata_and_paired_context_are_explicit() {
         let mut p = CyanotypeCurvePanel::default();
