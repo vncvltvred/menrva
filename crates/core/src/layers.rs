@@ -382,7 +382,7 @@ fn layer_options(l: &LayerInfo, masked: bool, guided: bool) -> Vec<LayerOptionRo
             row(O::CombineDown, crate::message!("Combine Down"), None);
         }
     }
-    if masked && unlocked {
+    if masked && unlocked && l.filter.is_none() {
         row(O::MergeMask, crate::message!("Merge Mask"), None);
     }
     rows
@@ -1214,11 +1214,13 @@ impl CanvasSession {
         .is_some()
     }
 
-    /// Layer `id`'s mask applied to it and removed, as when the two rows are pinched together.
-    /// False if it has none, or either is locked.
+    /// Raster layer `id`'s mask applied to it and removed, as when the two rows are pinched together.
+    /// False if it has none, either is locked, or it is an editable filter.
     pub fn merge_mask(&self, id: u64) -> bool {
-        let mask = self.layers().into_iter().find(|m| m.kind == LayerType::Mask && m.parent == Some(id));
-        mask.is_some_and(|m| self.merge_between(m.id, id))
+        let mut st = self.shared.lock();
+        let layer = LayerId(id);
+        let Some(mask) = st.doc.mask_of(layer) else { return false };
+        self.merge_mask_held(&mut st, layer, mask)
     }
 
     /// Blends layer or group `id` into the layer below and removes it.
@@ -1854,6 +1856,40 @@ impl CanvasSession {
         Some(copy.0)
     }
 
+    /// The exact attached mask is baked into its actual ordinary raster
+    /// parent. For a live filter this is a compositor input, not paint.
+    /// Share this preflight and recheck for direct Merge Mask and both
+    /// pinch orders; a stale attachment can never become a range merge.
+    fn merge_mask_held(&self, st: &mut crate::State, layer: LayerId, mask: LayerId) -> bool {
+        let Some((actual, private)) = st.doc.merge_mask_plan(layer) else { return false };
+        if actual != mask {
+            return false;
+        }
+        st.finish_stroke();
+        st.settle();
+        if st.pixels_waiting() {
+            return false;
+        }
+        st.flush();
+        if st.doc.merge_mask_plan(layer) != Some((mask, private)) {
+            return false;
+        }
+        let before = st.doc.clone();
+        let prior_current = before.current();
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(crate::message!("merge mask"));
+            canvas.apply_mask(layer, mask, before);
+        }
+        st.doc.delete_layer(mask);
+        st.doc.set_current(layer);
+        st.doc.rasterize(layer);
+        st.doc.set_private(layer, private);
+        st.finish_oil_layer_structure(&[layer], prior_current);
+        st.revision += 1;
+        self.shared.frame(st);
+        true
+    }
+
     /// Merges what is chosen, or the layers between `between` (chosen first).
     fn merge_chosen(&self, between: Option<(LayerId, LayerId)>) -> bool {
         let mut guard = self.shared.lock();
@@ -1864,14 +1900,15 @@ impl CanvasSession {
         };
         // Reject mixed rasters before settling unrelated provisional work or replacing the
         // user's current/picked rows with a pinch's selection. Recheck after settling below.
+        if let Some((a, b)) = between
+            && let Some((mask, layer)) = mask_pair(&st.doc, a, b)
+        {
+            return self.merge_mask_held(st, layer, mask);
+        }
         let admitted = match between {
             Some((a, b)) => {
-                if let Some((_, layer)) = mask_pair(&st.doc, a, b) {
-                    st.doc.raster_merge_privacy([layer]).is_some()
-                } else {
-                    let mut trial = st.doc.clone();
-                    trial.choose_between(a, b) && trial.merge_chosen_plan().is_some()
-                }
+                let mut trial = st.doc.clone();
+                trial.choose_between(a, b) && trial.merge_chosen_plan().is_some()
             }
             None => st.doc.merge_chosen_plan().is_some(),
         };
@@ -1886,28 +1923,10 @@ impl CanvasSession {
         // Render already queued document transitions (undo/redo) before rechecking the
         // chosen operation. Only this merge's own possible flatten is queued afterwards.
         st.flush();
-        // a mask pinched into its own layer is merged into it
-        if let Some((a, b)) = between {
-            if let Some((mask, layer)) = mask_pair(&st.doc, a, b) {
-                if [mask, layer].iter().any(|l| st.doc.layer(*l).is_none() || st.doc.is_locked(*l)) {
-                    return false;
-                }
-                let Some(private) = st.doc.raster_merge_privacy([layer]) else { return false };
-                let before = st.doc.clone();
-                let prior_current = before.current();
-                if let Some(canvas) = st.canvas.as_mut() {
-                    canvas.name_next_step(crate::message!("merge mask"));
-                    canvas.apply_mask(layer, mask, before);
-                }
-                st.doc.delete_layer(mask);
-                st.doc.set_current(layer);
-                st.doc.rasterize(layer);
-                st.doc.set_private(layer, private);
-                st.finish_oil_layer_structure(&[layer], prior_current);
-                st.revision += 1;
-                self.shared.frame(st);
-                return true;
-            }
+        // A request admitted as a range merge cannot be reinterpreted
+        // as a mask merge after settling earlier document transitions.
+        if between.is_some_and(|(a, b)| mask_pair(&st.doc, a, b).is_some()) {
+            return false;
         }
         let chosen_before = st.doc.clone();
         if let Some((a, b)) = between

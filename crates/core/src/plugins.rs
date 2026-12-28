@@ -5345,6 +5345,190 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Actual black-left/white-right native mask, not inferred coverage
+    // or a substitute display. Both interior pixels are exact controls.
+    fn half_black_mask(
+        s: &crate::CanvasSession,
+        layer: menrva_engine::document::LayerId,
+    ) -> menrva_engine::document::LayerId {
+        use crate::selection::SelectionJoin;
+        use menrva_engine::document::LayerId;
+        let mask = LayerId(s.add_mask(layer.0).unwrap());
+        s.select_shape(false, 0., 0., 16., 32., SelectionJoin::Add);
+        s.set_color(0., 0., 0.);
+        assert!(s.fill_layer(mask.0));
+        s.select_none();
+        assert!(!s.has_selection());
+        mask
+    }
+
+    #[test]
+    fn actual_filter_mask_merge_refused_preserving_mask_backdrop_and_pending_pen() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use crate::layers::LayerOption;
+        use crate::{PenSample, PointerKind};
+        use menrva_engine::document::LayerId;
+
+        const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
+        let dir = store("filter-mask-merge-refusal");
+        let plugins = app_at(&dir);
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        let gpu = gpu().expect("native filter mask merge requires GPU"); // i18n: literal
+        let s = new_canvas(&gpu, 32, 32);
+        s.use_plugins(Arc::clone(&plugins));
+        crate::tests::no_streamline(&s);
+        let base = s.shared.lock().doc.current();
+        s.set_color(1., 0., 0.);
+        assert!(s.fill_layer(base.0));
+        let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+        assert_ne!(filter.0, 0);
+        let mask = half_black_mask(&s, filter);
+        let pair = || (crate::tests::pixel(&s, 8, 16), crate::tests::pixel(&s, 24, 16));
+        assert_eq!(pair(), ([255, 0, 0, 255], [0, 255, 255, 255]));
+        assert!(!s.layer_options(filter.0).iter().any(|r| r.option == LayerOption::MergeMask));
+        let snap = || {
+            let mut st = s.shared.lock();
+            st.flush();
+            let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            (
+                st.doc.clone(),
+                c.history_at(),
+                st.revision,
+                c.read_layer(g, base).unwrap(),
+                c.read_layer(g, mask).unwrap(),
+                c.read_composite(g).unwrap(),
+            )
+        };
+        let reject = || {
+            assert!(!s.merge_mask(filter.0));
+            assert!(!s.merge_between(filter.0, mask.0));
+            assert!(!s.merge_between(mask.0, filter.0));
+        };
+        // A real subsequent mask edit then Undo leaves an outstanding redo
+        // and the exact two-colour backdrop for every refused route.
+        s.set_color(0.5, 0.5, 0.5);
+        assert!(s.fill_layer(mask.0));
+        assert!(s.undo().is_some());
+        let before = snap();
+        assert_eq!(before.1.1, 1);
+        let px = |x: usize| 4 * (16 * 32 + x);
+        assert_eq!(&before.4[px(8)..px(8) + 4], [0, 0, 0, 255]);
+        assert_eq!(&before.4[px(24)..px(24) + 4], [255, 255, 255, 255]);
+        reject();
+        assert_eq!(snap(), before);
+        assert_eq!(pair(), ([255, 0, 0, 255], [0, 255, 255, 255]));
+        assert_eq!(s.shared.lock().doc.mask_of(filter), Some(mask));
+
+        // Even the mask's own actual open edit must not be settled by
+        // asking to bake what is still a live, editable filter input.
+        let pen =
+            |x, time| PenSample { x, y: 16., pressure: 0.8, tilt: 0.3, orientation: 0.1, roll: 0., time_ms: time };
+        s.set_brush_size(0.24);
+        s.set_color(1., 1., 1.);
+        s.stroke_begin(PointerKind::Stylus, vec![pen(6., 500.)]);
+        s.stroke_add(vec![pen(9., 510.)]);
+        let (history, revision) = {
+            let st = s.shared.lock();
+            assert!(st.stroke.is_some());
+            (st.canvas.as_ref().unwrap().history_at(), st.revision)
+        };
+        reject();
+        {
+            let st = s.shared.lock();
+            assert!(st.stroke.is_some());
+            assert_eq!(st.doc, before.0);
+            assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+            assert_eq!(st.revision, revision);
+        }
+        s.stroke_end(vec![pen(12., 520.)]);
+        let after = snap();
+        assert_eq!(after.1.0, before.1.0 + 1);
+        assert_eq!(after.1.1, 0);
+        assert_ne!(after.4, before.4);
+        assert_eq!(after.3, before.3);
+        assert_eq!(after.0.layer(filter).unwrap().filter, before.0.layer(filter).unwrap().filter);
+        assert_eq!(after.0.mask_of(filter), Some(mask));
+        assert!(s.undo().is_some());
+        let restored = snap();
+        assert_eq!(restored.0, before.0);
+        assert_eq!((&restored.3, &restored.4, &restored.5), (&before.3, &before.4, &before.5));
+        assert_eq!(pair(), ([255, 0, 0, 255], [0, 255, 255, 255]));
+
+        // The filter remains genuinely editable, not an ordinary image.
+        assert!(s.select_layer(filter.0));
+        assert!(s.filter_layer_settings());
+        assert!(s.adjustment_shown().plugin.is_some());
+        assert!(s.adjustment_end(false));
+        assert_eq!(pair(), ([255, 0, 0, 255], [0, 255, 255, 255]));
+        assert!(s.shared.lock().doc.layer(filter).unwrap().filter.is_some());
+        assert_eq!(gpu.errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn actual_ordinary_mask_merge_and_both_pinch_orders_still_bake_and_undo() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use crate::layers::LayerOption;
+        use menrva_engine::document::LayerId;
+        let gpu = gpu().expect("native ordinary mask merge requires GPU"); // i18n: literal
+        for route in 0..3 {
+            let s = new_canvas(&gpu, 32, 32);
+            let base = s.shared.lock().doc.current();
+            s.set_color(0., 0., 1.);
+            assert!(s.fill_layer(base.0));
+            let red = LayerId(s.add_layer());
+            s.set_color(1., 0., 0.);
+            assert!(s.fill_layer(red.0));
+            let mask = half_black_mask(&s, red);
+            assert!(s.layer_options(red.0).iter().any(|r| r.option == LayerOption::MergeMask && r.enabled));
+            let snap = || {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                let mask_bytes = st.doc.mask_of(red).map(|id| c.read_layer(g, id).unwrap());
+                (
+                    st.doc.clone(),
+                    c.history_at(),
+                    c.read_layer(g, base).unwrap(),
+                    c.read_layer(g, red).unwrap(),
+                    mask_bytes,
+                    c.read_composite(g).unwrap(),
+                )
+            };
+            let before = snap();
+            let px = |x: usize| 4 * (16 * 32 + x);
+            assert_eq!(&before.3[px(8)..px(8) + 4], [255, 0, 0, 255]);
+            assert_eq!(&before.5[px(8)..px(8) + 4], [0, 0, 255, 255]);
+            assert_eq!(&before.5[px(24)..px(24) + 4], [255, 0, 0, 255]);
+            assert!(match route {
+                0 => s.merge_mask(red.0),
+                1 => s.merge_between(red.0, mask.0),
+                _ => s.merge_between(mask.0, red.0),
+            });
+            let merged = snap();
+            assert!(merged.0.layer(mask).is_none() && merged.4.is_none());
+            assert_eq!(merged.0.current(), red);
+            assert_eq!(merged.1.0, before.1.0 + 1);
+            assert_eq!(&merged.3[px(8)..px(8) + 4], [0, 0, 0, 0]);
+            assert_eq!(&merged.3[px(24)..px(24) + 4], [255, 0, 0, 255]);
+            assert_eq!(merged.2, before.2);
+            assert_eq!(merged.5, before.5);
+            assert!(s.undo().is_some());
+            let restored = snap();
+            assert_eq!(restored.0, before.0);
+            assert_eq!(
+                (&restored.2, &restored.3, &restored.4, &restored.5),
+                (&before.2, &before.3, &before.4, &before.5)
+            );
+            assert!(s.redo().is_some());
+            let redone = snap();
+            assert_eq!(redone.0, merged.0);
+            assert_eq!((&redone.2, &redone.3, &redone.4, &redone.5), (&merged.2, &merged.3, &merged.4, &merged.5));
+            assert_eq!(gpu.errors(), 0);
+        }
+    }
+
     #[test]
     fn actual_filter_receiver_refusal_preserves_blue_layer_filter_and_pending_pen() {
         use crate::history_size_tests::{gpu, new_canvas};

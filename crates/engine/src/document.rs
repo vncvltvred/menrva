@@ -2310,6 +2310,17 @@ impl Document {
         true
     }
 
+    /// Apply a mask into its actual raster parent, keeping the resolved
+    /// privacy. An editable filter's mask controls compositing of its live
+    /// backdrop operation and cannot be baked into an ordinary texture.
+    pub fn merge_mask_plan(&self, layer: LayerId) -> Option<(LayerId, bool)> {
+        let mask = self.mask_of(layer)?;
+        if !self.merge_raster_receiver(layer) || self.destructive_unit_locked(layer) {
+            return None;
+        }
+        Some((mask, self.raster_merge_privacy([layer])?))
+    }
+
     /// A filter is evaluated against layers below it, never as the raster
     /// destination of a merge. Text and plugin layers can be rasterized.
     fn merge_raster_receiver(&self, id: LayerId) -> bool {
@@ -3068,6 +3079,29 @@ mod tests {
         assert!(d.finish_merge_down(copy));
         assert!(d.layer(t).unwrap().text.is_none());
         assert!(!d.rasterize(t));
+    }
+
+    #[test]
+    fn editable_filter_mask_cannot_merge_into_it_but_ordinary_mask_can() {
+        let mut doc = Document::new(16, 16);
+        let base = doc.current();
+        let filter =
+            doc.add_filter_layer(LayerFilter::new("org.example.invert", [("value".to_owned(), 0.7)]), "Invert");
+        let filter_mask = doc.add_mask(filter).unwrap();
+        let before = doc.clone();
+        assert_eq!(doc.mask_of(filter), Some(filter_mask));
+        assert_eq!(doc.merge_mask_plan(filter), None);
+        assert_eq!(doc, before);
+        let ordinary = doc.add_mask(base).unwrap();
+        assert_eq!(doc.merge_mask_plan(base), Some((ordinary, false)));
+        assert!(doc.set_locked(ordinary, true));
+        assert_eq!(doc.merge_mask_plan(base), None);
+        assert!(doc.set_locked(ordinary, false));
+        assert_eq!(doc.merge_mask_plan(base), Some((ordinary, false)));
+        // Removing a mask explicitly remains possible; it is not a
+        // purported baked merge into the filter's nonexistent paint.
+        assert!(doc.delete_layer(filter_mask));
+        assert!(doc.layer(filter).unwrap().filter.is_some());
     }
 
     #[test]
