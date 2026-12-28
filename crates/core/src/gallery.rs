@@ -2471,7 +2471,7 @@ fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result
         parent.verify()?;
         let real = fs::symlink_metadata(&dir)?;
         if !real.is_dir() || !same(&real, &child.metadata()?) {
-            return Err(duplicate_error("new Gallery folder changed during reservation"));
+            return Err(duplicate_error("new Gallery folder changed during reservation")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
         }
         parent.verify()
     };
@@ -2490,7 +2490,7 @@ fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result
         verify()?;
         let real = fs::symlink_metadata(&marker_path)?;
         if !real.is_file() || !same(&real, &marker.metadata()?) {
-            return Err(duplicate_error("new Gallery reservation marker changed"));
+            return Err(duplicate_error("new Gallery reservation marker changed")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
         }
         Ok(())
     };
@@ -2546,7 +2546,7 @@ fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result
 
 #[cfg(not(any(unix, windows)))]
 fn reserve_artwork_child(_: &OrderDirectory, _: &str) -> std::io::Result<Option<PathBuf>> {
-    Err(duplicate_error("exclusive Gallery reservation is unavailable"))
+    Err(duplicate_error("exclusive Gallery reservation is unavailable")) // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
 }
 
 /// The exact Gallery container chosen before a mobile operation starts decoding.
@@ -2562,7 +2562,7 @@ impl ArtworkStore {
     fn capture_creation_destination(&self, folder: Option<String>) -> std::io::Result<GalleryCreationDestination> {
         let _keeping = keeping();
         if !self.maintain_lists {
-            return Err(duplicate_error("read-only Gallery cannot reserve artwork"));
+            return Err(duplicate_error("read-only Gallery cannot reserve artwork")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
         }
         let root = DuplicateDir::capture(&self.root)?;
         let stack = match folder {
@@ -2570,7 +2570,7 @@ impl ArtworkStore {
             Some(folder) => {
                 let path = Path::new(&folder);
                 if path == self.root || !self.owns_listing(path) || !listing_stack_named(path) {
-                    return Err(duplicate_error("original Gallery stack is unavailable"));
+                    return Err(duplicate_error("original Gallery stack is unavailable")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
                 }
                 Some(DuplicateDir::capture(path)?)
             }
@@ -2589,11 +2589,11 @@ impl ArtworkStore {
     ) -> std::io::Result<PathBuf> {
         let _keeping = keeping();
         if !self.maintain_lists || destination.root.path != self.root {
-            return Err(duplicate_error("foreign Gallery creation destination"));
+            return Err(duplicate_error("foreign Gallery creation destination")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
         }
         let root = OrderDirectory::capture(&self.root)?;
         if !destination.root.same_owner(&root.pin) {
-            return Err(duplicate_error("original Gallery root changed"));
+            return Err(duplicate_error("original Gallery root changed")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
         }
         let stack = match &destination.stack {
             None => None,
@@ -2603,7 +2603,7 @@ impl ArtworkStore {
                     || !self.owns_listing(&captured.path)
                     || !listing_stack_named(&captured.path)
                 {
-                    return Err(duplicate_error("original Gallery stack changed"));
+                    return Err(duplicate_error("original Gallery stack changed")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
                 }
                 Some(stack)
             }
@@ -2612,12 +2612,12 @@ impl ArtworkStore {
         for _ in 0..32 {
             let name = next_name();
             if !is_fresh_name(&name) {
-                return Err(duplicate_error("invalid fresh Gallery name"));
+                return Err(duplicate_error("invalid fresh Gallery name")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
             }
             root.verify()?;
             parent.verify()?;
             if stack.is_some() && (!self.owns_listing(&parent.pin.path) || !listing_stack_named(&parent.pin.path)) {
-                return Err(duplicate_error("original Gallery stack changed"));
+                return Err(duplicate_error("original Gallery stack changed")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
             }
             if let Some(dir) = reserve_artwork_child(parent, &name)? {
                 root.verify()?;
@@ -2625,7 +2625,7 @@ impl ArtworkStore {
                 return Ok(dir);
             }
         }
-        Err(duplicate_error("too many occupied Gallery reservation names"))
+        Err(duplicate_error("too many occupied Gallery reservation names")) // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
     }
 }
 
