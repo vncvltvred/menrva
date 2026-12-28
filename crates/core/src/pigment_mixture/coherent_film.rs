@@ -11,6 +11,11 @@ pub const MAX_INCIDENCE: f64 = 80.;
 pub const MIN_COSINE: f64 = 0.05;
 const EPS: f64 = 2e-12;
 
+#[cfg(test)]
+std::thread_local! {
+    static COHERENT_PHASE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Index,
@@ -182,7 +187,35 @@ fn phase_average(front: Interface, back: Interface) -> Result<Power, Error> {
         (1. - m) * (1. + m),
     )
 }
-fn coherent(front: Interface, back: Interface, phase: f64) -> Result<Power, Error> {
+#[derive(Clone, Copy)]
+struct PhaseSquares {
+    sin2: f64,
+    cos2: f64,
+}
+
+/// One angle's exact nondispersive optical phase is shared by s and p.
+/// Keep the cache local to that angle, lazily evaluated only for branches
+/// which actually use coherent interference (not matched/absent layers).
+struct PhaseSamples {
+    phase_nm: f64,
+    squares: [Option<PhaseSquares>; N],
+}
+impl PhaseSamples {
+    fn new(phase_nm: f64) -> Self {
+        Self { phase_nm, squares: [None; N] }
+    }
+    fn at(&mut self, i: usize, wavelength: u16) -> PhaseSquares {
+        let phase_nm = self.phase_nm;
+        *self.squares[i].get_or_insert_with(|| {
+            #[cfg(test)]
+            COHERENT_PHASE_WORK.with(|work| work.set(work.get() + 1));
+            let (sin, cos) = (phase_nm / f64::from(wavelength)).sin_cos();
+            PhaseSquares { sin2: sin.powi(2), cos2: cos.powi(2) }
+        })
+    }
+}
+
+fn coherent(front: Interface, back: Interface, phase: impl FnOnce() -> PhaseSquares) -> Result<Power, Error> {
     if front.amplitude == 0. {
         return Ok(back.direct());
     }
@@ -192,8 +225,7 @@ fn coherent(front: Interface, back: Interface, phase: f64) -> Result<Power, Erro
     // phase is the one-way optical phase. Resolve the coherent
     // amplitude modulus in squared sum/difference form to retain the
     // small residual close to destructive cancellation.
-    let (sin, cos) = phase.sin_cos();
-    let (sin2, cos2) = (sin.powi(2), cos.powi(2));
+    let PhaseSquares { sin2, cos2 } = phase();
     let (a, b) = (front.amplitude, back.amplitude);
     let m = a * b;
     normalized(
@@ -203,7 +235,7 @@ fn coherent(front: Interface, back: Interface, phase: f64) -> Result<Power, Erro
     )
 }
 
-fn spectrum_axis(q: [f64; 3], phase_nm: f64, zero_thickness: bool) -> Result<AxisSpectrum, Error> {
+fn spectrum_axis(q: [f64; 3], zero_thickness: bool, phases: &mut PhaseSamples) -> Result<AxisSpectrum, Error> {
     let [q0, q1, q2] = q;
     let front = Interface::between(q0, q1);
     let back = Interface::between(q1, q2);
@@ -217,7 +249,7 @@ fn spectrum_axis(q: [f64; 3], phase_nm: f64, zero_thickness: bool) -> Result<Axi
             // boundary, not a thickness-independent incoherent film.
             direct
         } else {
-            coherent(front, back, phase_nm / f64::from(wavelength))?
+            coherent(front, back, || phases.at(i, wavelength))?
         };
         reflected[i] = power.reflected;
         transmitted[i] = power.transmitted;
@@ -251,8 +283,9 @@ pub fn spectrum(film: Film, incidence: f64) -> Result<FilmSpectrum, Error> {
     let q_s = std::array::from_fn(|i| film.indices[i] * cos[i]);
     let q_p = std::array::from_fn(|i| film.indices[i] / cos[i]);
     let phase_nm = 2. * std::f64::consts::PI * film.indices[1] * film.thickness_nm * cos[1];
-    let s = spectrum_axis(q_s, phase_nm, film.thickness_nm == 0.)?;
-    let p = spectrum_axis(q_p, phase_nm, film.thickness_nm == 0.)?;
+    let mut phases = PhaseSamples::new(phase_nm);
+    let s = spectrum_axis(q_s, film.thickness_nm == 0., &mut phases)?;
+    let p = spectrum_axis(q_p, film.thickness_nm == 0., &mut phases)?;
     let unpolarized = AxisSpectrum::average(&s, &p);
     Ok(FilmSpectrum {
         axes: [s, p, unpolarized],
@@ -334,6 +367,192 @@ mod tests {
         near(quarter.axis(Axis::P).reflected()[i], 0.);
         near(quarter.axis(Axis::P).transmitted()[i], 1.);
         assert!(quarter.axis(Axis::P).phase_average().reflected > 0.05);
+    }
+
+    #[test]
+    fn native_coherent_film_reuses_exact_angle_local_phase_squares_without_changing_power_or_refusals() {
+        // Literal former coherent phase evaluation; use the exact same
+        // normalized power kernel, but compute each axis's phase anew.
+        fn former_coherent(
+            front: Interface,
+            back: Interface,
+            phase: f64,
+            work: &std::cell::Cell<usize>,
+        ) -> Result<Power, Error> {
+            if front.amplitude == 0. {
+                return Ok(back.direct());
+            }
+            if back.amplitude == 0. {
+                return Ok(front.direct());
+            }
+            work.set(work.get() + 1);
+            let (sin, cos) = phase.sin_cos();
+            let (sin2, cos2) = (sin.powi(2), cos.powi(2));
+            let (a, b) = (front.amplitude, back.amplitude);
+            let m = a * b;
+            normalized(
+                (a + b).powi(2) * cos2 + (a - b).powi(2) * sin2,
+                front.forward_flux * back.forward_flux,
+                (1. + m).powi(2) * cos2 + (1. - m).powi(2) * sin2,
+            )
+        }
+        fn former_axis(
+            q: [f64; 3],
+            phase_nm: f64,
+            zero_thickness: bool,
+            work: &std::cell::Cell<usize>,
+        ) -> Result<AxisSpectrum, Error> {
+            let [q0, q1, q2] = q;
+            let front = Interface::between(q0, q1);
+            let back = Interface::between(q1, q2);
+            let phase_average = phase_average(front, back)?;
+            let mut reflected = [0.; N];
+            let mut transmitted = [0.; N];
+            let direct = Interface::between(q0, q2).direct();
+            for (i, wavelength) in mix::wavelengths().into_iter().enumerate() {
+                let power = if zero_thickness {
+                    direct
+                } else {
+                    former_coherent(front, back, phase_nm / f64::from(wavelength), work)?
+                };
+                reflected[i] = power.reflected;
+                transmitted[i] = power.transmitted;
+            }
+            Ok(AxisSpectrum { reflected, transmitted, phase_average })
+        }
+        // Complete former admission and geometry, including error order
+        // and both separate per-axis calls. No lookup or sampled inference.
+        fn former_spectrum(film: Film, incidence: f64, work: &std::cell::Cell<usize>) -> Result<FilmSpectrum, Error> {
+            if !film.indices.into_iter().all(|v| bounded(v, 1., 4.)) {
+                return Err(Error::Index);
+            }
+            if !bounded(film.thickness_nm, 0., MAX_THICKNESS_NM) {
+                return Err(Error::Thickness);
+            }
+            if !bounded(incidence, 0., MAX_INCIDENCE) {
+                return Err(Error::Incidence);
+            }
+            let [n0, _, _] = film.indices;
+            let tangent = n0 * incidence.to_radians().sin();
+            let sin = film.indices.map(|n| tangent / n);
+            if sin.into_iter().any(|v| !bounded(v, 0., 1.)) {
+                return Err(Error::Propagation);
+            }
+            let cos = sin.map(|v| ((1. - v) * (1. + v)).sqrt());
+            if cos.into_iter().any(|v| v < MIN_COSINE || !v.is_finite()) {
+                return Err(Error::Propagation);
+            }
+            let q_s = std::array::from_fn(|i| film.indices[i] * cos[i]);
+            let q_p = std::array::from_fn(|i| film.indices[i] / cos[i]);
+            let phase_nm = 2. * std::f64::consts::PI * film.indices[1] * film.thickness_nm * cos[1];
+            let s = former_axis(q_s, phase_nm, film.thickness_nm == 0., work)?;
+            let p = former_axis(q_p, phase_nm, film.thickness_nm == 0., work)?;
+            let unpolarized = AxisSpectrum::average(&s, &p);
+            Ok(FilmSpectrum {
+                axes: [s, p, unpolarized],
+                incidence,
+                refraction: [sin[1].asin().to_degrees(), sin[2].asin().to_degrees()],
+            })
+        }
+        fn axis_bits(actual: &AxisSpectrum, expected: &AxisSpectrum) {
+            for (a, b) in actual.reflected().iter().zip(expected.reflected()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in actual.transmitted().iter().zip(expected.transmitted()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            assert_eq!(actual.phase_average().reflected.to_bits(), expected.phase_average().reflected.to_bits());
+            assert_eq!(actual.phase_average().transmitted.to_bits(), expected.phase_average().transmitted.to_bits());
+        }
+        fn spectrum_bits(actual: &FilmSpectrum, expected: &FilmSpectrum) {
+            assert_eq!(actual.incidence.to_bits(), expected.incidence.to_bits());
+            assert_eq!(actual.refraction.map(f64::to_bits), expected.refraction.map(f64::to_bits));
+            for axis in Axis::ALL {
+                axis_bits(actual.axis(axis), expected.axis(axis));
+            }
+        }
+
+        let old_work = std::cell::Cell::new(0);
+        let input = Input::default();
+        let expected_a = former_spectrum(input.film, input.incidence[0], &old_work).unwrap();
+        let expected_b = former_spectrum(input.film, input.incidence[1], &old_work).unwrap();
+        assert_eq!(old_work.get(), 4 * N);
+        COHERENT_PHASE_WORK.with(|work| work.set(0));
+        let actual = compare(input).unwrap();
+        assert_eq!(
+            COHERENT_PHASE_WORK.with(std::cell::Cell::get),
+            2 * N,
+            "two exact angles, one shared phase array per angle"
+        );
+        spectrum_bits(&actual.a, &expected_a);
+        spectrum_bits(&actual.b, &expected_b);
+
+        for indices in [
+            [1., 4., 1.],
+            [1.5, 1., 2.5],
+            [4., 4., 4.],
+            [1., 2.2, 1.5],
+            [1., 1., 1.5],
+            [1., 1.5, 1.5],
+            [1., 2., 1.],
+            [1., 1.5, 2.25],
+        ] {
+            for thickness_nm in [0., 0.01, 73., 125., 500. / 6., 160., 600.] {
+                for incidence in [0., 15., 45., 80.] {
+                    let film = Film { indices, thickness_nm };
+                    old_work.set(0);
+                    let expected = former_spectrum(film, incidence, &old_work);
+                    COHERENT_PHASE_WORK.with(|work| work.set(0));
+                    let actual = spectrum(film, incidence);
+                    let work = COHERENT_PHASE_WORK.with(std::cell::Cell::get);
+                    assert!(work <= old_work.get());
+                    match (actual, expected) {
+                        (Ok(actual), Ok(expected)) => {
+                            spectrum_bits(&actual, &expected);
+                            assert_eq!(work, if old_work.get() == 0 { 0 } else { N });
+                            if thickness_nm == 0. || indices[0] == indices[1] || indices[1] == indices[2] {
+                                assert_eq!(work, 0, "absent or matched interface never evaluates phase");
+                            }
+                        }
+                        (Err(a), Err(b)) => assert_eq!(a, b),
+                        _ => panic!("different native input admission"),
+                    }
+                }
+            }
+        }
+
+        // A matched first axis must not fill the cache eagerly. The
+        // second coherent axis computes exactly its real wavelength
+        // phases, and a different coefficient pair at the same angle
+        // can reuse them without mixing their power numerators.
+        let mut phase = PhaseSamples::new(1234.5);
+        COHERENT_PHASE_WORK.with(|work| work.set(0));
+        for (q, expected_count) in [([1., 1., 1.5], 0), ([1., 2., 1.5], N), ([1.5, 2.2, 1.2], N), ([1., 2., 2.], N)] {
+            let actual = spectrum_axis(q, false, &mut phase).unwrap();
+            let expected = former_axis(q, 1234.5, false, &old_work).unwrap();
+            axis_bits(&actual, &expected);
+            assert_eq!(COHERENT_PHASE_WORK.with(std::cell::Cell::get), expected_count);
+        }
+        let mut absent = PhaseSamples::new(0.);
+        COHERENT_PHASE_WORK.with(|work| work.set(0));
+        axis_bits(
+            &spectrum_axis([1., 2., 1.5], true, &mut absent).unwrap(),
+            &former_axis([1., 2., 1.5], 0., true, &old_work).unwrap(),
+        );
+        assert_eq!(COHERENT_PHASE_WORK.with(std::cell::Cell::get), 0);
+
+        for (film, incidence) in [
+            (Film { indices: [0., 2., 1.], thickness_nm: f64::NAN }, 90.),
+            (Film { thickness_nm: f64::NAN, ..Film::default() }, 90.),
+            (Film::default(), f64::NAN),
+            (Film { indices: [4., 1., 4.], thickness_nm: 10. }, 45.),
+        ] {
+            old_work.set(0);
+            COHERENT_PHASE_WORK.with(|work| work.set(0));
+            assert_eq!(spectrum(film, incidence), former_spectrum(film, incidence, &old_work));
+            assert_eq!(old_work.get(), 0);
+            assert_eq!(COHERENT_PHASE_WORK.with(std::cell::Cell::get), 0);
+        }
     }
 
     #[test]
