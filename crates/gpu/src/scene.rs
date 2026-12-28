@@ -1916,10 +1916,18 @@ impl MeshView {
             Some(shown) => {
                 let format = self.format;
                 let draw = self.selection_draw.get_or_insert_with(|| SelectionDraw::new(gpu, format, samples));
-                let bind = draw.bind(gpu, shown, orbit.view_proj(aspect));
-                Some((&*draw, bind, shown.part))
+                let (pipeline, bind) = draw.bind(gpu, shown, orbit.view_proj(aspect));
+                Some((pipeline, bind, shown.part))
             }
-            None => None,
+            None => {
+                // No overlay this draw. A changed or released selection
+                // must not keep its previous mask alive through our cache,
+                // including when viewing the Studio.
+                if let Some(draw) = self.selection_draw.as_mut() {
+                    draw.keep_only_mask(self.selection.as_ref().map(|s| &s.mask));
+                }
+                None
+            }
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("mesh"),
@@ -1970,10 +1978,10 @@ impl MeshView {
                 pass.draw_indexed(range.clone(), 0, 0..1);
             }
         }
-        if let Some((draw, bind, part)) = &selection_draw {
-            pass.set_pipeline(&draw.pipeline);
+        if let Some((pipeline, bind, part)) = selection_draw {
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind, &[]);
-            for range in part_runs(*part) {
+            for range in part_runs(part) {
                 pass.draw_indexed(range.clone(), 0, 0..1);
             }
         }
@@ -2031,6 +2039,11 @@ struct SelectionDraw {
     buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
     srgb: f32,
+    /// Only the exact currently shown mask view and its immutable bindings.
+    /// The mask's pixels and the uniform buffer may be updated in place.
+    bound_mask: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    #[cfg(test)]
+    bind_creations: usize,
 }
 
 impl SelectionDraw {
@@ -2123,11 +2136,32 @@ impl SelectionDraw {
             cache: None,
         });
         let srgb = if format.is_srgb() { 1.0 } else { 0.0 };
-        SelectionDraw { pipeline, layout, buffer, sampler, srgb }
+        SelectionDraw {
+            pipeline,
+            layout,
+            buffer,
+            sampler,
+            srgb,
+            bound_mask: None,
+            #[cfg(test)]
+            bind_creations: 0,
+        }
+    }
+
+    /// Drop a different mask even when this frame does not draw the overlay.
+    fn keep_only_mask(&mut self, mask: Option<&wgpu::TextureView>) {
+        if self.bound_mask.as_ref().is_some_and(|(old, _)| Some(old) != mask) {
+            self.bound_mask = None;
+        }
     }
 
     /// `shown`'s bindings, seen through `view_proj`.
-    fn bind(&self, gpu: &Gpu, shown: &ShownSelection, view_proj: [[f32; 4]; 4]) -> wgpu::BindGroup {
+    fn bind(
+        &mut self,
+        gpu: &Gpu,
+        shown: &ShownSelection,
+        view_proj: [[f32; 4]; 4],
+    ) -> (&wgpu::RenderPipeline, &wgpu::BindGroup) {
         // a tint can't multiply over the model here: a half cover stands in for it
         let (look, colour) = match shown.look {
             SelectionLook::Stripes(s) => ([s.period, s.drift, s.coverage, 0.0], [0.0; 3]),
@@ -2136,15 +2170,29 @@ impl SelectionDraw {
         };
         let u = SelectionUniform { view_proj, look, colour: [colour[0], colour[1], colour[2], self.srgb] };
         gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&u));
-        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("selection on the model"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shown.mask) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        })
+        self.keep_only_mask(Some(&shown.mask));
+        let layout = &self.layout;
+        let buffer = &self.buffer;
+        let sampler = &self.sampler;
+        #[cfg(test)]
+        let creations = &mut self.bind_creations;
+        let retained = self.bound_mask.get_or_insert_with(|| {
+            let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("selection on the model"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shown.mask) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+                ],
+            });
+            #[cfg(test)]
+            {
+                *creations += 1;
+            }
+            (shown.mask.clone(), bind)
+        });
+        (&self.pipeline, &retained.1)
     }
 }
 
@@ -4701,6 +4749,137 @@ mod tests {
             assert_eq!(draw_studio(&mut view), old);
             assert_eq!(gpu.errors(), 0);
         }
+    }
+
+    #[test]
+    fn actual_model_selection_bindings_follow_exact_mask_view_without_rebinding_each_frame() {
+        use menrva_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MODEL SELECTION BIND GPU");
+        };
+        const SIDE: u32 = 32;
+        let obj = "v -2 -1 0\nv 0 -1 0\nv 0 1 0\nv -2 1 0\nv 2 -1 0\nv 2 1 0\n\
+                   vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl A\nf 1/1 2/2 3/3 4/4\nusemtl B\nf 2/1 5/2 6/3 3/4\n";
+        let mesh = menrva_engine::mesh::read_obj(obj, None).unwrap();
+        assert_eq!(mesh.parts.len(), 2);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, format, 1);
+        view.set_base(&gpu, 0, [0.24, 0.53, 0.8]);
+        view.set_base(&gpu, 1, [0.8, 0.41, 0.21]);
+        view.orbit = view.upright_orbit(0.0, 0.0, 6.0);
+        view.show_environment(&gpu, false);
+        let clear = [0.13, 0.19, 0.27, 0.0];
+        let plain = view.picture(&gpu, 101, 83, clear).unwrap();
+        assert!(plain.chunks_exact(4).any(|p| p[3] == 255));
+
+        let document = Document::new(SIDE, SIDE);
+        let mut canvas = crate::Canvas::new(&gpu, &document).unwrap();
+        let full = vec![255; (SIDE * SIDE) as usize];
+        let partial: Vec<u8> = (0..SIDE * SIDE).map(|i| if i % SIDE < SIDE / 2 { 255 } else { 0 }).collect();
+        canvas.set_selection(&gpu, Some(&full));
+        let first = canvas.selection_view().unwrap().clone();
+        let fill = SelectionLook::Fill([0.95, 0.1, 0.65]);
+        view.selection = Some(ShownSelection { mask: first.clone(), part: 0, look: fill });
+
+        let count = |view: &MeshView| view.selection_draw.as_ref().map_or(0, |d| d.bind_creations);
+        let paired = |view: &mut MeshView, width: u32, height: u32, new_binds: usize| {
+            let before = count(view);
+            let actual = view.picture(&gpu, width, height, clear).unwrap();
+            let after = count(view);
+            assert_eq!(after - before, new_binds, "revised bind creation count");
+            // Take the one real retained binding only for the former eager
+            // comparator. Its ordinary production bind routine must now
+            // recreate the exact same descriptor/resources on this same view.
+            let kept = view.selection_draw.as_mut().unwrap().bound_mask.take();
+            let former = view.picture(&gpu, width, height, clear).unwrap();
+            assert_eq!(count(view) - after, 1, "one actual former binding per selected picture");
+            assert_eq!(actual, former, "full actual RGBA with same mask, look and camera");
+            view.selection_draw.as_mut().unwrap().bound_mask = kept;
+            let shown = view.selection.as_ref().unwrap();
+            let retained = &view.selection_draw.as_ref().unwrap().bound_mask.as_ref().unwrap().0;
+            assert_eq!(retained, &shown.mask);
+            actual
+        };
+        let filled = paired(&mut view, 101, 83, 1);
+        assert_ne!(filled, plain, "actual selected-part overlay is visible");
+        assert_eq!(paired(&mut view, 101, 83, 0), filled);
+
+        // Actual Canvas selection updates coverage texture rows without
+        // replacing its TextureView. Caching a mask's content/hash would
+        // needlessly rebuild; caching a snapshot would render stale data.
+        canvas.set_selection(&gpu, Some(&partial));
+        assert_eq!(canvas.selection_view(), Some(&first));
+        assert_eq!(canvas.selection(), Some(partial.as_slice()));
+        let half = paired(&mut view, 101, 83, 0);
+        assert_ne!(half, filled, "changed live coverage reaches retained binding");
+
+        view.selection.as_mut().unwrap().look =
+            SelectionLook::Stripes(crate::Stripes { period: 12.0, drift: 0.0, coverage: 0.7 });
+        let still = paired(&mut view, 101, 83, 0);
+        for drift in [3.0, 5.5, 8.0] {
+            view.selection.as_mut().unwrap().look =
+                SelectionLook::Stripes(crate::Stripes { period: 12.0, drift, coverage: 0.7 });
+            let moving = paired(&mut view, 101, 83, 0);
+            assert_ne!(moving, still, "the per-frame stripe uniform still advances");
+        }
+        view.orbit = view.upright_orbit(0.22, 0.1, 6.8);
+        view.selection.as_mut().unwrap().look = SelectionLook::Tint([0.1, 0.8, 0.2]);
+        view.selection.as_mut().unwrap().part = 1;
+        paired(&mut view, 113, 79, 0);
+        view.selection.as_mut().unwrap().look = fill;
+        let same_pixels = paired(&mut view, 113, 79, 0);
+
+        // Remove and recreate actual Canvas coverage with identical bytes:
+        // texture content and dimensions are equal, but this is a new view.
+        canvas.set_selection(&gpu, None);
+        canvas.set_selection(&gpu, Some(&partial));
+        let second = canvas.selection_view().unwrap().clone();
+        assert_ne!(second, first);
+        view.selection.as_mut().unwrap().mask = second.clone();
+        assert_eq!(paired(&mut view, 113, 79, 1), same_pixels);
+        assert_eq!(paired(&mut view, 113, 79, 0), same_pixels);
+
+        // If a different mask becomes current during a Studio draw, the old
+        // selection binding is released without making an unused new one.
+        canvas.set_selection(&gpu, None);
+        canvas.set_selection(&gpu, Some(&partial));
+        let third = canvas.selection_view().unwrap().clone();
+        assert_ne!(third, second);
+        view.selection.as_mut().unwrap().mask = third.clone();
+        let studio = view.studio_orbit();
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("selection cache Studio target"),
+            size: wgpu::Extent3d { width: 83, height: 71, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("selection cache Studio") });
+        let before_studio = count(&view);
+        view.render_studio(&gpu, &mut encoder, &target_view, 83, 71, [0.13, 0.19, 0.27, 1.0], studio);
+        gpu.queue.submit([encoder.finish()]);
+        assert_eq!(count(&view), before_studio);
+        assert!(view.selection_draw.as_ref().unwrap().bound_mask.is_none());
+        assert_eq!(paired(&mut view, 113, 79, 1), same_pixels);
+
+        let before_clear = count(&view);
+        view.selection = None;
+        let cleared = view.picture(&gpu, 113, 79, clear).unwrap();
+        assert_ne!(cleared, same_pixels);
+        assert_eq!(count(&view), before_clear);
+        assert!(
+            view.selection_draw.as_ref().unwrap().bound_mask.is_none(),
+            "deselection releases the retained GPU owner"
+        );
+        view.selection = Some(ShownSelection { mask: third, part: 1, look: fill });
+        assert_eq!(paired(&mut view, 113, 79, 1), same_pixels, "same view after deselection binds again");
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
