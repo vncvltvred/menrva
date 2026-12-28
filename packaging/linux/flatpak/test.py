@@ -190,11 +190,28 @@ elif tool == "flatpak":
     elif args[:4] == ["info", "--user", "--arch="+arch, "--show-permissions"]:
         assert args[4:] == [app]
         print("[Context]\\nshared=network;ipc;")
+    elif args == ["list", "--user", "--app", "--columns=ref"]:
+        removed = Path("uninstalled").is_file()
+        phase = "after" if removed else "before"
+        # Other app IDs, branches and architectures are not the selected ref.
+        print("other.app/" + arch + "/master")
+        print(app[len("app/"):].replace("/master", "/other"))
+        print(app[len("app/"):].replace("/" + arch + "/", "/other/"))
+        if Path("bundle-installed").is_file() and fault != "missing-app-before":
+            print(app[len("app/"):])
+            if not removed and fault == "duplicate-app-before":
+                print(app[len("app/"):])
+        if fault == "list-failed-" + phase:
+            raise SystemExit(9)
+        if fault == "list-warning-" + phase:
+            print("deployment could not be inspected", file=sys.stderr)
     elif args[:3] == ["--user", "uninstall", "--noninteractive"]:
         assert args[3:] == [app] and Path("dependency-tested").is_file()
         Path("uninstalled").touch()
         if fault == "uninstall-failed":
             raise SystemExit(9)
+        if fault != "uninstall-noop":
+            Path("bundle-installed").unlink()
     else:
         raise AssertionError(args)
 else:
@@ -226,7 +243,10 @@ def native_attempt(root, arch, fault, wanted):
     artifacts = root / "artifacts"
     if wanted:
         assert (root / "version-tested").is_file() and (root / "dependency-tested").is_file()
-        assert (root / "uninstalled").is_file()
+        assert (root / "uninstalled").is_file() and not (root / "bundle-installed").exists()
+        selected = f"{m.ID}/{arch}/master"
+        assert (artifacts / "apps-before.txt").read_text().splitlines().count(selected) == 1
+        assert selected not in (artifacts / "apps-after.txt").read_text().splitlines()
         assert (artifacts / "qualification.txt").is_file()
         assert (artifacts / "runtime-commit.txt").read_text() == "a"*64 + "\n"
         assert (artifacts / "sdk-commit.txt").read_text() == "b"*64 + "\n"
@@ -240,7 +260,9 @@ def native_attempt(root, arch, fault, wanted):
         assert not (artifacts / "installed-identity.txt").exists(), fault
         assert not (artifacts / "application-commit.txt").exists(), fault
         if fault not in {"version-failed", "dependency-missing", "runtime-drift-after-test",
-                         "app-drift-after-test", "uninstall-failed"}:
+                         "app-drift-after-test", "uninstall-failed", "uninstall-noop", "missing-app-before",
+                         "duplicate-app-before", "list-failed-before", "list-failed-after",
+                         "list-warning-before", "list-warning-after"}:
             assert not (root / "version-tested").exists(), fault
         if fault in {"wrong-runtime-ref", "wrong-runtime-origin", "bad-runtime-commit",
                      "runtime-query-failed", "runtime-query-duplicate", "wrong-host",
@@ -262,7 +284,9 @@ with tempfile.TemporaryDirectory(prefix="menrva-flatpak-deployment-") as td:
                       "failed-export-query", "bundle-build-failed", "bundle-install-failed",
                       "wrong-app-ref", "wrong-app-arch", "wrong-app-commit", "wrong-app-runtime",
                       "wrong-app-sdk", "failed-app-query", "version-failed", "dependency-missing",
-                      "runtime-drift-after-test", "app-drift-after-test", "uninstall-failed"):
+                      "runtime-drift-after-test", "app-drift-after-test", "uninstall-failed",
+                      "uninstall-noop", "missing-app-before", "duplicate-app-before",
+                      "list-failed-before", "list-failed-after", "list-warning-before", "list-warning-after"):
             native_attempt(root / (arch + "-" + fault), arch, fault, False)
             cases += 1
 print(f"Flatpak deployment identity: {cases} actual workflow-block cases, exact refs, commits, "

@@ -121,7 +121,19 @@ jobs:
           if grep -q 'not found' artifacts/linked-dependencies.txt; then exit 1; fi
           require_runtimes
           require_app
+          # Uninstall success alone is not proof that the selected deployment
+          # disappeared. Ref listings must succeed without diagnostic warnings.
+          require_app_count() {
+            local phase="$1" expected="$2" count
+            flatpak list --user --app --columns=ref > "artifacts/apps-$phase.txt" 2> "artifacts/apps-$phase.stderr" ||
+              fail "Could not list installed Flatpak app refs ($phase)"
+            [[ ! -s "artifacts/apps-$phase.stderr" ]] || fail "Flatpak app list reported diagnostics ($phase)"
+            count="$(awk -v ref="${app_ref#app/}" '$0 == ref { n++ } END { print n+0 }' "artifacts/apps-$phase.txt")"
+            [[ "$count" == "$expected" ]] || fail "Unexpected selected Flatpak app ref count ($phase): $count"
+          }
+          require_app_count before 1
           flatpak --user uninstall --noninteractive "$app_ref"
+          require_app_count after 0
           printf '%s\n' "$runtime_commit" > artifacts/runtime-commit.txt
           printf '%s\n' "$sdk_commit" > artifacts/sdk-commit.txt
           printf '%s\n' "$app_commit" > artifacts/application-commit.txt
