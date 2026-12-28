@@ -705,8 +705,9 @@ impl SpectralState {
                     .into_iter()
                     .enumerate()
             {
-                let vals = std::array::from_fn(|i| o.values()[i][j]);
-                plot(ui, rect, &vals, max, c);
+                // Project this channel directly from the admitted observer's
+                // triples; the path owns its points, not a scratch spectrum.
+                plot_values(ui, rect, o.values().iter().map(|row| row[j]), max, c);
             }
         }
     }
@@ -723,13 +724,24 @@ fn plot_rect(ui: &mut Ui) -> Rect {
     r.shrink(5.0)
 }
 fn plot(ui: &mut Ui, r: Rect, values: &[f64; N], max: f64, c: Color32) {
+    plot_values(ui, r, values.iter().copied(), max, c);
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPECTRAL_PLOT_POINTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn plot_values(ui: &mut Ui, r: Rect, values: impl ExactSizeIterator<Item = f64>, max: f64, c: Color32) {
     if !max.is_finite() || max <= 0.0 {
         return;
     }
+    debug_assert_eq!(values.len(), N);
     let points: Vec<Pos2> = values
-        .iter()
         .enumerate()
         .map(|(i, v)| {
+            #[cfg(test)]
+            SPECTRAL_PLOT_POINTS.with(|n| n.set(n.get() + 1));
             pos2(
                 r.left() + r.width() * i as f32 / (N - 1) as f32,
                 r.bottom() - r.height() * (v / max).clamp(0.0, 1.0) as f32,
@@ -764,6 +776,169 @@ mod tests {
         }
         t
     }
+    #[test]
+    fn native_spectral_observer_borrowed_channels_match_former_paths_and_exact_sources() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let scratch = Scratch(std::env::temp_dir().join(format!("menrva-observer-plot-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        // Original synthetic numerical functions, not measured or CIE tables.
+        let a = std::array::from_fn(|i| [i as f64 / 64., (N - 1 - i) as f64 / 32., ((i * 7) % N) as f64 / 128.]);
+        let b = std::array::from_fn(|i| [((i * 11) % N) as f64 / 32., i as f64 / 128., (N - 1 - i) as f64 / 64.]);
+        let a_path = scratch.0.join("reference.csv");
+        let b_path = scratch.0.join("alternate.csv");
+        let bytes_a = csv_obs(a);
+        let bytes_b = csv_obs(b);
+        std::fs::write(&a_path, &bytes_a).unwrap();
+        std::fs::write(&b_path, &bytes_b).unwrap();
+        let mut state = SpectralState::default();
+        for (slot, path) in [(Slot::ReferenceObserver, &a_path), (Slot::AlternateObserver, &b_path)] {
+            state.drafts[slot.index()].path = path.to_string_lossy().into_owned();
+            state.drafts[slot.index()].name = "Same synthetic source name".into();
+            state.import(slot).unwrap();
+        }
+        assert_eq!(state.observers[0].as_ref().unwrap().values(), &a);
+        assert_eq!(state.observers[1].as_ref().unwrap().values(), &b);
+        let held = state.observers.clone();
+        let held_ptr = state.observers[0].as_ref().unwrap().values().as_ptr();
+        fn old_plot(ui: &mut Ui, r: Rect, values: &[f64; N], max: f64, c: Color32) {
+            if !max.is_finite() || max <= 0. {
+                return;
+            }
+            let points: Vec<Pos2> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    pos2(
+                        r.left() + r.width() * i as f32 / (N - 1) as f32,
+                        r.bottom() - r.height() * (v / max).clamp(0., 1.) as f32,
+                    )
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(points, Stroke::new(1.5, c)));
+        }
+        let copied = std::cell::Cell::new(0usize);
+        let old_observers = |s: &SpectralState, ui: &mut Ui| {
+            for (i, o) in s.observers.iter().enumerate() {
+                let Some(o) = o else { continue };
+                ui.label(if i == 0 {
+                    "Reference matching functions: x red, y green, z blue; common display scale."
+                } else {
+                    "Alternate matching functions: x red, y green, z blue; common display scale."
+                });
+                let r = plot_rect(ui);
+                let max = o.values().iter().flatten().copied().fold(0.0_f64, f64::max);
+                for (j, c) in [
+                    Color32::from_rgb(252, 115, 104),
+                    Color32::from_rgb(121, 231, 141),
+                    Color32::from_rgb(116, 161, 255),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    // Literal previous intermediate channel array, count its actual copied values.
+                    let vals = std::array::from_fn(|i| {
+                        copied.set(copied.get() + 1);
+                        o.values()[i][j]
+                    });
+                    old_plot(ui, r, &vals, max, c);
+                }
+            }
+        };
+        let former = Context::default();
+        let current = Context::default();
+        crate::look::install_fonts_now(&former);
+        crate::look::install_fonts_now(&current);
+        let mut time = 0.;
+        fn paths<'a>(shape: &'a egui::Shape, into: &mut Vec<&'a egui::epaint::PathShape>) {
+            match shape {
+                egui::Shape::Path(p) if p.points.len() == N => into.push(p),
+                egui::Shape::Vec(children) => children.iter().for_each(|s| paths(s, into)),
+                _ => {}
+            }
+        }
+        let mut pair = |s: &SpectralState, width: f32| {
+            time += 1. / 60.;
+            copied.set(0);
+            SPECTRAL_PLOT_POINTS.with(|n| n.set(0));
+            let raw = || RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1000.))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let aa = former.clone().run_ui(raw(), |ui| old_observers(s, ui));
+            let bb = current.clone().run_ui(raw(), |ui| s.plots(ui));
+            assert_eq!(aa.shapes, bb.shapes, "native chart backgrounds, labels and path shapes");
+            let mut old_paths = Vec::new();
+            let mut new_paths = Vec::new();
+            for shape in &aa.shapes {
+                paths(&shape.shape, &mut old_paths);
+            }
+            for shape in &bb.shapes {
+                paths(&shape.shape, &mut new_paths);
+            }
+            let expected = s.observers.iter().filter(|o| o.is_some()).count() * 3;
+            assert_eq!(old_paths.len(), expected);
+            assert_eq!(new_paths.len(), expected);
+            assert!(copied.get() >= expected * N);
+            assert_eq!(
+                SPECTRAL_PLOT_POINTS.with(|n| n.get()),
+                copied.get(),
+                "one actual coordinate conversion per borrowed sample, no channel scratch"
+            );
+            for (a, b) in old_paths.iter().zip(new_paths) {
+                assert_eq!(a.stroke, b.stroke);
+                for (a, b) in a.points.iter().zip(&b.points) {
+                    assert_eq!((a.x.to_bits(), a.y.to_bits()), (b.x.to_bits(), b.y.to_bits()));
+                }
+            }
+            let a_jobs = former.tessellate(aa.shapes, aa.pixels_per_point);
+            let b_jobs = current.tessellate(bb.shapes, bb.pixels_per_point);
+            assert!(!a_jobs.is_empty());
+            assert_eq!(a_jobs.len(), b_jobs.len());
+            for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                assert_eq!(a.clip_rect, b.clip_rect);
+                let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) = (&a.primitive, &b.primitive)
+                else {
+                    panic!("actual spectral curve and text meshes");
+                };
+                assert_eq!(a.texture_id, b.texture_id);
+                assert_eq!(a.indices, b.indices);
+                assert_eq!(a.vertices, b.vertices);
+            }
+        };
+        for width in [540., 320.5, 760.] {
+            pair(&state, width);
+            pair(&state, width);
+        }
+        assert_eq!(state.observers, held);
+        assert_eq!(state.observers[0].as_ref().unwrap().values().as_ptr(), held_ptr);
+        assert_eq!(std::fs::read_to_string(&a_path).unwrap(), bytes_a);
+        assert_eq!(std::fs::read_to_string(&b_path).unwrap(), bytes_b);
+        // Exact currently admitted replacement is drawn immediately even with the same name.
+        let replacement = std::array::from_fn(|i| {
+            [1. + (N - 1 - i) as f64 / 64., i as f64 / 32., 0.25 + ((i * 3) % N) as f64 / 128.]
+        });
+        std::fs::write(&b_path, csv_obs(replacement)).unwrap();
+        state.import(Slot::AlternateObserver).unwrap();
+        assert_eq!(state.observers[0], held[0]);
+        assert_eq!(state.observers[1].as_ref().unwrap().values(), &replacement);
+        assert_ne!(
+            state.observers[1].as_ref().unwrap().receipt().sha256(),
+            held[1].as_ref().unwrap().receipt().sha256()
+        );
+        pair(&state, 540.);
+        state.clear(Slot::AlternateObserver);
+        pair(&state, 540.);
+        assert_eq!(state.observers[0], held[0]);
+        assert!(state.observers[1].is_none());
+    }
+
     fn resolution_frame(ctx: &Context, s: &mut SpectralState, events: Vec<Event>) -> Vec<egui::OutputCommand> {
         let mut o = ctx.run_ui(
             RawInput {
