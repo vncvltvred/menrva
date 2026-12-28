@@ -4579,7 +4579,18 @@ pub(crate) mod recovery_read_hook {
 
 struct FirstSavePlan {
     document: PathBuf,
-    files: Vec<(PathBuf, PathBuf)>,
+    files: Vec<FirstSaveMember>,
+}
+
+struct FirstSaveMember {
+    tmp: PathBuf,
+    to: PathBuf,
+    /// If more than one eligible ordinal remains, moving the newest one
+    /// would make an interrupted retry select the older remaining one.
+    keep_evidence: bool,
+    /// Existing exact byte match, checked while the entire plan was
+    /// observational. Keep its receipt rather than rereading large bytes.
+    existing: Option<crate::gallery::RetainedFirstSaveMember>,
 }
 
 /// Read the first-save evidence without renaming anything. A missing layers
@@ -4647,21 +4658,26 @@ fn first_save_plan(dir: &Path) -> std::io::Result<Option<FirstSavePlan>> {
         return Ok(None);
     };
     // the rest of that save (written before its document), the latest for each place
-    let mut rest: Vec<(&PathBuf, &PathBuf, u64)> = Vec::new();
+    let mut rest: Vec<(&PathBuf, &PathBuf, u64, bool)> = Vec::new();
     for (tmp, to, n) in &staged {
         if *to == doc || *n > last {
             continue;
         }
-        match rest.iter_mut().find(|(_, t, _)| *t == to) {
-            Some(kept) if kept.2 < *n => *kept = (tmp, to, *n),
-            Some(_) => {}
-            None => rest.push((tmp, to, *n)),
+        match rest.iter_mut().find(|(_, t, _, _)| *t == to) {
+            Some(kept) if kept.2 < *n => *kept = (tmp, to, *n, true),
+            Some(kept) => kept.3 = true,
+            None => rest.push((tmp, to, *n, false)),
         }
     }
-    Ok(Some(FirstSavePlan {
-        document: doc_tmp,
-        files: rest.into_iter().map(|(tmp, to, _)| (tmp.to_path_buf(), to.to_path_buf())).collect(),
-    }))
+    let mut files = Vec::with_capacity(rest.len());
+    for (tmp, to, _, keep_evidence) in rest {
+        // An existing final file may be a later, previously promoted
+        // member whose ordinal was lost by an earlier interrupted rename.
+        // Refuse ambiguous bytes while the whole listing is observational.
+        let existing = crate::gallery::check_first_save_member(tmp, to)?;
+        files.push(FirstSaveMember { tmp: tmp.to_path_buf(), to: to.to_path_buf(), keep_evidence, existing });
+    }
+    Ok(Some(FirstSavePlan { document: doc_tmp, files }))
 }
 
 /// Preflight Gallery maintenance while it is still entirely observational.
@@ -4675,10 +4691,31 @@ pub(crate) fn first_save_available(dir: &Path) -> std::io::Result<bool> {
 /// False means no eligible save; an I/O refusal means that could not be told or done.
 pub(crate) fn finish_first_save(dir: &Path) -> std::io::Result<bool> {
     let Some(plan) = first_save_plan(dir)? else { return Ok(false) };
-    for (tmp, to) in plan.files {
-        fs::rename(tmp, to)?;
+    let mut retained = Vec::new();
+    for member in plan.files {
+        if let Some(evidence) = member.existing {
+            evidence.verify()?;
+            retained.push(evidence);
+        } else if let Some(evidence) =
+            crate::gallery::publish_first_save_member(&member.tmp, &member.to, member.keep_evidence)?
+        {
+            retained.push(evidence);
+        }
+        cut_short::step();
     }
-    fs::rename(plan.document, dir.join("artwork.json"))?;
+    for evidence in &retained {
+        evidence.verify()?;
+    }
+    if let Some(evidence) = crate::gallery::publish_first_save_member(&plan.document, &dir.join("artwork.json"), false)?
+    {
+        retained.push(evidence);
+    }
+    // A crash here leaves the admitted document and the selected evidence
+    // on distinct inodes. A new process may safely reuse its temp ordinals.
+    cut_short::step();
+    for evidence in retained {
+        evidence.release_after_publication();
+    }
     Ok(true)
 }
 

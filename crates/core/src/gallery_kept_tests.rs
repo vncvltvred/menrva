@@ -160,6 +160,146 @@ fn artworks_made_with_the_app_ended_at_any_step_of_their_first_save_are_all_in_t
     }
 }
 
+#[test]
+fn interrupted_first_save_retry_keeps_newest_ordinal_and_exact_native_layer() {
+    let _serial = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    simulated::fresh();
+    let root = root("first-save-companion-retry");
+    let gallery = root.join("gallery");
+    let app = open(&gallery);
+    let rgba_old = [255, 0, 0, 255].repeat(120);
+    let rgba_new = [0, 0, 255, 255].repeat(120);
+    // Real native saved documents and layer files from two distinct
+    // complete revisions, with the same document geometry and layer ID.
+    let seed = |folder: &str, name: &str, rgba: &[u8]| {
+        let doc = Document::new(12, 10);
+        let id = doc.current();
+        let session = CanvasSession::with_document(doc, name.to_owned(), vec![(id, rgba.to_vec())]);
+        let at = root.join(folder);
+        session.save(at.to_string_lossy().into_owned()).unwrap();
+        (id, fs::read(at.join("artwork.json")).unwrap(), fs::read(at.join(format!("layers/{}.png", id.0))).unwrap())
+    };
+    let (id, old_doc, old_png) = seed("older-source", "Older native revision", &rgba_old); // i18n: literal — native fixture
+    let (new_id, new_doc, new_png) = seed("newer-source", "Newest native revision", &rgba_new); // i18n: literal — native fixture
+    assert_eq!(id, new_id);
+    assert_ne!(old_doc, new_doc);
+    assert_ne!(old_png, new_png);
+    let stage = |cut: &Path| {
+        fs::create_dir_all(cut.join("layers")).unwrap();
+        let old = cut.join(format!("layers/{}.png.2.tmp", id.0));
+        let chosen = cut.join(format!("layers/{}.png.8.tmp", id.0));
+        let final_layer = cut.join(format!("layers/{}.png", id.0));
+        fs::write(&old, &old_png).unwrap();
+        fs::write(cut.join("artwork.json.3.tmp"), &old_doc).unwrap();
+        fs::write(&chosen, &new_png).unwrap();
+        fs::write(cut.join("artwork.json.9.tmp"), &new_doc).unwrap();
+        (old, chosen, final_layer)
+    };
+    let cut = PathBuf::from(app.new_folder(None));
+    let (old, chosen, final_layer) = stage(&cut);
+    let doc = cut.join("artwork.json");
+    let order = gallery.join("order.txt");
+    let original_order = b"unmodified-order\n";
+    fs::write(&order, original_order).unwrap();
+
+    // This is the actual new duplicate-member copy route. A partially
+    // written private copy must not publish or consume either original.
+    let disk = FullDisk::at(&cut, (new_png.len() / 2) as u64);
+    assert!(app.list(None).is_empty());
+    assert!(disk.refused() > 0);
+    assert!(!doc.exists() && !final_layer.exists());
+    assert_eq!(fs::read(&old).unwrap(), old_png);
+    assert_eq!(fs::read(&chosen).unwrap(), new_png);
+    assert_eq!(fs::read(&order).unwrap(), original_order);
+    assert_eq!(fs::read_dir(cut.join("layers")).unwrap().count(), 2);
+    drop(disk);
+    simulated::fresh();
+
+    // End the actual maintaining Gallery call after physical publication
+    // of the newest layer, before its document. The original implementation
+    // loses the chosen numeric filename here and next selects the old one.
+    cut_short::after(Some(0));
+    let ended = catch_unwind(AssertUnwindSafe(|| app.list(None))).is_err();
+    cut_short::after(None);
+    assert!(ended);
+    assert!(!doc.exists() && cut.join(crate::gallery::UNSAVED).is_file());
+    assert_eq!(fs::read(&final_layer).unwrap(), new_png);
+    assert_eq!(fs::read(&chosen).unwrap(), new_png);
+    assert_eq!(fs::read(&old).unwrap(), old_png);
+    assert_eq!(fs::read(&order).unwrap(), original_order);
+    // The recovery evidence is not an alias which a future process's
+    // stage_beside may truncate through an otherwise published file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (a, b) = (fs::metadata(&chosen).unwrap(), fs::metadata(&final_layer).unwrap());
+        assert_ne!((a.dev(), a.ino()), (b.dev(), b.ino()));
+    }
+    #[cfg(windows)]
+    assert!(same_file::Handle::from_path(&chosen).unwrap() != same_file::Handle::from_path(&final_layer).unwrap());
+
+    drop(app);
+    let app = open(&gallery);
+    assert_eq!(all_shown(&app), ["Newest native revision"]);
+    assert_eq!(fs::read(&doc).unwrap(), new_doc);
+    assert_eq!(fs::read(&final_layer).unwrap(), new_png);
+    assert_eq!(fs::read(&old).unwrap(), old_png, "older source evidence is not overwritten");
+    assert!(!chosen.exists(), "only the exact selected source is retired after document publication");
+    assert!(!cut.join(crate::gallery::UNSAVED).exists());
+    let reopened = CanvasSession::open(cut.to_string_lossy().into_owned()).unwrap();
+    assert!(reopened.prepare_offscreen());
+    let pixels = reopened.canvas_thumbnail(12).unwrap();
+    assert_eq!((pixels.width, pixels.height), (12, 10));
+    assert_eq!(pixels.rgba, rgba_new, "actual reopened newer pixels, not the older stage");
+    drop(reopened);
+
+    // A historical interrupted rename may already have lost the newer
+    // numeric name. The remaining older ordinal is no authority to replace
+    // the differently colored final. Recovery must preserve both and
+    // withhold artwork.json and the previous order until evidence is clear.
+    let historical = PathBuf::from(app.new_folder(None));
+    let (old, chosen, final_layer) = stage(&historical);
+    fs::rename(&chosen, &final_layer).unwrap();
+    fs::write(&order, original_order).unwrap();
+    assert_eq!(all_shown(&app), ["Newest native revision"]);
+    assert_eq!(app.recover_lost_artworks(), 0);
+    assert!(!historical.join("artwork.json").exists());
+    assert!(historical.join(crate::gallery::UNSAVED).is_file());
+    assert_eq!(fs::read(&old).unwrap(), old_png);
+    assert_eq!(fs::read(&final_layer).unwrap(), new_png);
+    assert_eq!(fs::read(historical.join("artwork.json.9.tmp")).unwrap(), new_doc);
+    assert_eq!(fs::read(&order).unwrap(), original_order);
+    // A deliberately restored exact newer source receipt permits a fresh
+    // retry, without replacing an already identical final member.
+    fs::write(&chosen, &new_png).unwrap();
+    assert_eq!(all_shown(&app), ["Newest native revision", "Newest native revision"]);
+    assert_eq!(fs::read(historical.join("artwork.json")).unwrap(), new_doc);
+    assert_eq!(fs::read(&final_layer).unwrap(), new_png);
+    assert_eq!(fs::read(&old).unwrap(), old_png);
+    assert!(!historical.join(crate::gallery::UNSAVED).exists());
+
+    // If the process instead ends just after the document is published,
+    // but before selected-evidence cleanup, reusing its old temp name can
+    // never truncate the live saved layer. Exercise the actual storage
+    // writer used by stage_beside on that isolated retained ordinal.
+    let after_document = PathBuf::from(app.new_folder(None));
+    let (old, chosen, final_layer) = stage(&after_document);
+    cut_short::after(Some(1));
+    let ended = catch_unwind(AssertUnwindSafe(|| app.list(None))).is_err();
+    cut_short::after(None);
+    assert!(ended);
+    assert_eq!(fs::read(after_document.join("artwork.json")).unwrap(), new_doc);
+    assert_eq!(fs::read(&chosen).unwrap(), new_png);
+    crate::storage::write(&chosen, b"later staged bytes").unwrap(); // i18n: literal — fixture bytes
+    assert_eq!(fs::read(&final_layer).unwrap(), new_png);
+    assert_eq!(fs::read(&old).unwrap(), old_png);
+    drop(app);
+    let app = open(&gallery);
+    assert_eq!(all_shown(&app), ["Newest native revision"; 3]);
+    assert!(!after_document.join(crate::gallery::UNSAVED).exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A new artwork made into a stack that went meanwhile (its artworks taken out, so it was taken
 /// away, while the app still had it open) goes in the gallery, not into a folder made again
 /// without the stack's name file, out of sight.

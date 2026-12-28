@@ -2768,6 +2768,315 @@ fn exclusive_gallery_rename(
     Err(duplicate_error("exclusive gallery moves are unavailable on this platform"))
 }
 
+/// One saved companion selected by first-save recovery. Existing names are
+/// not authority to overwrite a published prefix left by an earlier run.
+struct FirstSaveMemberFile {
+    parent: OrderDirectory,
+    source: PathBuf,
+    target: PathBuf,
+    input: fs::File,
+    owner: crate::storage::OwnedPath,
+}
+
+fn first_save_leaf(path: &Path) -> std::io::Result<&str> {
+    path.file_name().and_then(|n| n.to_str()).ok_or_else(|| duplicate_error("unnamed first-save member")) // i18n: literal — internal recovery diagnostic
+}
+
+fn first_save_regular(parent: &OrderDirectory, path: &Path) -> std::io::Result<fs::File> {
+    let file = parent.regular(first_save_leaf(path)?)?;
+    if DuplicateStamp::from(file.metadata()?)?.directory {
+        return Err(duplicate_error("first-save member is not a regular file")); // i18n: literal — internal recovery diagnostic
+    }
+    parent.verify()?;
+    Ok(file)
+}
+
+/// A bounded byte comparison, not a time/size heuristic or decoded-pixel
+/// equivalence. A retry may leave the exact selected member at its final name.
+fn same_first_save_bytes(a: &mut fs::File, b: &mut fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek};
+    let mut remaining = a.metadata()?.len();
+    if remaining != b.metadata()?.len() {
+        return Ok(false);
+    }
+    a.rewind()?;
+    b.rewind()?;
+    let window = remaining.min(64 * 1024) as usize;
+    let mut left = vec![0; window];
+    let mut right = vec![0; window];
+    while remaining != 0 {
+        let n = remaining.min(left.len() as u64) as usize;
+        a.read_exact(&mut left[..n])?;
+        b.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok(a.read(&mut [0])? == 0 && b.read(&mut [0])? == 0)
+}
+
+fn same_first_save_file(a: &fs::File, b: &fs::File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (a, b) = (a.metadata()?, b.metadata()?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(windows)]
+    {
+        Ok(same_file::Handle::from_file(a.try_clone()?)? == same_file::Handle::from_file(b.try_clone()?)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(duplicate_error("first-save file identity unavailable")) // i18n: literal — internal recovery diagnostic
+}
+
+/// Return false only for an unavailable supported exclusive-rename
+/// primitive/flag. The file-only fallback uses a separate copied inode and
+/// an exclusive link, never a check followed by ordinary replacing rename.
+fn first_save_rename(parent: &OrderDirectory, from: &str, to: &str) -> std::io::Result<bool> {
+    match exclusive_gallery_rename(parent, std::ffi::OsStr::new(from), parent, std::ffi::OsStr::new(to)) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::Unsupported
+                || (cfg!(any(target_os = "linux", target_os = "android"))
+                    && e.kind() == std::io::ErrorKind::InvalidInput)
+                || (cfg!(windows) && matches!(e.raw_os_error(), Some(50 | 120))) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn reserve_first_save_copy(parent: &OrderDirectory, leaf: &str) -> std::io::Result<crate::storage::File> {
+    parent.verify()?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let opened = fs::File::from(
+            openat(
+                &parent.pin._file,
+                leaf,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(0o666),
+            )
+            .map_err(|e| crate::storage::noted(e.into()))?,
+        );
+        Ok(crate::storage::File::from_exclusive_open(opened, &parent.pin.path.join(leaf)))
+    }
+    #[cfg(windows)]
+    {
+        crate::storage::create_new(&parent.pin.path.join(leaf))
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(duplicate_error("exclusive first-save copy unavailable")) // i18n: literal — internal recovery diagnostic
+}
+
+fn remove_first_save_owned(
+    parent: &OrderDirectory,
+    leaf: &str,
+    file: crate::storage::OwnedPath,
+) -> std::io::Result<()> {
+    parent.verify()?;
+    #[cfg(unix)]
+    let result = file.remove_relative(&parent.pin._file, std::ffi::OsStr::new(leaf));
+    #[cfg(not(unix))]
+    let result = {
+        let _ = leaf;
+        file.remove()
+    };
+    result
+}
+
+impl FirstSaveMemberFile {
+    fn open(source: &Path, target: &Path) -> std::io::Result<Self> {
+        let at = source.parent().ok_or_else(|| duplicate_error("first-save member has no directory"))?; // i18n: literal — internal recovery diagnostic
+        if target.parent() != Some(at) || source == target {
+            return Err(duplicate_error("first-save member destination changed")); // i18n: literal — internal recovery diagnostic
+        }
+        let parent = OrderDirectory::capture(at)?;
+        let input = first_save_regular(&parent, source)?;
+        let owner = crate::storage::OwnedPath::from_open_file(source, &input)?;
+        owner.verify()?;
+        Ok(Self { parent, source: source.to_owned(), target: target.to_owned(), input, owner })
+    }
+
+    fn existing(&mut self) -> std::io::Result<Option<crate::storage::OwnedPath>> {
+        match fs::symlink_metadata(&self.target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(duplicate_error("first-save destination is not a regular file")); // i18n: literal — internal recovery diagnostic
+            }
+            Ok(_) => (),
+        }
+        let mut actual = first_save_regular(&self.parent, &self.target)?;
+        let owner = crate::storage::OwnedPath::from_open_file(&self.target, &actual)?;
+        self.owner.verify()?;
+        owner.verify()?;
+        if same_first_save_file(&self.input, &actual)? {
+            // Never authorize a live staged/final alias that a future
+            // process's reused temp ordinal could truncate.
+            return Err(duplicate_error("first-save destination aliases its staged member")); // i18n: literal — internal recovery diagnostic
+        }
+        if !same_first_save_bytes(&mut self.input, &mut actual)? {
+            return Err(duplicate_error("first-save destination differs from its staged member")); // i18n: literal — internal recovery diagnostic
+        }
+        self.owner.verify()?;
+        owner.verify()?;
+        self.parent.verify()?;
+        Ok(Some(owner))
+    }
+
+    fn unused_copy(&self, tmp: &Path, leaf: &str, writer: &crate::storage::File) {
+        if matches!(fs::symlink_metadata(tmp), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return;
+        }
+        if let Err(e) = writer.owned_path(tmp).and_then(|owner| remove_first_save_owned(&self.parent, leaf, owner)) {
+            log::warn!("leaving unverified first-save copy alone: {e}");
+        }
+    }
+
+    /// Retain the original ordinal evidence by publishing an independent
+    /// strictly flushed copy. Only competing candidates (or unavailable
+    /// direct native rename) require this additional bounded stream.
+    fn copy_new(&mut self) -> std::io::Result<crate::storage::OwnedPath> {
+        use std::io::Seek;
+        for _ in 0..128 {
+            // Not a .tmp: a crash left during this independently reserved
+            // copy must never become staged_for's evidence or collide with
+            // stage_beside's process-local ordinal.
+            let leaf = format!(".menrva-first-save-{}.part", fresh_name());
+            let tmp = self.parent.pin.path.join(&leaf);
+            let mut writer = match reserve_first_save_copy(&self.parent, &leaf) {
+                Ok(writer) => writer,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let copied = (|| -> std::io::Result<crate::storage::OwnedPath> {
+                self.owner.verify()?;
+                self.input.rewind()?;
+                let expected = self.input.metadata()?.len();
+                if std::io::copy(&mut self.input, &mut writer)? != expected {
+                    return Err(duplicate_error("first-save copy length changed")); // i18n: literal — internal recovery diagnostic
+                }
+                writer.sync_new(&tmp)?;
+                self.owner.verify()?;
+                let owned = writer.owned_path(&tmp)?;
+                owned.verify()?;
+                let mut actual = first_save_regular(&self.parent, &tmp)?;
+                if !same_first_save_bytes(&mut self.input, &mut actual)? {
+                    return Err(duplicate_error("first-save copied bytes differ")); // i18n: literal — internal recovery diagnostic
+                }
+                drop(actual);
+                self.owner.verify()?;
+                owned.verify()?;
+                let renamed = first_save_rename(&self.parent, &leaf, first_save_leaf(&self.target)?)?;
+                if !renamed {
+                    // The unique copy, never the original selected ordinal,
+                    // may be linked to a final absent name.
+                    #[cfg(unix)]
+                    rustix::fs::linkat(
+                        &self.parent.pin._file,
+                        leaf.as_str(),
+                        &self.parent.pin._file,
+                        first_save_leaf(&self.target)?,
+                        rustix::fs::AtFlags::empty(),
+                    )?;
+                    #[cfg(windows)]
+                    fs::hard_link(&tmp, &self.target)?;
+                    #[cfg(not(any(unix, windows)))]
+                    return Err(duplicate_error("exclusive first-save publication unavailable")); // i18n: literal — internal recovery diagnostic
+                    writer.owned_path(&self.target)?.verify()?;
+                    self.unused_copy(&tmp, &leaf, &writer);
+                }
+                self.parent.verify()?;
+                let placed = writer.owned_path(&self.target)?;
+                placed.verify()?;
+                self.owner.verify()?;
+                Ok(placed)
+            })();
+            if copied.is_err() {
+                self.unused_copy(&tmp, &leaf, &writer);
+            }
+            return copied;
+        }
+        Err(std::io::ErrorKind::AlreadyExists.into())
+    }
+
+    fn retained(self, target: crate::storage::OwnedPath) -> RetainedFirstSaveMember {
+        RetainedFirstSaveMember { parent: self.parent, source_path: self.source, source: self.owner, target }
+    }
+}
+
+/// Keep the original numeric member until the owning artwork.json commits.
+/// Only remove that exact original if the independent final is still exact.
+pub(crate) struct RetainedFirstSaveMember {
+    parent: OrderDirectory,
+    source_path: PathBuf,
+    source: crate::storage::OwnedPath,
+    target: crate::storage::OwnedPath,
+}
+
+impl RetainedFirstSaveMember {
+    pub(crate) fn verify(&self) -> std::io::Result<()> {
+        self.parent.verify()?;
+        self.source.verify()?;
+        self.target.verify()?;
+        self.parent.verify()
+    }
+
+    pub(crate) fn release_after_publication(self) {
+        let result = (|| -> std::io::Result<()> {
+            self.verify()?;
+            remove_first_save_owned(&self.parent, first_save_leaf(&self.source_path)?, self.source)
+        })();
+        if let Err(e) = result {
+            log::warn!("leaving retained first-save evidence alone: {e}");
+        }
+    }
+}
+
+/// A known conflicting existing final name refuses in the observational
+/// Gallery preflight, before unrelated repair or order maintenance starts.
+/// Absent names don't need their payload opened or reread here.
+pub(crate) fn check_first_save_member(
+    source: &Path,
+    target: &Path,
+) -> std::io::Result<Option<RetainedFirstSaveMember>> {
+    match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+        Ok(_) => {
+            let mut member = FirstSaveMemberFile::open(source, target)?;
+            Ok(member.existing()?.map(|placed| member.retained(placed)))
+        }
+    }
+}
+
+/// Publish a selected saved companion without replacing an existing final.
+/// Unique ordinary members still use the fast native rename; duplicates
+/// preserve the selected ordinal until the document is safely in place.
+pub(crate) fn publish_first_save_member(
+    source: &Path,
+    target: &Path,
+    keep_evidence: bool,
+) -> std::io::Result<Option<RetainedFirstSaveMember>> {
+    let mut member = FirstSaveMemberFile::open(source, target)?;
+    if let Some(placed) = member.existing()? {
+        return Ok(Some(member.retained(placed)));
+    }
+    member.owner.verify()?;
+    if !keep_evidence && first_save_rename(&member.parent, first_save_leaf(source)?, first_save_leaf(target)?)? {
+        member.parent.verify()?;
+        crate::storage::OwnedPath::from_open_file(target, &member.input)?.verify()?;
+        return Ok(None);
+    }
+    let placed = member.copy_new()?;
+    Ok(Some(member.retained(placed)))
+}
+
 // Exact member names, with cheap stable Unix device/inode evidence and conservative Windows
 // creation/attribute evidence; the publication directory itself is retained by actual handle.
 #[derive(PartialEq, Eq)]
