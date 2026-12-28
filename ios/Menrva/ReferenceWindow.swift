@@ -104,7 +104,7 @@ final class ReferenceTool {
     /// Another window opened besides those open, a little down and right of `from`, showing the
     /// canvas.
     func add(from: ReferencePane) {
-        guard canAdd else { return }
+        guard owns(from), !model.canvasInfoLeaving, canAdd else { return }
         var state = from.state()
         state.shown = true
         state.shows = .canvas
@@ -125,7 +125,7 @@ final class ReferenceTool {
     /// `window` closed: the artwork's own hides; one opened besides it goes, with its picture, and
     /// those after it take the place before theirs (as the core numbers them).
     func close(_ window: ReferencePane) {
-        guard owns(window) else { return }
+        guard owns(window), !model.canvasInfoLeaving else { return }
         guard window.index > 0 else {
             window.setOn(false)
             return
@@ -243,8 +243,15 @@ final class ReferencePane: Identifiable {
         )
     }
 
+    /// A removed pane can still receive gesture callbacks while its view fades out. Its old
+    /// index may already name another pane; only the retained owner may write that index.
+    private var acceptsInteraction: Bool {
+        model.reference.owns(self) && !model.canvasInfoLeaving
+    }
+
     /// The window as it now is, kept with the artwork.
     private func keep() {
+        guard acceptsInteraction else { return }
         model.session.setReferenceWindowAt(index: index, state: state())
     }
 
@@ -296,6 +303,7 @@ final class ReferencePane: Identifiable {
 
     /// Shown, it fades in where it is; hidden, it fades out.
     func setOn(_ on: Bool) {
+        guard acceptsInteraction else { return }
         if !on { cancelPictureImport() }
         withAnimation(on ? Motion.referenceFadeIn : Motion.referenceFadeOut) { self.on = on }
         keep()
@@ -305,6 +313,7 @@ final class ReferencePane: Identifiable {
     }
 
     func setMode(_ next: ReferenceMode) {
+        guard acceptsInteraction else { return }
         mode = next
         keep()
         refresh()
@@ -314,6 +323,7 @@ final class ReferencePane: Identifiable {
     /// it was put, all of it on the screen (an artwork may have left it on a screen of another shape,
     /// or the screen turned or split). What the artwork keeps changes only as it is moved or sized.
     func place(on screen: CGSize) {
+        guard model.reference.owns(self) else { return }
         if room != screen {
             room = screen
         }
@@ -330,7 +340,7 @@ final class ReferencePane: Identifiable {
     }
 
     func move(by delta: CGSize) {
-        guard let at = offset else { return }
+        guard acceptsInteraction, let at = offset else { return }
         offset = onScreen(CGPoint(x: at.x + delta.width, y: at.y + delta.height))
         keep()
     }
@@ -338,6 +348,7 @@ final class ReferencePane: Identifiable {
     /// A drag on a size handle, from the size the window shows at; from the left one the window's
     /// left edge moves.
     func resize(by delta: CGSize, fromLeft: Bool) {
+        guard acceptsInteraction else { return }
         let old = shownSize
         let next = fitted(CGSize(width: old.width + (fromLeft ? -delta.width : delta.width), height: old.height + delta.height))
         if fromLeft, let at = offset {
@@ -435,11 +446,13 @@ final class ReferencePane: Identifiable {
 
     /// A tap on the window's picture: its bars slide away, or back.
     func toggleBars() {
+        guard model.reference.owns(self) else { return }
         withAnimation(Motion.bars) { barsHidden.toggle() }
     }
 
     /// Two taps on the window's picture: it fits the window again, the bars out of the way.
     func fit() {
+        guard acceptsInteraction else { return }
         set(ReferenceView(zoom: 1, x: 0, y: 0))
         withAnimation(Motion.bars) { barsHidden = true }
         keep()
@@ -448,6 +461,7 @@ final class ReferencePane: Identifiable {
     /// Fingers on the window's picture moved from `from` to `to` (their middle), `spread` times as
     /// far apart: the picture zooms and moves with them.
     func pinch(_ sizes: ReferenceSizes, from: CGPoint, to: CGPoint, spread: CGFloat) {
+        guard acceptsInteraction else { return }
         // the model turns under the finger, and doesn't move in the window
         if mode == .model {
             model.session.referenceModelTurn(dx: Float(to.x - from.x), dy: Float(to.y - from.y), side: sizes.windowWidth)
