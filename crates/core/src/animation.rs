@@ -69,6 +69,8 @@ fn held(doc: &Document, units: Vec<LayerId>) -> Vec<LayerId> {
 std::thread_local! {
     // Actual enumeration, index-resolution and membership work, respectively.
     static SEQUENCE_WORK: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    // Actual slot-run seeks, partition predicates and sequential advances.
+    static SLOT_RANGE_WORK: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// Map each original unit to its first matching index BEFORE expanding
@@ -178,9 +180,54 @@ impl DesktopAnimationSlots {
         self.runs.is_empty()
     }
 
+    fn run_at(&self, slot: u64) -> usize {
+        #[cfg(test)]
+        SLOT_RANGE_WORK.with(|work| {
+            let (seeks, probes, advances) = work.get();
+            work.set((seeks + 1, probes, advances));
+        });
+        self.runs.partition_point(|r| {
+            #[cfg(test)]
+            SLOT_RANGE_WORK.with(|work| {
+                let (seeks, probes, advances) = work.get();
+                work.set((seeks, probes + 1, advances));
+            });
+            r.end <= slot
+        })
+    }
+
     pub fn get(&self, slot: u64) -> Option<usize> {
-        let at = self.runs.partition_point(|r| r.end <= slot);
-        self.runs.get(at).map(|r| r.frame as usize)
+        self.runs.get(self.run_at(slot)).map(|r| r.frame as usize)
+    }
+
+    /// Adjacent visible cards, with the exact original frame index and
+    /// whether that index also occupies the preceding timeline place.
+    /// Seek once at the predecessor (if any), then advance monotonically
+    /// through the immutable, nonempty runs. No retained cursor, expanded
+    /// slots or extra allocations; clipping still belongs to the caller.
+    pub fn cards_in(&self, range: std::ops::Range<u64>) -> impl Iterator<Item = (u64, usize, bool)> + '_ {
+        let end = range.end.min(self.len());
+        let start = range.start.min(end);
+        let mut run = if start < end { self.run_at(start.saturating_sub(1)) } else { self.runs.len() };
+        let mut previous = if start > 0 { self.runs.get(run).map(|r| r.frame as usize) } else { None };
+        (start..end).map_while(move |slot| {
+            let mut current = self.runs.get(run)?;
+            // Each real run has at least one slot, and each yielded slot
+            // follows its predecessor by exactly one. One advance suffices.
+            if current.end <= slot {
+                run += 1;
+                #[cfg(test)]
+                SLOT_RANGE_WORK.with(|work| {
+                    let (seeks, probes, advances) = work.get();
+                    work.set((seeks, probes, advances + 1));
+                });
+                current = self.runs.get(run)?;
+            }
+            let frame = current.frame as usize;
+            let held = previous == Some(frame);
+            previous = Some(frame);
+            Some((slot, frame, held))
+        })
     }
 
     /// The old numerical selection contract: first actual identity match
@@ -1238,6 +1285,88 @@ mod tests {
         assert_eq!(played.get(played.len() - 1), Some((fourth_start, 3)));
         assert_eq!(played.get(played.len()), None);
         assert_eq!(session.shared.lock().doc, doc);
+    }
+
+    #[test]
+    fn native_desktop_compact_card_range_seeks_once_and_preserves_actual_predecessors() {
+        use std::ops::Range;
+        let former = |slots: &DesktopAnimationSlots, range: Range<u64>| {
+            let end = range.end.min(slots.len());
+            let start = range.start.min(end);
+            let mut previous = if start < end { start.checked_sub(1).and_then(|i| slots.get(i)) } else { None };
+            (start..end)
+                .map(|i| {
+                    let frame = slots.get(i).unwrap();
+                    let held = previous == Some(frame);
+                    previous = Some(frame);
+                    (i, frame, held)
+                })
+                .collect::<Vec<_>>()
+        };
+        let make = |slots: &DesktopAnimationSlots, range: Range<u64>| {
+            SLOT_RANGE_WORK.with(|w| w.set((0, 0, 0)));
+            let old = former(slots, range.clone());
+            let (old_seeks, old_probes, old_advances) = SLOT_RANGE_WORK.with(std::cell::Cell::get);
+            SLOT_RANGE_WORK.with(|w| w.set((0, 0, 0)));
+            let new = slots.cards_in(range.clone()).collect::<Vec<_>>();
+            let (new_seeks, new_probes, new_advances) = SLOT_RANGE_WORK.with(std::cell::Cell::get);
+            assert_eq!(new, old, "{range:?}");
+            assert_eq!(old_advances, 0);
+            if old.is_empty() {
+                assert_eq!((old_seeks, old_probes, new_seeks, new_probes, new_advances), (0, 0, 0, 0, 0));
+            } else {
+                assert_eq!(old_seeks, old.len() + usize::from(range.start > 0));
+                assert_eq!(new_seeks, 1);
+                assert!(new_advances <= old.len());
+                if old_seeks > 1 {
+                    assert!(old_probes > new_probes, "{range:?}: {old_probes} vs {new_probes}");
+                } else {
+                    assert_eq!(old_probes, new_probes);
+                }
+            }
+            (new, (old_seeks, old_probes), (new_seeks, new_probes, new_advances))
+        };
+        // 256 actual runs, 60 extra places each except one imported hold
+        // beyond u32 total places. No expanded sequence is made here.
+        let frames: Vec<u64> = (1..=256).collect();
+        let mut holds = vec![60; frames.len()];
+        holds[127] = u32::MAX;
+        let slots = DesktopAnimationSlots::new(&frames, &holds).unwrap();
+        let big = slots.first_and_count(127).unwrap().0;
+        let after = big + 1 + u64::from(u32::MAX);
+        assert!(after > u64::from(u32::MAX));
+        let (cards, former, cursor) = make(&slots, big + (1_u64 << 24)..big + (1_u64 << 24) + 37);
+        assert!(cards.iter().all(|&(_, frame, held)| frame == 127 && held));
+        assert_eq!((former.0, cursor.0, cursor.2), (38, 1, 0));
+        let (cards, _, cursor) = make(&slots, after - 3..after + 65);
+        assert_eq!(cards[0], (after - 3, 127, true));
+        assert_eq!(cards[3], (after, 128, false));
+        assert_eq!(cards[4], (after + 1, 128, true));
+        assert_eq!(cards[64], (after + 61, 129, false));
+        assert_eq!(cursor.2, 2);
+        for range in [
+            0..0,
+            0..1,
+            0..64,
+            60..64,
+            big - 3..big + 4,
+            after - 1..after,
+            after..after + 1,
+            after..after + 150,
+            slots.len() - 4..slots.len() + 10,
+            slots.len()..u64::MAX,
+            Range { start: 7, end: 3 },
+        ] {
+            let _ = make(&slots, range);
+        }
+
+        // Duplicate IDs retain first-match identity even in separate runs;
+        // adjacent runs of that same identity are still held as before.
+        let duplicate = DesktopAnimationSlots::new(&[7, 9, 9, 5, 7], &[1, 0, 2, 0, 1]).unwrap();
+        let (cards, _, _) = make(&duplicate, 3..9);
+        assert_eq!(cards, [(3, 1, true), (4, 1, true), (5, 1, true), (6, 3, false), (7, 0, false), (8, 0, true)]);
+        let empty = DesktopAnimationSlots::new(&[], &[]).unwrap();
+        let _ = make(&empty, 0..u64::MAX);
     }
 
     #[test]

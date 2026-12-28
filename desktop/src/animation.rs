@@ -651,13 +651,10 @@ impl AnimationBar {
         painter.rect_filled(track, 18, argb(TRACK_FILL));
         let mut tapped = None;
         let visible = t.at.visible(slots.len(), frame_width, pitch, track.width());
-        let mut predecessor = visible.start.checked_sub(1).and_then(|i| slots.get(i));
-        for i in visible {
-            let Some(frame) = slots.get(i) else { continue };
-            // The first virtualized card may itself be held: inspect its
-            // actual predecessor outside the visible window.
-            let held = predecessor == Some(frame);
-            predecessor = Some(frame);
+        // The immutable range cursor includes the actual predecessor
+        // outside the window and advances through adjacent visible runs.
+        // Keep the original fractional geometry and clip/hit tests below.
+        for (i, frame, held) in slots.cards_in(visible) {
             let x = track.left() + track.width() / 2.0 - frame_width / 2.0 + pitch * t.at.distance_to(i) as f32;
             if x <= track.left() - frame_width || x >= track.right() {
                 continue;
@@ -1374,6 +1371,189 @@ mod tests {
             bar.playing.as_ref().unwrap().slots.get(snapshot.slots.len() - 1),
             Some((snapshot.slots.len() - 1, 3))
         );
+        assert_eq!(std::fs::read(&manifest).unwrap(), original);
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn native_animation_fractional_visible_run_cursor_keeps_old_card_geometry_and_hit_owner() {
+        let dir = std::env::temp_dir().join(format!("menrva-animation-fractional-cards-{}", std::process::id()));
+        let s = CanvasSession::new(31, 47);
+        assert!(s.set_animation_assist(true));
+        let first = s.animation_frames()[0];
+        let second = s.add_frame();
+        let third = s.add_frame();
+        let fourth = s.add_frame();
+        assert!(second != 0 && third != 0 && fourth != 0);
+        assert!(s.select_layer(second));
+        s.save(dir.to_string_lossy().into_owned()).unwrap();
+        drop(s);
+        let manifest = dir.join("artwork.json");
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let boundary = 1_u64 << 24;
+        raw["document"]["animation"]["holds"] = serde_json::json!([[first, boundary], [second, 2], [fourth, u32::MAX]]);
+        std::fs::write(&manifest, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let original = std::fs::read(&manifest).unwrap();
+        let session = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
+        let snapshot = session.desktop_animation_snapshot().unwrap();
+        assert_eq!(snapshot.current, Some(1));
+        let focus = boundary + 1;
+        let last = snapshot.slots.len() - 1;
+        assert_eq!(snapshot.slots.get(focus), Some(1));
+        assert_eq!(snapshot.slots.get(focus + 3), Some(2));
+        let ctx = egui::Context::default();
+        let mut bar = AnimationBar::default();
+        let track = Rect::from_min_size(pos2(19.375, 41.25), vec2(317.625, 44.0));
+        let frame_width = FRAME_HEIGHT * (31.0_f32 / 47.0).clamp(0.25, 2.0) + 1.0;
+        let pitch = frame_width + 1.0;
+        assert_ne!(pitch, pitch.floor());
+        let base_x = track.left() + track.width() / 2.0 - frame_width / 2.0;
+        let mut time = 0.0;
+        let mut frame = |bar: &mut AnimationBar, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let mut out = ctx.clone().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480.0, 140.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let snapshot = session.desktop_animation_snapshot().unwrap();
+                    bar.timeline(ui, &session, snapshot.topology.frames(), &snapshot.slots, snapshot.current, track);
+                },
+            );
+            let cards = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Rect(shape)
+                        if shape.rect.height() == FRAME_HEIGHT
+                            && shape.stroke.is_empty()
+                            && (shape.fill == argb(HELD_FRAME) || shape.fill == Color32::WHITE) =>
+                    {
+                        Some((shape.rect, shape.fill))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            out.textures_delta.clear();
+            cards
+        };
+        // Literal former lookup/held equality, not the new cursor or its
+        // virtual window. For this actual viewport, +/-32 slots covers
+        // each possible fractional edge with ample margin.
+        let reference = |slots: &DesktopAnimationSlots, at: TrackPosition| {
+            (at.anchor.saturating_sub(32)..(at.anchor + 32).min(slots.len()))
+                .filter_map(|i| {
+                    let frame = slots.get(i)?;
+                    let held = i.checked_sub(1).and_then(|prev| slots.get(prev)) == Some(frame);
+                    let distance = ((i128::from(i) - i128::from(at.anchor)) as f64 - at.fraction) as f32;
+                    let x = base_x + pitch * distance;
+                    if x <= track.left() - frame_width || x >= track.right() {
+                        return None;
+                    }
+                    Some((
+                        i,
+                        Rect::from_min_size(pos2(x, track.top() + 2.0), vec2(frame_width, FRAME_HEIGHT)),
+                        if held { argb(HELD_FRAME) } else { Color32::WHITE },
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let compare = |got: &[(Rect, Color32)], wanted: &[(u64, Rect, Color32)]| {
+            assert_eq!(got, wanted.iter().map(|&(_, rect, fill)| (rect, fill)).collect::<Vec<_>>());
+            assert!(got.windows(2).all(|pair| pair[0].0.right() < pair[1].0.left()));
+        };
+        frame(&mut bar, vec![]);
+        let edits = session.edits();
+        // Positions immediately either side of the left/right clip edges
+        // and ordinary subpixel centers around the huge run boundary.
+        let left = -6.0 - f64::from((track.left() - frame_width - base_x) / pitch);
+        let right = 6.0 - f64::from((track.right() - base_x) / pitch);
+        let mut partial = [false; 2];
+        for shift in [
+            0.0,
+            -0.5,
+            -0.375,
+            -0.0001,
+            0.0001,
+            0.125,
+            0.4999,
+            left - 0.0001,
+            left,
+            left + 0.0001,
+            right - 0.0001,
+            right,
+            right + 0.0001,
+        ] {
+            let at = TrackPosition::local(focus, shift, last);
+            bar.track.at = at;
+            bar.track.focus = Some(focus);
+            let wanted = reference(&snapshot.slots, at);
+            let got = frame(&mut bar, vec![]);
+            compare(&got, &wanted);
+            assert!(got.len() < 20);
+            partial[0] |= got.iter().any(|(r, _)| r.left() < track.left() && r.right() > track.left());
+            partial[1] |= got.iter().any(|(r, _)| r.left() < track.right() && r.right() > track.right());
+            assert_eq!(bar.track.at, at);
+        }
+        assert_eq!(partial, [true, true]);
+        assert_eq!(session.edits(), edits);
+
+        // Reassign one held place without changing the total length. The
+        // very next drawing uses the replacement immutable runs, not an
+        // iterator saved against the old same-length topology.
+        session.set_frame_hold(second, 1);
+        session.set_frame_hold(third, 1);
+        let changed = session.desktop_animation_snapshot().unwrap();
+        assert_eq!(changed.slots.len(), snapshot.slots.len());
+        assert_ne!(changed.topology, snapshot.topology);
+        assert_eq!(snapshot.slots.get(focus + 2), Some(1));
+        assert_eq!(changed.slots.get(focus + 2), Some(2));
+        let at = TrackPosition::local(focus, 0.375, last);
+        bar.track.at = at;
+        bar.track.focus = Some(focus);
+        let wanted = reference(&changed.slots, at);
+        let got = frame(&mut bar, vec![]);
+        compare(&got, &wanted);
+        assert_ne!(got, reference(&snapshot.slots, at).iter().map(|&(_, rect, fill)| (rect, fill)).collect::<Vec<_>>());
+
+        // Actual pointer events in a fractional gap, then just inside the
+        // adjacent held card and first card; ordinary hit/identity behavior
+        // remains the same regardless of the different lookup enumeration.
+        let card = |slot| wanted.iter().find(|r| r.0 == slot).unwrap().1;
+        let left = card(focus);
+        let gap = pos2(left.right() + 0.5, left.center().y);
+        let mut click = |bar: &mut AnimationBar, p: Pos2| {
+            let _ = frame(bar, vec![egui::Event::PointerMoved(p)]);
+            for pressed in [true, false] {
+                let _ = frame(
+                    bar,
+                    vec![egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        };
+        click(&mut bar, gap);
+        assert_eq!(session.desktop_animation_snapshot().unwrap().current, Some(1));
+        assert_eq!(bar.held, (0, 0));
+        let held = card(focus + 1);
+        click(&mut bar, pos2(held.right() - 0.125, held.center().y));
+        assert_eq!(bar.held, (1, 1));
+        assert_eq!(session.desktop_animation_snapshot().unwrap().current, Some(1));
+        bar.track.at = at;
+        bar.track.focus = Some(focus + 1);
+        bar.track.slide = None;
+        let third_card = card(focus + 2);
+        click(&mut frame, &mut bar, pos2(third_card.left() + 0.125, third_card.center().y));
+        assert_eq!(bar.held, (2, 0));
+        assert_eq!(session.desktop_animation_snapshot().unwrap().current, Some(2));
         assert_eq!(std::fs::read(&manifest).unwrap(), original);
         drop(session);
         let _ = std::fs::remove_dir_all(dir);
