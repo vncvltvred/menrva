@@ -359,9 +359,9 @@ pub use adjust_menu::{
 };
 pub use adjusting::{AdjustShown, CLONE_PUCK_RADIUS};
 pub use animation::{
-    AnimationPlayback, AnimationSettings, DesktopAnimationSnapshot, DesktopAnimationTopology, FramePicture, FrameRate,
-    PlayStep, animation_next_due, animation_next_step, export_fps_at, export_fps_fraction, export_fps_label,
-    frame_rate,
+    AnimationPlayback, AnimationSettings, DesktopAnimationPlayedSlots, DesktopAnimationSlots, DesktopAnimationSnapshot,
+    DesktopAnimationTopology, FramePicture, FrameRate, PlayStep, animation_next_due, animation_next_step,
+    export_fps_at, export_fps_fraction, export_fps_label, frame_rate,
 };
 pub use app_log::{build_commit, process_line, write_log_to_share};
 /// Exact compile-time release identity also used by the plugin API.
@@ -564,7 +564,8 @@ pub use scene3d::{
 };
 pub use scroll::{
     ScrollMotion, ScrollSample, scroll_coast_at, scroll_coast_velocity, scroll_drag, scroll_drag_velocity,
-    scroll_fling_velocity, scroll_motion, scroll_motion_at, scroll_pull_distance,
+    scroll_fling_velocity, scroll_motion, scroll_motion_at, scroll_motion_relative, scroll_motion_relative_at,
+    scroll_pull_distance,
 };
 pub use selection::{SelectionDisplay, SelectionJoin};
 

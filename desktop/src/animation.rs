@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use egui::emath::TSTransform;
 use egui::{Align2, Color32, Id, LayerId, Order, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, pos2, vec2};
 use menrva_core::{
-    AnimationPlayback, AnimationSettings, CanvasSession, DesktopAnimationSnapshot, DesktopAnimationTopology,
-    FramePicture, Palettes, ScrollMotion, animation_next_due, animation_next_step, scroll_drag, scroll_drag_velocity,
-    scroll_motion, scroll_motion_at,
+    AnimationPlayback, AnimationSettings, CanvasSession, DesktopAnimationPlayedSlots, DesktopAnimationSlots,
+    DesktopAnimationSnapshot, DesktopAnimationTopology, FramePicture, Palettes, ScrollMotion, animation_next_due,
+    animation_next_step, scroll_drag, scroll_drag_velocity, scroll_motion_relative, scroll_motion_relative_at,
 };
 
 use crate::colours::HarmonyKind;
@@ -58,18 +58,114 @@ const TITLE_LINE: f32 = 28.0;
 const PICKER_SHOWN: f32 = 282.0;
 const PICKER_BODY: f32 = 365.0;
 
-/// The timeline's motion: where the middle is (a frame index, fractional while moving).
+/// An exact integer slot plus local fractional displacement. Interior
+/// positions keep fraction in [0,1); only a rubber-banded edge uses a
+/// larger signed offset. No absolute f32 slot or absolute f32 pixel offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct TrackPosition {
+    anchor: u64,
+    fraction: f64,
+}
+
+impl TrackPosition {
+    fn exact(anchor: u64) -> Self {
+        Self { anchor, fraction: 0.0 }
+    }
+
+    fn local(anchor: u64, displacement: f64, last: u64) -> Self {
+        let displacement = if displacement.is_finite() { displacement } else { 0.0 };
+        let whole = displacement.floor();
+        let at = i128::from(anchor).saturating_add(whole as i128);
+        let bounded = at.clamp(0, i128::from(last));
+        Self { anchor: bounded as u64, fraction: (at - bounded) as f64 + (displacement - whole) }
+    }
+
+    fn index(self, delta: i128, max: u64) -> u64 {
+        i128::from(self.anchor).saturating_add(delta).clamp(0, i128::from(max)) as u64
+    }
+
+    fn nearest(self, last: u64) -> u64 {
+        self.index((self.fraction + 0.5).floor() as i128, last)
+    }
+
+    /// This difference is formed in integer space before any float
+    /// conversion. Adjacent visible cards stay distinct near 2^24 and above.
+    fn distance_to(self, slot: u64) -> f64 {
+        (i128::from(slot) - i128::from(self.anchor)) as f64 - self.fraction
+    }
+
+    fn points(self, pitch: f32) -> f32 {
+        (self.fraction * f64::from(pitch)) as f32
+    }
+
+    fn bounds(self, last: u64, pitch: f32) -> (f32, f32) {
+        let pitch = f64::from(pitch);
+        (-(self.anchor as f64 * pitch) as f32, (last.saturating_sub(self.anchor) as f64 * pitch) as f32)
+    }
+
+    /// If a very long gesture actually reaches an edge, anchor to the
+    /// exact endpoint before recovering its local rubber-band displacement.
+    fn from_points(anchor: u64, points: f32, pitch: f32, last: u64) -> Self {
+        let (min, max) = Self::exact(anchor).bounds(last, pitch);
+        let pitch = f64::from(pitch);
+        if points <= min {
+            Self::local(0, f64::from(points - min) / pitch, last)
+        } else if points >= max {
+            Self::local(last, f64::from(points - max) / pitch, last)
+        } else {
+            Self::local(anchor, f64::from(points) / pitch, last)
+        }
+    }
+
+    fn slide_towards(self, to: u64, progress: f32, last: u64) -> Self {
+        if progress >= 1.0 {
+            return Self::exact(to.min(last));
+        }
+        Self::local(self.anchor, self.fraction + self.distance_to(to) * f64::from(progress), last)
+    }
+
+    /// Card-center distance for a visible intersection. Keep an extra slot
+    /// on both sides below so the unchanged f32 card clipping test has the
+    /// final say (including a partially visible first/last card).
+    fn visible(self, len: u64, frame_width: f32, pitch: f32, track_width: f32) -> std::ops::Range<u64> {
+        let radius = f64::from(track_width + frame_width) / (2.0 * f64::from(pitch)) + 1.0;
+        let start = self.index((self.fraction - radius).floor() as i128, len);
+        let end = self.index((self.fraction + radius).ceil() as i128 + 1, len);
+        start..end
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TrackCoast {
+    anchor: u64,
+    last: u64,
+    pitch: f32,
+    motion: ScrollMotion,
+    since: f64,
+}
+
+impl TrackCoast {
+    fn at(self, now: f64) -> (TrackPosition, bool) {
+        let step = scroll_motion_relative_at(self.motion, (now - self.since) as f32);
+        let position = TrackPosition::from_points(self.anchor, step.position, self.pitch, self.last);
+        // Exact integer landing even if the local point product used by the
+        // physics solver rounds fractionally at its snapped destination.
+        (if step.done { TrackPosition::exact(position.nearest(self.last)) } else { position }, step.done)
+    }
+}
+
+/// The timeline's motion, independent of the absolute held-place count.
 #[derive(Default)]
 struct Track {
-    at: f32,
+    at: TrackPosition,
     /// Dragged by the pointer; the frame shown last as it passed the middle.
     dragging: bool,
-    shown: Option<usize>,
+    shown: Option<u64>,
     /// A frame chosen by a click, or a timeline released by a drag.
-    slide: Option<(f32, f32, Instant)>,
-    coast: Option<(ScrollMotion, f64)>,
+    slide: Option<(TrackPosition, u64, Instant)>,
+    coast: Option<TrackCoast>,
     /// The frame it last settled on.
-    focus: Option<usize>,
+    focus: Option<u64>,
 }
 
 /// Playing: the timeline's places that play, in order (a background or foreground frame's left
@@ -78,9 +174,8 @@ struct Track {
 struct Playing {
     owner: Weak<CanvasSession>,
     topology: DesktopAnimationTopology,
-    slots: Vec<u32>,
-    frames: Vec<u32>,
-    at: u32,
+    slots: DesktopAnimationPlayedSlots,
+    at: u64,
     step: i32,
     due: Option<Instant>,
 }
@@ -113,16 +208,36 @@ pub struct AnimationBar {
     thumbs: HashMap<u64, TextureHandle>,
     thumbs_read: Option<ThumbRead>,
     /// The frame and how far into its hold the timeline was last left, and its hold's slider held.
-    held: (usize, usize),
+    held: (usize, u64),
     holding: bool,
 }
 
 /// Where frame `current` is among the timeline's `slots` (each frame's index, again for each frame
 /// it is held), `held` being the frame and held place left on.
-fn slot_of(slots: &[usize], current: usize, held: (usize, usize)) -> Option<usize> {
-    let first = slots.iter().position(|f| *f == current)?;
-    let places = slots.iter().filter(|f| **f == current).count();
+fn slot_of(slots: &DesktopAnimationSlots, current: usize, held: (usize, u64)) -> Option<u64> {
+    let (first, places) = slots.first_and_count(current)?;
     Some(first + if held.0 == current { held.1.min(places.saturating_sub(1)) } else { 0 })
+}
+
+/// The existing ordinary u32 playback semantics are the reference. A
+/// desktop-only compact timeline can also represent larger positions.
+fn next_desktop_step(playback: AnimationPlayback, len: u64, at: u64, step: i32) -> Option<(u64, i32)> {
+    if let (Ok(len), Ok(at)) = (u32::try_from(len), u32::try_from(at)) {
+        return animation_next_step(playback, len, at, step).map(|next| (u64::from(next.at), next.step));
+    }
+    let step = if step < 0 { -1 } else { 1 };
+    let next = if step < 0 { at.checked_sub(1) } else { at.checked_add(1) };
+    if let Some(next) = next.filter(|&n| n < len) {
+        return Some((next, step));
+    }
+    match playback {
+        AnimationPlayback::Loop if len > 0 => Some((0, step)),
+        AnimationPlayback::PingPong if len > 1 => {
+            let back = if step < 0 { at.checked_add(1) } else { at.checked_sub(1) }?;
+            Some((back, -step))
+        }
+        _ => None,
+    }
 }
 
 /// What the bar did that the app shows (a message).
@@ -228,10 +343,12 @@ impl AnimationBar {
                     Press::Tap => session.add_frame() != 0,
                     Press::Hold => current.and_then(|c| Some((c, *frames.get(c)?))).is_none_or(|(c, id)| {
                         // on a held place it splits there
-                        let first = slots.iter().position(|f| *f == c);
+                        let first = slots.first_and_count(c).map(|(first, _)| first);
                         match slot_of(slots, c, self.held).zip(first).map_or(0, |(at, first)| at - first) {
                             0 => session.duplicate_layer(id).is_some(),
-                            place => session.split_held_frame(id, place as u32).is_some(),
+                            place => {
+                                u32::try_from(place).ok().and_then(|at| session.split_held_frame(id, at)).is_some()
+                            }
                         }
                     }),
                 };
@@ -267,7 +384,7 @@ impl AnimationBar {
         } else if self.options_open
             && let Some(index) = current
         {
-            let first = slots.iter().position(|f| *f == index);
+            let first = slots.first_and_count(index).map(|(first, _)| first);
             let place = slot_of(slots, index, self.held).zip(first).map_or(0, |(at, first)| at - first);
             self.options_popover(ctx, session, settings, frames, index, place, bar);
         }
@@ -294,11 +411,11 @@ impl AnimationBar {
             ctx.request_repaint_after(due - now);
             return;
         }
-        let len = u32::try_from(p.slots.len()).unwrap_or(0);
-        match animation_next_step(settings.playback, len, p.at, p.step) {
-            Some(next) => {
-                p.at = next.at;
-                p.step = next.step;
+        let len = p.slots.len();
+        match next_desktop_step(settings.playback, len, p.at, p.step) {
+            Some((at, step)) => {
+                p.at = at;
+                p.step = step;
                 // on the beat, however late this frame came (#445)
                 let late = now.saturating_duration_since(due).as_secs_f64() * 1000.0;
                 let next_ms = animation_next_due(0.0, late, settings.fps).max(0.0);
@@ -311,7 +428,7 @@ impl AnimationBar {
         }
         // The document may have changed since the snapshot while a plugin
         // or undo owned the session lock. Admission rechecks it atomically.
-        if let Some(&frame) = p.frames.get(p.at as usize)
+        if let Some((_, frame)) = p.slots.get(p.at)
             && !session.set_desktop_play_frame(&p.topology, frame)
         {
             self.stop(session);
@@ -323,8 +440,8 @@ impl AnimationBar {
         if settings.pages {
             return;
         }
-        let (slots, frames) = snapshot.played_slots();
-        let Some(&first) = frames.first() else { return };
+        let slots = snapshot.played_slots();
+        let Some((_, first)) = slots.get(0) else { return };
         if !session.set_desktop_play_frame(&snapshot.topology, first) {
             return;
         }
@@ -336,7 +453,6 @@ impl AnimationBar {
             owner: Arc::downgrade(session),
             topology: snapshot.topology.clone(),
             slots,
-            frames,
             at: 0,
             step: 1,
             due,
@@ -424,13 +540,13 @@ impl AnimationBar {
         ui: &Ui,
         session: &CanvasSession,
         frames: &[u64],
-        slots: &[usize],
+        slots: &DesktopAnimationSlots,
         current: Option<usize>,
         track: Rect,
     ) {
-        let last = slots.len().saturating_sub(1) as f32;
+        let last = slots.len().saturating_sub(1);
         let slot = current.and_then(|c| slot_of(slots, c, self.held));
-        let playing = self.playing.as_ref().and_then(|p| p.slots.get(p.at as usize)).map(|s| *s as usize);
+        let playing = self.playing.as_ref().and_then(|p| p.slots.get(p.at)).map(|(slot, _)| slot);
         let focus = playing.or(slot).unwrap_or(0);
         let info = session.info();
         let aspect = if info.width > 0 && info.height > 0 {
@@ -441,28 +557,38 @@ impl AnimationBar {
         let frame_width = FRAME_HEIGHT * aspect + 1.0;
         let pitch = frame_width + 1.0;
         let t = &mut self.track;
+        // An old coast was admitted against its exact bounds. A changed
+        // hold count cannot let its old endpoint overwrite the new selection.
+        if t.coast.is_some_and(|coast| coast.last != last) {
+            t.coast = None;
+            t.focus = None;
+            t.shown = None;
+            session.set_play_frame(None);
+        }
+        if t.at.anchor > last {
+            t.at = TrackPosition::exact(last);
+        }
         // played frames step; a frame chosen or added slides into the middle (a drag takes over)
         if !t.dragging && t.coast.is_none() && t.focus != Some(focus) {
             if self.playing.is_some() || t.focus.is_none() {
-                t.at = focus as f32;
+                t.at = TrackPosition::exact(focus);
                 t.slide = None;
-            } else if t.slide.is_none_or(|(_, to, _)| to != focus as f32) {
-                t.slide = Some((t.at, focus as f32, Instant::now()));
+            } else if t.slide.is_none_or(|(_, to, _)| to != focus) {
+                t.slide = Some((t.at, focus, Instant::now()));
             }
             t.focus = Some(focus);
         }
         let response = ui.interact(track, ui.scope_id().with("timeline"), Sense::click_and_drag());
-        let scrub = |t: &mut Track, to: f32| {
+        let scrub = |t: &mut Track, to: TrackPosition| {
             t.at = to;
-            let i = t.at.round().clamp(0.0, last) as usize;
+            let i = t.at.nearest(last);
             if t.shown != Some(i) {
                 t.shown = Some(i);
-                session.set_play_frame(slots.get(i).and_then(|f| u32::try_from(*f).ok()));
+                session.set_play_frame(slots.get(i).and_then(|f| u32::try_from(f).ok()));
             }
         };
         let mut settled = None;
         let now = ui.input(|input| input.time);
-        let max = last * pitch;
         let viewport = track.width();
         if slots.len() > 1 && response.drag_started() {
             // playing stops and the frame's options close
@@ -477,31 +603,44 @@ impl AnimationBar {
         }
         if t.dragging {
             if response.dragged() {
-                let to = scroll_drag(t.at * pitch, -response.drag_delta().x, 0.0, max, viewport);
-                scrub(t, to / pitch);
+                let (min, max) = t.at.bounds(last, pitch);
+                let points = scroll_drag(t.at.points(pitch), -response.drag_delta().x, min, max, viewport);
+                let to = TrackPosition::from_points(t.at.anchor, points, pitch, last);
+                scrub(t, to);
             }
             if response.drag_stopped() {
-                let from = t.at * pitch;
+                let from = t.at.points(pitch);
+                let (min, max) = t.at.bounds(last, pitch);
                 let scale = ui.ctx().layer_transform_from_global(ui.layer_id()).map_or(1.0, |t| t.scaling);
                 let speed = -ui.input(|i| i.pointer.velocity().x) * scale;
-                let velocity = scroll_drag_velocity(from, speed, 0.0, max, viewport);
-                t.coast = Some((scroll_motion(from, velocity, 0.0, max, pitch), now));
+                let velocity = scroll_drag_velocity(from, speed, min, max, viewport);
+                t.coast = Some(TrackCoast {
+                    anchor: t.at.anchor,
+                    last,
+                    pitch,
+                    motion: scroll_motion_relative(from, velocity, min, max, pitch),
+                    since: now,
+                });
                 t.dragging = false;
             }
         }
-        if let Some((motion, since)) = t.coast {
-            let step = scroll_motion_at(motion, (now - since) as f32);
-            scrub(t, step.position / pitch);
-            if step.done {
+        if let Some(coast) = t.coast {
+            let (position, done) = coast.at(now);
+            scrub(t, position);
+            if done {
                 t.coast = None;
-                settled = Some(t.at.round().clamp(0.0, last) as usize);
+                settled = Some(t.at.nearest(last));
             } else {
                 ui.ctx().request_repaint();
             }
         }
         if let Some((from, to, since)) = t.slide {
             let k = (since.elapsed().as_secs_f32() / SLIDE).min(1.0);
-            t.at = from + (to - from) * cubic_bezier(0.2, 0.8, 0.5, 1.0, k);
+            t.at = if k >= 1.0 {
+                TrackPosition::exact(to.min(last))
+            } else {
+                from.slide_towards(to.min(last), cubic_bezier(0.2, 0.8, 0.5, 1.0, k), last)
+            };
             if k >= 1.0 {
                 t.slide = None;
             } else {
@@ -511,16 +650,21 @@ impl AnimationBar {
         let painter = ui.painter_at(track);
         painter.rect_filled(track, 18, argb(TRACK_FILL));
         let mut tapped = None;
-        for (i, frame) in slots.iter().enumerate() {
-            // a frame's held places: grey cards after it
-            let held = i > 0 && slots.get(i - 1) == Some(frame);
-            let x = track.left() + track.width() / 2.0 - frame_width / 2.0 + pitch * (i as f32 - t.at);
+        let visible = t.at.visible(slots.len(), frame_width, pitch, track.width());
+        let mut predecessor = visible.start.checked_sub(1).and_then(|i| slots.get(i));
+        for i in visible {
+            let Some(frame) = slots.get(i) else { continue };
+            // The first virtualized card may itself be held: inspect its
+            // actual predecessor outside the visible window.
+            let held = predecessor == Some(frame);
+            predecessor = Some(frame);
+            let x = track.left() + track.width() / 2.0 - frame_width / 2.0 + pitch * t.at.distance_to(i) as f32;
             if x <= track.left() - frame_width || x >= track.right() {
                 continue;
             }
             let card = Rect::from_min_size(pos2(x, track.top() + 2.0), vec2(frame_width, FRAME_HEIGHT));
             painter.rect_filled(card, 6, if held { argb(HELD_FRAME) } else { Color32::WHITE });
-            if let Some(texture) = frames.get(*frame).and_then(|id| self.thumbs.get(id)).filter(|_| !held) {
+            if let Some(texture) = frames.get(frame).and_then(|id| self.thumbs.get(id)).filter(|_| !held) {
                 let [w, h] = texture.size().map(|v| v.max(1) as f32);
                 let room = card.shrink(2.0);
                 let k = (room.width() / w).min(room.height() / h);
@@ -565,9 +709,16 @@ impl AnimationBar {
     }
 
     /// Place `slot` of the timeline comes to the middle, its frame the current one.
-    fn go_to(&mut self, session: &CanvasSession, frames: &[u64], slots: &[usize], slot: usize, current: Option<usize>) {
-        let Some(&frame) = slots.get(slot) else { return };
-        self.held = (frame, slot - slots.iter().position(|f| *f == frame).unwrap_or(slot));
+    fn go_to(
+        &mut self,
+        session: &CanvasSession,
+        frames: &[u64],
+        slots: &DesktopAnimationSlots,
+        slot: u64,
+        current: Option<usize>,
+    ) {
+        let Some(frame) = slots.get(slot) else { return };
+        self.held = (frame, slot - slots.first_and_count(frame).map_or(slot, |(first, _)| first));
         if Some(frame) != current
             && let Some(&id) = frames.get(frame)
         {
@@ -805,7 +956,7 @@ impl AnimationBar {
         a: &AnimationSettings,
         frames: &[u64],
         index: usize,
-        place: usize,
+        place: u64,
         bar: Rect,
     ) {
         let Some(&id) = frames.get(index) else { return };
@@ -891,7 +1042,7 @@ impl AnimationBar {
                             }
                         }
                         (0, 0) => _ = session.duplicate_layer(id),
-                        (0, _) => _ = session.split_held_frame(id, place as u32),
+                        (0, _) => _ = u32::try_from(place).ok().and_then(|at| session.split_held_frame(id, at)),
                         (_, 0) => _ = session.delete_layer(id),
                         _ => _ = session.drop_held_frame(id),
                     }
@@ -1062,6 +1213,173 @@ mod tests {
     }
 
     #[test]
+    fn native_animation_track_local_coordinate_adjacent_slots_and_coast_at_large_anchor() {
+        let pitch = 42.0;
+        let high = (1_u64 << 24) + 1;
+        let last = (1_u64 << 32) + 80;
+        assert_eq!((high as f32), ((high - 1) as f32), "the old adjacent positions collide");
+        let at = TrackPosition::exact(high);
+        assert_eq!(at.distance_to(high - 1), -1.0);
+        assert_eq!(at.distance_to(high), 0.0);
+        assert_eq!(at.distance_to(high + 1), 1.0);
+        let shifted = TrackPosition::local(high, -0.375, last);
+        assert_eq!(shifted.anchor, high - 1);
+        assert_eq!(shifted.fraction, 0.625);
+        assert_eq!(shifted.nearest(last), high);
+        assert_eq!(shifted.distance_to(high), 0.375);
+        assert_eq!(TrackPosition::local(high, -0.5, last).nearest(last), high);
+        assert_eq!(TrackPosition::local(high, 0.5, last).nearest(last), high + 1);
+        assert_eq!(at.slide_towards(high + 1, 0.5, last).distance_to(high), -0.5);
+        assert_eq!(at.slide_towards(last, 1.0, last), TrackPosition::exact(last));
+        let (far_min, far_max) = at.bounds(last, pitch);
+        assert_eq!(TrackPosition::from_points(high, far_min, pitch, last), TrackPosition::exact(0));
+        assert_eq!(TrackPosition::from_points(high, far_max, pitch, last), TrackPosition::exact(last));
+        let farther = TrackPosition::exact((1_u64 << 54) + 1);
+        assert_eq!(farther.distance_to(farther.anchor - 1), -1.0);
+        assert_eq!(farther.distance_to(farther.anchor + 1), 1.0);
+        let (min, max) = shifted.bounds(last, pitch);
+        let to = scroll_drag(shifted.points(pitch), pitch * 0.75, min, max, 633.0);
+        let dragged = TrackPosition::from_points(shifted.anchor, to, pitch, last);
+        assert_eq!(dragged.nearest(last), high);
+        let (min, max) = dragged.bounds(last, pitch);
+        let coast = TrackCoast {
+            anchor: dragged.anchor,
+            last,
+            pitch,
+            motion: scroll_motion_relative(dragged.points(pitch), pitch * 4.0, min, max, pitch),
+            since: 0.0,
+        };
+        let (landed, done) = coast.at(20.0);
+        assert!(done && landed.anchor > high && landed.fraction == 0.0);
+        for position in [TrackPosition::exact(0), at, shifted, landed, TrackPosition::exact(last)] {
+            let range = position.visible(last + 1, 41.0, pitch, 633.0);
+            assert!(range.end - range.start <= 22);
+            assert!(range.contains(&position.nearest(last)));
+        }
+        for playback in [AnimationPlayback::Loop, AnimationPlayback::PingPong, AnimationPlayback::OneShot] {
+            for len in 1..=12_u32 {
+                for at in 0..len {
+                    for step in [-1, 1] {
+                        let old = animation_next_step(playback, len, at, step).map(|n| (u64::from(n.at), n.step));
+                        assert_eq!(next_desktop_step(playback, u64::from(len), u64::from(at), step), old);
+                    }
+                }
+            }
+        }
+        assert_eq!(next_desktop_step(AnimationPlayback::Loop, last + 1, last, 1), Some((0, 1)));
+        assert_eq!(next_desktop_step(AnimationPlayback::PingPong, last + 1, last, 1), Some((last - 1, -1)));
+        assert_eq!(next_desktop_step(AnimationPlayback::OneShot, last + 1, last, 1), None);
+    }
+
+    #[test]
+    fn native_animation_virtual_timeline_large_imported_hold_keeps_actual_cards_and_tap_identity() {
+        // Real native metadata, not an enormous synthetic expanded Vec.
+        let dir = std::env::temp_dir().join(format!("menrva-animation-virtual-{}", std::process::id()));
+        let s = CanvasSession::new(24, 24);
+        assert!(s.set_animation_assist(true));
+        let first = s.animation_frames()[0];
+        let second = s.add_frame();
+        let third = s.add_frame();
+        let fourth = s.add_frame();
+        assert!(second != 0 && third != 0 && fourth != 0);
+        assert!(s.select_layer(second));
+        s.save(dir.to_string_lossy().into_owned()).unwrap();
+        drop(s);
+        let manifest = dir.join("artwork.json");
+        let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        let boundary = 1_u64 << 24;
+        // Second and third are adjacent distinct first cards above 2^24;
+        // the first visible card at the left can be a held predecessor.
+        raw["document"]["animation"]["holds"] = serde_json::json!([[first, boundary], [fourth, u32::MAX]]);
+        std::fs::write(&manifest, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let original = std::fs::read(&manifest).unwrap();
+        let session = CanvasSession::open(dir.to_string_lossy().into_owned()).unwrap();
+        assert_eq!(session.frame_hold(first), boundary as u32);
+        assert_eq!(session.frame_hold(fourth), u32::MAX);
+        let snapshot = session.desktop_animation_snapshot().unwrap();
+        assert_eq!(snapshot.topology.frames(), [first, second, third, fourth]);
+        assert_eq!(snapshot.slots.len(), boundary + 4 + u64::from(u32::MAX));
+        assert_eq!(snapshot.current, Some(1));
+        let ctx = egui::Context::default();
+        let mut bar = AnimationBar::default();
+        let track = Rect::from_min_size(pos2(20., 40.), vec2(422., 44.));
+        let mut time = 0.0;
+        let mut frame = |bar: &mut AnimationBar, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let mut out = ctx.clone().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 140.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let snapshot = session.desktop_animation_snapshot().unwrap();
+                    bar.timeline(ui, &session, snapshot.topology.frames(), &snapshot.slots, snapshot.current, track);
+                },
+            );
+            let cards = out
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Rect(shape)
+                        if shape.rect.height() == FRAME_HEIGHT
+                            && shape.stroke.is_empty()
+                            && (shape.fill == argb(HELD_FRAME) || shape.fill == Color32::WHITE) =>
+                    {
+                        Some((shape.rect, shape.fill))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            out.textures_delta.clear();
+            cards
+        };
+        frame(&mut bar, vec![]);
+        let cards = frame(&mut bar, vec![]);
+        assert_eq!(bar.track.at, TrackPosition::exact(boundary + 1));
+        assert!(cards.len() > 3 && cards.len() <= 13);
+        assert_eq!(cards[0].1, argb(HELD_FRAME), "predecessor outside virtual card range is held");
+        assert!(cards.windows(2).all(|pair| pair[1].0.left() > pair[0].0.left()));
+        let center = cards.iter().find(|(r, _)| r.contains(track.center())).unwrap();
+        assert_eq!(center.1, Color32::WHITE);
+        assert_eq!(center.0.center().x, track.center().x);
+        let next = cards.iter().find(|(r, _)| r.center().x == track.center().x + 42.0).unwrap();
+        assert_eq!(next.1, Color32::WHITE, "adjacent first card must be distinct");
+        let at = next.0.center();
+        frame(&mut bar, vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(
+                &mut bar,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        assert_eq!(session.desktop_animation_snapshot().unwrap().current, Some(2));
+        assert_eq!(bar.held, (2, 0));
+        // Playback is exact beyond u32 place count too; step and guard use
+        // original frame identity, not a truncated absolute index.
+        let snapshot = session.desktop_animation_snapshot().unwrap();
+        bar.play(&ctx, &session, &snapshot);
+        let played = bar.playing.as_mut().unwrap();
+        played.at = snapshot.slots.len() - 2;
+        played.due = Some(Instant::now() - Duration::from_millis(1));
+        bar.play_on(&ctx, &session, &snapshot);
+        assert_eq!(bar.playing.as_ref().unwrap().at, snapshot.slots.len() - 1);
+        assert_eq!(
+            bar.playing.as_ref().unwrap().slots.get(snapshot.slots.len() - 1),
+            Some((snapshot.slots.len() - 1, 3))
+        );
+        assert_eq!(std::fs::read(&manifest).unwrap(), original);
+        drop(session);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn native_animation_playback_stops_on_held_undo_but_not_pixel_undo_or_completed_one_shot() {
         let gpu = menrva_gpu::Gpu::headless().expect("native animation playback GPU");
         let session = CanvasSession::new(24, 24);
@@ -1079,7 +1397,10 @@ mod tests {
         let ctx = egui::Context::default();
         let mut bar = AnimationBar::default();
         let snapshot = session.desktop_animation_snapshot().unwrap();
-        assert_eq!(snapshot.slots, [0, 0, 0, 0, 1]);
+        assert_eq!(
+            (0..snapshot.slots.len()).map(|i| snapshot.slots.get(i).unwrap()).collect::<Vec<_>>(),
+            [0, 0, 0, 0, 1]
+        );
         let strong = Arc::strong_count(&session);
         bar.play(&ctx, &session, &snapshot);
         assert!(bar.playing.is_some());
@@ -1107,7 +1428,7 @@ mod tests {
         let snapshot = session.desktop_animation_snapshot().unwrap();
         bar.play(&ctx, &session, &snapshot);
         let playing = bar.playing.as_mut().unwrap();
-        playing.at = (playing.slots.len() - 1) as u32;
+        playing.at = playing.slots.len() - 1;
         playing.due = Some(Instant::now() - Duration::from_millis(1));
         bar.play_on(&ctx, &session, &snapshot);
         assert!(bar.playing.as_ref().is_some_and(|p| p.due.is_none()));

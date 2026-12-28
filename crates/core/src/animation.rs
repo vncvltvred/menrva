@@ -139,39 +139,124 @@ impl DesktopAnimationTopology {
     }
 }
 
+/// One exact run per actual frame, not one allocation entry per held place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DesktopSlotRun {
+    end: u64,
+    frame: u32,
+}
+
+/// Compact Rust-only desktop timeline. An imported u32::MAX hold needs one
+/// run, not billions of usize entries. Each run retains the first matching
+/// frame index (even for an unrepaired duplicate ID).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopAnimationSlots {
+    runs: Vec<DesktopSlotRun>,
+}
+
+impl DesktopAnimationSlots {
+    fn new(frames: &[u64], holds: &[u32]) -> Option<Self> {
+        if frames.len() != holds.len() {
+            return None;
+        }
+        let mut first = std::collections::HashMap::with_capacity(frames.len());
+        let mut runs = Vec::with_capacity(frames.len());
+        let mut end = 0_u64;
+        for (index, (&id, &hold)) in frames.iter().zip(holds).enumerate() {
+            let frame = *first.entry(id).or_insert(u32::try_from(index).ok()?);
+            end = end.checked_add(1 + u64::from(hold))?;
+            runs.push(DesktopSlotRun { end, frame });
+        }
+        Some(Self { runs })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.runs.last().map_or(0, |r| r.end)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    pub fn get(&self, slot: u64) -> Option<usize> {
+        let at = self.runs.partition_point(|r| r.end <= slot);
+        self.runs.get(at).map(|r| r.frame as usize)
+    }
+
+    /// The old numerical selection contract: first actual identity match
+    /// and the number of places referring to it, not a neighboring run.
+    pub fn first_and_count(&self, frame: usize) -> Option<(u64, u64)> {
+        let frame = u32::try_from(frame).ok()?;
+        let mut start = 0;
+        let mut first = None;
+        let mut count = 0;
+        for r in &self.runs {
+            if r.frame == frame {
+                first.get_or_insert(start);
+                count += r.end - start;
+            }
+            start = r.end;
+        }
+        Some((first?, count))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DesktopPlayedRun {
+    end: u64,
+    timeline_start: u64,
+    frame: u32,
+}
+
+/// Only those exact source runs that play. Retains u64 timeline and playback
+/// positions; mobile's existing expanded APIs are unchanged.
+pub struct DesktopAnimationPlayedSlots {
+    runs: Vec<DesktopPlayedRun>,
+}
+
+impl DesktopAnimationPlayedSlots {
+    pub fn len(&self) -> u64 {
+        self.runs.last().map_or(0, |r| r.end)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    pub fn get(&self, at: u64) -> Option<(u64, u32)> {
+        let index = self.runs.partition_point(|r| r.end <= at);
+        let run = self.runs.get(index)?;
+        let previous = index.checked_sub(1).map_or(0, |i| self.runs[i].end);
+        Some((run.timeline_start + (at - previous), run.frame))
+    }
+}
+
 /// One consistent frame/bar snapshot from the native document, rather than
 /// independently enumerating frames, current frame, settings and slots.
 pub struct DesktopAnimationSnapshot {
     pub topology: DesktopAnimationTopology,
     pub settings: AnimationSettings,
     pub current: Option<usize>,
-    pub slots: Vec<usize>,
+    pub slots: DesktopAnimationSlots,
 }
 
 impl DesktopAnimationSnapshot {
-    /// Played positions and their corresponding global frame indices. The
-    /// exact identity membership matches animation_played_places, including
-    /// first-match duplicate IDs in an unrepaired document.
-    pub fn played_slots(&self) -> (Vec<u32>, Vec<u32>) {
+    /// Played run membership matches animation_played_places by original
+    /// identity, including first-match duplicates, but no expanded vectors.
+    pub fn played_slots(&self) -> DesktopAnimationPlayedSlots {
         let playing: std::collections::HashSet<_> =
             self.topology.frames.get(self.topology.played.clone()).unwrap_or_default().iter().copied().collect();
-        let mut place = 0usize;
-        let (mut places, mut frames) = (Vec::new(), Vec::new());
-        for (&id, &hold) in self.topology.frames.iter().zip(&self.topology.holds) {
-            let end = place.checked_add(1 + hold as usize).expect("held timeline length overflow"); // i18n: literal
+        let mut timeline_start = 0;
+        let mut played_end = 0;
+        let mut runs = Vec::with_capacity(self.slots.runs.len());
+        for (&id, run) in self.topology.frames.iter().zip(&self.slots.runs) {
             if playing.contains(&id) {
-                for at in place..end {
-                    if let (Ok(slot), Some(&frame)) = (u32::try_from(at), self.slots.get(at))
-                        && let Ok(frame) = u32::try_from(frame)
-                    {
-                        places.push(slot);
-                        frames.push(frame);
-                    }
-                }
+                played_end += run.end - timeline_start;
+                runs.push(DesktopPlayedRun { end: played_end, timeline_start, frame: run.frame });
             }
-            place = end;
+            timeline_start = run.end;
         }
-        (places, frames)
+        DesktopAnimationPlayedSlots { runs }
     }
 }
 
@@ -182,8 +267,6 @@ impl CanvasSession {
         let a = doc.animation.as_ref()?;
         let all = frames(doc);
         let holds: Vec<_> = all.iter().map(|&id| a.hold(id)).collect();
-        let slots =
-            held_indices_with(&all, |index, _| 1 + holds[index] as usize).into_iter().map(|f| f as usize).collect();
         let current = animation::current_frame_in(doc, &all).and_then(|i| u32::try_from(i).ok()).map(|i| i as usize);
         let played = animation::played(Some(a), all.len());
         let topology = DesktopAnimationTopology {
@@ -192,6 +275,7 @@ impl CanvasSession {
             played,
             pages: a.pages,
         };
+        let slots = DesktopAnimationSlots::new(&topology.frames, &topology.holds)?;
         Some(DesktopAnimationSnapshot { topology, settings: AnimationSettings::from(a), current, slots })
     }
 
@@ -1115,6 +1199,80 @@ mod tests {
     }
 
     #[test]
+    fn native_desktop_compact_animation_imported_holds_are_exact_and_bounded() {
+        let mut doc = Document::new(8, 8);
+        let first = doc.current();
+        let second = doc.add_layer();
+        let third = doc.add_layer();
+        let fourth = doc.add_layer();
+        let fifth = doc.add_layer();
+        let prefix = 1_u64 << 24;
+        doc.animation = Some(Animation {
+            background: true,
+            foreground: true,
+            holds: vec![(first, (prefix - 1) as u32), (third, u32::MAX)],
+            ..Default::default()
+        });
+        let doc = serde_json::from_slice::<Document>(&serde_json::to_vec(&doc).unwrap()).unwrap().repaired();
+        let session = CanvasSession::with_document(doc.clone(), String::new(), Vec::new());
+        let snapshot = session.desktop_animation_snapshot().unwrap();
+        assert_eq!(snapshot.topology.frames(), [first.0, second.0, third.0, fourth.0, fifth.0]);
+        let third_start = prefix + 1;
+        let fourth_start = third_start + u64::from(u32::MAX) + 1;
+        assert_eq!(snapshot.slots.len(), fourth_start + 2);
+        assert_eq!(snapshot.slots.runs.len(), 5);
+        assert_eq!(snapshot.slots.get(prefix - 1), Some(0));
+        assert_eq!(snapshot.slots.get(prefix), Some(1));
+        assert_eq!(snapshot.slots.get(prefix + 1), Some(2));
+        assert_eq!(snapshot.slots.first_and_count(2), Some((third_start, 1 + u64::from(u32::MAX))));
+        assert_eq!(snapshot.slots.get(fourth_start - 1), Some(2));
+        assert_eq!(snapshot.slots.get(fourth_start), Some(3));
+        assert_eq!(snapshot.slots.get(fourth_start + 1), Some(4));
+        assert_eq!(snapshot.slots.get(fourth_start + 2), None);
+        let played = snapshot.played_slots();
+        assert_eq!(played.runs.len(), 3);
+        assert_eq!(played.len(), 3 + u64::from(u32::MAX));
+        assert_eq!(played.get(0), Some((prefix, 1)));
+        assert_eq!(played.get(1), Some((third_start, 2)));
+        assert_eq!(played.get(played.len() - 2), Some((fourth_start - 1, 2)));
+        assert_eq!(played.get(played.len() - 1), Some((fourth_start, 3)));
+        assert_eq!(played.get(played.len()), None);
+        assert_eq!(session.shared.lock().doc, doc);
+    }
+
+    #[test]
+    fn native_desktop_compact_animation_duplicate_first_match_and_played_runs_match_expansion() {
+        let ids = [4, 9, 4, 3];
+        let holds = [2, 1, 2, 0];
+        let slots = DesktopAnimationSlots::new(&ids, &holds).unwrap();
+        let expanded = [0, 0, 0, 1, 1, 0, 0, 0, 3];
+        assert_eq!(slots.len(), expanded.len() as u64);
+        assert_eq!((0..slots.len()).map(|i| slots.get(i).unwrap()).collect::<Vec<_>>(), expanded);
+        assert_eq!(slots.first_and_count(0), Some((0, 6)));
+        assert_eq!(slots.first_and_count(1), Some((3, 2)));
+        assert_eq!(slots.first_and_count(2), None);
+        let snapshot = DesktopAnimationSnapshot {
+            topology: DesktopAnimationTopology {
+                frames: ids.to_vec(),
+                holds: holds.to_vec(),
+                played: 1..3,
+                pages: false,
+            },
+            settings: AnimationSettings::from(&Animation::default()),
+            current: Some(0),
+            slots,
+        };
+        // Background is the same ID as a played occurrence: both exact
+        // source occurrences still play, with the same first-match frame.
+        let played = snapshot.played_slots();
+        assert_eq!(
+            (0..played.len()).map(|i| played.get(i).unwrap()).collect::<Vec<_>>(),
+            [(0, 0), (1, 0), (2, 0), (3, 1), (4, 1), (5, 0), (6, 0), (7, 0)]
+        );
+        assert_eq!(played.runs.len(), 3);
+    }
+
+    #[test]
     fn native_desktop_animation_guard_refuses_stale_snapshot_under_actual_canvas_lock() {
         let gpu = menrva_gpu::Gpu::headless().expect("actual playback GPU");
         let s = CanvasSession::new(24, 24);
@@ -1125,9 +1283,13 @@ mod tests {
         assert_ne!(s.add_frame(), 0);
         s.set_frame_hold(first, 3);
         let snapshot = s.desktop_animation_snapshot().unwrap();
-        assert_eq!(snapshot.slots, s.animation_sequence().into_iter().map(|f| f as usize).collect::<Vec<_>>());
-        let (places, indices) = snapshot.played_slots();
-        assert_eq!(places, s.animation_played_places());
+        assert_eq!(
+            (0..snapshot.slots.len()).map(|at| snapshot.slots.get(at).unwrap()).collect::<Vec<_>>(),
+            s.animation_sequence().into_iter().map(|f| f as usize).collect::<Vec<_>>()
+        );
+        let played = snapshot.played_slots();
+        let (places, indices): (Vec<_>, Vec<_>) = (0..played.len()).map(|at| played.get(at).unwrap()).unzip();
+        assert_eq!(places, s.animation_played_places().into_iter().map(u64::from).collect::<Vec<_>>());
         assert_eq!(indices, [0, 0, 0, 0, 1]);
         assert!(s.set_desktop_play_frame(&snapshot.topology, 1));
         assert_eq!(s.shared.lock().canvas.as_ref().unwrap().play_frame(), Some(1));

@@ -109,6 +109,16 @@ pub fn scroll_fling_velocity(velocity: f32, previous: f32, pause: f32) -> f32 {
 /// rows measured from the minimum. Ordinary lists pass zero and keep their continuous offset.
 #[uniffi::export]
 pub fn scroll_motion(from: f32, velocity: f32, min: f32, max: f32, snap: f32) -> ScrollMotion {
+    motion_with_grid(from, velocity, min, max, snap, false)
+}
+
+/// Rust-only local timeline coordinates. The grid is anchored to a real
+/// (integer) slot at zero, rather than a distant absolute minimum.
+pub fn scroll_motion_relative(from: f32, velocity: f32, min: f32, max: f32, snap: f32) -> ScrollMotion {
+    motion_with_grid(from, velocity, min, max, snap, true)
+}
+
+fn motion_with_grid(from: f32, velocity: f32, min: f32, max: f32, snap: f32, relative: bool) -> ScrollMotion {
     let (min, max) = bounds(min, max);
     let from = finite(from);
     let velocity = finite(velocity);
@@ -137,7 +147,13 @@ pub fn scroll_motion(from: f32, velocity: f32, min: f32, max: f32, snap: f32) ->
         return ScrollMotion::Bounce { from, velocity, edge, hit_time, hit_velocity: velocity * remaining };
     }
     if snap > 0.0 {
-        let row = (min + ((target - min) / snap).round() * snap).clamp(min, max);
+        let row = if relative {
+            // At a half-slot, absolute nonnegative indices round forward.
+            // Preserve that tie direction after shifting the grid to zero.
+            (((f64::from(target) / f64::from(snap) + 0.5).floor() * f64::from(snap)) as f32).clamp(min, max)
+        } else {
+            (min + ((target - min) / snap).round() * snap).clamp(min, max)
+        };
         let landing_rate = velocity / (row - from);
         if (0.8 * rate..=2.5 * rate).contains(&landing_rate) {
             return ScrollMotion::Coast { from, velocity, target: row, rate: landing_rate };
@@ -190,6 +206,15 @@ pub fn scroll_pull_distance(displacement: f32, viewport: f32) -> f32 {
 /// Sample by elapsed real time, including the remainder of any frame that crossed a boundary.
 #[uniffi::export]
 pub fn scroll_motion_at(motion: ScrollMotion, seconds: f32) -> ScrollSample {
+    motion_at_with_grid(motion, seconds, false)
+}
+
+/// Sample a zero-origin grid motion, including a reentry across an edge.
+pub fn scroll_motion_relative_at(motion: ScrollMotion, seconds: f32) -> ScrollSample {
+    motion_at_with_grid(motion, seconds, true)
+}
+
+fn motion_at_with_grid(motion: ScrollMotion, seconds: f32, relative: bool) -> ScrollSample {
     let time = finite(seconds).max(0.0);
     match motion {
         ScrollMotion::Coast { from, velocity, target, rate } => coast(from, velocity, target, rate, time, true),
@@ -206,7 +231,11 @@ pub fn scroll_motion_at(motion: ScrollMotion, seconds: f32) -> ScrollSample {
             if time < hit_time {
                 spring(from, velocity, edge, EDGE_RATE, time, false)
             } else {
-                scroll_motion_at(scroll_motion(edge, hit_velocity, min, max, snap), time - hit_time)
+                motion_at_with_grid(
+                    motion_with_grid(edge, hit_velocity, min, max, snap, relative),
+                    time - hit_time,
+                    relative,
+                )
             }
         }
     }
@@ -257,6 +286,27 @@ fn spring(from: f32, velocity: f32, target: f32, rate: f32, time: f32, settle: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_scroll_relative_grid_keeps_adjacent_slots_and_forward_half_ties() {
+        let pitch = 23.75;
+        let distant = (1_u64 << 28) as f32 * pitch;
+        for (from, expected) in [(pitch * 0.75, pitch), (-pitch * 0.5, 0.0), (-pitch * 0.75, -pitch), (0.0, 0.0)] {
+            let motion = scroll_motion_relative(from, 0.0, -distant, distant, pitch);
+            let sample = scroll_motion_relative_at(motion, 10.0);
+            assert!(sample.done);
+            assert_eq!(sample.position, expected);
+        }
+        // A spring reentering a bound must use the same local grid.
+        let min = -pitch * 2.0;
+        let motion = scroll_motion_relative(min - 2.0, 200.0, min, distant, pitch);
+        assert!(matches!(motion, ScrollMotion::Reenter { .. }));
+        let sample = scroll_motion_relative_at(motion, 30.0);
+        assert!(sample.done);
+        let slot = sample.position / pitch;
+        assert_eq!(slot, slot.round());
+        assert!(sample.position >= min);
+    }
 
     #[test]
     fn drag_resistance_uses_the_total_pull_and_retraces_it() {
