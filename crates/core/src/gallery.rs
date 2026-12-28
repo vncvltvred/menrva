@@ -46,7 +46,7 @@ const MAX_ORDER_BYTES: usize = 16 * 1024 * 1024;
 /// run of the app (its process) makes it: the folder isn't an artwork until it goes, and one left by
 /// a run that has ended (the app stopped mid-import) is taken away by the gallery a day on, unless
 /// it got to its end (see [`sweep_imports`]).
-const MAKING: &str = "making.run";
+pub(crate) const MAKING: &str = "making.run";
 /// Native backup restore is verified before publication. An uncertain or
 /// interrupted stage is retained hidden, never auto-published or expired
 /// by the generic import sweep. The original portable archive stays intact.
@@ -2860,11 +2860,20 @@ fn captured_order(dir: &OrderDirectory) -> std::io::Result<Option<OrderFile>> {
     }))
 }
 
+// The obtained handles, not a subsequent pathname lookup, identify the child
+// and its exclusive first-save marker.
+struct ReservedArtworkChild {
+    member: DuplicateDir,
+    marker: std::sync::Mutex<Option<crate::storage::OwnedPath>>,
+    #[cfg(unix)]
+    _marker: fs::File,
+}
+
 /// Reserve exactly one new artwork child of an already admitted parent. An occupied leaf,
 /// including an empty directory, is never ours; try another generated name instead.
 /// The success receipt includes the written first-save marker in our own new directory.
 #[cfg(unix)]
-fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result<Option<PathBuf>> {
+fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result<Option<ReservedArtworkChild>> {
     use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, unlinkat};
     use std::os::unix::fs::MetadataExt as _;
     let dir = parent.pin.path.join(name);
@@ -2918,11 +2927,16 @@ fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result
         }
         return Err(e);
     }
-    Ok(Some(dir))
+    let owner = crate::storage::OwnedPath::from_open_file(&marker_path, &marker)?;
+    verify_marker()?;
+    owner.verify()?;
+    let meta = child.metadata()?;
+    let member = DuplicateDir { path: dir, key: (meta.dev(), meta.ino()), _file: child };
+    Ok(Some(ReservedArtworkChild { member, marker: std::sync::Mutex::new(Some(owner)), _marker: marker }))
 }
 
 #[cfg(windows)]
-fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result<Option<PathBuf>> {
+fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result<Option<ReservedArtworkChild>> {
     use std::io::Write as _;
     let dir = parent.pin.path.join(name);
     parent.verify()?;
@@ -2955,11 +2969,17 @@ fn reserve_artwork_child(parent: &OrderDirectory, name: &str) -> std::io::Result
         }
         return Err(e);
     }
-    Ok(Some(dir))
+    let owner = marker.owned_path(&path)?;
+    parent.verify()?;
+    child.verify()?;
+    owner.verify()?;
+    let OrderDirectory { pin: member, _no_delete } = child;
+    drop(_no_delete);
+    Ok(Some(ReservedArtworkChild { member, marker: std::sync::Mutex::new(Some(owner)) }))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn reserve_artwork_child(_: &OrderDirectory, _: &str) -> std::io::Result<Option<PathBuf>> {
+fn reserve_artwork_child(_: &OrderDirectory, _: &str) -> std::io::Result<Option<ReservedArtworkChild>> {
     Err(duplicate_error("exclusive Gallery reservation is unavailable")) // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
 }
 
@@ -2999,8 +3019,16 @@ impl ArtworkStore {
     fn reserve_creation_destination(
         &self,
         destination: &GalleryCreationDestination,
-        mut next_name: impl FnMut() -> String,
+        next_name: impl FnMut() -> String,
     ) -> std::io::Result<PathBuf> {
+        self.reserve_creation_child(destination, next_name).map(|child| child.member.path)
+    }
+
+    fn reserve_creation_child(
+        &self,
+        destination: &GalleryCreationDestination,
+        mut next_name: impl FnMut() -> String,
+    ) -> std::io::Result<ReservedArtworkChild> {
         let _keeping = keeping();
         if !self.maintain_lists || destination.root.path != self.root {
             return Err(duplicate_error("foreign Gallery creation destination")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
@@ -3033,13 +3061,163 @@ impl ArtworkStore {
             if stack.is_some() && (!self.owns_listing(&parent.pin.path) || !listing_stack_named(&parent.pin.path)) {
                 return Err(duplicate_error("original Gallery stack changed")); // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
             }
-            if let Some(dir) = reserve_artwork_child(parent, &name)? {
+            if let Some(child) = reserve_artwork_child(parent, &name)? {
                 root.verify()?;
                 parent.verify()?;
-                return Ok(dir);
+                child.member.verify()?;
+                return Ok(child);
             }
         }
         Err(duplicate_error("too many occupied Gallery reservation names")) // i18n: literal — internal custody diagnostic; Mini shows localized operation failure
+    }
+}
+
+/// Exact reservation for a mobile import, including the actual created
+/// child and marker. Native decoders still accept paths; this receipt
+/// admits each use and never grants recursive cleanup of unknown bytes.
+#[derive(uniffi::Object)]
+pub struct GalleryArtworkReservation {
+    destination: Arc<GalleryCreationDestination>,
+    child: ReservedArtworkChild,
+    work: std::sync::Mutex<()>,
+    used: std::sync::atomic::AtomicBool,
+}
+
+impl GalleryArtworkReservation {
+    fn parent(&self) -> &DuplicateDir {
+        self.destination.stack.as_ref().unwrap_or(&self.destination.root)
+    }
+
+    fn verify_directory(&self, store: &ArtworkStore) -> std::io::Result<()> {
+        let root = &self.destination.root;
+        let parent = self.parent();
+        if !store.maintain_lists
+            || root.path != store.root
+            || self.child.member.path.parent() != Some(parent.path.as_path())
+        {
+            return Err(duplicate_error("foreign Gallery import reservation")); // i18n: literal — internal custody diagnostic
+        }
+        root.verify()?;
+        parent.verify()?;
+        if !store.owns_listing(&parent.path) || (self.destination.stack.is_some() && !listing_stack_named(&parent.path))
+        {
+            return Err(duplicate_error("Gallery import container changed")); // i18n: literal — internal custody diagnostic
+        }
+        self.child.member.verify()?;
+        parent.verify()?;
+        root.verify()
+    }
+
+    fn current_marker(&self, store: &ArtworkStore) -> std::io::Result<()> {
+        if self.used.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(duplicate_error("Gallery import reservation retired")); // i18n: literal — internal custody diagnostic
+        }
+        self.verify_directory(store)?;
+        let marker = self.child.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        marker.as_ref().ok_or_else(|| duplicate_error("Gallery import reservation marker retired"))?.verify()?; // i18n: literal — internal custody diagnostic
+        self.verify_directory(store)
+    }
+
+    fn marker_only(&self) -> std::io::Result<()> {
+        let mut entries = fs::read_dir(&self.child.member.path)?;
+        match (entries.next(), entries.next()) {
+            (Some(Ok(entry)), None) if entry.file_name() == UNSAVED && entry.file_type()?.is_file() => Ok(()),
+            _ => Err(duplicate_error("failed import retains partial or unknown contents")), // i18n: literal — internal custody diagnostic
+        }
+    }
+
+    fn current(&self, store: &ArtworkStore) -> std::io::Result<()> {
+        self.current_marker(store)?;
+        self.marker_only()?;
+        self.current_marker(store)
+    }
+
+    // The reviewed model reader already wrote its document last. Publish
+    // that exact child by removing only the marker it really reserved.
+    fn publish_model(&self, store: &ArtworkStore) -> std::io::Result<()> {
+        self.current_marker(store)?;
+        let child = &self.child.member;
+        let mut marker = self.child.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.verify_directory(store)?;
+        let owned = marker.take().ok_or_else(|| duplicate_error("Gallery import reservation marker retired"))?; // i18n: literal — internal custody diagnostic
+        #[cfg(unix)]
+        owned.remove_relative(&child._file, std::ffi::OsStr::new(UNSAVED))?;
+        #[cfg(windows)]
+        owned.remove()?;
+        #[cfg(not(any(unix, windows)))]
+        return Err(duplicate_error("Gallery reservation publication unavailable")); // i18n: literal — internal custody diagnostic
+        #[cfg(any(unix, windows))]
+        {
+            self.used.store(true, std::sync::atomic::Ordering::Release);
+            self.verify_directory(store)
+        }
+    }
+
+    // A failed decoder may have written a known prefix, or a different
+    // writer may have added bytes. Neither is authority to erase it.
+    fn discard_empty(&self, store: &ArtworkStore) -> std::io::Result<()> {
+        if self.used.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(duplicate_error("Gallery import reservation already retired")); // i18n: literal — internal custody diagnostic
+        }
+        self.verify_directory(store)?;
+        let child = &self.child.member;
+        let mut marker = self.child.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owned = marker.as_ref().ok_or_else(|| duplicate_error("Gallery import reservation marker retired"))?; // i18n: literal — internal custody diagnostic
+        owned.verify()?;
+        self.marker_only()?;
+        self.verify_directory(store)?;
+        owned.verify()?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, unlinkat};
+            let parent = self.parent();
+            let leaf = child.path.file_name().ok_or_else(|| duplicate_error("missing reserved child name"))?; // i18n: literal — internal custody diagnostic
+            marker.take().unwrap().remove_relative(&child._file, std::ffi::OsStr::new(UNSAVED))?;
+            let removed = self
+                .verify_directory(store)
+                .and_then(|_| unlinkat(&parent._file, leaf, AtFlags::REMOVEDIR).map_err(std::io::Error::from));
+            if let Err(e) = removed {
+                // A later entry refused the nonrecursive removal. Restore only
+                // our absent marker in the same retained directory, never
+                // overwrite one supplied by another writer or a replacement.
+                if self.verify_directory(store).is_ok() {
+                    use rustix::fs::{Mode, OFlags, openat};
+                    if let Ok(file) = openat(
+                        &child._file,
+                        UNSAVED,
+                        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::from_bits_truncate(0o666),
+                    ) {
+                        let _ = crate::storage::write_opened(
+                            &child.path.join(UNSAVED),
+                            &fs::File::from(file),
+                            std::process::id().to_string().as_bytes(),
+                        );
+                    }
+                }
+                return Err(e);
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            // The held identity is checked immediately before every operation;
+            // removal is nonrecursive and refuses all unknown contents.
+            marker.take().unwrap().remove()?;
+            let removed = self.verify_directory(store).and_then(|_| fs::remove_dir(&child.path));
+            if let Err(e) = removed {
+                if self.verify_directory(store).is_ok() {
+                    let _ = crate::storage::write_new_export_bytes(
+                        &child.path.join(UNSAVED),
+                        std::process::id().to_string().as_bytes(),
+                    );
+                }
+                return Err(e);
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(duplicate_error("Gallery reservation cleanup unavailable")) // i18n: literal — internal custody diagnostic
     }
 }
 
@@ -6778,6 +6956,65 @@ impl ArtworkStore {
             .map_err(|err| crate::MobileError::File { reason: err.to_string() })
     }
 
+    /// An import keeps the exact fresh child and its marker until publication
+    /// or failed cleanup. Unlike the older path-only call, a failure cannot
+    /// authorize deletion of a replacement artwork.
+    pub fn reserve_new_artwork_for_import(
+        &self,
+        destination: Arc<GalleryCreationDestination>,
+    ) -> Result<Arc<GalleryArtworkReservation>, crate::MobileError> {
+        self.reserve_creation_child(&destination, fresh_name)
+            .map(|child| {
+                Arc::new(GalleryArtworkReservation {
+                    destination,
+                    child,
+                    work: std::sync::Mutex::new(()),
+                    used: std::sync::atomic::AtomicBool::new(false),
+                })
+            })
+            .map_err(|err| crate::MobileError::File { reason: err.to_string() })
+    }
+
+    pub fn reserved_new_artwork_path(&self, reservation: Arc<GalleryArtworkReservation>) -> Option<String> {
+        let _work = reservation.work.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _keeping = keeping();
+        reservation.current(self).ok().map(|_| reservation.child.member.path.to_string_lossy().into_owned())
+    }
+
+    /// A model decoder on this route must not recursively discard a
+    /// pathname on failure. Keep the receipt throughout extraction.
+    pub fn unpack_reserved_model_artwork(&self, reservation: Arc<GalleryArtworkReservation>, source: String) -> bool {
+        let _work = reservation.work.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reservation.current(self).is_err() {
+            return false;
+        }
+        if !crate::scene3d::unpack_reviewed_model_artwork(Path::new(&source), &reservation.child.member.path, || {
+            reservation.current_marker(self).is_ok()
+        }) {
+            return false;
+        }
+        let _keeping = keeping();
+        match reservation.publish_model(self) {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("leaving unconfirmed model import alone: {err}");
+                false
+            }
+        }
+    }
+
+    pub fn discard_new_artwork_reservation(&self, reservation: Arc<GalleryArtworkReservation>) -> bool {
+        let _work = reservation.work.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _keeping = keeping();
+        match reservation.discard_empty(self) {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("leaving uncertain failed Gallery import alone: {err}");
+                false
+            }
+        }
+    }
+
     /// A new, empty folder for an artwork in `folder` (a stack's, or none for the gallery). A stack
     /// gone meanwhile (emptied, deleted, the app holding on to it) isn't made again without its
     /// name file, which would hide the artwork: it goes in the gallery.
@@ -8772,6 +9009,105 @@ mod tests {
         assert_eq!(fs::read(second.join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
         assert_eq!(fs::read(inside.join(ARTWORK_FILE)).unwrap().as_slice(), good);
         assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap().as_slice(), order);
+    }
+
+    #[test]
+    fn failed_mobile_import_discards_only_the_exact_marker_only_reservation() {
+        let root = std::env::temp_dir().join(format!("menrva-import-reservation-{}", fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let destination = store.capture_new_artwork_destination(None).unwrap();
+        let reserve = || {
+            let receipt = store.reserve_new_artwork_for_import(destination.clone()).unwrap();
+            let path = PathBuf::from(store.reserved_new_artwork_path(receipt.clone()).unwrap());
+            (receipt, path)
+        };
+        let (empty, empty_path) = reserve();
+        assert!(store.discard_new_artwork_reservation(empty.clone()));
+        assert!(!empty_path.exists());
+        assert!(store.reserved_new_artwork_path(empty.clone()).is_none());
+        assert!(!store.discard_new_artwork_reservation(empty));
+
+        let (partial, partial_path) = reserve();
+        fs::create_dir(partial_path.join("unknown")).unwrap();
+        fs::write(partial_path.join("unknown/bytes"), b"recoverable partial or foreign").unwrap();
+        assert!(!store.discard_new_artwork_reservation(partial));
+        assert_eq!(fs::read(partial_path.join("unknown/bytes")).unwrap(), b"recoverable partial or foreign");
+        assert_eq!(fs::read_to_string(partial_path.join(UNSAVED)).unwrap(), std::process::id().to_string());
+
+        let (marker_changed, marker_path) = reserve();
+        fs::rename(marker_path.join(UNSAVED), root.join("old-reservation-note")).unwrap();
+        fs::write(marker_path.join(UNSAVED), std::process::id().to_string()).unwrap();
+        assert!(store.reserved_new_artwork_path(marker_changed.clone()).is_none());
+        assert!(!store.discard_new_artwork_reservation(marker_changed));
+        assert_eq!(fs::read_to_string(marker_path.join(UNSAVED)).unwrap(), std::process::id().to_string());
+
+        let (changed, path) = reserve();
+        let moved = root.join("retired-import-reservation");
+        fs::rename(&path, &moved).unwrap();
+        let sentinel = PathBuf::from(artwork(&store, "Replacement sentinel", None));
+        artwork_made(&sentinel);
+        fs::write(sentinel.join("preserve.bin"), b"replacement artwork bytes").unwrap();
+        let original_document = fs::read(sentinel.join(ARTWORK_FILE)).unwrap();
+        fs::rename(&sentinel, &path).unwrap();
+        assert!(store.reserved_new_artwork_path(changed.clone()).is_none());
+        assert!(!store.discard_new_artwork_reservation(changed));
+        assert_eq!(read_artwork(&path).unwrap().name, "Replacement sentinel");
+        assert_eq!(fs::read(path.join(ARTWORK_FILE)).unwrap(), original_document);
+        assert_eq!(fs::read(path.join("preserve.bin")).unwrap(), b"replacement artwork bytes");
+        assert_eq!(fs::read_to_string(moved.join(UNSAVED)).unwrap(), std::process::id().to_string());
+    }
+
+    #[test]
+    fn reviewed_model_import_failure_retains_written_prefix_and_never_publishes_document() {
+        let root = std::env::temp_dir().join(format!("menrva-reviewed-model-import-{}", fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let destination = store.capture_new_artwork_destination(None).unwrap();
+        let reserve = || {
+            let receipt = store.reserve_new_artwork_for_import(destination.clone()).unwrap();
+            let path = PathBuf::from(store.reserved_new_artwork_path(receipt.clone()).unwrap());
+            (receipt, path)
+        };
+        let archive = root.join("fixture.zip");
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        // Document intentionally first in source, but never published
+        // before all other reviewed extraction members have succeeded.
+        let document = br#"{"name":"Model fixture","document":{"width":64,"height":32}}"#;
+        zip.add(ARTWORK_FILE, document);
+        zip.add("model.obj", b"x");
+        fs::write(&archive, zip.finish()).unwrap();
+        let source = archive.to_string_lossy().into_owned();
+        let (partial, partial_path) = reserve();
+        let full = crate::storage::simulated::FullDisk::at(&partial_path, 1);
+        assert!(!store.unpack_reserved_model_artwork(partial.clone(), source.clone()));
+        assert!(full.refused() > 0);
+        drop(full);
+        assert_eq!(fs::read(partial_path.join("model.obj")).unwrap(), b"x");
+        assert!(!partial_path.join(ARTWORK_FILE).exists());
+        assert!(partial_path.join(UNSAVED).is_file());
+        assert!(store.reserved_new_artwork_path(partial.clone()).is_none());
+        assert!(!store.discard_new_artwork_reservation(partial));
+        assert_eq!(fs::read(partial_path.join("model.obj")).unwrap(), b"x");
+        let (fresh, fresh_path) = reserve();
+        assert!(store.unpack_reserved_model_artwork(fresh.clone(), source));
+        assert_eq!(fs::read(fresh_path.join(ARTWORK_FILE)).unwrap(), document);
+        assert_eq!(fs::read(fresh_path.join("model.obj")).unwrap(), b"x");
+        assert!(!fresh_path.join(UNSAVED).exists());
+        assert!(!store.discard_new_artwork_reservation(fresh));
+        assert_eq!(read_artwork(&fresh_path).unwrap().name, "Model fixture");
     }
 
     #[test]

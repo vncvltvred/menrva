@@ -2560,26 +2560,51 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             }
             // Non-artwork imports above do not require a Gallery destination.
             // Each artwork in this batch uses the single operation-owned receipt.
-            val dir = destination?.let { owner ->
-                runCatching { store.reserveNewArtwork(owner) }
+            val reservation = destination?.let { owner ->
+                runCatching { store.reserveNewArtworkForImport(owner) }
                     .onFailure { Log.e(TAG, "reserving an imported artwork", it) }.getOrNull()
             } ?: return null
-            val title = name?.substringBeforeLast('.')?.trim()?.ifBlank { null }
-            val model = zip != null && hex.vncvltvred.menrva.core.unpackModelArtwork(zip.path, dir)
-            val ok = model || when (importKind(name, context.contentResolver.getType(uri), head)) {
-                ImportKind.Psd -> copyIn(context, uri)?.let { f -> try { importPsdFile(f, dir, title.orEmpty()) } finally { f.delete() } } ?: false
-                ImportKind.Picture -> readPicture(context, uri)?.let { image ->
-                    runCatching {
-                        (if (title == null) CanvasSession.fromImageUntitled(image) else CanvasSession.fromImage(image, title)).use {
-                            it.prepareOffscreen()
-                            it.save(dir)
-                        }
-                    }.isSuccess
-                } ?: false
-                ImportKind.Package -> (zip ?: copyIn(context, uri))?.let { f -> try { importPackage(f, dir) } finally { if (f !== zip) f.delete() } } ?: false
+            var ok = false
+            // Re-admit the same reserved child after any provider read. A
+            // replacement directory is not an import destination or cleanup.
+            fun reservedDir(): String? {
+                check()
+                return store.reservedNewArtworkPath(reservation)
             }
-            if (!ok) runCatching { store.discard(dir) }
-            return if (ok) BroughtIn(FileKind.Artwork) else null
+            try {
+                val title = name?.substringBeforeLast('.')?.trim()?.ifBlank { null }
+                check()
+                val model = zip != null && store.unpackReservedModelArtwork(reservation, zip.path)
+                if (!model && reservedDir() == null) return null
+                ok = model || when (importKind(name, context.contentResolver.getType(uri), head)) {
+                    ImportKind.Psd -> copyIn(context, uri)?.let { f ->
+                        try { reservedDir()?.let { importPsdFile(f, it, title.orEmpty()) } == true } finally { f.delete() }
+                    } ?: false
+                    ImportKind.Picture -> readPicture(context, uri)?.let { image ->
+                        runCatching {
+                            (if (title == null) CanvasSession.fromImageUntitled(image) else CanvasSession.fromImage(image, title)).use {
+                                it.prepareOffscreen()
+                                val dir = reservedDir() ?: return@runCatching false
+                                it.save(dir)
+                                true
+                            }
+                        }.getOrElse { failure ->
+                            if (failure is CancellationException) throw failure
+                            false
+                        }
+                    } ?: false
+                    ImportKind.Package -> (zip ?: copyIn(context, uri))?.let { f ->
+                        try { reservedDir()?.let { importPackage(f, it) } == true } finally { if (f !== zip) f.delete() }
+                    } ?: false
+                }
+                return if (ok) BroughtIn(FileKind.Artwork) else null
+            } finally {
+                try {
+                    if (!ok) runCatching { store.discardNewArtworkReservation(reservation) }
+                } finally {
+                    reservation.destroy()
+                }
+            }
         } finally {
             selected?.close()
         }
