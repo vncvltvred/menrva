@@ -1677,6 +1677,34 @@ impl Plugins {
         self.panel.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// What kind of panel is open and, for rows, whether it asks for a key or is a ring. The
+    /// display's full row, drawing and web records are fetched only by their actual consumers.
+    /// Like those records, a version 1 panel takes precedence over the version 2 host's panel.
+    pub fn panel_status(&self) -> Option<crate::PluginPanelStatus> {
+        use crate::PluginPanelStatus;
+        let rows =
+            |shows: &crate::PluginPanel| PluginPanelStatus::Rows { ring: shows.ring, key_press: shows.key_press };
+        if let Some(open) = self.open_panel().as_ref() {
+            return Some(rows(&open.shows));
+        }
+        let host = self.v2_panel_host()?;
+        let registry = host.registry();
+        if let Some(panel) = registry.panel.as_ref() {
+            Some(rows(&panel.shows))
+        } else if registry.drawn.is_some() {
+            Some(PluginPanelStatus::Drawn)
+        } else if registry.web.is_some() {
+            Some(PluginPanelStatus::Web)
+        } else {
+            None
+        }
+    }
+
+    /// Whether an open panel of rows is asking for the next key press.
+    pub fn panel_asks_key(&self) -> bool {
+        matches!(self.panel_status(), Some(crate::PluginPanelStatus::Rows { key_press: true, .. }))
+    }
+
     /// Puts `plugin` on its hooks, if it has code, is on and isn't there yet. One that can't start
     /// goes off, and says why.
     fn start(&self, plugin: &mut PluginInfo, shape: Option<&Shape>) {

@@ -1579,6 +1579,121 @@ fn package_with_page(manifest: &Value, module: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn native_plugin_panel_status_matches_full_records_and_preserves_live_callbacks() {
+    use crate::plugin_api::call;
+    use crate::plugin_host::HostShared;
+    use crate::{KeyCombo, PluginPanelStatus};
+    let dir = store("panel-status");
+    let plugins = Plugins::with_store(dir.clone());
+    assert!(plugins.set_restricted(false));
+    assert_eq!(plugins.install(package_with_page(&manifest(HELLO, "Hello"), &quiet())), None);
+    let session = Arc::new(crate::CanvasSession::new(10, 10));
+    session.use_plugins(Arc::clone(&plugins));
+    let shared = HostShared::new(
+        HELLO.into(),
+        "1.0.0".into(),
+        Some(PathBuf::from(&dir)),
+        Arc::downgrade(&plugins),
+        Default::default(),
+    );
+    plugins.hooks.put_on_v2(Arc::clone(&shared));
+    let mut state = crate::plugin_host::tests::state_of(Arc::clone(&shared));
+    let former = || {
+        if let Some(panel) = plugins.panel() {
+            Some(PluginPanelStatus::Rows { ring: panel.ring, key_press: panel.key_press })
+        } else if plugins.drawn_panel().is_some() {
+            Some(PluginPanelStatus::Drawn)
+        } else if plugins.web_panel().is_some() {
+            Some(PluginPanelStatus::Web)
+        } else {
+            None
+        }
+    };
+    let check = |expected| {
+        assert_eq!(former(), expected);
+        assert_eq!(plugins.panel_status(), expected);
+        assert_eq!(plugins.panel_asks_key(), matches!(expected, Some(PluginPanelStatus::Rows { key_press: true, .. })));
+    };
+    check(None);
+    let mut rows = vec![json!({ "type": "button", "key": "go", "label": "Go" })]; // i18n: literal
+    rows.extend((0..15).map(|i| json!({ "type": "text", "text": format!("{i:02}{}", "a".repeat(398)) })));
+    let ask = json!({ "id": "card", "title": "Panel", "rows": rows, "key_press": true }); // i18n: literal
+    assert_eq!(call(&mut state, "ui.show_panel", ask.clone()), Ok(json!({ "shown": true })));
+    check(Some(PluginPanelStatus::Rows { ring: false, key_press: true }));
+    let snapshot = plugins.panel().unwrap();
+    assert_eq!(snapshot.rows.len(), 16);
+    let _ = shared.take_waiting();
+    for _ in 0..1024 {
+        assert_eq!(plugins.panel_status(), Some(PluginPanelStatus::Rows { ring: false, key_press: true }));
+        assert!(plugins.panel_asks_key());
+    }
+    assert_eq!(plugins.panel().unwrap(), snapshot);
+    assert!(shared.take_waiting().is_empty(), "metadata reads post no callbacks");
+    assert!(plugins.panel_touched(0, 1.0, Arc::clone(&session)));
+    assert_eq!(
+        shared.take_waiting(),
+        [json!({ "type": "panel", "panel": "card", "row": 0, "key": "go", "value": 1.0 })]
+    );
+    let key = KeyCombo::of("k", false, false, false);
+    assert!(plugins.panel_key(key.clone(), Arc::clone(&session)));
+    check(Some(PluginPanelStatus::Rows { ring: false, key_press: false }));
+    assert!(!plugins.panel_key(key.clone(), Arc::clone(&session)));
+    assert_eq!(shared.take_waiting(), [json!({ "type": "key", "panel": "card", "press": "k" })]);
+
+    // Ring takes precedence over drawing or web fading (and can independently ask for keys).
+    let ring = json!({ "id": "ring", "title": "Ring", "ring": true, "key_press": true, // i18n: literal
+        "rows": [{ "type": "colours", "label": "Colours", "colours": [0xAA00BB, 0x112233] }] }); // i18n: literal
+    assert_eq!(call(&mut state, "ui.show_panel", ring), Ok(json!({ "shown": true })));
+    check(Some(PluginPanelStatus::Rows { ring: true, key_press: true }));
+    assert!(plugins.panel_key(key.clone(), Arc::clone(&session)));
+    check(Some(PluginPanelStatus::Rows { ring: true, key_press: false }));
+    assert_eq!(shared.take_waiting(), [json!({ "type": "key", "panel": "ring", "press": "k" })]);
+
+    let draw = json!({ "type": "draw", "panel": "drawing", "width": 200.0, "height": 100.0 });
+    assert_eq!(
+        call(&mut state, "ui.draw_panel", json!({ "id": "drawing", "size": [200, 100] })),
+        Ok(json!({ "shown": true }))
+    );
+    assert_eq!(shared.take_waiting(), [draw.clone()]);
+    shared.message_begins(&draw.to_string());
+    let ops: Vec<_> =
+        (0..128).map(|i| json!({ "op": "text", "at": [i, 50], "text": "Small drawing", "size": 13 })).collect(); // i18n: literal
+    assert_eq!(call(&mut state, "ui.draw", json!({ "panel": "drawing", "ops": ops })), Ok(json!({})));
+    shared.message_ends();
+    assert!(shared.take_waiting().is_empty());
+    let picture = plugins.drawn_panel().unwrap();
+    assert_eq!(picture.ops.len(), 128);
+    check(Some(PluginPanelStatus::Drawn));
+    for _ in 0..128 {
+        assert_eq!(plugins.panel_status(), Some(PluginPanelStatus::Drawn));
+    }
+    assert_eq!(plugins.drawn_panel().unwrap(), picture);
+    assert!(!plugins.panel_key(key.clone(), Arc::clone(&session)));
+
+    assert_eq!(
+        call(&mut state, "ui.web_panel", json!({ "id": "web", "html": "panel.html", "size": [300, 200] })),
+        Ok(json!({ "shown": true }))
+    );
+    let web = plugins.web_panel().unwrap();
+    check(Some(PluginPanelStatus::Web));
+    for _ in 0..128 {
+        assert_eq!(plugins.panel_status(), Some(PluginPanelStatus::Web));
+    }
+    assert_eq!(plugins.web_panel().unwrap(), web);
+    assert!(!plugins.panel_key(key.clone(), Arc::clone(&session)));
+    let _ = shared.take_waiting();
+    plugins.close_panel();
+    check(None);
+    assert_eq!(shared.take_waiting(), [json!({ "type": "panel_closed", "panel": "web" })]);
+    assert!(!plugins.panel_key(key, Arc::clone(&session)));
+    assert!(shared.take_waiting().is_empty());
+    shared.stop();
+    drop((state, session, shared, plugins));
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("NATIVE PLUGIN PANEL STATUS ACTUAL ROWS RING DRAWN WEB AND CALLBACK PARITY EXECUTED");
+}
+
+#[test]
 fn a_web_panel_serves_only_its_own_assets_holds_posts_until_its_page_loads_and_tells_the_page_s_back() {
     use crate::plugin_api::call;
     use crate::plugin_host::HostShared;

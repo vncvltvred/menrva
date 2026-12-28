@@ -3113,16 +3113,25 @@ pub(crate) mod tests {
         let plugins = acting(&dir, &wat::parse_str(text("")).unwrap(), json!(["panel"]));
         assert!(plugins.run_action(format!("{ID}.paint"), Arc::clone(&s)));
         assert_eq!(plugins.panel(), None, "no procraft_panel_key");
+        assert_eq!(plugins.panel_status(), None);
+        assert!(!plugins.panel_asks_key());
         let _ = std::fs::remove_dir_all(&dir);
         let takes = r#"(func (export "procraft_key_buffer") (param i32) (result i32) (i32.const 1024))
             (func (export "procraft_panel_key") (param i32) (result i32) (i32.const 0))"#;
         let plugins = acting(&dir, &wat::parse_str(text(takes)).unwrap(), json!(["panel"]));
         assert!(plugins.run_action(format!("{ID}.paint"), Arc::clone(&s)));
         assert!(plugins.panel().is_some_and(|p| p.key_press));
+        assert_eq!(plugins.panel_status(), Some(crate::PluginPanelStatus::Rows { ring: false, key_press: true }));
+        assert!(plugins.panel_asks_key());
         // it takes the next press, and shows no more asking for one
         assert!(plugins.panel_key(combo("k"), Arc::clone(&s)));
         assert!(plugins.panel().is_some_and(|p| !p.key_press));
+        assert_eq!(plugins.panel_status(), Some(crate::PluginPanelStatus::Rows { ring: false, key_press: false }));
+        assert!(!plugins.panel_asks_key());
         assert!(!plugins.panel_key(combo("k"), Arc::clone(&s)));
+        plugins.close_panel();
+        assert_eq!(plugins.panel_status(), None);
+        assert!(!plugins.panel_asks_key());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

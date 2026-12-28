@@ -154,7 +154,7 @@ impl Interface {
             && !self.pen_picking
             && !self.pen_held.iter().any(|&p| p)
             && !self.open.is_some_and(|p| self.modal(p))
-            && !self.prefs.plugins.panel().is_some_and(|p| p.key_press)
+            && !self.prefs.plugins.panel_asks_key()
     }
     pub(super) fn admit_command_palette(&mut self, ctx: &egui::Context, session: &CanvasSession, input: &Input) {
         if !std::mem::take(&mut self.commands_requested) {

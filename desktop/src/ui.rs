@@ -2795,11 +2795,12 @@ impl Interface {
         let (now, smoothly) = (Instant::now(), !crate::colour_drop::reduce_motion());
         let plugins = &self.prefs.plugins;
         // (a ring is under the pen at once)
-        let card = plugins.panel().map(|panel| (!panel.ring).then(|| egui::Id::unique("plugin panel"))); // i18n: literal
-        let id = match card {
-            Some(card) => card,
-            None if plugins.drawn_panel().is_some() => Some(egui::Id::unique("drawn panel")), // i18n: literal
-            None => plugins.web_panel().map(|_| egui::Id::unique("web panel card")),          // i18n: literal
+        use menrva_core::PluginPanelStatus;
+        let id = match plugins.panel_status() {
+            Some(PluginPanelStatus::Rows { ring: false, .. }) => Some(egui::Id::unique("plugin panel")), // i18n: literal
+            Some(PluginPanelStatus::Drawn) => Some(egui::Id::unique("drawn panel")), // i18n: literal
+            Some(PluginPanelStatus::Web) => Some(egui::Id::unique("web panel card")), // i18n: literal
+            _ => None,
         };
         if let Some(id) = id {
             let layer = egui::LayerId::new(egui::Order::Foreground, id);
@@ -4815,10 +4816,11 @@ impl Interface {
                 })
                 .collect()
         });
-        let mut asking = self.prefs.plugins.panel().is_some_and(|panel| panel.key_press);
         // the modifier keys held and let go by themselves: the keys to hold for a drag
         let held = ctx.input(|i| i.modifiers);
-        if let Some(press) = self.drag_keys.next(asking, !keys.is_empty(), held) {
+        let pressed = !keys.is_empty();
+        let mut asking = self.drag_keys.asking(pressed, held, || self.prefs.plugins.panel_asks_key());
+        if let Some(press) = self.drag_keys.next(asking, pressed, held) {
             self.tell_panel_key(ctx, session, press);
         }
         for (key, modifiers, repeat) in keys {
@@ -5047,6 +5049,12 @@ struct DragKeys {
 }
 
 impl DragKeys {
+    /// An idle frame without a held or released modifier needs no panel read. next still resets
+    /// its state on that frame, just as it does if a panel is asking but no key has been held.
+    fn asking(&self, pressed: bool, now: Modifiers, panel_asks: impl FnOnce() -> bool) -> bool {
+        (pressed || now.command || now.shift || now.alt || self.held.contains(&true)) && panel_asks()
+    }
+
     /// A frame with `now` held, another key pressed in it if `pressed`: the press to tell a panel
     /// `asking` for one, once they are all let go.
     fn next(&mut self, asking: bool, pressed: bool, now: Modifiers) -> Option<KeyCombo> {
@@ -6434,6 +6442,55 @@ mod tests {
         assert!((grown - 60.0).abs() < 0.1, "{shown:?}");
         assert_eq!(w.session.undo(), None, "nothing painted");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_plugin_panel_idle_key_projection_preserves_drag_state_and_every_pressed_key_route() {
+        // The old route always asked the panel before DragKeys::next. Compare actual calls to
+        // next with and without the new gate for every held/spoiled/asking/pressed/modifier state.
+        let mask = |bits: usize| [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0];
+        let mut reads = 0;
+        let mut cases = 0;
+        for tracked in 0..8 {
+            for spoiled in [false, true] {
+                for live in [false, true] {
+                    for pressed in [false, true] {
+                        for bits in 0..8 {
+                            let [command, shift, alt] = mask(bits);
+                            let now = Modifiers { command, shift, alt, ..Modifiers::NONE };
+                            let mut old = DragKeys { held: mask(tracked), spoiled };
+                            let mut new = DragKeys { held: old.held, spoiled };
+                            let asking = new.asking(pressed, now, || {
+                                reads += 1;
+                                live
+                            });
+                            if pressed {
+                                assert_eq!(asking, live, "every actual key retains its original route");
+                            }
+                            assert_eq!(new.next(asking, pressed, now), old.next(live, pressed, now));
+                            assert_eq!((new.held, new.spoiled), (old.held, old.spoiled));
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((cases, reads), (512, 508));
+        let mut keys = DragKeys::default();
+        let mut idle_reads = 0;
+        for _ in 0..1024 {
+            let asking = keys.asking(false, Modifiers::NONE, || {
+                idle_reads += 1;
+                true
+            });
+            assert!(keys.next(asking, false, Modifiers::NONE).is_none());
+        }
+        assert_eq!(idle_reads, 0);
+        let asking = keys.asking(false, Modifiers::SHIFT, || true);
+        assert!(keys.next(asking, false, Modifiers::SHIFT).is_none());
+        let asking = keys.asking(false, Modifiers::NONE, || true);
+        assert_eq!(keys.next(asking, false, Modifiers::NONE).unwrap().key, "drag");
+        println!("NATIVE PLUGIN IDLE KEY STATUS GATE AND DRAG PARITY EXECUTED");
     }
 
     #[test]

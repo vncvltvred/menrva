@@ -66,6 +66,15 @@ pub struct PluginPanel {
     pub at: Option<PanelPoint>,
 }
 
+/// The shape of the panel open, without its owned display data. Rust-only: the platforms'
+/// existing full panel records and their callbacks keep their interfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginPanelStatus {
+    Rows { ring: bool, key_press: bool },
+    Drawn,
+    Web,
+}
+
 impl PluginPanel {
     pub(crate) fn localize(&mut self, messages: &crate::i18n::PluginMessages) {
         crate::i18n::with_languages(|languages| {

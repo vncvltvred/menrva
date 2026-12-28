@@ -501,7 +501,7 @@ pub use pickers::{
 pub use plugin_canvas::{BadgeLine, PluginBadge, PluginCanvas, PluginExport, PluginKind, plugin_kind_badge};
 pub use plugin_file::read_plugin_file;
 pub use plugin_filter::PluginFilterShown;
-pub use plugin_panel::{PanelBrush, PanelPoint, PanelRow, PluginPanel};
+pub use plugin_panel::{PanelBrush, PanelPoint, PanelRow, PluginPanel, PluginPanelStatus};
 pub use plugin_registry::{
     PluginNote, PluginRegistry, PluginTurnedOff, PluginUpdate, ReadmeBlock, ReadmeRun, RegistryCard, RegistryLine,
     RegistryList, RegistryNetwork, RegistryOffer, RegistryPage, RegistryShow, RegistrySort, UpdateFailure,
