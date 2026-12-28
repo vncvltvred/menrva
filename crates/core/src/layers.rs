@@ -1685,6 +1685,23 @@ fn chosen_copy_trial(d: &Document) -> Option<(Document, Vec<(LayerId, LayerId)>)
     d.has_room(pairs.len()).then_some((trial, pairs))
 }
 
+/// Direct-row copy admission, including its existing pixel-layer budget.
+/// A stale row or mask is not duplicable. The disposable document also
+/// verifies the engine's actual contiguous unit before settling input.
+fn row_copy_trial(d: &Document, id: LayerId) -> Option<(Document, LayerId, Vec<(LayerId, LayerId)>)> {
+    if d.layer(id)?.kind == LayerKind::Mask {
+        return None;
+    }
+    let mask = d.mask_of(id);
+    let unit = d.pixel_layer_ids().filter(|&l| l == id || d.is_inside(l, id) || mask == Some(l)).count();
+    if !d.has_room(unit) {
+        return None;
+    }
+    let mut trial = d.clone();
+    let (copy, pairs) = trial.duplicate(id)?;
+    Some((trial, copy, pairs))
+}
+
 /// Only a successful chosen deletion is a document transition. The
 /// engine's unconditional clearing of picks stays on the trial on refusal.
 fn chosen_delete_trial(d: &Document) -> Option<Document> {
@@ -1748,25 +1765,20 @@ impl CanvasSession {
     /// A copy of layer `id` above it, and made current: an undo step called `name`, `then` seeing
     /// to the document with the copy in it. None if there is no room.
     pub(crate) fn duplicated(&self, id: u64, name: &str, then: impl FnOnce(&mut Document, LayerId)) -> Option<u64> {
+        let id = LayerId(id);
+        // A mask, deleted row or exhausted pixel budget is a refusal,
+        // not a boundary for the artist's provisional stroke.
+        row_copy_trial(&self.shared.lock().doc, id)?;
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        row_copy_trial(&st.doc, id)?;
         st.finish_stroke();
         st.settle();
         let before = st.doc.clone();
-        let unit = st.doc.layer(LayerId(id)).map_or(0, |_| {
-            st.doc
-                .pixel_layer_ids()
-                .filter(|&l| {
-                    l == LayerId(id) || st.doc.is_inside(l, LayerId(id)) || st.doc.mask_of(LayerId(id)) == Some(l)
-                })
-                .count()
-        });
-        if !st.doc.has_room(unit) {
-            return None;
-        }
-        let (copy, pairs) = st.doc.duplicate(LayerId(id))?;
-        then(&mut st.doc, copy);
+        let (mut trial, copy, pairs) = row_copy_trial(&before, id)?;
+        then(&mut trial, copy);
+        st.doc = trial;
         st.copies_made(&pairs);
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(name);
@@ -2361,6 +2373,39 @@ mod tests {
         assert_eq!(pairs[0].1, next.current());
         assert!(d.layer(pairs[0].1).is_none());
         assert!(!next.has_room(1));
+        assert_eq!(d, before);
+    }
+
+    #[test]
+    fn row_copy_trial_counts_mask_and_preserves_unissued_ids_at_capacity() {
+        use menrva_engine::document::{LayerId, MOST_LAYERS};
+        let mut d = Document::new(1, 1);
+        assert_eq!(d.layer_cap(), MOST_LAYERS);
+        let owner = d.current();
+        let mask = d.add_mask(owner).unwrap();
+        while d.has_room(2) {
+            d.add_layer();
+        }
+        assert!(d.has_room(1));
+        assert!(!d.has_room(2));
+        let before = d.clone();
+        assert!(super::row_copy_trial(&d, mask).is_none());
+        assert!(super::row_copy_trial(&d, LayerId(u64::MAX)).is_none());
+        assert!(super::row_copy_trial(&d, owner).is_none());
+        assert_eq!(d, before);
+        let current = d.current();
+        let (single, copy, pairs) = super::row_copy_trial(&d, current).unwrap();
+        assert_eq!(pairs, [(current, copy)]);
+        assert!(!single.has_room(1));
+        assert_eq!(d, before);
+        assert!(d.delete_layer(current));
+        let before = d.clone();
+        assert!(d.has_room(2));
+        let (masked, duplicate, pairs) = super::row_copy_trial(&d, owner).unwrap();
+        let duplicate_mask = masked.mask_of(duplicate).unwrap();
+        assert_eq!(pairs, [(owner, duplicate), (mask, duplicate_mask)]);
+        assert_ne!(duplicate_mask, mask);
+        assert!(!masked.has_room(1));
         assert_eq!(d, before);
     }
 

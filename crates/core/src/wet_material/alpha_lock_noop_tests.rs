@@ -1889,6 +1889,211 @@ fn actual_cross_domain_group_copy_refusal_does_not_close_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+fn row_copy_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native row copy and material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let owner = s.shared.lock().doc.current();
+    let mask = LayerId(s.add_mask(owner.0).unwrap());
+    assert!(s.select_layer(owner.0));
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 95_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    assert_eq!(before.document.current(), owner);
+    assert_eq!(before.document.mask_of(owner), Some(mask));
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+
+    // The actual direct API, unlike duplication of a chosen group,
+    // cannot independently copy a mask or a row that no longer exists.
+    let mut refused = before.document.clone();
+    assert!(refused.duplicate(mask).is_none());
+    assert!(refused.duplicate(LayerId(u64::MAX)).is_none());
+    assert_eq!(refused, before.document);
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    for id in [mask, LayerId(u64::MAX), mask] {
+        assert!(s.duplicate_layer(id.0).is_none());
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    }
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Real duplication of the owner with its mask still settles an
+    // unlifted pen by the old policy, creates exactly a raster pair,
+    // and retains every original chronological or legacy material byte.
+    activate();
+    let before_copy = actual(&s);
+    let mut expected = before_copy.document.clone();
+    let (copy, pairs) = expected.duplicate(owner).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0], (owner, copy));
+    assert_eq!(pairs[1].0, mask);
+    assert_eq!(expected.mask_of(copy), Some(pairs[1].1));
+    let p = points(69., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert_eq!(s.duplicate_layer(owner.0), Some(copy.0));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let copied = actual(&s);
+    assert_eq!(copied.document, expected);
+    same_material(&copied, &painted, owner);
+    for (from, to) in pairs {
+        let old = before_copy.layers.iter().find(|r| r.0 == from).unwrap();
+        let original = copied.layers.iter().find(|r| r.0 == from).unwrap();
+        let copy = copied.layers.iter().find(|r| r.0 == to).unwrap();
+        assert_eq!((&original.2, &original.3, &original.4), (&old.2, &old.3, &old.4));
+        assert_eq!(copy.2, old.2);
+        assert!(copy.3.is_none() && copy.4.is_empty());
+    }
+    assert_eq!(copied.history.0, before_copy.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    same_document_with_retained_ids(&before_copy.document, &undone.document);
+    row_bytes_equal(&undone, &before_copy);
+    assert!(s.redo().is_some());
+    let redone = actual(&s);
+    same_document_with_retained_ids(&copied.document, &redone.document);
+    row_bytes_equal(&redone, &copied);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_direct_row_copy_refusal_preserves_legacy_wet_pen() {
+    row_copy_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_direct_row_copy_refusal_preserves_aged_wet_pen_and_masked_raster_copy() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    row_copy_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_direct_row_copy_refusal_does_not_close_ordinary_pen() {
+    let g = gpu().expect("native ordinary pen and direct row copy requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let owner = s.shared.lock().doc.current();
+    let mask = LayerId(s.add_mask(owner.0).unwrap());
+    assert!(s.select_layer(owner.0));
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.9, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    for id in [mask, LayerId(u64::MAX)] {
+        assert!(s.duplicate_layer(id.0).is_none());
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    }
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let find = |a: &Actual, id: LayerId| a.layers.iter().position(|r| r.0 == id).unwrap();
+    assert_ne!(painted.layers[find(&painted, owner)].2, blank.layers[find(&blank, owner)].2);
+    assert_eq!(painted.layers[find(&painted, mask)].2, blank.layers[find(&blank, mask)].2);
+    // A real direct duplicate keeps the completed ordinary stroke
+    // and allocates its own independent undoable raster pair.
+    let mut expected = painted.document.clone();
+    let (copy, pairs) = expected.duplicate(owner).unwrap();
+    assert_eq!(s.duplicate_layer(owner.0), Some(copy.0));
+    let copied = actual(&s);
+    assert_eq!(copied.document, expected);
+    assert_eq!(copied.history.0, painted.history.0 + 1);
+    for (from, to) in pairs {
+        assert_eq!(copied.layers[find(&copied, to)].2, painted.layers[find(&painted, from)].2);
+    }
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    same_document_with_retained_ids(&painted.document, &undone.document);
+    row_bytes_equal(&undone, &painted);
+    assert_eq!(g.errors(), 0);
+}
+
 fn delete_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
     let g = gpu().expect("native delete admission material custody requires GPU"); // i18n: literal
     let s = new_canvas(&g, 96, 96);
