@@ -35,6 +35,11 @@ trap - EXIT
 # Other asset names remain unrelated; only the chosen stem needs two valid,
 # unambiguous architecture records.
 checksum_line='^([0-9a-f]{64}) [ *](.+)$'
+# GNU escapes backslash, newline and carriage return in filenames and
+# prefixes such a checksum line with a backslash. The selected assets are
+# ordinary names, but a complete escaped unrelated name must not be split.
+escaped_checksum_line='^\\([0-9a-f]{64}) [ *](.+)$'
+escaped_name='^([^\\]|\\[\\nr])+$'
 # GNU --tag uses SHA256 (filename) = digest, which the producer does not
 # emit. Recognize the complete tagged filename as an unsupported candidate,
 # not as a digest or a loose token. GNU may prefix the line with a backslash
@@ -81,6 +86,19 @@ while IFS= read -r line; do
       fi
     fi
     continue
+  fi
+  if [[ "$line" =~ $escaped_checksum_line ]]; then
+    file="${BASH_REMATCH[2]}"
+    if [[ "$file" =~ $escaped_name ]]; then
+      # Every permitted escape decodes to a character not present in any
+      # selected basename. A selected unescaped name in this non-producer
+      # form is still an unsupported candidate, not a valid record.
+      if candidate "$file"; then
+        seen["$file"]=1
+        invalid["$file"]=1
+      fi
+      continue
+    fi
   fi
   # Incomplete or malformed rows still fail closed for a named candidate.
   IFS=$' \t' read -r -a words <<<"$line"
