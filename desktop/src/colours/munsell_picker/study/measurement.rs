@@ -61,6 +61,7 @@ impl Default for Draft {
     }
 }
 const NUMERIC_BYTES: usize = 64;
+const SETUP_CHARS: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NumericRefusal {
@@ -199,6 +200,7 @@ struct Slot {
     record: Option<Measurement>,
     error: Option<DraftError>,
     numeric_refusals: [Option<NumericRefusal>; 5],
+    setup_refusal: Option<SetupRefusal>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AtlasReport {
@@ -235,6 +237,10 @@ struct Hits {
     spectral_entry: Option<egui::Rect>,
     spectral_back: Option<egui::Rect>,
     record: Option<egui::Rect>,
+    record_copy: Option<egui::Rect>,
+    setup: Option<egui::Rect>,
+    setup_id: Option<Id>,
+    a: Option<egui::Rect>,
     b: Option<egui::Rect>,
     declared: Option<egui::Rect>,
 }
@@ -245,23 +251,90 @@ fn field(ui: &mut Ui, name: &str, v: &mut String, limit: usize) -> egui::Respons
 }
 
 // Native TextEdit's char_limit truncates an insertion *after* deleting
-// the selected text. Keep a bounded complete edit transaction instead:
-// no partial numerical token ever reaches Draft::record or its receipt.
-struct NumericBuffer {
+// the selected text. The complete-edit transaction is shared, but byte
+// limits for numbers and Unicode-scalar limits for metadata are distinct.
+trait CompleteEditPolicy: Copy + 'static {
+    type Refusal: Copy + 'static;
+    fn offered(self, text: &str) -> Option<Self::Refusal>;
+    fn insertion(self, existing: &str, text: &str) -> Option<Self::Refusal>;
+    fn message(self, refusal: Self::Refusal) -> String;
+}
+
+#[derive(Clone, Copy)]
+struct NumericPolicy(usize);
+impl CompleteEditPolicy for NumericPolicy {
+    type Refusal = NumericRefusal;
+    fn offered(self, text: &str) -> Option<Self::Refusal> {
+        numeric_refusal_at(text, self.0)
+    }
+    fn insertion(self, existing: &str, text: &str) -> Option<Self::Refusal> {
+        let bytes = existing.len().saturating_add(text.len());
+        if bytes > self.0 { Some(NumericRefusal::Length(bytes)) } else { self.offered(text) }
+    }
+    fn message(self, refusal: Self::Refusal) -> String {
+        refusal.message_at(self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupRefusal {
+    Length,
+    Control,
+}
+#[derive(Clone, Copy)]
+struct SetupPolicy;
+impl CompleteEditPolicy for SetupPolicy {
+    type Refusal = SetupRefusal;
+    fn offered(self, text: &str) -> Option<Self::Refusal> {
+        // The existing field's limit was Unicode scalar values, not
+        // UTF-8 bytes. Any text above four bytes per scalar is too long
+        // without counting an unbounded offered string.
+        if text.len() > SETUP_CHARS * 4 || text.chars().count() > SETUP_CHARS {
+            Some(SetupRefusal::Length)
+        } else if text.chars().any(char::is_control) {
+            Some(SetupRefusal::Control)
+        } else {
+            None
+        }
+    }
+    fn insertion(self, existing: &str, text: &str) -> Option<Self::Refusal> {
+        if existing.len().saturating_add(text.len()) > SETUP_CHARS * 4
+            || existing.chars().count().saturating_add(text.chars().count()) > SETUP_CHARS
+        {
+            Some(SetupRefusal::Length)
+        } else {
+            self.offered(text)
+        }
+    }
+    fn message(self, refusal: Self::Refusal) -> String {
+        match refusal {
+            SetupRefusal::Length => {
+                menrva_core::tr("Setup ID exceeds 96 characters. Complete edit refused; previous text retained.")
+                    .to_owned()
+            }
+            SetupRefusal::Control => menrva_core::tr(
+                "Setup ID contains a control character or line break. Complete edit refused; previous text retained.",
+            )
+            .to_owned(),
+        }
+    }
+}
+
+struct CompleteEditBuffer<P: CompleteEditPolicy> {
     original: String,
     value: String,
-    limit: usize,
-    refusal: Option<NumericRefusal>,
+    policy: P,
+    refusal: Option<P::Refusal>,
 }
-impl NumericBuffer {
-    fn reject(&mut self, reason: NumericRefusal) {
+impl<P: CompleteEditPolicy> CompleteEditBuffer<P> {
+    fn reject(&mut self, reason: P::Refusal) {
         if self.refusal.is_none() {
             self.refusal = Some(reason);
         }
         self.value.clone_from(&self.original);
     }
 }
-impl TextBuffer for NumericBuffer {
+impl<P: CompleteEditPolicy> TextBuffer for CompleteEditBuffer<P> {
     fn is_mutable(&self) -> bool {
         true
     }
@@ -272,12 +345,7 @@ impl TextBuffer for NumericBuffer {
         if self.refusal.is_some() {
             return 0;
         }
-        let bytes = self.value.len().saturating_add(text.len());
-        if bytes > self.limit {
-            self.reject(NumericRefusal::Length(bytes));
-            return 0;
-        }
-        if let Some(reason) = numeric_refusal_at(text, self.limit) {
+        if let Some(reason) = self.policy.insertion(&self.value, text) {
             self.reject(reason);
             return 0;
         }
@@ -295,8 +363,8 @@ impl TextBuffer for NumericBuffer {
 
 // The single-line native paste path normalizes CR/LF to spaces before
 // calling TextBuffer. Consult original offered input at this exact field
-// owner as well, so a line break cannot turn into a valid numeric token.
-fn offered_numeric_text(event: &Event, id: Id, focused: bool, middle: bool) -> Option<&str> {
+// owner as well, so a line break cannot turn into a valid number or setup ID.
+fn offered_field_text(event: &Event, id: Id, focused: bool, middle: bool) -> Option<&str> {
     match event {
         Event::Paste(s) if focused => Some(s),
         Event::Text(s) if focused && s != "\n" && s != "\r" => Some(s),
@@ -336,16 +404,27 @@ pub(super) fn numeric_field_with_limit(
     owner: &str,
     limit: usize,
 ) -> egui::Response {
+    complete_field(ui, name, value, refused, owner, NumericPolicy(limit))
+}
+fn setup_field(ui: &mut Ui, name: &str, value: &mut String, refused: &mut Option<SetupRefusal>) -> egui::Response {
+    complete_field(ui, name, value, refused, "measurement setup id", SetupPolicy) // i18n: literal — stable widget identity.
+}
+
+fn complete_field<P: CompleteEditPolicy>(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut String,
+    refused: &mut Option<P::Refusal>,
+    owner: &str,
+    policy: P,
+) -> egui::Response {
     ui.label(name);
     let id = ui.make_persistent_id((owner, name));
     let focused = ui.memory(|m| m.has_focus(id));
     let middle = ui.ctx().read_response(id).is_some_and(|r| r.contains_pointer());
     let (raw_refusal, editing) = ui.input(|i| {
-        let reason = i
-            .events
-            .iter()
-            .filter_map(|e| offered_numeric_text(e, id, focused, middle))
-            .find_map(|s| numeric_refusal_at(s, limit));
+        let reason =
+            i.events.iter().filter_map(|e| offered_field_text(e, id, focused, middle)).find_map(|s| policy.offered(s));
         // Focus may arrive by Tab during the native widget's own pass.
         // Snapshot potential insertion frames, not idle frames.
         let editing = focused && !i.events.is_empty()
@@ -365,7 +444,7 @@ pub(super) fn numeric_field_with_limit(
     // Native state clones share the undoer. Snapshot it only on an edit
     // frame so a rejected paste cannot become an undo/redo entry.
     let undo = editing.then(|| previous_state.undoer());
-    let mut buffer = NumericBuffer { original: value.clone(), value: value.clone(), limit, refusal: raw_refusal };
+    let mut buffer = CompleteEditBuffer { original: value.clone(), value: value.clone(), policy, refusal: raw_refusal };
     let output = TextEdit::singleline(&mut buffer).id(id).desired_width((ui.available_width() - 4.).max(65.)).show(ui);
     let response = output.response.response;
     // The first visible middle-click target or a field gaining keyboard
@@ -377,8 +456,8 @@ pub(super) fn numeric_field_with_limit(
         let reason = ui.input(|i| {
             i.events
                 .iter()
-                .filter_map(|e| offered_numeric_text(e, id, newly_focused_edit, actual_middle))
-                .find_map(|s| numeric_refusal_at(s, limit))
+                .filter_map(|e| offered_field_text(e, id, newly_focused_edit, actual_middle))
+                .find_map(|s| policy.offered(s))
         });
         if let Some(reason) = reason {
             buffer.reject(reason);
@@ -401,7 +480,7 @@ pub(super) fn numeric_field_with_limit(
         *value = buffer.value;
     }
     if let Some(reason) = refused {
-        ui.label(reason.message_at(limit));
+        ui.label(policy.message(*reason));
     }
     response
 }
@@ -475,6 +554,8 @@ impl MeasurementState {
                 #[cfg(test)]
                 if i == 1 {
                     self.hits.b = Some(r.rect);
+                } else {
+                    self.hits.a = Some(r.rect);
                 }
             }
         });
@@ -540,7 +621,8 @@ impl MeasurementState {
             ui.label("Geometry");select(ui,"geometry",&mut d.geometry,&Geometry::ALL,Geometry::label);
             ui.label("Backing");select(ui,"backing",&mut d.backing,&Backing::ALL,Backing::label);
             ui.label("UV");select(ui,"uv",&mut d.uv,&Uv::ALL,Uv::label);
-            field(ui,"Setup ID (same instrument/reference, aperture, finish and protocol)",&mut d.setup,96);
+            let _setup = setup_field(ui,"Setup ID (same instrument/reference, aperture, finish and protocol)",&mut d.setup,&mut slot.setup_refusal);
+            #[cfg(test)] {self.hits.setup=Some(_setup.rect);self.hits.setup_id=Some(_setup.id);}
             ui.label("Unreported protocol is allowed for numerical atlas target comparison, but not matched A/B. A setup ID is your declaration, not an instrument certification.");
             ui.checkbox(&mut d.confirmed,"Confirm opaque, nonfluorescent, non-emissive sample and diffuser-relative values (bounded pilot)");
             if *d!=before{
@@ -551,7 +633,10 @@ impl MeasurementState {
             if refused{
                 ui.label("Correct the rejected numeric field before recording. Any recorded values below are the previous admitted sample.");
             }
-            let record=ui.add_enabled(!refused,egui::Button::new("Record numeric values"));
+            if slot.setup_refusal.is_some(){
+                ui.label(menrva_core::tr("Correct the rejected setup ID before recording. Any recorded values below belong to the previous admitted sample."));
+            }
+            let record=ui.add_enabled(!refused&&slot.setup_refusal.is_none(),egui::Button::new("Record numeric values"));
             #[cfg(test)]{self.hits.record=Some(record.rect);}
             if record.clicked(){
                 match d.record(){
@@ -564,13 +649,19 @@ impl MeasurementState {
             if let Some(m)=&slot.record{
                 ui.label("Recorded locally in this study only.");
                 ui.label(m.receipt());
-                if ui.button("Copy recorded coordinates").clicked(){ui.ctx().copy_text(m.receipt());}
+                let copy=ui.add_enabled(slot.setup_refusal.is_none(),egui::Button::new("Copy recorded coordinates"));
+                #[cfg(test)]{self.hits.record_copy=Some(copy.rect);}
+                if copy.clicked(){ui.ctx().copy_text(m.receipt());}
             }else{ui.label("No current admitted sample.");}
         });
         ui.separator();
         ui.strong("A/B difference — same declared condition only");
-        match (&self.slots[0].record, &self.slots[1].record) {
-            (Some(a), Some(b)) => match compare(a, b) {
+        let setup_refused = self.slots.iter().any(|slot| slot.setup_refusal.is_some());
+        match (setup_refused, &self.slots[0].record, &self.slots[1].record) {
+            (true, _, _) => {
+                ui.label(menrva_core::tr("Correct the rejected setup ID before comparing or copying A/B. Previous admitted samples and declarations are retained."));
+            }
+            (false, Some(a), Some(b)) => match compare(a, b) {
                 Ok(d) => {
                     ui.label(format!("{} → {}", a.name(), b.name()));
                     ui.label(d.receipt());
@@ -625,7 +716,7 @@ impl MeasurementState {
                     ui.label(e.message());
                 }
             },
-            _ => {
+            (false, _, _) => {
                 self.uncertainty.clear_pair();
                 self.y_uncertainty.clear_pair();
                 self.repeatability.clear_pair();
@@ -635,7 +726,9 @@ impl MeasurementState {
         ui.separator();
         ui.strong("Unadapted C / 1931 atlas comparison");
         ui.label("The atlas reference is an estimated numerical target (or ideal neutral), not a measured modern card. Selected and nearest results include outside-sRGB references. Signed differences are target minus sample.");
-        if let Some(m) = &self.slots[i].record {
+        if self.slots[i].setup_refusal.is_some() {
+            ui.label(menrva_core::tr("Correct the rejected setup ID before comparing or copying this numerical atlas report. Previous admitted results are retained."));
+        } else if let Some(m) = &self.slots[i].record {
             if let Some(c) = chips().get(candidate) {
                 ui.label(format!("Selected atlas target: {}", notation(c)));
             }
@@ -1306,6 +1399,226 @@ mod tests {
         assert_eq!(s.report.unwrap().result.unwrap(), (selected, nearest));
         eprintln!("NATIVE MEASUREMENT COPY SUBPRECISION NONZERO EXECUTED");
         eprintln!("NATIVE MEASUREMENT COPY EXACT CANONICAL ROUNDED ZERO RECEIPT EXECUTED");
+    }
+
+    #[test]
+    fn native_measurement_setup_complete_unicode_boundary_and_provenance() {
+        // Preserve the original Unicode-scalar grammar, not the 64-byte
+        // numerical token policy. This is the core's largest complete ID.
+        let full = "🖌".repeat(SETUP_CHARS);
+        assert_eq!(full.chars().count(), SETUP_CHARS);
+        assert_eq!(full.len(), SETUP_CHARS * 4);
+        assert_eq!(SetupPolicy.offered(&full), None);
+        let method = Method::new(Geometry::FortyFive0, Backing::Opaque, Uv::Controlled, &full).unwrap();
+        assert_eq!(method.setup(), full);
+        assert!(method.complete());
+        assert_eq!(SetupPolicy.offered(&format!("{full}x")), Some(SetupRefusal::Length));
+        assert_eq!(SetupPolicy.insertion(&full, "x"), Some(SetupRefusal::Length));
+        assert_eq!(SetupPolicy.offered("valid\tsetup"), Some(SetupRefusal::Control));
+        assert_eq!(SetupPolicy.offered(""), None);
+        let blank = Method::new(Geometry::FortyFive0, Backing::Opaque, Uv::Controlled, " ").unwrap();
+        assert!(blank.setup().is_empty() && !blank.complete());
+
+        // Execute the former, exact pinned native TextEdit limit against
+        // distinct full identifiers. Both formerly became the same
+        // admitted setup prefix, inventing an apparent same protocol.
+        let prefix = format!("{}-X", "測".repeat(94));
+        let full_a = format!("{prefix}/A");
+        let full_b = format!("{prefix}/B");
+        assert_eq!(prefix.chars().count(), SETUP_CHARS);
+        assert_eq!(full_a.chars().count(), SETUP_CHARS + 2);
+        assert_ne!(full_a, full_b);
+        let legacy_paste = |offered: &str| {
+            let ctx = Context::default();
+            let id = Id::new("former measurement setup edit");
+            let mut value = String::new();
+            for (i, events) in [vec![], vec![Event::Paste(offered.to_owned())]].into_iter().enumerate() {
+                let _ = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 200.))),
+                        time: Some((i + 1) as f64 / 60.),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.add(TextEdit::singleline(&mut value).id(id).char_limit(SETUP_CHARS)).request_focus();
+                    },
+                );
+            }
+            value
+        };
+        let a = legacy_paste(&full_a);
+        let b = legacy_paste(&full_b);
+        assert_eq!(a, prefix);
+        assert_eq!(b, prefix);
+        let old_a = Draft { setup: a, ..Draft::example(0) }.record().unwrap();
+        let old_b = Draft { setup: b, ..Draft::example(1) }.record().unwrap();
+        assert!(compare(&old_a, &old_b).is_ok(), "the truncated former UI falsely admitted a common setup");
+        assert_eq!(Draft { setup: full_a, ..Draft::example(0) }.record(), Err(DraftError::Invalid(Error::Metadata)));
+        assert_eq!(Draft { setup: full_b, ..Draft::example(1) }.record(), Err(DraftError::Invalid(Error::Metadata)));
+        eprintln!("NATIVE FORMER 96-SCALAR SETUP TRUNCATION AND EXACT CORE METADATA BOUND EXECUTED");
+    }
+
+    #[test]
+    fn native_measurement_setup_refusal_preserves_prior_pair_and_atlas_receipt() {
+        use egui::{FullOutput, Key, Shape};
+        fn has_text(shape: &Shape, words: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text() == words,
+                Shape::Vec(children) => children.iter().any(|s| has_text(s, words)),
+                _ => false,
+            }
+        }
+        let ctx = Context::default();
+        let candidate = lookup_notation("5R 4/6").unwrap();
+        let mut s = MeasurementState::default();
+        let prefix = format!("{}-X", "測".repeat(94));
+        let full_a = format!("{prefix}/A");
+        let full_b = format!("{prefix}/B");
+        let other = format!("{}-Y", "測".repeat(94));
+        assert_eq!(prefix.chars().count(), SETUP_CHARS);
+        assert!(prefix.len() > SETUP_CHARS);
+        assert_eq!(other.chars().count(), SETUP_CHARS);
+        for i in 0..2 {
+            s.slots[i].draft = Draft { setup: prefix.clone(), ..Draft::example(i) };
+        }
+        let mut time = 0.;
+        let mut frame = |state: &mut MeasurementState, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 2850.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| state.show(ui, candidate),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let key =
+            |key, pressed, modifiers| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        macro_rules! click {
+            ($field:ident) => {{
+                let at = s.hits.$field.unwrap().center();
+                let _ = frame(&mut s, pointer(at, true));
+                let out = frame(&mut s, pointer(at, false));
+                let _ = frame(&mut s, vec![]);
+                out
+            }};
+        }
+        macro_rules! all {
+            () => {{
+                let _ = frame(&mut s, vec![key(Key::A, true, ctrl), key(Key::A, false, ctrl)]);
+            }};
+        }
+        let pasted = |text: &str| vec![Event::Paste(text.to_owned())];
+        let no_copy = |out: FullOutput| {
+            assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+        };
+        let _ = frame(&mut s, vec![]);
+        let _ = frame(&mut s, vec![]);
+        let _ = click!(record);
+        let _ = click!(b);
+        let _ = click!(record);
+        let _ = click!(a);
+        let _ = click!(atlas);
+        assert_eq!(s.active, 0);
+        let admitted_a = s.slots[0].record.clone().unwrap();
+        let admitted_b = s.slots[1].record.clone().unwrap();
+        let difference = compare(&admitted_a, &admitted_b).unwrap();
+        let previous_report = s.report.unwrap();
+        assert_eq!(admitted_a.method().setup(), prefix);
+        assert_eq!(admitted_b.method().setup(), prefix);
+
+        let _ = click!(setup);
+        all!();
+        let id = s.hits.setup_id.unwrap();
+        let selection = TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(!selection.is_empty());
+        let refused = frame(&mut s, pasted(&full_a));
+        assert!(refused.shapes.iter().any(|r| has_text(&r.shape, &SetupPolicy.message(SetupRefusal::Length))));
+        assert_eq!(s.slots[0].setup_refusal, Some(SetupRefusal::Length));
+        assert_eq!(TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selection));
+        assert_eq!(s.slots[0].draft.setup, prefix);
+        assert_eq!(s.slots[0].record.as_ref(), Some(&admitted_a));
+        assert_eq!(s.slots[1].record.as_ref(), Some(&admitted_b));
+        assert_eq!(s.report, Some(previous_report));
+        assert!(s.hits.pair_copy.is_none() && s.hits.atlas.is_none());
+        no_copy(click!(record_copy));
+        let _ = click!(record);
+        assert_eq!(s.report, Some(previous_report), "rejected setup cannot record or relabel previous data");
+        assert_eq!(s.slots[0].record.as_ref(), Some(&admitted_a));
+
+        let _ = click!(setup);
+        all!();
+        let _ = frame(&mut s, pasted("apparatus\nother"));
+        assert_eq!(s.slots[0].setup_refusal, Some(SetupRefusal::Control));
+        assert_eq!(s.slots[0].draft.setup, prefix);
+        assert_eq!(s.report, Some(previous_report));
+        let _ = frame(&mut s, pasted(&prefix));
+        assert!(s.slots[0].setup_refusal.is_none());
+        assert_eq!(s.slots[0].draft.setup, prefix);
+        assert_eq!(s.slots[0].record.as_ref(), Some(&admitted_a));
+        assert_eq!(s.report, Some(previous_report), "identical complete correction preserves the prior calculation");
+        assert!(s.hits.pair_copy.is_some() && s.hits.atlas.is_some());
+
+        // Inside an already full Unicode ID, an insertion is not a
+        // replacement. The actual native selection/caret must survive.
+        let _ = click!(setup);
+        for k in [Key::Home, Key::ArrowRight, Key::ArrowRight] {
+            let _ = frame(&mut s, vec![key(k, true, Modifiers::NONE), key(k, false, Modifiers::NONE)]);
+        }
+        let caret = TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+        assert!(caret.is_empty() && caret.primary.index.0 > 0 && caret.primary.index.0 < SETUP_CHARS);
+        let _ = frame(&mut s, pasted("é"));
+        assert_eq!(s.slots[0].setup_refusal, Some(SetupRefusal::Length));
+        assert_eq!(TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(caret));
+        assert_eq!(s.slots[0].draft.setup, prefix);
+        assert_eq!(s.report, Some(previous_report));
+
+        // The other slot remains independently editable; its own
+        // distinct rejected suffix must not produce a same-setup report.
+        let _ = click!(b);
+        let _ = click!(setup);
+        all!();
+        let _ = frame(&mut s, pasted(&full_b));
+        assert_eq!(s.slots[0].setup_refusal, Some(SetupRefusal::Length));
+        assert_eq!(s.slots[1].setup_refusal, Some(SetupRefusal::Length));
+        assert_eq!(s.slots[1].draft.setup, prefix);
+        assert_eq!(s.slots[0].record.as_ref(), Some(&admitted_a));
+        assert_eq!(s.slots[1].record.as_ref(), Some(&admitted_b));
+        assert!(s.hits.pair_copy.is_none() && s.hits.atlas.is_none());
+        let _ = frame(&mut s, pasted(&prefix));
+        assert!(s.slots[1].setup_refusal.is_none());
+        assert!(s.hits.pair_copy.is_none(), "Sample A is still refused");
+        let _ = click!(a);
+        let _ = click!(setup);
+        all!();
+        let _ = frame(&mut s, pasted(&prefix));
+        assert!(s.slots.iter().all(|slot| slot.setup_refusal.is_none()));
+        assert_eq!(compare(s.slots[0].record.as_ref().unwrap(), s.slots[1].record.as_ref().unwrap()), Ok(difference));
+        let out = click!(pair_copy);
+        assert!(out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(t)
+            if t.contains(admitted_a.method().setup()) && t.contains(&difference.receipt()))));
+
+        // A different complete 96-character ID is a new declaration,
+        // not a truncation or rejection. Require a new actual Record,
+        // and retain the core's strict same-protocol comparison.
+        let _ = click!(setup);
+        all!();
+        let _ = frame(&mut s, pasted(&other));
+        assert_eq!(s.slots[0].draft.setup, other);
+        assert!(s.slots[0].record.is_none() && s.report.is_none());
+        assert!(s.hits.pair_copy.is_none());
+        let _ = click!(record);
+        let new_a = s.slots[0].record.as_ref().unwrap();
+        assert_eq!(new_a.method().setup(), other);
+        assert_eq!(compare(new_a, &admitted_b), Err(Error::IncompatibleMethod));
+        assert!(s.hits.pair_copy.is_none());
+        eprintln!("NATIVE MEASUREMENT COMPLETE SETUP EDIT, PRIOR RECORD CUSTODY AND EXACT DISTINCT PROTOCOL EXECUTED");
     }
 
     #[test]
