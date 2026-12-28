@@ -11,22 +11,57 @@ pub(super) enum Ground {
     Imported(Box<Reflectance>),
 }
 impl Ground {
-    pub(super) fn current(mode: GroundMode, ideal: f64, imported: Option<&Reflectance>) -> Option<Self> {
-        match mode {
-            GroundMode::Ideal => Some(Self::Ideal(ideal)),
-            GroundMode::Imported => imported.map(|r| Self::Imported(Box::new(r.clone()))),
-        }
-    }
-    fn values(&self) -> Spectrum {
+    fn borrowed(&self) -> GroundRef<'_> {
         match self {
-            Self::Ideal(v) => [*v; mix::N],
-            Self::Imported(r) => *r.values(),
+            Self::Ideal(v) => GroundRef::Ideal(*v),
+            Self::Imported(r) => GroundRef::Imported(r.as_ref()),
         }
     }
     fn label(&self) -> String {
+        self.borrowed().label()
+    }
+}
+
+/// Frame-local view of the actual admitted support. The frozen report
+/// still owns the full original receipt and all values independently.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum GroundRef<'a> {
+    Ideal(f64),
+    Imported(&'a Reflectance),
+}
+
+#[cfg(test)]
+thread_local! {
+    static FROZEN_IMPORTED_SUPPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> GroundRef<'a> {
+    pub(super) fn current(mode: GroundMode, ideal: f64, imported: Option<&'a Reflectance>) -> Option<Self> {
+        match mode {
+            GroundMode::Ideal => Some(Self::Ideal(ideal)),
+            GroundMode::Imported => imported.map(Self::Imported),
+        }
+    }
+    fn values(self) -> Spectrum {
+        match self {
+            Self::Ideal(v) => [v; mix::N],
+            Self::Imported(r) => *r.values(),
+        }
+    }
+    fn label(self) -> String {
         match self {
             Self::Ideal(v) => format!("Ideal uniform opaque support fraction {v:.17e}"),
             Self::Imported(r) => r.description(),
+        }
+    }
+    fn freeze(self) -> Ground {
+        match self {
+            Self::Ideal(v) => Ground::Ideal(v),
+            Self::Imported(r) => {
+                #[cfg(test)]
+                FROZEN_IMPORTED_SUPPORTS.with(|n| n.set(n.get() + 1));
+                Ground::Imported(Box::new(r.clone()))
+            }
         }
     }
 }
@@ -45,11 +80,11 @@ struct Report {
     evaluated_support: String,
 }
 impl Report {
-    fn current(&self, admitted: bool, slots: &[Option<Slot>; SLOTS], ground: Option<&Ground>) -> bool {
+    fn current(&self, admitted: bool, slots: &[Option<Slot>; SLOTS], ground: Option<GroundRef<'_>>) -> bool {
         admitted
             && slots.get(self.top_index).and_then(Option::as_ref) == Some(&self.top)
             && slots.get(self.lower_index).and_then(Option::as_ref) == Some(&self.lower)
-            && ground == Some(&self.ground)
+            && ground == Some(self.ground.borrowed())
     }
     fn source(s: &Slot) -> String {
         let p = s.protocol();
@@ -201,7 +236,7 @@ impl LayerPanel {
         }
         Some((slots.get(self.top)?.as_ref()?, slots.get(self.lower)?.as_ref()?))
     }
-    fn evaluate(&mut self, current: bool, slots: &[Option<Slot>; SLOTS], ground: Option<&Ground>) {
+    fn evaluate(&mut self, current: bool, slots: &[Option<Slot>; SLOTS], ground: Option<GroundRef<'_>>) {
         self.report = None;
         let outcome = (|| -> Result<Report, String> {
             let (top, lower) = self
@@ -217,7 +252,7 @@ impl LayerPanel {
                 lower_index: self.lower,
                 top: top.clone(),
                 lower: lower.clone(),
-                ground: ground.clone(),
+                ground: ground.freeze(),
                 result,
                 evaluated_sources: [top_source, lower_source],
                 evaluated_support: ground.label(),
@@ -240,12 +275,18 @@ impl LayerPanel {
         &self,
         current: bool,
         slots: &[Option<Slot>; SLOTS],
-        ground: Option<&Ground>,
+        ground: Option<GroundRef<'_>>,
     ) -> bool {
         self.report.as_ref().is_some_and(|r| r.current(current, slots, ground))
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, current: bool, slots: &[Option<Slot>; SLOTS], ground: Option<Ground>) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        current: bool,
+        slots: &[Option<Slot>; SLOTS],
+        ground: Option<GroundRef<'_>>,
+    ) {
         #[cfg(test)]
         {
             self.evaluate_rect = None;
@@ -300,7 +341,7 @@ impl LayerPanel {
             ));
         }
         ui.small(tr("Current opaque support for the next comparison"));
-        if let Some(g) = &ground {
+        if let Some(g) = ground {
             ui.small(g.label());
         } else {
             ui.small(tr("No admitted opaque support."));
@@ -314,7 +355,7 @@ impl LayerPanel {
             self.evaluate_rect = Some(evaluate.rect);
         }
         if evaluate.clicked() {
-            self.evaluate(current, slots, ground.as_ref());
+            self.evaluate(current, slots, ground);
         }
         if let Some(error) = &self.status {
             ui.label(error);
@@ -322,7 +363,7 @@ impl LayerPanel {
         let Some(r) = self.report.as_ref() else {
             return;
         };
-        if !r.current(current, slots, ground.as_ref()) {
+        if !r.current(current, slots, ground) {
             ui.colored_label(ui.visuals().warn_fg_color,tr("Frozen prior result: current selected sources, applied protocol or support changed. Recalculate explicitly for the new inputs."));
         } else {
             ui.small(tr("Result matches current admitted source/support identities; still a detached study."));
@@ -483,7 +524,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| p.show(ui, true, slots, Some(g.clone())),
+            |ui| p.show(ui, true, slots, Some(g.borrowed())),
         );
         let drew = !out.shapes.is_empty();
         out.textures_delta.clear();
@@ -531,10 +572,10 @@ mod tests {
         assert_eq!(report.evaluated_support, g.label());
         assert_eq!(report.evaluated_sources[0], Report::source(slots[0].as_ref().unwrap()));
         assert_eq!(slots, original);
-        assert!(report.current(true, &slots, Some(&g)));
+        assert!(report.current(true, &slots, Some(g.borrowed())));
         let different_g = Ground::Ideal(0.6);
         frame(&ctx, &mut p, &slots, different_g.clone(), vec![]);
-        assert!(!p.report.as_ref().unwrap().current(true, &slots, Some(&different_g)));
+        assert!(!p.report.as_ref().unwrap().current(true, &slots, Some(different_g.borrowed())));
         assert_eq!(p.report.as_ref().unwrap().evaluated_support, g.label());
         let r = p.copy_rect.unwrap();
         assert!(
@@ -562,7 +603,7 @@ mod tests {
         let mut removed = slots.clone();
         removed[1] = None;
         frame(&ctx, &mut p, &removed, g.clone(), vec![]);
-        assert!(!p.report.as_ref().unwrap().current(true, &removed, Some(&g)));
+        assert!(!p.report.as_ref().unwrap().current(true, &removed, Some(g.borrowed())));
         let r = p.evaluate_rect.unwrap();
         click(&ctx, &mut p, &removed, g, r);
         assert_eq!(
@@ -615,7 +656,7 @@ mod tests {
                     // Same source extraction and actual child view as the
                     // parent Pigment Lab's finite-backing collapsing section.
                     let current = parent.protocol_current();
-                    let support = Ground::current(parent.ground_mode, parent.ideal_ground, parent.ground.as_ref());
+                    let support = GroundRef::current(parent.ground_mode, parent.ideal_ground, parent.ground.as_ref());
                     parent.finite_backing_panel.show(ui, current, &parent.pigments, support);
                 },
             );
@@ -787,6 +828,185 @@ mod tests {
     }
 
     #[test]
+    fn native_finite_backing_warm_imported_support_is_borrowed_and_frozen_only_on_evaluate() {
+        let parent = PigmentPanel::default();
+        let slots = parent.pigments.clone();
+        let method =
+            Method::new(Geometry::FortyFive0, MeasuredBacking::Opaque, Uv::Controlled, "Same admitted setup").unwrap();
+        let support = |spelling: &str| {
+            let mut csv = String::from("wavelength_nm,reflectance_fraction\n");
+            for nm in mix::wavelengths() {
+                let _ = writeln!(csv, "{nm},{spelling}");
+            }
+            Reflectance::from_csv(
+                "Same admitted source",
+                csv.as_bytes(),
+                method.clone(),
+                MeasureOrigin::Synthetic,
+                true,
+            )
+            .unwrap()
+        };
+        let source = support("0.25");
+        let replacement = support(".25");
+        assert_eq!(source.values(), replacement.values());
+        assert_ne!(source.receipt().sha256(), replacement.receipt().sha256());
+        assert_eq!(source.method(), replacement.method());
+
+        let (former_ctx, current_ctx) = (Context::default(), Context::default());
+        crate::look::install_fonts_now(&former_ctx);
+        crate::look::install_fonts_now(&current_ctx);
+        let (mut former, mut current) = (LayerPanel::default(), LayerPanel::default());
+        let former_copies = std::cell::Cell::new(0);
+        let borrowed_passes = std::cell::Cell::new(0);
+        let draw = |ctx: &Context,
+                    panel: &mut LayerPanel,
+                    ground: Option<&Reflectance>,
+                    old: bool,
+                    time: f64,
+                    events: Vec<Event>| {
+            ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1250., 2100.))),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    if old {
+                        // Literal former Ground::current imported route, at the same rendered pass.
+                        let owned = ground.map(|r| {
+                            former_copies.set(former_copies.get() + 1);
+                            Ground::Imported(Box::new(r.clone()))
+                        });
+                        panel.show(ui, true, &slots, owned.as_ref().map(Ground::borrowed));
+                    } else {
+                        let borrowed = GroundRef::current(GroundMode::Imported, 0.5, ground);
+                        if let Some(GroundRef::Imported(r)) = borrowed {
+                            assert!(
+                                std::ptr::eq(r, ground.unwrap()),
+                                "the actual admitted source, not a translated or cloned record"
+                            );
+                            borrowed_passes.set(borrowed_passes.get() + 1);
+                        } else {
+                            assert!(ground.is_none());
+                        }
+                        panel.show(ui, true, &slots, borrowed);
+                    }
+                },
+            )
+        };
+        let mut time = 0.;
+        let mut pair =
+            |former: &mut LayerPanel, current: &mut LayerPanel, ground: Option<&Reflectance>, events: Vec<Event>| {
+                time += 1. / 60.;
+                let a = draw(&former_ctx, former, ground, true, time, events.clone());
+                let b = draw(&current_ctx, current, ground, false, time, events);
+                assert_eq!(a.shapes, b.shapes, "exact actual native source label, chart, status and control shapes");
+                assert_eq!(former.evaluate_rect, current.evaluate_rect);
+                assert_eq!(former.copy_rect, current.copy_rect);
+                (a, b)
+            };
+        let pointer = |at: Pos2, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        FROZEN_IMPORTED_SUPPORTS.with(|n| n.set(0));
+        for _ in 0..3 {
+            pair(&mut former, &mut current, Some(&source), vec![]);
+        }
+        assert_eq!(FROZEN_IMPORTED_SUPPORTS.with(|n| n.get()), 0);
+        assert!(former.report.is_none() && current.report.is_none());
+        let at = current.evaluate_rect.unwrap().center();
+        pair(&mut former, &mut current, Some(&source), pointer(at, true));
+        pair(&mut former, &mut current, Some(&source), pointer(at, false));
+        assert_eq!(FROZEN_IMPORTED_SUPPORTS.with(|n| n.get()), 2, "one freeze for each explicit successful comparison");
+        let report = current.report.as_ref().unwrap();
+        let GroundRef::Imported(frozen) = report.ground.borrowed() else {
+            panic!("owned imported report");
+        };
+        assert_eq!(frozen, &source);
+        assert!(!std::ptr::eq(frozen, &source));
+        assert_eq!(report.result, former.report.as_ref().unwrap().result);
+        let old_text = report.text();
+        let frozen_sources = report.evaluated_sources.clone();
+        assert_eq!(report.evaluated_support, source.description());
+        assert_eq!(old_text, former.report.as_ref().unwrap().text());
+
+        let before_copies = former_copies.get();
+        let before_borrows = borrowed_passes.get();
+        for _ in 0..8 {
+            let (a, b) = pair(&mut former, &mut current, Some(&source), vec![]);
+            let a_jobs = former_ctx.tessellate(a.shapes, a.pixels_per_point);
+            let b_jobs = current_ctx.tessellate(b.shapes, b.pixels_per_point);
+            assert!(!a_jobs.is_empty());
+            assert_eq!(a_jobs.len(), b_jobs.len());
+            for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                assert_eq!(a.clip_rect, b.clip_rect);
+                let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) = (&a.primitive, &b.primitive)
+                else {
+                    panic!("native ordinary scientific chart and text meshes");
+                };
+                assert_eq!(a.texture_id, b.texture_id);
+                assert_eq!(a.indices, b.indices);
+                assert_eq!(a.vertices, b.vertices);
+            }
+        }
+        assert!(former_copies.get() - before_copies >= 8);
+        assert_eq!(former_copies.get() - before_copies, borrowed_passes.get() - before_borrows);
+        assert_eq!(
+            FROZEN_IMPORTED_SUPPORTS.with(|n| n.get()),
+            2,
+            "no idle imported support or report copy on current path"
+        );
+
+        // Same numeric grid, distinct exact admitted receipt: keep the
+        // previous frozen result stale, and copy its original unchanged report.
+        pair(&mut former, &mut current, Some(&replacement), vec![]);
+        assert!(!current.report.as_ref().unwrap().current(true, &slots, Some(GroundRef::Imported(&replacement))));
+        assert_eq!(current.report.as_ref().unwrap().text(), old_text);
+        assert_eq!(current.report.as_ref().unwrap().evaluated_support, source.description());
+        assert_eq!(current.report.as_ref().unwrap().evaluated_sources, frozen_sources);
+        let at = current.copy_rect.unwrap().center();
+        pair(&mut former, &mut current, Some(&replacement), pointer(at, true));
+        let (a, b) = pair(&mut former, &mut current, Some(&replacement), pointer(at, false));
+        for output in [a, b] {
+            assert!(
+                output
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, OutputCommand::CopyText(text) if text == &old_text))
+            );
+        }
+        assert_eq!(FROZEN_IMPORTED_SUPPORTS.with(|n| n.get()), 2);
+        // Missing support cannot replace a frozen report or clone anything.
+        let before_copies = former_copies.get();
+        pair(&mut former, &mut current, None, vec![]);
+        let at = current.evaluate_rect.unwrap().center();
+        pair(&mut former, &mut current, None, pointer(at, true));
+        pair(&mut former, &mut current, None, pointer(at, false));
+        assert_eq!(current.report.as_ref().unwrap().text(), old_text);
+        assert_eq!(former_copies.get(), before_copies);
+        assert_eq!(FROZEN_IMPORTED_SUPPORTS.with(|n| n.get()), 2);
+        // Explicit successful recalculation is the only new owner copy.
+        pair(&mut former, &mut current, Some(&replacement), vec![]);
+        let at = current.evaluate_rect.unwrap().center();
+        pair(&mut former, &mut current, Some(&replacement), pointer(at, true));
+        pair(&mut former, &mut current, Some(&replacement), pointer(at, false));
+        assert_eq!(FROZEN_IMPORTED_SUPPORTS.with(|n| n.get()), 4);
+        let report = current.report.as_ref().unwrap();
+        assert!(report.current(true, &slots, Some(GroundRef::Imported(&replacement))));
+        assert!(report.text().contains(replacement.receipt().sha256()));
+        assert_eq!(report.evaluated_support, replacement.description());
+        assert_eq!(report.evaluated_sources, frozen_sources);
+        assert_ne!(report.text(), old_text);
+        assert_eq!(report.text(), former.report.as_ref().unwrap().text());
+    }
+
+    #[test]
     fn native_finite_backing_admitted_csv_and_spectral_support_exact_custody() {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
@@ -837,7 +1057,7 @@ mod tests {
         assert_eq!((report.top.clone(), report.lower.clone()), (top, lower));
         assert_eq!(report.ground, g);
         assert_eq!(report.result.bands.iter().map(|b| b.support).collect::<Vec<_>>(), actual.values().to_vec());
-        assert!(report.current(true, &slots, Some(&g)));
+        assert!(report.current(true, &slots, Some(g.borrowed())));
         assert!(report.text().contains(&layers::csv_source_sha256(&report.top).unwrap()));
         // Same name and coefficients, different original CSV bytes: not
         // interchangeable with the frozen exact source identity.
@@ -845,7 +1065,7 @@ mod tests {
         let old = report.top.coefficients().clone();
         assert_eq!(new.coefficients(), &old);
         let replaced = [Some(new), slots[1].clone(), None, None];
-        assert!(!report.current(true, &replaced, Some(&g)));
-        assert!(!report.current(false, &slots, Some(&g)));
+        assert!(!report.current(true, &replaced, Some(g.borrowed())));
+        assert!(!report.current(false, &slots, Some(g.borrowed())));
     }
 }

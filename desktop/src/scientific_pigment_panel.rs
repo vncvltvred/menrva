@@ -752,7 +752,7 @@ impl PigmentPanel {
 
         let _backing_layers = ui.collapsing(tr("Finite spectral backing layers"), |ui| {
             let current = self.protocol_current();
-            let support = backing_layers::Ground::current(self.ground_mode, self.ideal_ground, self.ground.as_ref());
+            let support = backing_layers::GroundRef::current(self.ground_mode, self.ideal_ground, self.ground.as_ref());
             self.finite_backing_panel.show(ui, current, &self.pigments, support);
         });
         #[cfg(test)]
@@ -1017,8 +1017,8 @@ mod tests {
         let r = p.finite_backing_panel.evaluate_rect.unwrap();
         assert_eq!(click(&ctx, &mut p, true, r).0, None);
         assert_eq!(p.finite_backing_panel.fixture_study().unwrap().bands.len(), mix::N);
-        let ground = backing_layers::Ground::current(p.ground_mode, p.ideal_ground, p.ground.as_ref());
-        assert!(p.finite_backing_panel.fixture_current(p.protocol_current(), &p.pigments, ground.as_ref()));
+        let ground = backing_layers::GroundRef::current(p.ground_mode, p.ideal_ground, p.ground.as_ref());
+        assert!(p.finite_backing_panel.fixture_current(p.protocol_current(), &p.pigments, ground));
         assert_eq!(p.pigments, slots);
         assert_eq!(p.weights, weights);
         assert_eq!(p.protocol, protocol);
@@ -1028,8 +1028,8 @@ mod tests {
         p.ideal_ground = 0.23;
         p.changed();
         let _ = frame(&ctx, &mut p, true, vec![]);
-        let ground = backing_layers::Ground::current(p.ground_mode, p.ideal_ground, p.ground.as_ref());
-        assert!(!p.finite_backing_panel.fixture_current(p.protocol_current(), &p.pigments, ground.as_ref()));
+        let ground = backing_layers::GroundRef::current(p.ground_mode, p.ideal_ground, p.ground.as_ref());
+        assert!(!p.finite_backing_panel.fixture_current(p.protocol_current(), &p.pigments, ground));
         assert_eq!(p.finite_backing_panel.fixture_study().unwrap().bands.len(), mix::N);
     }
 
