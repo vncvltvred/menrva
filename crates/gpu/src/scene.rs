@@ -274,9 +274,15 @@ impl Orbit {
     /// Facing the model's front (from +z) square on, its middle in the middle, as far back as a
     /// model scaled to a largest side of 4 is seen from 8 off.
     pub fn framing(mesh: &Mesh) -> Orbit {
-        let (lo, hi) = mesh.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
+        let bounds = mesh.bounds();
+        Self::framing_from_bounds(bounds, Self::unit_from_bounds(bounds))
+    }
+
+    /// Framing from the same whole-mesh bounds used to derive `unit`.
+    fn framing_from_bounds(bounds: Option<([f32; 3], [f32; 3])>, unit: f32) -> Orbit {
+        let (lo, hi) = bounds.unwrap_or(([-1.0; 3], [1.0; 3]));
         let target = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
-        Orbit { target, rotation: UNTURNED, distance: FRAMED_DISTANCE * Orbit::unit(mesh), fov: FIELD_OF_VIEW }
+        Orbit { target, rotation: UNTURNED, distance: FRAMED_DISTANCE * unit, fov: FIELD_OF_VIEW }
     }
 
     /// The camera turned `yaw` about the upright axis, then tilted `pitch` up (radians).
@@ -313,7 +319,11 @@ impl Orbit {
 
     /// The model's length that counts as one in framing: its largest side over 4.
     pub fn unit(mesh: &Mesh) -> f32 {
-        let (lo, hi) = mesh.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
+        Self::unit_from_bounds(mesh.bounds())
+    }
+
+    fn unit_from_bounds(bounds: Option<([f32; 3], [f32; 3])>) -> f32 {
+        let (lo, hi) = bounds.unwrap_or(([-1.0; 3], [1.0; 3]));
         let largest = hi.iter().zip(lo).map(|(h, l)| h - l).fold(0.0f32, f32::max);
         (largest / FRAMED_SIDE).max(1e-6)
     }
@@ -1043,6 +1053,12 @@ impl MeshView {
         });
         // the environment behind the model: drawn first, over everything, under the model
         let backdrop = MeshView::backdrop_pipeline(gpu, &view_layout, format, samples);
+        // One immutable whole-mesh bounds snapshot serves the camera, studio
+        // center/floor and lighting unit. Framing's empty default box has
+        // the same +0 center as the studio's old empty fallback.
+        let bounds = mesh.bounds();
+        let unit = Orbit::unit_from_bounds(bounds);
+        let orbit = Orbit::framing_from_bounds(bounds, unit);
         MeshView {
             vertices: vertex_buffer,
             indices: index_buffer,
@@ -1079,10 +1095,8 @@ impl MeshView {
             exposure: 1.0,
             grid: None,
             grid_draw: None,
-            middle: mesh
-                .bounds()
-                .map_or([0.0; 3], |(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]),
-            floor: mesh.bounds().map_or(-1.0, |(lo, _)| lo[1]),
+            middle: orbit.target,
+            floor: bounds.map_or(-1.0, |(lo, _)| lo[1]),
             studio_draw: None,
             lights: Light::DEFAULTS.to_vec(),
             light_turn: UNTURNED,
@@ -1090,10 +1104,10 @@ impl MeshView {
             submeshes: mesh.submeshes.iter().map(|m| (m.part, (m.first * 3) as u32, (m.count * 3) as u32)).collect(),
             hidden: vec![false; mesh.submeshes.len()],
             unpainted: Vec::new(),
-            unit: Orbit::unit(mesh),
+            unit,
             format,
             convert: None,
-            orbit: Orbit::framing(mesh),
+            orbit,
             paint_through: false,
             within: None,
             selection: None,
@@ -4090,6 +4104,180 @@ fn mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Independent spelling of the former construction's five bounds folds;
+    // do not use either new helper to produce the expected camera fields.
+    fn former_framing_unit(mesh: &Mesh) -> f32 {
+        let (lo, hi) = mesh.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
+        let largest = hi.iter().zip(lo).map(|(h, l)| h - l).fold(0.0f32, f32::max);
+        (largest / FRAMED_SIDE).max(1e-6)
+    }
+
+    fn former_mesh_framing(mesh: &Mesh) -> ([f32; 3], f32, f32, Orbit) {
+        let middle = mesh
+            .bounds()
+            .map_or([0.0; 3], |(lo, hi)| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0]);
+        let floor = mesh.bounds().map_or(-1.0, |(lo, _)| lo[1]);
+        let unit = former_framing_unit(mesh);
+        let (lo, hi) = mesh.bounds().unwrap_or(([-1.0; 3], [1.0; 3]));
+        let target = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+        let orbit = Orbit {
+            target,
+            rotation: UNTURNED,
+            distance: FRAMED_DISTANCE * former_framing_unit(mesh),
+            fov: FIELD_OF_VIEW,
+        };
+        (middle, floor, unit, orbit)
+    }
+
+    // Rust does not promise a particular NaN payload for arithmetic on
+    // malformed inputs. Every other value (including signed zero) stays exact.
+    fn framing_value_bits(value: f32) -> u32 {
+        if value.is_nan() { f32::NAN.to_bits() } else { value.to_bits() }
+    }
+
+    fn framing_orbit_bits(orbit: Orbit) -> ([u32; 3], [u32; 4], u32, u32) {
+        (
+            orbit.target.map(framing_value_bits),
+            orbit.rotation.map(framing_value_bits),
+            framing_value_bits(orbit.distance),
+            framing_value_bits(orbit.fov),
+        )
+    }
+
+    #[test]
+    fn reused_model_framing_bounds_match_all_former_scan_fields_bitwise() {
+        use menrva_engine::mesh::Vertex;
+        let check = |positions: Vec<[f32; 3]>| {
+            let mesh = Mesh {
+                vertices: positions
+                    .into_iter()
+                    .map(|position| Vertex { position, normal: [0.0, 0.0, 1.0], uv: [0.0; 2] })
+                    .collect(),
+                ..Mesh::default()
+            };
+            let (middle, floor, unit, old_orbit) = former_mesh_framing(&mesh);
+            let bounds = mesh.bounds();
+            let new_unit = Orbit::unit_from_bounds(bounds);
+            let new_orbit = Orbit::framing_from_bounds(bounds, new_unit);
+            assert_eq!(middle.map(framing_value_bits), new_orbit.target.map(framing_value_bits));
+            assert_eq!(framing_value_bits(floor), framing_value_bits(bounds.map_or(-1.0, |(lo, _)| lo[1])));
+            assert_eq!(framing_value_bits(unit), framing_value_bits(new_unit));
+            assert_eq!(framing_orbit_bits(old_orbit), framing_orbit_bits(new_orbit));
+            // The existing public entry points retain their exact results too.
+            assert_eq!(framing_value_bits(Orbit::unit(&mesh)), framing_value_bits(unit));
+            assert_eq!(framing_orbit_bits(Orbit::framing(&mesh)), framing_orbit_bits(old_orbit));
+        };
+        for positions in [
+            vec![],
+            vec![[-0.0, 0.0, -0.0]],
+            vec![[0.0, -0.0, 0.0], [-0.0, 0.0, -0.0]],
+            vec![[3.0, -8.0, -0.125], [20.0, -1.0, 2.0], [-5.0, -11.0, 0.0]],
+            vec![[1e-12, -1e-12, 0.0], [2e-12, 1e-12, -1e-12]],
+            vec![[f32::MAX, -f32::MAX, 4.0], [f32::MAX / 2.0, 0.0, -f32::MAX]],
+            // Preserve the old arithmetic behavior of the public wrappers even
+            // for arbitrary malformed synthetic Mesh values; no GPU uses these.
+            vec![[f32::from_bits(0x7fc01234), -0.0, f32::INFINITY]],
+            vec![[f32::NAN, 2.0, 3.0], [0.0, f32::NEG_INFINITY, f32::NAN]],
+        ] {
+            check(positions);
+        }
+        let mut seed = 0x122e15a5u32;
+        for n in 0..128 {
+            let positions = (0..(n * 17) % 513)
+                .map(|_| {
+                    std::array::from_fn::<_, 3, _>(|i| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let v = (seed as i32) as f32 / 100000.0;
+                        v * [1.0, 0.125, 17.0][i] + [3.0, -42.0, 17.0][i]
+                    })
+                })
+                .collect();
+            check(positions);
+        }
+    }
+
+    #[test]
+    fn native_mesh_constructor_single_framing_snapshot_keeps_model_and_studio_pixels() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED NATIVE MESH FRAMING SNAPSHOT GPU") };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut mesh = Mesh::default();
+        // Asymmetric and displaced, including an unreferenced vertex which the
+        // former whole-mesh bounds also include. Two visible colored triangles.
+        for (part, positions) in [
+            [[-6.0, -4.0, 0.0], [0.0, -4.0, 0.0], [-3.0, 5.0, 0.0]],
+            [[1.0, -3.0, 1.0], [9.0, -3.0, 1.0], [5.0, 5.0, 1.0]],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let base = mesh.vertices.len() as u32;
+            for (position, uv) in positions.into_iter().zip([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]]) {
+                mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+            }
+            let name = format!("part {part}");
+            mesh.triangles.push([base, base + 1, base + 2]);
+            mesh.parts.push(Part { material: name.clone(), first: part, count: 1 });
+            mesh.submeshes.push(Submesh { name, part, first: part, count: 1 });
+        }
+        mesh.vertices.push(Vertex { position: [13.0, 7.0, -6.0], normal: [0.0, 0.0, 1.0], uv: [0.0; 2] });
+        let (middle, floor, unit, orbit) = former_mesh_framing(&mesh);
+        let mut view = MeshView::with_samples(&gpu, &mesh, 16, format, 1);
+        assert_eq!(view.middle.map(f32::to_bits), middle.map(f32::to_bits));
+        assert_eq!(view.floor.to_bits(), floor.to_bits());
+        assert_eq!(view.unit.to_bits(), unit.to_bits());
+        assert_eq!(framing_orbit_bits(view.orbit), framing_orbit_bits(orbit));
+        assert_eq!(
+            framing_orbit_bits(view.studio_orbit()),
+            framing_orbit_bits(Orbit {
+                target: middle,
+                rotation: Orbit::rotation_of(0.0, STUDIO_PITCH),
+                distance: STUDIO_DISTANCE * unit,
+                fov: FIELD_OF_VIEW
+            })
+        );
+        view.show_environment(&gpu, false);
+        assert!(view.set_albedo(&gpu, 0, &[192u8, 48, 90, 255].repeat(16 * 16)));
+        assert!(view.set_albedo(&gpu, 1, &[30u8, 164, 108, 255].repeat(16 * 16)));
+        let model = |view: &mut MeshView| view.picture(&gpu, 160, 120, [0.0; 4]).unwrap();
+        let target = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("native single model framing studio"),
+            size: wgpu::Extent3d { width: 160, height: 120, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let surface = target.create_view(&Default::default());
+        let studio = |view: &mut MeshView| {
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("native framing studio render"),
+            });
+            let orbit = view.studio_orbit();
+            view.render_studio(&gpu, &mut encoder, &surface, 160, 120, [0.12, 0.17, 0.25, 1.0], orbit);
+            gpu.queue.submit([encoder.finish()]);
+            read_texture(&gpu, &target, 160, 120).unwrap()
+        };
+        let first = model(&mut view);
+        assert!(first.chunks_exact(4).any(|p| p[3] == 255));
+        assert!(first.chunks_exact(4).any(|p| p[3] == 0));
+        let first_studio = studio(&mut view);
+        assert!(first_studio.chunks_exact(4).any(|p| p != &first_studio[..4]));
+
+        // Re-render using the independently computed old constructor fields
+        // explicitly installed as the camera/floor/light inputs.
+        view.middle = middle;
+        view.floor = floor;
+        view.unit = unit;
+        view.orbit = orbit;
+        assert_eq!(model(&mut view), first);
+        assert_eq!(studio(&mut view), first_studio);
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("ACTUAL MESH FRAMING SNAPSHOT NATIVE EXECUTED: model and studio full RGBA, exact former fields");
+    }
 
     #[test]
     fn viewport_range_snapshot_keeps_exact_order_for_every_small_visibility_mask() {
