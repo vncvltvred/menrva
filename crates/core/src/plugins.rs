@@ -5729,6 +5729,71 @@ mod tests {
     }
 
     #[test]
+    fn actual_clipped_filter_merge_many_evaluates_invert_and_undo_restores_editable_filter() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use menrva_engine::document::LayerId;
+        const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
+        let dir = store("clipped-filter-merge-many");
+        let plugins = app_at(&dir);
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        let gpu = gpu().expect("native clipped filter merge requires GPU"); // i18n: literal
+        for picked in [false, true] {
+            let s = new_canvas(&gpu, 32, 32);
+            s.use_plugins(Arc::clone(&plugins));
+            let receiver = s.shared.lock().doc.current();
+            s.set_color(1., 1., 1.);
+            assert!(s.fill_layer(receiver.0));
+            let base = LayerId(s.add_layer());
+            s.set_color(1., 0., 0.);
+            assert!(s.fill_layer(base.0));
+            let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+            assert_ne!(filter.0, 0);
+            assert!(s.set_layer_clipped(filter.0, true));
+            if picked {
+                assert!(s.pick_layer(base.0) && s.pick_layer(receiver.0));
+            }
+            let (before, history, image) = {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                (st.doc.clone(), c.history_at().0, c.read_composite(g).unwrap())
+            };
+            assert!(image.chunks_exact(4).all(|px| px == [0, 255, 255, 255]));
+            assert!(if picked { s.merge_picked() } else { s.merge_between(filter.0, receiver.0) });
+            let merged = {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                assert_eq!(c.history_at().0, history + 1);
+                assert!(st.doc.layer(base).is_none() && st.doc.layer(filter).is_none());
+                assert_eq!(c.read_layer(g, receiver).unwrap(), image);
+                assert_eq!(c.read_composite(g).unwrap(), image);
+                st.doc.clone()
+            };
+            assert!(s.undo().is_some());
+            {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                assert_eq!(st.doc, before);
+                assert_eq!(st.doc.layer(filter).unwrap().filter, before.layer(filter).unwrap().filter);
+                assert!(st.doc.layer(filter).unwrap().clipped);
+                assert_eq!(c.read_layer(g, receiver).unwrap(), vec![255; 32 * 32 * 4]);
+                assert_eq!(c.read_layer(g, base).unwrap(), [255, 0, 0, 255].repeat(32 * 32));
+                assert_eq!(c.read_composite(g).unwrap(), image);
+            }
+            assert!(s.redo().is_some());
+            let mut st = s.shared.lock();
+            st.flush();
+            assert_eq!(st.doc, merged);
+            assert_eq!(st.canvas.as_ref().unwrap().read_composite(st.gpu.as_ref().unwrap()).unwrap(), image);
+            assert_eq!(gpu.errors(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bundled_filter_layers_show_what_is_below_changed_and_keep_their_values_with_the_layer() {
         const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
         let dir = store("bundled-filter-layers");

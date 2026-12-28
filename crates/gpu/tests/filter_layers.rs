@@ -235,6 +235,128 @@ fn clipped_to_a_layer_a_filter_layer_changes_only_that_layer() {
 }
 
 #[test]
+fn merging_a_clipping_group_applies_live_filter_on_its_inner_stack_and_restores_editable_source() {
+    let Some(gpu) = gpu() else { return };
+    const S: u32 = 16;
+    let count = (S * S) as usize;
+    let white = [255, 255, 255, 255];
+    let red = [255, 0, 0, 255];
+    let cyan = [0, 255, 255, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let invert = "fn pixel(colour: vec4<f32>, at: vec2<f32>) -> vec4<f32> {
+        return vec4<f32>(vec3<f32>(1.0) - colour.rgb, colour.a);
+    }"; // i18n: literal — native WGSL test source
+    // Full base, partial base, visible and hidden filter mask, base mask,
+    // ordinary clipped paint following the ping-pong filter, and ordinary
+    // clipped paint without a filter as the untouched positive control.
+    for case in 0..7 {
+        let mut doc = Document::new(S, S);
+        let receiver = doc.current();
+        let base = doc.add_layer();
+        let mut uppers = vec![base];
+        let filter = if case != 6 {
+            let f = doc.add_filter_layer(LayerFilter::new("t.invert", []), "Invert"); // i18n: literal — test layer name
+            assert!(doc.set_clipped(f, true));
+            uppers.push(f);
+            Some(f)
+        } else {
+            None
+        };
+        let mask = if matches!(case, 2 | 3 | 4) {
+            let owner = if case == 4 { base } else { filter.unwrap() };
+            let mask = doc.add_mask(owner).unwrap();
+            if case == 3 {
+                assert!(doc.set_visible(mask, false));
+            }
+            Some(mask)
+        } else {
+            None
+        };
+        let ordinary = if matches!(case, 5 | 6) {
+            let layer = doc.add_layer();
+            assert!(doc.set_clipped(layer, true));
+            uppers.push(layer);
+            Some(layer)
+        } else {
+            None
+        };
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.set_layer_filters(HashMap::from([(
+            "t.invert".to_owned(),
+            made(&gpu, invert, &[], FilterReach::Within(0.0)),
+        )]));
+        let base_bytes: Vec<u8> =
+            (0..S * S).flat_map(|i| if case == 1 && i % S < S / 2 { [0; 4] } else { red }).collect();
+        canvas.put_layer(receiver, white.repeat(count));
+        canvas.put_layer(base, base_bytes.clone());
+        let mask_bytes: Vec<u8> = (0..S * S).flat_map(|i| if i % S < S / 2 { [0, 0, 0, 255] } else { white }).collect();
+        if let Some(mask) = mask {
+            canvas.put_layer(mask, mask_bytes.clone());
+        }
+        let ordinary_bytes: Vec<u8> = (0..S * S)
+            .flat_map(|i| {
+                if case == 6 {
+                    blue
+                } else if i % S < S / 2 {
+                    green
+                } else {
+                    [0; 4]
+                }
+            })
+            .collect();
+        if let Some(ordinary) = ordinary {
+            canvas.put_layer(ordinary, ordinary_bytes.clone());
+        }
+        canvas.render(&gpu, &mut doc, None);
+        let image = canvas.read_composite(&gpu).unwrap();
+        let pair = match case {
+            1 | 4 => [white, cyan],
+            2 => [red, cyan],
+            5 => [green, cyan],
+            6 => [blue, blue],
+            _ => [cyan, cyan],
+        };
+        assert_eq!([at(&image, S, 4, 8), at(&image, S, 12, 8)], pair);
+        assert_drew(&gpu);
+        let before = doc.clone();
+        let history = canvas.history_at().0;
+        let masks = std::iter::once(receiver)
+            .chain(uppers.iter().copied())
+            .filter_map(|id| doc.mask_of(id).map(|mask| (id, mask)))
+            .collect();
+        canvas.merge_layers_with_masks(uppers.clone(), receiver, masks, false, before.clone(), None);
+        assert!(doc.finish_merge_chosen(receiver, &uppers));
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.history_at().0, history + 1);
+        assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), image, "case {case}");
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+        assert_eq!(doc.layers().len(), 1);
+        canvas.undo();
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(doc, before);
+        assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), white.repeat(count));
+        assert_eq!(canvas.read_layer(&gpu, base).unwrap(), base_bytes);
+        if let Some(filter) = filter {
+            assert!(doc.layer(filter).is_some_and(|l| l.clipped && l.filter.is_some()));
+        }
+        if let Some(mask) = mask {
+            assert_eq!(canvas.read_layer(&gpu, mask).unwrap(), mask_bytes);
+        }
+        if let Some(ordinary) = ordinary {
+            assert_eq!(canvas.read_layer(&gpu, ordinary).unwrap(), ordinary_bytes);
+        }
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+        canvas.redo();
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), image);
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+        assert_eq!(doc.layers().len(), 1);
+        assert_drew(&gpu);
+    }
+}
+
+#[test]
 fn merged_down_a_filter_layer_s_filter_goes_into_the_layer_below_alone() {
     let Some(gpu) = gpu() else { return };
     const S: u32 = 16;

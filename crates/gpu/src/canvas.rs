@@ -14948,7 +14948,32 @@ impl Canvas {
             &mut at,
         );
         for &id in clipped {
-            let Some((layer, gpu_layer)) = doc.layer(id).zip(self.layers.get(&id)) else { continue };
+            let Some(layer) = doc.layer(id) else { continue };
+            if layer.filter.is_some() {
+                // An editable filter has no ordinary paint to draw.
+                // Evaluate it on the actual inner clipping stack, exactly
+                // as normal composite_clip_group does, retaining its alpha,
+                // mask, opacity, non-normal blend and ping-pong target.
+                crate::filter_times::timed(
+                    || filter_layer_said(layer),
+                    || {
+                        self.composite_filter_layer(
+                            gpu,
+                            doc,
+                            encoder,
+                            uniforms,
+                            &[full],
+                            layer,
+                            Look::PLAIN,
+                            CLIP_ATOP,
+                            &inner,
+                            &mut at,
+                        )
+                    },
+                );
+                continue;
+            }
+            let Some(gpu_layer) = self.layers.get(&id) else { continue };
             if !layer.visible {
                 continue;
             }
