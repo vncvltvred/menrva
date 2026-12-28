@@ -227,7 +227,15 @@ impl PreviewPlan {
         let other = 1 - axis;
         let dest = self.extent[axis] as u64;
         let count = self.source[axis] as u64;
+        // A downscaled run selects a distinct texel per output pixel; an
+        // upscaled run reaches every source texel. Neither depends on the
+        // screen's enlarged extent. Reserve only the actual strip count.
+        let strips = dest.min(count) as usize;
+        mesh.reserve_vertices(4 * strips);
+        mesh.reserve_triangles(2 * strips);
+        let other_index = nearest_index(0, self.extent[other] as u64, self.source[other] as u64);
         let mut i = 0;
+        let mut low = self.strip_edge(p, axis, 0)?;
         while i < dest {
             // Pixel-center nearest-neighbour, using the higher texel at
             // an exact tie. Compute the end of this run in integer
@@ -237,7 +245,6 @@ impl PreviewPlan {
             if end <= i {
                 return None;
             }
-            let low = self.strip_edge(p, axis, i as i32)?;
             let high = self.strip_edge(p, axis, end as i32)?;
             let mut r = p.rect;
             if axis == 0 {
@@ -249,15 +256,20 @@ impl PreviewPlan {
             }
             let mut texel = [0_u64; 2];
             texel[axis] = source_index;
-            texel[other] = nearest_index(0, self.extent[other] as u64, self.source[other] as u64);
+            texel[other] = other_index;
             let uv =
                 pos2((texel[0] as f32 + 0.5) / self.source[0] as f32, (texel[1] as f32 + 0.5) / self.source[1] as f32);
             mesh.add_rect_with_uv(r, Rect::from_min_max(uv, uv), Color32::WHITE);
+            // The next run shares this exact admitted local edge, including
+            // its f32 rounding. Do not re-evaluate it against the transform.
+            low = high;
             i = end;
         }
         Some(mesh)
     }
     fn strip_edge(self, p: Placement, axis: usize, i: i32) -> Option<f32> {
+        #[cfg(test)]
+        STRIP_EDGE_CALLS.with(|n| n.set(n.get() + 1));
         let choose = |v: Pos2| if axis == 0 { v.x } else { v.y };
         if i == 0 {
             return Some(choose(p.rect.min));
@@ -331,6 +343,11 @@ impl PreviewPlan {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    static STRIP_EDGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Placement {
     origin: [i32; 2],
@@ -547,6 +564,269 @@ mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, RawInput};
     use menrva_core::{CanvasSession, ScientificSource};
+    fn former_strip_mesh(plan: PreviewPlan, t: &TextureHandle, p: Placement) -> Option<Mesh> {
+        if t.size() != plan.source {
+            return None;
+        }
+        let mut mesh = Mesh::with_texture(t.id());
+        let axis = if plan.source[0] == 1 || plan.extent[0] == 1 {
+            Some(1)
+        } else if plan.source[1] == 1 || plan.extent[1] == 1 {
+            Some(0)
+        } else {
+            None
+        };
+        let Some(axis) = axis else {
+            mesh.add_rect_with_uv(p.rect, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
+            return Some(mesh);
+        };
+        let other = 1 - axis;
+        let dest = plan.extent[axis] as u64;
+        let count = plan.source[axis] as u64;
+        let mut i = 0;
+        while i < dest {
+            // Pixel-center nearest-neighbour, using the higher texel at
+            // an exact tie. Compute the end of this run in integer
+            // arithmetic; no loop proportional to an upscaled extent.
+            let source_index = nearest_index(i, dest, count);
+            let end = (2 * dest * (source_index + 1)).saturating_sub(count).div_ceil(2 * count).min(dest);
+            if end <= i {
+                return None;
+            }
+            let low = plan.strip_edge(p, axis, i as i32)?;
+            let high = plan.strip_edge(p, axis, end as i32)?;
+            let mut r = p.rect;
+            if axis == 0 {
+                r.min.x = low;
+                r.max.x = high;
+            } else {
+                r.min.y = low;
+                r.max.y = high;
+            }
+            let mut texel = [0_u64; 2];
+            texel[axis] = source_index;
+            texel[other] = nearest_index(0, plan.extent[other] as u64, plan.source[other] as u64);
+            let uv =
+                pos2((texel[0] as f32 + 0.5) / plan.source[0] as f32, (texel[1] as f32 + 0.5) / plan.source[1] as f32);
+            mesh.add_rect_with_uv(r, Rect::from_min_max(uv, uv), Color32::WHITE);
+            i = end;
+        }
+        Some(mesh)
+    }
+
+    fn assert_mesh_bits(current: &Mesh, former: &Mesh) {
+        assert_eq!(current, former);
+        for (a, b) in current.vertices.iter().zip(&former.vertices) {
+            let bits =
+                |v: &egui::epaint::Vertex| [v.pos.x.to_bits(), v.pos.y.to_bits(), v.uv.x.to_bits(), v.uv.y.to_bits()];
+            assert_eq!(bits(a), bits(b));
+        }
+    }
+
+    #[test]
+    fn native_ground_mesh_shared_edges_and_exact_capacity_preserve_texel_ties_and_refusal() {
+        let ctx = Context::default();
+        for (source, width, height) in [([2, 512], 600., 284.), ([512, 2], 532., 800.)] {
+            let plan = PreviewPlan::new(source, width, height, 18., 8., 1., TSTransform::IDENTITY).unwrap();
+            let axis = usize::from(source[0] < source[1]);
+            assert_eq!(plan.extent[axis], 256);
+            assert_eq!(plan.extent[1 - axis], 1);
+            let slot = Rect::from_min_size(pos2(2.125, 7.25), vec2(plan.slot_width, plan.image_height));
+            let p = plan.placement(slot).unwrap();
+            let t = ctx.load_texture(
+                "native ground strip texels",
+                ColorImage::new(
+                    source,
+                    (0..source[0] * source[1]).map(|i| Color32::from_rgb(i as u8, (i >> 8) as u8, 41)).collect(),
+                ),
+                TextureOptions::NEAREST,
+            );
+            STRIP_EDGE_CALLS.with(|n| n.set(0));
+            let former = former_strip_mesh(plan, &t, p).unwrap();
+            assert_eq!(STRIP_EDGE_CALLS.with(std::cell::Cell::get), 512);
+            STRIP_EDGE_CALLS.with(|n| n.set(0));
+            let current = plan.mesh(&t, p).unwrap();
+            assert_eq!(STRIP_EDGE_CALLS.with(std::cell::Cell::get), 257);
+            assert_mesh_bits(&current, &former);
+            assert_eq!(current.texture_id, t.id());
+            assert_eq!(current.vertices.len(), 1024);
+            assert_eq!(current.indices.len(), 1536);
+            assert!(current.is_valid());
+            assert_eq!(current.vertices.capacity(), 1024);
+            assert_eq!(current.indices.capacity(), 1536);
+            for (i, q) in current.vertices.chunks_exact(4).enumerate() {
+                let mut texel = [1., 1.];
+                texel[axis] = (2 * i + 1) as f32;
+                let uv = pos2((texel[0] + 0.5) / source[0] as f32, (texel[1] + 0.5) / source[1] as f32);
+                assert!(q.iter().all(|v| v.uv == uv && v.color == Color32::WHITE));
+            }
+            // A real fractional layer transform; exact local vertices and
+            // UVs must remain identical, whether intermediate runs merge or
+            // a source texel has no displayed sample.
+            let target = 262.5 / (1.25 * 0.9);
+            let (w, h) = if axis == 1 { (720., 22. + target) } else { (2. * target + 8., 620.) };
+            let transformed =
+                PreviewPlan::new(source, w, h, 18., 8., 1.25, TSTransform::new(vec2(13.375, 7.44), 0.9)).unwrap();
+            assert_eq!(transformed.extent, plan.extent);
+            let slot = Rect::from_min_size(pos2(0.125, 20.55), vec2(transformed.slot_width, transformed.image_height));
+            let p = transformed.placement(slot).unwrap();
+            assert_mesh_bits(&transformed.mesh(&t, p).unwrap(), &former_strip_mesh(transformed, &t, p).unwrap());
+        }
+
+        // Enlargement does not reserve per device pixel, and each source
+        // texel's multiple output samples still form one genuine UV strip.
+        let plan = PreviewPlan::new([7, 1], 600., 600., 18., 8., 2., TSTransform::IDENTITY).unwrap();
+        assert_eq!(plan.extent, [14, 2]);
+        let p =
+            plan.placement(Rect::from_min_size(pos2(2.125, 7.25), vec2(plan.slot_width, plan.image_height))).unwrap();
+        let t = ctx.load_texture(
+            "native ground enlarged source",
+            ColorImage::filled([7, 1], Color32::WHITE),
+            TextureOptions::NEAREST,
+        );
+        STRIP_EDGE_CALLS.with(|n| n.set(0));
+        let former = former_strip_mesh(plan, &t, p).unwrap();
+        assert_eq!(STRIP_EDGE_CALLS.with(std::cell::Cell::get), 14);
+        STRIP_EDGE_CALLS.with(|n| n.set(0));
+        let mesh = plan.mesh(&t, p).unwrap();
+        assert_eq!(STRIP_EDGE_CALLS.with(std::cell::Cell::get), 8);
+        assert_mesh_bits(&mesh, &former);
+        assert_eq!((mesh.vertices.len(), mesh.vertices.capacity()), (28, 28));
+        assert_eq!((mesh.indices.len(), mesh.indices.capacity()), (42, 42));
+        for (i, q) in mesh.vertices.chunks_exact(4).enumerate() {
+            assert!(q.iter().all(|v| v.uv == pos2((i as f32 + 0.5) / 7., 0.5)));
+        }
+
+        // At a valid pair of exact outer edges, an intermediate inverse
+        // transform can miss a physical boundary by precisely 1/4 pixel.
+        let ppp = f32::from_bits(0x400788d7);
+        let scale = f32::from_bits(0x3fc5d4f0);
+        let offset = f32::from_bits(0x4a6bb6f3);
+        let transform = TSTransform::new(vec2(0., offset), scale);
+        let plan = PreviewPlan::new([2, 512], 600., 22. + 262.5 / (ppp * scale), 18., 8., ppp, transform).unwrap();
+        assert_eq!(plan.extent, [1, 256]);
+        let origin = [0, 3_989_609];
+        let a = local_edge(origin[1] as f32, scale, offset, ppp).unwrap();
+        let b = local_edge((origin[1] + 256) as f32, scale, offset, ppp).unwrap();
+        let right = local_edge(1., scale, 0., ppp).unwrap();
+        let placement = Placement { origin, rect: Rect::from_min_max(pos2(0., a), pos2(right, b)) };
+        assert!(placement.rect.is_positive());
+        assert_eq!(plan.strip_edge(placement, 1, 0), Some(a));
+        assert_eq!(plan.strip_edge(placement, 1, 256), Some(b));
+        assert!(plan.strip_edge(placement, 1, 1).is_some());
+        let wanted = (origin[1] + 2) as f32;
+        let local = (wanted / ppp - offset) / scale;
+        assert_eq!(((scale * local + offset) * ppp - wanted).abs(), 0.25);
+        assert!(plan.strip_edge(placement, 1, 2).is_none());
+        let t = ctx.load_texture(
+            "native ground failed quarter-pixel edge",
+            ColorImage::filled([2, 512], Color32::WHITE),
+            TextureOptions::NEAREST,
+        );
+        assert!(former_strip_mesh(plan, &t, placement).is_none());
+        assert!(plan.mesh(&t, placement).is_none());
+        let wrong = ctx.load_texture(
+            "native ground foreign extent",
+            ColorImage::filled([2, 511], Color32::WHITE),
+            TextureOptions::NEAREST,
+        );
+        assert!(plan.mesh(&wrong, placement).is_none());
+
+        // Ordinary 2D keeps the same four genuine full-UV vertices.
+        let plan = PreviewPlan::new([4, 3], 300., 300., 18., 8., 1., TSTransform::IDENTITY).unwrap();
+        let p =
+            plan.placement(Rect::from_min_size(pos2(2.125, 7.25), vec2(plan.slot_width, plan.image_height))).unwrap();
+        let t = ctx.load_texture(
+            "native ground ordinary source",
+            ColorImage::filled([4, 3], Color32::WHITE),
+            TextureOptions::NEAREST,
+        );
+        STRIP_EDGE_CALLS.with(|n| n.set(0));
+        assert_mesh_bits(&plan.mesh(&t, p).unwrap(), &former_strip_mesh(plan, &t, p).unwrap());
+        assert_eq!(STRIP_EDGE_CALLS.with(std::cell::Cell::get), 0);
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        eprintln!("NATIVE GROUND STRIP EXACT MESH, TIE, CAPACITY, SHARED EDGE AND QUARTER-PIXEL REFUSAL EXECUTED");
+    }
+
+    #[test]
+    fn native_ground_shared_strip_edges_preserve_complete_visible_pair_and_native_clipped_layout() {
+        fn find_mesh(shape: &egui::Shape, id: egui::TextureId) -> Option<&Mesh> {
+            match shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == id => Some(mesh.as_ref()),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find_mesh(shape, id)),
+                _ => None,
+            }
+        }
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let source = [2, 512];
+        let options = Options { roi: Region { x: 0, y: 0, width: 2, height: 512 }, grounds: [0, 255], threshold: 0.05 };
+        let bytes = (0..1024).flat_map(|i| [i as u8, (i >> 8) as u8, 31, (3 * i) as u8]).collect::<Vec<_>>();
+        let proof =
+            ground::prove(2, 512, &bytes, menrva_core::scientific_analysis::Encoding::SrgbStraightRgba8, options)
+                .unwrap();
+        let handles = textures(&ctx, &proof);
+        let ids = handles.each_ref().map(TextureHandle::id);
+        let plan = PreviewPlan::new(source, 600., 284., 18., 8., 1., TSTransform::IDENTITY).unwrap();
+        let full = Rect::from_min_size(Pos2::ZERO, vec2(740., 800.));
+        let mut time = 0.;
+        let mut frame = |clip: Option<Rect>| {
+            time += 1. / 60.;
+            let mut height = 0.;
+            let mut raw = RawInput { screen_rect: Some(full), time: Some(time), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.);
+            let out = ctx.run_ui(raw, |ui| {
+                if let Some(clip) = clip {
+                    ui.set_clip_rect(clip);
+                }
+                let before = ui.next_widget_position().y;
+                STRIP_EDGE_CALLS.with(|n| n.set(0));
+                plan.show(ui, [(&handles[0], "A"), (&handles[1], "B")]);
+                height = ui.next_widget_position().y - before;
+            });
+            (out, height, STRIP_EDGE_CALLS.with(std::cell::Cell::get))
+        };
+        let (mut out, height, calls) = frame(None);
+        assert_eq!(calls, 514);
+        let bounds = texture_rects(&out, ids);
+        let bounds = [bounds[0].unwrap(), bounds[1].unwrap()];
+        for (i, rect) in bounds.into_iter().enumerate() {
+            assert_eq!(rect.size(), vec2(1., 256.));
+            let placement = Placement { origin: [rect.left() as i32, rect.top() as i32], rect };
+            let former = former_strip_mesh(plan, &handles[i], placement).unwrap();
+            let actual = out.shapes.iter().find_map(|s| find_mesh(&s.shape, ids[i])).unwrap();
+            assert_mesh_bits(actual, &former);
+            let uploads = out.textures_delta.set.get(&ids[i]).unwrap();
+            assert_eq!(uploads.first().unwrap().options, TextureOptions::NEAREST);
+            let egui::ImageData::Color(image) = &uploads.first().unwrap().image;
+            assert_eq!(image.size, source);
+            let expected = proof.previews[i].iter().map(|&[r, g, b]| Color32::from_rgb(r, g, b)).collect::<Vec<_>>();
+            assert_eq!(image.pixels, expected);
+        }
+        out.textures_delta.clear();
+        let partial = Rect::from_min_max(pos2(0., bounds[0].center().y), full.max);
+        let (mut cut, clipped_height, calls) = frame(Some(partial));
+        assert_eq!(calls, 0);
+        assert_eq!(clipped_height, height);
+        assert_eq!(texture_rects(&cut, ids), [None; 5]);
+        cut.textures_delta.clear();
+        let (mut restored, restored_height, calls) = frame(None);
+        assert_eq!(calls, 514);
+        assert_eq!(restored_height, height);
+        let recovered = texture_rects(&restored, ids);
+        assert_eq!([recovered[0].unwrap(), recovered[1].unwrap()], bounds);
+        for i in 0..2 {
+            let actual = restored.shapes.iter().find_map(|s| find_mesh(&s.shape, ids[i])).unwrap();
+            let before = out.shapes.iter().find_map(|s| find_mesh(&s.shape, ids[i])).unwrap();
+            assert_mesh_bits(actual, before);
+            assert!(restored.textures_delta.set.get(&ids[i]).is_none());
+        }
+        restored.textures_delta.clear();
+        eprintln!(
+            "NATIVE GROUND STRIP ACTUAL COMPLETE PAIR, SOURCE TEXTURES AND CLIPPED ZERO-GEOMETRY LAYOUT EXECUTED"
+        );
+    }
+
     #[test]
     fn paired_backing_slim_legacy_subpixel_disappearance_and_aligned_extent() {
         // Actual old 512×1 fit at 360pt, ordinary 1px/pt. At this
