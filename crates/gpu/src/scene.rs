@@ -528,6 +528,11 @@ pub struct MeshView {
     former_draw_ranges: bool,
     #[cfg(test)]
     draw_range_work: DrawRangeWork,
+    #[cfg(test)]
+    former_eager_studio_worlds: bool,
+    /// Actual world positions collected and nonempty temporary vector owners.
+    #[cfg(test)]
+    studio_world_work: (usize, usize),
     pipeline: wgpu::RenderPipeline,
     view_buffer: wgpu::Buffer,
     view_bind: wgpu::BindGroup,
@@ -1074,6 +1079,10 @@ impl MeshView {
             former_draw_ranges: false,
             #[cfg(test)]
             draw_range_work: DrawRangeWork::default(),
+            #[cfg(test)]
+            former_eager_studio_worlds: false,
+            #[cfg(test)]
+            studio_world_work: (0, 0),
             pipeline,
             view_buffer,
             view_bind,
@@ -1729,7 +1738,18 @@ impl MeshView {
     ) {
         let orbit = studio.unwrap_or(self.orbit);
         let (width, height) = (width.max(1), height.max(1));
-        let light_worlds: Vec<[f32; 3]> = self.lights.iter().take(MOST_LIGHTS).map(|l| self.light_world(l)).collect();
+        // Only the Studio's cube overlay uses these world-space positions.
+        // Ordinary pictures already have their separate camera-space light
+        // calculation below; do not build an unused heap array for them.
+        let wants_studio_worlds = studio.is_some();
+        #[cfg(test)]
+        let wants_studio_worlds = wants_studio_worlds || self.former_eager_studio_worlds;
+        let light_worlds = wants_studio_worlds
+            .then(|| self.lights.iter().take(MOST_LIGHTS).map(|l| self.light_world(l)).collect::<Vec<_>>());
+        #[cfg(test)]
+        {
+            self.studio_world_work = light_worlds.as_ref().map_or((0, 0), |v| (v.len(), usize::from(v.capacity() > 0)));
+        }
         // The actual former render-path allocation, retained only for the paired native
         // test. Production always uses the exact current per-draw flattened snapshot.
         #[cfg(test)]
@@ -1817,7 +1837,7 @@ impl MeshView {
                 let format = self.format;
                 let mut cubes = [[0.0; 4]; MOST_LIGHTS];
                 let mut colors = [[0.0; 4]; MOST_LIGHTS];
-                for (k, (light, w)) in self.lights.iter().zip(&light_worlds).enumerate() {
+                for (k, (light, w)) in self.lights.iter().zip(light_worlds.as_deref().unwrap_or_default()).enumerate() {
                     if let (Some(c), Some(col)) = (cubes.get_mut(k), colors.get_mut(k)) {
                         *c = [w[0], w[1], w[2], CUBE_SIDE * self.unit];
                         let s = light.color.map(linear_to_srgb);
@@ -4924,6 +4944,119 @@ mod tests {
         view.indices = borrowed;
         assert_eq!(gpu.errors(), 0);
         eprintln!("NATIVE BORROWED MESH INDICES EXECUTED: exact buffer size/usage, 4 viewport and 8 row images");
+    }
+
+    #[test]
+    fn native_studio_light_worlds_are_collected_only_for_studio_without_changing_any_pixels() {
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else { return eprintln!("SKIPPED NATIVE STUDIO LIGHT WORLD SCRATCH GPU") };
+        let mut mesh = Mesh::default();
+        for (position, uv) in [
+            ([-2.0, -1.0, 0.0], [0.0, 0.0]),
+            ([2.3, -1.1, 0.0], [1.0, 0.0]),
+            ([1.5, 1.5, 0.0], [1.0, 1.0]),
+            ([-1.7, 1.1, 0.0], [0.0, 1.0]),
+        ] {
+            mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+        }
+        mesh.triangles = vec![[0, 1, 2], [0, 2, 3]];
+        mesh.parts.push(Part { material: "sheet".into(), first: 0, count: 2 });
+        mesh.submeshes.push(Submesh { name: "sheet".into(), part: 0, first: 0, count: 2 });
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut view = MeshView::with_samples(&gpu, &mesh, 16, format, 1);
+        view.show_environment(&gpu, false);
+        assert!(view.set_albedo(&gpu, 0, &[182u8, 61, 102, 255].repeat(16 * 16)));
+        view.orbit = view.upright_orbit(0.25, 0.12, 8.0);
+        view.light_turn = Orbit::rotation_of(-0.16, 0.18);
+        let target = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("native studio light world scratch comparison"),
+            size: wgpu::Extent3d { width: 128, height: 104, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let studio_target = target.create_view(&Default::default());
+        let draw = |view: &mut MeshView, route| match route {
+            0 => view.picture(&gpu, 116, 96, [0.0; 4]).unwrap(),
+            1 => {
+                let orbit = view.upright_orbit(-0.31, 0.1, 6.5);
+                view.picture_from(&gpu, orbit, 96, 116, [0.0; 4], false).unwrap()
+            }
+            _ => {
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("actual studio light world scratch draw"),
+                });
+                let orbit = view.studio_orbit();
+                view.render_studio(&gpu, &mut encoder, &studio_target, 128, 104, [0.12, 0.18, 0.25, 1.0], orbit);
+                gpu.queue.submit([encoder.finish()]);
+                read_texture(&gpu, &target, 128, 104).unwrap()
+            }
+        };
+
+        let mut former_ordinary = (0usize, 0usize);
+        let mut revised_ordinary = (0usize, 0usize);
+        let mut studio_without_lights = None;
+        // Zero, one, the admitted limit and a synthetic over-limit input
+        // cover the exact preexisting take(MOST_LIGHTS) behavior.
+        for count in [0usize, 1, MOST_LIGHTS, MOST_LIGHTS + 3] {
+            view.lights = (0..count)
+                .map(|i| {
+                    let k = i as f32;
+                    Light {
+                        place: [-2.0 + k * 0.95, 2.5 + k * 0.23, 1.4 - k * 0.27],
+                        color: [0.15 + 0.07 * k, 0.82 - 0.06 * k, 0.35 + 0.04 * k],
+                        intensity: 0.44 + k * 0.02,
+                    }
+                })
+                .collect();
+            let owner = (view.orbit, view.lights.clone(), view.light_turn, view.hidden.clone(), view.backdrop.clone());
+            let visits = count.min(MOST_LIGHTS);
+            let former_work = (visits, usize::from(visits != 0));
+            for route in 0..3 {
+                // Only the old eager ownership switch differs: transforms,
+                // vector construction, camera-space lighting and draw are the
+                // exact same production functions.
+                view.former_eager_studio_worlds = true;
+                let former = draw(&mut view, route);
+                assert_eq!(view.studio_world_work, former_work);
+                view.former_eager_studio_worlds = false;
+                let revised = draw(&mut view, route);
+                assert_eq!(former, revised, "actual full RGBA route {route}, lights {count}");
+                if route < 2 {
+                    assert_eq!(view.studio_world_work, (0, 0));
+                    former_ordinary.0 += former_work.0;
+                    former_ordinary.1 += former_work.1;
+                    revised_ordinary.0 += view.studio_world_work.0;
+                    revised_ordinary.1 += view.studio_world_work.1;
+                    assert!(revised.chunks_exact(4).any(|p| p[3] == 0));
+                    assert!(revised.chunks_exact(4).any(|p| p[3] == 255));
+                } else {
+                    assert_eq!(view.studio_world_work, former_work);
+                    assert!(revised.chunks_exact(4).any(|p| p != &revised[..4]));
+                    if count == 0 {
+                        studio_without_lights = Some(revised);
+                    } else if count == MOST_LIGHTS {
+                        assert_ne!(
+                            &revised,
+                            studio_without_lights.as_ref().unwrap(),
+                            "actual Studio cubes/light change"
+                        );
+                    }
+                }
+                assert_eq!(
+                    (view.orbit, view.lights.clone(), view.light_turn, view.hidden.clone(), view.backdrop.clone()),
+                    owner
+                );
+            }
+        }
+        assert_eq!((former_ordinary, revised_ordinary), ((18, 6), (0, 0)));
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE STUDIO LIGHT SCRATCH EXECUTED: 12 exact images, 18 unused position visits/6 vector owners removed"
+        );
     }
 
     #[test]
