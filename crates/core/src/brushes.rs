@@ -57,6 +57,27 @@ fn preview_source(st: &State, at: (usize, usize)) -> Option<(BrushInfo, BrushPre
     Some((info, source))
 }
 
+/// One exact live library row's request, for a mobile visible preview. The
+/// renderer's existing source receipt is held without keeping a canvas or GPU alive.
+#[derive(uniffi::Object)]
+pub struct LibraryBrushPreviewReceipt {
+    session: std::sync::Weak<crate::Shared>,
+    row: BrushInfo,
+    source: BrushPreviewSource,
+}
+
+impl LibraryBrushPreviewReceipt {
+    fn place(&self) -> (usize, usize) {
+        (self.row.set as usize, self.row.index as usize)
+    }
+
+    fn matches(&self, st: &State) -> bool {
+        let at = self.place();
+        st.brush_id(at) == self.row.id
+            && preview_source(st, at).is_some_and(|(row, source)| row == self.row && source == self.source)
+    }
+}
+
 /// The brush cursor's fill while the pen hovers ([`CanvasSession::hover_fill`]): how big, a share
 /// of the cursor's diameter, and how strong, a share of the opacity painted with.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
@@ -955,6 +976,47 @@ impl CanvasSession {
     pub fn brush_preview(&self, set: u32, index: u32, width: u32, height: u32) -> Option<ThumbnailImage> {
         let brush = self.library_brush_to_preview(|_| Some((set as usize, index as usize)))?;
         self.sample_stroke(brush, width, height, true, Some((set, index)))
+    }
+
+    /// Admit one visible row by its exact stable number, displayed location
+    /// and source. No library enumeration or rasterization at admission.
+    pub fn prepare_library_brush_preview(&self, row: BrushInfo) -> Option<std::sync::Arc<LibraryBrushPreviewReceipt>> {
+        let st = self.shared.lock();
+        let at = (row.set as usize, row.index as usize);
+        if row.id == 0 || st.brush_id(at) != row.id {
+            return None;
+        }
+        let (now, source) = preview_source(&st, at)?;
+        (now == row).then(|| {
+            std::sync::Arc::new(LibraryBrushPreviewReceipt {
+                session: std::sync::Arc::downgrade(&self.shared),
+                row,
+                source,
+            })
+        })
+    }
+
+    /// A returned picture may still be in flight to the interface. Check the
+    /// same row/source again before displaying it or keeping its bitmap.
+    pub fn library_brush_preview_current(&self, receipt: std::sync::Arc<LibraryBrushPreviewReceipt>) -> bool {
+        receipt.session.as_ptr() == std::sync::Arc::as_ptr(&self.shared) && receipt.matches(&self.shared.lock())
+    }
+
+    /// Draw the actual admitted brush at the requested full pixel dimensions.
+    /// A moved, replaced or changed row gets no picture for this receipt.
+    pub fn read_library_brush_preview(
+        &self,
+        receipt: std::sync::Arc<LibraryBrushPreviewReceipt>,
+        width: u32,
+        height: u32,
+    ) -> Option<ThumbnailImage> {
+        if receipt.session.as_ptr() != std::sync::Arc::as_ptr(&self.shared) {
+            return None;
+        }
+        let at = receipt.place();
+        let brush = self.library_brush_to_preview(|st| receipt.matches(st).then_some(at))?;
+        let picture = self.sample_stroke(brush, width, height, true, Some((receipt.row.set, receipt.row.index)))?;
+        self.library_brush_preview_current(receipt).then_some(picture)
     }
 
     /// What brush `index` of `set`'s row picture shows, as a number: its look (see
@@ -2134,6 +2196,54 @@ mod tests {
         let (_, current) = s.brush_preview_owner(id).unwrap();
         assert!(s.delete_brush_by_id(id));
         assert!(s.brush_preview_owned(id, &current, 16, 16).is_none());
+    }
+
+    #[test]
+    fn mobile_visible_preview_receipt_never_reads_a_replacement_row_or_changed_source() {
+        let s = CanvasSession::new(32, 32);
+        let sets = s.brush_library();
+        let id = sets[0].brushes[0].id;
+        let original = [211, 21, 43, 255];
+        let replacement = [2, 87, 144, 255];
+        let thumbnail = |rgba: [u8; 4]| crate::project::rgba_png(192, 64, &rgba.repeat(192 * 64)).into();
+        {
+            let mut st = s.shared.lock();
+            let (set, index) = st.brush_place(id).unwrap();
+            st.library[set].brushes[index].thumbnail = Some(thumbnail(original));
+        }
+        let row = s.brush_by_id(id).unwrap();
+        let receipt = s.prepare_library_brush_preview(row.clone()).unwrap();
+        let exact = s.read_library_brush_preview(receipt.clone(), 192, 64).unwrap();
+        assert_eq!((exact.width, exact.height), (192, 64));
+        assert_eq!(exact.rgba, original.repeat(192 * 64));
+        assert!(s.library_brush_preview_current(receipt.clone()));
+
+        let foreign = CanvasSession::new(32, 32);
+        assert!(!foreign.library_brush_preview_current(receipt.clone()));
+        assert!(foreign.read_library_brush_preview(receipt.clone(), 192, 64).is_none());
+        assert!(s.move_brush_set_by_id(sets[0].id, 1));
+        assert!(s.prepare_library_brush_preview(row).is_none());
+        assert!(!s.library_brush_preview_current(receipt.clone()));
+        assert!(s.read_library_brush_preview(receipt, 192, 64).is_none());
+
+        let moved = s.brush_by_id(id).unwrap();
+        let moved_receipt = s.prepare_library_brush_preview(moved.clone()).unwrap();
+        assert_eq!(s.read_library_brush_preview(moved_receipt.clone(), 192, 64).unwrap().rgba, exact.rgba);
+        {
+            let mut st = s.shared.lock();
+            let (set, index) = st.brush_place(id).unwrap();
+            st.library[set].brushes[index].thumbnail = Some(thumbnail(replacement));
+        }
+        assert!(!s.library_brush_preview_current(moved_receipt.clone()));
+        assert!(s.read_library_brush_preview(moved_receipt, 192, 64).is_none());
+        let fresh = s.prepare_library_brush_preview(moved).unwrap();
+        assert_eq!(s.read_library_brush_preview(fresh.clone(), 192, 64).unwrap().rgba, replacement.repeat(192 * 64));
+        assert!(s.delete_brush_by_id(id));
+        assert!(!s.library_brush_preview_current(fresh.clone()));
+        assert!(s.read_library_brush_preview(fresh, 192, 64).is_none());
+        eprintln!(
+            "NATIVE MOBILE PREVIEW RECEIPT EXECUTED: exact full RGBA, row move, changed source, deletion, foreign session"
+        );
     }
 
     #[test]

@@ -393,7 +393,8 @@ pub use brush_library::{
     drag_edge_way, prepare_brushes,
 };
 pub use brushes::{
-    BrushInfo, BrushPreviewSource, BrushSetInfo, CursorLook, HoverFill, LibraryScroll, RecentBrush, brush_previews_kept,
+    BrushInfo, BrushPreviewSource, BrushSetInfo, CursorLook, HoverFill, LibraryBrushPreviewReceipt, LibraryScroll,
+    RecentBrush, brush_previews_kept,
 };
 pub use button_repeat::{BUTTON_EVERY, BUTTON_HOLD, button_repeats, button_tapped};
 pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};

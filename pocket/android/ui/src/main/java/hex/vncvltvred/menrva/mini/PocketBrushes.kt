@@ -32,6 +32,10 @@ import androidx.compose.foundation.layout.paddingFromBaseline
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -39,6 +43,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,6 +52,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,6 +89,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
+import hex.vncvltvred.menrva.core.BrushInfo
 import hex.vncvltvred.menrva.core.BrushLibraryInfo
 import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.CanvasSessionInterface
@@ -92,7 +100,10 @@ import hex.vncvltvred.menrva.ui.PcIcons
 import java.nio.ByteBuffer
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /** A picture the core drew (RGBA, its alpha premultiplied) as Compose shows one. */
@@ -149,7 +160,7 @@ fun BrushLibrarySheet(vm: PocketViewModel, session: CanvasSession) {
                 }
             }
         } else {
-            LibraryPage(vm, session, rev, importFile) { detent = Detent.Half }
+            key(session) { LibraryPage(vm, session, rev, importFile) { detent = Detent.Half } }
         }
     }
 }
@@ -343,6 +354,91 @@ private fun Magnifier(side: Dp, tint: Color) {
     }
 }
 
+/** The native number is a stable, saveable lazy-list key. Zero is not a live
+ * brush owner and cannot admit a native preview; keep its positional display distinct. */
+internal fun libraryBrushRowKey(row: BrushInfo): Any =
+    if (row.id != 0uL) row.id.toLong() else "${row.set}:${row.index}"
+
+/** The measured full library's list. A precomposed row outside the viewport
+ * can lay itself out, but is not a producer of a sample stroke. */
+@Composable
+internal fun LibraryBrushResults(
+    listed: List<BrushInfo>,
+    scroll: LazyListState,
+    modifier: Modifier = Modifier,
+    row: @Composable (BrushInfo, Boolean) -> Unit,
+) {
+    val visible = remember(scroll) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            scroll.layoutInfo.visibleItemsInfo.map { it.key }.toSet()
+        }
+    }
+    LazyColumn(modifier, state = scroll) {
+        items(listed, key = ::libraryBrushRowKey) { brush ->
+            row(brush, libraryBrushRowKey(brush) in visible.value)
+        }
+    }
+}
+
+/** The native renderer serializes new strokes but can read kept pictures
+ * alongside them. Two blocking calls across all visits, including a call
+ * already admitted when a row disappears; waiting coroutine turns cancel
+ * without reaching the native renderer. */
+internal class LibraryBrushPreviewTurns(
+    count: Int = 2,
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    private val permits = Semaphore(count)
+
+    suspend fun <T> read(draw: () -> T): T = permits.withPermit { withContext(dispatcher) { draw() } }
+}
+
+private val libraryBrushPreviewTurns = LibraryBrushPreviewTurns()
+
+private class RememberedLibraryBrushPreview<Receipt : Any> {
+    var row: BrushInfo? = null
+    var receipt: Receipt? = null
+}
+
+/**
+ * Only an actually visible row keeps a receipt and its full-size bitmap.
+ * Revalidate on the library's own refresh, retaining good unchanged pixels
+ * across a selection/tint change. A changed receipt or size has separate
+ * state, so a late completion can't put old pixels in its replacement.
+ */
+@Composable
+internal fun <Receipt : Any, Picture : Any> visibleLibraryBrushPreview(
+    visible: Boolean,
+    owner: Any,
+    brush: BrushInfo,
+    update: Any?,
+    pixels: Pair<UInt, UInt>,
+    prepare: (BrushInfo) -> Receipt?,
+    current: (Receipt) -> Boolean,
+    draw: (Receipt, Pair<UInt, UInt>) -> Picture?,
+    turns: LibraryBrushPreviewTurns = libraryBrushPreviewTurns,
+): Picture? {
+    if (!visible) return null
+    val kept = remember(owner, brush.id) { RememberedLibraryBrushPreview<Receipt>() }
+    val receipt = remember(owner, brush, update) {
+        kept.receipt?.takeIf { kept.row == brush && current(it) } ?: prepare(brush)
+    }
+    SideEffect {
+        kept.row = brush
+        kept.receipt = receipt
+    }
+    var picture by remember(receipt, pixels) { mutableStateOf<Picture?>(null) }
+    LaunchedEffect(receipt, pixels, turns) {
+        val request = receipt ?: return@LaunchedEffect
+        val loaded = turns.read { draw(request, pixels) }
+        // withContext does not interrupt a blocking native read, but it
+        // discards the return on coroutine cancellation. Check source again
+        // on the interface's thread before this exact state receives pixels.
+        if (current(request)) picture = loaded
+    }
+    return picture
+}
+
 /**
  * One library, full height: its name and buttons, the search field, its sets and the set's brushes.
  * "…" opens its menu (every library: [showAll]); "+" makes a brush in the set shown (opened in the
@@ -464,16 +560,20 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
         // the brushes' column takes a wider phone's extra width, the sets' keeps its measured width
         val rowWidth = stretched(PocketSize.BrushRowWidth, LocalWidthExtra.current)
         val inUse = if (shown == current.set.toInt()) current.index.toInt() else 0
-        val brushesScroll = key(shown) { rememberScrollState(with(density) { libraryScroll(inUse, PocketSize.BrushPitch).roundToPx() }) }
-        Column(Modifier.width(rowWidth).verticalScroll(brushesScroll)) {
-            // searching: every set's brushes whose names hold the words, in the library's order
-            val listed = if (query.isBlank()) sets.getOrNull(shown)?.brushes.orEmpty() else searched(sets.flatMap { it.brushes }, query) { it.name }
-            listed.forEach { b ->
-                val on = b.set == current.set && b.index == current.index
-                BrushRow(
-                    session, b.set, b.index, b.name, on, tints, rowWidth, open = swiped == b.id,
-                    onOpen = { open -> swiped = brushSwiped(swiped, b.id, open) },
-                    onAct = { i ->
+        val brushesScroll = key(shown) { rememberLazyListState(initialFirstVisibleItemIndex = (inUse - 1).coerceAtLeast(0)) }
+        // Searching still uses every set's names in their library order, but
+        // the list composes and reads previews only for its actual viewport.
+        val listed = remember(sets, shown, query) {
+            if (query.isBlank()) sets.getOrNull(shown)?.brushes.orEmpty() else searched(sets.flatMap { it.brushes }, query) { it.name }
+        }
+        val previewUpdate = rev to vm.plugins.list
+        LibraryBrushResults(listed, brushesScroll, Modifier.width(rowWidth)) { b, visible ->
+            val on = b.id != 0uL && b.id == current.id
+            BrushRow(
+                session, b, previewUpdate, visible, on, tints, rowWidth, open = swiped == b.id,
+                onOpen = { open -> if (vm.session === session) swiped = brushSwiped(swiped, b.id, open) },
+                onAct = { i ->
+                    if (vm.session === session && b.id != 0uL) {
                         swiped = null
                         when (i) {
                             0 -> scope.launch { if (!shareBrush(context, session, b.id, b.name)) vm.say(b.name, tr("couldn't be shared")) }
@@ -483,18 +583,23 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
                             }
                             else -> {
                                 vm.alert = deleteBrushAlert {
-                                    session.deleteBrushById(b.id)
-                                    vm.libraryChanged()
+                                    if (vm.session === session) {
+                                        session.deleteBrushById(b.id)
+                                        vm.libraryChanged()
+                                    }
                                 }
                             }
                         }
-                    },
-                ) {
-                    // a tap with a row open only closes it
+                    }
+                },
+            ) {
+                // A tap with a row open only closes it. Do not open the
+                // studio for a different current brush after a listing refresh.
+                if (vm.session === session) {
                     if (swiped != null) {
                         swiped = null
-                    } else {
-                        if (on) vm.openStudio() else vm.selectBrush(b.id)
+                    } else if (b.id != 0uL) {
+                        if (session.currentBrush().id == b.id) vm.openStudio() else vm.selectBrush(b.id)
                         vm.changed()
                     }
                 }
@@ -509,23 +614,30 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
  */
 @Composable
 private fun BrushRow(
-    session: CanvasSession, set: UInt, index: UInt, name: String, on: Boolean, tints: Pair<Color?, Color?>, width: Dp,
+    session: CanvasSession, brush: BrushInfo, previewUpdate: Any?, visible: Boolean,
+    on: Boolean, tints: Pair<Color?, Color?>, width: Dp,
     open: Boolean, onOpen: (Boolean) -> Unit, onAct: (Int) -> Unit, onTap: () -> Unit,
 ) {
     val c = LocalPocketColors.current
+    val name = brush.name
     val density = LocalDensity.current.density
     val shift by animateDpAsState(if (open) -width else 0.dp, label = "swipe")
     // the sample stroke's whole canvas as tall as the row, in the middle of it (BrushPreviewSize)
     val wide = BrushPreviewSize.Wide
     val tall = BrushPreviewSize.Tall
     val pixels = Pair((wide.value * density).roundToInt().toUInt(), (tall.value * density).roundToInt().toUInt())
-    val preview by produceState<ImageBitmap?>(null, set, index, pixels) {
-        value = withContext(Dispatchers.IO) { session.brushPreview(set, index, pixels.first, pixels.second)?.toImageBitmap() }
-    }
+    val preview = visibleLibraryBrushPreview(
+        visible, session, brush, previewUpdate, pixels,
+        prepare = { runCatching { session.prepareLibraryBrushPreview(it) }.getOrNull() },
+        current = { runCatching { session.libraryBrushPreviewCurrent(it) }.getOrDefault(false) },
+        draw = { receipt, size ->
+            runCatching { session.readLibraryBrushPreview(receipt, size.first, size.second)?.toImageBitmap() }.getOrNull()
+        },
+    )
     val change by rememberUpdatedState(onOpen)
     Box(
         Modifier.padding(bottom = PocketSize.BrushPitch - PocketSize.BrushRowHeight).size(width, PocketSize.BrushRowHeight).clipToBounds()
-            .pointerInput(set, index) {
+            .pointerInput(session, brush.id) {
                 var dx = 0f
                 detectHorizontalDragGestures(
                     onDragStart = { dx = 0f },
