@@ -156,11 +156,16 @@ fn exact(h: Hvc, p: Plane) -> Option<usize> {
         return None;
     }
     let hu = h.hue?;
-    let sector = hu / 2.5;
-    if sector != sector.round() || h.chroma / 2. != (h.chroma / 2.).round() {
+    let sector = (hu / 2.5).round();
+    let chroma_step = (h.chroma / 2.).round();
+    // Test the original normalized coordinates against the exactly
+    // representable chart lattice, not a rounded division. E.g. the
+    // smallest positive f64 hue divided by 2.5 underflows to zero;
+    // it is not the exact 10RP seam reference.
+    if hu != sector * 2.5 || h.chroma != chroma_step * 2. {
         return None;
     }
-    raw_vertex(sector.round() as u8 % 40, p.low, h.chroma.round() as u8)?.0
+    raw_vertex(sector as u8 % 40, p.low, (chroma_step * 2.) as u8)?.0
 }
 fn make(h: Hvc, p: Plane, xy: [f64; 2], ids: [Option<usize>; 6], id: Option<usize>) -> Option<Estimate> {
     if !xy.iter().all(|a| a.is_finite()) || xy[0] < 0. || xy[1] <= 0. || xy[0] + xy[1] > 1. + EPS {
@@ -462,6 +467,57 @@ mod tests {
         assert!((n.xy_y[2] - ideal.normalized_y_percent).abs() > 0.003);
         assert_eq!(inverse(n.xy_y).unwrap().hvc, n.hvc);
         assert!(forward(Hvc { hue: Some(0.), value: 5., chroma: 0. }).is_none());
+    }
+    #[test]
+    fn native_local_exact_identity_hue_seam_and_representable_near_lattice() {
+        let zero = Hvc { hue: Some(0.), value: 5., chroma: 2. };
+        let seam = lookup_notation("10RP 5/2").unwrap();
+        let next = lookup_notation("2.5R 5/2").unwrap();
+        let literal = forward(zero).unwrap();
+        assert_eq!(literal.exact_source, Some(seam));
+        assert_eq!(forward(Hvc { hue: Some(100.), ..zero }), Some(literal));
+        assert_eq!(forward(Hvc { hue: Some(-0.), ..zero }).unwrap().exact_source, Some(seam));
+        let tiny = f64::from_bits(1);
+        assert!(tiny > 0.);
+        assert_eq!(tiny / 2.5, 0., "the old quotient equality falsely admitted the exact seam");
+        let nearby = forward(Hvc { hue: Some(tiny), ..zero }).unwrap();
+        assert_eq!(nearby.hvc.hue.map(f64::to_bits), Some(tiny.to_bits()));
+        assert_eq!(nearby.exact_source, None);
+        // Both the genuine near-seam interpolation and exact seam can
+        // round to the same display code and xyY. Identity must differ.
+        assert_eq!(nearby.xy_y, literal.xy_y);
+        assert_eq!(nearby.rgb, literal.rgb);
+        assert_eq!(nearby.vertices, [None, Some(next), Some(seam), None, Some(next), Some(seam)]);
+        assert!(forward(Hvc { hue: Some(-tiny), ..zero }).is_none());
+        let almost_neutral = forward(Hvc { chroma: tiny, ..zero }).unwrap();
+        assert_eq!(almost_neutral.hvc.chroma.to_bits(), tiny.to_bits());
+        assert_eq!(almost_neutral.exact_source, None);
+        assert_eq!(almost_neutral.hvc.hue, Some(0.));
+
+        // All exact 2.5-unit hue positions at V5/C2 have actual references.
+        // Adjacent representable numbers must not be labelled as exact,
+        // including the smallest positive hue and just below the 100 alias.
+        let p = at_value(5.).unwrap();
+        for sector in 0..40 {
+            let h = f64::from(sector) * 2.5;
+            let coord = Hvc { hue: Some(h), ..zero };
+            let source = exact(coord, p).unwrap();
+            assert_eq!(chips()[source].hue, Some(((sector + 39) % 40) as u8));
+            for neighbor in [h.next_down(), h.next_up()] {
+                if (0.0..100.0).contains(&neighbor) {
+                    assert!(exact(Hvc { hue: Some(neighbor), ..coord }, p).is_none());
+                }
+            }
+            for chroma in (2..=38).step_by(2) {
+                let c = f64::from(chroma);
+                for neighbor in [c.next_down(), c.next_up()] {
+                    assert!(exact(Hvc { chroma: neighbor, ..coord }, p).is_none());
+                }
+            }
+        }
+        assert!(exact(Hvc { hue: Some(100f64.next_down()), ..zero }, p).is_none());
+        assert!(exact(Hvc { chroma: tiny, ..zero }, p).is_none());
+        eprintln!("NATIVE LOCAL ESTIMATE EXACT LATTICE, SUBNORMAL HUE SEAM AND ALIAS EXECUTED");
     }
     #[test]
     fn native_local_chroma_boundary_rational_halfspace_actual_source_foil() {

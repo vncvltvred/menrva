@@ -52,12 +52,32 @@ struct Hits {
     map_copy: Option<egui::Rect>,
 }
 const ESTIMATE_BYTES: usize = 32;
-fn number(s: &str) -> Option<f64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumberError {
+    Invalid,
+    Underflow,
+}
+fn checked_number(s: &str) -> Result<f64, NumberError> {
     if s.len() > ESTIMATE_BYTES || s.chars().any(char::is_control) {
-        return None;
+        return Err(NumberError::Invalid);
     }
-    let v = s.trim().parse::<f64>().ok()?;
-    v.is_finite().then_some(v)
+    let token = s.trim();
+    let v = token.parse::<f64>().map_err(|_| NumberError::Invalid)?;
+    if !v.is_finite() {
+        return Err(NumberError::Invalid);
+    }
+    // The complete decimal already passed the float grammar. Refuse
+    // only a nonzero authored significand that rounds to zero. Exponent
+    // digits do not make an explicit zero nonzero; genuine subnormals
+    // remain valid numerical inputs, not silently snapped to the seam.
+    if v == 0. && token.bytes().take_while(|&b| b != b'e' && b != b'E').any(|b| matches!(b, b'1'..=b'9')) {
+        return Err(NumberError::Underflow);
+    }
+    Ok(v)
+}
+#[cfg(test)]
+fn number(s: &str) -> Option<f64> {
+    checked_number(s).ok()
 }
 fn input(ui: &mut Ui, name: &str, value: &mut String, refusal: &mut Option<NumericRefusal>) -> (egui::Response, bool) {
     let original = value.clone();
@@ -77,9 +97,13 @@ fn show_hex(ui: &mut Ui, e: &Estimate) {
         ui.label(format!("#{:06X} · {}", e.rgb, if e.in_gamut { "sRGB preview" } else { "clipped display preview" }));
     });
 }
+fn coordinate_text(v: f64) -> String {
+    let fixed = format!("{v:.8}");
+    if v != 0. && matches!(fixed.as_str(), "0.00000000" | "-0.00000000") { format!("{v:.8e}") } else { fixed }
+}
 fn hvc_text(h: Hvc) -> String {
-    let hue = h.hue.map_or("neutral (no H)".into(), |v| format!("{v:.8}"));
-    format!("H {hue} · V {:.8} · C {:.8}", h.value, h.chroma)
+    let hue = h.hue.map_or("neutral (no H)".into(), coordinate_text);
+    format!("H {hue} · V {} · C {}", coordinate_text(h.value), coordinate_text(h.chroma))
 }
 fn report(e: &Estimate) -> String {
     let mut lines = vec![
@@ -195,25 +219,42 @@ impl EstimateState {
         self.hvc_refusals = [None; 3];
         self.clear_result();
     }
-    fn requested(&self) -> Option<Hvc> {
-        let hue = if self.neutral { None } else { Some(number(&self.hvc[0])?) };
-        Some(Hvc { hue, value: number(&self.hvc[1])?, chroma: if self.neutral { 0. } else { number(&self.hvc[2])? } })
+    fn requested(&self) -> Result<Hvc, NumberError> {
+        let hue = if self.neutral { None } else { Some(checked_number(&self.hvc[0])?) };
+        Ok(Hvc {
+            hue,
+            value: checked_number(&self.hvc[1])?,
+            chroma: if self.neutral { 0. } else { checked_number(&self.hvc[2])? },
+        })
     }
     fn convert(&mut self) {
         if self.refused() {
             return;
         }
         self.clear_result();
-        self.estimate = match self.mode {
-            Direction::Forward => self.requested().and_then(forward),
-            Direction::Inverse => {
-                (|| Some([number(&self.xy_y[0])?, number(&self.xy_y[1])?, number(&self.xy_y[2])?]))().and_then(inverse)
-            }
+        let result = match self.mode {
+            Direction::Forward => self.requested().map(forward),
+            Direction::Inverse => (|| {
+                Ok::<_, NumberError>([
+                    checked_number(&self.xy_y[0])?,
+                    checked_number(&self.xy_y[1])?,
+                    checked_number(&self.xy_y[2])?,
+                ])
+            })()
+            .map(inverse),
         };
-        if self.estimate.is_none() {
-            self.error = Some(
-                "No admitted local estimate. Check finite numbers, V1–9, H0–100, C0–38, neutral hue, source-cell support and input basis. Inverse can also refuse ambiguity.",
-            );
+        match result {
+            Ok(Some(estimate)) => self.estimate = Some(estimate),
+            Err(NumberError::Underflow) => {
+                self.error = Some(menrva_core::tr(
+                    "A nonzero decimal entry rounds to zero at numerical precision. Enter a representable value or explicit zero; no numeric result admitted.",
+                ));
+            }
+            _ => {
+                self.error = Some(
+                    "No admitted local estimate. Check finite numbers, V1–9, H0–100, C0–38, neutral hue, source-cell support and input basis. Inverse can also refuse ambiguity.",
+                );
+            }
         }
     }
     fn to_inverse(&mut self) {
@@ -837,5 +878,148 @@ mod tests {
         );
         assert_eq!(source_metrics(candidate), Some(m));
         eprintln!("NATIVE LOCAL ESTIMATE COMPLETE INVERSE INPUT, EXACT SOURCE RECOVERY AND COPY EXECUTED");
+    }
+
+    #[test]
+    fn local_estimate_decimal_underflow_and_representable_subnormal_are_distinct() {
+        for token in ["1e-400", "-1e-400", " +0.001E-999 ", "9e-999999"] {
+            assert_eq!(checked_number(token), Err(NumberError::Underflow));
+            assert!(number(token).is_none());
+        }
+        for token in ["0", "+0.000", "-0", "-.000E-400", "0e999999", "-0.000E-999999"] {
+            assert_eq!(checked_number(token).unwrap(), 0., "{token}");
+        }
+        assert_eq!(checked_number("-0.000E-999999").unwrap().to_bits(), 1_u64 << 63);
+        let tiny = checked_number("5e-324").unwrap();
+        assert_eq!(tiny.to_bits(), 1);
+        assert_eq!(checked_number("-5e-324").unwrap().to_bits(), (1_u64 << 63) | 1);
+        assert_eq!(checked_number("100"), Ok(100.));
+        assert_eq!(checked_number("2.5e0"), Ok(2.5));
+        assert_eq!(checked_number("NaN"), Err(NumberError::Invalid));
+        assert_eq!(checked_number("1e400"), Err(NumberError::Invalid));
+        assert_eq!(checked_number(&format!("1.{}e-1", "0".repeat(30))), Err(NumberError::Invalid));
+        assert_eq!(coordinate_text(0.), "0.00000000");
+        assert_eq!(coordinate_text(2.5), "2.50000000");
+        assert_eq!(coordinate_text(tiny).parse::<f64>().unwrap().to_bits(), 1);
+        assert_ne!(coordinate_text(tiny), "0.00000000");
+    }
+
+    #[test]
+    fn native_local_estimate_no_exact_seam_from_underflow_or_positive_subnormal() {
+        use egui::{Context, Event, Key, Modifiers, PointerButton, RawInput};
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let candidate = menrva_core::munsell::lookup_notation("5R 5/2").unwrap();
+        let seam = menrva_core::munsell::lookup_notation("10RP 5/2").unwrap();
+        let source = source_metrics(seam).unwrap();
+        let mut s = EstimateState::default();
+        let mut turn = 0;
+        let mut frame = |s: &mut EstimateState, events| {
+            turn += 1;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 1500.))),
+                    time: Some(f64::from(turn) / 60.),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, candidate),
+            )
+        };
+        let pointer = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let all = || {
+            vec![
+                Event::Key { key: Key::A, physical_key: Some(Key::A), pressed: true, repeat: false, modifiers: ctrl },
+                Event::Key { key: Key::A, physical_key: Some(Key::A), pressed: false, repeat: false, modifiers: ctrl },
+            ]
+        };
+        macro_rules! click {
+            ($rect:expr) => {{
+                let at = ($rect).unwrap().center();
+                let _ = frame(&mut s, pointer(at, true));
+                frame(&mut s, pointer(at, false))
+            }};
+        }
+        macro_rules! field {
+            ($field:expr, $token:expr) => {{
+                let _ = click!(s.hits.hvc[$field]);
+                let _ = frame(&mut s, all());
+                let _ = frame(&mut s, vec![Event::Paste($token.into())]);
+                assert_eq!(s.hvc[$field], $token);
+                assert!(!s.refused(), "valid-length complete input is not a refused edit");
+            }};
+        }
+
+        let _ = frame(&mut s, vec![]);
+        let _ = frame(&mut s, vec![]);
+        let _ = click!(s.hits.load);
+        let _ = click!(s.hits.convert);
+        assert_eq!(s.estimate.unwrap().exact_source, Some(candidate));
+        for token in ["1e-400", "-1e-400"] {
+            field!(0, token);
+            assert!(s.estimate.is_none() && s.mapped.is_none());
+            let _ = click!(s.hits.convert);
+            assert!(s.estimate.is_none() && s.hits.copy.is_none() && s.hits.map.is_none() && s.hits.inverse.is_none());
+            assert_eq!(
+                s.error,
+                Some(menrva_core::tr(
+                    "A nonzero decimal entry rounds to zero at numerical precision. Enter a representable value or explicit zero; no numeric result admitted.",
+                ))
+            );
+        }
+        for token in ["0", "-0.000E-999999", "0e999999", "100"] {
+            field!(0, token);
+            let _ = click!(s.hits.convert);
+            assert_eq!(s.estimate.unwrap().exact_source, Some(seam));
+            assert!(s.error.is_none() && s.hits.copy.is_some());
+        }
+        let literal = s.estimate.unwrap();
+        field!(0, "5e-324");
+        let _ = click!(s.hits.convert);
+        let nearby = s.estimate.unwrap();
+        assert!(s.error.is_none());
+        assert_eq!(nearby.hvc.hue.map(f64::to_bits), Some(1));
+        assert_eq!(nearby.exact_source, None);
+        assert_eq!(nearby.xy_y, literal.xy_y);
+        assert_eq!(nearby.rgb, literal.rgb);
+        let expected = report(&nearby);
+        assert!(expected.contains("Local numerical estimate — not an atlas chip"));
+        assert!(expected.contains(&format!("H {}", coordinate_text(f64::from_bits(1)))));
+        assert!(!expected.contains("Exact source ID") && !expected.contains("H 0.00000000"));
+        let out = click!(s.hits.copy);
+        assert!(
+            out.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &expected))
+        );
+        field!(0, "-5e-324");
+        let _ = click!(s.hits.convert);
+        assert!(
+            s.estimate.is_none() && s.error.is_some(),
+            "negative representable hue remains outside original domain"
+        );
+
+        field!(0, "0");
+        field!(2, "5e-324");
+        let _ = click!(s.hits.convert);
+        let chromatic = s.estimate.unwrap();
+        assert_eq!(chromatic.exact_source, None);
+        assert_eq!(chromatic.hvc.hue, Some(0.));
+        assert_eq!(chromatic.hvc.chroma.to_bits(), 1);
+        assert!(report(&chromatic).contains(&format!("C {}", coordinate_text(f64::from_bits(1)))));
+        // The genuine source atlas row is untouched by every numerical
+        // construction, including the legal 100 alias and rounded-code match.
+        assert_eq!(source_metrics(seam), Some(source));
+        assert_eq!(chips()[seam].rgb, literal.rgb);
+        eprintln!(
+            "NATIVE LOCAL ESTIMATE DECIMAL UNDERFLOW REFUSAL, EXPLICIT ZERO AND SUBNORMAL NUMERICAL IDENTITY EXECUTED"
+        );
     }
 }
