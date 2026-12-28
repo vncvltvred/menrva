@@ -554,3 +554,204 @@ fn native_retained_time_button_disables_for_hidden_owner_and_reenables_on_reveal
     assert!(session.wet_cohort_receipt().and_then(|r| r.advance).is_some_and(|a| a.ticks == 8));
     assert_eq!(gpu.errors(), 0);
 }
+
+#[test]
+#[ignore = "requires real native GPU and original local CIE D65/1931 source files"] // i18n: literal
+fn native_retained_time_press_cannot_follow_current_selection_to_ordinary_or_hidden_layer() {
+    use menrva_core::{HiddenBy, PenSample, PointerKind};
+    let gpu = menrva_gpu::Gpu::headless().expect("actual native GPU"); // i18n: literal
+    let session = CanvasSession::new(64, 64);
+    session.use_gpu(gpu.clone());
+    session.show_in(64, 64);
+    let other = session.layers().first().unwrap().id;
+    session.set_color(0.12, 0.28, 0.81);
+    assert!(session.fill_layer(other));
+    let owner = session.add_layer();
+    assert!(session.select_layer(owner));
+    assert_ne!(other, owner);
+    let original = |key| std::fs::read(std::env::var_os(key).expect("original local CIE fixture")).unwrap(); // i18n: literal
+    let palette = Arc::new(
+        Palette::authored_four(&original("PROCRAFT_PIGMENT_D65_CSV"), &original("PROCRAFT_PIGMENT_CMF_CSV")).unwrap(),
+    );
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        binder_share: 512,
+        mobility: 0,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        deposit: 340,
+        ..WetSettings::default()
+    };
+    session.set_brush_size(0.19);
+    session.set_brush_opacity(0.84);
+    assert!(session.set_bound_wet_material_settings(recipe, Some(palette.clone()), Some(CureSettings::default())));
+    let pen =
+        |x, p, dt| PenSample { x, y: 32., pressure: p, tilt: 0.4, orientation: 0.6, roll: 0., time_ms: 100. + dt };
+    session.stroke_begin(PointerKind::Stylus, vec![pen(18., 0.44, 0.)]);
+    session.stroke_add(vec![pen(26., 0.8, 10.), pen(34., 0.55, 20.)]);
+    session.stroke_end(vec![pen(43., 0.85, 30.)]);
+    assert!(session.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+    let metadata = || {
+        let i = session.bound_wet_material_info().unwrap();
+        assert!(i.aged && i.cohorts > 0 && i.fragments > 0);
+        (i.palette.id(), i.revision, i.clock, i.cohorts, i.fragments, i.max_advance_ticks)
+    };
+    let seeded = metadata();
+    assert_eq!(seeded.0, palette.id());
+    assert_eq!(seeded.2, 0);
+    assert!(seeded.5 >= 8);
+    let old_receipt = session.wet_material_receipt();
+    let old_age = session.wet_cohort_receipt();
+    let _ = session.take_wet_material_notice();
+    let layer_version = |id| session.layer_versions().into_iter().find(|v| v.id == id).unwrap().version;
+    // Public optical capture identity includes canvas, selected layer,
+    // visible version, exact material binding receipt and ALL seven
+    // private plane IDs/versions. Its current predicate is a strong
+    // source-identity witness; the readback itself samples a real cell.
+    let original_source = [[32, 32], [31, 31], [33, 32], [34, 31], [30, 33], [28, 32], [36, 32]]
+        .into_iter()
+        .find_map(|at| {
+            let c = session.capture_wet_optical_cell(at).unwrap();
+            (c.cell().height() > 0).then_some(c)
+        })
+        .expect("actual painted positive material witness"); // i18n: literal
+    assert_eq!(original_source.layer(), owner);
+    assert_eq!(original_source.age_clock(), Some(0));
+    assert!(original_source.cell().height() > 0);
+    assert!(session.wet_optical_capture_current(&original_source));
+    let original_owner_image = session.layer_thumbnail(owner, 64).unwrap();
+    let original_other_image = session.layer_thumbnail(other, 64).unwrap();
+    assert!(original_owner_image.rgba.chunks_exact(4).any(|p| p[3] > 0));
+    assert!(original_other_image.rgba.chunks_exact(4).all(|p| p[3] == 255));
+    let painted_versions = [layer_version(owner), layer_version(other)];
+
+    let ctx = Context::default();
+    crate::look::install_fonts_now(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1800., 3600.));
+    let curing = CuringPanel::default();
+    let mut panel = WetMaterialPanel::default();
+    let mut time = 0.;
+    let mut frame = |panel: &mut WetMaterialPanel, events: Vec<Event>| {
+        time += 0.1;
+        let mut out = ctx
+            .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                panel.show(ui, &session, &curing, None)
+            });
+        out.textures_delta.clear();
+        out
+    };
+    let advance = tr("Advance retained material time");
+    frame(&mut panel, vec![]);
+    panel.ticks = 8;
+    let panel_draft = (panel.draft, panel.cure, panel.bound, panel.chronological, panel.ticks);
+
+    for hidden in [false, true] {
+        if hidden {
+            assert!(session.set_layer_visible(other, false));
+        }
+        assert!(session.layers().iter().any(|l| l.id == owner && l.current && l.visible));
+        assert_eq!(session.hidden_by(), None);
+        assert_eq!(metadata(), seeded);
+        let before = session.edits();
+        let _ = session.take_wet_material_notice();
+        let out = frame(&mut panel, vec![]);
+        let at = visible(&out, advance).expect("actual current native age action"); // i18n: literal
+        assert!(screen.contains(at));
+        frame(&mut panel, pointer(at, true)); // actual press; not a release
+        assert_eq!(session.edits(), before);
+        assert!(panel.notice.is_none());
+        assert_eq!(metadata(), seeded);
+        assert_eq!(session.wet_cohort_receipt(), old_age);
+
+        // Native current owner changes before the old button's release.
+        // The first case shows B in a held-pointer frame; the second
+        // releases on the very first B frame (no frame delay to depend on).
+        assert!(session.select_layer(other));
+        assert!(session.layers().iter().any(|l| l.id == other && l.current && l.visible != hidden));
+        assert_eq!(session.hidden_by(), hidden.then_some(HiddenBy::Itself));
+        assert!(session.bound_wet_material_info().is_none());
+        assert!(!session.wet_optical_capture_current(&original_source));
+        let selected = session.layers();
+        let before = session.edits();
+        let state = session.info();
+        // Selection is a legitimate document step; compare from its
+        // finished state, so that it cannot be confused with age advance.
+        let _ = session.take_wet_material_notice();
+        if !hidden {
+            assert!(visible(&frame(&mut panel, vec![]), advance).is_none());
+        }
+        assert!(visible(&frame(&mut panel, pointer(at, false)), advance).is_none());
+        assert!(visible(&frame(&mut panel, vec![]), advance).is_none());
+        // The old pointer release did not dispatch an advance, nor did
+        // it substitute any other visible control or mutate ordinary B.
+        assert!(panel.notice.is_none());
+        assert_eq!((panel.draft, panel.cure, panel.bound, panel.chronological, panel.ticks), panel_draft);
+        assert!(session.take_wet_material_notice().is_none());
+        assert_eq!(session.layers(), selected);
+        assert_eq!(session.edits(), before);
+        assert_eq!(session.wet_material_receipt(), old_receipt);
+        assert_eq!(session.wet_cohort_receipt(), old_age);
+        let after = session.info();
+        assert_eq!((after.revision, after.can_undo, after.can_redo), (state.revision, state.can_undo, state.can_redo));
+
+        // Independent authority: even a caller retaining a stale A
+        // instruction cannot submit it against currently selected B.
+        assert!(!session.advance_bound_wet_material(chemistry::Environment::default(), 8));
+        let (why, error) = session.take_wet_material_notice().unwrap();
+        assert!(error);
+        if hidden {
+            assert!(why.contains("visible ordinary paint layer"));
+        } else {
+            assert!(why.contains("Another oil store is present"));
+        }
+        assert_eq!(session.edits(), before);
+        assert_eq!(session.layers(), selected);
+        assert_eq!(session.wet_material_receipt(), old_receipt);
+        assert_eq!(session.wet_cohort_receipt(), old_age);
+        assert_eq!([layer_version(owner), layer_version(other)], painted_versions);
+
+        // Re-select A after the pointer has actually lifted. A fresh
+        // frame cannot consume the old click. No clock, material binding
+        // or source plane version ever changed on the old owner.
+        assert!(session.select_layer(owner));
+        assert_eq!(session.hidden_by(), None);
+        let review = session.edits();
+        let out = frame(&mut panel, vec![]);
+        assert!(visible(&out, advance).is_some());
+        assert_eq!(session.edits(), review);
+        assert_eq!(metadata(), seeded);
+        assert!(session.wet_optical_capture_current(&original_source));
+        let current = session.capture_wet_optical_cell(original_source.at()).unwrap();
+        assert_eq!(current.layer(), owner);
+        assert_eq!(current.cell(), original_source.cell());
+        assert_eq!(current.age_clock(), original_source.age_clock());
+        assert_eq!(current.revision(), original_source.revision());
+        assert_eq!(current.palette().id(), original_source.palette().id());
+        assert_eq!(session.layer_thumbnail(owner, 64).unwrap(), original_owner_image);
+        assert_eq!(session.layer_thumbnail(other, 64).unwrap(), original_other_image);
+    }
+
+    // New, deliberate A press and release must still be effective;
+    // prove the old stale gesture did not globally disable the widget.
+    let action = session.edits();
+    let out = frame(&mut panel, vec![]);
+    let at = visible(&out, advance).unwrap();
+    frame(&mut panel, pointer(at, true));
+    assert_eq!(session.edits(), action);
+    assert_eq!(metadata(), seeded);
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    let advanced = metadata();
+    assert_eq!(advanced.0, seeded.0);
+    assert_eq!(advanced.1, seeded.1 + 1);
+    assert_eq!(advanced.2, seeded.2 + 8);
+    assert_eq!(session.edits(), action + 2);
+    assert!(panel.notice.as_ref().is_some_and(|(_, error)| !error));
+    assert!(session.wet_cohort_receipt().and_then(|r| r.advance).is_some_and(|a| a.ticks == 8));
+    assert!(!session.wet_optical_capture_current(&original_source));
+    assert_eq!(layer_version(other), painted_versions[1]);
+    assert_eq!(session.layer_thumbnail(other, 64).unwrap(), original_other_image);
+    assert_eq!(gpu.errors(), 0);
+}
