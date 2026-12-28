@@ -1503,7 +1503,7 @@ impl Layers {
             && ui.is_rect_visible(tile)
             && self.admit_thumbnail(ui.ctx(), session, ThumbKey::Mesh(index))
         {
-            let pose = self.mesh_pose.as_ref().expect("admitted mesh pose");
+            let pose = self.mesh_pose.as_ref().expect("admitted mesh pose"); // i18n: literal
             if let Some(t) = session.desktop_submesh_thumbnail(index as u32, THUMB_SIDE, pose) {
                 let image = egui::ColorImage::from_rgba_premultiplied([t.width as usize, t.height as usize], &t.rgba);
                 let texture = ui.ctx().load_texture(format!("mesh {index}"), image, TextureOptions::LINEAR);
