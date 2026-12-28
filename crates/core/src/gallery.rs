@@ -4034,6 +4034,56 @@ impl GalleryArtworkMarker {
     }
 }
 
+/// A native Restore confirmation for the actual current artwork and its retained earlier
+/// version. Both document markers and both directory owners must still match the offer.
+/// This is not a whole-tree digest or a promise against an arbitrary external filesystem race.
+pub struct GalleryRestoreReceipt {
+    current: GalleryArtworkReceipt,
+    previous: DuplicateDir,
+    marker: GalleryArtworkMarker,
+    kept: (u64, String),
+}
+
+impl GalleryRestoreReceipt {
+    pub fn path(&self) -> &str {
+        self.current.path()
+    }
+
+    pub fn kept_ms(&self) -> u64 {
+        self.kept.0
+    }
+
+    fn still_current(&self, store: &ArtworkStore) -> bool {
+        self.current.still_current(store)
+            && !crate::project::being_saved(&self.current.member.path)
+            && self.previous.path == self.current.member.path.join(crate::previous::FOLDER)
+            && self.previous.verify().is_ok()
+            && self.marker.verify_at(&self.previous.path.join(ARTWORK_FILE)).is_ok()
+            && crate::previous::kept(&self.current.member.path).is_some_and(|kept| kept == self.kept)
+            && self.previous.verify().is_ok()
+            && self.current.still_current(store)
+    }
+
+    /// The current artwork named by the same held receipt used for the confirmation.
+    pub fn artwork(&self, store: &ArtworkStore) -> Option<GalleryArtwork> {
+        let _keeping = keeping();
+        if !self.still_current(store) {
+            return None;
+        }
+        let artwork = self.current.artwork(store)?;
+        self.still_current(store).then_some(artwork)
+    }
+}
+
+/// Restore refusal happens before the existing in-place swap is attempted. A swap failure
+/// is distinct because its historical implementation can be interrupted after starting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GalleryRestoreOutcome {
+    Restored,
+    Refused,
+    Failed,
+}
+
 /// Native-only publication proof. Its pins are retained until the caller has
 /// completed or dismissed the reveal, not exposed as a mobile pathname token.
 pub struct GalleryArtworkReceipt {
@@ -4311,6 +4361,47 @@ impl ArtworkStore {
         let receipt = GalleryArtworkReceipt { root, parent, member, marker, path: dir.to_owned() };
         receipt.artwork(self)?;
         Some(receipt)
+    }
+
+    /// Capture the currently named Restore offer, rather than authorizing a future version by
+    /// a reusable artwork path or the timestamp alone.
+    pub fn previous_restore_offer(&self, dir: &str) -> Option<GalleryRestoreReceipt> {
+        let _keeping = keeping();
+        let path = Path::new(dir);
+        if !self.earlier_source(path) {
+            return None;
+        }
+        let current = self.capture_published_artwork_receipt(dir)?;
+        let previous = DuplicateDir::capture(&path.join(crate::previous::FOLDER)).ok()?;
+        let marker = GalleryArtworkMarker::capture(&previous).ok()?;
+        let kept = crate::previous::kept(path)?;
+        let offer = GalleryRestoreReceipt { current, previous, marker, kept };
+        offer.still_current(self).then_some(offer)
+    }
+
+    /// Confirm the exact offered original and earlier markers while holding the actual source
+    /// opening lease, then the existing Gallery lock. Do not acquire authority for a later
+    /// version merely because it occupies the offered name.
+    pub fn restore_previous_version_checked(&self, offer: GalleryRestoreReceipt) -> GalleryRestoreOutcome {
+        let dir = PathBuf::from(offer.path());
+        crate::folders::unless_in_use(&dir, || {
+            let _keeping = keeping();
+            if !self.earlier_source(&dir) || !offer.still_current(self) {
+                return GalleryRestoreOutcome::Refused;
+            }
+            // No legitimate session opening or Gallery movement can intervene under these
+            // leases. Release read-owned file/dir handles before the legacy renames (Windows).
+            drop(offer);
+            match crate::previous::restore(&dir) {
+                Ok(true) => GalleryRestoreOutcome::Restored,
+                Ok(false) => GalleryRestoreOutcome::Refused,
+                Err(e) => {
+                    log::error!("restoring the artwork's previous version: {e}");
+                    GalleryRestoreOutcome::Failed
+                }
+            }
+        })
+        .unwrap_or(GalleryRestoreOutcome::Refused)
     }
 
     /// The exact published member, retaining the worker's actual directory and document identity.
@@ -4617,14 +4708,8 @@ impl ArtworkStore {
     /// it replaces in its place, so restoring again undoes it. False if none is kept or it couldn't
     /// be put back (the artwork then as it was, or as whole as the storage let it be).
     pub fn restore_previous_version(&self, dir: String) -> bool {
-        let _keeping = keeping();
-        match crate::previous::restore(Path::new(&dir)) {
-            Ok(restored) => restored,
-            Err(e) => {
-                log::error!("restoring the artwork's previous version: {e}");
-                false
-            }
-        }
+        self.previous_restore_offer(&dir)
+            .is_some_and(|offer| self.restore_previous_version_checked(offer) == GalleryRestoreOutcome::Restored)
     }
 
     /// Duplicate a closed published local artwork, or every readable artwork in the selected
@@ -5777,6 +5862,88 @@ mod tests {
         drop(into);
         assert!(!path.exists());
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn actual_restore_offer_refuses_a_new_previous_version_and_a_live_opening() {
+        use crate::history_size_tests::{gpu, new_canvas, opened, text};
+        let gpu = gpu().expect("actual native restore renderer required");
+        let root = std::env::temp_dir().join(format!("menrva-restore-offer-{}", fresh_name()));
+        let store = ArtworkStore::open(text(&root));
+        let dir = PathBuf::from(store.new_folder(None));
+        {
+            let canvas = new_canvas(&gpu, 12, 10);
+            // i18n: literal — synthetic artwork title.
+            assert!(canvas.set_name("Version one".into()));
+            canvas.save(text(&dir)).unwrap();
+        }
+        let first = fs::read(dir.join(ARTWORK_FILE)).unwrap();
+        {
+            let canvas = opened(&dir, &gpu);
+            // i18n: literal — synthetic artwork title.
+            assert!(canvas.set_name("Version two".into()));
+            canvas.save(text(&dir)).unwrap();
+        }
+        let second = fs::read(dir.join(ARTWORK_FILE)).unwrap();
+        assert_ne!(first, second);
+        let previous = dir.join(crate::previous::FOLDER);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), first);
+        let stale = store.previous_restore_offer(&text(&dir)).unwrap();
+        assert_eq!(stale.artwork(&store).unwrap().name, "Version two"); // i18n: literal — synthetic artwork title.
+        // Another legitimate session saves while the confirmation is waiting. The original name
+        // and retained version have both changed at their existing paths.
+        {
+            let canvas = opened(&dir, &gpu);
+            // i18n: literal — synthetic artwork title.
+            assert!(canvas.set_name("Version three".into()));
+            canvas.save(text(&dir)).unwrap();
+        }
+        let third = fs::read(dir.join(ARTWORK_FILE)).unwrap();
+        let note = fs::read(previous.join("kept.txt")).unwrap();
+        assert_ne!(third, second);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), second);
+        assert_eq!(store.restore_previous_version_checked(stale), GalleryRestoreOutcome::Refused);
+        assert_eq!(fs::read(dir.join(ARTWORK_FILE)).unwrap(), third);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), second);
+        assert_eq!(fs::read(previous.join("kept.txt")).unwrap(), note);
+
+        // Even the now-current receipt may not start an in-place swap while a real session
+        // is opening or holds the source. The legacy public wrapper obeys the same lease.
+        let offer = store.previous_restore_offer(&text(&dir)).unwrap();
+        let opening = crate::folders::Opening::begin(&dir);
+        assert_eq!(store.restore_previous_version_checked(offer), GalleryRestoreOutcome::Refused);
+        assert!(!store.restore_previous_version(text(&dir)));
+        drop(opening);
+        let offer = store.previous_restore_offer(&text(&dir)).unwrap();
+        let live = opened(&dir, &gpu);
+        assert_eq!(store.restore_previous_version_checked(offer), GalleryRestoreOutcome::Refused);
+        assert!(!store.restore_previous_version(text(&dir)));
+        assert_eq!(fs::read(dir.join(ARTWORK_FILE)).unwrap(), third);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), second);
+        assert_eq!(fs::read(previous.join("kept.txt")).unwrap(), note);
+        drop(live);
+
+        let exact = store.previous_restore_offer(&text(&dir)).unwrap();
+        assert_eq!(store.restore_previous_version_checked(exact), GalleryRestoreOutcome::Restored);
+        assert_eq!(fs::read(dir.join(ARTWORK_FILE)).unwrap(), second);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), third);
+        assert!(store.restore_previous_version(text(&dir)));
+        assert_eq!(fs::read(dir.join(ARTWORK_FILE)).unwrap(), third);
+        assert_eq!(store.list(None).len(), 1);
+
+        // The native keeper can replace the retained version before a later save writes into the
+        // current artwork. A still-identical current document alone is not a sufficient offer.
+        let prior_only = store.previous_restore_offer(&text(&dir)).unwrap();
+        assert!(crate::previous::keep(&dir, crate::previous::Why::Opened).unwrap());
+        let newer_note = fs::read(previous.join("kept.txt")).unwrap();
+        assert_eq!(fs::read(dir.join(ARTWORK_FILE)).unwrap(), third);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), third);
+        assert_eq!(store.restore_previous_version_checked(prior_only), GalleryRestoreOutcome::Refused);
+        assert_eq!(fs::read(dir.join(ARTWORK_FILE)).unwrap(), third);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), third);
+        assert_eq!(fs::read(previous.join("kept.txt")).unwrap(), newer_note);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows))]

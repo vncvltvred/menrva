@@ -421,9 +421,9 @@ pub struct Gallery {
     deleting: Option<String>,
     /// Exact receipt of the items the current delete confirmation named, never a later selection.
     delete_offer: Vec<crate::trash::Doomed>,
-    /// The artwork (by folder) whose kept earlier version a right-click offered back, and the alert
-    /// asking before it is put back (see `menrva_core`'s `previous.rs`).
-    restoring: Option<String>,
+    /// Exact current artwork and earlier-version owner offered by the right-click Restore modal;
+    /// a later artwork at that path or a later retained version is not the same offer.
+    restoring: Option<menrva_core::GalleryRestoreReceipt>,
     restore_alert: crate::alert::Alert,
     earlier_copy_job: Option<EarlierCopyJob>,
     earlier_copy_offer: Option<EarlierCopyConfirmation>,
@@ -2652,12 +2652,14 @@ impl Gallery {
         {
             return;
         }
-        let Some(at) = self.store.previous_version_at(artwork.dir.clone()) else { return };
+        let Some(offer) = self.store.previous_restore_offer(&artwork.dir) else { return };
+        let Some(current) = offer.artwork(&self.store) else { return };
+        let at = offer.kept_ms();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let (title, message) =
-            restore_said(&artwork.display_name(), u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(at));
+            restore_said(&current.display_name(), u64::try_from(now).unwrap_or(u64::MAX).saturating_sub(at));
         self.swiped = None;
-        self.restoring = Some(artwork.dir.clone());
+        self.restoring = Some(offer);
         self.restore_alert.ask(crate::alert::Asking {
             title,
             message,
@@ -2744,10 +2746,13 @@ impl Gallery {
             }
             return;
         }
-        let Some(dir) = self.restoring.take() else {
+        let Some(restore) = self.restoring.take() else {
             return;
         };
+        let dir = restore.path().to_owned();
         if answer == Answer::Extra && self.earlier_copy_job.is_none() {
+            // Earlier copy performs its own current-source check and separate confirmation.
+            drop(restore);
             if self.store.published_artwork_at(&dir).is_none() {
                 self.earlier_copy_source_unavailable();
                 return;
@@ -2765,10 +2770,22 @@ impl Gallery {
                 Err(_) => self.earlier_copy_notice(),
             }
         } else if answer == Answer::Action {
-            // Unchanged existing in-place Restore, only its explicit button.
+            use menrva_core::GalleryRestoreOutcome;
             let free = !self.not_open_elsewhere(vec![dir.clone()], tr("Menrva")).is_empty();
-            if free && !self.store.restore_previous_version(dir.clone()) {
-                log::warn!("the artwork's earlier version couldn't be put back");
+            if free {
+                match self.store.restore_previous_version_checked(restore) {
+                    GalleryRestoreOutcome::Restored => {}
+                    GalleryRestoreOutcome::Refused => self.restore_alert.tell(
+                        tr("Couldn't restore earlier version"),
+                        tr("The artwork or its earlier version changed or is open. Nothing was restored. Find the artwork again before confirming."),
+                        None,
+                    ),
+                    GalleryRestoreOutcome::Failed => self.restore_alert.tell(
+                        tr("Couldn't restore earlier version"),
+                        tr("The restore couldn't finish. Check the artwork and its earlier version before trying again."),
+                        None,
+                    ),
+                }
             }
             self.thumbs.remove(&dir);
             self.refresh();
@@ -7443,6 +7460,76 @@ mod tests {
     }
 
     #[test]
+    fn actual_desktop_restore_confirmation_refuses_the_replaced_earlier_version() {
+        let root = std::env::temp_dir().join(format!("menrva-desk-restore-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let dir = store.new_folder(None);
+        {
+            let canvas = menrva_core::CanvasSession::new(32, 32);
+            assert!(canvas.prepare_offscreen(), "actual native GPU required");
+            // i18n: literal — synthetic artwork title.
+            assert!(canvas.set_name("Earlier drawing".into()));
+            canvas.save(dir.clone()).unwrap();
+        }
+        {
+            let canvas = menrva_core::CanvasSession::open(dir.clone()).unwrap();
+            assert!(canvas.prepare_offscreen());
+            // i18n: literal — synthetic artwork title.
+            assert!(canvas.set_name("Current drawing".into()));
+            canvas.save(dir.clone()).unwrap();
+        }
+        let path = std::path::Path::new(&dir);
+        let current_before = std::fs::read(path.join("artwork.json")).unwrap();
+        let mut shown = Shown {
+            ctx: egui::Context::default(),
+            look: Look::default(),
+            gallery: Gallery::with_store(store),
+            time: 0.,
+            size: vec2(1200., 900.),
+        };
+        shown.frame(Vec::new());
+        let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1;
+        let at = Gallery::thumb_box(*cell).center();
+        let secondary = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        shown.frame(vec![Event::PointerMoved(at), secondary(true)]);
+        shown.frame(vec![secondary(false)]);
+        assert_eq!(shown.gallery.restoring.as_ref().map(|r| r.path()), Some(dir.as_str()));
+        assert_eq!(shown.gallery.restore_alert.asking().unwrap().action, "Restore");
+        // A normal save from another session while the native modal waits changes the earlier
+        // version at the same path.
+        {
+            let canvas = menrva_core::CanvasSession::open(dir.clone()).unwrap();
+            assert!(canvas.prepare_offscreen());
+            // i18n: literal — synthetic artwork title.
+            assert!(canvas.set_name("Newer drawing".into()));
+            canvas.save(dir.clone()).unwrap();
+        }
+        let current = std::fs::read(path.join("artwork.json")).unwrap();
+        let previous = std::fs::read(path.join("previous/artwork.json")).unwrap();
+        let note = std::fs::read(path.join("previous/kept.txt")).unwrap();
+        assert_ne!(current, current_before);
+        assert_eq!(previous, current_before);
+        // Dispatch the actual modal answer just as the native right-click confirmation does.
+        shown.gallery.restore_alert = crate::alert::Alert::default();
+        shown.gallery.restore_answered(crate::alert::Answer::Action);
+        assert!(shown.gallery.restoring.is_none());
+        let notice = shown.gallery.restore_alert.asking().unwrap();
+        assert!(notice.alone && notice.message.contains("Nothing was restored."));
+        assert_eq!(std::fs::read(path.join("artwork.json")).unwrap(), current);
+        assert_eq!(std::fs::read(path.join("previous/artwork.json")).unwrap(), previous);
+        assert_eq!(std::fs::read(path.join("previous/kept.txt")).unwrap(), note);
+        assert_eq!(shown.gallery.store.list(None).len(), 1);
+        drop(shown);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn actual_desktop_earlier_copy_right_click_separate_worker_confirmation_and_source_unchanged() {
         let root = std::env::temp_dir().join(format!("procraft-desk-earlier-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -7483,7 +7570,7 @@ mod tests {
         };
         shown.frame(vec![Event::PointerMoved(at), secondary(true)]);
         shown.frame(vec![secondary(false)]);
-        assert_eq!(shown.gallery.restoring.as_deref(), Some(dir.as_str()));
+        assert_eq!(shown.gallery.restoring.as_ref().map(|r| r.path()), Some(dir.as_str()));
         let asking = shown.gallery.restore_alert.asking().unwrap();
         assert_eq!(asking.action, "Restore");
         assert_eq!(asking.extra.as_deref(), Some("Earlier copy"));
