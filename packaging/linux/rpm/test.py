@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Offline input and output admission; cannot certify a native RPM transaction."""
-import importlib.util, io, subprocess, sys, tarfile, tempfile
+import gzip, importlib.util, io, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location("build",Path(__file__).with_name("build.py"))
@@ -43,6 +43,30 @@ with tempfile.TemporaryDirectory() as temp:
         except ValueError:pass
         else:raise AssertionError(args)
     print("RPM input admission: archive digest, version, architecture, duplicate, traversal, required paths and symlinks checked.")
+    # A producer could have published a correct checksum for corrupt compressed
+    # bytes. The consumer must refuse those bytes independently of SHA admission.
+    create()
+    valid = archive.read_bytes()
+    raw = gzip.decompress(valid)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
+        list(tar)
+        end = tar.offset
+    for corrupt in (
+        valid[:-8], valid[:-1], valid[:-8]+bytes([valid[-8]^1])+valid[-7:],
+        valid+b"trailing-garbage",
+        gzip.compress(raw[:end], mtime=0), gzip.compress(raw[:end+512], mtime=0),
+        gzip.compress(raw[:end]+b"X"+raw[end+1:], mtime=0),
+        gzip.compress(raw[:end+1024]+b"X"+raw[end+1025:], mtime=0),
+        gzip.compress(raw[:end]+b"\0"*(1024**2+1024), mtime=0),
+    ):
+        archive.write_bytes(corrupt)
+        sums.write_text(m.digest(archive)+"  "+archive.name+"\n")
+        assert m.checksum(sums,archive)==m.digest(archive)
+        try:m.inspect(archive,version,"x86_64")
+        except (ValueError,OSError,EOFError,tarfile.TarError):pass
+        else:raise AssertionError("corrupt release framing accepted despite exact bytes")
+    print("Nine corrupt framing/budget cases refused despite matching published checksum.")
+
 
     # Model RPM's documented header query format, not fabricated RPM archives.
     # Exercise the actual preflight, build invocation, complete-pair verification

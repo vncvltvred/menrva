@@ -1,6 +1,6 @@
 """Shared native packaging admission for an exact portable release payload."""
 import argparse
-import hashlib,importlib.util,re,tarfile
+import gzip,hashlib,importlib.util,re,tarfile
 from pathlib import Path
 
 EDGES=(16,24,32,48,64,128,256,512)
@@ -49,6 +49,25 @@ def checksum(sums,archive):
     if len(matches)!=1 or digest(archive)!=matches[0]:raise ValueError("missing, ambiguous or mismatched checksum")
     return matches[0]
 
+class _TarReader:
+    """Track the actual final logical TAR block while GzipFile validates framing."""
+    def __init__(self, source):
+        self.source = source
+        self.zero_block = False
+
+    def read(self, amount=-1):
+        data = self.source.read(amount)
+        self.zero_block = len(data) == tarfile.BLOCKSIZE and not any(data)
+        return data
+
+    def tell(self):
+        return self.source.tell()
+
+    def seek(self, *args):
+        self.zero_block = False
+        return self.source.seek(*args)
+
+
 def inspect(archive,version,arch,*,selected_source=None):
     # A local repackaging caller can still admit an older pre-AppStream
     # archive, but a selected release source establishes whether the pair
@@ -62,37 +81,51 @@ def inspect(archive,version,arch,*,selected_source=None):
     required.update(f"share/icons/hicolor/{x}x{x}/apps/menrva.png" for x in EDGES)
     required.add("share/doc/procraft/papirus/README.md")
     seen=set();found=set();total=0
-    with tarfile.open(archive,"r|gz") as tf:
-        for m in tf:
-            name=m.name
-            if name in seen or name.startswith("/") or any(x in ("",".","..") for x in name.split("/")) or name.split("/")[0]!=expected_root:
-                raise ValueError("unsafe or duplicate archive member")
-            seen.add(name)
-            if not(m.isdir() or m.isreg()):raise ValueError("non-regular archive member")
-            rel=name[len(expected_root)+1:]
-            if rel in APPSTREAM and not m.isreg():
-                raise ValueError("non-regular archive AppStream metadata")
-            if m.isdir():continue
-            found.add(rel);total+=m.size
-            if total>1024**3 or len(seen)>4096:raise ValueError("archive budget exceeded")
-            if rel in APPSTREAM:
-                if render is None:
-                    if selected_source is not None:
-                        raise ValueError("AppStream metadata absent from selected release source")
-                    render = renderer(Path(__file__).with_name("appstream.py"))
-                expected = render(APPSTREAM[rel])
-                # Check the declared length before reading; the comparison
-                # allocates at most one selected-source metadata file.
-                if m.size != len(expected):
-                    raise ValueError(f"archive AppStream metadata differs: {rel}")
-                with tf.extractfile(m) as f:
-                    if f.read(len(expected)) != expected:
+    # A matching digest authenticates the exact bytes, not valid gzip framing.
+    # Explicitly drain the same compressed stream after genuine TAR end.
+    with gzip.open(archive, "rb") as source:
+        reader = _TarReader(source)
+        with tarfile.open(fileobj=reader, mode="r:") as tf:
+            for m in tf:
+                name=m.name
+                if name in seen or name.startswith("/") or any(x in ("",".","..") for x in name.split("/")) or name.split("/")[0]!=expected_root:
+                    raise ValueError("unsafe or duplicate archive member")
+                seen.add(name)
+                if len(seen)>4096:raise ValueError("archive entry budget exceeded")
+                if not(m.isdir() or (m.isreg() and not m.issparse())):raise ValueError("non-regular archive member")
+                rel=name[len(expected_root)+1:]
+                if rel in APPSTREAM and not m.isreg():
+                    raise ValueError("non-regular archive AppStream metadata")
+                if m.isdir():continue
+                found.add(rel);total+=m.size
+                if total>1024**3:raise ValueError("archive budget exceeded")
+                if rel in APPSTREAM:
+                    if render is None:
+                        if selected_source is not None:
+                            raise ValueError("AppStream metadata absent from selected release source")
+                        render = renderer(Path(__file__).with_name("appstream.py"))
+                    expected = render(APPSTREAM[rel])
+                    # Check the declared length before reading; the comparison
+                    # allocates at most one selected-source metadata file.
+                    if m.size != len(expected):
                         raise ValueError(f"archive AppStream metadata differs: {rel}")
-                metadata.add(rel)
-            if rel in ("bin/menrva","lib/procraft/libprocraft_web_view.so"):
-                f=tf.extractfile(m);head=f.read(64)
-                if len(head)!=64 or head[:6]!=b"\x7fELF\x02\x01" or int.from_bytes(head[18:20],"little")!=ARCH[arch]:
-                    raise ValueError("wrong ELF architecture")
+                    with tf.extractfile(m) as f:
+                        if f.read(len(expected)) != expected:
+                            raise ValueError(f"archive AppStream metadata differs: {rel}")
+                    metadata.add(rel)
+                if rel in ("bin/menrva","lib/procraft/libprocraft_web_view.so"):
+                    f=tf.extractfile(m);head=f.read(64)
+                    if len(head)!=64 or head[:6]!=b"\x7fELF\x02\x01" or int.from_bytes(head[18:20],"little")!=ARCH[arch]:
+                        raise ValueError("wrong ELF architecture")
+            if not reader.zero_block or reader.tell() != tf.offset + tarfile.BLOCKSIZE:
+                raise ValueError("missing release TAR end block")
+        padding = 0
+        for chunk in iter(lambda: source.read(64 * 1024), b""):
+            padding += len(chunk)
+            if padding > 1024**2 or chunk.strip(b"\0"):
+                raise ValueError("invalid release TAR end padding")
+        if padding < tarfile.BLOCKSIZE or padding % tarfile.BLOCKSIZE:
+            raise ValueError("incomplete release TAR end padding")
     if not required.issubset(found):raise ValueError("required payload missing")
     if (metadata or (selected_source is not None and render is not None)) and metadata != APPSTREAM.keys():
         raise ValueError("missing legacy or modern archive AppStream metadata")
