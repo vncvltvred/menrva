@@ -93,9 +93,18 @@ fn chip(ui: &mut Ui, index: usize, extra: String) {
         ui.small(extra);
     });
 }
+/// Keep the ordinary three-decimal label, but distinguish an actual
+/// tiny nonzero numerical residual from zero. It may be roundoff.
+fn delta_text(value: f64) -> String {
+    if value == 0.0 {
+        return "0.000".to_owned();
+    }
+    let fixed = format!("{value:.3}");
+    if fixed == "0.000" { format!("{value:.3e}") } else { fixed }
+}
 fn ratio_match(ui: &mut Ui, label: &str, m: shadow::Match) {
     ui.small(label);
-    chip(ui, m.index, format!("ΔE00 {:.3} · Y_C {:.4}%", m.source_delta_e00, m.normalized_y_percent));
+    chip(ui, m.index, format!("ΔE00 {} · Y_C {:.4}%", delta_text(m.source_delta_e00), m.normalized_y_percent));
 }
 fn hvc_match(ui: &mut Ui, label: &str, m: shadow::HeuristicMatch) {
     ui.small(label);
@@ -111,19 +120,34 @@ fn tsv(plan: &Plan) -> String {
             out.push_str(&format!("Ratio inferred from actual neutral pair: {} → {}\n", name(light), name(shadow)))
         }
     }
-    out.push_str("lit\tratio\tY_C_lit_%\tY_C_shadow_%\tneutral_equivalent_V\tD65_X\tD65_Y\tD65_Z\tclosest_source\tDeltaE00_source\tclosest_in_sRGB\tDeltaE00_source\n");
+    out.push_str("Computed f64 values use round-trip decimal text, not measurement accuracy. D65 XYZ uses Yw=100; DeltaE00 compares unquantized numerical targets. C sample xy is undefined at black.\n"); // i18n: literal — canonical scientific TSV schema and provenance.
+    // Keep the original first twelve column positions. Their two match
+    // deltas have distinct names, then the additional actual result
+    // coordinates and explicit display admission status.
+    out.push_str("lit\tratio\tY_C_lit_%\tY_C_shadow_%\tneutral_equivalent_V\tD65_X\tD65_Y\tD65_Z\tclosest_source\tDeltaE00_closest_source\tclosest_in_sRGB\tDeltaE00_closest_in_sRGB\tC_sample_x\tC_sample_y\tD65_L*\tD65_a*\tD65_b*\tideal_display_sRGB_HEX\tideal_display_status\tclosest_source_display_status\n");
     for r in &plan.ratio {
         let [x, y, z] = r.d65_xyz;
+        let [l, a, b] = r.d65_lab;
+        let [cx, cy] = r.illuminant_c_xy.map_or_else(
+            || ["undefined (black)".to_owned(), "undefined (black)".to_owned()],
+            |v| v.map(|n| n.to_string()),
+        );
+        let (preview, preview_status) = r.ideal_srgb.map_or_else(
+            || ("n/a".to_owned(), "outside sRGB; no preview"), // i18n: literal — canonical scientific TSV value.
+            |rgb| (format!("#{rgb:06X}"), "displayable synthetic signal; not an atlas chip"), // i18n: literal — canonical scientific TSV value.
+        );
+        let closest_status = if chips()[r.closest.index].in_gamut {
+            "displayable atlas source" // i18n: literal — canonical scientific TSV value.
+        } else {
+            "outside sRGB atlas source" // i18n: literal — canonical scientific TSV value.
+        };
         out.push_str(&format!(
-            "{}\t{:.9}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{:.8}\t{}\t{:.8}\t{}\t{:.8}\n",
+            "{}\t{}\t{}\t{}\t{}\t{x}\t{y}\t{z}\t{}\t{}\t{}\t{}\t{cx}\t{cy}\t{l}\t{a}\t{b}\t{preview}\t{preview_status}\t{closest_status}\n",
             name(r.light),
             r.ratio,
             r.light_normalized_y_percent,
             r.shadow_normalized_y_percent,
             r.neutral_equivalent_value,
-            x,
-            y,
-            z,
             name(r.closest.index),
             r.closest.source_delta_e00,
             name(r.closest_in_gamut.index),
@@ -132,9 +156,9 @@ fn tsv(plan: &Plan) -> String {
     }
     let h = &plan.heuristic;
     out.push_str("Artist heuristic (same hue, virtual V=-1 intercept; no physical prediction or continuous chip)\n");
-    out.push_str("lit\ttarget_V\ttarget_C\tclosest\tV_error\tC_error\tclosest_in_sRGB\tV_error\tC_error\n");
+    out.push_str("lit\ttarget_V\ttarget_C\tclosest\tV_error_closest\tC_error_closest\tclosest_in_sRGB\tV_error_closest_in_sRGB\tC_error_closest_in_sRGB\n");
     out.push_str(&format!(
-        "{}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.4}\t{}\t{:.4}\t{:.4}\n",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         name(h.light),
         h.target_value,
         h.target_chroma,
@@ -294,6 +318,7 @@ impl ShadowState {
             ratio_match(ui, tr("Nearest actual in-sRGB source target"), r.closest_in_gamut);
             ui.separator();
         }
+        ui.small(tr("Numerical labels are rounded. Very small nonzero differences may reflect arithmetic roundoff; no measurement uncertainty is assessed."));
         let h = &plan.heuristic;
         ui.label(tr("Artist same-hue V/C heuristic · selected first light"));
         ui.label(format!(
@@ -319,6 +344,158 @@ impl ShadowState {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+    #[test]
+    fn native_shadow_copy_roundtrip_actual_sources_and_display_refusal() {
+        let mut state = ShadowState::default();
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let first = lookup_notation("N8").unwrap();
+        let second = lookup_notation("7.5PB 1/38").unwrap();
+        state.second = "7.5PB 1/38".into();
+        let mut time = 0.;
+        let mut run = |s: &mut ShadowState, events| {
+            time += 1. / 60.;
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 2000.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, first),
+            )
+        };
+        let pointer = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        macro_rules! click {
+            ($field:ident) => {{
+                let at = state.$field.unwrap().center();
+                let _ = run(&mut state, pointer(at, true));
+                run(&mut state, pointer(at, false))
+            }};
+        }
+        let _ = run(&mut state, vec![]);
+        let _ = run(&mut state, vec![]);
+        let _ = click!(calculate);
+        let expected = |p: &Plan| {
+            assert_eq!(p.ratio.iter().map(|r| r.light).collect::<Vec<_>>(), [first, second]);
+            let text = tsv(p);
+            let mut rows = text.lines().skip_while(|l| !l.starts_with("lit\tratio\t"));
+            let header: Vec<_> = rows.next().unwrap().split('\t').collect();
+            assert_eq!(header.len(), 20);
+            assert_eq!(header.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), header.len());
+            for r in &p.ratio {
+                let c: Vec<_> = rows.next().unwrap().split('\t').collect();
+                assert_eq!(c.len(), header.len());
+                assert_eq!(c[0], name(r.light));
+                assert_eq!(c[8], name(r.closest.index));
+                assert_eq!(c[10], name(r.closest_in_gamut.index));
+                let [x, y, z] = r.d65_xyz;
+                let [l, a, b] = r.d65_lab;
+                for (column, number) in [
+                    (1, r.ratio),
+                    (2, r.light_normalized_y_percent),
+                    (3, r.shadow_normalized_y_percent),
+                    (4, r.neutral_equivalent_value),
+                    (5, x),
+                    (6, y),
+                    (7, z),
+                    (9, r.closest.source_delta_e00),
+                    (11, r.closest_in_gamut.source_delta_e00),
+                    (14, l),
+                    (15, a),
+                    (16, b),
+                ] {
+                    assert_eq!(
+                        c[column].parse::<f64>().unwrap().to_bits(),
+                        number.to_bits(),
+                        "exact replay of {}",
+                        header[column]
+                    );
+                }
+                if let Some([x, y]) = r.illuminant_c_xy {
+                    assert_eq!(c[12].parse::<f64>().unwrap().to_bits(), x.to_bits());
+                    assert_eq!(c[13].parse::<f64>().unwrap().to_bits(), y.to_bits());
+                } else {
+                    assert_eq!(&c[12..14], &["undefined (black)"; 2]);
+                }
+                if let Some(rgb) = r.ideal_srgb {
+                    assert_eq!(c[17], format!("#{rgb:06X}"));
+                    assert_eq!(c[18], "displayable synthetic signal; not an atlas chip");
+                } else {
+                    assert_eq!(c[17], "n/a");
+                    assert_eq!(c[18], "outside sRGB; no preview");
+                }
+                assert_eq!(
+                    c[19],
+                    if chips()[r.closest.index].in_gamut {
+                        "displayable atlas source"
+                    } else {
+                        "outside sRGB atlas source"
+                    }
+                );
+            }
+            assert!(rows.next().unwrap().starts_with("Artist heuristic"));
+            let hcols: Vec<_> = rows.next().unwrap().split('\t').collect();
+            assert_eq!(hcols.len(), 9);
+            assert_eq!(hcols.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), hcols.len());
+            let h: Vec<_> = rows.next().unwrap().split('\t').collect();
+            for (column, number) in [
+                (1, p.heuristic.target_value),
+                (2, p.heuristic.target_chroma),
+                (4, p.heuristic.closest.value_error),
+                (5, p.heuristic.closest.chroma_error),
+                (7, p.heuristic.closest_in_gamut.value_error),
+                (8, p.heuristic.closest_in_gamut.chroma_error),
+            ] {
+                assert_eq!(h[column].parse::<f64>().unwrap().to_bits(), number.to_bits());
+            }
+            text
+        };
+        let p = state.plan.as_ref().unwrap();
+        let r = p.ratio[0];
+        // Real default neutral pair: independent exact polynomial
+        // N8=57.61962752%, N5=19.27184375%. Old nine-place
+        // copy reconstituted a different factor and different Y.
+        assert!((r.ratio - 0.33446664929082832).abs() < 1e-14);
+        let old = format!("{:.9}", r.ratio).parse::<f64>().unwrap();
+        assert_ne!(old.to_bits(), r.ratio.to_bits());
+        assert!((r.light_normalized_y_percent * old - r.shadow_normalized_y_percent).abs() > 1e-8);
+        assert_eq!(r.ideal_srgb, Some(0x797979));
+        assert_eq!(p.ratio[1].illuminant_c_xy, Some([0.168, 0.014]));
+        assert!(p.ratio[1].ideal_srgb.is_none(), "negative linear sRGB green is not a clipped display signal");
+        let receipt = expected(p);
+        let _ = run(&mut state, vec![]);
+        let out = click!(copy);
+        assert!(
+            out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(t) if t==&receipt))
+        );
+        assert_eq!(delta_text(0.0), "0.000");
+        assert_eq!(delta_text(-0.0), "0.000");
+        assert_eq!(delta_text(0.00000012), "1.200e-7");
+        assert_eq!(delta_text(3.365851606), "3.366");
+        // Black is an actual separate source state: zero XYZ, no sample
+        // xy, displayable black, never a made-up chromatic black coordinate.
+        state.mode = RatioMode::Direct;
+        state.percent = 0;
+        let _ = run(&mut state, vec![]);
+        assert!(state.copy.is_none(), "changed factor cannot copy the previous receipt");
+        let _ = click!(calculate);
+        let p = state.plan.as_ref().unwrap();
+        assert!(p.ratio.iter().all(|r| r.d65_xyz == [0.; 3] && r.illuminant_c_xy.is_none() && r.ideal_srgb == Some(0)));
+        let receipt = expected(p);
+        let _ = run(&mut state, vec![]);
+        let out = click!(copy);
+        assert!(
+            out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(t) if t==&receipt))
+        );
+        eprintln!("NATIVE SHADOW EXACT NUMERIC SOURCE RECEIPT AND UNCLIPPED DISPLAY ADMISSION EXECUTED");
+    }
+
     #[test]
     fn munsell_shadow_native_controls_two_routes_and_stale_report() {
         let mut state = ShadowState::default();
