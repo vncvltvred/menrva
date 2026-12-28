@@ -45,6 +45,17 @@ impl Default for SurfacePartitionPanel {
     }
 }
 impl SurfacePartitionPanel {
+    #[cfg(test)]
+    pub(super) fn fixture_toggle(&self) -> Option<egui::Rect> {
+        self.buttons[0]
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_owner(&self) -> Option<(&Curve, &Comparison, [egui::TextureId; 2], u16)> {
+        let (Some(c), Some(r)) = (&self.curve, &self.ready) else {
+            return None;
+        };
+        Some((c, &r.result, [r.actual.id(), r.control.id()], r.key.1))
+    }
     fn refresh(&mut self, ctx: &egui::Context, map: &Map) -> Result<(), Error> {
         // The digest identifies the scalar samples, not their authored
         // field. Uniform Height and Absorption can have identical bytes.

@@ -189,6 +189,8 @@ struct Ready {
 struct Hits {
     brush: Option<Rect>,
     paper: Option<Rect>,
+    import: Option<Rect>,
+    reset: Option<Rect>,
     absorption: Option<Rect>,
     uniform: Option<Rect>,
     pressure_zero: Option<Rect>,
@@ -374,15 +376,26 @@ impl PaperToothStudio {
         session: &CanvasSession,
         refresh: impl FnOnce(&mut Self, &egui::Context) -> Result<(), Error>,
     ) {
+        self.show_with_sources(ui, session, refresh, || {
+            crate::files::dialog()
+                .set_title(tr("Open declared 128 × 128 numeric field"))
+                .add_filter(tr("PNG"), &["png"])
+                .pick_file()
+        });
+    }
+    fn show_with_sources(
+        &mut self,
+        ui: &mut Ui,
+        session: &CanvasSession,
+        refresh: impl FnOnce(&mut Self, &egui::Context) -> Result<(), Error>,
+        choose_png: impl FnOnce() -> Option<std::path::PathBuf>,
+    ) {
         #[cfg(test)]
         {
             self.hits = Hits::default();
         }
         ui.heading(tr("Paper / Tooth Studio"));
         ui.label(tr("Separate artistic support height, hypothetical sizing/absorption, fiber axis, backing and paint. Dimensionless controlled swatches only; existing paper and brush are untouched."));
-        if let Some(message) = &self.notice {
-            ui.label(message);
-        }
         ui.horizontal_wrapped(|ui| {
             for preset in Preset::ALL {
                 let r = ui.selectable_label(self.preset == preset, preset_name(preset));
@@ -401,7 +414,6 @@ impl PaperToothStudio {
         ui.small(tr(
             "All presets are independently authored numerical examples, not named paper products or measured fibers.",
         ));
-        self.map_fields(ui);
         ui.horizontal_wrapped(|ui| {
             for f in Field::ALL {
                 let r = ui.selectable_label(self.selected == f, field_name(f));
@@ -413,11 +425,13 @@ impl PaperToothStudio {
                     self.selected = f;
                 }
             }
-            if ui.button(tr("Import numeric PNG…")).clicked()
-                && let Some(path) = crate::files::dialog()
-                    .set_title(tr("Open declared 128 × 128 numeric field"))
-                    .add_filter(tr("PNG"), &["png"])
-                    .pick_file()
+            let import = ui.button(tr("Import numeric PNG…"));
+            #[cfg(test)]
+            {
+                self.hits.import = Some(import.rect);
+            }
+            if import.clicked()
+                && let Some(path) = choose_png()
             {
                 let f = self.selected;
                 self.notice = Some(match self.import(f, &path) {
@@ -425,7 +439,12 @@ impl PaperToothStudio {
                     Err(e) => e.to_string(),
                 });
             }
-            if ui.button(tr("Reset this field")).clicked() {
+            let reset = ui.button(tr("Reset this field"));
+            #[cfg(test)]
+            {
+                self.hits.reset = Some(reset.rect);
+            }
+            if reset.clicked() {
                 let f = self.selected;
                 if self.maps.replace(f, Map::synthetic(self.preset, f)).is_ok() {
                     if f == Field::Height {
@@ -461,6 +480,10 @@ impl PaperToothStudio {
                 };
             }
         });
+        // All controls which can replace a scalar source are settled before
+        // drawing any card. Its texture and live provenance now describe
+        // the same map the response and optional partition consume below.
+        self.map_fields(ui);
         if let Some(p) = &self.native {
             ui.small(format!(
                 "{} · {}² → {}² · {}…",
@@ -502,6 +525,10 @@ impl PaperToothStudio {
                 self.stamp = BrushStamp::synthetic();
             }
         });
+        // The shared notice follows its last possible writer this frame.
+        if let Some(message) = &self.notice {
+            ui.label(message);
+        }
         if let Some(receipt) = self.stamp.receipt() {
             ui.small(format!(
                 "{} · {} · #{:06X} · {}…",
@@ -944,6 +971,329 @@ mod tests {
         let mut out = ctx.run_ui(RawInput::default(), |_| {});
         assert!(ids.into_iter().all(|id| out.textures_delta.set.contains_key(&id)));
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn native_paper_map_capture_import_reset_release_frames_show_one_admitted_source_and_current_notice() {
+        use egui::{FullOutput, ImageData, Shape, TextureId};
+        use menrva_core::{Plugins, paper_tooth::surface_partition as geometry};
+        const PAPER: &str = "io.github.artcraftandroid.infinite-plugins";
+        struct FixtureDir(std::path::PathBuf);
+        impl Drop for FixtureDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "menrva-paper-map-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let dir = FixtureDir(path);
+        let plugins = Plugins::with_bundled(dir.0.join("plugins").to_string_lossy().into_owned());
+        assert!(plugins.set_switch(format!("{PAPER}.paper"), true));
+        let session = CanvasSession::new(64, 48);
+        session.use_plugins(std::sync::Arc::clone(&plugins));
+        assert!(matches!(session.capture_tooth_paper(), Err(Error::NoPaper)));
+        assert!(plugins.set_on(PAPER.to_owned(), true));
+        assert!(plugins.set_slider(format!("{PAPER}.kind"), 7.).is_some());
+        assert_eq!(plugins.set_texture(format!("{PAPER}.texture"), 19), Some(19));
+        assert!(plugins.set_slider(format!("{PAPER}.tooth"), 0.5).is_some());
+        session.use_plugins(std::sync::Arc::clone(&plugins));
+        let shot = session.capture_tooth_paper().unwrap();
+        assert!(matches!(shot.height.origin(), Origin::NativeHeight { source_side: 256, picture_derived: false, .. }));
+        let solid = |value: u8| {
+            let mut bytes = vec![];
+            {
+                let mut enc = png::Encoder::new(&mut bytes, tooth::SIDE as u32, tooth::SIDE as u32);
+                enc.set_color(png::ColorType::Grayscale);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut writer = enc.write_header().unwrap();
+                writer.write_image_data(&vec![value; tooth::CELLS]).unwrap();
+                writer.finish().unwrap();
+            }
+            bytes
+        };
+        let good = dir.0.join("height.png");
+        let bad = dir.0.join("bad.png");
+        let bytes = solid(61);
+        std::fs::write(&good, &bytes).unwrap();
+        std::fs::write(&bad, b"not a scalar PNG").unwrap();
+        let imported = Map::declared_png(Field::Height, &bytes).unwrap();
+
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        ctx.enable_accesskit();
+        // Certainly exercise the first release pass. Incidental egui
+        // discard/reflow passes cannot conceal the former late mutation.
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let mut panel = PaperToothStudio::default();
+        let origin = panel.maps.clone();
+        assert_ne!(origin.get(Field::Height).fingerprint(), shot.height.fingerprint());
+        assert_ne!(shot.height.fingerprint(), imported.fingerprint());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200., 2200.));
+        let time = std::cell::Cell::new(0.);
+        let frame = |p: &mut PaperToothStudio, events: Vec<Event>, pick: Option<&std::path::Path>| {
+            time.set(time.get() + 1. / 60.);
+            let calls = std::cell::Cell::new(0);
+            let out = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), events, time: Some(time.get()), ..Default::default() },
+                |ui| {
+                    p.show_with_sources(ui, &session, PaperToothStudio::refresh, || {
+                        calls.set(calls.get() + 1);
+                        pick.map(std::path::Path::to_path_buf)
+                    })
+                },
+            );
+            (out, calls.get())
+        };
+        let click = |p: &mut PaperToothStudio, at: Pos2, pick: Option<&std::path::Path>, expects_picker: bool| {
+            let (mut moved, n) = frame(p, vec![Event::PointerMoved(at)], pick);
+            assert_eq!(n, 0);
+            moved.textures_delta.clear();
+            let (mut pressed, n) = frame(p, pointer(at, true), pick);
+            assert_eq!(n, 0);
+            pressed.textures_delta.clear();
+            let (released, n) = frame(p, pointer(at, false), pick);
+            assert_eq!(n, usize::from(expects_picker));
+            // Do not wait another frame: the release itself must be truthful.
+            released
+        };
+        fn draws(shape: &Shape, id: TextureId) -> bool {
+            match shape {
+                Shape::Mesh(mesh) => mesh.texture_id == id,
+                Shape::Rect(rect) => rect.fill_texture_id() == id,
+                Shape::Vec(children) => children.iter().any(|s| draws(s, id)),
+                _ => false,
+            }
+        }
+        fn text(shape: &Shape, label: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text().contains(label),
+                Shape::Vec(children) => children.iter().any(|s| text(s, label)),
+                _ => false,
+            }
+        }
+        let shows = |out: &FullOutput, id| out.shapes.iter().any(|s| draws(&s.shape, id));
+        let has_label = |out: &FullOutput, label: &str| out.shapes.iter().any(|s| text(&s.shape, label));
+        let exact_upload = |out: &FullOutput, id, expected: &ColorImage| {
+            let delta = &out.textures_delta.set[&id];
+            assert_eq!(delta.len(), 1);
+            assert!(delta[0].is_whole());
+            assert_eq!(delta[0].options, TextureOptions::NEAREST);
+            let ImageData::Color(image) = &delta[0].image;
+            assert_eq!(image.as_ref(), expected);
+        };
+        let map_ids = |p: &PaperToothStudio| p.textures.each_ref().map(|t| t.as_ref().unwrap().texture.id());
+        let pair_ids = |p: &PaperToothStudio| {
+            let r = p.ready.as_ref().unwrap();
+            [r.left.id(), r.right.id()]
+        };
+        let check = |p: &PaperToothStudio, out: &FullOutput| {
+            let access = out.platform_output.accesskit_update.as_ref().unwrap();
+            for field in Field::ALL {
+                let map = p.maps.get(field);
+                let i = field_index(field);
+                let slot = p.textures[i].as_ref().unwrap();
+                assert_eq!(slot.key, map.fingerprint());
+                assert_eq!(slot.scalar_hex, map.fingerprint().hex());
+                let label = format!("SHA-256 {}…", &slot.scalar_hex[..12]);
+                let receipt = origin_receipt(map, &slot.scalar_hex);
+                let id = p.hits.map_hash[i].unwrap().accesskit_id();
+                let (_, node) = access.nodes.iter().find(|(node, _)| *node == id).unwrap();
+                assert_eq!(node.value(), Some(label.as_str()));
+                assert_eq!(node.description(), Some(receipt.as_str()));
+                assert!(has_label(out, &label));
+                assert!(has_label(out, &origin_label(map)));
+                assert!(shows(out, slot.texture.id()));
+                if out.textures_delta.set.contains_key(&slot.texture.id()) {
+                    exact_upload(out, slot.texture.id(), &gray_image(map.pixels()));
+                }
+            }
+            let ready = p.ready.as_ref().unwrap();
+            assert_eq!(ready.key.maps, Field::ALL.map(|f| p.maps.get(f).fingerprint()));
+            assert_eq!(ready.a, tooth::response(&p.maps, &p.stamp, p.settings).unwrap());
+            assert_eq!(
+                ready.b,
+                tooth::response(&p.maps, &p.stamp, Settings { pressure: p.pressure_b, ..p.settings }).unwrap()
+            );
+            for (texture, response) in [(&ready.left, &ready.a), (&ready.right, &ready.b)] {
+                assert!(shows(out, texture.id()));
+                if out.textures_delta.set.contains_key(&texture.id()) {
+                    exact_upload(
+                        out,
+                        texture.id(),
+                        &plate_image(p.plate, response, ready.key.paint, ready.key.ground).unwrap(),
+                    );
+                }
+            }
+            let height = p.maps.get(Field::Height);
+            let (curve, comparison, ids, cut) = p.partition.fixture_owner().unwrap();
+            assert_eq!(curve.source, height.fingerprint());
+            assert_eq!(curve, &geometry::curve(height).unwrap());
+            assert_eq!(comparison, &geometry::compare(height, cut).unwrap());
+            assert!(has_label(
+                out,
+                &format!("{} · SHA-256 {}…", tr("Study height source"), short_hash(height.fingerprint()))
+            ));
+            for (id, mask) in ids.into_iter().zip([&comparison.actual.mask, &comparison.rank_bands.mask]) {
+                assert!(shows(out, id));
+                if out.textures_delta.set.contains_key(&id) {
+                    exact_upload(out, id, &gray_image(mask));
+                }
+            }
+            if let Some(native) = &p.native {
+                assert!(has_label(
+                    out,
+                    &format!(
+                        "{} · {}² → {}² · {}…",
+                        tr("Native artistic source"),
+                        native.source_side,
+                        tooth::SIDE,
+                        short_hash(native.original_tile)
+                    )
+                ));
+            } else {
+                assert!(!has_label(out, tr("Native artistic source")));
+            }
+            if let Some(notice) = &p.notice {
+                assert!(has_label(out, notice));
+            }
+        };
+        let all_ids = |p: &PaperToothStudio| {
+            let [a, b, c] = map_ids(p);
+            let [d, e] = pair_ids(p);
+            let [f, g] = p.partition.fixture_owner().unwrap().2;
+            [a, b, c, d, e, f, g]
+        };
+        let snapshot = || {
+            let i = session.info();
+            (
+                (i.revision, i.opacity, i.can_undo, i.can_redo),
+                session.current_brush(),
+                session.layers(),
+                session.color(),
+                session.background(),
+                session.profile(),
+                session.edits(),
+            )
+        };
+        let initial_canvas = snapshot();
+        frame(&mut panel, vec![], None).0.textures_delta.clear();
+        frame(&mut panel, vec![], None).0.textures_delta.clear();
+        let at = panel.partition.fixture_toggle().unwrap().center();
+        let mut enabled = click(&mut panel, at, None, false);
+        check(&panel, &enabled);
+        enabled.textures_delta.clear();
+        let initial_ids = all_ids(&panel);
+
+        // Successful actual native stock-paper capture release. The old
+        // traversal displayed stale synthetic map texture/receipt until the
+        // next frame while these response and partition results were new.
+        let at = panel.hits.paper.unwrap().center();
+        let mut captured = click(&mut panel, at, None, false);
+        assert_eq!(panel.maps.get(Field::Height), &shot.height);
+        assert_eq!(panel.native.as_ref(), Some(&shot.receipt));
+        assert_eq!(panel.maps.get(Field::Absorption), origin.get(Field::Absorption));
+        assert_eq!(panel.maps.get(Field::Fiber), origin.get(Field::Fiber));
+        assert_eq!(all_ids(&panel), initial_ids);
+        check(&panel, &captured);
+        assert!(captured.textures_delta.set.contains_key(&initial_ids[0]));
+        assert!(captured.textures_delta.set.contains_key(&initial_ids[3]));
+        assert!(captured.textures_delta.set.contains_key(&initial_ids[5]));
+        assert!(!captured.textures_delta.set.contains_key(&initial_ids[1]));
+        assert!(!captured.textures_delta.set.contains_key(&initial_ids[2]));
+        assert_eq!(snapshot(), initial_canvas);
+        captured.textures_delta.clear();
+
+        // Losing the live source later does not revoke a previously
+        // admitted read-only snapshot. The current failed capture notice
+        // appears on the release that refused, not on a subsequent pass.
+        assert!(plugins.set_on(PAPER.to_owned(), false));
+        session.use_plugins(std::sync::Arc::clone(&plugins));
+        assert!(matches!(session.capture_tooth_paper(), Err(Error::NoPaper)));
+        let disabled_canvas = snapshot();
+        let prior = panel.maps.clone();
+        let at = panel.hits.paper.unwrap().center();
+        let mut refused = click(&mut panel, at, None, false);
+        assert_eq!(panel.maps, prior);
+        assert_eq!(panel.native.as_ref(), Some(&shot.receipt));
+        assert_eq!(panel.notice.as_deref(), Some(Error::NoPaper.to_string().as_str()));
+        assert!(!has_label(&refused, tr("Native artistic height captured; absorption and fibers unchanged.")));
+        check(&panel, &refused);
+        assert_eq!(all_ids(&panel), initial_ids);
+        assert!(initial_ids.into_iter().all(|id| !refused.textures_delta.set.contains_key(&id)));
+        assert_eq!(snapshot(), disabled_canvas);
+        refused.textures_delta.clear();
+
+        // The exact selected path is the only injected part of this native
+        // Import button test. Actual bounded import/receipt and publication
+        // run on the release, including cancellation and malformed refusal.
+        let at = panel.hits.import.unwrap().center();
+        let mut admitted = click(&mut panel, at, Some(&good), true);
+        assert_eq!(panel.maps.get(Field::Height), &imported);
+        assert!(panel.native.is_none());
+        assert_eq!(panel.maps.get(Field::Absorption), origin.get(Field::Absorption));
+        assert_eq!(panel.maps.get(Field::Fiber), origin.get(Field::Fiber));
+        check(&panel, &admitted);
+        assert_eq!(all_ids(&panel), initial_ids);
+        assert!(admitted.textures_delta.set.contains_key(&initial_ids[0]));
+        assert!(admitted.textures_delta.set.contains_key(&initial_ids[3]));
+        assert!(admitted.textures_delta.set.contains_key(&initial_ids[5]));
+        assert!(!has_label(&admitted, &Error::NoPaper.to_string()));
+        admitted.textures_delta.clear();
+        let exact = panel.maps.clone();
+        let at = panel.hits.import.unwrap().center();
+        let mut rejected = click(&mut panel, at, Some(&bad), true);
+        assert_eq!(panel.maps, exact);
+        assert!(panel.native.is_none());
+        assert_eq!(panel.notice.as_deref(), Some(Error::Encoding.to_string().as_str()));
+        check(&panel, &rejected);
+        assert_eq!(all_ids(&panel), initial_ids);
+        assert!(initial_ids.into_iter().all(|id| !rejected.textures_delta.set.contains_key(&id)));
+        rejected.textures_delta.clear();
+
+        let at = panel.hits.import.unwrap().center();
+        let mut cancelled = click(&mut panel, at, None, true);
+        assert_eq!(panel.maps, exact);
+        check(&panel, &cancelled);
+        assert_eq!(all_ids(&panel), initial_ids);
+        assert!(initial_ids.into_iter().all(|id| !cancelled.textures_delta.set.contains_key(&id)));
+        cancelled.textures_delta.clear();
+
+        let at = panel.hits.reset.unwrap().center();
+        let mut reset = click(&mut panel, at, None, false);
+        assert_eq!(panel.maps, origin);
+        assert!(panel.native.is_none());
+        check(&panel, &reset);
+        assert_eq!(all_ids(&panel), initial_ids);
+        assert!(reset.textures_delta.set.contains_key(&initial_ids[0]));
+        assert!(reset.textures_delta.set.contains_key(&initial_ids[3]));
+        assert!(reset.textures_delta.set.contains_key(&initial_ids[5]));
+        assert!(!has_label(&reset, &Error::Encoding.to_string()));
+        reset.textures_delta.clear();
+        let at = panel.hits.uniform.unwrap().center();
+        let mut preset = click(&mut panel, at, None, false);
+        assert_eq!(panel.maps, Maps::synthetic(Preset::Uniform));
+        check(&panel, &preset);
+        assert_eq!(all_ids(&panel), initial_ids);
+        assert_eq!(snapshot(), disabled_canvas);
+        preset.textures_delta.clear();
+        // The final notice writer is also a real native control; its new
+        // status must replace the earlier map notice on the same release.
+        let at = panel.hits.brush.unwrap().center();
+        let mut stamp = click(&mut panel, at, None, false);
+        assert!(panel.stamp.receipt().is_some());
+        assert_eq!(panel.notice.as_deref(), Some(tr("Actual current Paint stamp and settings captured read-only.")));
+        assert!(!has_label(&stamp, tr("All three fields set to independent synthetic examples.")));
+        check(&panel, &stamp);
+        assert_eq!(all_ids(&panel), initial_ids);
+        assert_eq!(snapshot(), disabled_canvas);
+        stamp.textures_delta.clear();
+        eprintln!(
+            "NATIVE PAPER MAP ACTUAL CAPTURE/REFUSAL/IMPORT/CANCEL/RESET RELEASES KEEP CARDS, SOURCES, ACCESSIBILITY, BOTH RESPONSES AND PARTITION COHERENT"
+        );
     }
 
     #[test]
