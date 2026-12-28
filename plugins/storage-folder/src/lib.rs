@@ -67,6 +67,10 @@ const fn message(source: &'static str) -> &'static str {
 const UNREACHABLE: &str =
     message("The storage folder can't be reached. Pick the folder again on its card to keep using it.");
 
+const IMPORT_RECEIPT_PENDING: &str = message(
+    "An artwork was brought in, but its storage folder receipt couldn't be saved. Further imports are paused while it is confirmed.",
+);
+
 /// A document saved since it was last written there: the timers any of which writes it (its
 /// last save's, its first's at the longest, its leaving's, a try again's), and how many times it
 /// was tried.
@@ -86,6 +90,59 @@ enum Outcome {
     Failed,
 }
 
+/// The exact local note and grant that the app observed, not a provider's timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NoteVersion {
+    generation: String,
+    revision: String,
+}
+
+impl NoteVersion {
+    fn read(reply: &Value) -> Option<Self> {
+        Some(Self {
+            generation: reply.get("generation")?.as_str().filter(|s| !s.is_empty())?.to_owned(),
+            revision: reply.get("revision")?.as_str().filter(|s| !s.is_empty())?.to_owned(),
+        })
+    }
+}
+
+struct ObservedNotes {
+    notes: Notes,
+    version: Option<NoteVersion>,
+}
+
+/// A successful Gallery publication whose one historical receipt is still unconfirmed.
+/// Volatile on purpose: a crash/restart is not a durable transaction or retry journal.
+struct PendingImport {
+    name: String,
+    record: Record,
+    before: Option<NoteVersion>,
+    warned: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingDecision {
+    Confirmed,
+    RetryNote,
+    DifferentChoice,
+    Uncertain,
+}
+
+impl PendingImport {
+    fn decision(&self, current: &ObservedNotes) -> PendingDecision {
+        let (Some(before), Some(now)) = (&self.before, &current.version) else {
+            return PendingDecision::Uncertain;
+        };
+        if before.generation != now.generation {
+            return PendingDecision::DifferentChoice;
+        }
+        if current.notes.files.get(&self.name) == Some(&self.record) {
+            return PendingDecision::Confirmed;
+        }
+        if before == now { PendingDecision::RetryNote } else { PendingDecision::Uncertain }
+    }
+}
+
 #[derive(Default)]
 struct StorageFolder {
     settings: Map<String, Value>,
@@ -94,6 +151,8 @@ struct StorageFolder {
     told: bool,
     /// The extensions of the files the app brings in as documents.
     documents: Vec<String>,
+    /// At most one failed receipt: stop the import loop as soon as one publication lacks it.
+    pending_import: Option<PendingImport>,
 }
 
 fn log(level: LogLevel, text: &str) {
@@ -183,6 +242,111 @@ impl StorageFolder {
         }
     }
 
+    /// The optional host state has a generation and exact note revision. Older hosts still
+    /// support ordinary notes, but cannot safely confirm a delayed retry across messages.
+    fn observe_import_notes(&self) -> Option<ObservedNotes> {
+        match call("files.note_state", &json!({ "folder": FOLDER })) {
+            Ok(reply) => {
+                let checked = reply.get("note").and_then(Notes::checked);
+                if checked.is_none() {
+                    // i18n: literal — plugin log.
+                    log(LogLevel::Warning, "invalid storage folder receipt; sync refused");
+                }
+                let version = match (reply.get("generation"), reply.get("revision")) {
+                    (Some(Value::Null), Some(Value::Null)) => None,
+                    _ => match NoteVersion::read(&reply) {
+                        Some(version) => Some(version),
+                        None => {
+                            // i18n: literal — plugin log.
+                            log(LogLevel::Warning, "invalid storage folder receipt version; sync refused");
+                            return None;
+                        }
+                    },
+                };
+                checked.map(|notes| ObservedNotes { notes, version })
+            }
+            Err(e) if e.code == "unknown_method" => self.notes().map(|notes| ObservedNotes { notes, version: None }),
+            Err(e) => {
+                // i18n: literal — plugin log.
+                log(LogLevel::Warning, &format!("reading folder receipt state: {e}"));
+                None
+            }
+        }
+    }
+
+    /// A new host writes only over the exact previously observed local receipt; an old host's
+    /// ordinary write is kept for compatibility on the first attempt, never used for a retry.
+    fn write_import_notes(
+        notes: &Notes,
+        version: Option<&NoteVersion>,
+    ) -> procraft_plugin::Result<Option<NoteVersion>> {
+        let note = notes.to_json();
+        if Notes::checked(&note).is_none() {
+            // i18n: literal — plugin protocol diagnostic.
+            return Err(Error { code: "refused".into(), message: "invalid resulting folder receipt".into() });
+        }
+        let Some(before) = version else {
+            files::set_note(FOLDER, &note)?;
+            return Ok(None);
+        };
+        let reply = call(
+            "files.set_note_checked",
+            &json!({
+                "folder": FOLDER,
+                "generation": before.generation,
+                "expected_revision": before.revision,
+                "note": note,
+            }),
+        )?;
+        let after =
+            NoteVersion::read(&reply).filter(|after| after.generation == before.generation).ok_or_else(|| {
+                // i18n: literal — plugin protocol diagnostic.
+                let why = "the written folder receipt is unconfirmed";
+                Error { code: "bad_reply".into(), message: why.into() }
+            })?;
+        Ok(Some(after))
+    }
+
+    /// Retry the receipt only, not the import. A changed note must not silently be overwritten,
+    /// and a differently granted folder must never receive a pending receipt from its predecessor.
+    fn reconcile_pending_import(&mut self, observed: &mut ObservedNotes) -> bool {
+        let Some(pending) = self.pending_import.as_mut() else { return true };
+        match pending.decision(observed) {
+            PendingDecision::Confirmed | PendingDecision::DifferentChoice => {
+                self.pending_import = None;
+                true
+            }
+            PendingDecision::RetryNote => {
+                let mut next = observed.notes.clone();
+                next.files.insert(pending.name.clone(), pending.record.clone());
+                match Self::write_import_notes(&next, observed.version.as_ref()) {
+                    Ok(version) => {
+                        observed.notes = next;
+                        observed.version = version;
+                        self.pending_import = None;
+                        true
+                    }
+                    Err(e) => {
+                        if !std::mem::replace(&mut pending.warned, true) {
+                            // i18n: literal — plugin log.
+                            let why = format!("the imported artwork's receipt still couldn't be kept: {e}");
+                            log(LogLevel::Warning, &why);
+                        }
+                        false
+                    }
+                }
+            }
+            PendingDecision::Uncertain => {
+                if !std::mem::replace(&mut pending.warned, true) {
+                    // i18n: literal — plugin log.
+                    let why = "the imported artwork's previous receipt or grant is unconfirmed; import retry refused";
+                    log(LogLevel::Warning, why);
+                }
+                false
+            }
+        }
+    }
+
     // ---- documents kept there
 
     /// Document `document` was saved: written there once its saves stop for a while.
@@ -239,6 +403,12 @@ impl StorageFolder {
     fn keep(&mut self, id: &str) -> Outcome {
         if !self.working(KEEP_ARTWORKS) {
             return Outcome::Done;
+        }
+        if self.pending_import.is_some() {
+            let Some(mut observed) = self.observe_import_notes() else { return Outcome::NotNow };
+            if !self.reconcile_pending_import(&mut observed) {
+                return Outcome::NotNow;
+            }
         }
         let document = match gallery::get(id) {
             Ok(Some(document)) => document,
@@ -359,8 +529,11 @@ impl StorageFolder {
                 return;
             }
         };
-        let Some(read) = self.notes() else { return };
-        let mut notes = read.clone();
+        let Some(mut observed) = self.observe_import_notes() else { return };
+        if !self.reconcile_pending_import(&mut observed) {
+            return;
+        }
+        let mut notes = observed.notes.clone();
         let theirs: Vec<&FolderFile> = listing.iter().filter(|e| self.brings(&e.name)).collect();
         notes.follow_renames(&listing, &theirs, |entry| {
             let proof = call("files.fingerprint", &json!({ "folder": FOLDER, "path": entry.name })).ok()?;
@@ -370,7 +543,15 @@ impl StorageFolder {
                 && proof.get("modified").and_then(Value::as_i64) == Some(entry.modified)
                 && notes::valid_sha256(hash)).then(|| hash.to_owned())
         });
-        if notes != read && !self.keep_notes(&notes) { return; }
+        if notes != observed.notes {
+            match Self::write_import_notes(&notes, observed.version.as_ref()) {
+                Ok(version) => observed.version = version,
+                Err(e) => {
+                    self.failed("noting a folder rename", &e); // i18n: literal
+                    return;
+                }
+            }
+        }
         for entry in theirs {
             if notes.unchanged(entry) {
                 continue;
@@ -407,8 +588,23 @@ impl StorageFolder {
             };
             match made {
                 Ok(record) => {
-                    notes.files.insert(entry.name.clone(), record);
-                    if !self.keep_notes(&notes) { break; }
+                    notes.files.insert(entry.name.clone(), record.clone());
+                    match Self::write_import_notes(&notes, observed.version.as_ref()) {
+                        Ok(version) => observed.version = version,
+                        Err(e) => {
+                            // The import returned its actual publication. Keep that historical
+                            // receipt and stop rather than bringing the same file in a second time.
+                            self.pending_import = Some(PendingImport {
+                                name: entry.name.clone(),
+                                record,
+                                before: observed.version.clone(),
+                                warned: false,
+                            });
+                            self.failed("noting an imported artwork", &e); // i18n: literal
+                            let _ = ui::notice(IMPORT_RECEIPT_PENDING);
+                            break;
+                        }
+                    }
                 }
                 Err(e) if e.code == "unreachable" => {
                     self.unreachable(&e);
@@ -526,6 +722,11 @@ impl Plugin for StorageFolder {
         // another folder (or none): its own told afresh
         if key == FOLDER {
             self.told = false;
+            // An explicit clear abandons that grant. A true setting may be the same choice
+            // relabelled; retain the pending receipt until its actual generation is checked.
+            if value.as_bool() == Some(false) {
+                self.pending_import = None;
+            }
             for waiting in self.waiting.drain(..) {
                 for timer in waiting.settle.into_iter().chain(waiting.others) { let _ = timers::cancel(timer); }
             }
@@ -540,6 +741,44 @@ impl Plugin for StorageFolder {
 }
 
 procraft_plugin::export!(StorageFolder);
+
+#[cfg(test)]
+mod pending_import_tests {
+    use super::*;
+
+    fn version(generation: &str, revision: &str) -> Option<NoteVersion> {
+        Some(NoteVersion { generation: generation.into(), revision: revision.into() })
+    }
+
+    #[test]
+    fn successful_import_receipt_retries_only_on_the_same_exact_prior_note() {
+        let record = Record {
+            stamp: Some(Stamp { size: 99, modified: 7 }),
+            artwork: Some("published".into()),
+            revision: Some("11".into()),
+            ..Record::default()
+        };
+        let pending = PendingImport {
+            name: "Incoming.doc".into(),
+            record: record.clone(),
+            before: version("choice-1", "prior-note"),
+            warned: false,
+        };
+        let mut observed = ObservedNotes { notes: Notes::default(), version: version("choice-1", "prior-note") };
+        assert_eq!(pending.decision(&observed), PendingDecision::RetryNote);
+        observed.version = version("choice-1", "different-raw-note");
+        assert_eq!(pending.decision(&observed), PendingDecision::Uncertain);
+        observed.notes.files.insert(pending.name.clone(), record);
+        assert_eq!(pending.decision(&observed), PendingDecision::Confirmed);
+        observed.version = version("choice-2", "prior-note");
+        assert_eq!(pending.decision(&observed), PendingDecision::DifferentChoice);
+        observed.version = None;
+        assert_eq!(pending.decision(&observed), PendingDecision::Uncertain);
+        let unknown = PendingImport { before: None, ..pending };
+        observed.version = version("choice-1", "prior-note");
+        assert_eq!(unknown.decision(&observed), PendingDecision::Uncertain);
+    }
+}
 
 #[cfg(test)]
 mod checked_import_tests {

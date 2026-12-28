@@ -699,6 +699,77 @@ fn storage_folder_stops_after_failed_receipt_write_without_destroying_last_good_
 }
 
 #[test]
+fn v2_successful_import_with_failed_receipt_retries_only_the_note_not_the_artwork() {
+    on_both(|edition| {
+        if edition != Edition::V2 {
+            return; // the legacy V1 synchronization implementation is independent.
+        }
+        for changed_note in [false, true] {
+            let app = App::new(&format!("pending-import-receipt-{changed_note}"), &["keep_artworks", "bring_in"]);
+            // i18n: literal — synthetic artwork.
+            let other = app.artwork("Other", [1, 2, 3, 255]);
+            app.saved(&other);
+            let note = app.plugins.folder_grants(ID).notes_path("folder").unwrap();
+            let before = std::fs::read(&note).unwrap();
+            // i18n: literal — synthetic artwork.
+            let bytes = package_bytes("Incoming", [40, 50, 60, 255]);
+            app.written_elsewhere("Incoming.procraft", &bytes);
+            let reads = app.access.reads.load(Ordering::Relaxed);
+
+            // Only the app's note namespace is full, never the actual Gallery or provider.
+            let disk = crate::storage::FullDisk::at(note.parent().unwrap(), 0);
+            let imported = app.plugins.gallery_opened(Arc::clone(&app.store));
+            assert_eq!((imported.added, imported.updated, imported.copies), (1, 0, 0));
+            assert!(disk.refused() > 0);
+            let gallery = app.gallery();
+            assert_eq!(gallery.len(), 2);
+            // i18n: literal — synthetic artwork.
+            let incoming = gallery.iter().find(|(name, _)| name == "Incoming").unwrap().1.clone();
+            assert_eq!(artwork_colour(&incoming), [40, 50, 60, 255]);
+            assert_eq!(std::fs::read(&note).unwrap(), before);
+            assert_eq!(app.access.reads.load(Ordering::Relaxed), reads + 1);
+
+            // Another opening while the note still cannot be written does not import again.
+            assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+            assert_eq!(app.access.reads.load(Ordering::Relaxed), reads + 1);
+            assert_eq!(app.gallery().len(), 2);
+            assert_eq!(std::fs::read(&note).unwrap(), before);
+            drop(disk);
+
+            let foreign = if changed_note {
+                // Same valid parsed receipt, different actual raw bytes.
+                let mut foreign = b" \n".to_vec();
+                foreign.extend_from_slice(&before);
+                std::fs::write(&note, &foreign).unwrap();
+                Some(foreign)
+            } else {
+                None
+            };
+            assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+            assert_eq!(app.access.reads.load(Ordering::Relaxed), reads + 1);
+            assert_eq!(app.gallery().len(), 2);
+            assert_eq!(artwork_colour(&incoming), [40, 50, 60, 255]);
+            assert_eq!(artwork_colour(&other), [1, 2, 3, 255]);
+            assert_eq!(std::fs::read(app.folder.join("Incoming.procraft")).unwrap(), bytes);
+            let persisted = std::fs::read(&note).unwrap();
+            if let Some(foreign) = foreign {
+                assert_eq!(persisted, foreign);
+            } else {
+                let saved: serde_json::Value = serde_json::from_slice(&persisted).unwrap();
+                let record = &saved["files"]["Incoming.procraft"];
+                assert_eq!(record["artwork"], folder_name(&incoming));
+                assert_eq!(record["revision"], revision_of(&incoming).unwrap());
+                assert_eq!(record["sha256"], sha256(&bytes));
+                assert_ne!(persisted, before);
+            }
+            assert_eq!(app.plugins.gallery_opened(Arc::clone(&app.store)), FolderBroughtIn::default());
+            assert_eq!(app.access.reads.load(Ordering::Relaxed), reads + 1);
+            assert_eq!(std::fs::read(&note).unwrap(), persisted);
+        }
+    });
+}
+
+#[test]
 fn twenty_saves_keep_one_whole_package_in_the_folder() {
     on_both(|_edition| {
         let app = App::new("twenty", &["keep_artworks"]);
