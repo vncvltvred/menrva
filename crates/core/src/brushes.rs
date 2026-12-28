@@ -11,6 +11,52 @@ use menrva_gpu::{Canvas, StrokeStyle, StrokeTool};
 use crate::layers::ThumbnailImage;
 use crate::{CanvasSession, State, ToolKind};
 
+/// Rust-only receipt for a library row's source. The rendered look uses the renderer's existing
+/// cache identity; a supplied thumbnail, the displayed name and the plugin instance/generation
+/// that can change the stroke belong to it too. A weak plugin token prevents address reuse without
+/// holding a stopped plugin alive. This is not a saved brush identifier or a mobile ABI record.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct BrushPreviewSource {
+    look: u64,
+    thumbnail: Option<std::sync::Arc<[u8]>>,
+    name: String,
+    engine: Option<(std::sync::Weak<crate::hooks::Hooks>, u64)>,
+}
+
+impl PartialEq for BrushPreviewSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.look == other.look
+            && self.name == other.name
+            && match (&self.thumbnail, &other.thumbnail) {
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref(),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.engine, &other.engine) {
+                (Some((a, ag)), Some((b, bg))) => std::sync::Weak::ptr_eq(a, b) && ag == bg,
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for BrushPreviewSource {}
+
+fn preview_source(st: &State, at: (usize, usize)) -> Option<(BrushInfo, BrushPreviewSource)> {
+    let brush = st.library.get(at.0)?.brushes.get(at.1)?;
+    let info = st.brush_info(at)?;
+    let engine =
+        st.hooks.as_ref().filter(|_| brush.engine.is_some()).map(|h| (std::sync::Arc::downgrade(h), h.generation()));
+    let source = BrushPreviewSource {
+        look: crate::drawn_previews::look_key(brush),
+        thumbnail: brush.thumbnail.clone(),
+        name: info.name.clone(),
+        engine,
+    };
+    Some((info, source))
+}
+
 /// The brush cursor's fill while the pen hovers ([`CanvasSession::hover_fill`]): how big, a share
 /// of the cursor's diameter, and how strong, a share of the opacity painted with.
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
@@ -1029,6 +1075,46 @@ impl CanvasSession {
         if retired() { None } else { image }
     }
 
+    /// The current live source of a native library preview by stable brush number.
+    #[doc(hidden)]
+    pub fn brush_preview_owner(&self, id: u64) -> Option<(BrushInfo, BrushPreviewSource)> {
+        let st = self.shared.lock();
+        preview_source(&st, st.brush_place(id)?)
+    }
+
+    /// The source of a visible native row at its actual place, without enumerating the library.
+    #[doc(hidden)]
+    pub fn brush_preview_owner_at(&self, set: u32, index: u32) -> Option<(BrushInfo, BrushPreviewSource)> {
+        let st = self.shared.lock();
+        preview_source(&st, (set as usize, index as usize))
+    }
+
+    /// Draws the exact brush and source a native library request admitted. A moved brush keeps
+    /// its number; a changed or deleted one has no result for this request. The consumer checks
+    /// the returned receipt and its canvas owner again before publication.
+    #[doc(hidden)]
+    pub fn brush_preview_owned(
+        &self,
+        id: u64,
+        expected: &BrushPreviewSource,
+        width: u32,
+        height: u32,
+    ) -> Option<(BrushInfo, BrushPreviewSource, Option<ThumbnailImage>)> {
+        let mut issued = None;
+        let brush = self.library_brush_to_preview(|st| {
+            let at = st.brush_place(id)?;
+            let owner = preview_source(st, at)?;
+            if &owner.1 != expected {
+                return None;
+            }
+            issued = Some(owner);
+            Some(at)
+        })?;
+        let (info, source) = issued?;
+        let picture = self.sample_stroke(brush, width, height, true, Some((info.set, info.index)));
+        Some((info, source, picture))
+    }
+
     /// Brush `index` of `set`, to draw its sample stroke with (see [`preview_twins`]): as it is now,
     /// one open in the studio with its changes (the studio's Preview card follows them; the
     /// picture a brush came with is put back if the studio is cancelled, or closed with the brush
@@ -1785,6 +1871,65 @@ mod tests {
     use menrva_engine::brush::Brush;
 
     use crate::CanvasSession;
+
+    #[test]
+    fn native_library_preview_source_follows_stable_brush_and_refuses_changed_input() {
+        let s = CanvasSession::new(32, 32);
+        let sets = s.brush_library();
+        let (id, other) = (sets[0].brushes[0].id, sets[1].brushes[0].id);
+        let desired = [211, 21, 43, 255];
+        let different = [2, 87, 144, 255];
+        {
+            let mut st = s.shared.lock();
+            for (id, colour) in [(id, desired), (other, different)] {
+                let at = st.brush_place(id).unwrap();
+                st.library[at.0].brushes[at.1].thumbnail =
+                    Some(crate::project::rgba_png(16, 16, &colour.repeat(16 * 16)).into());
+            }
+        }
+        let (before, source) = s.brush_preview_owner(id).unwrap();
+        assert!(s.move_brush_set_by_id(sets[0].id, 1));
+        let (moved, issued, picture) = s.brush_preview_owned(id, &source, 16, 16).unwrap();
+        assert_eq!((moved.id, moved.set), (id, 1));
+        assert_ne!(before.set, moved.set);
+        assert!(issued == source);
+        let picture = picture.expect("the actual user thumbnail, no GPU needed");
+        assert_eq!(picture.rgba, desired.repeat(16 * 16));
+        let (other_info, _) = s.brush_preview_owner_at(before.set, before.index).unwrap();
+        assert_eq!(other_info.id, other);
+        assert!(s.rename_brush_by_id(id, "Changed preview row name".into()));
+        assert!(s.brush_preview_owned(id, &source, 16, 16).is_none());
+        let (_, renamed) = s.brush_preview_owner(id).unwrap();
+        assert!(renamed != source);
+        {
+            let mut st = s.shared.lock();
+            let at = st.brush_place(id).unwrap();
+            st.library[at.0].brushes[at.1].thumbnail =
+                Some(crate::project::rgba_png(16, 16, &different.repeat(16 * 16)).into());
+        }
+        assert!(s.brush_preview_owned(id, &renamed, 16, 16).is_none(), "same-size thumbnail replacement");
+        let (_, current) = s.brush_preview_owner(id).unwrap();
+        assert_eq!(s.brush_preview_owned(id, &current, 16, 16).unwrap().2.unwrap().rgba, different.repeat(16 * 16));
+        // Exact plugin instance custody even when a replacement begins at the same generation.
+        {
+            let mut st = s.shared.lock();
+            let at = st.brush_place(id).unwrap();
+            st.library[at.0].brushes[at.1].engine = Some(menrva_engine::brush::OutsideBrush {
+                engine: "fixture.preview".into(),
+                data: std::sync::Arc::from([7u8, 9u8]),
+            });
+            st.hooks = Some(std::sync::Arc::new(crate::hooks::Hooks::default()));
+        }
+        let (_, plugin) = s.brush_preview_owner(id).unwrap();
+        {
+            let mut st = s.shared.lock();
+            st.hooks = Some(std::sync::Arc::new(crate::hooks::Hooks::default()));
+        }
+        assert!(s.brush_preview_owned(id, &plugin, 16, 16).is_none());
+        let (_, current) = s.brush_preview_owner(id).unwrap();
+        assert!(s.delete_brush_by_id(id));
+        assert!(s.brush_preview_owned(id, &current, 16, 16).is_none());
+    }
 
     #[test]
     fn native_preview_exact_size_owned_canvas_matches_old_area_filter_without_copy() {

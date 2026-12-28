@@ -605,6 +605,7 @@ impl Interface {
         self.end_background_pick(session);
         self.finish_inserting(session);
         self.library.finish_importing(session);
+        self.library.close_preview_owner(session);
         self.end_recolor(session);
         session.set_touch_layer_opacity(None);
         self.selection.close(session);

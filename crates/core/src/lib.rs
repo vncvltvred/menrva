@@ -392,7 +392,9 @@ pub use brush_library::{
     BrushDrop, BrushDropOver, BrushPlace, BrushPlaceChange, brush_drop_copies, brush_drop_place, drag_edge_scrolled,
     drag_edge_way, prepare_brushes,
 };
-pub use brushes::{BrushInfo, BrushSetInfo, CursorLook, HoverFill, LibraryScroll, RecentBrush, brush_previews_kept};
+pub use brushes::{
+    BrushInfo, BrushPreviewSource, BrushSetInfo, CursorLook, HoverFill, LibraryScroll, RecentBrush, brush_previews_kept,
+};
 pub use button_repeat::{BUTTON_EVERY, BUTTON_HOLD, button_repeats, button_tapped};
 pub use clipboard::{COPY_PIXELS_A_METRE, copy_straight, picture_png, write_copy_png};
 pub use colour::{

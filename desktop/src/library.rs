@@ -10,15 +10,15 @@
 use menrva_core::tr;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, Pos2, Rect, Sense, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2};
 use menrva_core::{
     BRUSH_HOLD_SLOP, BRUSH_MENU_HOLD, BrushDrop, BrushDropOver, BrushFileReading, BrushHoldMove, BrushInfo, BrushPlace,
-    BrushPlaceChange, BrushSetInfo, CanvasSession, LibraryScroll, ReadBrushes, RecentBrush, brush_hold_move,
-    read_brushes_from,
+    BrushPlaceChange, BrushPreviewSource, BrushSetInfo, CanvasSession, LibraryScroll, ReadBrushes, RecentBrush,
+    brush_hold_move, read_brushes_from,
 };
 
 use crate::alert::{Alert, Answer};
@@ -126,9 +126,10 @@ struct Preview {
     seen: u64,
 }
 
-/// A sample stroke drawn on its thread: the brush's, its picture (none if it draws nothing), and
-/// whether it runs under the name.
-type DrawnPreview = ((u32, u32), Option<(egui::ColorImage, bool)>);
+/// A worker's stable brush and source, its actual picture (none if drawing failed),
+/// and whether it runs under the name. The channel also belongs to one canvas.
+type DrawnPreview = (u64, BrushPreviewSource, Option<(egui::ColorImage, bool)>);
+type PreviewRequest = ((u32, u32), u64, BrushPreviewSource);
 
 /// A brush file to read: where it is, its name, and whether it is taken out once read (one kept
 /// while no canvas was open).
@@ -357,11 +358,18 @@ pub struct Library {
     recent_menu: Menu,
     found: Option<u64>,
     previews: HashMap<(u32, u32), Option<Preview>>,
+    /// Each result, including a refused image, belongs to this exact brush and source.
+    preview_owners: HashMap<(u32, u32), (u64, BrushPreviewSource)>,
+    /// Keep textures used earlier in the same native frame until that frame is over.
+    preview_retired: Vec<Preview>,
+    preview_frame: Option<u64>,
+    /// A weak token keeps the canvas allocation distinct without keeping its artwork alive.
+    preview_session: Weak<CanvasSession>,
     /// The frames shown so far, by which the sample strokes are seen.
     frames: u64,
     /// The brushes in sight without a sample stroke yet, and those being drawn on a thread of
     /// their own (the GPU takes a while over each: the list isn't held up for it).
-    wanted: Vec<((u32, u32), String)>,
+    wanted: Vec<PreviewRequest>,
     drawing: Option<std::sync::mpsc::Receiver<DrawnPreview>>,
     plus_menu: Menu,
     /// The shown set's menu, and which set it is for.
@@ -513,13 +521,30 @@ impl Library {
     /// on. Its strokes stay, so it opens again at once.
     pub fn after_frame(&mut self, session: &CanvasSession) {
         let shown = std::mem::take(&mut self.shown_now);
-        if self.shown_last && !shown {
+        if self.shown_last && !shown && std::ptr::eq(self.preview_session.as_ptr(), session) {
             if let Some(spot) = self.lists_spot {
                 session.library_closed(spot);
             }
             session.let_go_of_previews();
         }
         self.shown_last = shown;
+    }
+
+    /// Leaving the artwork detaches pending row and card work even if the next artwork
+    /// never opens the library. Textures already used in this frame are retired, not freed early.
+    pub(crate) fn close_preview_owner(&mut self, session: &CanvasSession) {
+        if std::ptr::eq(self.preview_session.as_ptr(), session) {
+            if (self.shown_now || self.shown_last)
+                && let Some(spot) = self.lists_spot
+            {
+                session.library_closed(spot);
+            }
+            self.shown_now = false;
+            self.shown_last = false;
+            self.invalidate_previews();
+            self.forget_cards();
+            self.preview_session = Weak::new();
+        }
     }
 
     /// A menu or question of the library's is up: a press elsewhere only closes it.
@@ -733,6 +758,10 @@ impl Library {
     /// The library changed: its sample strokes are drawn again (they go by place), and it is kept.
     pub fn library_changed(&mut self) {
         self.stale = true;
+        // The old receiver no longer has publication rights, even if the next consumer
+        // is a plugin panel without a visible Brush Library.
+        self.drawing = None;
+        self.wanted.clear();
         self.forget_cards();
         self.slid.clear();
         self.swiped = None;
@@ -745,21 +774,30 @@ impl Library {
     /// say (the core's): as [`Self::library_changed`], but each sample stroke drawn goes with its
     /// brush (a copy takes its original's) rather than every row going blank while all are drawn
     /// again.
-    fn library_changed_keeping(&mut self, changes: &[BrushPlaceChange]) {
-        let previews = &self.previews;
-        let moved: HashMap<(u32, u32), Option<Preview>> = changes
-            .iter()
-            .filter_map(|c| {
-                let p = previews.get(&(c.was.set, c.was.index))?.as_ref()?;
-                Some(((c.now.set, c.now.index), Some(p.clone())))
-            })
-            .collect();
+    fn library_changed_keeping(&mut self, changes: &[BrushPlaceChange], session: &CanvasSession) {
+        let mut moved = HashMap::new();
+        let mut owners = HashMap::new();
+        if std::ptr::eq(self.preview_session.as_ptr(), session) {
+            for c in changes {
+                let was = (c.was.set, c.was.index);
+                let now = (c.now.set, c.now.index);
+                let Some(p) = self.previews.get(&was).and_then(Option::as_ref) else { continue };
+                let Some((_, old_source)) = self.preview_owners.get(&was) else { continue };
+                let Some((info, source)) = session.brush_preview_owner_at(now.0, now.1) else { continue };
+                // A core-issued move or copy may share the texture only for the same look,
+                // actual row name, thumbnail and plugin source.
+                if info.id == 0 || &source != old_source {
+                    continue;
+                }
+                moved.insert(now, Some(p.clone()));
+                owners.insert(now, (info.id, source));
+            }
+        }
         self.library_changed();
         self.stale = false;
+        self.invalidate_previews();
         self.previews = moved;
-        // strokes still being drawn, or asked for, were by the places as they were
-        self.drawing = None;
-        self.wanted.clear();
+        self.preview_owners = owners;
     }
 
     /// Shows the library hanging from `button`; returns where it is (points).
@@ -790,23 +828,19 @@ impl Library {
             ),
         };
         self.shown_now = true;
-        // the cards' strokes forgotten last frame are drawn no more
-        self.card_retired.clear();
-        // nor the sample strokes out of sight past those kept (before any is drawn this frame)
+        self.prepare_preview_owner(ctx, session);
+        // the sample strokes out of sight past those kept (before any is drawn this frame)
         self.keep_previews_seen(PREVIEWS_KEPT);
         self.frames += 1;
         // tinted as the plugins say by the colour now, the strokes themselves drawn once
         self.tints = [false, true].map(|chosen| session.brush_preview_colour(chosen).map(opaque));
-        if std::mem::take(&mut self.stale) {
-            self.previews.clear();
-            self.drawing = None;
-        }
         self.wanted.clear();
         #[cfg(test)]
         {
             self.list_row_snapshot_bytes = 0;
         }
         let library = session.brush_library();
+        self.keep_preview_owners(&library);
         // The chosen brush may have moved since Search or Find selected it, or it may be gone.
         // Resolve its number against this frame's actual library before opening a set.
         let found = self
@@ -966,7 +1000,7 @@ impl Library {
             }
             lists.min.y += down;
             if in_use {
-                if let Some(id) = self.search_results(ui, &library, current.id, lists) {
+                if let Some(id) = self.search_results(ui, session, &library, current.id, lists) {
                     found_tapped = Some(id);
                 }
             } else {
@@ -1141,7 +1175,9 @@ impl Library {
                 let at = Rect::from_min_size(p.last - p.grab, self.dragged_size);
                 let painter = ui.painter_at(lists);
                 painter.rect_filled(at, 12, argb(pc::ACCENT).gamma_multiply(0.9));
-                self.preview_in(&painter, (b.set, b.index), at, true);
+                if self.want_preview(ui, session, b, at) {
+                    self.preview_in(&painter, (b.set, b.index), at, true);
+                }
                 let name = one_line(ui, &b.name, 14.0, Weight::SemiBold, Color32::WHITE, at.width() - 28.0);
                 crate::look::draw_layout(&painter, at.min + vec2(18.0, 11.0), name, Color32::WHITE);
                 // several going together: how many
@@ -1861,7 +1897,7 @@ impl Library {
                     session.drop_brushes_by_id(brushes, over, onto, kept)
                 });
                 if let Some(changes) = dropped {
-                    self.library_changed_keeping(&changes);
+                    self.library_changed_keeping(&changes, session);
                 }
             }
             Way::Undecided | Way::Held | Way::Scroll => {}
@@ -2116,7 +2152,7 @@ impl Library {
                 last: origin,
             });
         }
-        self.want_preview(ui, b, cell);
+        let admitted = self.want_preview(ui, session, b, cell);
         let painter = ui.painter_at(cell);
         // the dragged brushes are faint where they were
         let faint = self.press.is_some_and(|p| p.way == Way::Drag) && self.dragged_with.contains(&key);
@@ -2129,7 +2165,7 @@ impl Library {
         }
         let mut faded = painter.clone();
         faded.multiply_opacity(alpha);
-        let shaded = self.preview_in(&faded, key, at, selected);
+        let shaded = admitted && self.preview_in(&faded, key, at, selected);
         let ink = if selected || picked { Color32::WHITE } else { argb(PANEL_TITLE) }.gamma_multiply(alpha);
         let name_at = at.min + vec2(18.0, 11.75);
         if self.renaming_brush.as_ref().is_some_and(|(id, _, _)| *id == b.id) {
@@ -2202,17 +2238,87 @@ impl Library {
         }
     }
 
-    /// Asks for a brush's sample stroke when it is in sight and not drawn yet (one drawn is seen).
-    fn want_preview(&mut self, ui: &Ui, b: &BrushInfo, cell: Rect) {
+    /// Asks for a brush's sample stroke when in sight. Only a receipt for the actual current
+    /// source may be painted, not another brush at the same numeric place.
+    fn want_preview(&mut self, ui: &Ui, session: &CanvasSession, b: &BrushInfo, cell: Rect) -> bool {
         let key = (b.set, b.index);
         if !ui.is_rect_visible(cell) {
-            return;
+            return false;
+        }
+        let Some((current, source)) = session.brush_preview_owner_at(key.0, key.1) else {
+            self.retire_preview(key);
+            return false;
+        };
+        if b.id == 0 || current.id != b.id || current.name != b.name {
+            self.retire_preview(key);
+            return false;
+        }
+        self.want_preview_owner(key, current.id, source);
+        true
+    }
+
+    fn want_preview_owner(&mut self, key: (u32, u32), id: u64, source: BrushPreviewSource) {
+        if self.preview_owners.get(&key).is_none_or(|(owner, stamp)| *owner != id || stamp != &source) {
+            self.retire_preview(key);
         }
         match self.previews.get_mut(&key) {
             Some(Some(p)) => p.seen = self.frames,
             Some(None) => {}
-            None => self.wanted.push((key, b.name.clone())),
+            None => {
+                if !self.wanted.iter().any(|(_, owner, stamp)| *owner == id && stamp == &source) {
+                    self.wanted.push((key, id, source));
+                }
+            }
         }
+    }
+
+    fn retire_preview(&mut self, key: (u32, u32)) {
+        self.preview_owners.remove(&key);
+        if let Some(Some(previous)) = self.previews.remove(&key) {
+            self.preview_retired.push(previous);
+        }
+    }
+
+    fn invalidate_previews(&mut self) {
+        self.preview_retired.extend(self.previews.drain().filter_map(|(_, p)| p));
+        self.preview_owners.clear();
+        self.drawing = None;
+        self.wanted.clear();
+    }
+
+    /// Both the ordinary library and plugin-only panels enter here before consuming any cache,
+    /// wanted list or completed worker. A retired canvas's channel is never reattached.
+    fn prepare_preview_owner(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
+        let frame = ctx.cumulative_frame_nr();
+        if self.preview_frame != Some(frame) {
+            self.preview_frame = Some(frame);
+            self.preview_retired.clear();
+            self.card_retired.clear();
+        }
+        let switched = !std::ptr::eq(self.preview_session.as_ptr(), Arc::as_ptr(session));
+        let stale = std::mem::take(&mut self.stale);
+        if switched {
+            self.preview_session = Arc::downgrade(session);
+            self.forget_cards();
+        }
+        if switched || stale {
+            self.invalidate_previews();
+            ctx.request_repaint();
+        }
+    }
+
+    /// Offscreen entries also must not become another brush's when a later native drop remaps
+    /// the entries that are already kept. Visible rows test their current source before use.
+    fn keep_preview_owners(&mut self, library: &[BrushSetInfo]) {
+        let previews = &mut self.previews;
+        let retired = &mut self.preview_retired;
+        self.preview_owners.retain(|key, (id, _)| {
+            let keep = number_at(library, *key) == *id;
+            if !keep && let Some(Some(p)) = previews.remove(key) {
+                retired.push(p);
+            }
+            keep
+        });
     }
 
     /// Lets go of the sample strokes' pictures out of sight last frame past `most` kept, the
@@ -2232,6 +2338,7 @@ impl Library {
             .collect();
         unseen.sort_unstable();
         for (_, key) in unseen.into_iter().take(held - most) {
+            self.preview_owners.remove(&key);
             self.previews.remove(&key);
         }
     }
@@ -2241,8 +2348,22 @@ impl Library {
     /// as one may draw them.
     pub fn let_go_of_previews(&mut self) {
         self.previews.clear();
+        self.preview_owners.clear();
+        self.preview_retired.clear();
+        self.drawing = None;
+        self.wanted.clear();
         self.card_previews.clear();
         self.card_retired.clear();
+        self.card_drawing = None;
+        self.card_wanted.clear();
+    }
+
+    #[cfg(test)]
+    fn seed_preview(&mut self, session: &Arc<CanvasSession>, key: (u32, u32), preview: Option<Preview>) {
+        self.preview_session = Arc::downgrade(session);
+        let (info, source) = session.brush_preview_owner_at(key.0, key.1).unwrap();
+        self.preview_owners.insert(key, (info.id, source));
+        self.previews.insert(key, preview);
     }
 
     /// How many sample strokes' pictures are held.
@@ -2259,51 +2380,86 @@ impl Library {
         session: &Arc<CanvasSession>,
         brushes: &[((u32, u32), String)],
     ) -> crate::actions::Strokes {
+        self.prepare_preview_owner(ctx, session);
+        let mut requested = Vec::new();
         for (key, name) in brushes {
-            if !self.previews.contains_key(key) && !self.wanted.iter().any(|(k, _)| k == key) {
-                self.wanted.push((*key, name.clone()));
+            let Some((info, source)) = session.brush_preview_owner_at(key.0, key.1) else {
+                self.retire_preview(*key);
+                continue;
+            };
+            if info.id == 0 || &info.name != name {
+                continue;
             }
+            self.want_preview_owner(*key, info.id, source.clone());
+            requested.push((*key, info.id, source));
         }
         self.draw_previews(ctx, session);
-        let drawn = |(key, _): &((u32, u32), String)| Some((*key, self.previews.get(key)?.as_ref()?.texture.id()));
-        brushes.iter().filter_map(drawn).collect()
+        requested
+            .into_iter()
+            .filter_map(|(key, id, source)| {
+                if self.preview_owners.get(&key).is_none_or(|(owner, stamp)| *owner != id || stamp != &source) {
+                    return None;
+                }
+                Some((key, self.previews.get(&key)?.as_ref()?.texture.id()))
+            })
+            .collect()
     }
 
     /// Takes the sample strokes drawn so far, and has those wanted drawn on a thread of their own.
     fn draw_previews(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
-        if let Some(drawing) = &self.drawing {
+        self.prepare_preview_owner(ctx, session);
+        // Take the receiver while admitting results so retiring a replaced texture never
+        // borrows its channel. At most one batch is pending.
+        if let Some(drawing) = self.drawing.take() {
             loop {
                 match drawing.try_recv() {
-                    Ok((key, drawn)) => {
+                    Ok((id, source, drawn)) => {
+                        let Some((info, current)) = session.brush_preview_owner(id) else { continue };
+                        if source != current {
+                            continue;
+                        }
+                        let key = (info.set, info.index);
+                        if self.preview_owners.get(&key).is_some_and(|(owner, stamp)| *owner == id && stamp == &source)
+                            && self.previews.get(&key).is_some_and(Option::is_some)
+                        {
+                            continue;
+                        }
+                        self.retire_preview(key);
                         let preview = drawn.map(|(image, shaded)| {
                             let texture = ctx.load_texture(format!("brush {key:?}"), image, TextureOptions::LINEAR);
                             Preview { texture, shaded, seen: self.frames }
                         });
                         self.previews.insert(key, preview);
+                        self.preview_owners.insert(key, (id, source));
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        self.drawing = None;
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.drawing = Some(drawing);
                         break;
                     }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
                 }
             }
         }
-        let previews = &self.previews;
-        self.wanted.retain(|(key, _)| !previews.contains_key(key));
+        let owners = &self.preview_owners;
+        self.wanted
+            .retain(|(key, id, source)| owners.get(key).is_none_or(|(owner, stamp)| owner != id || stamp != source));
         if self.drawing.is_none() && !self.wanted.is_empty() {
             let (done, drawing) = std::sync::mpsc::channel();
             let batch: Vec<_> = self.wanted.drain(..self.wanted.len().min(PREVIEWS_AT_A_TIME)).collect();
             let session = Arc::clone(session);
             let started = std::thread::Builder::new().name("brush previews".into()).spawn(move || {
-                for (key, name) in batch {
-                    let drawn = session.brush_preview(key.0, key.1, PREVIEW.0, PREVIEW.1).map(|t| {
-                        let shaded = under_name(&t.rgba, &name);
+                for (_, id, source) in batch {
+                    let Some((info, issued, picture)) = session.brush_preview_owned(id, &source, PREVIEW.0, PREVIEW.1)
+                    else {
+                        continue;
+                    };
+                    let drawn = picture.map(|t| {
+                        let shaded = under_name(&t.rgba, &info.name);
                         let size = [t.width as usize, t.height as usize];
                         (egui::ColorImage::from_rgba_premultiplied(size, &t.rgba), shaded)
                     });
-                    // (the library changed meanwhile: these are no longer wanted)
-                    if done.send((key, drawn)).is_err() {
+                    // The result belongs only to its admitted source and this original channel.
+                    if done.send((id, issued, drawn)).is_err() {
                         return;
                     }
                 }
@@ -2395,7 +2551,14 @@ impl Library {
 
     /// The brushes of every set whose name holds the search, two to a row in `area`; returns the
     /// number of the one tapped. None found (or nothing typed yet): "No results".
-    fn search_results(&mut self, ui: &mut Ui, library: &[BrushSetInfo], current: u64, area: Rect) -> Option<u64> {
+    fn search_results(
+        &mut self,
+        ui: &mut Ui,
+        session: &CanvasSession,
+        library: &[BrushSetInfo],
+        current: u64,
+        area: Rect,
+    ) -> Option<u64> {
         let query = self.query.trim().to_lowercase();
         let found: Vec<&BrushInfo> = if query.is_empty() {
             Vec::new()
@@ -2425,10 +2588,10 @@ impl Library {
                             let key = (b.set, b.index);
                             let selected = b.id != 0 && b.id == current;
                             self.result_rects.push((b.id, tile));
-                            self.want_preview(ui, b, tile);
+                            let admitted = self.want_preview(ui, session, b, tile);
                             let painter = ui.painter_at(tile);
                             painter.rect_filled(tile, 12, if selected { argb(pc::ACCENT) } else { argb(RESULT_FILL) });
-                            let shaded = self.preview_in(&painter, key, tile, selected);
+                            let shaded = admitted && self.preview_in(&painter, key, tile, selected);
                             let ink = if selected { Color32::WHITE } else { argb(PANEL_TITLE) };
                             let galley = one_line(ui, &b.name, 14.0, Weight::SemiBold, ink, tile.width() - 14.0 - 10.0);
                             let name_at = tile.min + vec2(14.0, 11.0);
@@ -2860,7 +3023,7 @@ mod tests {
         // cross-set Recent pin; rows without samples deliberately take the
         // existing unavailable-picture route, not a synthetic preview texture.
         for b in sets.iter().flat_map(|s| &s.brushes) {
-            library.previews.insert((b.set, b.index), None);
+            library.seed_preview(&session, (b.set, b.index), None);
         }
         for b in [&rows[0], &rows[1], sets.iter().flat_map(|s| &s.brushes).find(|b| b.id == other_brush).unwrap()] {
             let drawn = session.brush_preview(b.set, b.index, PREVIEW.0, PREVIEW.1).expect("actual native sample");
@@ -2869,7 +3032,7 @@ mod tests {
                 egui::ColorImage::from_rgba_premultiplied([drawn.width as usize, drawn.height as usize], &drawn.rgba);
             assert!(rgba.pixels.iter().any(|p| p.a() != 0));
             let texture = ctx.load_texture(format!("fixture native brush {}", b.id), rgba, TextureOptions::LINEAR);
-            library.previews.insert((b.set, b.index), Some(Preview { texture, shaded, seen: 0 }));
+            library.seed_preview(&session, (b.set, b.index), Some(Preview { texture, shaded, seen: 0 }));
         }
         let size = RowRaster::SIZE;
         let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -3556,7 +3719,7 @@ mod tests {
             // independently scheduled stroke samples. Keep that route unavailable
             // on both contexts so actual asynchronous replies cannot affect parity.
             for b in brushes.iter().flat_map(|s| &s.brushes) {
-                library.previews.insert((b.set, b.index), None);
+                library.seed_preview(&session, (b.set, b.index), None);
             }
             Finger { ctx, look: Look::default(), library, session: Arc::clone(&session), time: 0.0 }
         };
@@ -3794,7 +3957,7 @@ mod tests {
                 let image = egui::ColorImage::from_rgba_premultiplied([1, 1], &[255, 255, 255, 255]);
                 let texture = f.ctx.load_texture(format!("test {k:?}"), image, TextureOptions::LINEAR);
                 let id = texture.id();
-                f.library.previews.insert(k, Some(Preview { texture, shaded: false, seen }));
+                f.library.seed_preview(&f.session, k, Some(Preview { texture, shaded: false, seen }));
                 (k, id)
             })
             .collect();
@@ -4433,6 +4596,161 @@ mod tests {
         assert_eq!(f.library.highlighted, Some((picked.set, picked.index)));
         assert!(f.library.brush_rects.iter().all(|(k, _)| k.0 == picked.set));
         assert!(f.library.studio.is_none());
+    }
+
+    #[test]
+    fn native_library_preview_channel_revalidates_source_and_canvas_before_plugin_consumes() {
+        use menrva_gpu::Gpu;
+        use std::sync::mpsc::channel;
+
+        fn panel_frame(
+            library: &mut Library,
+            ctx: &egui::Context,
+            session: &Arc<CanvasSession>,
+            info: &BrushInfo,
+        ) -> (crate::actions::Strokes, egui::FullOutput) {
+            let mut drawn = crate::actions::Strokes::new();
+            let raw = RawInput::default();
+            let output = ctx.clone().run_ui(raw, |_| {
+                drawn = library.panel_strokes(ctx, session, &[((info.set, info.index), info.name.clone())]);
+            });
+            (drawn, output)
+        }
+        fn actual(session: &Arc<CanvasSession>, id: u64) -> (BrushInfo, BrushPreviewSource, egui::ColorImage, bool) {
+            let (_, asked) = session.brush_preview_owner(id).unwrap();
+            let (info, source, picture) = session.brush_preview_owned(id, &asked, PREVIEW.0, PREVIEW.1).unwrap();
+            let picture = picture.expect("actual native sample");
+            let shaded = under_name(&picture.rgba, &info.name);
+            let image = egui::ColorImage::from_rgba_premultiplied(
+                [picture.width as usize, picture.height as usize],
+                &picture.rgba,
+            );
+            assert!(image.pixels.iter().any(|p| p.a() != 0));
+            (info, source, image, shaded)
+        }
+        fn exact_texture(output: &egui::FullOutput, id: egui::TextureId, expected: &egui::ColorImage) {
+            let deltas = output.textures_delta.set.get(&id).expect("actual texture publication");
+            assert_eq!(deltas.len(), 1);
+            let egui::ImageData::Color(image) = &deltas[0].image;
+            assert!(deltas[0].is_whole());
+            assert_eq!(image.as_ref(), expected);
+        }
+
+        // The next artwork really reads the same saved brush library in this native run.
+        // Equal brush IDs and sources across canvases must not authorize an old worker.
+        let dir = std::env::temp_dir().join(format!("menrva-native-preview-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.to_string_lossy().into_owned();
+        let gpu = Gpu::headless().expect("actual native preview renderer");
+        let first = CanvasSession::new(64, 64);
+        first.use_gpu(gpu.clone());
+        first.show_in(200, 200);
+        first.open_brushes(path.clone());
+        let shelf = first.new_brush_library().unwrap();
+        let shelf_id = first.brush_libraries()[shelf as usize].id;
+        assert!(first.open_brush_library_by_id(shelf_id));
+        let set = first.new_brush_set() as usize;
+        let id = first.new_brush_by_id(first.brush_library()[set].id).unwrap();
+        assert!(first.rename_brush_by_id(id, "R137 source".into()));
+        let (info, source, image, shaded) = actual(&first, id);
+        let ctx = egui::Context::default();
+        let mut library = Library::default();
+        library.prepare_preview_owner(&ctx, &first);
+        let key = (info.set, info.index);
+        let (send, recv) = channel();
+        library.drawing = Some(recv);
+        send.send((id, source.clone(), Some((image.clone(), shaded)))).unwrap();
+        let (strokes, output) = panel_frame(&mut library, &ctx, &first, &info);
+        let old_texture = strokes[&key];
+        exact_texture(&output, old_texture, &image);
+        assert_eq!(library.preview_owners[&key].0, id);
+
+        // Edit the same stable brush without the desktop library_changed notification.
+        // Neither the installed texture nor a completed old-source channel result is current.
+        assert!(first.rename_brush_by_id(id, "R137 renamed source".into()));
+        let renamed = first.brush_by_id(id).unwrap();
+        send.send((id, source, Some((image, shaded)))).unwrap();
+        let (strokes, output) = panel_frame(&mut library, &ctx, &first, &renamed);
+        assert!(strokes.is_empty());
+        assert!(!library.preview_owners.contains_key(&key));
+        assert!(library.preview_retired.iter().any(|p| p.texture.id() == old_texture));
+        assert!(!output.textures_delta.free.contains(&old_texture), "frame's old texture retained");
+        let (info, source, image, shaded) = actual(&first, id);
+        send.send((id, source.clone(), Some((image.clone(), shaded)))).unwrap();
+        let (strokes, output) = panel_frame(&mut library, &ctx, &first, &info);
+        let first_current = strokes[&key];
+        assert_ne!(first_current, old_texture);
+        exact_texture(&output, first_current, &image);
+        assert!(output.textures_delta.free.contains(&old_texture));
+
+        assert!(first.keep_brushes(path.clone()));
+        let next = CanvasSession::new(64, 64);
+        next.use_gpu(gpu.clone());
+        next.show_in(200, 200);
+        assert!(next.open_brushes(path));
+        let (next_info, next_source) = next.brush_preview_owner(id).expect("same remembered brush number");
+        assert_eq!(next_info, info);
+        assert!(next_source == source);
+        // The exact same result would pass a brush-only receipt check; canvas identity refuses it.
+        send.send((id, source.clone(), Some((image.clone(), shaded)))).unwrap();
+        let (card_send, card_recv) = channel();
+        library.card_drawing = Some(card_recv);
+        card_send.send(((0, 0, 0), None)).unwrap();
+        let (strokes, output) = panel_frame(&mut library, &ctx, &next, &next_info);
+        assert!(strokes.is_empty());
+        assert!(std::ptr::eq(library.preview_session.as_ptr(), Arc::as_ptr(&next)));
+        assert!(send.send((id, source, None)).is_err(), "old receiver has no owner");
+        assert!(card_send.send(((0, 0, 0), None)).is_err(), "old card receiver detached");
+        assert!(library.card_previews.is_empty());
+        assert!(!output.textures_delta.free.contains(&first_current));
+        assert!(library.preview_retired.iter().any(|p| p.texture.id() == first_current));
+
+        // A real newly admitted worker for the new artwork produces its own native sample.
+        // Wait only for this bounded actual batch, not a recreated or arbitrary image.
+        let until = Instant::now() + Duration::from_secs(60);
+        let (new_texture, output) = loop {
+            let (strokes, output) = panel_frame(&mut library, &ctx, &next, &next_info);
+            if let Some(&texture) = strokes.get(&key) {
+                break (texture, output);
+            }
+            assert!(Instant::now() < until, "actual current worker did not publish");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_ne!(new_texture, first_current);
+        let (_, current, expected, shaded) = actual(&next, id);
+        exact_texture(&output, new_texture, &expected);
+
+        // The ordinary UI's explicit same-session change is also consumed by a plugin-only
+        // panel, without ever calling Library::show.
+        let (send, recv) = channel();
+        library.drawing = Some(recv);
+        send.send((id, current.clone(), Some((expected.clone(), shaded)))).unwrap();
+        library.library_changed();
+        assert!(send.send((id, current.clone(), None)).is_err());
+        let (strokes, _) = panel_frame(&mut library, &ctx, &next, &next_info);
+        assert!(strokes.is_empty() && !library.stale);
+        assert!(library.preview_retired.iter().any(|p| p.texture.id() == new_texture));
+
+        // Closing the canvas, or explicit cache trim, revokes both row and card workers.
+        let (row_send, row_recv) = channel();
+        let (card_send, card_recv) = channel();
+        library.drawing = Some(row_recv);
+        library.card_drawing = Some(card_recv);
+        library.close_preview_owner(&next);
+        assert!(row_send.send((id, current.clone(), None)).is_err());
+        assert!(card_send.send(((0, 0, 0), None)).is_err());
+        library.prepare_preview_owner(&ctx, &next);
+        let (row_send, row_recv) = channel();
+        let (card_send, card_recv) = channel();
+        library.drawing = Some(row_recv);
+        library.card_drawing = Some(card_recv);
+        library.let_go_of_previews();
+        assert!(row_send.send((id, current, None)).is_err());
+        assert!(card_send.send(((0, 0, 0), None)).is_err());
+        assert!(library.previews.is_empty() && library.preview_owners.is_empty());
+        assert!(library.wanted.is_empty() && library.card_wanted.is_empty());
+        assert_eq!(gpu.errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Set up and settle the actual Search field and results, including its slide down.
