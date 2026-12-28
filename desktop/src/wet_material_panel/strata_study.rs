@@ -4,7 +4,7 @@
 use egui::{Color32, Ui};
 use menrva_core::{
     CanvasSession, pigment_mixture as mix, spectral_palette, tr,
-    wet_optics::{CapturedCell, StackView, Study},
+    wet_optics::{CapturedCell, StackView, Study, TransmissionStackView, TransmissionStudy, TransmissiveBacking},
 };
 
 pub(super) struct Panel {
@@ -13,7 +13,10 @@ pub(super) struct Panel {
     capture: Option<CapturedCell>,
     stock: [u32; 5],
     backing: f64,
+    transmissive: bool,
+    backing_transmission: f64,
     result: Option<Study>,
+    transmission_result: Option<Box<TransmissionStudy>>,
     notice: Option<String>,
     #[cfg(test)]
     header_rect: Option<egui::Rect>,
@@ -21,6 +24,10 @@ pub(super) struct Panel {
     capture_rect: Option<egui::Rect>,
     #[cfg(test)]
     compare_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    transmission_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    passive_max_rect: Option<egui::Rect>,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -30,7 +37,10 @@ impl Default for Panel {
             capture: None,
             stock: [0, 0, 1024, 0, 1024],
             backing: 0.75,
+            transmissive: false,
+            backing_transmission: 0.,
             result: None,
+            transmission_result: None,
             notice: None,
             #[cfg(test)]
             header_rect: None,
@@ -38,6 +48,10 @@ impl Default for Panel {
             capture_rect: None,
             #[cfg(test)]
             compare_rect: None,
+            #[cfg(test)]
+            transmission_rect: None,
+            #[cfg(test)]
+            passive_max_rect: None,
         }
     }
 }
@@ -55,7 +69,7 @@ impl Panel {
     }
 
     fn content(&mut self, ui: &mut Ui, session: &CanvasSession) {
-        ui.small(tr("Capture one settled actual spectral material pixel. Compare a detached same-palette stratum above or below it over a declared opaque neutral backing. Neither the extra film nor the backing is taken from ordinary RGB artwork."));
+        ui.small(tr("Capture one settled actual spectral material pixel. Compare a detached same-palette stratum above or below it over a declared neutral backing, opaque by default. Neither the extra film nor the backing is taken from ordinary RGB artwork."));
         let extent = session.wet_optical_extent();
         if let Some([w, h]) = extent {
             if !self.positioned {
@@ -82,6 +96,7 @@ impl Panel {
                 Ok(c) => {
                     self.capture = Some(c);
                     self.result = None;
+                    self.transmission_result = None;
                     self.notice = None;
                 }
                 Err(e) => {
@@ -160,24 +175,67 @@ impl Panel {
                 .add(egui::Slider::new(&mut self.backing, 0. ..=1.).text(tr("Neutral backing reflectance")))
                 .changed();
             ui.small(tr("Neutral backing is a flat wavelength-independent diffuse reflectance, not an actual ground measurement, display RGB or print proof."));
-            if changed {
+            let mode = ui.checkbox(&mut self.transmissive, tr("Allow rear transmission (virtual backing)"));
+            #[cfg(test)]
+            {
+                self.transmission_rect = Some(mode.rect);
+            }
+            changed |= mode.changed();
+            let terminal = if self.transmissive {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.backing_transmission, 0. ..=1.)
+                            .text(tr("Neutral backing transmission")),
+                    )
+                    .changed();
+                let maximum = ui.button(tr("Use maximum passive transmission"));
+                #[cfg(test)]
+                {
+                    self.passive_max_rect = Some(maximum.rect);
+                }
+                if maximum.clicked() {
+                    self.backing_transmission = 1. - self.backing;
+                    changed = true;
+                }
+                let terminal = TransmissiveBacking::new(self.backing, self.backing_transmission).ok();
+                if let Some(t) = terminal {
+                    ui.small(format!("{} {:.3}", tr("Declared backing absorption"), t.absorption()));
+                } else {
+                    ui.colored_label(ui.visuals().warn_fg_color,tr("Backing reflectance plus transmission must not exceed one. Reduce one of the declared fractions."));
+                }
+                ui.small(tr("Front illumination only; light that exits behind this virtual backing does not return. These declared diffuse fractions are not a measured transparent substrate or a change to canvas compositing."));
+                terminal
+            } else {
+                None
+            };
+            if changed || !valid || (self.transmissive && terminal.is_none()) {
                 self.result = None;
+                self.transmission_result = None;
                 self.notice = None;
             }
-            let compare = ui.add_enabled(valid, egui::Button::new(tr("Compare both stratum orders")));
+            let compare = ui.add_enabled(
+                valid && (!self.transmissive || terminal.is_some()),
+                egui::Button::new(tr("Compare both stratum orders")),
+            );
             #[cfg(test)]
             {
                 self.compare_rect = Some(compare.rect);
             }
             if compare.clicked() {
-                match captured.study(self.stock, self.backing) {
-                    Ok(r) => {
-                        self.result = Some(r);
-                        self.notice = None;
+                self.result = None;
+                self.transmission_result = None;
+                self.notice = None;
+                if self.transmissive {
+                    if let Some(terminal) = terminal {
+                        match captured.study_transmission(self.stock, terminal) {
+                            Ok(r) => self.transmission_result = Some(Box::new(r)),
+                            Err(e) => self.notice = Some(e.to_string()),
+                        }
                     }
-                    Err(e) => {
-                        self.result = None;
-                        self.notice = Some(e.to_string());
+                } else {
+                    match captured.study(self.stock, self.backing) {
+                        Ok(r) => self.result = Some(r),
+                        Err(e) => self.notice = Some(e.to_string()),
                     }
                 }
             }
@@ -215,10 +273,116 @@ impl Panel {
                 });
             });
         }
+        if let Some(r) = &self.transmission_result {
+            ui.separator();
+            ui.label(format!(
+                "{} {:.6} · {} {:.6}",
+                tr("Captured model thickness"),
+                r.actual.thickness,
+                tr("Declared stratum thickness"),
+                r.added.thickness
+            ));
+            ui.small(format!(
+                "{} {:.4} · {} {:.4} · {} {:.4}",
+                tr("Neutral backing reflectance"),
+                r.backing.reflectance(),
+                tr("Neutral backing transmission"),
+                r.backing.transmission(),
+                tr("Declared backing absorption"),
+                r.backing.absorption()
+            ));
+            transmission_stack_ui(ui, tr("Captured film only"), &r.only);
+            transmission_stack_ui(ui, tr("Hypothetical stratum above capture"), &r.above);
+            transmission_stack_ui(ui, tr("Hypothetical stratum below capture"), &r.below);
+            ui.small(tr("Front and rear previews are separate D65 / CIE 1931 numerical stimuli under the declared front illumination. Returned light, captured loss, declared loss, backing loss and rear exit close each band independently. Relative Y shares are luminance-weighted diagnostics, not radiant energy measurements or a calibrated screen."));
+            ui.collapsing(tr("81 model wavelength budgets"), |ui| {
+                for (index, (title, row)) in [
+                    (tr("Captured film only"), &r.only),
+                    (tr("Hypothetical stratum above capture"), &r.above),
+                    (tr("Hypothetical stratum below capture"), &r.below),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let scope_id = "transmission band budget"; // i18n: literal
+                    ui.push_id((scope_id, index), |ui| {
+                        ui.collapsing(title, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("transmission spectral rows") // i18n: literal
+                                .max_height(220.)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("transmission band table") // i18n: literal
+                                        .striped(true)
+                                        .show(ui, |ui| {
+                                            for name in [
+                                                tr("nm"),
+                                                tr("Front return"),
+                                                tr("Captured loss"),
+                                                tr("Declared loss"),
+                                                tr("Backing loss"),
+                                                tr("Rear exit"),
+                                            ] {
+                                                ui.strong(name);
+                                            }
+                                            ui.end_row();
+                                            for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+                                                ui.monospace(nm.to_string());
+                                                for v in [
+                                                    row.reflectance[i],
+                                                    row.captured_absorption[i],
+                                                    row.added_absorption[i],
+                                                    row.backing_absorption[i],
+                                                    row.transmission[i],
+                                                ] {
+                                                    ui.monospace(format!("{v:.8e}"));
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        });
+                    });
+                }
+            });
+        }
         if let Some(e) = &self.notice {
             ui.colored_label(ui.visuals().warn_fg_color, e);
         }
     }
+}
+fn transmission_swatch(ui: &mut Ui, label: &str, reference: &mix::DisplayReference) {
+    let rgb = reference.rgb;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(58., 30.), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 3., Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
+    ui.vertical(|ui| {
+        ui.label(label);
+        ui.monospace(format!("#{rgb:06X}"));
+        if !reference.in_gamut {
+            ui.colored_label(ui.visuals().warn_fg_color, tr("Clipped display preview"));
+        }
+    });
+}
+fn transmission_stack_ui(ui: &mut Ui, label: &str, row: &TransmissionStackView) {
+    ui.strong(label);
+    ui.horizontal_wrapped(|ui| {
+        transmission_swatch(ui, tr("Front reflection"), &row.reflected_display);
+        transmission_swatch(ui, tr("Rear transmission"), &row.transmitted_display);
+    });
+    let [returned, captured, added, ground, exit] = row.relative_y;
+    ui.small(format!(
+        "{} {:.3}% · {} {:.3}% · {} {:.3}% · {} {:.3}% · {} {:.3}%",
+        tr("Returned Y"),
+        returned,
+        tr("Captured loss Y"),
+        captured,
+        tr("Declared loss Y"),
+        added,
+        tr("Backing loss Y"),
+        ground,
+        tr("Rear exit Y"),
+        exit
+    ));
+    ui.monospace(format!("{} {:.2e}", tr("Max band energy residual"), row.max_balance_error));
 }
 fn stack_ui(ui: &mut Ui, label: &str, row: &StackView) {
     ui.horizontal_wrapped(|ui| {
@@ -347,6 +511,43 @@ mod tests {
         click(&ctx, &mut p, &s, r);
         let proof = p.result.as_ref().expect("actual two-port study result");
         assert_eq!(p.capture.as_ref().unwrap().study(p.stock, p.backing).unwrap(), *proof);
+        assert!(p.transmission_result.is_none());
+        let mode = p.transmission_rect.unwrap();
+        click(&ctx, &mut p, &s, mode);
+        assert!(p.transmissive && p.result.is_none() && p.transmission_result.is_none());
+        p.backing = 0.5;
+        p.backing_transmission = 0.25;
+        frame(&ctx, &mut p, &s, vec![]);
+        let r = p.compare_rect.unwrap();
+        click(&ctx, &mut p, &s, r);
+        let terminal = TransmissiveBacking::new(0.5, 0.25).unwrap();
+        let expected = p.capture.as_ref().unwrap().study_transmission(p.stock, terminal).unwrap();
+        assert_eq!(p.transmission_result.as_deref(), Some(&expected));
+        assert!(expected.above.transmission.iter().any(|&t| t > 0.));
+        assert!(p.result.is_none());
+        // Invalid passive declarations disable the real compare action
+        // and remove previous published results, not silently clamp data.
+        p.backing_transmission = 1.;
+        frame(&ctx, &mut p, &s, vec![]);
+        let r = p.compare_rect.unwrap();
+        click(&ctx, &mut p, &s, r);
+        assert!(p.transmission_result.is_none() && p.result.is_none());
+        assert_eq!(p.backing_transmission, 1.);
+        let max = p.passive_max_rect.unwrap();
+        click(&ctx, &mut p, &s, max);
+        assert_eq!(p.backing_transmission, 1. - p.backing);
+        assert!(p.transmission_result.is_none());
+        let r = p.compare_rect.unwrap();
+        click(&ctx, &mut p, &s, r);
+        let max_result = p.transmission_result.as_ref().unwrap();
+        assert!(max_result.above.backing_absorption.iter().all(|&a| a == 0.));
+        let mode = p.transmission_rect.unwrap();
+        click(&ctx, &mut p, &s, mode);
+        assert!(!p.transmissive);
+        let r = p.compare_rect.unwrap();
+        click(&ctx, &mut p, &s, r);
+        assert_eq!(p.result.as_ref(), Some(&p.capture.as_ref().unwrap().study(p.stock, p.backing).unwrap()));
+        assert!(p.transmission_result.is_none());
         assert_eq!(s.edits(), edits);
         assert_eq!(s.color(), colour);
         assert_eq!(s.current_brush(), brush);

@@ -8,6 +8,58 @@ The hypothetical stratum uses the same immutable palette and explicitly chosen f
 
 A reciprocal passive diffuse slab has reflectances r_f and r_b and shared transmittance t, satisfying r_f+t<=1, r_b+t<=1. For the current homogeneous slab, r_f=r_b. For each of 81 wavelengths, lower-stack return B_n=rho, D_i=(1-r_bi)+r_bi(1-B_i+1), B_i=r_fi+t_i*(t_i/D_i)*B_i+1. From unit downward incidence, d_i+1=d_i*(t_i/D_i), u_i+1=B_i+1*d_i+1; the slab's raw loss is a_fi d_i+a_bi u_i+1, and ground loss=(1-rho)d_n. Here a_f=1-r_f-t and a_b=1-r_b-t mathematically; for actual homogeneous K/S bands the trace retains their directly evaluated stable absorption in both directions instead of reconstructing it by subtracting rounded R/T. Ideal closed cavity limit with D=0 and t=0 passes no input into the lower cavity. Each band independently requires finite passive fractions and absolute energy residual <=2e-12; invalid results are not published. Model comparisons shown: captured alone; declared film above it; declared below it. All use the exact palette's original authenticated CIE D65 and CIE 1931 2° files, existing relative response and D65/sRGB numerical display conversion, separately marked gamut clipping. Relative Y shares are a luminance-weighted diagnostic, not per-band incident radiant power; the exact per-band loss arrays and balance maximum are kept independently. No spectral inference from ordinary RGB; no claims for wet/dry optical differences, directional transport, Fresnel interfaces, gloss, relief, physically calibrated thickness, actual stratigraphic order or print/monitor color proof.
 
+## Optional transmissive backing
+
+**Allow rear transmission (virtual backing)** is a separate detached
+comparison mode. The default is the original opaque terminal and retains
+its exact result. Declare neutral wavelength-independent diffuse backing
+reflectance `rho` and transmission `tau`, both between zero and one with
+`tau <= 1-rho`; invalid input is refused without clipping or renormalizing
+the declared fractions. **Use maximum passive transmission** explicitly sets
+`tau` to `1-rho` for a lossless backing without clipping another declaration.
+There is no incident light from behind the terminal
+and light escaping it does not return. The backing is not a real measured
+transparent support, another actual layer, or inferred from RGB.
+
+For a fixed `rho`, repeated return above the terminal is unchanged. From
+the same stable trace, let `d_n` be the downward flux incident on its front.
+The terminal absorption is `(1-rho-tau)*d_n`; rear exiting transmission is
+`tau*d_n`. Their sum equals the original opaque boundary's nonreturned
+flux. At `tau=0` the original slab losses, ground loss, reflection and
+numerical front display are exact. A clear film over `rho=0,tau=1` transmits
+all incident flux; a perfectly reflecting film admits no rear flux. The
+original directly evaluated finite-slab loss remains authoritative rather
+than reconstructing it by subtracting rounded reflection and transmission.
+All five shares (front return, captured-film loss, declared-film loss,
+backing absorption, rear exit) must close each of 81 wavelengths within
+the same 2e-12 absolute balance bound. Three film-order results show
+separate numerical front reflection and rear transmission reference
+swatches, relative D65/1931 Y diagnostics (sum 100), and expandable
+per-band fractions. Rear transmission is a stimulus under the same declared
+*front* illumination, not a simulated rear lamp, display-alpha value,
+measured luminance or calibrated filter.
+
+All actual and hypothetical film quantities remain the same independent
+finite inventories. A nonzero charge of optically empty model binder has
+positive assumed thickness but can transmit identically to an empty slab:
+optical values never debit, infer or redefine material quantities. Neither
+the current raw planes, visible paint, palette, brush, chronology, nor
+undo history is changed. This is not a live optical layer compositor and
+does not replace the existing RGBA preview or the separately declared
+finite spectral backing-layer study. A real directional/refractive
+boundary, fluorescence, specular interfaces, measured support spectra,
+rear illumination, or calibrated heterogeneous paint transport would
+require their own admitted data and model.
+
+The compositional precedent includes [Hébert, Hersch and Becker (2007)](https://doi.org/10.1364/JOSAA.24.002628)
+and the reflected/transmitted sheet comparisons of [Hébert, Hersch and
+Simonot (2008)](https://doi.org/10.1364/JOSAA.25.002066).
+[Prahl, van Gemert and Welch (1993)](https://doi.org/10.1364/AO.32.000559)
+illustrate measuring distinct reflection and transmission and treating
+different interfaces in a more general adding-doubling transport model.
+No fitted optical coefficients, angular scattering, or measured interface
+parameters from these studies are transplanted into this virtual terminal.
+
 Scope: 28 bytes of material payload (GPU read staging may be larger), one bounded immutable palette, optional existing bounded age book (up to 64 cohorts and 65,536 fragments/2 MiB metadata envelope), two intrinsic 81-band films and three 81-band stacks per explicit calculation. The age book parser operates after releasing the State lock; actual GPU read and source identity capture are locked; there is no GPU read or re-render on ordinary UI frames. A later regional study or real optical layer compositor requires separate read/runtime budgeting and material store ownership; this first tranche deliberately does not change the single-owner guard.
 
 Scientific sources and boundaries:
