@@ -388,7 +388,7 @@ pub struct Layers {
     /// lists them; asked to list them, and asked for the current filter layer's settings.
     pub layer_filters: Vec<menrva_core::PluginLayerFilter>,
     pub filter_list: bool,
-    pub filter_settings: bool,
+    pub filter_settings: Option<std::sync::Arc<menrva_core::FilterLayerSettingsRequest>>,
     pub run_action: Option<String>,
     /// Layer Opacity asked for the current layer (two fingers tapped on its row).
     pub layer_opacity: bool,
@@ -2287,8 +2287,7 @@ impl Layers {
             LayerOption::Reference => _ = session.set_layer_reference(l.id, !l.reference),
             LayerOption::EditText => self.edit_text = Some(l.id),
             LayerOption::FilterSettings => {
-                session.select_layer(l.id);
-                self.filter_settings = true;
+                self.filter_settings = session.capture_filter_layer_settings(Some(l.id), true);
             }
             LayerOption::Rasterize => {
                 session.rasterize_layer(l.id);

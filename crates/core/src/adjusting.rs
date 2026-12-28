@@ -1478,6 +1478,41 @@ impl CanvasSession {
 }
 
 impl crate::State {
+    /// Commit-only equivalent of adjustment_end(true), for an already
+    /// validated filter request while its actual State stays held. The
+    /// general adjustment API remains unchanged (including Cancel of a
+    /// newly added filter). Never called for a rejected/stale request.
+    pub(crate) fn commit_adjustment_before_filter_settings(&mut self) {
+        // Restore the adjusted view before committing, as
+        // adjustment_preview(false) does for an ordinary adjustment.
+        if self.filters.layer.is_none() && self.adjust.open.is_some() && self.adjust.preview {
+            self.adjust.preview = false;
+            if self.adjusting
+                && !self.draw_filter()
+                && let (Some(filter), Some(canvas)) = (self.last_filter, self.canvas.as_mut())
+            {
+                canvas.set_filter(filter);
+            }
+        }
+        self.adjust.preview = false;
+        self.adjust.pencil = false;
+        self.adjust.puck = None;
+        self.adjust.puck_lock = None;
+        if self.adjust.open.take().is_none() {
+            return;
+        }
+        crate::trail::note(crate::trail::Act::AdjustmentEnded, [1, 0, 0]);
+        if self.filters.layer.is_some() {
+            self.end_layer_edit(true);
+        } else if self.adjusting {
+            self.end_adjustment(true);
+            self.flush();
+            self.revision += 1;
+        }
+        self.scene_selection_back();
+        self.scene_back_from_tool();
+    }
+
     /// [`CanvasSession::clone_stroke_at`], the canvas held.
     pub(crate) fn clone_stroke_held(&mut self, at: (f32, f32), start: bool) {
         let Some(puck) = self.adjust.puck else { return };

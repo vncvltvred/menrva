@@ -478,6 +478,34 @@ impl State {
     }
 }
 
+/// A one-shot, session-owned request to open a particular live filter
+/// layer. The same numeric layer in another texture canvas/artwork, or a
+/// changed offer from the plugin, is not this request's owner.
+#[derive(uniffi::Object)]
+pub struct FilterLayerSettingsRequest {
+    session: std::sync::Weak<crate::Shared>,
+    definitions: std::sync::Weak<HashMap<String, LayerFilterDef>>,
+    canvas: Option<u64>,
+    current: LayerId,
+    layer: LayerId,
+    filter: String,
+    choose: bool,
+    used: std::sync::atomic::AtomicBool,
+}
+
+impl FilterLayerSettingsRequest {
+    fn matches(&self, session: &CanvasSession, st: &State) -> bool {
+        self.session.ptr_eq(&Arc::downgrade(&session.shared))
+            && self.definitions.ptr_eq(&Arc::downgrade(&st.filter_layers.defs))
+            && self.canvas == st.canvas.as_deref().map(menrva_gpu::Canvas::id)
+            && !st.closed
+            && st.doc.current() == self.current
+            && !st.doc.is_locked(self.layer)
+            && st.doc.layer(self.layer).and_then(|l| l.filter.as_ref()).is_some_and(|f| f.filter == self.filter)
+            && st.filter_layers.defs.contains_key(&self.filter)
+    }
+}
+
 #[uniffi::export]
 impl CanvasSession {
     /// A new filter layer running filter `id` (as [`crate::Plugins::layer_filters`] lists it) above
@@ -517,15 +545,87 @@ impl CanvasSession {
     /// as one step, Cancel puts them back (and takes away a layer just added, opened as it was
     /// added). False if the current layer is no filter layer, or no plugin on offers its filter.
     pub fn filter_layer_settings(&self) -> bool {
-        self.adjustment_end(true);
+        self.capture_filter_layer_settings(None, false).is_some_and(|r| self.open_filter_layer_settings(r))
+    }
+
+    /// Captures the requested actual filter without selecting a row, ending
+    /// modes or changing any edit. `choose` is for a row's explicit Settings
+    /// action; false for current/just-added settings (which must still be current).
+    pub fn capture_filter_layer_settings(
+        &self,
+        layer: Option<u64>,
+        choose: bool,
+    ) -> Option<Arc<FilterLayerSettingsRequest>> {
+        let st = self.shared.lock();
+        let current = st.doc.current();
+        let layer = layer.map(LayerId).unwrap_or(current);
+        let filter = st.doc.layer(layer)?.filter.as_ref()?;
+        if st.closed
+            || (!choose && layer != current)
+            || st.doc.is_locked(layer)
+            || !st.filter_layers.defs.contains_key(&filter.filter)
+        {
+            return None;
+        }
+        Some(Arc::new(FilterLayerSettingsRequest {
+            session: Arc::downgrade(&self.shared),
+            definitions: Arc::downgrade(&st.filter_layers.defs),
+            canvas: st.canvas.as_deref().map(menrva_gpu::Canvas::id),
+            current,
+            layer,
+            filter: filter.filter.clone(),
+            choose,
+            used: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    /// Before changing UI modes, make sure a deferred request still belongs
+    /// to that same filter, current selection, canvas and plugin offer.
+    pub fn filter_layer_settings_request_valid(&self, request: Arc<FilterLayerSettingsRequest>) -> bool {
+        let st = self.shared.lock();
+        !request.used.load(std::sync::atomic::Ordering::Acquire) && request.matches(self, &st)
+    }
+
+    /// The actual one-shot admission. Do not finish an existing editor
+    /// merely because a delayed request now names an absent or different
+    /// filter. Reserve its identity and finish the prior adjustment under
+    /// the same State hold, then choose/open only the admitted owner.
+    pub fn open_filter_layer_settings(&self, request: Arc<FilterLayerSettingsRequest>) -> bool {
+        use std::sync::atomic::Ordering;
+        if request.used.swap(true, Ordering::AcqRel) || !request.matches(self, &self.shared.lock()) {
+            return false;
+        }
+        self.frames_laid_first();
+        if request.choose && request.layer != request.current {
+            if !request.matches(self, &self.shared.lock()) {
+                return false;
+            }
+            self.keep_text_and_fill();
+        }
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if !request.matches(self, st) {
+            return false;
+        }
+        // The earlier work was already ordered. Render it before the final
+        // admission, without finishing the existing open adjustment/pen.
+        st.flush();
+        if !request.matches(self, st) {
+            return false;
+        }
+        st.commit_adjustment_before_filter_settings();
+        if !request.matches(self, st) {
+            return false;
+        }
         st.finish_stroke();
         st.settle();
-        let current = st.doc.current();
+        if !request.matches(self, st) {
+            return false;
+        }
+        let current = request.layer;
         let Some(filter) = st.doc.layer(current).and_then(|l| l.filter.clone()) else { return false };
         let Some(def) = st.filter_layers.defs.get(&filter.filter).cloned() else { return false };
-        if st.doc.is_locked(current) {
+        if request.choose && !self.choose_filter_layer_held(st, current) {
             return false;
         }
         let mut edit = LayerEdit::of(current, &filter, &def, st.doc.clone());
@@ -867,6 +967,184 @@ mod tests {
         // an ordinary layer takes none
         let plain = doc.add_layer();
         assert!(!doc.set_filter_value(plain, "amount", 0.1));
+    }
+
+    #[test]
+    fn actual_filter_settings_request_rejects_stale_owner_before_existing_editor_or_pen_settlement() {
+        use crate::history_size_tests::{folder, gpu, new_canvas, text};
+        use crate::{Adjustment, PenSample, PointerKind};
+        const INFINITE: &str = "io.github.artcraftandroid.infinite-plugins";
+        let dir = folder("filter-settings-request");
+        let plugins = crate::Plugins::with_bundled(text(&dir));
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        let gpu = gpu().expect("native live filter request custody requires GPU"); // i18n: literal
+        let s = new_canvas(&gpu, 32, 32);
+        s.use_plugins(Arc::clone(&plugins));
+        let plain = s.shared.lock().doc.current();
+        s.set_color(1., 0., 0.);
+        assert!(s.fill_layer(plain.0));
+        let invert = format!("{INFINITE}.invert");
+        let key = format!("{invert}.value");
+        let a = LayerId(s.add_filter_layer(invert.clone()));
+        assert!(s.filter_layer_settings());
+        assert!(s.plugin_filter_slider(key.clone(), -0.5, false).is_some());
+        assert!(s.adjustment_end(true));
+        let group = LayerId(s.combine_down(a.0).unwrap());
+        assert!(s.select_layer(group.0));
+        let b = LayerId(s.add_filter_layer(invert.clone()));
+        assert!(s.filter_layer_settings());
+        assert!(s.plugin_filter_slider(key.clone(), 0.5, false).is_some());
+        assert!(s.adjustment_end(true));
+        let value = |layer| s.shared.lock().doc.layer(layer).unwrap().filter.as_ref().unwrap().value("value").unwrap();
+        assert_ne!(value(a), value(b));
+        let edit = || {
+            let st = s.shared.lock();
+            let edit = st.filters.layer.as_ref().unwrap();
+            (
+                edit.layer,
+                edit.controls.clone(),
+                edit.before.clone(),
+                edit.added,
+                st.doc.clone(),
+                st.canvas.as_ref().unwrap().history_at(),
+                st.revision,
+            )
+        };
+        let active_b = || {
+            assert!(s.select_layer(b.0));
+            assert!(s.filter_layer_settings());
+            assert!(s.plugin_filter_slider(key.clone(), 0.1, false).is_some());
+            assert_eq!(edit().0, b);
+        };
+        let refuse = |request: Arc<FilterLayerSettingsRequest>| {
+            let before = edit();
+            assert!(!s.filter_layer_settings_request_valid(Arc::clone(&request)));
+            assert!(!s.open_filter_layer_settings(request));
+            assert_eq!(edit(), before);
+        };
+
+        // Same definition and similar label; the actual requested A
+        // cannot become whichever B is current at deferred consumption.
+        assert!(s.select_layer(a.0));
+        let request = s.capture_filter_layer_settings(Some(a.0), true).unwrap();
+        assert!(s.filter_layer_settings_request_valid(Arc::clone(&request)));
+        active_b();
+        refuse(request);
+        assert!(s.adjustment_end(false));
+
+        // A changed ancestor lock and then a changed offer with the exact
+        // same textual filter ID each revoke an earlier actual receipt.
+        let request = s.capture_filter_layer_settings(Some(a.0), true).unwrap();
+        assert!(s.set_layer_locked(group.0, true));
+        active_b();
+        refuse(request);
+        assert!(s.adjustment_end(false));
+        assert!(s.capture_filter_layer_settings(Some(a.0), true).is_none());
+        assert!(s.set_layer_locked(group.0, false));
+        let request = s.capture_filter_layer_settings(Some(a.0), true).unwrap();
+        s.use_plugins(Arc::clone(&plugins));
+        active_b();
+        refuse(request);
+        assert!(s.adjustment_end(false));
+
+        // A request for A from a non-current row is genuinely admitted,
+        // commits B's edited values once, and selects A once.
+        active_b();
+        let before = edit();
+        let changed_b = value(b);
+        let request = s.capture_filter_layer_settings(Some(a.0), true).unwrap();
+        assert!(s.open_filter_layer_settings(Arc::clone(&request)));
+        assert_eq!(edit().0, a);
+        assert_eq!(s.shared.lock().doc.current(), a);
+        assert_eq!(value(b), changed_b);
+        assert_eq!(s.shared.lock().canvas.as_ref().unwrap().history_at().0, before.5.0 + 2);
+        refuse(request); // consumed receipt cannot reopen or commit A
+        assert!(s.adjustment_end(false));
+
+        // A genuinely removed layer cannot be substituted by B.
+        let request = s.capture_filter_layer_settings(Some(a.0), true).unwrap();
+        assert!(s.delete_layer(a.0));
+        active_b();
+        refuse(request);
+        assert!(s.adjustment_end(false));
+        assert!(s.capture_filter_layer_settings(Some(a.0), true).is_none());
+
+        // Prior actual ordinary editor and real preview stay open when
+        // no offered definition/current filter exists.
+        assert!(s.select_layer(plain.0));
+        assert!(s.adjustment_start(Adjustment::Hsb));
+        s.adjustment_hsb(0.7, 0.5, 0.5);
+        s.adjustment_preview(true);
+        let ordinary = || {
+            let st = s.shared.lock();
+            (st.doc.clone(), st.canvas.as_ref().unwrap().history_at(), st.revision, st.adjusting)
+        };
+        let before = ordinary();
+        assert!(s.capture_filter_layer_settings(Some(plain.0), true).is_none());
+        assert!(!s.filter_layer_settings());
+        assert_eq!(s.adjustment_shown().adjustment, Some(Adjustment::Hsb));
+        assert_eq!(ordinary(), before);
+        assert!(s.adjustment_end(false));
+
+        assert!(s.select_layer(b.0));
+        let request = s.capture_filter_layer_settings(Some(b.0), true).unwrap();
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), false));
+        s.use_plugins(Arc::clone(&plugins));
+        assert!(s.capture_filter_layer_settings(Some(b.0), true).is_none());
+        assert!(!s.open_filter_layer_settings(request));
+        assert!(!s.filter_layer_settings());
+
+        // A real pending ordinary pen is not a price of looking up a
+        // missing definition or an old request from another current row.
+        assert!(s.select_layer(plain.0));
+        s.set_color(0., 0., 1.);
+        let p = |x, time| PenSample { x, y: 15., pressure: 0.65, tilt: 0.3, orientation: 0.2, roll: 0., time_ms: time };
+        s.stroke_begin(PointerKind::Stylus, vec![p(6., 500.)]);
+        s.stroke_add(vec![p(12., 510.)]);
+        let before = ordinary();
+        assert!(s.shared.lock().stroke.is_some());
+        assert!(!s.filter_layer_settings());
+        assert!(s.capture_filter_layer_settings(Some(b.0), true).is_none());
+        assert_eq!(ordinary(), before);
+        assert!(s.shared.lock().stroke.is_some());
+        s.stroke_end(vec![p(22., 520.)]);
+        assert!(s.shared.lock().stroke.is_none());
+
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        s.use_plugins(Arc::clone(&plugins));
+        let fresh = LayerId(s.add_filter_layer(invert.clone()));
+        let request = s.capture_filter_layer_settings(Some(fresh.0), false).unwrap();
+        assert!(s.open_filter_layer_settings(Arc::clone(&request)));
+        assert_eq!((edit().0, edit().3), (fresh, true));
+        refuse(request);
+        assert!(s.adjustment_end(false));
+        {
+            let st = s.shared.lock();
+            assert!(st.doc.layer(fresh).is_none());
+            assert!(!st.canvas.as_ref().unwrap().can_redo());
+        }
+        // Another session may number its filter exactly the same; an
+        // opaque request never migrates to that session's editable layer.
+        assert!(s.select_layer(b.0));
+        let other = new_canvas(&gpu, 32, 32);
+        other.use_plugins(Arc::clone(&plugins));
+        for _ in 0..b.0 {
+            if other.shared.lock().doc.current().0 >= b.0 {
+                break;
+            }
+            assert_ne!(other.add_filter_layer(invert.clone()), 0);
+        }
+        assert_eq!(other.shared.lock().doc.current(), b);
+        let request = s.capture_filter_layer_settings(Some(b.0), true).unwrap();
+        assert!(!other.filter_layer_settings_request_valid(Arc::clone(&request)));
+        assert!(!other.open_filter_layer_settings(request));
+        assert!(other.adjustment_shown().adjustment.is_none());
+        assert_eq!(gpu.errors(), 0);
+        drop(other);
+        drop(s);
+        drop(plugins);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

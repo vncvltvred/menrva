@@ -1500,10 +1500,11 @@ impl Interface {
                 crate::filter_list::Picked::Cancelled => self.filter_list = None,
                 crate::filter_list::Picked::Filter(id) => {
                     self.filter_list = None;
-                    if session.add_filter_layer(id) == 0 {
+                    let added = session.add_filter_layer(id);
+                    if added == 0 {
                         crate::files::no_room(session);
-                    } else {
-                        self.start_filter_layer_settings(session);
+                    } else if let Some(request) = session.capture_filter_layer_settings(Some(added), false) {
+                        self.start_filter_layer_settings(session, request);
                     }
                 }
             }
@@ -2929,12 +2930,25 @@ impl Interface {
         }
     }
 
-    /// The current filter layer's settings, in its filter's panel, as an adjustment is open.
-    fn start_filter_layer_settings(&mut self, session: &CanvasSession) {
-        self.switch_modes(session, ModeButton::Adjustment);
+    /// A particular admitted filter's settings, in its panel. A delayed
+    /// row action must not switch modes or select another current filter.
+    fn start_filter_layer_settings(
+        &mut self,
+        session: &CanvasSession,
+        request: std::sync::Arc<menrva_core::FilterLayerSettingsRequest>,
+    ) {
+        if !session.filter_layer_settings_request_valid(std::sync::Arc::clone(&request)) {
+            return;
+        }
+        // The actual core request owns committing the prior adjustment
+        // under the same lock as its final identity check.
+        self.switch_modes_with_adjustment(session, ModeButton::Adjustment, false);
+        if !session.open_filter_layer_settings(request) {
+            return;
+        }
+        self.adjustments.menu_at = None;
         self.open = None;
         session.set_pick_next(false);
-        session.filter_layer_settings();
     }
 
     /// Ends the open adjustment: `commit` keeps it (and says so), otherwise the layer goes back.
@@ -3670,6 +3684,15 @@ impl Interface {
     /// the selection its own button lets go of), as the core says; true if it goes on to do what
     /// it does.
     fn switch_modes(&mut self, session: &CanvasSession, button: ModeButton) -> bool {
+        self.switch_modes_with_adjustment(session, button, true)
+    }
+
+    fn switch_modes_with_adjustment(
+        &mut self,
+        session: &CanvasSession,
+        button: ModeButton,
+        end_adjustment: bool,
+    ) -> bool {
         let open = self.open_modes(session);
         let ModeSwitch { end, goes_on } = mode_switch(button, open);
         if mode_switch_deselects(button, open, self.selection.color_fill()) {
@@ -3697,7 +3720,7 @@ impl Interface {
         if end.selection {
             self.selection.close(session);
         }
-        if end.adjustment {
+        if end.adjustment && end_adjustment {
             self.end_adjustment(session, true);
         }
         goes_on
@@ -3906,8 +3929,8 @@ impl Interface {
         if std::mem::take(&mut self.layers.filter_list) {
             self.filter_list = Some(crate::filter_list::FilterList::new(self.layers.layer_filters.clone()));
         }
-        if std::mem::take(&mut self.layers.filter_settings) {
-            self.start_filter_layer_settings(session);
+        if let Some(request) = self.layers.filter_settings.take() {
+            self.start_filter_layer_settings(session, request);
         }
         // its background row tapped: the colour panel in its place (hanging from the Layers
         // button, from a floating one too), on the background's

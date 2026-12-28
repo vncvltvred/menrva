@@ -2051,6 +2051,36 @@ impl CanvasSession {
         self.change_noted_if_state(name, moved, needed.map(|_| &state_needed as &dyn Fn(&crate::State) -> bool), f)
     }
 
+    /// A filter Settings request has already admitted its exact row and
+    /// settled its previous edit under this same State hold. Make the
+    /// explicit chosen row one ordinary selection history step.
+    pub(crate) fn choose_filter_layer_held(&self, st: &mut crate::State, layer: LayerId) -> bool {
+        if st.doc.current() == layer && st.doc.picked().is_empty() {
+            return true;
+        }
+        let before = st.doc.clone();
+        if !st.doc.set_current(layer) {
+            return false;
+        }
+        st.doc.clear_picks();
+        let name = crate::message!("select layer");
+        note_change(name, None, &before, &st.doc);
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(name);
+            if only_chosen(&before, &st.doc) {
+                canvas.record_chosen(before);
+            } else {
+                canvas.record_document_transition(before, &st.doc);
+            }
+            if st.doc.animation.is_some() {
+                canvas.invalidate();
+            }
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+        true
+    }
+
     /// Same admission boundary when the reason belongs to the actual native
     /// owner as well as its document (for example, a retained oil carrier).
     pub(crate) fn change_noted_if_state<T>(
