@@ -160,10 +160,21 @@ impl CanvasSession {
     /// Fills layer `id` with the colour, within the selection if there is one (only where it
     /// already has paint when alpha-locked), as one undo step.
     pub fn fill_layer(&self, id: u64) -> bool {
+        use menrva_engine::document::Document;
+        let id = LayerId(id);
+        // The existing metadata refusals need no GPU read, and a
+        // stale, locked or data-backed target must not finish a pen
+        // merely to discover that it cannot be filled.
+        let admitted = |d: &Document| d.layer(id).is_some_and(|l| !d.is_locked(id) && !l.drawn_from_data());
+        if !admitted(&self.shared.lock().doc) {
+            return false;
+        }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        let id = LayerId(id);
+        if !admitted(&st.doc) {
+            return false;
+        }
         // what is being transformed or adjusted is kept first, a step of its own
         st.finish_stroke();
         st.settle();
