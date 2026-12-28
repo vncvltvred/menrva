@@ -38,6 +38,10 @@ const IMPORT_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 const STACK_FILE: &str = "stack.json";
 /// The folders' order, one name a line, first first.
 const ORDER_FILE: &str = "order.txt";
+/// The same per-file admission bound for the Gallery reader/writer and
+/// detached read-only Finder. An admitted saved order is not a lesser
+/// format merely because it is opened by search.
+const MAX_ORDER_BYTES: usize = 16 * 1024 * 1024;
 /// A file an import keeps in the folder it is making an artwork in until it is done, saying which
 /// run of the app (its process) makes it: the folder isn't an artwork until it goes, and one left by
 /// a run that has ended (the app stopped mid-import) is taken away by the gallery a day on, unless
@@ -1170,7 +1174,7 @@ fn listing_saved_order(at: &Path) -> Option<Vec<String>> {
         false => Some(Vec::new()),
         true => {
             use std::io::Read as _;
-            const LIMIT: u64 = 16 * 1024 * 1024;
+            const LIMIT: u64 = MAX_ORDER_BYTES as u64;
             let file = fs::File::open(at.join(ORDER_FILE)).ok()?;
             let meta = file.metadata().ok()?;
             if !meta.is_file() || meta.len() > LIMIT {
@@ -2422,7 +2426,7 @@ fn captured_order(dir: &OrderDirectory) -> std::io::Result<Option<OrderFile>> {
         Err(e) => return Err(e),
     };
     let stamp = DuplicateStamp::from(file.metadata()?)?;
-    const MAX_ORDER: u64 = 16 * 1024 * 1024;
+    const MAX_ORDER: u64 = MAX_ORDER_BYTES as u64;
     if stamp.directory || stamp.size > MAX_ORDER {
         return Err(duplicate_error("order is not a bounded regular file"));
     }
@@ -3282,7 +3286,7 @@ impl OrderAdmission {
         let _locked = Unlock(lock);
         self.still_matches(names, pending_old)?;
         let text: String = names.iter().map(|n| format!("{n}\n")).collect();
-        if text.len() > 16 * 1024 * 1024 {
+        if text.len() > MAX_ORDER_BYTES {
             return Err(duplicate_error("order exceeds its admission limit"));
         }
         if self.saved.as_ref().is_some_and(|s| s.bytes == text.as_bytes()) {

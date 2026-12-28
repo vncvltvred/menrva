@@ -4,7 +4,7 @@
 //! This component intentionally returns a manifest receipt, NOT an openable path.
 //! Native artwork opening still needs a handle-aware loader for layer/auxiliary data.
 
-use super::{ARTWORK_FILE, GONE, IMPORTING, MAKING, ORDER_FILE, STACK, STACK_FILE, UNTITLED};
+use super::{ARTWORK_FILE, GONE, IMPORTING, MAKING, MAX_ORDER_BYTES, ORDER_FILE, STACK, STACK_FILE, UNTITLED};
 use icu_normalizer::ComposingNormalizer;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
@@ -28,7 +28,6 @@ const MAX_VISITS: usize = 100_000;
 const MAX_RETAINED: usize = 64 * 1024 * 1024;
 const MAX_READ: usize = 512 * 1024 * 1024;
 const MAX_MANIFEST: usize = 16 * 1024 * 1024;
-const MAX_ORDER: usize = 1024 * 1024;
 const MAX_STACK: usize = 64 * 1024;
 const MAX_TITLE: usize = 4096;
 const MAX_QUERY: usize = 1024;
@@ -369,11 +368,14 @@ pub struct FinderCoverage {
     pub omitted: usize,
     pub bytes_read: usize,
     pub budget_limited: bool,
+    /// At least one existing saved order could not be read completely.
+    /// Missing order files are ordinary unplaced entries, not an error.
+    pub order_incomplete: bool,
 }
 
 impl FinderCoverage {
     pub fn incomplete(self) -> bool {
-        self.budget_limited || self.omitted != 0
+        self.budget_limited || self.omitted != 0 || self.order_incomplete
     }
 }
 
@@ -669,22 +671,28 @@ impl<F: Fn() -> bool> Scan<'_, F> {
         // then the first occurrence of each saved name. No on-disk writes.
         let mut saved = HashMap::new();
         if !results.is_empty() {
-            match self.read(parent, ORDER_FILE, MAX_ORDER) {
+            match self.read(parent, ORDER_FILE, MAX_ORDER_BYTES) {
                 Ok((bytes, _)) => match std::str::from_utf8(&bytes) {
                     Ok(order) => {
-                        // Keep only present names; repeated lines cannot
-                        // amplify retained state.
-                        let present: std::collections::HashSet<_> =
+                        // Remove each first matching name from the in-memory set.
+                        // Even a large file repeating one name cannot clone
+                        // that name per occurrence. Once every retained entry
+                        // is placed, later lines cannot change the ordering.
+                        let mut present: std::collections::HashSet<_> =
                             results.iter().map(|e| e.component.as_str()).collect();
                         for (index, line) in order.lines().enumerate() {
-                            if !line.trim().is_empty() && present.contains(line) {
-                                saved.entry(line.to_owned()).or_insert(index);
+                            if !line.trim().is_empty() && present.remove(line) {
+                                saved.insert(line.to_owned(), index);
+                                if present.is_empty() {
+                                    break;
+                                }
                             }
                         }
                     }
-                    Err(_) => self.note(ReadFailure::Refused),
+                    Err(_) => self.coverage.order_incomplete = true,
                 },
-                Err(failure) => self.note(failure),
+                Err(ReadFailure::Missing | ReadFailure::Cancelled) => {}
+                Err(_) => self.coverage.order_incomplete = true,
             }
         }
         results.sort_by_key(|e| match saved.get(&e.component) {
@@ -1677,6 +1685,153 @@ mod tests {
             index.query_filtered_cancellable("", None, Some(p), FinderSort::Title, || true),
             Err(FinderError::Cancelled)
         );
+        assert_eq!(tree(&f.0), before);
+    }
+
+    #[test]
+    fn native_finder_large_saved_root_and_stack_order_matches_gallery_reader_without_writes() {
+        let f = Fixture::new();
+        f.artwork("root-a", "A", 8);
+        f.artwork("root-b", "B", 16);
+        f.artwork("stack/leaf-a", "A", 32);
+        f.artwork("stack/leaf-b", "B", 64);
+        f.artwork("new", "New", 99);
+        f.write("stack/stack.json", br#"{"name":"A stack"}"#);
+
+        // 28,340 distinct UUID-length historical names alone exceed the
+        // former 1 MiB Finder cap, although the ordinary Gallery accepts
+        // this order. Keep the fixture small on disk: only five current
+        // artwork members need manifests, not 28,340 temporary directories.
+        let mut historical = String::new();
+        for i in 0..28_340 {
+            use std::fmt::Write as _;
+            writeln!(historical, "{i:08x}-0000-4000-8000-000000000000").unwrap();
+        }
+        assert_eq!(historical.len(), 1_048_580);
+        let root_order = format!("{historical}root-b\nstack\nroot-a\nroot-b\n");
+        let stack_order = format!("{historical}leaf-b\nleaf-a\nleaf-b\n");
+        f.write(ORDER_FILE, root_order.as_bytes());
+        f.write("stack/order.txt", stack_order.as_bytes());
+
+        // The actual ordinary Gallery parser and stable arrange function,
+        // not a second Finder implementation, decide visible saved order.
+        let saved = super::super::listing_saved_order(&f.0).unwrap();
+        let children = super::super::listing_saved_order(&f.0.join("stack")).unwrap();
+        let present = |names: &[&str]| names.iter().map(|&n| (n.to_owned(), 0)).collect::<Vec<_>>();
+        assert_eq!(
+            super::super::arrange(&present(&["root-a", "root-b", "stack", "new"]), &saved),
+            ["new", "root-b", "stack", "root-a"]
+        );
+        assert_eq!(super::super::arrange(&present(&["leaf-a", "leaf-b"]), &children), ["leaf-b", "leaf-a"]);
+        let before = tree(&f.0);
+        let root_stamp = Stamp::from(&fs::metadata(f.0.join(ORDER_FILE)).unwrap());
+        let child_stamp = Stamp::from(&fs::metadata(f.0.join("stack/order.txt")).unwrap());
+
+        let index = f.capture();
+        assert!(!index.coverage().incomplete());
+        assert!(!index.coverage().order_incomplete);
+        assert_eq!(index.coverage().omitted, 0);
+        assert_eq!(index.rows().iter().map(|r| r.width).collect::<Vec<_>>(), [99, 16, 64, 32, 8]);
+        assert_eq!(index.query("", None, FinderSort::GalleryOrder).unwrap(), [0, 1, 2, 3, 4]);
+        assert_eq!(tree(&f.0), before);
+        assert_eq!(Stamp::from(&fs::metadata(f.0.join(ORDER_FILE)).unwrap()), root_stamp);
+        assert_eq!(Stamp::from(&fs::metadata(f.0.join("stack/order.txt")).unwrap()), child_stamp);
+    }
+
+    #[test]
+    fn native_finder_order_shared_file_cap_and_total_budget_refusal_keep_all_rows() {
+        let f = Fixture::new();
+        f.artwork("a", "A", 8);
+        f.artwork("b", "B", 16);
+        // An unavailable saved order has an observable different fallback.
+        for (name, secs) in [("a", 1_700_000_200), ("b", 1_700_000_100)] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(f.0.join(name).join(ARTWORK_FILE))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)))
+                .unwrap();
+        }
+        assert_eq!(MAX_ORDER_BYTES, 16 * 1024 * 1024);
+        let tail = b"b\r\na\nb\n";
+        let line = b"00000000-0000-4000-8000-000000000000\n";
+        let mut order = Vec::with_capacity(MAX_ORDER_BYTES + 1);
+        while order.len() + line.len() <= MAX_ORDER_BYTES - tail.len() {
+            order.extend_from_slice(line);
+        }
+        order.resize(MAX_ORDER_BYTES - tail.len(), b'\n');
+        order.extend_from_slice(tail);
+        assert_eq!(order.len(), MAX_ORDER_BYTES);
+        f.write(ORDER_FILE, &order);
+        assert!(super::super::listing_saved_order(&f.0).is_some());
+        let bytes_of_manifest = ["a", "b"]
+            .into_iter()
+            .map(|n| fs::metadata(f.0.join(n).join(ARTWORK_FILE)).unwrap().len() as usize)
+            .sum::<usize>();
+        let widths = |index: &FinderIndex| index.rows().iter().map(|r| r.width).collect::<Vec<_>>();
+        let before = tree(&f.0);
+        let order_stamp = Stamp::from(&fs::metadata(f.0.join(ORDER_FILE)).unwrap());
+
+        let exact = f.capture();
+        assert_eq!(widths(&exact), [16, 8]);
+        assert_eq!(exact.coverage().bytes_read, bytes_of_manifest + MAX_ORDER_BYTES);
+        assert!(!exact.coverage().incomplete());
+        assert_eq!(tree(&f.0), before);
+        assert_eq!(Stamp::from(&fs::metadata(f.0.join(ORDER_FILE)).unwrap()), order_stamp);
+
+        // Exercise the actual scan's aggregate budget, not a made-up
+        // larger per-file read budget. A one-byte-short remaining receipt
+        // refuses the entire order before reading it, retaining both rows.
+        let live = || false;
+        let available = bytes_of_manifest + MAX_ORDER_BYTES - 1;
+        let mut scan = Scan {
+            cancelled: &live,
+            untitled: "Untitled",
+            coverage: FinderCoverage::default(),
+            remaining: available,
+            used: 0,
+            count: 0,
+        };
+        let dir = open_root(&f.0).unwrap();
+        let entries = scan.enumerate(&dir, None);
+        assert_eq!(entries.iter().map(|e| e.component.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(scan.remaining, MAX_ORDER_BYTES - 1);
+        assert!(scan.coverage.budget_limited && scan.coverage.order_incomplete);
+        assert_eq!(scan.coverage.omitted, 0);
+        assert_eq!(tree(&f.0), before);
+        drop(before);
+
+        order.push(b'\n');
+        f.write(ORDER_FILE, &order);
+        assert!(super::super::listing_saved_order(&f.0).is_none());
+        let before = tree(&f.0);
+        let order_stamp = Stamp::from(&fs::metadata(f.0.join(ORDER_FILE)).unwrap());
+        let over = f.capture();
+        assert_eq!(widths(&over), [8, 16]);
+        assert_eq!(over.coverage().bytes_read, bytes_of_manifest);
+        assert!(over.coverage().budget_limited && over.coverage().order_incomplete);
+        assert!(over.coverage().incomplete());
+        assert_eq!(over.coverage().omitted, 0);
+        assert_eq!(tree(&f.0), before);
+        assert_eq!(Stamp::from(&fs::metadata(f.0.join(ORDER_FILE)).unwrap()), order_stamp);
+
+        // Malformed existing metadata is not a missing order. It must not
+        // report missing artwork rows or the resource-limit reason.
+        f.write(ORDER_FILE, b"b\n\xffa\n");
+        let before = tree(&f.0);
+        let malformed = f.capture();
+        assert_eq!(widths(&malformed), [8, 16]);
+        assert!(malformed.coverage().incomplete());
+        assert!(malformed.coverage().order_incomplete);
+        assert!(!malformed.coverage().budget_limited);
+        assert_eq!(malformed.coverage().omitted, 0);
+        assert_eq!(tree(&f.0), before);
+
+        fs::remove_file(f.0.join(ORDER_FILE)).unwrap();
+        let before = tree(&f.0);
+        let absent = f.capture();
+        assert_eq!(widths(&absent), [8, 16]);
+        assert!(!absent.coverage().incomplete());
         assert_eq!(tree(&f.0), before);
     }
 

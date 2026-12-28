@@ -1403,7 +1403,12 @@ impl FinderSearch {
                         if let Some(index) = &self.index {
                             let coverage = index.coverage();
                             if coverage.incomplete() {
-                                ui.label(trf("Incomplete index: {count} entries omitted.", &[("count", &coverage.omitted)]));
+                                if coverage.omitted != 0 || !coverage.order_incomplete {
+                                    ui.label(trf("Incomplete index: {count} entries omitted.", &[("count", &coverage.omitted)]));
+                                }
+                                if coverage.order_incomplete {
+                                    ui.label(tr("Some saved Gallery order is unavailable. Gallery order falls back to most recent first for affected entries."));
+                                }
                                 if coverage.budget_limited {
                                     ui.label(tr("The search reached its resource limit."));
                                 }
@@ -2539,6 +2544,69 @@ mod tests {
         assert_eq!(ctx.memory(|m| m.focused()), Some(query_id()));
         frame(&mut search, key(Key::Escape));
         assert!(!search.is_open());
+    }
+
+    #[test]
+    fn native_finder_discloses_partial_saved_order_without_claiming_missing_rows() {
+        let root = Scratch::new("order-coverage");
+        root.artwork("a", "A", 8);
+        root.artwork("b", "B", 16);
+        let order_path = root.0.join("order.txt");
+        fs::write(&order_path, b"b\n\xffa\n").unwrap();
+        let before = contents(&root.0);
+        let mut search = FinderSearch::default();
+        search.open(root.root(), 0);
+        wait(&mut search, |s| s.status == Status::Ready);
+        let coverage = search.index.as_ref().unwrap().coverage();
+        assert!(coverage.order_incomplete);
+        assert!(!coverage.budget_limited);
+        assert_eq!(coverage.omitted, 0);
+        assert_eq!(search.rows.len(), 2);
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut tick = 0.;
+        let mut frame = |search: &mut FinderSearch, serial| {
+            tick += 1. / 60.;
+            ctx.clone().run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 800.))),
+                    time: Some(tick),
+                    ..Default::default()
+                },
+                |ui| search.show(ui.ctx(), root.root(), serial),
+            )
+        };
+        fn contains(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == expected,
+                egui::Shape::Vec(all) => all.iter().any(|s| contains(s, expected)),
+                _ => false,
+            }
+        }
+        let note = tr(
+            "Some saved Gallery order is unavailable. Gallery order falls back to most recent first for affected entries.",
+        );
+        let omitted = trf("Incomplete index: {count} entries omitted.", &[("count", &0)]);
+        frame(&mut search, 0).textures_delta.clear();
+        let shown = frame(&mut search, 0);
+        assert!(shown.shapes.iter().any(|s| contains(&s.shape, note)));
+        assert!(!shown.shapes.iter().any(|s| contains(&s.shape, &omitted)));
+        assert_eq!(contents(&root.0), before);
+
+        // Refresh is still the existing capture owner. A later valid
+        // complete order retires only this warning and keeps both rows.
+        fs::write(&order_path, b"b\na\n").unwrap();
+        let before = contents(&root.0);
+        search.reindex(root.0.clone(), 1);
+        wait(&mut search, |s| s.status == Status::Ready);
+        assert!(!search.index.as_ref().unwrap().coverage().incomplete());
+        let index = search.index.as_ref().unwrap().clone();
+        assert_eq!(search.rows.iter().map(|&i| index.rows()[i].width).collect::<Vec<_>>(), [16, 8]);
+        frame(&mut search, 1).textures_delta.clear();
+        let shown = frame(&mut search, 1);
+        assert!(!shown.shapes.iter().any(|s| contains(&s.shape, note)));
+        search.close();
+        assert_eq!(contents(&root.0), before);
     }
 
     #[test]
