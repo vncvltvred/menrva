@@ -647,6 +647,10 @@ pub struct MeshView {
     carried: Option<(Landing, Vec<u32>)>,
     #[cfg(test)]
     former_tile_rects: bool,
+    #[cfg(test)]
+    former_corner_clip: bool,
+    #[cfg(test)]
+    corner_clip_work: CornerClipWork,
     /// Strokes are carried on whole each time, and an albedo's levels all made again: for tests
     /// comparing the two.
     carries_whole: bool,
@@ -1213,6 +1217,10 @@ impl MeshView {
             carried: None,
             #[cfg(test)]
             former_tile_rects: false,
+            #[cfg(test)]
+            former_corner_clip: false,
+            #[cfg(test)]
+            corner_clip_work: CornerClipWork::default(),
             carries_whole: false,
             texels_drawn: 0,
             mipper: None,
@@ -2668,6 +2676,9 @@ impl MeshView {
             [x - left * w, right * w - x, y - low * w, high * w - y, w - 1e-6]
         };
         let corner = |i: u32| Some(Corner { inside: inside(clip.get(i as usize)?), uv: *self.uvs.get(i as usize)? });
+        let mut scratch = CornerClip::default();
+        #[cfg(test)]
+        let mut work = CornerClipWork::default();
         for range in &landing.painted {
             let run = (range.start / 3) as usize..(range.end / 3) as usize;
             for t in self.triangles.get(run).unwrap_or(&[]) {
@@ -2677,11 +2688,23 @@ impl MeshView {
                     continue;
                 }
                 let whole = edges().all(|((a, b), c)| *a >= 0.0 && *b >= 0.0 && *c >= 0.0);
-                let cut = if whole { vec![a, b, c] } else { cut_to(vec![a, b, c]) };
-                let reached = cut.iter().fold(IRect::EMPTY, |all, k| {
-                    let [u, v] = k.uv;
-                    all.union(pixels_round(u * side, (1.0 - v) * side))
-                });
+                let triangle = [a, b, c];
+                #[cfg(test)]
+                {
+                    work.whole += usize::from(whole);
+                    work.partial += usize::from(!whole);
+                }
+                #[cfg(not(test))]
+                let reached = scratch.reached(triangle, whole, side);
+                #[cfg(test)]
+                let reached = if self.former_corner_clip {
+                    // The actual former allocation and clipping route.
+                    let cut = if whole { triangle.to_vec() } else { cut_to(triangle.to_vec()) };
+                    work.former_fresh_vecs += if whole { 1 } else { 6 };
+                    corner_bounds(&cut, side)
+                } else {
+                    scratch.reached(triangle, whole, side)
+                };
                 if !reached.is_empty() {
                     let grown = |v: i32, by: i32| v.saturating_add(by);
                     let area = IRect::new(
@@ -2693,6 +2716,13 @@ impl MeshView {
                     self.mark_squares(&mut squares, area);
                 }
             }
+        }
+        #[cfg(test)]
+        {
+            self.corner_clip_work.whole += work.whole;
+            self.corner_clip_work.partial += work.partial;
+            self.corner_clip_work.former_fresh_vecs += work.former_fresh_vecs;
+            self.corner_clip_work.scratch_growth += scratch.growth;
         }
         squares
     }
@@ -4338,7 +4368,83 @@ struct Corner {
     uv: [f32; 2],
 }
 
-/// What is left of the polygon `corners` inside all five edges.
+fn corner_bounds(corners: &[Corner], side: f32) -> IRect {
+    corners.iter().fold(IRect::EMPTY, |all, k| {
+        let [u, v] = k.uv;
+        all.union(pixels_round(u * side, (1.0 - v) * side))
+    })
+}
+
+/// Two local scratch vectors for one footprint calculation. A whole
+/// triangle uses its original three stack corners; crossing triangles
+/// ping-pong the same vectors for the five ordered clipping edges.
+/// Lengths are reset on every triangle/edge, without ever truncating an
+/// unusual polygon to a guessed geometric bound.
+#[derive(Default)]
+struct CornerClip {
+    corners: Vec<Corner>,
+    left: Vec<Corner>,
+    #[cfg(test)]
+    growth: usize,
+}
+
+impl CornerClip {
+    fn reached(&mut self, triangle: [Corner; 3], whole: bool, side: f32) -> IRect {
+        if whole { corner_bounds(&triangle, side) } else { corner_bounds(self.cut(triangle), side) }
+    }
+
+    fn cut(&mut self, triangle: [Corner; 3]) -> &[Corner] {
+        #[cfg(test)]
+        let before = self.corners.capacity();
+        self.corners.clear();
+        self.corners.extend_from_slice(&triangle);
+        #[cfg(test)]
+        {
+            self.growth += usize::from(self.corners.capacity() > before);
+        }
+        for edge in 0..5 {
+            let from = |k: &Corner| k.inside.get(edge).copied().unwrap_or(0.0);
+            #[cfg(test)]
+            let before = self.left.capacity();
+            self.left.clear();
+            self.left.reserve(self.corners.len() + 1);
+            for (a, b) in self.corners.iter().zip(self.corners.iter().cycle().skip(1)) {
+                let (da, db) = (from(a), from(b));
+                if da >= 0.0 {
+                    self.left.push(*a);
+                }
+                if (da >= 0.0) != (db >= 0.0) {
+                    let t = da / (da - db);
+                    let between = |a: f32, b: f32| a + (b - a) * t;
+                    let mut met = *a;
+                    met.inside.iter_mut().zip(&b.inside).for_each(|(a, b)| *a = between(*a, *b));
+                    met.uv.iter_mut().zip(&b.uv).for_each(|(a, b)| *a = between(*a, *b));
+                    self.left.push(met);
+                }
+            }
+            #[cfg(test)]
+            {
+                self.growth += usize::from(self.left.capacity() > before);
+            }
+            std::mem::swap(&mut self.corners, &mut self.left);
+        }
+        &self.corners
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct CornerClipWork {
+    whole: usize,
+    partial: usize,
+    /// The former route made these many fresh, nonempty-capacity vectors.
+    former_fresh_vecs: usize,
+    /// Scratch capacity increases observed after each fill (not allocator telemetry).
+    scratch_growth: usize,
+}
+
+/// Former exact clipping traversal, for comparison with the scratch route.
+#[cfg(test)]
 fn cut_to(mut corners: Vec<Corner>) -> Vec<Corner> {
     for edge in 0..5 {
         let from = |k: &Corner| k.inside.get(edge).copied().unwrap_or(0.0);
@@ -6542,6 +6648,209 @@ mod tests {
         }
         check(&words, across, tile, 575);
         assert_eq!(tile_rects(&words, across, tile, 575).len(), 36);
+    }
+
+    #[test]
+    fn projected_corner_scratch_matches_former_order_bits_bounds_and_empty_reuse() {
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+        let check = |scratch: &mut CornerClip, triangle: [Corner; 3], side: f32| {
+            let former = cut_to(triangle.to_vec());
+            let current = scratch.cut(triangle);
+            assert_eq!(former.len(), current.len(), "no clipped vertices may be truncated");
+            for (a, b) in former.iter().zip(current) {
+                // Finite results (and signed zeros) require equal bits.
+                // Rust does not specify which NaN payload arithmetic keeps.
+                assert!(a.inside.iter().zip(b.inside).all(|(&x, y)| same(x, y)));
+                assert!(a.uv.iter().zip(b.uv).all(|(&x, y)| same(x, y)));
+            }
+            assert_eq!(corner_bounds(current, side), corner_bounds(&former, side));
+        };
+        let mut scratch = CornerClip::default();
+        let at = |inside, uv| Corner { inside, uv };
+        let whole = [at([1.0; 5], [0.05, 0.4]), at([0.0; 5], [1.05, 0.7]), at([-0.0; 5], [0.5, -0.2])];
+        for _ in 0..128 {
+            let former = whole.to_vec();
+            assert_eq!(scratch.reached(whole, true, 137.0), corner_bounds(&former, 137.0));
+        }
+        assert_eq!(scratch.growth, 0, "whole triangles never touch either heap vector");
+        let crossing = [
+            at([-1.0, 2.0, 0.0, 3.0, 1.0], [0.0, 0.0]),
+            at([2.0, -1.0, 2.0, 0.0, 1.0], [1.0, 0.0]),
+            at([2.0, 2.0, -1.0, 2.0, -1.0], [0.5, 1.0]),
+        ];
+        let empty = [at([-1.0; 5], [0.0; 2]); 3];
+        for triangle in [crossing, empty, crossing, whole, empty, crossing] {
+            check(&mut scratch, triangle, 137.0);
+        }
+        assert!(scratch.cut(empty).is_empty());
+        check(&mut scratch, crossing, 137.0);
+        let mut state = 0x91ac_8035u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / 16777216.0
+        };
+        for i in 0..8192 {
+            let triangle = std::array::from_fn(|_| Corner {
+                inside: std::array::from_fn(|_| next() * 8.0 - 4.0),
+                uv: std::array::from_fn(|_| next() * 3.0 - 1.0),
+            });
+            check(&mut scratch, triangle, [1.0, 137.0, 4096.0][i % 3]);
+        }
+        let exceptional = [
+            at([f32::NAN, -0.0, f32::INFINITY, 1.0, 0.0], [f32::NAN, -0.0]),
+            at([1.0, -1.0, f32::NEG_INFINITY, -0.0, 0.0], [1.0e30, -1.0e30]),
+            at([f32::MIN, 1.0, 1.0, 0.0, 0.0], [f32::INFINITY, f32::NEG_INFINITY]),
+        ];
+        check(&mut scratch, exceptional, 137.0);
+        check(&mut scratch, crossing, 137.0);
+        let grown = scratch.growth;
+        for _ in 0..1024 {
+            check(&mut scratch, empty, 137.0);
+            check(&mut scratch, crossing, 137.0);
+        }
+        assert_eq!(scratch.growth, grown, "warm scratch handles repeated different polygon lengths");
+    }
+
+    #[test]
+    fn native_projected_corner_scratch_keeps_dense_mesh_paint_and_history_exact() {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        use menrva_engine::stroke::Stamp;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROJECTED CORNER SCRATCH");
+        };
+        const SIDE: u32 = 137;
+        const SCREEN: u32 = 96;
+        const TILES: usize = 8;
+        let mut mesh = Mesh::default();
+        // Dense, disjoint left/right UV islands in one material. Real
+        // screen rectangles cross some triangles and wholly contain
+        // others; a change of landing later locks the right island.
+        for island in 0..2 {
+            let first = mesh.triangles.len();
+            for y in 0..TILES {
+                for x in 0..TILES {
+                    let base = mesh.vertices.len() as u32;
+                    for (dx, dy) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+                        let (u, v) = ((x + dx) as f32 / TILES as f32, (y + dy) as f32 / TILES as f32);
+                        let start_x = if island == 0 { -2.0 } else { 0.1 };
+                        let start_u = if island == 0 { 0.05 } else { 0.60 };
+                        mesh.vertices.push(Vertex {
+                            position: [start_x + u * 1.9, -1.0 + v * 2.0, 0.0],
+                            normal: [0.0, 0.0, 1.0],
+                            uv: [start_u + u * 0.35, 0.05 + v * 0.90],
+                        });
+                    }
+                    mesh.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+                }
+            }
+            mesh.submeshes.push(Submesh {
+                name: format!("dense island {island}"),
+                part: 0,
+                first,
+                count: mesh.triangles.len() - first,
+            });
+        }
+        mesh.parts.push(Part { material: "dense paint".into(), first: 0, count: mesh.triangles.len() });
+        let run = |former: bool| {
+            let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, wgpu::TextureFormat::Rgba8Unorm, 1);
+            view.former_corner_clip = former;
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            let mut screen_doc = Document::new(SCREEN, SCREEN);
+            let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
+            let style = StrokeStyle { hardness: 0.2, ..StrokeStyle::new(StrokeTool::Paint, [0.8, 0.2, 0.1], 0.9) };
+            screen.begin_stroke(screen_doc.current(), style);
+            let mut doc = Document::new(SIDE, SIDE);
+            doc.background_visible = false;
+            let mut paint = Canvas::new(&gpu, &doc).unwrap();
+            let id = doc.current();
+            paint.begin_drawn_stroke(id, style);
+            let mut bounds = IRect::EMPTY;
+            let mut phases = Vec::new();
+            for (phase, points) in [
+                vec![Vec2::new(32.0, 45.0), Vec2::new(64.0, 51.0)],
+                vec![Vec2::new(38.0, 51.0)],
+                vec![Vec2::new(28.0, 56.0)],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let stamps: Vec<_> = points.iter().map(|&p| Stamp::round(p, 6.0, 0.8)).collect();
+                screen.add_stamps(&stamps);
+                screen.render(&gpu, &mut screen_doc, None);
+                let fresh = points.iter().fold(IRect::EMPTY, |a, &p| a.union(IRect::around(p, 8.0)));
+                bounds = bounds.union(fresh);
+                if phase == 2 {
+                    view.orbit.rotation = Orbit::rotation_of(0.12, 0.06);
+                    view.set_painted(1, false);
+                }
+                let carry = StrokeCarry {
+                    part: 0,
+                    stroke: screen.stroke_view(),
+                    was: None,
+                    size: (SCREEN, SCREEN),
+                    bounds,
+                    fresh: (phase != 0).then_some(fresh),
+                };
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("dense projected corner scratch"),
+                });
+                let parts = view.carry_stroke(&gpu, &mut encoder, &carry, paint.stroke_target());
+                gpu.queue.submit([encoder.finish()]);
+                assert!(!parts.is_empty());
+                paint.stroke_drawn_in(&parts);
+                paint.render(&gpu, &mut doc, None);
+                let all = view.carried_parts();
+                let reach = all.iter().copied().fold(IRect::EMPTY, IRect::union);
+                let footprint = view.footprint(&gpu, paint.stroke_view(), reach).unwrap();
+                if phase == 0 {
+                    assert!(
+                        footprint.iter().any(|r| r.x0 > SIDE as i32 / 2),
+                        "initial separate right island received paint"
+                    );
+                }
+                phases.push((parts, all, footprint, view.texels_drawn()));
+            }
+            let footprint = &phases.last().unwrap().2;
+            assert!(!footprint.is_empty());
+            paint.end_stroke_within(footprint.to_vec());
+            paint.render(&gpu, &mut doc, None);
+            let laid = paint.read_layer(&gpu, id).unwrap();
+            assert!(laid.chunks_exact(4).any(|p| p[3] > 0));
+            assert!(laid.chunks_exact(4).any(|p| p[3] == 0));
+            for (k, p) in laid.chunks_exact(4).enumerate() {
+                if p[3] != 0 {
+                    let (x, y) = ((k as u32 % SIDE) as i32, (k as u32 / SIDE) as i32);
+                    assert!(x < SIDE as i32 * 3 / 5, "right locked island must no longer receive this stroke");
+                    assert!(footprint.iter().any(|r| r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1));
+                }
+            }
+            assert!(paint.undo_step().is_some());
+            paint.undo();
+            paint.render(&gpu, &mut doc, None);
+            assert!(paint.read_layer(&gpu, id).unwrap().iter().all(|&v| v == 0));
+            assert!(paint.redo_step().is_some());
+            paint.redo();
+            paint.render(&gpu, &mut doc, None);
+            assert_eq!(paint.read_layer(&gpu, id).unwrap(), laid);
+            view.set_albedo_view(&gpu, 0, paint.composite_view());
+            view.show_environment(&gpu, false);
+            let picture = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
+            assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
+            ((phases, laid, picture), view.corner_clip_work)
+        };
+        let (former, a) = run(true);
+        let (current, b) = run(false);
+        assert_eq!(former, current, "actual projected regions, footprints, committed bytes and viewport");
+        assert_eq!((a.whole, a.partial), (b.whole, b.partial));
+        assert!(a.whole > 0 && a.partial > 0, "actual dense screen geometry exercises both clipping branches");
+        assert_eq!(a.former_fresh_vecs, a.whole + 6 * a.partial);
+        assert_eq!(a.scratch_growth, 0);
+        assert_eq!(b.former_fresh_vecs, 0);
+        assert!(b.scratch_growth > 0 && b.scratch_growth < a.former_fresh_vecs);
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
