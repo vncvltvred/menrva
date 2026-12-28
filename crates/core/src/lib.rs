@@ -3532,7 +3532,7 @@ impl Shared {
     /// [`Shared::make_canvas_untold`], on `gpu` if the session has no device yet (given it in the
     /// same hold, so that nothing makes the canvas under the hold meanwhile).
     pub(crate) fn make_canvas_untold_on(&self, gpu: Option<Gpu>) -> Result<(), menrva_gpu::GpuError> {
-        let (gpu, doc, ids) = {
+        let (gpu, doc, ids, model_rasters) = {
             let mut st = self.lock();
             if let Some(gpu) = gpu.filter(|_| st.canvas.is_none() && !st.closed && !st.pixels_lost) {
                 st.gpu.get_or_insert(gpu);
@@ -3542,7 +3542,20 @@ impl Shared {
             else {
                 return Ok(());
             };
-            let made = (gpu.clone(), st.doc.clone(), st.pending_pixels.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+            let made = (
+                gpu.clone(),
+                st.doc.clone(),
+                st.pending_pixels.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                st.scene.as_ref().map(|_| {
+                    st.pending_pixels
+                        .iter()
+                        .map(|(_, opened)| match opened {
+                            project::Opened::ModelPixels(rgba) => Some(Arc::clone(rgba)),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            );
             st.canvas_making = true;
             #[cfg(test)]
             canvas_ahead::begun(&mut st);
@@ -3562,7 +3575,7 @@ impl Shared {
             }
         }
         let made = Made(self);
-        let outcome = self.make_canvas_from(&gpu, &doc, &ids);
+        let outcome = self.make_canvas_from(&gpu, &doc, &ids, model_rasters.as_deref());
         drop(made);
         {
             let mut st = self.lock();
@@ -3580,14 +3593,33 @@ impl Shared {
         gpu: &Gpu,
         doc: &Document,
         ids: &[menrva_engine::document::LayerId],
+        model_rasters: Option<&[Option<Arc<Vec<u8>>>]>,
     ) -> Result<(), menrva_gpu::GpuError> {
-        // none if the artwork changed meanwhile: what is made is let go
+        // A model's explicit raw source can be replaced under identical document/LayerIds.
+        // Only its original immutable owner may feed this constructor. A raw owner that
+        // temporarily appears at a formerly non-raw position also invalidates the attempt.
+        let other_raster_seen = std::sync::atomic::AtomicBool::new(false);
         let opened = |i: usize| {
             let id = ids.get(i)?;
-            self.lock().pending_pixels.get(i).filter(|(at, _)| at == id).map(|(_, p)| p.clone())
+            if let Some(Some(rgba)) = model_rasters.and_then(|r| r.get(i)) {
+                return Some(project::Opened::ModelPixels(Arc::clone(rgba)));
+            }
+            let st = self.lock();
+            let (_, layer) = st.pending_pixels.get(i).filter(|(at, _)| at == id)?;
+            if model_rasters.is_some() && matches!(layer, project::Opened::ModelPixels(_)) {
+                other_raster_seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
+            Some(layer.clone())
         };
+        // A discarded model constructor must not publish file hashes belonging to its
+        // former owner, especially if a save replaced those files during the opening.
+        // Keep ordinary incremental 2D file-read receipts unchanged.
+        let mut model_reads = Vec::new();
         let read = |id, hash| {
-            if let Ok(mut saved) = self.saving.lock() {
+            if model_rasters.is_some() {
+                model_reads.push((id, hash));
+            } else if let Ok(mut saved) = self.saving.lock() {
                 saved.read(id, hash);
             }
         };
@@ -3605,13 +3637,34 @@ impl Shared {
         if let Some(reading) = reading {
             reading.steps();
         }
+        // Same lock order as save: publication receipt first, then the artwork.
+        let mut saved = model_rasters.and_then(|_| self.saving.lock().ok());
         let mut st = self.lock();
         // (made: one may be made here again below, if this one is stale)
         st.canvas_making = false;
         if st.canvas.is_some() {
             return Ok(());
         }
-        let same = st.doc == *doc && st.pending_pixels.iter().map(|(id, _)| *id).eq(ids.iter().copied());
+        let same_rasters = model_rasters.is_none_or(|receipts| {
+            !other_raster_seen.load(std::sync::atomic::Ordering::Relaxed)
+                && receipts.len() == st.pending_pixels.len()
+                && receipts.iter().zip(&st.pending_pixels).all(|(receipt, (_, layer))| match (receipt, layer) {
+                    (Some(old), project::Opened::ModelPixels(now)) => Arc::ptr_eq(old, now),
+                    (None, project::Opened::ModelPixels(_)) | (Some(_), _) => false,
+                    (None, _) => true,
+                })
+        });
+        let same =
+            same_rasters && st.doc == *doc && st.pending_pixels.iter().map(|(id, _)| *id).eq(ids.iter().copied());
+        if same
+            && made.is_ok()
+            && let Some(saved) = saved.as_mut()
+        {
+            for (id, hash) in model_reads {
+                saved.read(id, hash);
+            }
+        }
+        drop(saved);
         match made {
             Ok((c, hashes, unread)) if same => {
                 st.pending_pixels.clear();
@@ -3624,7 +3677,11 @@ impl Shared {
                 if !st.closed {
                     log::warn!("the canvas is made again: the artwork changed as it was made");
                 }
-                st.layers_unread(unread);
+                // The superseded explicit source does not diagnose the replacement.
+                // The retry will report the current owner's actual unread files.
+                if same_rasters {
+                    st.layers_unread(unread);
+                }
                 st.ensure_canvas();
             }
             Err(_) if stop() => log::info!("an artwork left as it opened: its canvas made no further"),
@@ -3745,6 +3802,7 @@ fn canvas_of_opened(
                 reading.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
             opened(i).map(|layer| {
+                let model_pixels = matches!(&layer, project::Opened::ModelPixels(_));
                 layer.pixels(w, h).map(|px| {
                     let hash = project::pixels_hash(&px);
                     if i >= first_resident {
@@ -3761,9 +3819,9 @@ fn canvas_of_opened(
                         };
                         // (kept only if it packs to a quarter or less: let go of here if not)
                         let copy = copy.filter(|copy| copy.bytes() * 4 <= px.len());
-                        (Read::Upload(px, painted, copy), hash)
+                        (Read::Upload(px, painted, copy), hash, model_pixels)
                     } else {
-                        (Read::Park(menrva_gpu::ReadyToPark::of(&px, w, h)), hash)
+                        (Read::Park(menrva_gpu::ReadyToPark::of(&px, w, h)), hash, model_pixels)
                     }
                 })
             })
@@ -3784,6 +3842,7 @@ fn canvas_of_opened(
         let mut failed = None;
         let mut hashes = HashMap::new();
         let mut unread = Vec::new();
+        let mut installed = Vec::new();
         project::read_in_order(ids.len(), layers_at_once(budget, w, h), decode, |i, layer| {
             let Some(id) = ids.get(i) else { return true };
             if (how.stop)() {
@@ -3802,8 +3861,12 @@ fn canvas_of_opened(
             let Some(c) = canvas.as_mut() else { return false };
             let put = match layer {
                 None => Ok(()),
-                Some(Ok((layer, hash))) => {
-                    read(*id, hash);
+                Some(Ok((layer, hash, model_pixels))) => {
+                    if model_pixels {
+                        installed.push(*id);
+                    } else {
+                        read(*id, hash);
+                    }
                     hashes.insert(*id, hash);
                     match layer {
                         Read::Upload(px, painted, Some(copy)) if copies + copy.bytes() as u64 <= copy_room => {
@@ -3849,8 +3912,10 @@ fn canvas_of_opened(
             None => unfilled()?,
         };
         c.fill_rest(gpu, doc);
-        // as read: not changed
+        // Files read as saved are unchanged. Explicitly installed model pixels
+        // still have to reach their saved files after promotion to this canvas.
         c.take_changed();
+        c.mark_changed(installed);
         // the buffers the layers went up through let go (two layers' worth, kept to be quicker)
         if budget > 0 {
             c.let_go_of_spares();

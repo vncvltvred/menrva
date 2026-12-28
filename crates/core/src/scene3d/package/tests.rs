@@ -400,7 +400,9 @@ fn saving_a_model_reads_back_only_the_layers_painted_on_since_it_was_opened() {
         let colour = snapshot.layers.into_iter().map(|(part, px)| (part, 0, px));
         let channels = snapshot.channel_layers.into_iter();
         let all = colour.chain(channels).flat_map(|(part, channel, px)| {
-            px.into_iter().filter(|(_, l)| matches!(l, Opened::Pixels(_))).map(move |(id, _)| (part, channel, id))
+            px.into_iter()
+                .filter(|(_, l)| matches!(l, Opened::Pixels(_) | Opened::ModelPixels(_)))
+                .map(move |(id, _)| (part, channel, id))
         });
         all.collect()
     };

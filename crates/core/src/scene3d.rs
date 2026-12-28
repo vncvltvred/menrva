@@ -2524,7 +2524,7 @@ impl CanvasSession {
                 Some(canvas) => canvas.put_layer(base, rgba),
                 None => {
                     st.pending_pixels.retain(|(id, _)| *id != base);
-                    st.pending_pixels.push((base, crate::project::Opened::Pixels(rgba)));
+                    st.pending_pixels.push((base, Opened::ModelPixels(Arc::new(rgba))));
                 }
             }
         } else {
@@ -2539,7 +2539,7 @@ impl CanvasSession {
                 None => {
                     target.files.remove(&base);
                     target.pending.retain(|(id, _)| *id != base);
-                    target.pending.push((base, Opened::Pixels(rgba)));
+                    target.pending.push((base, Opened::ModelPixels(Arc::new(rgba))));
                 }
             }
         }
@@ -3624,18 +3624,23 @@ fn set_canvas(gpu: &Gpu, set: &mut TextureSet, stroke: &SharedStroke) -> Result<
         let mut c = Box::new(Canvas::for_drawn_strokes(gpu, &set.doc, stroke).map_err(|e| e.to_string())?);
         let (w, h) = (set.doc.width(), set.doc.height());
         // unpacked one at a time
+        let mut installed = Vec::new();
         for (id, layer) in set.take_pending() {
+            let model_pixels = matches!(&layer, Opened::ModelPixels(_));
             let sent = layer
                 .pixels(w, h)
                 .map_err(|e| e.to_string())
                 .and_then(|pixels| c.upload_layer(gpu, id, &pixels).map_err(|e| e.to_string()));
             if let Err(e) = sent {
                 log::error!("opening a texture set's layer: {e}");
+            } else if model_pixels {
+                installed.push(id);
             }
         }
         // what changes from here on isn't as the files have it (one that couldn't be read is left as
         // its file is until it is painted on)
         c.take_changed();
+        c.mark_changed(installed);
         set.canvas = Some(c);
     }
     Ok(())
@@ -3934,8 +3939,9 @@ pub(crate) fn write_model(
         fs::create_dir_all(&folder).map_err(|e| file_error(crate::message!("making the folder"), e))?;
         for (id, layer) in pixels {
             let path = folder.join(format!("{}.png", id.0));
-            let rgba = match layer {
+            let rgba: &[u8] = match layer {
                 Opened::Pixels(rgba) => rgba,
+                Opened::ModelPixels(rgba) => rgba,
                 // not drawn since it was opened: its file as it is, written if it isn't there
                 packed => {
                     write_packed(packed, &path, side)?;
@@ -3980,6 +3986,7 @@ fn write_packed(layer: &Opened, to: &Path, side: u32) -> Result<(), MobileError>
         Opened::File(from) => fs::read(from).map_err(|e| file_error(crate::message!("reading a layer"), e))?,
         Opened::Png(bytes) => bytes.clone(),
         Opened::Pixels(rgba) => return write_atomically(to, |p| write_png(p, side, side, rgba, &[])),
+        Opened::ModelPixels(rgba) => return write_atomically(to, |p| write_png(p, side, side, rgba, &[])),
     };
     if crate::project::png_size(&bytes) == Some((side, side)) {
         if fs::read(to).ok().as_ref() == Some(&bytes) {
@@ -9709,7 +9716,7 @@ mod tests {
             let base = super::base_layer();
             let pending = |list: &super::Pixels, expected: &[u8]| {
                 let (_, pixels) = list.iter().find(|(id, _)| *id == base).unwrap();
-                let super::Opened::Pixels(raw) = pixels else { panic!("new source pixels must be unpacked") };
+                let super::Opened::ModelPixels(raw) = pixels else { panic!("new source pixels must be unpacked") };
                 assert_eq!(raw.as_slice(), expected);
             };
             pending(&st.pending_pixels, &plain);
@@ -9859,7 +9866,7 @@ mod tests {
             let base = super::base_layer();
             let check = |pending: &super::Pixels, expected: &[u8]| {
                 let (_, data) = pending.iter().find(|(id, _)| *id == base).unwrap();
-                let super::Opened::Pixels(raw) = data else { panic!("pending source must be RGBA8") };
+                let super::Opened::ModelPixels(raw) = data else { panic!("pending source must be RGBA8") };
                 assert_eq!(raw.as_slice(), expected);
             };
             check(&st.pending_pixels, &colour_expected);
@@ -11073,6 +11080,175 @@ f 1/1 2/2",
                 let (_, opened) = pending.into_iter().find(|(layer, _)| *layer == id).unwrap();
                 assert_eq!(&opened.pixels(64, 64).unwrap(), want, "real reopened part {part} channel {channel}");
             }
+        }
+    }
+
+    #[test]
+    fn model_raster_opening_admits_only_the_current_pending_raw_owner() {
+        use std::{cell::Cell, rc::Rc};
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MODEL RASTER OPENING GPU");
+        };
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct HookCleanup;
+        impl Drop for HookCleanup {
+            fn drop(&mut self) {
+                crate::AFTER_LAYER_PUT.with(|a| *a.borrow_mut() = None);
+            }
+        }
+        let base = super::base_layer();
+        // Initial raw source and reopened ordinary file are both real opening origins.
+        // A waiting-only replacement must not restart the active canvas, while another
+        // immutable raw installation at its exact same ID must (even with identical bytes).
+        for (from_file, active, same_bytes) in
+            [(false, true, false), (true, true, false), (false, false, false), (false, true, true)]
+        {
+            let s =
+                CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Opening raster".into(), 64)
+                    .unwrap();
+            let mut expected: [[Vec<u8>; 3]; 2] =
+                std::array::from_fn(|p| std::array::from_fn(|k| raster_install_pattern(p, k, 0)));
+            for (p, channels) in expected.iter().enumerate() {
+                for (k, bytes) in channels.iter().enumerate() {
+                    assert!(s.set_model_texture(p as u32, k as u32, bytes.clone()));
+                }
+            }
+            let dir = std::env::temp_dir().join(format!(
+                "menrva-model-raw-opening-{}-{}",
+                std::process::id(),
+                crate::gallery::fresh_name()
+            ));
+            let _cleanup = Cleanup(dir.clone());
+            let path = dir.to_string_lossy().into_owned();
+            s.save(path.clone()).unwrap();
+            let s = if from_file { CanvasSession::open(path.clone()).unwrap() } else { s };
+            let (p, k) = if active { (0, 0) } else { (1, 1) };
+            let old = expected[0][0].clone();
+            if !same_bytes {
+                expected[p][k] = raster_install_pattern(p, k, 1);
+            }
+            let replacement = expected[p][k].clone();
+            let prior = s.edits();
+            let prior_saved = s.edits_saved();
+            let first_canvas = Rc::new(Cell::new(None));
+            let calls = Rc::new(Cell::new(0));
+            let (first, seen, session, device) = (first_canvas.clone(), calls.clone(), s.clone(), gpu.clone());
+            let _hook = HookCleanup;
+            crate::AFTER_LAYER_PUT.with(|a| {
+                *a.borrow_mut() = Some(Box::new(move |i, canvas| {
+                    if i != 0 {
+                        return;
+                    }
+                    seen.set(seen.get() + 1);
+                    if first.get().is_some() {
+                        return;
+                    }
+                    first.set(Some(canvas.id()));
+                    assert_eq!(canvas.read_layer(&device, base).unwrap(), old);
+                    {
+                        let st = session.shared.lock();
+                        assert!(st.canvas_making);
+                        assert!(st.canvas.is_none());
+                    }
+                    // Actual put completed, same Document and LayerIds still present.
+                    // No synthetic generation manipulation or other artwork edit.
+                    assert!(session.set_model_texture(p as u32, k as u32, replacement.clone()));
+                }))
+            });
+            s.shared.make_canvas_untold_on(Some(gpu.clone())).unwrap();
+            drop(_hook);
+            let first = first_canvas.get().expect("actual first layer uploaded");
+            {
+                let st = s.shared.lock();
+                let canvas = st.canvas.as_ref().unwrap();
+                assert!(!st.canvas_making && st.pending_pixels.is_empty());
+                assert_eq!(canvas.read_layer(&gpu, base).unwrap(), expected[0][0]);
+                assert_eq!(canvas.id() != first, active, "only a changed active raw owner retires the opener");
+                assert_eq!(calls.get(), if active { 2 } else { 1 });
+                if active {
+                    assert!(canvas.changed().contains(&base), "new raw owner remains a save edit after upload");
+                }
+                assert_eq!(canvas.steps_made(), 0);
+            }
+            assert_eq!(s.edits(), prior + 1);
+            assert_eq!(s.edits_saved(), prior_saved);
+            s.save(path.clone()).unwrap();
+            assert_raster_install_reopened(&dir, &expected, base);
+            assert_eq!(s.edits_saved(), Some(s.edits()));
+        }
+    }
+
+    #[test]
+    fn model_raw_pending_to_canvas_keeps_the_real_saved_hash_and_dirty_owner() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MODEL RAW PROMOTION GPU");
+        };
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = super::base_layer();
+        // Both the synchronous active constructor and the asynchronous active
+        // constructor must preserve a previously published hash, not mistake the
+        // unsaved explicit incoming bytes for the layer's existing PNG.
+        for asynchronous in [false, true] {
+            let s =
+                CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Promote raster".into(), 64)
+                    .unwrap();
+            let mut expected: [[Vec<u8>; 3]; 2] =
+                std::array::from_fn(|p| std::array::from_fn(|k| raster_install_pattern(p, k, 0)));
+            for (p, channels) in expected.iter().enumerate() {
+                for (k, bytes) in channels.iter().enumerate() {
+                    assert!(s.set_model_texture(p as u32, k as u32, bytes.clone()));
+                }
+            }
+            let dir = std::env::temp_dir().join(format!(
+                "menrva-model-raw-promote-{}-{}",
+                std::process::id(),
+                crate::gallery::fresh_name()
+            ));
+            let _cleanup = Cleanup(dir.clone());
+            let path = dir.to_string_lossy().into_owned();
+            s.save(path.clone()).unwrap();
+            let old_hash = crate::project::pixels_hash(&expected[0][0]);
+            expected[0][0] = raster_install_pattern(0, 0, 1);
+            expected[0][1] = raster_install_pattern(0, 1, 1);
+            assert!(s.set_model_texture(0, 0, expected[0][0].clone()));
+            assert!(s.set_model_texture(0, 1, expected[0][1].clone()));
+            if asynchronous {
+                s.shared.make_canvas_untold_on(Some(gpu.clone())).unwrap();
+            } else {
+                let mut st = s.shared.lock();
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            assert_eq!(s.shared.saving.lock().unwrap().known(&dir).get(&base), Some(&old_hash));
+            {
+                let st = s.shared.lock();
+                let canvas = st.canvas.as_ref().unwrap();
+                assert!(canvas.changed().contains(&base));
+                assert_eq!(canvas.read_layer(&gpu, base).unwrap(), expected[0][0]);
+            }
+            // Force the waiting explicit install through its separate constructor too.
+            {
+                let mut st = s.shared.lock();
+                let scene = st.scene.as_mut().unwrap();
+                let stroke = scene.stroke(&gpu, true);
+                let target = scene.channels[0][0].as_mut().unwrap();
+                super::set_canvas(&gpu, target, &stroke).unwrap();
+                let canvas = target.canvas.as_ref().unwrap();
+                assert!(canvas.changed().contains(&base));
+                assert_eq!(canvas.read_layer(&gpu, base).unwrap(), expected[0][1]);
+            }
+            s.save(path.clone()).unwrap();
+            assert_raster_install_reopened(&dir, &expected, base);
         }
     }
 

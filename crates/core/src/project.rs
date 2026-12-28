@@ -1086,6 +1086,7 @@ impl crate::State {
                         }
                     }
                     Opened::Pixels(rgba) => layers.extend(changed(*id, rgba.clone())),
+                    Opened::ModelPixels(rgba) => layers.extend(changed(*id, rgba.as_ref().clone())),
                 }
             }
             // a layer the document has that wasn't opened (one added before the canvas was made,
@@ -1112,6 +1113,7 @@ impl crate::State {
                 let (w, h) = (self.doc.width(), self.doc.height());
                 unshown = self.pending_pixels.iter().rev().find_map(|(_, layer)| match layer {
                     Opened::Pixels(rgba) => Some(thumbnail(rgba, w, h, THUMBNAIL_SIDE)),
+                    Opened::ModelPixels(rgba) => Some(thumbnail(rgba, w, h, THUMBNAIL_SIDE)),
                     Opened::File(_) | Opened::Png(_) => None,
                 });
             }
@@ -5127,6 +5129,9 @@ fn preview_png(width: u32, height: u32, rgba: &[u8], icc: &[u8]) -> Result<Vec<u
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Opened {
     Pixels(Vec<u8>),
+    /// An explicitly installed model raster, not a file that was read from disk.
+    /// Its immutable owner can outlive an asynchronous canvas constructor.
+    ModelPixels(Arc<Vec<u8>>),
     File(PathBuf),
     /// Its PNG file's bytes, read before its folder went (see [`CanvasSession::hold_opened_files`]).
     Png(Vec<u8>),
@@ -5139,6 +5144,7 @@ impl Opened {
     pub(crate) fn pixels(self, width: u32, height: u32) -> Result<Vec<u8>, MobileError> {
         match self {
             Opened::Pixels(rgba) => Ok(rgba),
+            Opened::ModelPixels(rgba) => Ok(Arc::unwrap_or_clone(rgba)),
             Opened::File(path) => {
                 // (tried twice: the file was there)
                 let file = fs::File::open(&path)
