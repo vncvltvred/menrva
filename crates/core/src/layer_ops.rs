@@ -124,14 +124,36 @@ pub(crate) fn painted_rect(pixels: &[u8], width: u32) -> Option<IRect> {
 impl CanvasSession {
     /// Selects what is on layer `id` (by its coverage), as one undo step.
     pub fn select_layer_contents(&self, id: u64) -> bool {
+        use menrva_engine::document::{Document, LayerKind};
+        let id = LayerId(id);
+        // A group has no pixel row, and a filter has no paint of its
+        // own. Missing sources are also reported as empty GPU bounds;
+        // that is not authority to replace the artist's selection.
+        let admitted = |d: &Document| d.layer(id).is_some_and(|l| l.kind != LayerKind::Group && l.filter.is_none());
+        if !admitted(&self.shared.lock().doc) {
+            return false;
+        }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if !admitted(&st.doc) {
+            return false;
+        }
+        // Bounds settle and flush pending document work. Recheck the
+        // actual source after that boundary before treating None as
+        // the coverage of a legitimate, genuinely blank layer.
+        let rect = st.painted_box(id);
+        if !admitted(&st.doc) {
+            return false;
+        }
         let (w, h) = (st.doc.width(), st.doc.height());
         let mut mask = Mask::empty(w, h);
         // only where it is painted is read back (nothing selected if nowhere)
-        if let Some(rect) = st.painted_box(LayerId(id)) {
-            let Some(pixels) = st.layer_part(LayerId(id), rect) else { return false };
+        if let Some(rect) = rect {
+            let Some(pixels) = st.layer_part(id, rect) else { return false };
+            if !admitted(&st.doc) || (st.doc.width(), st.doc.height()) != (w, h) {
+                return false;
+            }
             let (x0, across) = (rect.x0.max(0) as usize, rect.width() as usize);
             for (row, y) in pixels.chunks_exact(across * 4).zip(rect.y0.max(0) as usize..) {
                 let start = y * w as usize + x0;

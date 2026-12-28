@@ -985,6 +985,88 @@ mod feather_tests {
     }
 
     #[test]
+    fn stale_layer_coverage_keeps_existing_selection_feather_owner_and_redo() {
+        use menrva_engine::document::LayerFilter;
+        let s = crate::tests::session(96, 96).expect("native stale layer coverage requires GPU"); // i18n: literal
+        let painted = s.layers()[0].id;
+        s.set_color(1.0, 0.0, 0.0);
+        assert!(s.fill_layer(painted));
+        let mask = s.add_mask(painted).unwrap();
+        let blank = s.add_layer();
+        let group = s.combine_down(blank).unwrap();
+        assert!(s.set_layer_locked(painted, true));
+        let filter = s
+            .change(crate::message!("new layer"), |d| {
+                Some(d.add_filter_layer(LayerFilter::new("org.example.coverage.filter", []), "coverage.filter").0)
+            })
+            .unwrap();
+        let original = Mask::rect(96, 96, Vec2::new(20.25, 18.5), Vec2::new(70.75, 75.0));
+        let alternate = Mask::rect(96, 96, Vec2::new(8., 9.), Vec2::new(34., 40.));
+        s.plugin_set_selection(Some(original.clone()));
+        s.plugin_set_selection(Some(alternate));
+        assert!(s.undo().is_some());
+        let (base, mut room) = s.begin_feather().unwrap();
+        let snapshot = || {
+            let st = s.shared.lock();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                st.doc.clone(),
+                st.selection.clone(),
+                st.last_selection.clone(),
+                st.selection_version,
+                st.revision,
+                canvas.history_at(),
+                canvas.selection().map(|p| p.to_vec()),
+            )
+        };
+        let before = snapshot();
+        assert_eq!(before.1.as_ref(), Some(&original));
+        assert_eq!(before.5.1, 1);
+        assert_eq!(before.6.as_ref(), Some(&original.data));
+        // Missing rows, group rows and filter-only rows have no
+        // authority to clear the actual current mask or retire the
+        // worker that belongs to its still-open feather popover.
+        for id in [u64::MAX, group, filter] {
+            assert!(!s.select_layer_contents(id));
+            assert_eq!(snapshot(), before);
+            let st = s.shared.lock();
+            assert!(Arc::ptr_eq(&st.feather_base.as_ref().unwrap().0, &base));
+        }
+        let mut output = copy_feather_mask(&base);
+        output.feather_in(feather_radius(0.1), &mut room);
+        assert_ne!(output, original);
+        assert!(s.publish_feather(&base, output.clone(), room));
+        s.select_feather_done();
+        let feathered = snapshot();
+        assert_eq!(feathered.1.as_ref(), Some(&output));
+        assert_eq!(feathered.5.0, before.5.0 + 1);
+        assert_eq!(feathered.5.1, 0);
+
+        // Genuine coverage of a locked paint row is still valid.
+        // A genuinely blank ordinary row, unlike a missing/group/
+        // filter row, remains valid and intentionally clears the mask.
+        assert!(s.select_layer_contents(painted));
+        let full = snapshot();
+        assert!(full.1.as_ref().unwrap().data.iter().all(|&v| v == 255));
+        assert_eq!(full.6.as_ref(), Some(&full.1.as_ref().unwrap().data));
+        assert_eq!(full.5.0, feathered.5.0 + 1);
+        assert!(s.select_layer_contents(blank));
+        let empty = snapshot();
+        assert!(empty.1.is_none() && empty.6.is_none());
+        assert_eq!(empty.5.0, full.5.0 + 1);
+        assert!(s.undo().is_some());
+        assert_eq!(snapshot().1, full.1);
+        assert!(s.redo().is_some());
+        assert!(snapshot().1.is_none());
+        // A real mask also has its own pixels and remains selectable.
+        assert!(s.select_layer_contents(mask));
+        let selected_mask = snapshot();
+        assert_eq!(selected_mask.1, full.1);
+        assert_eq!(selected_mask.5.0, empty.5.0 + 1);
+        assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
+    }
+
+    #[test]
     fn native_feather_commit_has_one_undo_and_crop_or_layer_replacement_revokes_workers() {
         let s = crate::tests::session(96, 96).expect("native feather history needs a headless GPU");
         let original = Mask::rect(96, 96, Vec2::new(20.25, 18.5), Vec2::new(70.75, 75.0));

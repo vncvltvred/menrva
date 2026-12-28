@@ -3954,6 +3954,239 @@ fn actual_fill_refusal_does_not_close_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+fn selection_contents_rows(s: &CanvasSession) -> [LayerId; 4] {
+    let [owner, text, filter] = rasterize_rows(s);
+    let _lower = s.add_layer();
+    let upper = LayerId(s.add_layer());
+    let group = LayerId(s.combine_down(upper.0).unwrap());
+    assert!(s.select_layer(owner.0));
+    [owner, text, filter, group]
+}
+
+fn refused_selection_contents(s: &CanvasSession, ids: [LayerId; 4], unchanged: impl Fn()) {
+    let [_, _, filter, group] = ids;
+    for id in [filter, group, LayerId(u64::MAX), group] {
+        assert!(!s.select_layer_contents(id.0));
+        unchanged();
+    }
+}
+
+fn actual_selection(s: &CanvasSession) -> (Option<menrva_engine::selection::Mask>, u64, Option<Vec<u8>>) {
+    let st = s.shared.lock();
+    (st.selection.clone(), st.selection_version, st.canvas.as_ref().unwrap().selection().map(|p| p.to_vec()))
+}
+
+fn selection_contents_admission_fixture(
+    palette: Option<Arc<crate::spectral_palette::Palette>>,
+    curing: Option<CureSettings>,
+) {
+    let g = gpu().expect("native selection contents refusal and material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let rows = selection_contents_rows(&s);
+    let [owner, text, _, _] = rows;
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    let before_selection = actual_selection(&s);
+    assert!(before_selection.0.is_none() && before_selection.2.is_none());
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    refused_selection_contents(&s, rows, || {
+        assert!(actual(&s) == before);
+        assert!(actual_selection(&s) == before_selection);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    });
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Actual text has a valid rendered alpha plane. Selecting its
+    // contents still cancels an unlifted Wet pen under old policy and
+    // creates precisely the mask of that different row's raw bytes.
+    activate();
+    let before_select = actual(&s);
+    let expected: Vec<_> =
+        before_select.layers.iter().find(|r| r.0 == text).unwrap().2.chunks_exact(4).map(|p| p[3]).collect();
+    assert!(expected.iter().any(|&p| p != 0) && expected.iter().any(|&p| p == 0));
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert!(s.select_layer_contents(text.0));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let selected = actual(&s);
+    assert_eq!(selected.document, before_select.document);
+    assert_eq!(selected.history.0, before_select.history.0 + 1);
+    let coverage = actual_selection(&s);
+    assert_eq!(coverage.0.as_ref().unwrap().data, expected);
+    assert_eq!(coverage.2.as_ref(), Some(&expected));
+    row_bytes_equal(&selected, &before_select);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    // Stale coverage commands must not replace this actual mask.
+    refused_selection_contents(&s, rows, || {
+        assert!(actual(&s) == selected);
+        assert!(actual_selection(&s) == coverage);
+    });
+    assert!(s.undo().is_some());
+    assert!(actual_selection(&s).0.is_none());
+    row_bytes_equal(&actual(&s), &before_select);
+    assert!(s.redo().is_some());
+    let redone = actual_selection(&s);
+    assert_eq!(redone.0.as_ref().unwrap().data, expected);
+    assert_eq!(redone.2.as_ref(), Some(&expected));
+    row_bytes_equal(&actual(&s), &selected);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_selection_contents_refusal_preserves_legacy_wet_pen_and_selection() {
+    selection_contents_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_selection_contents_refusal_preserves_aged_wet_pen_and_selection() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    selection_contents_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_selection_contents_refusal_does_not_close_ordinary_pen_or_clear_mask() {
+    use menrva_engine::{geom::Vec2, selection::Mask};
+    let g = gpu().expect("native ordinary pen and layer selection admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let rows = selection_contents_rows(&s);
+    let [owner, text, _, _] = rows;
+    let mask = Mask::rect(96, 96, Vec2::new(18., 18.), Vec2::new(88., 88.));
+    s.plugin_set_selection(Some(mask.clone()));
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.9, 0.1, 0.2);
+    let blank = actual(&s);
+    let before_selection = actual_selection(&s);
+    assert_eq!(before_selection.0.as_ref(), Some(&mask));
+    assert_eq!(before_selection.2.as_ref(), Some(&mask.data));
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    refused_selection_contents(&s, rows, || {
+        assert_eq!(actual_selection(&s), before_selection);
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let find = |p: &Actual, id: LayerId| p.layers.iter().position(|r| r.0 == id).unwrap();
+    assert_ne!(painted.layers[find(&painted, owner)].2, blank.layers[find(&blank, owner)].2);
+    let expected: Vec<_> = painted.layers[find(&painted, text)].2.chunks_exact(4).map(|p| p[3]).collect();
+    // A genuine coverage request keeps the real ordinary stroke,
+    // then makes the actual different mask as an independent step.
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1], p[2]]);
+    assert!(s.shared.lock().stroke.is_some());
+    assert!(s.select_layer_contents(text.0));
+    assert!(s.shared.lock().stroke.is_none());
+    let selected = actual(&s);
+    assert_eq!(selected.document, painted.document);
+    assert_eq!(selected.history.0, painted.history.0 + 2);
+    assert_ne!(selected.layers[find(&selected, owner)].2, painted.layers[find(&painted, owner)].2);
+    let coverage = actual_selection(&s);
+    assert_eq!(coverage.0.as_ref().unwrap().data, expected);
+    assert_eq!(coverage.2.as_ref(), Some(&expected));
+    s.stroke_end(vec![p[3]]);
+    assert_eq!(actual(&s), selected);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    assert_eq!(undone.document, painted.document);
+    assert_eq!(actual_selection(&s).0.as_ref(), Some(&mask));
+    row_bytes_equal(&undone, &selected);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &painted);
+    assert_eq!(g.errors(), 0);
+}
+
 fn delete_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
     let g = gpu().expect("native delete admission material custody requires GPU"); // i18n: literal
     let s = new_canvas(&g, 96, 96);
