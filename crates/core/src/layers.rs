@@ -939,10 +939,18 @@ impl CanvasSession {
     /// Moves layer or group `id` (with its mask, or everything in it) to `position`, counted from
     /// the bottom without them. Landing in a group, it joins it.
     pub fn move_layer(&self, id: u64, position: u32) -> bool {
-        self.change_noted(crate::message!("move layer"), Some(Some(LayerId(id))), |d| {
-            let to = usize::try_from(position).unwrap_or(usize::MAX);
+        let layer = LayerId(id);
+        let to = usize::try_from(position).unwrap_or(usize::MAX);
+        // Reparenting, mask units, privacy and clipping make a raw index
+        // comparison insufficient. Trial the exact engine operation on
+        // a disposable document before settling any unrelated real pen.
+        let needed = |d: &Document| {
+            let mut trial = d.clone();
+            trial.move_layer(layer, to) && trial.layers() != d.layers()
+        };
+        self.change_noted_if(crate::message!("move layer"), Some(Some(layer)), Some(&needed), |d| {
             let before = d.layers().to_vec();
-            (d.move_layer(LayerId(id), to) && d.layers() != before.as_slice()).then_some(())
+            (d.move_layer(layer, to) && d.layers() != before.as_slice()).then_some(())
         })
         .is_some()
     }
@@ -993,11 +1001,15 @@ impl CanvasSession {
             (false, true) => crate::message!("move layers"),
             (false, false) => crate::message!("move layer"),
         };
+        // A refused or unchanged real drop, including a selected unit
+        // dropped back in place, must not finish a stroke. Preserve the
+        // existing engine's whole-unit/privacy decisions on both checks.
+        let move_unit = |d: &mut Document| {
+            if together { d.move_chosen_to(place) } else { d.move_to(LayerId(id), place) }
+        };
+        let needed = |d: &Document| move_unit(&mut d.clone());
         let moved = self
-            .change_noted(name, Some(Some(LayerId(id))), |d| {
-                let moved = if together { d.move_chosen_to(place) } else { d.move_to(LayerId(id), place) };
-                moved.then_some(())
-            })
+            .change_noted_if(name, Some(Some(LayerId(id))), Some(&needed), |d| move_unit(d).then_some(()))
             .is_some();
         if !moved {
             let_go("nothing moved");

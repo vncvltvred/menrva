@@ -607,3 +607,301 @@ fn actual_same_alpha_lock_does_not_finish_an_ordinary_pen_but_real_toggle_record
     assert!(!actual(&s).document.layer(owner).unwrap().alpha_lock);
     assert_eq!(g.errors(), 0);
 }
+
+fn reorder_rows(s: &CanvasSession) -> [LayerId; 3] {
+    let lower = s.shared.lock().doc.current();
+    s.set_color(0., 0., 1.);
+    assert!(s.fill_layer(lower.0));
+    let owner = LayerId(s.add_layer());
+    let upper = LayerId(s.add_layer());
+    s.set_color(0., 1., 0.);
+    assert!(s.fill_layer(upper.0));
+    assert!(s.select_layer(owner.0));
+    assert_eq!(s.shared.lock().doc.layers().iter().map(|l| l.id).collect::<Vec<_>>(), [lower, owner, upper]);
+    [lower, owner, upper]
+}
+
+fn redundant_reorders(s: &CanvasSession, [lower, owner, upper]: [LayerId; 3], check: impl Fn(bool)) {
+    use crate::layers::RowDrop;
+    use menrva_engine::document::Place;
+    let d = s.shared.lock().doc.clone();
+    let missing = LayerId(u64::MAX);
+    // Exact engine trial, not a naive comparison of panel indices:
+    // position is counted without the moved unit and clamps at top.
+    for (id, position) in [(lower, 0), (owner, 1), (upper, 2), (upper, u32::MAX), (missing, 0)] {
+        let mut expected = d.clone();
+        let moved = expected.move_layer(id, position as usize);
+        if id != missing {
+            assert!(moved);
+        } else {
+            assert!(!moved);
+        }
+        assert_eq!(expected, d);
+        check(s.move_layer(id.0, position));
+    }
+    for (id, row, place) in [
+        (lower, RowDrop::Bottom, Place::Bottom),
+        (lower, RowDrop::Below { target: owner.0 }, Place::Below(owner)),
+        (owner, RowDrop::Above { target: lower.0 }, Place::Above(lower)),
+        (upper, RowDrop::Above { target: upper.0 }, Place::Above(upper)),
+        (owner, RowDrop::Above { target: missing.0 }, Place::Above(missing)),
+        (owner, RowDrop::Onto { target: owner.0 }, Place::Onto(owner)),
+    ] {
+        let chosen = !d.picked().is_empty() && (d.current() == id || d.is_picked(id));
+        let mut trial = d.clone();
+        assert!(!(if chosen { trial.move_chosen_to(place) } else { trial.move_to(id, place) }));
+        assert_eq!(trial, d);
+        check(s.drop_row(id.0, row));
+    }
+    check(s.drop_row(owner.0, RowDrop::Stays));
+    check(s.drop_row(missing.0, RowDrop::Bottom));
+}
+
+fn row_bytes_equal(a: &Actual, b: &Actual) {
+    assert_eq!(a.canvas, b.canvas);
+    assert_eq!(a.layers.len(), b.layers.len());
+    for old in &a.layers {
+        let new = b.layers.iter().find(|r| r.0 == old.0).unwrap();
+        assert_eq!((&old.2, &old.3, &old.4), (&new.2, &new.3, &new.4));
+    }
+}
+fn composite(s: &CanvasSession) -> Vec<u8> {
+    let mut st = s.shared.lock();
+    st.flush();
+    st.canvas.as_ref().unwrap().read_composite(st.gpu.as_ref().unwrap()).unwrap()
+}
+
+fn reorder_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    use crate::{layers::RowDrop, oil_curing::Environment, oil_curing_cohorts::Layer as Book};
+    use menrva_engine::document::Place;
+    let g = gpu().expect("actual retained reorder/no-op GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let [lower, owner, upper] = reorder_rows(&s);
+    // Exercise the desktop's chosen-together row-drop route as well as
+    // the singular numeric path: current owner plus next ordinary row.
+    assert!(s.pick_layer(upper.0));
+    assert_eq!(s.shared.lock().doc.chosen(), [owner, upper]);
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    assert!(s.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(Environment::default(), 8 * 24));
+    }
+    let seed = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let chronology = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    assert_eq!(before.history.1, 1);
+    same_material(&before, &seed, owner);
+    assert_eq!(before.document.chosen(), [owner, upper]);
+    let original_receipt = s.wet_material_receipt();
+    let original_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let frozen = pending();
+    redundant_reorders(&s, [lower, owner, upper], |changed| {
+        assert!(!changed);
+        assert!(actual(&s) == before);
+        assert!(pending() == frozen);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), original_receipt);
+        assert_eq!(s.wet_cohort_receipt(), original_age);
+    });
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let lifted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    assert!(!s.shared.stroke_open.load(Ordering::Acquire));
+    same_material(&lifted, &reference, owner);
+    assert_ne!(lifted.layers, seed.layers);
+    for id in [lower, upper] {
+        assert_eq!(
+            lifted.layers.iter().find(|r| r.0 == id).unwrap().2,
+            reference.layers.iter().find(|r| r.0 == id).unwrap().2
+        );
+    }
+    assert_eq!(lifted.history.0, before.history.0 + 1);
+    assert_eq!(lifted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), chronology);
+    if curing.is_some() {
+        let row = lifted.layers.iter().find(|r| r.0 == owner).unwrap();
+        let binding = row.3.as_ref().unwrap().material.as_ref().unwrap();
+        let addr = planes::Owner::new(
+            owner.0,
+            binding.revision(),
+            planes::Extent::new(96, 96).unwrap(),
+            planes::PALETTE_LAYOUT,
+        )
+        .unwrap();
+        let book = Book::decode_checked(addr, binding.cohorts().unwrap().bytes().unwrap(), &row.4).unwrap();
+        assert_eq!(book.clock(), 8 * 24);
+        assert_eq!(book.cohorts().iter().map(|r| r.born()).collect::<Vec<_>>(), [0, 8 * 24]);
+    }
+
+    // Clear ordinary picks by the existing explicit choice action, not by
+    // altering the test's Document. The genuine row operations below
+    // retain their former settlement policy on the real admitted owner.
+    assert!(s.select_layer(owner.0));
+    assert!(s.shared.lock().doc.picked().is_empty());
+    for action in 0..4 {
+        let old = actual(&s);
+        let image = composite(&s);
+        let mut expected = old.document.clone();
+        let later = points(65., 1000. + f64::from(action) * 100.);
+        s.stroke_begin(PointerKind::Stylus, vec![later[0]]);
+        s.stroke_add(vec![later[1]]);
+        assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+        let applied = match action {
+            0 => {
+                let name = "  Renamed ordinary sibling  "; // i18n: literal
+                assert!(expected.rename(lower, name));
+                s.rename_layer(lower.0, name.into())
+            }
+            1 => {
+                assert!(expected.move_layer(owner, usize::MAX));
+                s.move_layer(owner.0, u32::MAX)
+            }
+            2 => {
+                assert!(expected.move_to(owner, Place::Below(upper)));
+                s.drop_row(owner.0, RowDrop::Below { target: upper.0 })
+            }
+            _ => {
+                assert!(expected.move_to(lower, Place::Above(upper)));
+                s.drop_row(lower.0, RowDrop::Above { target: upper.0 })
+            }
+        };
+        assert!(applied && expected != old.document);
+        assert!(s.shared.lock().wet_pending.is_none());
+        assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+        // Late movement/lift from the old pen must not paint another row
+        // or commit the incomplete footprint after the valid document edit.
+        s.stroke_add(vec![later[2]]);
+        s.stroke_end(vec![later[3]]);
+        let changed = actual(&s);
+        assert_eq!(changed.document, expected);
+        assert_eq!(changed.document.current(), owner);
+        row_bytes_equal(&changed, &old);
+        assert_eq!(changed.history.0, old.history.0 + 1);
+        assert_eq!(changed.history.1, 0);
+        assert_eq!(s.wet_material_receipt(), Some(receipt));
+        assert_eq!(s.wet_cohort_receipt(), chronology);
+        let new_image = composite(&s);
+        if action == 0 {
+            assert_eq!(new_image, image);
+        } else {
+            assert_ne!(new_image, image);
+        }
+        assert!(s.undo().is_some());
+        let undone = actual(&s);
+        assert_eq!(undone.document, old.document);
+        row_bytes_equal(&undone, &old);
+        assert_eq!(composite(&s), image);
+        assert!(s.redo().is_some());
+        let redone = actual(&s);
+        assert_eq!(redone.document, changed.document);
+        row_bytes_equal(&redone, &changed);
+        assert_eq!(composite(&s), new_image);
+        assert_eq!(s.wet_cohort_receipt(), chronology);
+        // Every successful reorder still refers to the same material
+        // row ID. Undoing document-only edits doesn't rebind its setup.
+        activate();
+    }
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_legacy_redundant_numeric_and_row_reorder_preserve_pending_wet_input() {
+    reorder_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires real native GPU and original local CIE D65/1931 files"] // i18n: literal
+fn actual_aged_redundant_reorder_preserves_owner_and_real_rename_move_cancel_only_input() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    reorder_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_redundant_numeric_and_row_reorder_do_not_finish_an_ordinary_pen() {
+    let g = gpu().expect("actual ordinary reorder GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    crate::tests::no_streamline(&s);
+    let rows = reorder_rows(&s);
+    s.set_color(0.9, 0.15, 0.1);
+    s.set_brush_size(0.19);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    redundant_reorders(&s, rows, |changed| {
+        assert!(!changed);
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let owner = rows[1];
+    assert_ne!(
+        painted.layers.iter().find(|r| r.0 == owner).unwrap().2,
+        blank.layers.iter().find(|r| r.0 == owner).unwrap().2
+    );
+    assert_eq!(g.errors(), 0);
+}
