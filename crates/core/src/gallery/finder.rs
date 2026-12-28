@@ -757,7 +757,7 @@ impl FinderIndex {
                 w.set((rows + 1, checks, sorts));
             });
             let stack = row.identity.stack.as_ref().map_or("", |s| s.searchable.as_str());
-            if dimensions.is_none_or(|d| d == (row.width, row.height))
+            if dimensions.is_none_or(|d| row.print_dimensions_known && d == (row.width, row.height))
                 && minimum_print.is_none_or(|minimum| minimum.matches(row))
                 && words.iter().all(|word| row.searchable.contains(*word) || stack.contains(*word))
             {
@@ -1277,6 +1277,36 @@ mod tests {
             assert_eq!(index.rows().last().unwrap().sort_title(), "i\u{307}");
             assert_eq!(tree(&f.0), before);
         }
+    }
+
+    #[test]
+    fn finder_exact_dimensions_refuse_wrapped_and_unknown_metadata_without_hiding_browse_rows() {
+        let f = Fixture::new();
+        let sources = [
+            ("exact", serde_json::json!({"width":64,"height":32})),
+            ("wide", serde_json::json!({"width":4294967360_u64,"height":32})),
+            ("tall", serde_json::json!({"width":64,"height":4294967328_u64})),
+            ("zero", serde_json::json!({"width":0,"height":32})),
+            ("unknown", serde_json::json!({"height":32})),
+            ("maximum", serde_json::json!({"width":u32::MAX,"height":u32::MAX})),
+        ];
+        for (name, document) in sources {
+            f.write(
+                &format!("{name}/{ARTWORK_FILE}"),
+                &serde_json::to_vec(&serde_json::json!({"name":name,"document":document})).unwrap(),
+            );
+        }
+        f.write("order.txt", b"exact\nwide\ntall\nzero\nunknown\nmaximum\n");
+        let before = tree(&f.0);
+        let index = f.capture();
+        assert_eq!(index.rows.len(), 6);
+        assert_eq!(index.query("", None, FinderSort::GalleryOrder).unwrap(), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(index.rows[1].width, 64);
+        assert_eq!(index.rows[2].height, 32);
+        assert_eq!(index.query("", Some((64, 32)), FinderSort::GalleryOrder).unwrap(), [0]);
+        assert!(index.query("", Some((0, 32)), FinderSort::GalleryOrder).unwrap().is_empty());
+        assert_eq!(index.query("", Some((u32::MAX, u32::MAX)), FinderSort::GalleryOrder).unwrap(), [5]);
+        assert_eq!(tree(&f.0), before);
     }
 
     #[test]
