@@ -283,6 +283,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         vm.requestCamera(if (private) CameraPurpose.PrivateInsert else CameraPurpose.Insert)
     }
     val model = vm.modelOpen
+    val recordingTarget = vm.recordingTarget()
     val tabs = if (model) ModelActionsTabs else ActionsTabs
     val groups: List<List<ActionRow>> = if (model && shownTab <= 3) modelGroups(vm, shownTab, { k, q -> share(k, q) }, pickFile = { pickFile.launch(arrayOf("image/*")) },
         pickPhoto = { pickPhoto.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) },
@@ -359,7 +360,9 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
                         vm.timeLapseReplaying = true
                     }.takeIf { vm.timeLapseRecorded },
                 ),
-                Toggle(tr("Time-lapse Recording"), vm.timeLapseRecording) { vm.changeTimeLapseRecording(it) },
+                Toggle(tr("Time-lapse Recording"), vm.timeLapseRecording) { on ->
+                    recordingTarget?.let { vm.changeTimeLapseRecording(it, on) }
+                },
             ),
             listOf(Act(tr("Export time-lapse video"), onClick = { exportingVideo = true }.takeIf { vm.timeLapseRecorded })),
         )
@@ -542,17 +545,24 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
         cancel = tr("Full length"),
         first = { shareVideo(null) },
     )
-    // recording turned off with something recorded: deleted, or kept (a tap beside it keeps it)
-    Alert(
-        if (vm.purgeAsking) Unit else null,
-        title = { tr("Purge Video?") },
-        message = { tr("The video recorded so far will be deleted.\nIt can't be brought back.") },
-        action = tr("Purge"),
-        onCancel = { vm.answerPurge(false) },
-        onAction = { vm.answerPurge(true) },
-        icon = PcIcons.AlertQuestion,
-        cancel = tr("Don't Purge"),
-    )
+    // Recording turned off with something recorded: deleted, or kept. Keep
+    // the outgoing question's fade, but do not reuse its held pointer for
+    // a new question (including a new question over the same canvas).
+    val purgeQuestion = vm.purgeQuestion
+    val purgeKey = remember { arrayOfNulls<Any>(1) }
+    if (purgeQuestion != null) purgeKey[0] = purgeQuestion.identity
+    key(purgeKey[0]) {
+        Alert(
+            purgeQuestion,
+            title = { tr("Purge Video?") },
+            message = { tr("The video recorded so far will be deleted.\nIt can't be brought back.") },
+            action = tr("Purge"),
+            onCancel = { purgeQuestion?.let { vm.answerPurge(it, false) } },
+            onAction = { vm.answerPurge(it, true) },
+            icon = PcIcons.AlertQuestion,
+            cancel = tr("Don't Purge"),
+        )
+    }
     // asked from the Plugins tab, over the whole screen as the panel's other alerts are (one placed
     // in the page's scrolled cards was centred on its card, partly off the screen: on some devices
     // it never showed, and the next tap cancelled it unseen)

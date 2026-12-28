@@ -4999,6 +4999,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * more video (only once saved: the storage full, they stay pictures).
      */
     private fun leave(s: CanvasSession, dir: File?, saved: Boolean, then: (() -> Unit)?) {
+        recordingPurge.retire()
         strokeSound.follow(null, false)
         s.detachProjection()
         // the gallery zooms out of the artwork's cell, the canvas fading away over it; the cell as
@@ -5413,6 +5414,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [lapse]: the artwork's time-lapse, if it was opened off the app's thread (else opened here). */
     private fun start(s: CanvasSession, dir: File, lapse: TimeLapse? = null) {
+        recordingPurge.retire()
         // Gradient Map maps by the library
         s.useGradients(gradientLibrary)
         // the canvas's colours are P3 or sRGB numbers: the colour panel and swatches follow
@@ -6654,9 +6656,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var timeLapseRecorded by mutableStateOf(false)
         private set
 
-    /** Recording was turned off with something recorded: whether to delete it is asked. */
-    var purgeAsking by mutableStateOf(false)
-        private set
+    /** Recording was turned off with something recorded: ask about that exact recording's video. */
+    private val recordingPurge = RecordingPurgeOwner<CanvasSession, TimeLapse>()
+    internal val purgeQuestion get() = recordingPurge.question
+
+    internal fun recordingTarget(): RecordingPurgeOwner.Target<CanvasSession, TimeLapse>? {
+        if (screen != Screen.CANVAS) return null
+        val canvas = session ?: return null
+        val recording = timeLapse ?: return null
+        return RecordingPurgeOwner.Target(canvas, recording)
+    }
 
     /** Frames recorded, for the replay. */
     fun timeLapseFrames() = timeLapse?.count ?: 0
@@ -6667,17 +6676,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun timeLapseFrameKept(i: Int): Boolean = timeLapse?.kept(i) ?: false
 
     fun changeTimeLapseRecording(on: Boolean) {
-        timeLapse?.recording = on
-        timeLapseRecording = on
-        // the switch goes off at once; then what was recorded may be deleted
-        if (!on && timeLapseFrames() > 0) purgeAsking = true
+        recordingTarget()?.let { changeTimeLapseRecording(it, on) }
     }
 
-    /** The answer to [purgeAsking]: what was recorded deleted, or kept. */
-    fun answerPurge(purge: Boolean) {
-        purgeAsking = false
-        if (purge) timeLapse?.purge()
-        timeLapseRecorded = timeLapseFrames() > 0
+    internal fun changeTimeLapseRecording(target: RecordingPurgeOwner.Target<CanvasSession, TimeLapse>, on: Boolean) {
+        if (screen != Screen.CANVAS || !target.matches(session, timeLapse)) return
+        recordingPurge.retire()
+        target.recording.recording = on
+        timeLapseRecording = target.recording.recording
+        // The switch goes off first. A refused native switch or re-enabling
+        // the recording cannot leave an older destructive question alive.
+        if (!on && !timeLapseRecording && target.recording.count > 0) recordingPurge.ask(target)
+    }
+
+    /** The exact question's recorded video is deleted, or kept. A stale
+     * question cannot act on a later recording, even on the same canvas. */
+    internal fun answerPurge(question: RecordingPurgeOwner.Question<CanvasSession, TimeLapse>, purge: Boolean) {
+        val recording = recordingPurge.consume(question, session, timeLapse) { !it.recording } ?: return
+        if (purge) recording.purge()
+        timeLapseRecorded = recording.count > 0
     }
 
     private var frameJob: Job? = null
@@ -12343,6 +12360,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        recordingPurge.retire()
         palettePicks.abandon()
         cameraCaptures.abandon()
         runCatching { systemClipboard?.removePrimaryClipChangedListener(clipChanged) }
