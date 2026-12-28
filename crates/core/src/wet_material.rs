@@ -46,6 +46,9 @@ impl planes::AnalyticContact for Footprint {
     fn normal_load(&self) -> Option<f64> {
         Some(self.pressure())
     }
+    fn drag_anisotropy(&self) -> Option<[f64; 2]> {
+        Some(Footprint::drag_anisotropy(self))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +111,9 @@ pub struct WetSettings {
     /// Optional paired continuous contact center cohesion before the actual envelope.
     /// No fluid volume, capillary bridge, age or opacity is inferred.
     pub bundle_cohesion: u16,
+    /// Optional final continuous-lobe guidance of the existing signed drag budget.
+    /// It does not create motion, extra stock, or a measured permeability.
+    pub bristle_drag_guidance: u16,
     /// Explicit actual native paper height contact, not absorption.
     pub native_paper_contact: bool,
     /// Optional normalized load-dependent contact with the original native paper.
@@ -150,6 +156,7 @@ impl Default for WetSettings {
             continuous_contact: false,
             ribbon_strain: 0,
             bundle_cohesion: 0,
+            bristle_drag_guidance: 0,
             native_paper_contact: false,
             pressure_paper_reach: false,
             relief_contact: 0,
@@ -208,6 +215,8 @@ impl WetSettings {
         (self.ribbon_strain == 0 || self.continuous_contact)
             && (self.bundle_cohesion == 0 || self.continuous_contact)
             && self.bundle_cohesion <= continuous::MAX_BUNDLE_COHESION
+            && (self.bristle_drag_guidance == 0 || self.continuous_contact)
+            && self.bristle_drag_guidance <= t::ONE
             && (self.pressure_squeeze == 0 || self.continuous_contact)
             && (self.relief_contact == 0 || self.continuous_contact)
             && self.ribbon_strain <= continuous::MAX_RIBBON_STRAIN
@@ -327,6 +336,23 @@ mod catalogue_material_tests {
             assert_eq!(selected.with_oil_study(id, false).unwrap().bundle_cohesion, 736);
             assert_eq!(selected.with_oil_study_aged_flow(id).unwrap().bundle_cohesion, 736);
             assert_eq!(default.with_oil_study(id, false).unwrap().bundle_cohesion, 0);
+        }
+    }
+    #[test]
+    fn oil_bristle_drag_guidance_is_explicit_independent_of_catalogue_and_stock() {
+        let old = WetSettings::default();
+        assert_eq!(old.bristle_drag_guidance, 0);
+        assert!(!WetSettings { bristle_drag_guidance: 1, ..old }.valid());
+        let selected = WetSettings { continuous_contact: true, bristle_drag_guidance: 831, ..old };
+        assert!(selected.valid());
+        assert!(!WetSettings { bristle_drag_guidance: t::ONE + 1, ..selected }.valid());
+        assert!(WetSettings { drag: 0, ..selected }.valid());
+        assert_eq!(selected.rates(), old.rates());
+        assert_eq!(selected.brush().unwrap(), old.brush().unwrap());
+        for id in 1..=100 {
+            assert_eq!(selected.with_oil_study(id, false).unwrap().bristle_drag_guidance, 831);
+            assert_eq!(selected.with_oil_study_aged_flow(id).unwrap().bristle_drag_guidance, 831);
+            assert_eq!(old.with_oil_study(id, false).unwrap().bristle_drag_guidance, 0);
         }
     }
     #[test]
@@ -917,9 +943,11 @@ impl State {
                 continue;
             }
             let tip = if let Some(f) = &footprints {
-                planes::Tip::continuous(
+                planes::Tip::continuous_with_drag_guidance(
                     f.get(s.tip as usize).ok_or_else(|| "Invalid settled continuous bristle index.".to_owned())?,
+                    if p.settings.drag == 0 { 0 } else { p.settings.bristle_drag_guidance },
                 )
+                .map_err(|e| format!("{e:?}"))?
             } else {
                 let bytes = bank
                     .as_ref()

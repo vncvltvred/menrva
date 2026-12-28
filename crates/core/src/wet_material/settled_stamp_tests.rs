@@ -342,6 +342,72 @@ fn native_wet_settled_stamp_quiet_same_artifact_bound_and_aged() {
     native_fixture(Some(true), true);
 }
 
+#[test]
+fn actual_wet_bristle_guidance_redirects_motion_without_creating_material() {
+    let gpu = gpu().expect("native bristle drag guidance requires GPU"); // i18n: literal
+    let s = new_canvas(&gpu, 96, 96);
+    let extent = planes::Extent::new(96, 96).unwrap();
+    let deposit = WetSettings {
+        continuous_contact: true,
+        stroke_load: 350_000,
+        pickup: 0,
+        deposit: 320,
+        viscosity: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.8);
+    let brush = s.current_brush();
+    let colour = s.color();
+    let points: Vec<_> = native_samples(0.)
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| PenSample { x: 28. + i as f32 * 1.1, y: 32. + i as f32 * 0.9, ..p })
+        .collect();
+    // Actual native material deposit seeds the finite inventory; neither
+    // compared later stroke introduces, picks up or deposits fresh stock.
+    assert!(s.set_wet_material_settings(Some(deposit)));
+    draw_native(&s, &points, false, false);
+    assert!(s.wet_material_receipt().unwrap().deposited > 0);
+    let before = actual(&s);
+    let stock = planes::validate_full(extent, before.raw.as_ref().unwrap()).unwrap();
+    let motion = WetSettings { stroke_load: 0, deposit: 0, drag: t::ONE, ..deposit };
+    let pass = |strength| {
+        assert!(s.set_wet_material_settings(Some(WetSettings { bristle_drag_guidance: strength, ..motion })));
+        draw_native(&s, &points, false, true);
+        let r = s.wet_material_receipt().unwrap();
+        assert!(r.moved > 0 && r.continuous_dabs > 0);
+        assert_eq!((r.introduced, r.returned, r.picked, r.deposited, r.fixed), (0, 0, 0, 0, 0));
+        let after = actual(&s);
+        let retained = planes::validate_full(extent, after.raw.as_ref().unwrap()).unwrap();
+        assert_eq!(retained, stock);
+        assert_eq!(s.current_brush(), brush);
+        assert_eq!(s.color(), colour);
+        (after, r)
+    };
+    let neutral = pass(0);
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s), before);
+    let guided = pass(t::ONE);
+    assert_ne!(guided.0.raw, neutral.0.raw);
+    assert_ne!(guided.0.visible, neutral.0.visible);
+    assert_eq!(guided.1.continuous_dabs, neutral.1.continuous_dabs);
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s), before);
+    assert!(s.redo().is_some());
+    assert_eq!(actual(&s), guided.0);
+    // Guidance alone is not a flow source and cannot spend a disabled
+    // drag or an uncharged stroke. Preserve exact previous owner and history.
+    assert!(s.set_wet_material_settings(Some(WetSettings { drag: 0, bristle_drag_guidance: t::ONE, ..motion })));
+    let history = s.shared.lock().canvas.as_ref().unwrap().history_at();
+    draw_native(&s, &points, false, false);
+    assert_eq!(actual(&s), guided.0);
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().history_at(), history);
+    assert_eq!(gpu.errors(), 0);
+}
+
 fn native_bundle_cohesion_fixture(mode: Option<bool>) {
     let gpu = gpu().expect("native paired bundle contact requires GPU"); // i18n: literal
     let s = new_canvas(&gpu, 96, 96);

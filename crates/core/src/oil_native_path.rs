@@ -211,7 +211,7 @@ where
         let (x, y, w, h) = roi.xywh();
         let tangent = previous.map_or([0., 0.], |p| [item.dab.center[0] - p[0], item.dab.center[1] - p[1]]);
         previous = Some(item.dab.center);
-        let motion = planes::directional_motion(tangent, t::ONE).map_err(|_| Error::Transport)?;
+        let motion = item.tip.drag_motion(tangent).map_err(|_| Error::Transport)?;
         let allowed = vec![true; roi.pixels()]; // native owner explicitly refuses even partial selections
         let mut contact = planes::raster_contact_with_pressure(
             extent,

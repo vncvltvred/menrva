@@ -126,6 +126,150 @@ fn ordinary_and_chronological_fresh_actual_dab_flow_share_one_response_budget() 
 }
 
 #[test]
+fn actual_final_bristles_guide_one_shared_native_face_budget_without_blocked_credit() {
+    use menrva_engine::oil_bristle::{BrushContact, Layout, MASK_RADIUS_SCALE, Parameters, Pose};
+    use menrva_engine::oil_bristle_continuous::ContinuousBrush;
+    // Genuine admitted, causally deformed canvas-space footprint. The two
+    // native material kernels receive the same actual final analytic lobes.
+    let mut coarse = BrushContact::new(Parameters { layout: Layout::Flat, ..Parameters::default() }).unwrap();
+    let mut continuous = ContinuousBrush::with_contact_controls(512, 700).unwrap();
+    let pose = Pose {
+        position: [5.5, 6.5],
+        radius_px: 6.,
+        pressure: 0.9,
+        tilt: 0.,
+        azimuth: 0.,
+        ferrule_angle: -std::f64::consts::FRAC_PI_4,
+        time_ms: 0.,
+        break_before: false,
+    };
+    let first = continuous.advance(coarse.advance(pose).unwrap()).unwrap();
+    let second =
+        continuous.advance(coarse.advance(Pose { position: [6.5, 6.5], time_ms: 20., ..pose }).unwrap()).unwrap();
+    let tip = Tip::continuous_with_drag_guidance(&second, ONE).unwrap();
+    let motion = tip.drag_motion([1., 0.]).unwrap();
+    assert!(motion.x > 0 && motion.y != 0);
+    assert_eq!(motion.x.unsigned_abs() + motion.y.unsigned_abs(), ONE);
+    let extent = Extent::new(13, 13).unwrap();
+    let dab = |x: f32, y: f32| Dab {
+        center: [x, y],
+        radius: (pose.radius_px * MASK_RADIUS_SCALE) as f32,
+        roundness: 1.,
+        angle: 0.,
+        alpha: 1.,
+        opacity: 1.,
+        flip: [false; 2],
+    };
+    let ordinary = dab(6.5, 6.5);
+    let roi = planes::dab_roi(extent, ordinary).unwrap().unwrap();
+    let raster = planes::raster_contact(extent, roi, ordinary, tip, &vec![true; roi.pixels()], motion).unwrap();
+    let (ox, oy, w, h) = roi.xywh();
+    assert_eq!((ox, oy, w, h), (0, 0, 13, 13));
+    // Locate a true fully interior engaged donor from the final raster,
+    // rather than assuming that an ellipse covers the brush centroid.
+    let mut donor = (0u32, 0u32, 0u16);
+    for y in 2..11 {
+        for x in 2..11 {
+            let touch = raster.touch()[(y * 13 + x) as usize];
+            if touch > donor.2 {
+                donor = (x, y, touch);
+            }
+        }
+    }
+    assert!(donor.2 > 0);
+    let cap = u32::from(donor.2) * 4; // fresh Neat donor 4096, full drag
+    let east = cap * u32::from(motion.x.unsigned_abs()) / u32::from(ONE);
+    let vertical = cap * u32::from(motion.y.unsigned_abs()) / u32::from(ONE);
+    assert!(east > 0 && vertical > 0 && east + vertical <= cap);
+    let r = rates(ONE, 0, ONE, 0);
+    let brush = BrushLoad::empty(65535).unwrap();
+
+    let run = |blocked: bool, strength: u16, legacy: bool| {
+        let y = if blocked { if motion.y > 0 { 12 } else { 0 } } else { donor.1 };
+        let shift = y as f32 - donor.1 as f32;
+        let mut book = Layer::empty(Owner::new(83, 0, extent, PALETTE_LAYOUT).unwrap()).unwrap();
+        let index = book.index(donor.0, y).unwrap();
+        let stock = Stock::new([2048, 0, 0, 0, 2048]).unwrap();
+        let mut supply = book.fresh_supply(stock, Formulation::default(), 0.5, 1., 0.5).unwrap();
+        let id = book.deposit(book.owner(), &mut supply, index, true, stock.volume()).unwrap().cohort;
+        assert_eq!(book.cohort(id).unwrap().workability_q16(), u16::MAX);
+        let original = book.encode();
+        let first_tip = if legacy {
+            Tip::continuous(&first)
+        } else {
+            Tip::continuous_with_drag_guidance(&first, strength).unwrap()
+        };
+        let second_tip = if legacy {
+            Tip::continuous(&second)
+        } else {
+            Tip::continuous_with_drag_guidance(&second, strength).unwrap()
+        };
+        let d = [
+            ContactDab { dab: dab(5.5, 6.5 + shift), tip: first_tip },
+            ContactDab { dab: dab(6.5, 6.5 + shift), tip: second_tip },
+        ];
+        assert_eq!(d[0].tip.drag_motion([0., 0.]).unwrap(), Motion::default());
+        let signed = d[1].tip.drag_motion([1., 0.]).unwrap();
+        // Same relative pixel to the actual ellipse after translating a
+        // whole number of cells. The blocked face is a physical canvas
+        // boundary; no hidden renormalization of its directional credit.
+        let rr = planes::dab_roi(extent, d[1].dab).unwrap().unwrap();
+        let projected =
+            planes::raster_contact(extent, rr, d[1].dab, d[1].tip, &vec![true; rr.pixels()], signed).unwrap();
+        let (x0, y0, ww, _) = rr.xywh();
+        assert_eq!(projected.touch()[((y - y0) * ww + donor.0 - x0) as usize], donor.2);
+        let bounds = bounds(extent, &d).unwrap().unwrap();
+        let raw = book.projection(bounds.captured).unwrap();
+        let actual = stroke(extent, bounds, raw.clone(), &d, brush, r, &mut Renderer::default()).unwrap().unwrap();
+        let chronological = cohort_path::cohort_stroke(
+            extent,
+            bounds,
+            &raw,
+            &book,
+            book.owner(),
+            None,
+            65535,
+            &d,
+            r,
+            &mut Renderer::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let expected_e = cap * u32::from(signed.x.unsigned_abs()) / u32::from(ONE);
+        let expected_y = if blocked { 0 } else { cap * u32::from(signed.y.unsigned_abs()) / u32::from(ONE) };
+        let moved = expected_e + expected_y;
+        assert_eq!(actual.raw, chronological.raw);
+        assert_eq!(actual.report.moved, u64::from(moved));
+        assert_eq!(actual.load_after, brush);
+        assert_eq!((actual.report.picked, actual.report.deposited, actual.report.fixed), (0, 0, 0));
+        assert_eq!(at(&actual.raw, donor.0, y).mobile().volume(), 4096 - moved);
+        assert_eq!(at(&actual.raw, donor.0 + 1, y).mobile().volume(), expected_e);
+        if !blocked && signed.y != 0 {
+            let destination = (y as i32 + i32::from(signed.y.signum())) as u32;
+            assert_eq!(at(&actual.raw, donor.0, destination).mobile().volume(), expected_y);
+        }
+        let flow = chronological.flow.as_ref().unwrap();
+        assert_eq!(flow.moved, u64::from(moved));
+        assert_eq!(flow.signed, [i64::from(expected_e), i64::from(expected_y) * i64::from(signed.y.signum())]);
+        assert_eq!(chronological.prepared.after().cohort(id), book.cohort(id));
+        assert_eq!(chronological.prepared.after().cohort_custody(id), book.cohort_custody(id));
+        assert_eq!(chronological.prepared.after().custody(), book.custody());
+        assert_eq!(chronological.prepared.after().clock(), 0);
+        assert_eq!(book.encode(), original);
+        assert_eq!(actual.raw.film().unwrap().totals(&brush), raw.film().unwrap().totals(&brush));
+        (actual.raw, actual.visible, actual.report)
+    };
+    let neutral = run(false, 0, false);
+    assert_eq!(neutral, run(false, 0, true));
+    let guided = run(false, ONE, false);
+    assert_ne!(guided.0, neutral.0);
+    assert_eq!(guided.2.moved, u64::from(east + vertical));
+    let blocked = run(true, ONE, false);
+    assert_eq!(blocked.2.moved, u64::from(east));
+    assert_eq!(guided.2.moved - blocked.2.moved, u64::from(vertical));
+}
+
+#[test]
 fn shared_response_cap_leaves_fixed_height_and_headroom_custody() {
     let mut field = Film::empty(3, 3).unwrap();
     let mobile = Stock::new([400, 0, 0, 0, 400]).unwrap();

@@ -637,22 +637,78 @@ pub(crate) trait AnalyticContact {
     fn normal_load(&self) -> Option<f64> {
         None
     }
+    /// Optional real final continuous-ellipse orientation. Geometry-only
+    /// fixtures without that authority do not invent a directional tensor.
+    fn drag_anisotropy(&self) -> Option<[f64; 2]> {
+        None
+    }
 }
 #[derive(Clone, Copy)]
 pub struct Tip<'a> {
     side: usize,
     alpha: &'a [u8],
     continuous: Option<&'a dyn AnalyticContact>,
+    drag_guidance: [f64; 2],
 }
 impl<'a> Tip<'a> {
     pub fn new(side: usize, alpha: &'a [u8]) -> Result<Self, Error> {
         if side == 0 || side > 256 || alpha.len() != side * side {
             return Err(Error::Contact);
         }
-        Ok(Self { side, alpha, continuous: None })
+        Ok(Self { side, alpha, continuous: None, drag_guidance: [0.; 2] })
     }
     pub(crate) fn continuous(footprint: &'a dyn AnalyticContact) -> Self {
-        Self { side: 0, alpha: &[], continuous: Some(footprint) }
+        Self { side: 0, alpha: &[], continuous: Some(footprint), drag_guidance: [0.; 2] }
+    }
+    /// Prepare a bounded dimensionless directional descriptor ONCE for the
+    /// exact footprint. Zero retains the original no-tensor native path.
+    pub(crate) fn continuous_with_drag_guidance(
+        footprint: &'a dyn AnalyticContact,
+        strength: u16,
+    ) -> Result<Self, Error> {
+        let mut tip = Self::continuous(footprint);
+        if strength == 0 {
+            return Ok(tip);
+        }
+        if strength > ONE {
+            return Err(Error::Contact);
+        }
+        let [q, r] = footprint.drag_anisotropy().ok_or(Error::Contact)?;
+        let norm = q.hypot(r);
+        if !norm.is_finite() || norm > 1. + 1e-12 {
+            return Err(Error::Contact);
+        }
+        if norm > 1e-12 {
+            // I + factor * [[q,r],[r,-q]] is positive definite with
+            // eigenvalues in [0.5,1.5]. The normalization below deliberately
+            // keeps the original cardinal drag budget, not an extra drive.
+            let factor = 0.5 * f64::from(strength) / f64::from(ONE) / norm.max(1.);
+            tip.drag_guidance = [factor * q, factor * r];
+        }
+        Ok(tip)
+    }
+    pub(crate) fn drag_motion(self, delta: [f32; 2]) -> Result<Motion, Error> {
+        if self.drag_guidance == [0.; 2] {
+            return directional_motion(delta, ONE);
+        }
+        if delta.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Contact);
+        }
+        let [x, y] = delta.map(f64::from);
+        let [q, r] = self.drag_guidance;
+        let u = (1. + q) * x + r * y;
+        let v = r * x + (1. - q) * y;
+        let sum = u.abs() + v.abs();
+        if sum == 0. {
+            return Ok(Motion::default());
+        }
+        // Same original quantization and exactly one signed Q10 L1 budget
+        // regardless of the actual distance, deformation or room at faces.
+        signed_parts(
+            [u.signum() as f32, v.signum() as f32],
+            u.abs() * f64::from(ONE) / sum,
+            v.abs() * f64::from(ONE) / sum,
+        )
     }
     pub(crate) fn normal_load(self) -> Option<f64> {
         self.continuous.and_then(|f| f.normal_load())
@@ -1182,6 +1238,48 @@ mod tests {
             let m = exact_motion([a, -(1.0 - a)]).unwrap();
             assert_eq!(m.x.unsigned_abs() + m.y.unsigned_abs(), ONE);
         }
+    }
+
+    #[test]
+    fn final_shape_guided_motion_remains_one_cardinal_budget_and_requires_authority() {
+        struct Shape(Option<[f64; 2]>);
+        impl AnalyticContact for Shape {
+            fn raster(&self, _: [f64; 2], _: f64, rect: Rect) -> Result<Vec<f32>, Error> {
+                Ok(vec![1.; rect.pixels()])
+            }
+            fn drag_anisotropy(&self) -> Option<[f64; 2]> {
+                self.0
+            }
+        }
+        let shape = Shape(Some([0., 0.6]));
+        let guided = Tip::continuous_with_drag_guidance(&shape, ONE).unwrap();
+        // Independent 45-degree 2:1 ellipse q=[0,3/5]. True magnitude
+        // ratio is 10:3, then Q10 cardinal sum gives [788,236].
+        assert_eq!(guided.drag_motion([1., 0.]), Ok(Motion { x: 788, y: 236 }));
+        assert_eq!(guided.drag_motion([-1., 0.]), Ok(Motion { x: -788, y: -236 }));
+        assert_eq!(guided.drag_motion([0., 1.]), Ok(Motion { x: 236, y: 788 }));
+        assert_eq!(guided.drag_motion([0., 0.]), Ok(Motion::default()));
+        let neutral = Tip::continuous_with_drag_guidance(&shape, 0).unwrap();
+        let circular = Shape(Some([0., 0.]));
+        let isotropic = Tip::continuous_with_drag_guidance(&circular, ONE).unwrap();
+        for x in -64..=64 {
+            for y in -64..=64 {
+                let delta = [x as f32, y as f32];
+                let old = directional_motion(delta, ONE).unwrap();
+                assert_eq!(neutral.drag_motion(delta), Ok(old));
+                assert_eq!(isotropic.drag_motion(delta), Ok(old));
+                let m = guided.drag_motion(delta).unwrap();
+                let total = m.x.unsigned_abs() + m.y.unsigned_abs();
+                assert_eq!(total, if x == 0 && y == 0 { 0 } else { ONE });
+                assert_eq!(guided.drag_motion([-delta[0], -delta[1]]), Ok(Motion { x: -m.x, y: -m.y }));
+            }
+        }
+        assert!(Tip::continuous_with_drag_guidance(&Shape(None), ONE).is_err());
+        assert!(Tip::continuous_with_drag_guidance(&Shape(Some([f64::NAN, 0.])), ONE).is_err());
+        assert!(Tip::continuous_with_drag_guidance(&Shape(Some([1.1, 0.])), ONE).is_err());
+        assert!(Tip::continuous_with_drag_guidance(&shape, ONE + 1).is_err());
+        assert_eq!(guided.drag_motion([f32::INFINITY, 0.]), Err(Error::Contact));
+        assert_eq!(Tip::new(1, &[255]).unwrap().drag_motion([1., 0.]), Ok(Motion { x: ONE as i16, y: 0 }));
     }
 
     #[test]

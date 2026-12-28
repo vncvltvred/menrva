@@ -147,6 +147,25 @@ impl Footprint {
     pub fn pressure(&self) -> f64 {
         self.pressure
     }
+    /// Traceless orientation descriptor of the FINAL bounded, deformed
+    /// canvas-space contact ellipses. Each engaged ellipse contributes its
+    /// normalized squared-radius anisotropy, weighted by its own area and
+    /// engagement. This is geometric, not a measured fluid mobility tensor.
+    /// A circular or unengaged footprint supplies no directional preference.
+    pub fn drag_anisotropy(&self) -> [f64; 2] {
+        let mut sum = [0.; 2];
+        let mut weight = 0.;
+        for lobe in self.lobes.iter().filter(|l| l.engagement > 0.) {
+            let [a, b] = lobe.radii;
+            let (s, c) = lobe.angle.sin_cos();
+            let w = a * b * lobe.engagement;
+            let q = (a * a - b * b) / (a * a + b * b);
+            sum[0] += w * q * (c * c - s * s);
+            sum[1] += w * q * 2. * s * c;
+            weight += w;
+        }
+        if weight > 0. { mul(sum, 1. / weight) } else { [0.; 2] }
+    }
     /// Dimensionless relative geometric occupancy, NOT material or native pressure.
     pub fn coverage_at(&self, at: [f64; 2]) -> f64 {
         if self.peak <= 0. || !finite2(at) {
@@ -811,6 +830,64 @@ mod tests {
             residual |= new.compression != target;
         }
         assert!(residual);
+    }
+
+    #[test]
+    fn actual_final_ellipse_orientation_is_bounded_unoriented_and_uses_deformation() {
+        let lobe = Lobe { radii: [0.5, 0.25], angle: std::f64::consts::FRAC_PI_4, engagement: 1., ..Lobe::default() };
+        let mut f = Footprint { lobes: [Lobe::default(); BUNDLES], peak: 1., pressure: 1. };
+        f.lobes[0] = lobe;
+        let q = f.drag_anisotropy();
+        assert!(q[0].abs() < 1e-12 && (q[1] - 0.6).abs() < 1e-12);
+        f.lobes[0].angle += std::f64::consts::PI;
+        let reverse = f.drag_anisotropy();
+        assert!((reverse[0] - q[0]).abs() < 1e-12 && (reverse[1] - q[1]).abs() < 1e-12);
+        f.lobes[0] = lobe;
+        f.lobes[1] = Lobe { angle: -std::f64::consts::FRAC_PI_4, ..lobe };
+        assert!(norm(f.drag_anisotropy()) < 1e-12);
+        f.lobes[1].engagement = 0.;
+        f.lobes[0].radii = [0.5, 0.5];
+        assert_eq!(f.drag_anisotropy(), [0.; 2]);
+        f.lobes[0].engagement = 0.;
+        assert_eq!(f.drag_anisotropy(), [0.; 2]);
+
+        // Two actual continuous builders see the identical coarse input.
+        // Only the actual final directional ellipse warp differs.
+        let (mut coarse, _) = make();
+        let mut plain = ContinuousBrush::with_contact_controls(0, 700).unwrap();
+        let mut ribbon = ContinuousBrush::with_contact_controls(MAX_RIBBON_STRAIN, 700).unwrap();
+        let first = coarse.advance(pose(0., 0., 0.9)).unwrap();
+        let a = plain.advance(first).unwrap();
+        let b = ribbon.advance(first).unwrap();
+        assert!(norm(add(a.drag_anisotropy(), mul(b.drag_anisotropy(), -1.))) < 1e-12);
+        let next = coarse.advance(pose(10., 50., 0.9)).unwrap();
+        let a = plain.advance(next).unwrap();
+        let b = ribbon.advance(next).unwrap();
+        let qa = a.drag_anisotropy();
+        let qb = b.drag_anisotropy();
+        assert!(norm(add(qa, mul(qb, -1.))) > 0.01);
+        assert!(norm(qa) <= 1. && norm(qb) <= 1.);
+        // Independent direct rotated-matrix construction from final lobes,
+        // not the coarse marks or a stored pre-warp brush angle.
+        let mut ref_sum = [0.; 2];
+        let mut ref_weight = 0.;
+        for l in b.lobes.iter().filter(|l| l.engagement > 0.) {
+            let [a, b] = l.radii;
+            let (s, c) = l.angle.sin_cos();
+            let u = [a * c, a * s];
+            let v = [-b * s, b * c];
+            let xx = u[0] * u[0] + v[0] * v[0];
+            let yy = u[1] * u[1] + v[1] * v[1];
+            let xy = u[0] * u[1] + v[0] * v[1];
+            let w = a * b * l.engagement;
+            ref_sum[0] += w * (xx - yy) / (xx + yy);
+            ref_sum[1] += w * (2. * xy) / (xx + yy);
+            ref_weight += w;
+        }
+        let exact = mul(ref_sum, 1. / ref_weight);
+        assert!(norm(add(qb, mul(exact, -1.))) < 1e-12);
+        let zero = coarse.advance(pose(10., 70., 0.)).unwrap();
+        assert_eq!(ribbon.advance(zero).unwrap().drag_anisotropy(), [0.; 2]);
     }
 
     #[test]

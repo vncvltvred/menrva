@@ -9,7 +9,9 @@
 use super::{Bounds, ContactDab, Error as PathError, bounds};
 use crate::oil_curing_cohorts::{self as age, FreshSupply, Layer, stroke};
 use crate::oil_render::{self, Renderer};
-use crate::oil_transport::{Motion, ONE, Rates};
+#[cfg(test)]
+use crate::oil_transport::ONE;
+use crate::oil_transport::{Motion, Rates};
 use crate::oil_transport_planes::{self as planes, Extent, Owner, Rect, Region};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,7 +210,7 @@ where
         let motion = if flow_enabled {
             let delta = previous.map_or([0., 0.], |p| [d.dab.center[0] - p[0], d.dab.center[1] - p[1]]);
             previous = Some(d.dab.center);
-            planes::directional_motion(delta, ONE)?
+            d.tip.drag_motion(delta)?
         } else {
             Motion::default()
         };
