@@ -2842,6 +2842,7 @@ dependencies = [
  "cosmic-text",
  "craft-plugin-host",
  "dhat",
+ "icu_normalizer",
  "image",
  "jni-sys 0.3.1",
  "libc",

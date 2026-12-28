@@ -55,6 +55,11 @@ craft-plugin-host = { path = "../craft-plugin-host", features = ["jit"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Canonical-equivalent Gallery Finder search/sort keys. The exact ICU version
+# and compiled NFC data are already locked through the existing URL stack.
+icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+
 [target.'cfg(windows)'.dependencies]
 # Stable same-opened-file identity for temporary-file custody on Windows.
 same-file = "=1.0.6"

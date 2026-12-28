@@ -5,6 +5,7 @@
 //! Native artwork opening still needs a handle-aware loader for layer/auxiliary data.
 
 use super::{ARTWORK_FILE, GONE, IMPORTING, MAKING, ORDER_FILE, STACK, STACK_FILE, UNTITLED};
+use icu_normalizer::ComposingNormalizer;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
@@ -35,6 +36,25 @@ const MAX_QUERY_TERMS: usize = 32;
 /// Check ownership before each fixed block of rows, never take the worker's
 /// owner lock for every individual title comparison.
 const QUERY_CANCEL_ROWS: usize = 64;
+
+/// Canonical-equivalent searchable and visible-title ordering keys, never
+/// written back to the authored title or the selected file identity. NFC
+/// before case conversion handles equivalent source forms, and NFC after
+/// case conversion handles new compositions (e.g. J + caron → ǰ).
+fn finder_key(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let nfc = ComposingNormalizer::new_nfc();
+    let lower = nfc.normalize(text).to_lowercase();
+    let normalized = nfc.normalize(&lower);
+    if matches!(&normalized, std::borrow::Cow::Borrowed(_)) {
+        drop(normalized);
+        lower
+    } else {
+        normalized.into_owned()
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -280,7 +300,7 @@ pub struct FinderRow {
     pub modified_ms: i64,
     pub turns: u32,
     searchable: String,
-    // Byte boundary of the already lowercased visible title, before any
+    // Byte boundary of the already NFC/lowercase/NFC visible title, before any
     // appended raw-name alias. Both fields are owned by this immutable row.
     sort_title_end: usize,
     identity: RowIdentity,
@@ -420,12 +440,13 @@ impl<F: Fn() -> bool> Scan<'_, F> {
         check_cancel(self.cancelled)?;
         // Keep the genuinely stored name searchable too (somebody may know an earlier export
         // name), without exposing it as a new file identity or rewriting any manifest. Sorting
-        // is only by the displayed title, not that search alias; reuse its lowercased prefix so
-        // comparisons need neither a second retained string nor allocations.
-        let mut searchable = title.to_lowercase();
+        // is only by the displayed title, not that alias; reuse its normalized prefix so
+        // comparisons need neither a second retained string nor allocations. Record the exact
+        // final UTF-8 byte boundary, which can expand or contract under NFC and lowercase.
+        let mut searchable = finder_key(&title);
         let sort_title_end = searchable.len();
         if generated && title != raw {
-            let alias = raw.to_lowercase();
+            let alias = finder_key(&raw);
             searchable.reserve(1 + alias.len());
             searchable.push(' ');
             searchable.push_str(&alias);
@@ -468,7 +489,7 @@ impl<F: Fn() -> bool> Scan<'_, F> {
             component: component.to_owned(),
             id: Identity::of(dir).map_err(|_| ReadFailure::Refused)?,
             descriptor,
-            searchable: title.to_lowercase(),
+            searchable: finder_key(&title),
             title,
         });
         let entries = self.enumerate(dir, Some(receipt));
@@ -647,8 +668,8 @@ impl FinderIndex {
         if text.len() > MAX_QUERY {
             return Err(FinderError::QueryTooLong);
         }
-        let lowered = text.to_lowercase();
-        let mut words: Vec<_> = lowered.split_whitespace().collect();
+        let key = finder_key(text);
+        let mut words: Vec<_> = key.split_whitespace().collect();
         words.sort_unstable();
         words.dedup();
         if words.len() > MAX_QUERY_TERMS {
@@ -1008,6 +1029,145 @@ mod tests {
     }
 
     #[test]
+    fn native_finder_nfc_keys_preserve_authored_titles_aliases_and_exact_stable_source_order() {
+        let f = Fixture::new();
+        f.artwork("decomposed", "CAFE\u{0301}", 16);
+        f.artwork("composed", "Café", 32);
+        f.artwork("unaccented", "Cafe", 48);
+        f.artwork("greek-decomposed", "\u{0399}\u{0308}\u{0301}", 64);
+        f.artwork("greek-composed", "\u{0390}", 80);
+        f.artwork("j-caron", "J\u{030C}", 96);
+        f.artwork("j-composed", "\u{01F0}", 112);
+        f.artwork("stack/leaf", "Leaf", 128);
+        f.write("stack/stack.json", br#"{"name":"A\u030A Stack"}"#);
+        let raw = "CAFE\u{0301}";
+        let display = "J\u{030C}";
+        f.write(
+            "generated/artwork.json",
+            &serde_json::to_vec(&serde_json::json!({
+                "name": raw, "generated_untitled_name": raw, "document":{"width":144,"height":32}
+            }))
+            .unwrap(),
+        );
+        f.artwork("growth", "Witness:\u{0344}", 160);
+        f.artwork("punctuation", "A—B", 176);
+        f.write(
+            "order.txt",
+            b"decomposed\ncomposed\nunaccented\ngreek-decomposed\ngreek-composed\nj-caron\nj-composed\nstack\ngenerated\ngrowth\npunctuation\n",
+        );
+        let before = tree(&f.0);
+        let index = FinderIndex::capture_with_untitled(f.0.clone(), || false, display).unwrap();
+        let widths = |text, dimensions, sort| {
+            index.query(text, dimensions, sort).unwrap().into_iter().map(|i| index.rows()[i].width).collect::<Vec<_>>()
+        };
+
+        assert_eq!(finder_key("ASCII A-B!"), "ascii a-b!");
+        assert_eq!(finder_key("CAFÉ"), "café");
+        assert_eq!(finder_key(raw), "café");
+        assert_eq!(finder_key("\u{0344}"), "\u{0308}\u{0301}");
+        assert_eq!(finder_key("\u{0344}").len(), 4); // canonical decomposition grows two bytes to four
+        assert_eq!(finder_key(display), "\u{01F0}"); // lowercase then NFC; three bytes contract to two
+        assert_eq!(finder_key("\u{0399}\u{0308}\u{0301}"), "\u{0390}");
+        assert_eq!(finder_key("\u{0391}\u{0313}\u{0300}\u{0345}"), "\u{1F82}");
+        assert_eq!(finder_key("Ａ—Ｂ"), "ａ—ｂ"); // no compatibility folding or punctuation removal
+
+        for equivalent in ["CAFÉ", raw] {
+            let source = widths(equivalent, None, FinderSort::GalleryOrder);
+            assert_eq!(source, [16, 32, 144]);
+            assert_eq!(widths(equivalent, None, FinderSort::Title), source);
+            assert_eq!(widths(equivalent, Some((32, 32)), FinderSort::Title), [32]);
+        }
+        assert_eq!(widths("cafe", None, FinderSort::Title), [48]);
+        assert_eq!(widths("\u{0390}", None, FinderSort::Title), [64, 80]);
+        assert_eq!(widths("\u{0399}\u{0308}\u{0301}", None, FinderSort::Title), [64, 80]);
+        assert_eq!(widths("\u{01F0}", None, FinderSort::Title), [96, 112, 144]);
+        assert_eq!(widths(display, None, FinderSort::Title), [96, 112, 144]);
+        assert_eq!(widths("Å leaf", None, FinderSort::Title), [128]);
+        assert_eq!(widths("A\u{030A} LEAF", None, FinderSort::Title), [128]);
+        assert_eq!(widths("Witness:\u{0344}", None, FinderSort::Title), [160]);
+        assert_eq!(widths("witness:\u{0308}\u{0301}", None, FinderSort::Title), [160]);
+        assert_eq!(widths("a—b", None, FinderSort::Title), [176]);
+        assert!(widths("a-b", None, FinderSort::Title).is_empty());
+        let row = |width| index.rows().iter().find(|row| row.width == width).unwrap();
+        assert_eq!(row(16).title, raw);
+        assert_eq!(row(32).title, "Café");
+        assert_eq!(row(128).stack_title(), Some("A\u{030A} Stack"));
+        assert_eq!(row(144).title, display);
+        assert_eq!(row(144).sort_title(), "\u{01F0}");
+        assert_eq!(row(144).sort_title_end, 2);
+        assert_eq!(row(144).searchable, "\u{01F0} café");
+        assert_eq!(row(160).title, "Witness:\u{0344}");
+        assert_eq!(tree(&f.0), before);
+    }
+
+    #[test]
+    fn native_finder_nfc_exact_normalized_key_budget_admits_only_complete_row() {
+        let f = Fixture::new();
+        let raw = "\u{0344}".repeat(256); // 512 raw bytes; 1,024 after NFC.
+        let display = "J\u{030C}".repeat(64); // 192 raw bytes; 128 after lowercase/NFC.
+        let stack_title = "\u{0399}\u{0308}\u{0301}".repeat(32); // 192 raw bytes; 64 normalized.
+        f.write(
+            "stack/leaf/artwork.json",
+            &serde_json::to_vec(&serde_json::json!({
+                "name":raw, "generated_untitled_name":raw, "document":{"width":32,"height":32}
+            }))
+            .unwrap(),
+        );
+        f.write("stack/stack.json", &serde_json::to_vec(&serde_json::json!({"name": stack_title})).unwrap());
+        let before = tree(&f.0);
+        let dir = open_root(&f.0.join("stack")).unwrap();
+
+        // Independently literal expected final normalized bytes, not an
+        // invocation of the implementation of finder_key being tested.
+        let expected_title_key = "\u{01F0}".repeat(64);
+        let expected_alias = "\u{0308}\u{0301}".repeat(256);
+        let expected_search = format!("{expected_title_key} {expected_alias}");
+        let expected_stack = "\u{0390}".repeat(32);
+        assert_eq!(
+            (display.len(), expected_title_key.len(), expected_alias.len(), expected_stack.len()),
+            (192, 128, 1024, 64)
+        );
+        let charge = 768
+            + 4 * ("leaf".len()
+                + display.len()
+                + expected_search.len()
+                + "stack".len()
+                + stack_title.len()
+                + expected_stack.len());
+        assert_eq!(charge, 7208);
+        let never_cancel = || false;
+        let scan = |used| Scan {
+            cancelled: &never_cancel,
+            untitled: &display,
+            coverage: FinderCoverage::default(),
+            remaining: MAX_READ,
+            used,
+            count: 0,
+        };
+        let mut exact = scan(MAX_RETAINED - charge);
+        let entry = exact.stack(&dir, "stack").unwrap();
+        assert_eq!(entry.rows.len(), 1);
+        let row = &entry.rows[0];
+        assert_eq!(row.title, display);
+        assert_eq!(row.sort_title(), expected_title_key);
+        assert_eq!(row.sort_title_end, 128);
+        assert_eq!(row.searchable, expected_search);
+        let stack = row.identity.stack.as_ref().unwrap();
+        assert_eq!(stack.title, stack_title);
+        assert_eq!(stack.searchable, expected_stack);
+        assert_eq!(exact.used, MAX_RETAINED);
+        assert_eq!(exact.count, 1);
+
+        let mut short = scan(MAX_RETAINED - charge + 1);
+        let refused = short.stack(&dir, "stack").unwrap();
+        assert!(refused.rows.is_empty());
+        assert_eq!(short.count, 0);
+        assert_eq!(short.used, MAX_RETAINED - charge + 1);
+        assert!(short.coverage.budget_limited);
+        assert_eq!(tree(&f.0), before);
+    }
+
+    #[test]
     fn finder_title_sort_uses_displayed_title_not_localized_search_alias_and_keeps_stable_ties() {
         let f = Fixture::new();
         let english = crate::DEFAULT_NAME;
@@ -1085,8 +1245,8 @@ mod tests {
         // Same old stable filtering/sort algorithm on this exact index,
         // including equal case-folded titles and tied modification times.
         let prior = |text: &str, dimensions: Option<(u32, u32)>, sort: FinderSort| {
-            let lowered = text.to_lowercase();
-            let mut words: Vec<_> = lowered.split_whitespace().collect();
+            let key = finder_key(text);
+            let mut words: Vec<_> = key.split_whitespace().collect();
             words.sort_unstable();
             words.dedup();
             let mut matches: Vec<_> = index
