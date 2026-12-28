@@ -19,7 +19,10 @@ a reconstructed spectrum. Import requirements are unchanged. The
 [Paired illuminant mismatch attribution](spectral-mismatch-attribution.md)
 keeps both admitted SPDs and the same observer, decomposing signed linear
 per-wavelength changes in within-condition mismatch without a spectral
-correction or a standardized metamerism index.
+correction or a standardized metamerism index. The separate Pigment Lab
+[Visible fluorescence study](visible-fluorescence-study.md) models an
+explicitly hypothetical longer-wavelength redistribution as outgoing
+power; it does not relax this lab's passive/nonfluorescent admission.
 
 ## Official datasets, optional and not bundled
 

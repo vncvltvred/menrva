@@ -21,6 +21,7 @@ use std::sync::Arc;
 mod backing_layers;
 mod coherent_film;
 mod conditioning;
+mod fluorescence;
 
 const SLOTS: usize = 4;
 const MODEL_MEDIUM: &str = "Authored virtual common medium (fixed state)";
@@ -139,6 +140,7 @@ pub(crate) struct PigmentPanel {
     report: Option<Report>,
     status: Option<String>,
     conditioning: conditioning::ConditioningPanel,
+    fluorescence: fluorescence::FluorescencePanel,
     #[cfg(test)]
     conditioning_rect: Option<Rect>,
     #[cfg(test)]
@@ -186,6 +188,7 @@ impl Default for PigmentPanel {
             report: None,
             status: None,
             conditioning: Default::default(),
+            fluorescence: Default::default(),
             #[cfg(test)]
             conditioning_rect: None,
             light_bytes: None,
@@ -789,6 +792,12 @@ impl PigmentPanel {
         if let Some(status) = &self.status {
             ui.label(status);
         }
+        self.fluorescence.show(
+            ui,
+            self.report.as_ref().map(|r| &r.film.reflectance),
+            self.light.as_ref(),
+            self.observer.as_ref(),
+        );
         let Some(report) = &self.report else {
             return None;
         };
@@ -1340,6 +1349,101 @@ mod tests {
         p.accept_protocol();
         assert!(p.pigments.iter().all(Option::is_none) && p.prepared.is_none() && p.depth_scale().is_none());
         assert!(p.light_bytes.is_some() && p.observer_bytes.is_some());
+    }
+
+    #[test]
+    fn native_visible_fluorescence_passive_parent_current_source_and_stale_refusal() {
+        use mix::fluorescence::{self as fluor, Light, Settings};
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut p = PigmentPanel::default();
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        assert_eq!(p.fluorescence.evidence().2, [0, 0]);
+        let at = p.fluorescence.button_rect(0).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let light = Light::synthetic(&[1.; mix::N]).unwrap();
+        let expected = fluor::compare(&[0.25; mix::N], &light, Settings::default()).unwrap();
+        assert_eq!(p.fluorescence.evidence().0, Some(&Ok(expected)));
+        assert_eq!(p.fluorescence.evidence().1, None);
+        assert_eq!(p.fluorescence.evidence().2, [1, 0]);
+        let at = p.fluorescence.button_rect(2).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert!(p.report.is_none() && p.fluorescence.evidence().0.is_none());
+        let at = p.calculate_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let base = p.report.as_ref().unwrap().film.reflectance;
+        let weights = p.weights;
+        let expected = fluor::compare(&base, &light, Settings::default()).unwrap();
+        let actual = p.fluorescence.evidence().0.unwrap().as_ref().unwrap();
+        assert_eq!(actual, &expected);
+        assert_eq!(actual.b().budget.emitted, 0.);
+        assert_eq!(p.fluorescence.evidence().2, [2, 0]);
+        let at = p.fluorescence.button_rect(5).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let actual = p.fluorescence.evidence().0.unwrap().as_ref().unwrap();
+        assert_eq!(actual.a().outgoing(), actual.a().elastic());
+        assert_eq!(actual.a().budget.emitted, 0.);
+        assert_eq!(p.report.as_ref().unwrap().film.reflectance, base);
+        assert_eq!(p.weights, weights);
+        assert_eq!(p.fluorescence.evidence().2, [3, 0]);
+        // Real parent source edit expires the current passive mixture.
+        let at = p.solo_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert!(p.report.is_none() && p.fluorescence.evidence().0.is_none());
+        let at = p.calculate_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let new_base = p.report.as_ref().unwrap().film.reflectance;
+        let expected =
+            fluor::compare(&new_base, &light, Settings { yield_fraction: 0., ..Settings::default() }).unwrap();
+        assert_eq!(p.fluorescence.evidence().0, Some(&Ok(expected)));
+        let at = p.fluorescence.button_rect(6).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let expected = fluor::compare(&[0.25; mix::N], &light, Settings::default()).unwrap();
+        assert_eq!(p.fluorescence.evidence().0, Some(&Ok(expected)));
+        assert_eq!(p.report.as_ref().unwrap().film.reflectance, new_base);
+        let at = p.fluorescence.button_rect(0).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert!(p.fluorescence.evidence().0.is_none());
+        assert!(p.prepared_palette().is_none());
+    }
+
+    #[test]
+    #[ignore = "needs original local CIE D65 and 1931 2° files via PROCRAFT_PIGMENT_D65_CSV and PROCRAFT_PIGMENT_CMF_CSV"]
+    fn native_visible_fluorescence_exact_cie_direct_power_and_clear() {
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut p = PigmentPanel::default();
+        let light = std::env::var_os("PROCRAFT_PIGMENT_D65_CSV").unwrap();
+        let observer = std::env::var_os("PROCRAFT_PIGMENT_CMF_CSV").unwrap();
+        p.import_light("CIE D65 original", &read_file(std::path::Path::new(&light)).unwrap()).unwrap();
+        p.import_observer("CIE 1931 original", &read_file(std::path::Path::new(&observer)).unwrap()).unwrap();
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        let at = p.fluorescence.button_rect(0).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert!(p.fluorescence.evidence().1.is_none());
+        let at = p.fluorescence.button_rect(4).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let d = p.fluorescence.evidence().1.unwrap().unwrap();
+        assert_eq!((d.elastic_a.rgb, d.total_a.rgb, d.total_b.rgb), (0x898989, 0xcfd07a, 0x878d00));
+        assert!(!d.total_b.in_gamut);
+        assert_eq!(p.fluorescence.evidence().2, [2, 1]);
+        assert!(p.import_light("Misleading D65", &fake_light()).is_err());
+        assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        assert_eq!(p.fluorescence.evidence().1, Some(Ok(d)));
+        assert_eq!(p.fluorescence.evidence().2, [2, 1]);
+        let at = p.clear_cie_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert!(p.fluorescence.evidence().0.is_none() && p.fluorescence.evidence().1.is_none());
+        let at = p.fluorescence.button_rect(3).unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        assert!(p.fluorescence.evidence().0.unwrap().is_ok());
+        assert!(p.fluorescence.evidence().1.is_none());
+        assert_eq!(p.fluorescence.evidence().2, [3, 1]);
+        assert!(p.prepared_palette().is_none());
     }
 
     /// External original public CIE tables are not bundled or fabricated by
