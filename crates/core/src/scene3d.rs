@@ -1192,12 +1192,14 @@ const REACH_GROWN: usize = 2;
 /// picked.
 const MESHES_SELECTED: &str = crate::message!("select meshes");
 
-/// Which part a texel of a `side` square texture holds texture coordinates `uv`: the coordinates
-/// wrapped into the texture, rows running down from v = 1.
+/// The discrete raw texel at file coordinates `uv`, for a fill/selection seed
+/// or a colour read, not the filtered/lit viewport sample. Flip the vertical
+/// coordinate before wrapping, as project.wgsl and mesh_selection.wgsl do:
+/// integer v repeats at the first row, just as integer u does at the first column.
 fn texel_of(uv: [f32; 2], side: u32) -> (u32, u32) {
     let wrap = |t: f32| t - t.floor();
     let along = |t: f32| ((t * side as f32) as u32).min(side.saturating_sub(1));
-    (along(wrap(uv[0])), along(1.0 - wrap(uv[1])))
+    (along(wrap(uv[0])), along(wrap(1.0 - uv[1])))
 }
 
 /// What undo and redo call a tile chosen, and the layer's row chosen again.
@@ -6685,6 +6687,166 @@ mod tests {
         let flipped = super::PicturePlace { half: [-40.0, 20.0], ..place };
         let [x, _] = flipped.to_picture((80, 40));
         assert!((x[0] * 120.0 + x[1] * 90.0 + x[2]).abs() < 1e-3);
+    }
+
+    /// A genuine nondegenerate UV chart whose middle lies at the repeating V
+    /// boundary. The camera looks from +z exactly at that point; the chart
+    /// crosses the seam inside the visible face, not just at a silhouette.
+    fn uv_seam_session(centre: f32) -> std::sync::Arc<CanvasSession> {
+        let lo = centre - 0.5;
+        let hi = centre + 0.5;
+        let obj = format!(
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+                            vt 0.25 {lo}\nvt 0.75 {lo}\nvt 0.75 {hi}\nvt 0.25 {hi}\n\
+                            vn 0 0 1\nf 1/1/1 2/2/1 3/3/1 4/4/1\n"
+        );
+        let s = CanvasSession::open_model(obj.into_bytes(), "seam.obj".into(), Vec::new(), "Seam".into(), 64).unwrap();
+        {
+            let mut st = s.shared.lock();
+            st.window_size = (200, 200);
+            st.scene.as_mut().unwrap().orbit =
+                Some(super::Orbit { target: [0.0; 3], rotation: [0.0, 0.0, 0.0, 1.0], distance: 6.0, fov: 0.9 });
+        }
+        s
+    }
+
+    #[test]
+    fn raw_model_texel_flip_before_wrap_matches_integer_and_negative_repeats() {
+        let at = super::texel_of;
+        for side in [0, 1, 17, 64, 137, 1024, 4096] {
+            for k in -2048..=2048 {
+                assert_eq!(at([k as f32, k as f32], side), (0, 0));
+            }
+        }
+        for (uv, expected) in [
+            ([0.25, 0.25], (16, 48)),
+            ([1.25, 1.25], (16, 48)),
+            ([-0.25, -0.25], (48, 16)),
+            ([-1.25, -1.25], (48, 16)),
+            ([0.5, -0.0], (32, 0)),
+            ([0.5, f32::from_bits(1)], (32, 0)),
+            ([0.5, 1.0f32.next_down()], (32, 0)),
+            ([0.5, 1.0f32.next_up()], (32, 63)),
+            ([0.5, (-1.0f32).next_up()], (32, 0)),
+        ] {
+            assert_eq!(at(uv, 64), expected, "{uv:?}");
+        }
+        // An actual ray hit feeds the same CPU seed used by Auto Selection,
+        // ColorDrop and layer picking, with both adjacent sides distinct.
+        for centre in [-2.0f32, -1.0, 0.0, 1.0, 2.0] {
+            let s = uv_seam_session(centre);
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let hit = scene.surface_at(100.0, 100.0, st.window_size).unwrap();
+            assert_eq!(hit.uv, [0.5, centre]);
+            assert_eq!(st.scene_texel(100.0, 100.0), Some((32, 0)));
+            assert_eq!(st.window_texel(100.0, 100.0), Some((32, 0)));
+            let above = scene.surface_at(100.0, 99.0, st.window_size).unwrap();
+            let below = scene.surface_at(100.0, 101.0, st.window_size).unwrap();
+            assert!(above.uv[1] > centre && below.uv[1] < centre);
+            assert!(st.window_texel(100.0, 99.0).unwrap().1 >= 32);
+            assert!(st.window_texel(100.0, 101.0).unwrap().1 < 32);
+            assert_eq!(st.window_texel(0.0, 0.0), None);
+        }
+    }
+
+    #[test]
+    fn native_model_repeat_seam_uses_first_raw_row_for_pick_selection_and_pour() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MODEL REPEAT SEAM GPU");
+        };
+        const TOP: [u8; 4] = [255, 0, 0, 255];
+        const BOTTOM: [u8; 4] = [0, 0, 255, 255];
+        const FILLED: [u8; 4] = [0, 255, 0, 255];
+        let bands = |top: [u8; 4]| [top.repeat(64 * 32), BOTTOM.repeat(64 * 32)].concat();
+        for centre in [-1.0f32, 0.0, 1.0] {
+            let s = uv_seam_session(centre);
+            assert!(s.set_model_texture(0, 0, bands(TOP)));
+            {
+                let mut st = s.shared.lock();
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            frame(&s, 200);
+            let centre_pick = s.pick(100.0, 100.0, 9).unwrap();
+            assert_eq!(centre_pick.rgb, Some(0xff0000));
+            assert_eq!(
+                centre_pick.pixels.len(),
+                9 * 9 * 4,
+                "the existing lit viewport loupe still accompanies the raw texel"
+            );
+            assert_eq!(s.pick(100.0, 99.0, 1).unwrap().rgb, Some(0x0000ff));
+            assert_eq!(s.pick(100.0, 101.0, 1).unwrap().rgb, Some(0xff0000));
+            assert_eq!(s.pick(0.0, 0.0, 1).unwrap().rgb, None);
+
+            // Independently exercise the real shader's explicit fract(1-v)
+            // rather than deriving its result from texel_of. A constant V=0
+            // visible chart makes the fragment's seam exact, not an interpolator
+            // rounding near the boundary. It is only the shader read witness;
+            // the actual edit fixture above uses a full nondegenerate chart.
+            if centre == 0.0 {
+                let obj = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+                           vt 0.25 0\nvt 0.75 0\nvn 0 0 1\nf 1/1/1 2/2/1 3/2/1 4/1/1\n";
+                let mesh = menrva_engine::mesh::read_obj(obj, None).unwrap();
+                let mut view = menrva_gpu::MeshView::with_samples(&gpu, &mesh, 64, wgpu::TextureFormat::Rgba8Unorm, 1);
+                view.orbit = s.shared.lock().scene.as_ref().unwrap().orbit().unwrap();
+                let side = 201;
+                let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("actual model seen seam"),
+                    size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let output = target.create_view(&Default::default());
+                let mut encoder = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("actual seam fs_seen") });
+                {
+                    let st = s.shared.lock();
+                    let source = st.canvas.as_ref().unwrap().composite_view();
+                    view.draw_seen(&gpu, &mut encoder, 0, source, &output, side, side);
+                }
+                gpu.queue.submit([encoder.finish()]);
+                let image = menrva_gpu::read_texture(&gpu, &target, side, side).unwrap();
+                let middle = ((side / 2 * side + side / 2) * 4) as usize;
+                assert_eq!(&image[middle..middle + 4], &TOP, "actual fs_seen's first row");
+                assert_eq!(&image[..4], &[0; 4]);
+            }
+
+            s.select_by_colour(100.0, 100.0, 0.0, crate::SelectionJoin::Add, false);
+            {
+                let st = s.shared.lock();
+                let mask = st.selection.as_ref().unwrap();
+                assert_eq!((mask.width, mask.height), (64, 64));
+                assert!(mask.data[..64 * 32].iter().all(|&a| a == 255));
+                assert!(mask.data[64 * 32..].iter().all(|&a| a == 0));
+            }
+            s.select_none();
+            let read = || {
+                let st = s.shared.lock();
+                st.canvas.as_ref().unwrap().read_layer(st.gpu.as_ref().unwrap(), st.doc.current()).unwrap()
+            };
+            assert_eq!(read(), bands(TOP));
+            assert!(s.pour_begin(100.0, 100.0, 0.0, 1.0, 0.0, 0.0));
+            s.pour_end(true, None);
+            frame(&s, 200);
+            assert_eq!(read(), bands(FILLED), "actual seed paints the first band and leaves last row alone");
+            assert!(s.undo().is_some());
+            frame(&s, 200);
+            assert_eq!(read(), bands(TOP));
+            assert!(s.redo().is_some());
+            frame(&s, 200);
+            assert_eq!(read(), bands(FILLED));
+            assert_eq!((s.texture_set(), s.model_channel()), (0, 0));
+        }
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE MODEL REPEAT SEAM EXECUTED: actual shader, negative/zero/positive seam pick, selection, pour and history"
+        );
     }
 
     #[test]
