@@ -32,4 +32,10 @@ struct ReferencePictureCustody {
         cancel()
         revision = UUID()
     }
+
+    /// A retained pane may now have a different index. A restoration follows only its accepted
+    /// picture revision and the native receipt checked at its current, still-owned index.
+    func acceptsRestoration(_ restoredRevision: UUID, stillOwned: () -> Bool) -> Bool {
+        revision == restoredRevision && stillOwned()
+    }
 }

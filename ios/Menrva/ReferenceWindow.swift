@@ -206,15 +206,22 @@ final class ReferencePane: Identifiable {
         canvasView = w.canvasView
         imageView = w.imageView
         on = w.shown
-        let index = index
-        let revision = pictureCustody.revision
-        let model = model
-        DispatchQueue.global(qos: .utility).async { [weak self, weak model] in
-            let picture = session.referencePictureAt(index: index).flatMap { Self.decode($0) }
-            DispatchQueue.main.async { [weak model] in
-                guard let self, let model, let picture, model.session === session,
-                      self.index == index, model.reference.owns(self), self.pictureCustody.revision == revision else { return }
-                self.image = picture
+        // Capture the immutable native storage owner now, before an earlier pane can close and
+        // renumber this one. Copy and decode its bytes on the worker, not the UI thread.
+        if let snapshot = session.referencePictureSnapshotAt(index: index) {
+            let revision = pictureCustody.revision
+            let model = model
+            DispatchQueue.global(qos: .utility).async { [weak self, weak model, weak session] in
+                guard self != nil, session != nil else { return }
+                let picture = Self.decode(snapshot.png())
+                DispatchQueue.main.async { [weak self, weak model, weak session] in
+                    guard let self, let model, let session, let picture, model.session === session,
+                          self.pictureCustody.acceptsRestoration(revision, stillOwned: {
+                              model.reference.owns(self) &&
+                                  session.referencePictureSnapshotMatchesAt(index: self.index, snapshot: snapshot)
+                          }) else { return }
+                    self.image = picture
+                }
             }
         }
         refresh()
