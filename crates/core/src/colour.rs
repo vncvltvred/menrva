@@ -375,12 +375,59 @@ pub enum NativeAtlasStudyRoute {
     OwnedRgbIcc,
     PressIcc,
 }
+/// The exact owned ICC bytes and whites at the successful sample boundary.
+/// Metadata comes from the same parsed profile, never a registry lookup.
+/// Equality is exact source bytes; the white metadata is derived from them.
+#[derive(Clone)]
+struct NativeAtlasStudyIcc {
+    bytes: Arc<Vec<u8>>,
+    pcs_white: [f64; 3],
+    media_white: Option<[f64; 3]>,
+}
+impl PartialEq for NativeAtlasStudyIcc {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+impl Eq for NativeAtlasStudyIcc {}
+impl std::fmt::Debug for NativeAtlasStudyIcc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeAtlasStudyIcc")
+            .field("byte_count", &self.bytes.len())
+            .field("pcs_white", &self.pcs_white)
+            .field("media_white", &self.media_white)
+            .finish()
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeAtlasStudyReference {
     pub encoded_rgb: u32,
     pub srgb: u32,
     pub profile: String,
     pub route: NativeAtlasStudyRoute,
+    icc: Option<NativeAtlasStudyIcc>,
+}
+impl NativeAtlasStudyReference {
+    /// Theoretical D50 XYZ (Y=1), and an optional raw media-white XYZ tag.
+    /// Neither is the CAM16 display model's adopted white or a measured
+    /// screen/paper white. No ICC was traversed by the built-in matrix route.
+    pub fn icc_whites(&self) -> Option<([f64; 3], Option<[f64; 3]>)> {
+        let icc = self.icc.as_ref()?;
+        Some((icc.pcs_white, icc.media_white))
+    }
+
+    /// Exact immutable source-byte identity, calculated only on request
+    /// (e.g. Copy), without re-reading a path or hashing every paint color.
+    pub fn icc_sha256(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        self.icc.as_ref().map(|icc| format!("{:x}", Sha256::digest(icc.bytes.as_slice())))
+    }
+
+    /// The existing compositor's nominal display-white exception, not
+    /// the profile's raw media-white tag or converted PCS output.
+    pub fn uses_white_override(&self) -> bool {
+        self.icc.is_some() && self.encoded_rgb == 0xff_ffff
+    }
 }
 impl NativeAtlasTarget {
     /// Read-only reference sample from the same exact owned encoding
@@ -389,7 +436,7 @@ impl NativeAtlasTarget {
     pub fn study_reference(&self, rgb: u32) -> Option<NativeAtlasStudyReference> {
         use menrva_engine::cms::{IccPath, builtin};
         let encoded_rgb = rgb & 0xff_ffff;
-        let (srgb, profile, route) = if let Some(owned) = &self.icc {
+        let (srgb, profile, route, icc) = if let Some(owned) = &self.icc {
             let icc = &owned.0;
             let cap = icc.capability();
             if cap.generated_fallback || cap.directory_limited {
@@ -425,7 +472,16 @@ impl NativeAtlasTarget {
             }
             let shown =
                 if encoded_rgb == 0xffffff { 0xffffff } else { proof_pack(&builtin(Profile::Srgb).from_xyz(xyz))? };
-            (shown, icc.name.clone(), route)
+            (
+                shown,
+                icc.name.clone(),
+                route,
+                Some(NativeAtlasStudyIcc {
+                    bytes: icc.bytes.clone(),
+                    pcs_white: cap.pcs_white,
+                    media_white: cap.media_white,
+                }),
+            )
         } else {
             let normalized = [16, 8, 0].map(|s| ((encoded_rgb >> s) & 255) as f32 / 255.);
             let gamut = self.profile.preclip_gamut(normalized, Profile::Srgb)?;
@@ -433,9 +489,10 @@ impl NativeAtlasTarget {
                 self.profile.convert_rgb(encoded_rgb, Profile::Srgb),
                 self.profile.name().to_owned(),
                 NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: gamut.outside() },
+                None,
             )
         };
-        Some(NativeAtlasStudyReference { encoded_rgb, srgb, profile, route })
+        Some(NativeAtlasStudyReference { encoded_rgb, srgb, profile, route, icc })
     }
 }
 impl PartialEq for NativeAtlasTarget {
@@ -618,6 +675,7 @@ mod tests {
             let q = target.study_reference(raw).unwrap();
             assert_eq!((q.encoded_rgb, q.srgb, q.profile.as_str()), (raw, want, profile.name()));
             assert_eq!(q.route, NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false });
+            assert!(q.icc_whites().is_none() && q.icc_sha256().is_none() && !q.uses_white_override());
             let primary = target.study_reference(0xff0000).unwrap();
             assert_eq!(primary.srgb, 0xff0000);
             assert_eq!(
@@ -633,7 +691,9 @@ mod tests {
         let q = s.native_atlas_target().study_reference(raw).unwrap();
         assert_eq!((q.srgb, q.route), (raw, NativeAtlasStudyRoute::OwnedRgbIcc));
         assert_eq!(q.profile, icc.name);
+        assert_eq!(q.icc_whites(), Some((menrva_engine::cms::D50, icc.capability().media_white)));
         assert_ne!(q.srgb, Profile::DisplayP3.convert_rgb(raw, Profile::Srgb));
+        assert!(!q.uses_white_override());
 
         // Native display-LUT grid point independently checks the exact
         // PCS press round trip. It is not the inverse RGB picker or gamut proof.
@@ -654,7 +714,16 @@ mod tests {
         assert_eq!(q.srgb, proof_pack(&direct).unwrap());
         assert_eq!(q.route, NativeAtlasStudyRoute::PressIcc);
         assert_eq!(q.profile, press.name);
-        assert_eq!(s.native_atlas_target().study_reference(0xffffff).unwrap().srgb, 0xffffff);
+        // The generated press's modeled paper Lab [95,0,-2] is distinct
+        // from theoretical PCS D50. Independent s15Fixed16 tag values.
+        let paper = [55366., 57422., 48868.].map(|v| v / 65536.);
+        assert_eq!(q.icc_whites(), Some((menrva_engine::cms::D50, Some(paper))));
+        assert!(!q.uses_white_override());
+        let white = s.native_atlas_target().study_reference(0xffffff).unwrap();
+        assert_eq!(white.srgb, 0xffffff);
+        assert!(white.uses_white_override());
+        assert_eq!(white.icc_whites(), q.icc_whites());
+        assert_eq!(white.icc_sha256(), q.icc_sha256());
         assert_eq!((s.color(), s.edits(), s.profile()), before);
 
         // The legacy ICC parser accepts a singular inverse. The new
@@ -676,6 +745,59 @@ mod tests {
         s.shared.lock().doc.assign_profile(Profile::Srgb, Some(CanvasIcc(invalid)));
         assert!(s.native_atlas_target().study_reference(raw).is_none());
         eprintln!("NATIVE ATLAS STUDY EXACT PROFILE, CLIPPING, ICC PRESS AND REFUSAL EXECUTED");
+    }
+
+    #[test]
+    fn native_atlas_study_same_name_same_rgb_owns_exact_icc_white_and_digest() {
+        use menrva_engine::cms::D50;
+        use sha2::{Digest, Sha256};
+        let s = CanvasSession::new(8, 8);
+        let bytes = named("Imported A");
+        let count = u32::from_be_bytes(bytes[128..132].try_into().unwrap()) as usize;
+        let directory = bytes[132..132 + count * 12].chunks_exact(12);
+        let at = 132 + 12 * directory.clone().position(|r| &r[..4] == b"wtpt").unwrap();
+        let xyz = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize + 8;
+        let x = i32::from_be_bytes(bytes[xyz..xyz + 4].try_into().unwrap());
+        let mut changed = bytes.clone();
+        changed[xyz..xyz + 4].copy_from_slice(&(x + 256).to_be_bytes());
+        let mut without_tag = bytes.clone();
+        without_tag[at..at + 4].copy_from_slice(b"zzzz");
+        let raw = 0xA06040;
+        let profile = |b: &[u8]| Arc::new(IccProfile::parse(b).unwrap());
+
+        s.shared.lock().doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(profile(&bytes))));
+        let first = s.native_atlas_target().study_reference(raw).unwrap();
+        s.shared.lock().doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(profile(&changed))));
+        let second = s.native_atlas_target().study_reference(raw).unwrap();
+        s.shared.lock().doc.assign_profile(Profile::DisplayP3, Some(CanvasIcc(profile(&without_tag))));
+        let third = s.native_atlas_target().study_reference(raw).unwrap();
+        // Same RGB matrix/curve and display code: only actual source bytes
+        // and raw white metadata differ, so neither code nor name is identity.
+        assert_eq!(
+            (first.encoded_rgb, first.srgb, &first.profile, first.route),
+            (second.encoded_rgb, second.srgb, &second.profile, second.route)
+        );
+        assert_eq!((first.srgb, &first.profile, first.route), (third.srgb, &third.profile, third.route));
+        assert_ne!(first, second);
+        assert_ne!(first, third);
+        let raw_white =
+            [0, 4, 8].map(|i| f64::from(i32::from_be_bytes(bytes[xyz + i..xyz + i + 4].try_into().unwrap())) / 65536.);
+        let mut other_white = raw_white;
+        other_white[0] += 256. / 65536.;
+        assert_eq!(first.icc_whites(), Some((D50, Some(raw_white))));
+        assert_eq!(second.icc_whites(), Some((D50, Some(other_white))));
+        assert_eq!(third.icc_whites(), Some((D50, None)));
+        for (receipt, source) in [(&first, &bytes), (&second, &changed), (&third, &without_tag)] {
+            assert_eq!(receipt.icc_sha256(), Some(format!("{:x}", Sha256::digest(source))));
+            assert!(!receipt.uses_white_override());
+        }
+        // Exact admitted bytes remain owned by the detached result even when
+        // the original document is closed/replaced under that same profile name.
+        let weak = Arc::downgrade(&s);
+        drop(s);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(first.icc_whites(), Some((D50, Some(raw_white))));
+        assert_ne!(first.icc_sha256(), second.icc_sha256());
     }
 
     #[test]

@@ -77,10 +77,16 @@ fn srgb_xyz(rgb: u32) -> Triple {
         100.0 * (0.0193308187155919 * r + 0.1191947797946260 * g + 0.9505321522496607 * b),
     ]
 }
+/// Exact nominal model adopted white used by the display-code entry,
+/// in relative XYZ with nominal Yw=100. This is decoded sRGB white, not
+/// an ICC PCS/media white or measured display output.
+pub fn display_adopted_white_xyz() -> [f64; 3] {
+    srgb_xyz(0xFFFFFF)
+}
 /// Compute forward CAM16 on packed 0xRRGGBB. Alpha/high bits ignored.
 /// None on unsupported settings or invalid numerical domain. No RGB mutation.
 pub fn appearance(rgb: u32, conditions: ViewingConditions) -> Option<Appearance> {
-    forward(srgb_xyz(rgb), srgb_xyz(0xFFFFFF), conditions)
+    forward(srgb_xyz(rgb), display_adopted_white_xyz(), conditions)
 }
 
 /// Crate-internal entry for the spectral owner after its exact observer,

@@ -95,6 +95,30 @@ From the atlas, choose **Study** to focus on the staged reference without replac
 
 The atlas preserves the original Illuminant C xyY measurements and corrected relative-Y alongside Bradford-adapted D65 XYZ/Lab. Eleven ideal neutrals are explicitly marked; exact source identity and gamut warnings remain distinct from quantized RGB previews and nearest-colour inference.
 
+Appearance Lab predicts only the two actual nominal sRGB display codes under
+its shared hypothetical D65 adopted white (relative XYZ, nominal Yw=100).
+The opt-in managed current reference can produce one code through a built-in
+D65 RGB matrix or the document's exact owned RGB/press ICC's D50 profile
+connection space (PCS, Y=1). The chart separates that conversion white and
+any raw media-white tag from the actual model adopted white. It does not
+reinterpret PCS coordinates as CAM16 operands or treat the ICC tag as a
+measurement of the paper/monitor in use. The existing nominal display-white
+exception is also explicit when an encoded white is shown as white rather
+than the converted PCS value.
+
+**Copy appearance report** records the exact two input codes, atlas
+notation and clipped-preview status, current conversion route with available
+owned ICC source-byte SHA-256 and white metadata, exact adopted white and
+declared viewing conditions, full numerical correlates, and the separately
+marked original atlas source. **Copy current reference** records only the
+managed current code and conversion provenance, never a CAM16 condition.
+**Copy source data** preserves its separate original source TSV regardless
+of managed profile or model conditions. None changes the brush, profile,
+selected reference or artwork; no actual pigment or monitor measurement is
+inferred. See [ICC's explanation of D50 PCS and media white](https://www.color.org/whyd50/)
+and [ICC.1:2022](https://www.color.org/specifications/ICC.1-2022-05.pdf)
+for the provenance distinction.
+
 Numerical validation covered 2,734 physical renotation rows, 2,745 adapted XYZ/Lab entries (maximum absolute difference 4.36e-8), and 28,134 CAM16 comparisons (maximum non-hue difference 2.246e-10; hue difference 2.126e-7 degrees). See Li et al. (2017), [Comprehensive color solutions: CAM16, CAT16 and CAM16-UCS](https://doi.org/10.1002/col.22131).
 
 ### Tests

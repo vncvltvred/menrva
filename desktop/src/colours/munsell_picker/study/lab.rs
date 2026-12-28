@@ -3,12 +3,15 @@
 //! conditions, not the spatial induction of those context fields.
 use egui::{Id, Rect, Ui, pos2, vec2};
 use menrva_core::{
+    NativeAtlasStudyReference,
     munsell::{MunsellChip, Reference, SourceMetrics, chips, notation, reference_indices},
     tr,
-    viewing_conditions::{Appearance, Surround, ViewingConditions, appearance, compact_correlate},
+    viewing_conditions::{
+        Appearance, Surround, ViewingConditions, appearance, compact_correlate, display_adopted_white_xyz,
+    },
 };
 
-use super::{MunsellPicker, control, label, line, row};
+use super::{MunsellPicker, control, current_receipt, label, line, row};
 use crate::colours::{of_hex, srgb};
 use crate::look::Weight;
 
@@ -206,6 +209,10 @@ pub(super) struct AppearanceState {
     #[cfg(test)]
     dark_rect: Option<Rect>,
     #[cfg(test)]
+    condition_ids: [Option<Id>; 2],
+    #[cfg(test)]
+    appearance_copy_rect: Option<Rect>,
+    #[cfg(test)]
     source_copy_rect: Option<Rect>,
 }
 // Keep the original source coordinates as provenance. Add a separate
@@ -229,6 +236,62 @@ fn source_data_tsv(chip: &MunsellChip, m: SourceMetrics) -> String {
         m.normalized_y_percent
     )
 }
+fn appearance_receipt(
+    index: usize,
+    chip: &MunsellChip,
+    current: u32,
+    managed: Option<&NativeAtlasStudyReference>,
+    conditions: ViewingConditions,
+    a: Appearance,
+    b: Appearance,
+) -> String {
+    let source = managed.map_or_else(
+        || {
+            format!(
+                "Encoded current RGB: #{current:06X}\nNominal sRGB reference: #{current:06X}\nCurrent input basis: encoded numbers as sRGB, no canvas ICC conversion.", // i18n: literal — canonical receipt.
+            )
+        },
+        current_receipt,
+    );
+    let [x, y, z] = display_adopted_white_xyz();
+    let surround = match conditions.surround {
+        Surround::Average => "Average", // i18n: literal — canonical condition identity.
+        Surround::Dim => "Dim",         // i18n: literal — canonical condition identity.
+        Surround::Dark => "Dark",       // i18n: literal — canonical condition identity.
+    };
+    let status = if chip.in_gamut {
+        "nominal sRGB" // i18n: literal — canonical receipt.
+    } else {
+        "clipped preview RGB" // i18n: literal — canonical receipt.
+    };
+    let mut receipt = format!(
+        "CAM16 display-code comparison (hypothetical)\n{source}\nModel adopted white: sRGB D65\nModel adopted white XYZ (nominal Yw=100): {x} {y} {z}\nAdapting LA (cd/m²): {}\nBackground Yb (Yw=100): {}\nSurround: {surround}\nDiscount illuminant: {}\nCandidate atlas notation: {}\nCandidate CAM16 input sRGB: #{:06X}\nCandidate input status: {status}\nOperates on quantized sRGB codes, not ICC PCS XYZ or the atlas source XYZ. No monitor, press, pigment or observer measurement.\nSample\tJ\tC\th (degrees)\tQ\tM\ts\n", // i18n: literal — canonical receipt.
+        conditions.adapting_luminance,
+        conditions.background_luminance,
+        conditions.discount_illuminant,
+        notation(chip),
+        chip.rgb,
+    );
+    let rows = [("Current", a), ("Candidate", b)]; // i18n: literal — canonical data row identities.
+    for (name, p) in rows {
+        let hue = p.h.map_or_else(|| "undefined".to_owned(), |v| v.to_string());
+        receipt.push_str(&format!("{name}\t{}\t{}\t{hue}\t{}\t{}\t{}\n", p.j, p.c, p.q, p.m, p.s)); // i18n: literal — canonical receipt.
+    }
+    if let Some(m) = menrva_core::munsell::source_metrics(index) {
+        receipt
+            .push_str("\nAtlas tabulated source (Illuminant C / Bradford-adapted D65, separate from CAM16 inputs):\n"); // i18n: literal — canonical receipt.
+        receipt.push_str(&source_data_tsv(chip, m));
+    }
+    receipt
+}
+
+fn white_row(ui: &mut Ui, width: f32, id: Id, title: &str, xyz: [f64; 3]) {
+    let [x, y, z] = xyz;
+    let r = row(ui, width, 17.);
+    label(ui, r, &format!("{title}: {x:.6}, {y:.6}, {z:.6}"), 10.5, Weight::Regular); // i18n: literal — numeric label.
+    ui.interact(r, id, egui::Sense::hover()).on_hover_text(format!("{title}: {x} {y} {z}")); // i18n: literal — exact numeric tooltip.
+}
+
 impl AppearanceState {
     fn preset(&mut self, surround: Surround) {
         self.conditions = match surround {
@@ -435,13 +498,49 @@ impl MunsellPicker {
         s.memory.show(ui, width, base.with("familiar shape")); // i18n: literal — stable widget identity.
     }
 
-    pub(super) fn appearance_lab(&mut self, ui: &mut Ui, width: f32, base: Id, index: usize, current: u32) {
+    pub(super) fn appearance_lab(
+        &mut self,
+        ui: &mut Ui,
+        width: f32,
+        base: Id,
+        index: usize,
+        current: u32,
+        managed: Option<&NativeAtlasStudyReference>,
+    ) {
         let Some(chip) = chips().get(index) else {
             return;
         };
         let s = &mut self.study.appearance;
+        #[cfg(test)]
+        {
+            s.appearance_copy_rect = None;
+            s.source_copy_rect = None;
+        }
         let base = base.with("appearance lab");
-        line(ui, width, 17.0, tr("CAM16 · sRGB D65 · white Y = 100"), 11.5, Weight::Medium);
+        line(ui, width, 17.0, tr("CAM16 model adopted white: sRGB D65"), 11.5, Weight::Medium);
+        let model_white_id = base.with("model adopted white"); // i18n: literal — stable widget identity.
+        white_row(ui, width, model_white_id, tr("D65 model XYZ (Yw=100)"), display_adopted_white_xyz());
+        if let Some(reference) = managed {
+            if let Some((pcs, media)) = reference.icc_whites() {
+                white_row(ui, width, base.with("ICC PCS white"), tr("ICC PCS white XYZ (D50, Y=1)"), pcs); // i18n: literal — stable widget identity.
+                if let Some(media) = media {
+                    white_row(ui, width, base.with("ICC media white"), tr("ICC media-white XYZ tag (raw)"), media); // i18n: literal — stable widget identity.
+                } else {
+                    line(ui, width, 17., tr("ICC media-white XYZ tag unavailable."), 10.5, Weight::Regular);
+                }
+                line(ui, width, 17., tr("ICC whites are not the model adopted white."), 10.5, Weight::Regular);
+                if reference.uses_white_override() {
+                    let r = row(ui, width, 17.);
+                    let note = tr("Encoded white uses the nominal display-white rule, not the converted PCS value.");
+                    label(ui, r, note, 10.5, Weight::Regular);
+                    ui.interact(r, base.with("display white override"), egui::Sense::hover()).on_hover_text(note); // i18n: literal — stable widget identity.
+                }
+            } else {
+                line(ui, width, 17., tr("Current: D65 RGB matrix, no ICC PCS."), 10.5, Weight::Regular);
+            }
+        } else {
+            line(ui, width, 17., tr("Current: encoded sRGB, no ICC conversion."), 10.5, Weight::Regular);
+        }
         line(ui, width, 17.0, tr("Hypothetical viewing conditions; no screen calibration."), 10.5, Weight::Regular);
         line(ui, width, 15.0, tr("Example condition presets"), 10.5, Weight::Medium);
         let modes = [(Surround::Average, tr("Average")), (Surround::Dim, tr("Dim")), (Surround::Dark, tr("Dark"))];
@@ -471,10 +570,14 @@ impl MunsellPicker {
                 Weight::Regular,
             );
             let entry = Rect::from_min_size(pos2(r.right() - w, r.top()), vec2(w, r.height()));
-            ui.put(entry, egui::DragValue::new(value).range(1.0..=max).speed(1.0).max_decimals(1));
+            ui.put(entry, egui::DragValue::new(value).range(1.0..=max).speed(1.0).max_decimals(1)).id
         };
-        numeric(ui, tr("Adapting LA (cd/m²)"), &mut s.conditions.adapting_luminance, 1000.0);
-        numeric(ui, tr("Background Yb (white = 100)"), &mut s.conditions.background_luminance, 100.0);
+        let _la = numeric(ui, tr("Adapting LA (cd/m²)"), &mut s.conditions.adapting_luminance, 1000.0);
+        let _yb = numeric(ui, tr("Background Yb (white = 100)"), &mut s.conditions.background_luminance, 100.0);
+        #[cfg(test)]
+        {
+            s.condition_ids = [Some(_la), Some(_yb)];
+        }
         let discount = row(ui, width, 26.0);
         let name = if s.conditions.discount_illuminant {
             tr("Discount illuminant: on")
@@ -514,6 +617,15 @@ impl MunsellPicker {
             table_row(ui, "", tr("Current"), tr("Candidate"));
             for (name, av, bv) in fields {
                 table_row(ui, name, &av, &bv);
+            }
+            let copy = row(ui, width, 26.);
+            #[cfg(test)]
+            {
+                s.appearance_copy_rect = Some(copy);
+            }
+            let copy_id = base.with("copy appearance report"); // i18n: literal — stable widget identity.
+            if control(ui, copy, copy_id, tr("Copy appearance report"), false, true).clicked() {
+                ui.ctx().copy_text(appearance_receipt(index, chip, current, managed, s.conditions, a, b));
             }
         } else {
             line(ui, width, 22.0, tr("Appearance prediction is unavailable."), 11.0, Weight::Medium);
@@ -816,7 +928,7 @@ mod tests {
                     // The new compact values must also remain legible in
                     // a narrow color dock, not only this large test stage.
                     let width = if conditions == high { 320. } else { 700. };
-                    picker.appearance_lab(ui, width, Id::new("R86 native hue display"), candidate, rgb)
+                    picker.appearance_lab(ui, width, Id::new("R86 native hue display"), candidate, rgb, None)
                 },
             );
             out.textures_delta.clear();
@@ -857,7 +969,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| picker.appearance_lab(ui, 700., Id::new("native source coordinates"), id, 0x35547B),
+                |ui| picker.appearance_lab(ui, 700., Id::new("native source coordinates"), id, 0x35547B, None),
             )
         };
         for (notation, source_xy, sample_xy, basis) in [
@@ -922,6 +1034,227 @@ mod tests {
             assert_eq!((cache.0, cache.1), (0x35547B, chips()[id].rgb));
         }
         eprintln!("NATIVE APPEARANCE SOURCE XY AND BLACK COPY EXECUTED");
+    }
+
+    #[test]
+    fn native_appearance_managed_icc_white_and_model_adopted_white_independent_copy() {
+        use super::super::StudyView;
+        use egui::accesskit::{Action, ActionData, ActionRequest, TreeId};
+        use menrva_engine::profile::Profile;
+
+        fn field<'a>(report: &'a str, key: &str) -> &'a str {
+            let key = format!("{key}: ");
+            report.lines().find_map(|line| line.strip_prefix(key.as_str())).expect("exact report field")
+        }
+        fn triple(report: &str, key: &str) -> [f64; 3] {
+            field(report, key)
+                .split_whitespace()
+                .map(|v| v.parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap()
+        }
+        fn model_rows(report: &str) -> [&str; 2] {
+            ["Current\t", "Candidate\t"].map(|k| report.lines().find(|line| line.starts_with(k)).unwrap())
+        }
+        fn verify_model_current(report: &str, expected: [f64; 6]) {
+            let current = model_rows(report)[0].split('\t').skip(1).map(|v| v.parse::<f64>().unwrap());
+            let got: Vec<_> = current.collect();
+            assert_eq!(got.len(), expected.len());
+            for (got, expected) in got.into_iter().zip(expected) {
+                assert!((got - expected).abs() < 1e-8, "actual copied correlate {got} != {expected}");
+            }
+        }
+        fn visible(s: &Shape, expected: &str, clip: Rect) -> bool {
+            match s {
+                Shape::Text(t) => t.galley.text() == expected && clip.contains(t.pos + t.galley.size() / 2.),
+                Shape::Vec(children) => children.iter().any(|s| visible(s, expected, clip)),
+                _ => false,
+            }
+        }
+        let has_text =
+            |out: &egui::FullOutput, words: &str| out.shapes.iter().any(|s| visible(&s.shape, words, s.clip_rect));
+        let source_index = lookup_notation("7.5G 9/10").unwrap();
+        let chip = &chips()[source_index];
+        assert!(!chip.in_gamut);
+        let atlas_source = source_data_tsv(chip, menrva_core::munsell::source_metrics(source_index).unwrap());
+        let model_white = display_adopted_white_xyz();
+        for (got, want) in model_white.into_iter().zip([95.04559270516718, 100., 108.90577507598786]) {
+            assert!((got - want).abs() < 1e-12); // independent sum of the sRGB D65 linear-primary columns
+        }
+        let model_key = "Model adopted white XYZ (nominal Yw=100)";
+        let pcs_key = "ICC PCS white XYZ (D50, Y=1)";
+        let media_key = "ICC media-white XYZ tag (raw)";
+        let raw = 0xFFFFFF; // the actual existing ICC nominal display-white rule
+        let session = CanvasSession::new(32, 32);
+        assert!(session.set_new_profile(Profile::DisplayP3.name().to_owned()));
+        let mut c = Colours::default();
+        c.mode = Mode::Munsell;
+        c.set_rgb(&session, raw);
+        session.set_brush_opacity(0.37);
+        let snapshot = |c: &Colours| {
+            (session.color(), session.info().opacity, session.edits(), c.history.colours(), c.palettes.list())
+        };
+        let before = snapshot(&c);
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let rect = Rect::from_min_size(pos2(20., 20.), vec2(640., 1250.));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(920., 1400.));
+        let mut time = 0.;
+        let mut frame = |c: &mut Colours, events: Vec<Event>| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
+                |ui| {
+                    if let Some(rgb) = c.show_munsell_owned(ui, rect, &session) {
+                        c.set_rgb(&session, rgb);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let click = |c: &mut Colours, at: Pos2, frame: &mut dyn FnMut(&mut Colours, Vec<Event>) -> egui::FullOutput| {
+            assert!(screen.contains(at));
+            frame(c, pointer(at, true));
+            frame(c, pointer(at, false))
+        };
+        let copy = |c: &mut Colours, at: Pos2, frame: &mut dyn FnMut(&mut Colours, Vec<Event>) -> egui::FullOutput| {
+            let out = click(c, at, frame);
+            let received: Vec<_> = out
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|command| match command {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(received.len(), 1, "actual native copy emits exactly one receipt");
+            received.into_iter().next().unwrap()
+        };
+        let appearance_copy = |c: &mut Colours, frame: &mut dyn FnMut(&mut Colours, Vec<Event>) -> egui::FullOutput| {
+            frame(c, vec![]);
+            let at =
+                c.munsell.study.appearance.appearance_copy_rect.expect("actual appearance report control").center();
+            copy(c, at, frame)
+        };
+        let source_copy = |c: &mut Colours, frame: &mut dyn FnMut(&mut Colours, Vec<Event>) -> egui::FullOutput| {
+            frame(c, vec![]);
+            let at = c.munsell.study.appearance.source_copy_rect.expect("actual source data control").center();
+            copy(c, at, frame)
+        };
+
+        frame(&mut c, vec![]);
+        c.munsell.open_study();
+        c.munsell.study_jump(source_index);
+        frame(&mut c, vec![]);
+        let appearance_button = pos2(rect.center().x, rect.top() + 68.);
+        click(&mut c, appearance_button, &mut frame);
+        assert!(c.munsell.study.view == StudyView::Appearance);
+        let plain = appearance_copy(&mut c, &mut frame);
+        assert!(plain.contains("no canvas ICC conversion"));
+        assert!(!plain.contains("Owned ICC SHA-256:"));
+        assert_eq!(triple(&plain, model_key), model_white);
+        assert_eq!(field(&plain, "Candidate input status"), "clipped preview RGB");
+        assert_eq!(field(&plain, "Candidate atlas notation"), notation(chip));
+        assert!(plain.ends_with(&atlas_source));
+
+        let at = c.munsell.study.current_reference.buttons[1].unwrap().center();
+        let out = click(&mut c, at, &mut frame);
+        assert!(has_text(&out, tr("Current: D65 RGB matrix, no ICC PCS.")));
+        assert!(has_text(&out, tr("CAM16 model adopted white: sRGB D65")));
+        let p3 = appearance_copy(&mut c, &mut frame);
+        assert_eq!(field(&p3, "Owned profile"), Profile::DisplayP3.name());
+        assert_eq!(field(&p3, "Nominal sRGB reference"), "#FFFFFF");
+        assert_eq!(field(&p3, "ICC PCS white"), "not used (built-in D65 RGB matrix).");
+        assert!(!p3.contains(pcs_key) && !p3.contains("Owned ICC SHA-256:"));
+        assert_eq!(triple(&p3, model_key), model_white);
+        assert_eq!(model_rows(&plain), model_rows(&p3), "same display codes and conditions");
+        // Independent ordinary CAM16 with the original +0.1 response
+        // term, not the near-black optimized source implementation.
+        verify_model_current(
+            &p3,
+            [100., 1.7137500927806828, 209.5934258526987, 217.04236454160457, 1.5585114254549992, 8.47388838136101],
+        );
+        assert_eq!(source_copy(&mut c, &mut frame), atlas_source);
+
+        // Actual user preset and sub-display-precision numeric changes alter
+        // the viewing hypotheses alone, not source/reference white or codes.
+        let at = c.munsell.study.appearance.dark_rect.unwrap().center();
+        click(&mut c, at, &mut frame);
+        let ids = c.munsell.study.appearance.condition_ids;
+        for (id, value) in ids.into_iter().zip([5.0001_f64, 10.0002]) {
+            frame(
+                &mut c,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetValue,
+                    target_tree: TreeId::ROOT,
+                    target_node: id.unwrap().accesskit_id(),
+                    data: Some(ActionData::NumericValue(value)),
+                })],
+            );
+        }
+        let p3_dark = appearance_copy(&mut c, &mut frame);
+        assert_eq!(field(&p3_dark, "Surround"), "Dark");
+        assert_eq!(field(&p3_dark, "Adapting LA (cd/m²)").parse::<f64>().unwrap().to_bits(), 5.0001_f64.to_bits());
+        assert_eq!(field(&p3_dark, "Background Yb (Yw=100)").parse::<f64>().unwrap().to_bits(), 10.0002_f64.to_bits());
+        assert_eq!(triple(&p3_dark, model_key), model_white);
+        assert_eq!(field(&p3_dark, "Owned profile"), field(&p3, "Owned profile"));
+        assert_ne!(model_rows(&p3_dark), model_rows(&p3));
+        verify_model_current(
+            &p3_dark,
+            [100., 4.822186647486111, 209.40949802389778, 191.2075233468498, 3.54603753235866, 13.618183312999527],
+        );
+        assert_eq!(snapshot(&c), before);
+
+        // Actual new profile invalidates the old managed owner even though
+        // the raw and displayed code are still white. Reopen explicitly.
+        assert!(session.set_new_profile(menrva_engine::cmyk::NAME.to_owned()));
+        frame(&mut c, vec![]);
+        assert!(!c.munsell.study.open && !c.munsell.study.current_reference.managed);
+        assert!(c.munsell.study.current_reference.cache.is_none());
+        assert_eq!(c.munsell.current, Some(raw));
+        let after_profile = snapshot(&c);
+        c.munsell.open_study();
+        c.munsell.study_jump(source_index);
+        frame(&mut c, vec![]);
+        assert!(c.munsell.study.view == StudyView::Appearance);
+        let raw_press = appearance_copy(&mut c, &mut frame);
+        assert!(raw_press.contains("no canvas ICC conversion"));
+        assert!(!raw_press.contains(pcs_key) && !raw_press.contains("Owned ICC SHA-256:"));
+        assert_eq!(model_rows(&raw_press), model_rows(&p3_dark));
+        let at = c.munsell.study.current_reference.buttons[1].unwrap().center();
+        let out = click(&mut c, at, &mut frame);
+        let paper = [55366., 57422., 48868.].map(|v| v / 65536.);
+        let [x, y, z] = paper;
+        assert!(has_text(&out, &format!("{}: {x:.6}, {y:.6}, {z:.6}", tr("ICC media-white XYZ tag (raw)"))));
+        assert!(has_text(&out, tr("ICC whites are not the model adopted white.")));
+        let press = appearance_copy(&mut c, &mut frame);
+        assert_eq!(field(&press, "Owned profile"), menrva_engine::cmyk::NAME);
+        assert_eq!(triple(&press, pcs_key), [0.9642, 1., 0.8249]);
+        assert_eq!(triple(&press, media_key), paper);
+        assert_eq!(triple(&press, model_key), model_white);
+        assert!(
+            press.contains("Nominal display-white rule: encoded white shown as #FFFFFF, not the converted PCS value.")
+        );
+        assert_eq!(field(&press, "Nominal sRGB reference"), "#FFFFFF");
+        assert_eq!(field(&press, "Adapting LA (cd/m²)"), field(&p3_dark, "Adapting LA (cd/m²)"));
+        assert_eq!(field(&press, "Background Yb (Yw=100)"), field(&p3_dark, "Background Yb (Yw=100)"));
+        assert_eq!(model_rows(&press), model_rows(&p3_dark), "new ICC route without model white or condition changes");
+        let admitted = session.native_atlas_target().study_reference(raw).unwrap();
+        assert_eq!(field(&press, "Owned ICC SHA-256"), admitted.icc_sha256().unwrap());
+        let at = c.munsell.study.current_reference.copy.unwrap().center();
+        let current_only = copy(&mut c, at, &mut frame);
+        assert_eq!(current_only, current_receipt(&admitted));
+        assert_eq!(triple(&current_only, pcs_key), [0.9642, 1., 0.8249]);
+        assert_eq!(triple(&current_only, media_key), paper);
+        assert!(!current_only.contains(model_key));
+        assert_eq!(source_copy(&mut c, &mut frame), atlas_source);
+        assert!(press.ends_with(&atlas_source));
+        assert_eq!(c.munsell.candidate, Some(source_index));
+        assert_eq!(snapshot(&c), after_profile);
+        eprintln!("NATIVE APPEARANCE ACTUAL MANAGED ICC PCS, MODEL WHITE, CONDITIONS AND COPY EXECUTED");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Painter-oriented studies of exact tabulated Munsell references.
 //! Neither a ramp nor the comparative neutral backing is a mixing formula.
 //! All picks remain staged; the original Munsell Use action owns commitment.
+use std::sync::Arc;
+
 use egui::{Align2, Color32, Id, Key, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 use menrva_core::{
     NativeAtlasStudyReference, NativeAtlasStudyRoute, NativeAtlasTarget, Palettes,
@@ -191,17 +193,19 @@ struct CurrentReference {
     managed: bool,
     // Target/profile change resets this state through follow_target_turn.
     // The exact snapshot and input code own one detached CMS result.
-    cache: Option<(u32, Option<(NativeAtlasStudyReference, Option<usize>)>)>,
+    cache: Option<(u32, Option<(Arc<NativeAtlasStudyReference>, Option<usize>)>)>,
     #[cfg(test)]
     buttons: [Option<Rect>; 2],
     #[cfg(test)]
     copy: Option<Rect>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StudyCurrent {
     rgb: u32,
     nearest: Option<usize>,
-    managed: bool,
+    // Shared exact admitted sample, without cloning ICC source bytes or
+    // allocating a new profile description on every rendered frame.
+    managed: Option<Arc<NativeAtlasStudyReference>>,
 }
 
 fn reference_route(route: NativeAtlasStudyRoute) -> &'static str {
@@ -227,11 +231,40 @@ fn current_receipt(sample: &NativeAtlasStudyReference) -> String {
         NativeAtlasStudyRoute::OwnedRgbIcc => "Owned RGB ICC, direct D50 PCS; gamut unestablished", // i18n: literal — canonical receipt.
         NativeAtlasStudyRoute::PressIcc => "Press ICC round-trip, direct D50 PCS; gamut unestablished", // i18n: literal — canonical receipt.
     };
-    format!(
+    let mut receipt = format!(
         // i18n: literal — canonical clipboard receipt.
-        "Encoded current RGB: #{:06X}\nOwned profile: {}\nRoute: {route}\nNominal sRGB reference: #{:06X}\nReference code only; not a calibrated monitor/press proof, gamut measurement, or paint conversion. ICC direct sample can differ from interpolated display LUT.",
+        "Encoded current RGB: #{:06X}\nOwned profile: {}\nRoute: {route}\nNominal sRGB reference: #{:06X}\n",
         sample.encoded_rgb, sample.profile, sample.srgb
-    ) // i18n: literal — canonical receipt.
+    ); // i18n: literal — canonical receipt.
+    if let Some(([x, y, z], media)) = sample.icc_whites() {
+        receipt.push_str(&format!(
+            "ICC PCS white XYZ (D50, Y=1): {x} {y} {z}\n", // i18n: literal — canonical receipt.
+        ));
+        if let Some([x, y, z]) = media {
+            receipt.push_str(&format!(
+                "ICC media-white XYZ tag (raw): {x} {y} {z}\n", // i18n: literal — canonical receipt.
+            ));
+        } else {
+            receipt.push_str("ICC media-white XYZ tag (raw): unavailable (no admitted XYZ tag)\n"); // i18n: literal — canonical receipt.
+        }
+        if let Some(sha) = sample.icc_sha256() {
+            receipt.push_str(&format!("Owned ICC SHA-256: {sha}\n")); // i18n: literal — canonical receipt.
+        }
+        if sample.uses_white_override() {
+            receipt.push_str(
+                "Nominal display-white rule: encoded white shown as #FFFFFF, not the converted PCS value.\n", // i18n: literal — canonical receipt.
+            );
+        }
+        receipt.push_str(
+            "ICC whites are profile references, not the model adopted white or a measured screen/paper white.\n", // i18n: literal — canonical receipt.
+        );
+    } else {
+        receipt.push_str("ICC PCS white: not used (built-in D65 RGB matrix).\n"); // i18n: literal — canonical receipt.
+    }
+    receipt.push_str(
+        "Reference code only; not a calibrated monitor/press proof, gamut measurement, or paint conversion. ICC direct sample can differ from interpolated display LUT.", // i18n: literal — canonical receipt.
+    );
+    receipt
 }
 impl CurrentReference {
     fn show(
@@ -276,12 +309,12 @@ impl CurrentReference {
             if target.is_none() {
                 line(ui, width, 17., tr("Encoded current numbers shown as nominal sRGB."), 10.5, Weight::Regular);
             }
-            return Some(StudyCurrent { rgb: raw, nearest: raw_nearest, managed: false });
+            return Some(StudyCurrent { rgb: raw, nearest: raw_nearest, managed: None });
         }
         if self.cache.as_ref().is_none_or(|(old, _)| *old != raw) {
             let result = target.and_then(|t| t.study_reference(raw)).map(|r| {
                 let nearest = nearest_index(r.srgb);
-                (r, nearest)
+                (Arc::new(r), nearest)
             });
             self.cache = Some((raw, result));
         }
@@ -319,7 +352,7 @@ impl CurrentReference {
         if control(ui, r, id, tr("Copy current reference"), false, true).clicked() {
             ui.ctx().copy_text(current_receipt(sample));
         }
-        Some(StudyCurrent { rgb: sample.srgb, nearest: *nearest, managed: true })
+        Some(StudyCurrent { rgb: sample.srgb, nearest: *nearest, managed: Some(sample.clone()) })
     }
 }
 
@@ -530,11 +563,13 @@ impl MunsellPicker {
                             };
                             current
                         } else {
-                            StudyCurrent { rgb, nearest: self.closest.map(|(i, _)| i), managed: false }
+                            StudyCurrent { rgb, nearest: self.closest.map(|(i, _)| i), managed: None }
                         };
                         match self.study.view {
                             StudyView::Context => self.context_lab(ui, width, base, index, current.rgb),
-                            StudyView::Appearance => self.appearance_lab(ui, width, base, index, current.rgb),
+                            StudyView::Appearance => {
+                                self.appearance_lab(ui, width, base, index, current.rgb, current.managed.as_deref())
+                            }
                             StudyView::Path => self.study.path.show(ui, index, palettes),
                             StudyView::Shadow => self.study.shadow.show(ui, index),
                             StudyView::Measurement => {
@@ -644,7 +679,7 @@ impl MunsellPicker {
                 );
             }
         }
-        let basis = if current.managed {
+        let basis = if current.managed.is_some() {
             tr("Nearest sRGB reference vs candidate: neutral values only")
         } else {
             tr("Nearest-current vs candidate: neutral values only")
