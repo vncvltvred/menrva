@@ -138,7 +138,7 @@ final class ReferenceTool {
             window.setOn(false)
             return
         }
-        model.cancelReferencePick(from: window)
+        window.retirePreviewVisit()
         window.cancelPictureImport()
         model.session.removeReferenceWindow(index: window.index)
         for w in windows where w.index > window.index {
@@ -157,11 +157,16 @@ final class ReferencePane: Identifiable {
 
     private(set) var on = false
     private(set) var mode = ReferenceMode.canvas
-    /// The last accepted live preview, with its actual canvas or model source.
+    /// The last accepted live preview, with its exact canvas or model visit.
     private var preview: ReferencePreviewFrame?
+    private var currentPreview: ReferencePreviewFrame? {
+        guard on, let preview, previewReads.owns(preview, session: model.session, currentSource: mode.previewSource) else { return nil }
+        return preview
+    }
+
     /// The accepted canvas at its own size (not made smaller): its pixels are the canvas's.
     var canvasWhole: Bool {
-        preview?.source == .canvas && preview?.whole == true
+        currentPreview?.source == .canvas && currentPreview?.whole == true
     }
     private(set) var image: UIImage?
     /// How the window shows the canvas and a picture imported, each zoomed and moved on its own.
@@ -293,30 +298,44 @@ final class ReferencePane: Identifiable {
 
     var shown: UIImage? {
         switch mode {
-        case .canvas, .model: preview?.picture(for: mode.previewSource)
+        case .canvas, .model: currentPreview?.image
         case .image: image
         case .face: nil
         }
     }
 
     var view: ReferenceView {
-        mode == .image ? imageView : canvasView
+        switch mode {
+        case .canvas: canvasView
+        case .image: imageView
+        // The model's square picture already has its own native camera. The canvas's 2D
+        // pan and zoom must never move, crop or fit that picture (or the unavailable face).
+        case .model, .face: ReferenceView(zoom: 1, x: 0, y: 0)
+        }
     }
 
     private func set(_ next: ReferenceView) {
-        if mode == .image {
-            imageView = next
-        } else {
-            canvasView = next
+        switch mode {
+        case .canvas: canvasView = next
+        case .image: imageView = next
+        case .model, .face: break
         }
+    }
+
+    /// Retire both the accepted pixels and future completion of the old visit. Its worker
+    /// still owns the read slot until it actually returns; an imported picture is independent.
+    fileprivate func retirePreviewVisit() {
+        previewReads.revokeVisit()
+        preview = nil
+        requestedCanvasSide = 0
+        model.cancelReferencePick(from: self)
     }
 
     /// Shown, it fades in where it is; hidden, it fades out.
     func setOn(_ on: Bool) {
         guard acceptsInteraction else { return }
         if self.on != on {
-            previewReads.revokeVisit()
-            model.cancelReferencePick(from: self)
+            retirePreviewVisit()
         }
         if !on { cancelPictureImport() }
         withAnimation(on ? Motion.referenceFadeIn : Motion.referenceFadeOut) { self.on = on }
@@ -329,8 +348,7 @@ final class ReferencePane: Identifiable {
     func setMode(_ next: ReferenceMode) {
         guard acceptsInteraction else { return }
         if mode != next {
-            previewReads.revokeVisit()
-            model.cancelReferencePick(from: self)
+            retirePreviewVisit()
         }
         mode = next
         keep()
@@ -473,15 +491,17 @@ final class ReferencePane: Identifiable {
     /// Two taps on the window's picture: it fits the window again, the bars out of the way.
     func fit() {
         guard acceptsInteraction else { return }
+        // A model is already fitted in its independent square projection. Fitting it (or the
+        // unavailable face) neither changes that camera nor resets another mode's saved view.
         set(ReferenceView(zoom: 1, x: 0, y: 0))
         withAnimation(Motion.bars) { barsHidden = true }
-        keep()
+        if mode == .canvas || mode == .image { keep() }
     }
 
     /// Fingers on the window's picture moved from `from` to `to` (their middle), `spread` times as
     /// far apart: the picture zooms and moves with them.
     func pinch(_ sizes: ReferenceSizes, from: CGPoint, to: CGPoint, spread: CGFloat) {
-        guard acceptsInteraction else { return }
+        guard acceptsInteraction, mode != .face else { return }
         // the model turns under the finger, and doesn't move in the window
         if mode == .model {
             model.session.referenceModelTurn(dx: Float(to.x - from.x), dy: Float(to.y - from.y), side: sizes.windowWidth)
@@ -511,7 +531,7 @@ final class ReferencePane: Identifiable {
     /// read at.
     private func sharpen() {
         guard on, mode == .canvas else { return }
-        let acceptedSide = preview?.source == .canvas ? preview?.side : nil
+        let acceptedSide = currentPreview?.source == .canvas ? currentPreview?.side : nil
         let side = acceptedSide ?? requestedCanvasSide
         if side != 0, canvasSide(model: model) != side {
             refresh()
@@ -607,11 +627,12 @@ final class ReferencePane: Identifiable {
             DispatchQueue.main.async { [weak self, weak model, weak session] in
                 guard let self else { return }
                 if let model, let session, let picture,
-                   self.previewReads.accepts(
+                   let frame = self.previewReads.frame(
                        request, session: session,
-                       currentSource: self.retainedPreviewSource(model: model, session: session)
+                       currentSource: self.retainedPreviewSource(model: model, session: session),
+                       image: picture, whole: whole, side: side
                    ) {
-                    self.preview = ReferencePreviewFrame(source: request.source, image: picture, whole: whole, side: side)
+                    self.preview = frame
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + readEvery) { [weak self, weak model, weak session] in
                     guard let self else { return }

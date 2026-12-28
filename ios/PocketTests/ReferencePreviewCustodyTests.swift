@@ -79,16 +79,79 @@ final class ReferencePreviewCustodyTests: XCTestCase {
         let model = ThumbnailImage(width: 1, height: 2, rgba: Data([0, 255, 0, 255, 255, 255, 0, 255]))
         let canvasImage = try XCTUnwrap(CanvasModel.image(canvas))
         let modelImage = try XCTUnwrap(CanvasModel.image(model))
-        let canvasFrame = ReferencePreviewFrame(source: .canvas, image: canvasImage, whole: true, side: 2)
-        let modelFrame = ReferencePreviewFrame(source: .model, image: modelImage, whole: false, side: 2)
+        let session = CanvasSession(width: 64, height: 48)
+        var owner = ReferencePreviewReadOwner()
+        let canvasRequest = try XCTUnwrap(owner.begin(session: session, source: .canvas))
+        let canvasFrame = try XCTUnwrap(owner.frame(
+            canvasRequest, session: session, currentSource: .canvas, image: canvasImage, whole: true, side: 2
+        ))
 
-        XCTAssertTrue(canvasFrame.picture(for: ReferenceMode.canvas.previewSource) === canvasImage)
-        XCTAssertNil(canvasFrame.picture(for: ReferenceMode.model.previewSource))
-        XCTAssertNil(canvasFrame.picture(for: ReferenceMode.image.previewSource))
-        XCTAssertNil(modelFrame.picture(for: ReferenceMode.canvas.previewSource))
-        XCTAssertTrue(modelFrame.picture(for: ReferenceMode.model.previewSource) === modelImage)
-        XCTAssertNil(modelFrame.picture(for: ReferenceMode.face.previewSource))
+        XCTAssertTrue(owner.owns(canvasFrame, session: session, currentSource: ReferenceMode.canvas.previewSource))
+        XCTAssertFalse(owner.owns(canvasFrame, session: session, currentSource: ReferenceMode.model.previewSource))
+        XCTAssertFalse(owner.owns(canvasFrame, session: session, currentSource: ReferenceMode.image.previewSource))
+        XCTAssertTrue(canvasFrame.image === canvasImage)
         XCTAssertEqual(canvasFrame.image.cgImage?.width, 2)
+        XCTAssertFalse(owner.finish(canvasRequest, canRead: true))
+        owner.revokeVisit()
+
+        let modelRequest = try XCTUnwrap(owner.begin(session: session, source: .model))
+        let modelFrame = try XCTUnwrap(owner.frame(
+            modelRequest, session: session, currentSource: .model, image: modelImage, whole: false, side: 2
+        ))
+        XCTAssertFalse(owner.owns(modelFrame, session: session, currentSource: ReferenceMode.canvas.previewSource))
+        XCTAssertTrue(owner.owns(modelFrame, session: session, currentSource: ReferenceMode.model.previewSource))
+        XCTAssertFalse(owner.owns(modelFrame, session: session, currentSource: ReferenceMode.face.previewSource))
+        XCTAssertTrue(modelFrame.image === modelImage)
         XCTAssertEqual(modelFrame.image.cgImage?.height, 2)
+        XCTAssertFalse(owner.finish(modelRequest, canRead: true))
+    }
+
+    func testAcceptedFrameCannotCrossSourceVisibilityOrSessionVisits() throws {
+        let session = CanvasSession(width: 64, height: 48)
+        let other = CanvasSession(width: 64, height: 48)
+        let red = try XCTUnwrap(CanvasModel.image(ThumbnailImage(width: 1, height: 1, rgba: Data([255, 0, 0, 255]))))
+        let blue = try XCTUnwrap(CanvasModel.image(ThumbnailImage(width: 1, height: 1, rgba: Data([0, 0, 255, 255]))))
+        var owner = ReferencePreviewReadOwner()
+        let first = try XCTUnwrap(owner.begin(session: session, source: .canvas))
+        let old = try XCTUnwrap(owner.frame(
+            first, session: session, currentSource: .canvas, image: red, whole: true, side: 1
+        ))
+        XCTAssertTrue(owner.owns(old, session: session, currentSource: .canvas))
+        XCTAssertFalse(owner.owns(old, session: other, currentSource: .canvas))
+        XCTAssertFalse(owner.finish(first, canRead: true))
+
+        // Ordinary changes in the same visible visit keep the accepted image until a fresh
+        // frame arrives, preserving the window's normal continuous feedback.
+        let refreshing = try XCTUnwrap(owner.begin(session: session, source: .canvas))
+        XCTAssertTrue(owner.owns(old, session: session, currentSource: .canvas))
+        XCTAssertTrue(owner.accepts(refreshing, session: session, currentSource: .canvas))
+        owner.revokeVisit()
+        XCTAssertNil(owner.begin(session: session, source: .model))
+        owner.revokeVisit()
+        XCTAssertNil(owner.begin(session: session, source: .canvas))
+        // The original read is still held, but neither its accepted pixels nor its eventual
+        // completion are eligible for this Canvas -> Model -> Canvas visit.
+        XCTAssertFalse(owner.owns(old, session: session, currentSource: .canvas))
+        XCTAssertNil(owner.frame(
+            refreshing, session: session, currentSource: .canvas, image: red, whole: true, side: 1
+        ))
+        XCTAssertTrue(owner.finish(refreshing, canRead: true))
+        let returned = try XCTUnwrap(owner.begin(session: session, source: .canvas))
+        let new = try XCTUnwrap(owner.frame(
+            returned, session: session, currentSource: .canvas, image: blue, whole: false, side: 1
+        ))
+        XCTAssertTrue(owner.owns(new, session: session, currentSource: .canvas))
+        XCTAssertTrue(new.image === blue)
+        XCTAssertFalse(owner.owns(old, session: session, currentSource: .canvas))
+        XCTAssertFalse(owner.finish(returned, canRead: true))
+
+        // Hide, then show the very same retained pane. Its last accepted frame also expires.
+        owner.revokeVisit()
+        XCTAssertFalse(owner.owns(new, session: session, currentSource: nil))
+        owner.revokeVisit()
+        XCTAssertFalse(owner.owns(new, session: session, currentSource: .canvas))
+        let reopened = try XCTUnwrap(owner.begin(session: session, source: .canvas))
+        XCTAssertTrue(owner.accepts(reopened, session: session, currentSource: .canvas))
+        XCTAssertFalse(owner.finish(reopened, canRead: true))
     }
 }

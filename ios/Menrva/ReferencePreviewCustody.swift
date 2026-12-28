@@ -6,16 +6,16 @@ enum ReferencePreviewSource: Equatable {
     case canvas, model
 }
 
-/// The last accepted image and its real source. Only one frame per pane is retained; it must never
-/// be interpreted as a picture of the other route while that route's first read is pending.
+/// The last accepted image belongs to its exact native request, not just its source label. A
+/// later visit to the same source cannot display or sample it before that visit's own read.
 struct ReferencePreviewFrame {
-    let source: ReferencePreviewSource
+    fileprivate let request: ReferencePreviewReadOwner.Request
     let image: UIImage
     let whole: Bool
     let side: UInt32
 
-    func picture(for source: ReferencePreviewSource?) -> UIImage? {
-        source == self.source ? image : nil
+    var source: ReferencePreviewSource {
+        request.source
     }
 }
 
@@ -52,6 +52,22 @@ struct ReferencePreviewReadOwner {
     func accepts(_ request: Request, session: AnyObject, currentSource: ReferencePreviewSource?) -> Bool {
         active == request && request.visit == visit && request.session == ObjectIdentifier(session) &&
             currentSource == request.source
+    }
+
+    /// Accept an image only while its actual worker still owns the slot and visit.
+    func frame(
+        _ request: Request, session: AnyObject, currentSource: ReferencePreviewSource?,
+        image: UIImage, whole: Bool, side: UInt32
+    ) -> ReferencePreviewFrame? {
+        guard accepts(request, session: session, currentSource: currentSource) else { return nil }
+        return ReferencePreviewFrame(request: request, image: image, whole: whole, side: side)
+    }
+
+    /// An already accepted image remains usable across ordinary refreshes of the same visit,
+    /// including after its worker completed, but not after a source, visibility or session change.
+    func owns(_ frame: ReferencePreviewFrame, session: AnyObject, currentSource: ReferencePreviewSource?) -> Bool {
+        frame.request.visit == visit && frame.request.session == ObjectIdentifier(session) &&
+            currentSource == frame.source
     }
 
     /// Release precisely this completed worker's slot. Repeated changes coalesce into one fresh
