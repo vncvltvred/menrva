@@ -769,7 +769,7 @@ impl Colours {
         // palette (34 and its rows) and the pickers tighter
         let short = screen.height() < SHORT_SCREEN;
         let shape = Shape::of(short, screen.height());
-        let has_palette = (self.palettes.default_palette() as usize) < self.palettes.list().len();
+        let has_palette = (self.palettes.default_palette() as usize) < self.palettes.palette_count();
         let history = *history_shown || !has_palette;
         let header = match self.mode {
             Mode::Harmony => HEADER_HEIGHT + 14.0,
@@ -1061,8 +1061,8 @@ impl Colours {
 
     /// The active palette's name.
     fn palette_name(&self) -> String {
-        let index = self.palettes.default_palette() as usize;
-        self.palettes.list().into_iter().nth(index).map(|p| p.name).unwrap_or_default()
+        let index = self.palettes.default_palette();
+        self.palettes.palette_name_at(index).unwrap_or_default()
     }
 
     /// The active palette's three rows of ten from `y`, in the panel at `panel`: a filled swatch
@@ -1075,11 +1075,26 @@ impl Colours {
         drop: &mut ColourDrop,
         panel: Rect,
         body: Rect,
-        mut y: f32,
+        y: f32,
     ) {
         let index = self.palettes.default_palette();
-        let (name, colors) =
-            self.palettes.list().into_iter().nth(index as usize).map(|p| (p.name, p.colors)).unwrap_or_default();
+        let (name, colors) = self.palettes.palette_info_at(index).map(|p| (p.name, p.colors)).unwrap_or_default();
+        self.paint_palette_rows(ui, session, drop, panel, body, y, index, &name, &colors);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_palette_rows(
+        &mut self,
+        ui: &Ui,
+        session: &CanvasSession,
+        drop: &mut ColourDrop,
+        panel: Rect,
+        body: Rect,
+        mut y: f32,
+        index: u32,
+        name: &str,
+        colors: &[Option<u32>],
+    ) {
         for row in 0..3 {
             let cells: Vec<Option<u32>> = (0..10).map(|c| colors.get(row * 10 + c).copied().flatten()).collect();
             let line = Rect::from_min_size(pos2(body.left() + 8.0, y), vec2(body.width() - 16.0, 36.0));
@@ -1090,10 +1105,10 @@ impl Colours {
             };
             for (i, (cell, rgb)) in paint_row(ui, line, &cells, EMPTY_SLOT, corners).into_iter().enumerate() {
                 let slot = row * 10 + i;
-                let id = palette_swatch_id(ui, "active palette", index, &name, slot, rgb);
+                let id = palette_swatch_id(ui, "active palette", index, name, slot, rgb);
                 let response =
                     ui.interact(cell, id, if rgb.is_some() { Sense::click_and_drag() } else { Sense::click() });
-                palette_swatch_access(ui, &response, &name, slot, rgb, false);
+                palette_swatch_access(ui, &response, name, slot, rgb, false);
                 match rgb {
                     Some(c) => match drop.source_response(ui, session, &response, c, true, Some(panel)) {
                         Some(Touch::Tap) => self.set_rgb(session, c),
@@ -1104,7 +1119,7 @@ impl Colours {
                     // a colour cleared meanwhile cannot tap that slot.
                     None => {
                         if response.clicked() {
-                            self.fill_palette_slot(ui, &response, "active palette", index, &name, slot);
+                            self.fill_palette_slot(ui, &response, "active palette", index, name, slot);
                         }
                     }
                 }
@@ -2907,6 +2922,155 @@ pub fn rgb_to_hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_active_palette_projection_matches_former_header_rows_and_activation() {
+        use egui::{Event, Key, Modifiers, RawInput};
+        use menrva_engine::palette::{self, Palette};
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let scratch =
+            Scratch(std::env::temp_dir().join(format!("menrva-active-projection-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&scratch.0).unwrap();
+        let rows = (0..256)
+            .map(|i| Palette::new(format!("Artist row {i}"), [Some(0x123456 + i), None, Some(0x8A2090)]))
+            .collect::<Vec<_>>();
+        let index = 233u32;
+        let open = |file: &str| {
+            let path = scratch.0.join(file);
+            std::fs::write(&path, palette::write_store(&rows, index as usize)).unwrap();
+            Colours { palettes: Palettes::open(path.to_string_lossy().into_owned()), ..Colours::default() }
+        };
+        let (mut old, mut current) = (open("former.json"), open("current.json"));
+        let (old_session, new_session) = (CanvasSession::new(16, 16), CanvasSession::new(16, 16));
+        let (mut old_drop, mut new_drop) = (ColourDrop::default(), ColourDrop::default());
+        let (old_ctx, new_ctx) = (egui::Context::default(), egui::Context::default());
+        crate::look::install_fonts(&old_ctx);
+        crate::look::install_fonts(&new_ctx);
+        old.set_rgb(&old_session, 0xC1358A);
+        current.set_rgb(&new_session, 0xC1358A);
+        let panel = Rect::from_min_size(pos2(100., 100.), vec2(PANEL_WIDTH, 180.));
+        let draw = |ctx: &egui::Context,
+                    colours: &mut Colours,
+                    session: &CanvasSession,
+                    drop: &mut ColourDrop,
+                    old: bool,
+                    time: f64,
+                    events: Vec<Event>| {
+            let mut ids = Vec::new();
+            let output = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 830.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Area::new(egui::Id::unique("active palette projection witness")).fixed_pos(panel.min).show(
+                        ui.ctx(),
+                        |ui| {
+                            let index = colours.palettes.default_palette();
+                            let has = if old {
+                                (index as usize) < colours.palettes.list().len()
+                            } else {
+                                (index as usize) < colours.palettes.palette_count()
+                            };
+                            assert!(has);
+                            let title = if old {
+                                colours
+                                    .palettes
+                                    .list()
+                                    .into_iter()
+                                    .nth(index as usize)
+                                    .map(|p| p.name)
+                                    .unwrap_or_default()
+                            } else {
+                                colours.palette_name()
+                            };
+                            text(
+                                ui.painter(),
+                                panel.min + vec2(21., 13.),
+                                Align2::LEFT_TOP,
+                                &title,
+                                14.,
+                                Weight::SemiBold,
+                                argb(PANEL_TITLE),
+                            );
+                            let y = panel.top() + 44.;
+                            if old {
+                                let index = colours.palettes.default_palette();
+                                let (name, colors) = colours
+                                    .palettes
+                                    .list()
+                                    .into_iter()
+                                    .nth(index as usize)
+                                    .map(|p| (p.name, p.colors))
+                                    .unwrap_or_default();
+                                colours.paint_palette_rows(ui, session, drop, panel, panel, y, index, &name, &colors);
+                            } else {
+                                colours.palette_rows(ui, session, drop, panel, panel, y);
+                            }
+                            let index = colours.palettes.default_palette();
+                            let p = colours.palettes.list()[index as usize].clone();
+                            ids.clear();
+                            for slot in 0..2 {
+                                ids.push(palette_swatch_id(ui, "active palette", index, &p.name, slot, p.colors[slot]));
+                            }
+                        },
+                    );
+                },
+            );
+            (output, ids)
+        };
+        let key = |key, pressed| {
+            vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
+        };
+        let mut time = 0.;
+        let mut frame = |old: &mut Colours, current: &mut Colours, events: Vec<Event>| {
+            time += 1. / 60.;
+            let (a, ids_a) = draw(&old_ctx, old, &old_session, &mut old_drop, true, time, events.clone());
+            let (b, ids_b) = draw(&new_ctx, current, &new_session, &mut new_drop, false, time, events);
+            assert_eq!(ids_a, ids_b);
+            assert_eq!(a.shapes, b.shapes, "actual active palette title, cell geometry and swatch focus art");
+            assert_eq!(old.rgb(), current.rgb());
+            assert_eq!(old_session.color(), new_session.color());
+            (a, b, ids_a)
+        };
+        for _ in 0..3 {
+            frame(&mut old, &mut current, vec![]);
+        }
+        let (_, _, ids) = frame(&mut old, &mut current, vec![]);
+        old_ctx.memory_mut(|m| m.request_focus(ids[0]));
+        new_ctx.memory_mut(|m| m.request_focus(ids[0]));
+        frame(&mut old, &mut current, vec![]);
+        frame(&mut old, &mut current, key(Key::Enter, true));
+        frame(&mut old, &mut current, key(Key::Enter, false));
+        let rgb = rows[index as usize].colors[0].unwrap();
+        assert_eq!(to_hex(current.rgb()), rgb);
+        assert_eq!(current.palettes.list(), old.palettes.list());
+        assert_eq!(current.palettes.list()[index as usize].colors, rows[index as usize].colors);
+
+        // An actual empty slot retains its activation and focus handoff.
+        old_ctx.memory_mut(|m| m.request_focus(ids[1]));
+        new_ctx.memory_mut(|m| m.request_focus(ids[1]));
+        frame(&mut old, &mut current, vec![]);
+        frame(&mut old, &mut current, key(Key::Space, true));
+        frame(&mut old, &mut current, key(Key::Space, false));
+        let (_, _, ids) = frame(&mut old, &mut current, vec![]);
+        assert_eq!(new_ctx.memory(|m| m.focused()), Some(ids[1]));
+        assert_eq!(current.palettes.list(), old.palettes.list());
+        assert_eq!(current.palettes.list()[index as usize].colors[1], Some(rgb));
+        // A real default change shows its current title and colors, never an old cache.
+        old.palettes.choose_default(4);
+        current.palettes.choose_default(4);
+        frame(&mut old, &mut current, vec![]);
+        assert_eq!(current.palette_name(), rows[4].name);
+    }
 
     #[test]
     fn actual_palette_swatches_keyboard_focus_labels_and_activation_across_views() {

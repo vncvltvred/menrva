@@ -32,6 +32,12 @@ pub struct MobilePaletteSnapshot {
 
 type PaletteMessages = std::collections::HashMap<&'static str, &'static str>;
 
+#[cfg(test)]
+thread_local! {
+    // Names projected, color Vec copies, and exact color slots copied.
+    static PALETTE_PROJECTION_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
 fn study_sample(c: &crate::munsell::MunsellChip) -> MunsellStudySample {
     MunsellStudySample { hue: c.hue, value_tenths: c.value_tenths, chroma: c.chroma, rgb: c.rgb, in_gamut: c.in_gamut }
 }
@@ -104,6 +110,12 @@ fn study_title(identity: &MunsellStudyIdentity, messages: &PaletteMessages) -> S
 }
 
 fn shown_palette_name(p: &Palette, messages: &PaletteMessages) -> String {
+    #[cfg(test)]
+    PALETTE_PROJECTION_WORK.with(|work| {
+        let mut counts = work.get();
+        counts[0] += 1;
+        work.set(counts);
+    });
     match p.munsell_study.as_ref().filter(|s| s.generated_title) {
         // A generated fallback is explicitly stored by the producer. If
         // an older writer/editor kept provenance but changed the literal
@@ -116,6 +128,13 @@ fn shown_palette_name(p: &Palette, messages: &PaletteMessages) -> String {
 }
 
 fn palette_info(p: &Palette, messages: &PaletteMessages) -> PaletteInfo {
+    #[cfg(test)]
+    PALETTE_PROJECTION_WORK.with(|work| {
+        let mut counts = work.get();
+        counts[1] += 1;
+        counts[2] += p.colors.len();
+        work.set(counts);
+    });
     PaletteInfo { name: shown_palette_name(p, messages), colors: p.colors.clone() }
 }
 
@@ -1132,6 +1151,32 @@ pub fn colour_name(rgb: u32) -> String {
 }
 
 impl Palettes {
+    /// The current list length, with the same unread recovery as list().
+    /// Do not materialize titles or colors merely to size a native panel.
+    pub fn palette_count(&self) -> usize {
+        self.read_again();
+        self.kept().0.len()
+    }
+
+    /// The exact displayed name at an existing palette index. Generated study
+    /// titles still use the current catalog; artist-authored titles stay literal.
+    pub fn palette_name_at(&self, index: u32) -> Option<String> {
+        self.read_again();
+        let kept = self.kept();
+        let p = kept.0.get(index as usize)?;
+        Some(crate::i18n::with_messages(|messages| shown_palette_name(p, messages)))
+    }
+
+    /// A single immutable record from the same native owner as list().
+    /// Preserve the exact stored swatch sequence, without padding, clipping,
+    /// or materializing other palettes. No change to the foreign list API.
+    pub fn palette_info_at(&self, index: u32) -> Option<PaletteInfo> {
+        self.read_again();
+        let kept = self.kept();
+        let p = kept.0.get(index as usize)?;
+        Some(crate::i18n::with_messages(|messages| palette_info(p, messages)))
+    }
+
     /// An immutable ordered swatch-only snapshot for the compact desktop
     /// picker. It never uses palette titles or any generated study metadata.
     /// Keep the same unread-store recovery as list(), and copy the exact
@@ -1365,6 +1410,107 @@ fn write_palette_file(file: &Path, text: String) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_active_palette_projection_only_materializes_requested_name_and_swatches() {
+        let owner = Palettes::in_memory();
+        let index = 777u32;
+        {
+            let mut kept = owner.kept();
+            kept.0 = (0..1024)
+                .map(|i| Palette::new(format!("Artist {i}"), [Some(i as u32), None, Some(0x010203)]))
+                .collect();
+            kept.1 = index as usize;
+            kept.0[index as usize].colors.truncate(7);
+            kept.0[0].colors.extend([None, Some(0xFFEEDD)]);
+            kept.0[index as usize].note = Some("Original annotation".into());
+        }
+        let (rows, total_slots, active_slots) = {
+            let kept = owner.kept();
+            (kept.0.len(), kept.0.iter().map(|p| p.colors.len()).sum::<usize>(), kept.0[index as usize].colors.len())
+        };
+        let before = owner.kept().0.clone();
+        PALETTE_PROJECTION_WORK.with(|work| work.set([0; 3]));
+        // Exact former active panel's count, title and swatch retrieval (three separate native reads).
+        let former_count = owner.list().len();
+        let former_name = owner.list().into_iter().nth(index as usize).map(|p| p.name);
+        let former = owner.list().into_iter().nth(index as usize);
+        assert_eq!(PALETTE_PROJECTION_WORK.with(|work| work.get()), [3 * rows, 3 * rows, 3 * total_slots]);
+
+        PALETTE_PROJECTION_WORK.with(|work| work.set([0; 3]));
+        assert_eq!(owner.palette_count(), former_count);
+        assert_eq!(PALETTE_PROJECTION_WORK.with(|work| work.get()), [0; 3]);
+        assert_eq!(owner.palette_name_at(index), former_name);
+        assert_eq!(PALETTE_PROJECTION_WORK.with(|work| work.get()), [1, 0, 0]);
+        let current = owner.palette_info_at(index);
+        assert_eq!(current, former);
+        assert_eq!(PALETTE_PROJECTION_WORK.with(|work| work.get()), [2, 1, active_slots]);
+        assert_eq!(owner.kept().0, before);
+        assert_eq!(owner.default_palette(), index);
+
+        for missing in [1024, u32::MAX] {
+            PALETTE_PROJECTION_WORK.with(|work| work.set([0; 3]));
+            assert!(owner.palette_name_at(missing).is_none());
+            assert!(owner.palette_info_at(missing).is_none());
+            assert_eq!(PALETTE_PROJECTION_WORK.with(|work| work.get()), [0; 3]);
+        }
+        // A real selected row may move and be edited; no retained cache or
+        // accidental former-index reuse conceals the new default.
+        owner.move_palette(index, 0);
+        assert_eq!(owner.default_palette(), 0);
+        owner.set_swatch(0, 1, Some(0xABCD12));
+        owner.rename(0, "Artist's moved title".into());
+        assert_eq!(owner.palette_name_at(0).as_deref(), Some("Artist's moved title"));
+        assert_eq!(owner.palette_info_at(0), owner.list().into_iter().next());
+        assert_eq!(current.unwrap().colors[1], None);
+        assert_eq!(owner.palette_info_at(0).unwrap().colors[1], Some(0xABCD12));
+
+        // Actual generated title projection uses the existing current catalog;
+        // allow any installed catalog without mutating process-global locale.
+        let generated_at = owner.palette_count() as u32;
+        let anchor = crate::munsell::lookup_notation("5R 5/2").unwrap();
+        assert!(owner.add_munsell_study(anchor, crate::munsell::Reference::Hue).unwrap().added);
+        let generated = owner.kept().0[generated_at as usize].clone();
+        let expected_names = crate::i18n::LANGUAGE_CHOICE_TABLE
+            .iter()
+            .map(|&(tag, _)| shown_palette_name(&generated, &crate::i18n::messages_for(&[tag.into()])))
+            .collect::<Vec<_>>();
+        assert!(expected_names.contains(&owner.palette_name_at(generated_at).unwrap()));
+        let projected = owner.palette_info_at(generated_at).unwrap();
+        assert!(expected_names.contains(&projected.name));
+        assert_eq!(projected.colors, generated.colors);
+        assert_eq!(owner.kept().0[generated_at as usize], generated);
+    }
+
+    #[test]
+    fn native_active_palette_read_projections_recover_exact_unread_store_without_rewrite() {
+        for projection in 0..3 {
+            let path = palette_test_path("active-projection-recovery");
+            let owner = Palettes::open(path.to_string_lossy().into_owned());
+            let rows = vec![
+                Palette::new("Recovered A", [Some(0x123456)]),
+                Palette::new("Recovered B", [None, Some(0xABCDEF)]),
+            ];
+            let bytes = palette::write_store(&rows, 1);
+            std::fs::write(&path, &bytes).unwrap();
+            // The actual read_again owner after a previously unread native store.
+            // Keep its provisional default until the first read, as list() did.
+            owner.unread.store(true, Relaxed);
+            assert_eq!(owner.default_palette(), 0);
+            let requested = owner.default_palette();
+            match projection {
+                0 => assert_eq!(owner.palette_count(), rows.len()),
+                1 => assert_eq!(owner.palette_name_at(requested).as_deref(), Some("Recovered A")),
+                _ => assert_eq!(owner.palette_info_at(requested).unwrap().colors, rows[0].colors),
+            }
+            assert!(!owner.unread.load(Relaxed));
+            assert_eq!(owner.kept().0, rows);
+            assert_eq!(owner.default_palette(), 1);
+            assert_eq!(owner.palette_name_at(1).as_deref(), Some("Recovered B"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+            let _ = std::fs::remove_file(path);
+        }
+    }
 
     #[test]
     fn native_compact_palette_snapshot_matches_exact_legacy_slots_order_and_owner() {
