@@ -1122,6 +1122,10 @@ pub(crate) struct State {
     live_oil: Option<live_oil::OilReliefPreset>,
     live_oil_notice: Option<(String, bool)>,
     wet_settings: Option<wet_material::WetSettings>,
+    /// Fresh session-only identity on each successfully admitted recipe.
+    /// Held material input may retain the identity without retaining an
+    /// active mode or reviving a past one.
+    wet_epoch: std::sync::Arc<()>,
     wet_pending: Option<wet_material::Pending>,
     wet_notice: Option<(String, bool)>,
     material_recovery: material_status::Recovery,
@@ -4106,6 +4110,7 @@ impl CanvasSession {
             live_oil: None,
             live_oil_notice: None,
             wet_settings: None,
+            wet_epoch: std::sync::Arc::new(()),
             wet_pending: None,
             wet_notice: None,
             material_recovery: Default::default(),
@@ -4575,6 +4580,9 @@ impl CanvasSession {
         if st.hold_begin(pointer, &samples) {
             return;
         }
+        if !st.held_pen_passes() {
+            st.clear_held_wet_replay();
+        }
         // pressed as plugins say, before anything takes them
         let mut samples = samples;
         st.press(Some(pointer), &mut samples);
@@ -5016,6 +5024,10 @@ impl Shared {
         if st.hold_end(&samples) {
             return false;
         }
+        if st.discard_held_wet_replay(true) {
+            self.frame(st);
+            return false;
+        }
         let mut samples = samples;
         st.press(None, &mut samples);
         st.airbrush = None;
@@ -5121,6 +5133,10 @@ impl Shared {
         if st.hold_add(&samples) {
             return;
         }
+        if st.discard_held_wet_replay(false) {
+            self.frame(st);
+            return;
+        }
         self.stroke_lag.lock().taken(samples.len());
         let mut samples = samples;
         st.press(None, &mut samples);
@@ -5191,7 +5207,7 @@ impl Shared {
     /// Where the input is predicted to go next, the canvas held (see
     /// [`CanvasSession::stroke_predict`]).
     fn predict_samples(&self, st: &mut State, samples: Vec<PenSample>) {
-        if st.wet_settings.is_some() {
+        if st.wet_settings.is_some() || st.held_wet_replay_invalid() {
             return;
         }
         if st.stroke_waits() {
@@ -5246,6 +5262,11 @@ impl CanvasSession {
         // Cancel that same owner first: a wholly waiting Wet Material stroke
         // has no Pending yet, and otherwise could begin after cancellation.
         if st.hold_cancel() {
+            return;
+        }
+        if st.discard_held_wet_replay(true) {
+            st.pad_touching = false;
+            self.shared.frame(st);
             return;
         }
         if st.wet_settings.is_some() {

@@ -8,7 +8,10 @@
 //! that is a step of its own, begun once the pen has lifted (see `plugin_host.rs`).
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use menrva_engine::document::LayerId;
 
 use crate::{CanvasSession, PenSample, PointerKind, State, ToolKind, plugin_host, plugin_run, trail};
 
@@ -30,6 +33,9 @@ pub(crate) struct HeldPen {
     letting_go: Option<std::thread::ThreadId>,
     /// The canvas is held to do the strokes among them: they pass.
     passing: bool,
+    /// The particular wet pen already replaying, possibly still physically
+    /// down after the queue is released. It must never become a dry stroke.
+    wet_replay: Option<WetReplay>,
     /// The threads whose plugin steps are open.
     stepping_on: Vec<std::thread::ThreadId>,
     /// How many times what waited was done.
@@ -47,22 +53,64 @@ enum Waits {
     Redo,
 }
 
+/// Exact session-only Wet Material activation and target, not the old
+/// material's mutable layer version: the plugin's own completed edit still
+/// precedes this stroke. Retaining the token prevents disable/re-enable
+/// with an identical recipe from aliasing an older waiting gesture.
+#[derive(Clone)]
+struct WetOwner {
+    activation: Arc<()>,
+    canvas: Option<u64>,
+    layer: LayerId,
+}
+
+impl WetOwner {
+    fn of(st: &State) -> Option<Self> {
+        st.wet_settings.as_ref()?;
+        Some(Self {
+            activation: Arc::clone(&st.wet_epoch),
+            canvas: st.canvas.as_ref().map(|c| c.id()),
+            layer: st.doc.current(),
+        })
+    }
+
+    fn matches(&self, st: &State) -> bool {
+        st.wet_settings.is_some()
+            && Arc::ptr_eq(&self.activation, &st.wet_epoch)
+            && self.canvas == st.canvas.as_ref().map(|c| c.id())
+            && self.layer == st.doc.current()
+    }
+}
+
+struct WetReplay {
+    owner: WetOwner,
+    refused: bool,
+}
+
 /// What a stroke is drawn with, as it was when its pen came down.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PenDown {
     view: Option<menrva_engine::view::View>,
     tool: ToolKind,
     assist: bool,
     color: [f32; 3],
     secondary: [f32; 3],
+    wet: Option<WetOwner>,
 }
 
 impl PenDown {
     fn of(st: &State) -> PenDown {
-        PenDown { view: st.view, tool: st.tool, assist: st.force_assist, color: st.color, secondary: st.secondary }
+        PenDown {
+            view: st.view,
+            tool: st.tool,
+            assist: st.force_assist,
+            color: st.color,
+            secondary: st.secondary,
+            wet: WetOwner::of(st),
+        }
     }
 
-    fn put(self, st: &mut State) {
+    fn put(&self, st: &mut State) {
         st.view = self.view;
         st.tool = self.tool;
         st.force_assist = self.assist;
@@ -133,6 +181,42 @@ impl State {
     /// Whether strokes that waited are being done now.
     pub(crate) fn held_pen_passes(&self) -> bool {
         self.held_pen.passing
+    }
+
+    /// Includes a closed held stroke: the shared physical-open flag is
+    /// already false after its lift, but its material input is not committed.
+    pub(crate) fn held_wet_material_input(&self) -> bool {
+        self.held_pen.wet_replay.is_some()
+            || self.held_pen.waiting.iter().any(|w| matches!(w, Waits::Begin(_, _, with) if with.wet.is_some()))
+    }
+
+    /// A fresh actual (not deferred) Begin supersedes any prior physical
+    /// gesture. Queued Begins replace this marker only in replay order.
+    pub(crate) fn clear_held_wet_replay(&mut self) {
+        self.held_pen.wet_replay = None;
+    }
+
+    pub(crate) fn held_wet_replay_invalid(&self) -> bool {
+        self.held_pen.wet_replay.as_ref().is_some_and(|r| r.refused || !r.owner.matches(self))
+    }
+
+    /// Do not send a stale wet gesture to any new tool/target. Keep the
+    /// refusal latched through later samples and through plugin release,
+    /// including a physical lift that was not itself queued. A new actual
+    /// Begin, or this gesture's End/Cancel, releases that marker.
+    pub(crate) fn discard_held_wet_replay(&mut self, ending: bool) -> bool {
+        let discard = self.held_wet_replay_invalid();
+        if discard && self.held_pen.wet_replay.as_mut().is_some_and(|r| !std::mem::replace(&mut r.refused, true)) {
+            self.wet_cancel_pending();
+            self.wet_notice = Some((
+                crate::tr("The waiting Wet Material stroke lost its original material owner; no ordinary stroke was substituted.").into(),
+                true,
+            ));
+        }
+        if ending {
+            self.clear_held_wet_replay();
+        }
+        discard
     }
 
     /// The waiting stroke's next samples put by, if it waits.
@@ -268,6 +352,10 @@ impl CanvasSession {
         while let Some(waits) = st.held_pen.waiting.pop_front_if(|w| !matches!(w, Waits::Undo | Waits::Redo)) {
             match waits {
                 Waits::Begin(pointer, samples, with) => {
+                    st.held_pen.wet_replay = with.wet.clone().map(|owner| WetReplay { owner, refused: false });
+                    if st.discard_held_wet_replay(false) {
+                        continue;
+                    }
                     with.put(st);
                     begun.push(with.tool);
                     self.stroke_begin_held(st, pointer, samples);

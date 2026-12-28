@@ -696,6 +696,12 @@ impl State {
         {
             return Err("Lift the pen before changing material settings.".into());
         }
+        // A lifted held pen is not an already committed stroke. Also
+        // refuse entering a wet mode during the queue's between-step
+        // release, so a waiting ordinary Begin cannot become wet.
+        if !self.held_pen.is_empty() || self.held_wet_material_input() {
+            return Err(crate::tr("Wait for the plugin-held pen input to finish before changing Wet Material.").into());
+        }
         if self.pending_doc.is_some() || self.plugin_stepping != 0 {
             return Err("Finish the current layer settings or plugin edit before activating Wet Material.".into());
         }
@@ -1202,9 +1208,20 @@ impl CanvasSession {
             // remains even after the session mode exits.
             st.live_oil = None;
             st.wet_settings = Some(s);
+            st.wet_epoch = std::sync::Arc::new(());
             st.wet_preparation = None;
             st.wet_notice=Some(("Wet Material enabled: actual finite virtual stock and deformable tip. Bounded strokes commit on pen lift.".into(),false));
         } else {
+            // Exiting a material mode cannot convert a waiting physical
+            // stroke into ordinary RGB painting. Preserve completed queued
+            // input; an open held stroke may be explicitly cancelled first.
+            if st.wet_settings.is_some() && st.held_wet_material_input() {
+                st.wet_error(crate::tr(
+                    "Wait for the plugin-held Wet Material input to finish before exiting. Cancel the open stroke if you want to discard it.",
+                ));
+                self.shared.frame(st);
+                return false;
+            }
             st.wet_cancel_pending();
             st.wet_settings = None;
             st.wet_preparation = None;

@@ -189,6 +189,15 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         if let Some(preset) = preset {
+            // The held completed lift is not committed yet, even when
+            // stroke_open has already cleared. Do not substitute relief.
+            if st.held_wet_material_input() {
+                st.live_oil_refuse(crate::tr(
+                    "Wait for the plugin-held Wet Material input to finish before enabling Live Oil Relief.",
+                ));
+                self.shared.frame(st);
+                return false;
+            }
             // Wet Material owns settled input until its actual lift or
             // explicit cancellation. finish_stroke() cancels that pending
             // owner, so activation must refuse BEFORE ordinary settlement,

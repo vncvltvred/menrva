@@ -235,6 +235,7 @@ impl CanvasSession {
             Ok(p) => {
                 st.live_oil = None;
                 st.wet_settings = Some(settings);
+                st.wet_epoch = std::sync::Arc::new(());
                 let age = p.curing.is_some();
                 st.wet_preparation = Some(p);
                 st.wet_notice=Some((if age{

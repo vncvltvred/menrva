@@ -55,7 +55,14 @@ pigment identities or fresh wet paint.
    former ordinary-material excess flow (the full-mobility/zero-viscosity
    limit is unchanged); it does not re-simulate already stored material,
    chemistry, saved stroke pixels or their undo history.
-   Exiting Wet Material alone does not flatten the material.
+   Exiting Wet Material alone does not flatten the material. If a plugin
+   is still holding the pen's input, finish waiting for that material stroke
+   or explicitly cancel the open stroke before exiting or switching modes.
+   A stroke that already lifted while waiting is not committed yet and is
+   preserved for normal replay. If an actual structural edit removes its
+   material owner, the stale waiting gesture is refused instead of becoming
+   ordinary RGB paint or painting a different layer. Once the input has
+   finished, Exit retains its normal behavior.
 6. To test setting, prepare an explicit model sample target in **Oil Curing**,
    return to **Wet Material**, and choose **Apply model setting target to
    current material layer**. That single edit transfers the newly due mobile

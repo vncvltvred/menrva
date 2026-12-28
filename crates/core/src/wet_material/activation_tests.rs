@@ -556,6 +556,339 @@ fn actual_cancelled_plugin_held_bound_or_aged_pen_preserves_native_material() {
     held_wet_cancel_fixture(Some(palette), Some(CureSettings::default()));
 }
 
+fn held_mode_recipe(palette: bool) -> WetSettings {
+    WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        binder_share: if palette { t::ONE / 2 } else { t::ONE / 3 },
+        deposit: t::ONE / 3,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        ..WetSettings::default()
+    }
+}
+
+fn held_mode_points(y: f32, time: f64) -> [PenSample; 4] {
+    let pen =
+        |x, pressure, dt| PenSample { x, y, pressure, tilt: 0.47, orientation: 0.6, roll: 0.1, time_ms: time + dt };
+    [pen(26., 0.42, 0.), pen(32., 0.9, 10.), pen(39., 0.55, 20.), pen(47., 0.83, 30.)]
+}
+
+fn held_mode_draw(s: &CanvasSession, p: [PenSample; 4]) {
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(p[1..3].to_vec());
+    s.stroke_end(vec![p[3]]);
+}
+
+fn held_mode_activate(
+    s: &CanvasSession,
+    recipe: WetSettings,
+    palette: &Option<Arc<crate::spectral_palette::Palette>>,
+    curing: Option<CureSettings>,
+) -> bool {
+    if palette.is_some() {
+        s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+    } else {
+        s.set_wet_material_settings(Some(recipe))
+    }
+}
+
+fn held_mode_refuses_exit(s: &CanvasSession) {
+    assert!(!s.set_wet_material_settings(None));
+    let (why, error) = s.take_wet_material_notice().unwrap();
+    assert!(error);
+    assert_eq!(
+        why,
+        crate::tr(
+            "Wait for the plugin-held Wet Material input to finish before exiting. Cancel the open stroke if you want to discard it."
+        )
+    );
+    assert!(!s.set_live_oil_preset(Some(OilReliefPreset::Body)));
+    let (why, error) = s.take_live_oil_notice().unwrap();
+    assert!(error);
+    assert_eq!(
+        why,
+        crate::tr("Wait for the plugin-held Wet Material input to finish before enabling Live Oil Relief.")
+    );
+    assert!(s.live_oil_preset().is_none());
+}
+
+fn held_mode_exit_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native held material mode transition requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let recipe = held_mode_recipe(palette.is_some());
+    let activate = || held_mode_activate(&s, recipe, &palette, curing);
+    assert!(activate());
+    held_mode_draw(&s, held_mode_points(21., 100.));
+    let seed = actual(&s);
+    assert_eq!(seed.rows[0].4.len(), 7);
+    let good = held_mode_points(43., 200.);
+    held_mode_draw(&s, good);
+    let reference = actual(&s);
+    let reference_receipt = s.wet_material_receipt().unwrap();
+    let reference_age = s.wet_cohort_receipt();
+    assert!(reference_receipt.deposited > 0);
+    assert_ne!(reference.rows[0].4, seed.rows[0].4);
+    assert!(s.undo().is_some());
+    assert!(activate());
+    let before = actual(&s);
+    let epoch = Arc::clone(&s.shared.lock().wet_epoch);
+    assert_eq!(before.history.1, 1);
+    let prior_receipt = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+
+    // The entire wet stroke has lifted but its plugin-owned queue has
+    // not replayed. Both mode exit and substitution must refuse even
+    // though the physical-open flag and real wet Pending are now clear.
+    let step = s.plugin_step();
+    held_mode_draw(&s, good);
+    assert!(!s.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire));
+    {
+        let st = s.shared.lock();
+        assert!(!st.stroke_waits() && st.held_wet_material_input() && st.wet_pending.is_none());
+    }
+    held_mode_refuses_exit(&s);
+    assert!(!activate(), "a completed queued material stroke keeps its admitted recipe");
+    let (why, error) = s.take_wet_material_notice().unwrap();
+    assert!(error);
+    assert_eq!(why, crate::tr("Wait for the plugin-held pen input to finish before changing Wet Material."));
+    assert!(Arc::ptr_eq(&epoch, &s.shared.lock().wet_epoch));
+    assert_eq!(s.wet_material_settings(), Some(recipe));
+    assert!(actual(&s) == before, "the refused mode transitions must not change material or redo");
+    assert_eq!(s.wet_material_receipt(), prior_receipt);
+    assert_eq!(s.wet_cohort_receipt(), prior_age);
+    drop(step);
+    assert!(!s.shared.lock().held_wet_material_input());
+    let completed = actual(&s);
+    assert_eq!(completed.rows[0].2, reference.rows[0].2);
+    assert_eq!(completed.rows[0].4, reference.rows[0].4);
+    assert_eq!(completed.rows[0].3.as_ref().unwrap().material, reference.rows[0].3.as_ref().unwrap().material);
+    assert_eq!(s.wet_material_receipt(), Some(reference_receipt));
+    assert_eq!(s.wet_cohort_receipt(), reference_age);
+    assert_eq!(completed.history.0, before.history.0 + 1);
+    assert_eq!(completed.history.1, 0);
+
+    assert!(s.set_wet_material_settings(None));
+    assert_eq!(actual(&s), completed);
+    assert!(activate());
+    assert!(!Arc::ptr_eq(&epoch, &s.shared.lock().wet_epoch), "same recipe reactivation gets a new exact owner");
+    let before_open = actual(&s);
+    let next = held_mode_points(69., 300.);
+    let step = s.plugin_step();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.stroke_add(next[1..3].to_vec());
+    held_mode_refuses_exit(&s);
+    drop(step);
+    {
+        let st = s.shared.lock();
+        assert!(st.held_pen.is_empty() && st.wet_pending.is_some() && st.held_wet_material_input());
+    }
+    // The actual replay is now open without waiting queue entries. It
+    // still belongs to the original physical material gesture.
+    held_mode_refuses_exit(&s);
+    s.stroke_cancel();
+    assert!(!s.shared.lock().held_wet_material_input());
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.set_wet_material_settings(None));
+    s.stroke_end(vec![next[3]]);
+    assert_eq!(actual(&s), before_open);
+    assert_eq!(s.wet_material_receipt(), Some(reference_receipt));
+    assert_eq!(s.wet_cohort_receipt(), reference_age);
+
+    // A wholly waiting open input can be cancelled before the plugin
+    // releases; Off is then allowed if there is no earlier wet input.
+    assert!(activate());
+    let step = s.plugin_step();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.stroke_add(vec![next[1]]);
+    held_mode_refuses_exit(&s);
+    s.stroke_cancel();
+    assert!(!s.shared.lock().held_wet_material_input());
+    assert!(s.set_wet_material_settings(None));
+    drop(step);
+    s.stroke_end(vec![next[3]]);
+    assert_eq!(actual(&s), before_open);
+
+    // The previous direct, non-held explicit Off semantics stay intact:
+    // intentionally exiting this actual uncommitted material stroke
+    // cancels it. It cannot turn the late lift into ordinary paint.
+    assert!(activate());
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    assert!(s.shared.lock().wet_pending.is_some());
+    assert!(!s.shared.lock().held_wet_material_input());
+    assert!(s.set_wet_material_settings(None));
+    s.stroke_end(vec![next[3]]);
+    assert_eq!(actual(&s), before_open);
+
+    // A genuinely fresh ordinary pen after explicit Off remains legal
+    // and its actual undoable edit dries a retained material store.
+    held_mode_draw(&s, held_mode_points(73., 400.));
+    let dry = actual(&s);
+    assert_ne!(dry.rows[0].2, completed.rows[0].2);
+    assert!(dry.rows[0].3.as_ref().is_none_or(|st| !menrva_gpu::is_material_kind(st.kind)));
+    assert!(s.undo().is_some());
+    let restored = actual(&s);
+    assert_eq!(restored.rows[0].2, completed.rows[0].2);
+    assert_eq!(restored.rows[0].4, completed.rows[0].4);
+    assert_eq!(restored.rows[0].3.as_ref().unwrap().material, completed.rows[0].3.as_ref().unwrap().material);
+    assert_eq!(g.errors(), 0);
+}
+
+fn held_mode_structural_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native waiting material owner invalidation requires GPU"); // i18n: literal
+    let recipe = held_mode_recipe(palette.is_some());
+    for completed in [false, true] {
+        let s = new_canvas(&g, 96, 96);
+        s.set_brush_size(0.19);
+        s.set_brush_opacity(0.84);
+        let spare = s.shared.lock().doc.current();
+        let owner = LayerId(s.add_layer());
+        assert_ne!(spare, owner);
+        assert!(held_mode_activate(&s, recipe, &palette, curing));
+        held_mode_draw(&s, held_mode_points(21., 100.));
+        let original = actual(&s);
+        let row = original.rows.iter().find(|r| r.0 == owner).unwrap();
+        assert_eq!(row.4.len(), 7);
+        let epoch = Arc::clone(&s.shared.lock().wet_epoch);
+        let receipt = s.wet_material_receipt();
+        let age = s.wet_cohort_receipt();
+
+        let step = s.plugin_step();
+        let p = held_mode_points(69., 200.);
+        s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+        s.stroke_add(vec![p[1]]);
+        if completed {
+            s.stroke_end(vec![p[3]]);
+        }
+        assert!(s.shared.lock().held_wet_material_input());
+        // Explicit structural removal is allowed. It retires the active
+        // wet owner; no attempt is made to resurrect the recipe on replay.
+        assert!(s.delete_layer(owner.0));
+        assert!(s.wet_material_settings().is_none());
+        let deleted = actual(&s);
+        assert_eq!(deleted.rows.len(), 1);
+        assert_eq!(deleted.rows[0].0, spare);
+        assert!(deleted.rows[0].2.iter().all(|&v| v == 0) && deleted.rows[0].3.is_none());
+        drop(step);
+        let (why, error) = s.take_wet_material_notice().unwrap();
+        assert!(error);
+        assert_eq!(
+            why,
+            crate::tr(
+                "The waiting Wet Material stroke lost its original material owner; no ordinary stroke was substituted."
+            )
+        );
+        assert!(s.shared.lock().wet_pending.is_none());
+        if !completed {
+            assert!(s.shared.lock().held_wet_material_input(), "refusal holds until physical lift");
+            s.stroke_add(vec![p[2]]);
+            s.stroke_predict(vec![p[3]]);
+            s.stroke_end(vec![p[3]]);
+        }
+        assert!(!s.shared.lock().held_wet_material_input());
+        assert!(actual(&s) == deleted, "stale held material must never paint the selected ordinary layer");
+        assert_eq!(s.wet_material_receipt(), receipt);
+        assert_eq!(s.wet_cohort_receipt(), age);
+
+        // Fresh dry gesture still works after the stale physical gesture
+        // has lifted. Undo it, then undo the explicit structural edit.
+        held_mode_draw(&s, held_mode_points(73., 300.));
+        let dry = actual(&s);
+        assert!(dry.rows[0].2.iter().any(|&v| v != 0) && dry.rows[0].3.is_none());
+        assert!(s.undo().is_some());
+        assert!(s.undo().is_some());
+        let returned = actual(&s);
+        let got = returned.rows.iter().find(|r| r.0 == owner).unwrap();
+        assert_eq!(got.2, row.2);
+        assert_eq!(got.4, row.4);
+        assert_eq!(got.3.as_ref().unwrap().material, row.3.as_ref().unwrap().material);
+        assert!(s.wet_material_settings().is_none());
+        assert!(s.select_layer(owner.0));
+        assert!(held_mode_activate(&s, recipe, &palette, curing));
+        assert!(!Arc::ptr_eq(&epoch, &s.shared.lock().wet_epoch));
+        assert_eq!(g.errors(), 0);
+    }
+}
+
+#[test]
+fn actual_held_wet_mode_exit_preserves_completed_input_and_exact_target() {
+    held_mode_exit_fixture(None, None);
+    held_mode_structural_fixture(None, None);
+}
+
+#[test]
+fn actual_held_material_mode_never_retargets_wet_or_substitutes_for_dry() {
+    let g = gpu().expect("native held material retargeting requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let a = s.shared.lock().doc.current();
+    let b = LayerId(s.add_layer());
+    assert!(s.select_layer(a.0));
+    let recipe = held_mode_recipe(false);
+    let p = held_mode_points(43., 100.);
+    // A genuinely ordinary completed held stroke cannot become wet.
+    let step = s.plugin_step();
+    held_mode_draw(&s, p);
+    assert!(!s.shared.lock().held_wet_material_input());
+    assert!(!s.set_wet_material_settings(Some(recipe)));
+    drop(step);
+    let ordinary = actual(&s);
+    let row = ordinary.rows.iter().find(|r| r.0 == a).unwrap();
+    assert!(row.2.iter().any(|&v| v != 0) && row.3.is_none());
+    assert!(s.wet_material_settings().is_none());
+    assert!(s.undo().is_some());
+    assert!(s.set_wet_material_settings(Some(recipe)));
+    let epoch = Arc::clone(&s.shared.lock().wet_epoch);
+
+    // On a blank legacy owner there is no retained material descriptor
+    // yet. Selecting an unrelated blank row used to let replay deposit
+    // there, using the same active settings. The exact target is still A.
+    let step = s.plugin_step();
+    held_mode_draw(&s, p);
+    assert!(s.select_layer(b.0));
+    assert_eq!(s.wet_material_settings(), Some(recipe));
+    let moved = actual(&s);
+    drop(step);
+    assert!(actual(&s) == moved, "same activation on another layer must not gain material");
+    assert!(s.wet_material_receipt().is_none());
+    let (why, error) = s.take_wet_material_notice().unwrap();
+    assert!(error);
+    assert_eq!(
+        why,
+        crate::tr(
+            "The waiting Wet Material stroke lost its original material owner; no ordinary stroke was substituted."
+        )
+    );
+    // The same admitted target with unchanged epoch is still usable.
+    assert!(s.select_layer(a.0));
+    let step = s.plugin_step();
+    held_mode_draw(&s, p);
+    assert!(s.select_layer(b.0));
+    assert!(s.select_layer(a.0));
+    assert!(Arc::ptr_eq(&epoch, &s.shared.lock().wet_epoch));
+    drop(step);
+    let kept = actual(&s);
+    assert_eq!(kept.rows.iter().find(|r| r.0 == a).unwrap().4.len(), 7);
+    let untouched = kept.rows.iter().find(|r| r.0 == b).unwrap();
+    assert!(untouched.2.iter().all(|&v| v == 0) && untouched.3.is_none());
+    assert!(s.wet_material_receipt().unwrap().deposited > 0);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+#[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
+fn actual_held_bound_or_aged_mode_exit_preserves_completed_input_and_exact_target() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    for cure in [None, Some(CureSettings::default())] {
+        held_mode_exit_fixture(Some(palette.clone()), cure);
+        held_mode_structural_fixture(Some(palette.clone()), cure);
+    }
+}
+
 #[test]
 fn actual_live_oil_activation_cannot_cancel_wet_pen_or_queued_pressure() {
     cross_mode_pending_fixture(None, None);
