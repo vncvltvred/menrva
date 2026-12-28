@@ -4087,7 +4087,7 @@ mod tests {
         // context-local texture ID.
         #[derive(Debug, PartialEq)]
         enum Paint {
-            Text(Rect, Pos2, String, Vec<String>, Vec2, Color32, Option<Color32>, f32, f32, egui::Stroke),
+            Text(Rect, Pos2, String, Vec<String>, egui::Vec2, Color32, Option<Color32>, f32, f32, egui::Stroke),
             Mesh(Rect, Vec<([u32; 2], [u32; 2], [u8; 4])>, Vec<u32>),
             Other(Rect, egui::Shape),
         }
