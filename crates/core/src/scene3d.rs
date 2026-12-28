@@ -1162,6 +1162,8 @@ pub(crate) struct Scene {
     laying: Option<wgpu::TextureView>,
     #[cfg(test)]
     refuse_seen_baseline: bool,
+    #[cfg(test)]
+    former_deferred_drawn_cancel: bool,
     /// A stroke is being carried onto the model each frame; `ending`: once more, then it ends.
     pub(crate) stroking: bool,
     ending: bool,
@@ -1537,6 +1539,8 @@ impl Scene {
             laying: None,
             #[cfg(test)]
             refuse_seen_baseline: false,
+            #[cfg(test)]
+            former_deferred_drawn_cancel: false,
             stroking: false,
             ending: false,
             material_paint: None,
@@ -4847,6 +4851,34 @@ impl State {
             (hooks, starting)
         });
         let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
+        // A previous stroke's queued cancellation must not run after
+        // the next external projection. Usually it was already retired
+        // at cancel time; also check this part's actual parked owners
+        // before any new Color or shared material target can be written.
+        #[cfg(test)]
+        let former = scene.former_deferred_drawn_cancel;
+        #[cfg(not(test))]
+        let former = false;
+        if !former {
+            let mut ready = self.canvas.as_mut().is_none_or(|c| c.settle_drawn_cancel(gpu, &mut self.doc));
+            let colour = scene.sets.get_mut(scene.current).and_then(Option::as_mut);
+            let materials = scene.channels.get_mut(scene.current).into_iter().flatten().filter_map(Option::as_mut);
+            for set in colour.into_iter().chain(materials) {
+                if let Some(canvas) = set.canvas.as_mut() {
+                    ready &= canvas.settle_drawn_cancel(gpu, &mut set.doc);
+                }
+            }
+            if !ready
+                || self.doc.current() != current
+                || self.doc.unseen(current).is_some()
+                || self
+                    .doc
+                    .layer(current)
+                    .is_none_or(|l| self.doc.is_locked(l.id) || l.kind == LayerKind::Group || l.text.is_some())
+            {
+                return;
+            }
+        }
         // the screen's canvas, the window's size
         let stale = scene.screen.as_ref().is_none_or(|(d, _)| (d.width(), d.height()) != size);
         if stale {
@@ -5010,21 +5042,37 @@ impl State {
         self.painted_cursor.forget();
         self.stroke = None;
         let Some(scene) = self.scene.as_mut() else { return };
+        let projected = scene.stroking;
+        #[cfg(test)]
+        let drain = projected && !scene.former_deferred_drawn_cancel;
+        #[cfg(not(test))]
+        let drain = projected;
+        let gpu = self.gpu.as_ref().filter(|_| drain);
         scene.stroking = false;
         scene.ending = false;
         scene.laying = None;
         if let Some((_, screen)) = scene.screen.as_mut() {
+            // Screen stamps themselves are queued; their next render
+            // orders the cancel before any new stamps are projected.
             screen.cancel_stroke();
         }
         if scene.material_paint.take().is_some()
             && let Some(channels) = scene.channels.get_mut(scene.current)
         {
-            for canvas in channels.iter_mut().flatten().filter_map(|s| s.canvas.as_mut()) {
-                canvas.cancel_stroke();
+            for set in channels.iter_mut().flatten() {
+                if let Some(canvas) = set.canvas.as_mut() {
+                    canvas.cancel_stroke();
+                    if let Some(gpu) = gpu {
+                        canvas.settle_drawn_cancel(gpu, &mut set.doc);
+                    }
+                }
             }
         }
         if let Some(canvas) = self.canvas.as_mut() {
             canvas.cancel_stroke();
+            if let Some(gpu) = gpu {
+                canvas.settle_drawn_cancel(gpu, &mut self.doc);
+            }
         }
     }
 
@@ -9438,6 +9486,171 @@ mod tests {
         s.set_studio_setting("roughness_amount".into(), roughness);
         s.set_studio_setting("metallic_amount".into(), metallic);
         s.studio_end(true);
+    }
+
+    #[test]
+    fn native_cancelled_model_projection_cannot_clear_next_linked_stroke() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE CANCELLED SHARED MODEL STROKE");
+        };
+        // Every scenario uses the same native device and actual
+        // three-channel Canvas/StrokeCarry path, not a simulated clear.
+        let setup = |former: bool| {
+            let s =
+                CanvasSession::open_model(TWO_MESHES.into(), "two.obj".into(), Vec::new(), "Two".into(), 128).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+                st.scene.as_mut().unwrap().former_deferred_drawn_cancel = former;
+            }
+            s.set_model_channel(1);
+            s.set_model_channel(2);
+            s.set_model_channel(0);
+            frame(&s, 200);
+            s
+        };
+        let owners = |st: &crate::State| {
+            let scene = st.scene.as_ref().unwrap();
+            assert_eq!(scene.channel, 0);
+            let pair = &scene.channels[scene.current];
+            [
+                (st.canvas.as_ref().unwrap().id(), st.doc.current()),
+                (pair[0].as_ref().unwrap().canvas.as_ref().unwrap().id(), pair[0].as_ref().unwrap().doc.current()),
+                (pair[1].as_ref().unwrap().canvas.as_ref().unwrap().id(), pair[1].as_ref().unwrap().doc.current()),
+            ]
+        };
+        let pixels = |st: &crate::State| {
+            let scene = st.scene.as_ref().unwrap();
+            let gpu = st.gpu.as_ref().unwrap();
+            let pair = &scene.channels[scene.current];
+            let mut result =
+                [st.canvas.as_ref().unwrap().read_layer(gpu, st.doc.current()).unwrap(), Vec::new(), Vec::new()];
+            for (i, set) in pair.iter().enumerate() {
+                let set = set.as_ref().unwrap();
+                result[i + 1] = set.canvas.as_ref().unwrap().read_layer(gpu, set.doc.current()).unwrap();
+            }
+            result
+        };
+        let histories = |st: &crate::State| {
+            let scene = st.scene.as_ref().unwrap();
+            let pair = &scene.channels[scene.current];
+            let c = [
+                st.canvas.as_ref().unwrap().as_ref(),
+                pair[0].as_ref().unwrap().canvas.as_ref().unwrap().as_ref(),
+                pair[1].as_ref().unwrap().canvas.as_ref().unwrap().as_ref(),
+            ];
+            c.map(|c| (c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended()))
+        };
+        let brush = |st: &mut crate::State, color: [f32; 3], rough: f32, metal: f32| {
+            st.color = color;
+            let (set, index) = st.brush_ref(st.tool);
+            let b = &mut st.library[set].brushes[index];
+            b.set_setting("roughness_amount", rough);
+            b.set_setting("metallic_amount", metal);
+        };
+        let has_projection = |c: &menrva_gpu::Canvas| {
+            if c.stroke_format() == wgpu::TextureFormat::Rgba8Unorm {
+                let (w, h) = c.size();
+                menrva_gpu::read_texture(&gpu, c.stroke_view().texture(), w, h)
+                    .unwrap()
+                    .chunks_exact(4)
+                    .any(|p| p[3] > 0)
+            } else {
+                c.stroke_floats(&gpu).unwrap().iter().any(|v| v.chunks_exact(4).any(|p| p[3] > 0.0))
+            }
+        };
+        let run = |cancel_first: bool, former: bool, intervening_frame: bool| {
+            let s = setup(former);
+            let (initial, before, owner) = {
+                let st = s.shared.lock();
+                (pixels(&st), histories(&st), owners(&st))
+            };
+            if cancel_first {
+                {
+                    let mut st = s.shared.lock();
+                    brush(&mut st, [0.9, 0.1, 0.1], 0.2, 0.8);
+                    st.scene_stroke_begin(PointerKind::Stylus, &[sample(55.0, 82.0, 0.0)]);
+                    st.scene_stroke_add(&[sample(70.0, 82.0, 50.0)], false);
+                    // Actual nonempty A hits the externally shared Color
+                    // and material stroke textures before it is canceled.
+                    st.carry_stroke();
+                    let scene = st.scene.as_ref().unwrap();
+                    assert!(scene.stroking && scene.material_paint.is_some());
+                    assert!(has_projection(st.canvas.as_ref().unwrap()));
+                    let pair = &scene.channels[scene.current];
+                    for set in pair.iter().flatten() {
+                        assert!(set.canvas.as_ref().unwrap().has_stroke());
+                        assert!(has_projection(set.canvas.as_ref().unwrap()));
+                    }
+                    assert_eq!(histories(&st), before);
+                    st.scene_stroke_cancel();
+                    assert_eq!(histories(&st), before);
+                    assert_eq!(pixels(&st), initial, "A never reaches the raw artwork layers");
+                    assert_eq!(owners(&st), owner);
+                    // These are the production owners; only the exact
+                    // test-only former route can retain a deferred clear.
+                    if !former {
+                        assert!(!has_projection(st.canvas.as_ref().unwrap()));
+                        let scene = st.scene.as_ref().unwrap();
+                        for set in scene.channels[scene.current].iter().flatten() {
+                            assert!(!has_projection(set.canvas.as_ref().unwrap()));
+                        }
+                    }
+                }
+                if intervening_frame {
+                    frame(&s, 200);
+                }
+            }
+            {
+                let mut st = s.shared.lock();
+                // Fix B's existing brush seed identically across the
+                // clean and canceled-A scenarios; no A metadata is reused.
+                st.strokes = 100;
+                brush(&mut st, [0.1, 0.2, 0.9], 0.73, 0.37);
+                // Neither this direct begin nor the lift runs a separate
+                // scene frame: lift itself carries and commits B.
+                st.scene_stroke_begin(PointerKind::Stylus, &[sample(136.0, 116.0, 1000.0)]);
+                st.scene_stroke_add(&[sample(150.0, 116.0, 1080.0)], true);
+                assert!(!st.scene.as_ref().unwrap().stroking && st.stroke.is_none());
+            }
+            let (after, ended) = {
+                let st = s.shared.lock();
+                assert_eq!(owners(&st), owner);
+                (pixels(&st), histories(&st))
+            };
+            if !former {
+                for (i, p) in after.iter().enumerate() {
+                    assert_ne!(p, &initial[i], "B changes real channel {i}");
+                    assert_eq!(ended[i].0, before[i].0 + 1);
+                    assert_eq!(ended[i].3, before[i].3 + 1);
+                }
+                {
+                    let st = s.shared.lock();
+                    let scene = st.scene.as_ref().unwrap();
+                    let joints = &scene.joint_steps[&scene.current];
+                    assert_eq!(joints.len(), 1);
+                    assert!(joints[0].steps.iter().all(Option::is_some));
+                }
+                assert!(s.undo().is_some());
+                assert_eq!(pixels(&s.shared.lock()), initial, "one linked undo removes only B");
+                assert!(s.redo().is_some());
+                assert_eq!(pixels(&s.shared.lock()), after, "one linked redo restores exact B bytes");
+            }
+            (initial, after)
+        };
+        let (initial, clean) = run(false, false, false);
+        let (same, old) = run(true, true, false);
+        assert_eq!(same, initial);
+        assert_ne!(old, clean, "actual former deferred clear erases B after external projection");
+        let (same, immediate) = run(true, false, false);
+        assert_eq!(same, initial);
+        assert_eq!(immediate, clean, "cancel A and immediately lift B: exact all three channels");
+        let (same, with_frame) = run(true, false, true);
+        assert_eq!(same, initial);
+        assert_eq!(with_frame, clean, "an intervening frame cannot change B");
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]

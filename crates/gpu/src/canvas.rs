@@ -9654,6 +9654,21 @@ impl Canvas {
         }
     }
 
+    /// An external projection writes directly into the stroke texture,
+    /// outside this canvas's ordered queue. Retire any earlier canceled
+    /// stroke before allowing such a writer to use the shared texture.
+    /// A normal next pen stroke has no queued cancellation and does no
+    /// render here. This orders actual submissions, not a device wait.
+    pub fn settle_drawn_cancel(&mut self, gpu: &Gpu, doc: &mut Document) -> bool {
+        if self.ops.iter().any(|op| matches!(op, Op::Cancel)) {
+            if self.active.is_some() {
+                return false;
+            }
+            self.render(gpu, doc, None);
+        }
+        !self.ops.iter().any(|op| matches!(op, Op::Cancel))
+    }
+
     /// Undoes the last step; a structural step puts the document back during the next render.
     pub fn undo(&mut self) {
         self.end_stroke();
