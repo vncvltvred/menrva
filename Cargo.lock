@@ -2908,6 +2908,7 @@ dependencies = [
  "resvg",
  "rfd",
  "rustix 1.1.5",
+ "serde_json",
  "swash",
  "wayland-backend",
  "wayland-client",
