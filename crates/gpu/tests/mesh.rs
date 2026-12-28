@@ -185,6 +185,122 @@ fn actual_direct_ggx_gloss_has_the_correct_low_roughness_peak_and_grazing_limit(
 }
 
 #[test]
+fn actual_zero_and_collapsed_direct_lights_do_not_poison_other_fragments() {
+    use menrva_gpu::{Light, SurfaceMap};
+    let Some(gpu) = gpu() else {
+        return eprintln!("SKIPPED NATIVE COLLAPSED POINT LIGHT: no headless GPU");
+    };
+    const SIZE: u32 = 65;
+    let centre = ((SIZE / 2 * SIZE + SIZE / 2) * 4) as usize;
+    let sample = |pixels: &[u8], x: u32, y: u32| {
+        let at = ((y * SIZE + x) * 4) as usize;
+        <[u8; 4]>::try_from(&pixels[at..at + 4]).unwrap()
+    };
+    let setup = |mesh: &menrva_engine::mesh::Mesh, roughness| {
+        let mut view = MeshView::with_samples(&gpu, mesh, 4, wgpu::TextureFormat::Rgba8Unorm, 1);
+        // An odd-sized, single-sample view at an exactly representable
+        // power-of-two eye distance. The central authored origin is the
+        // central front face's geometric sample, not a near-zero cutoff.
+        view.orbit = Orbit { target: [0.0; 3], rotation: Orbit::rotation_of(0.0, 0.0), distance: 4.0, fov: 0.9 };
+        view.show_environment(&gpu, false);
+        for i in 0..mesh.parts.len() {
+            view.set_base(&gpu, i, [1.0; 3]);
+            view.set_material(&gpu, i, roughness, 1.0);
+            // White conductor, with ambient explicitly blocked; these are
+            // direct-light pixels from the actual normal mesh pipeline.
+            view.set_surface_map(&gpu, i, SurfaceMap::Occlusion, Some((4, &[0, 0, 0, 255].repeat(16))));
+        }
+        view.set_exposure(1.0);
+        view
+    };
+    let draw = |view: &mut MeshView, lights: &[Light]| {
+        view.lights.clear();
+        view.lights.extend_from_slice(lights);
+        let picture = view.picture(&gpu, SIZE, SIZE, [0.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(picture.len(), (SIZE * SIZE * 4) as usize);
+        assert_eq!(picture[3], 0, "clear corner");
+        assert_eq!(picture[centre + 3], 255, "actual surface at centre");
+        assert_eq!(view.lights.as_slice(), lights, "only incident shading is rejected, not authored lights");
+        picture
+    };
+    let square = "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\n\
+                  f 1/1/1 2/2/1 3/3/1 4/4/1\n";
+    let mesh = read_obj(square, None).unwrap();
+    let mut view = setup(&mesh, 0.045);
+    assert_eq!(view.framing_unit(), 0.5);
+    let dark = draw(&mut view, &[]);
+    assert_eq!(sample(&dark, 32, 32), [0, 0, 0, 255]);
+    let collapsed = Light { place: [0.0; 3], color: [1.0; 3], intensity: 0.2 };
+    let off = Light { intensity: 0.0, ..collapsed };
+    let black = Light { color: [0.0; 3], intensity: 0.7, ..collapsed };
+    let axial = Light { place: [0.0, 0.0, 8.0], color: [1.0; 3], intensity: 0.025 };
+    let black_axial = Light { place: axial.place, ..black };
+    let tiny_emission = Light { intensity: 2.0f32.powi(-50), ..axial };
+    for emission_zero in [off, black, black_axial, tiny_emission] {
+        assert_eq!(draw(&mut view, &[emission_zero]), dark);
+    }
+    let local = draw(&mut view, &[collapsed]);
+    assert_eq!(sample(&local, 32, 32), [0, 0, 0, 255], "a lit point at this fragment has no direction");
+    let handle = view.light_on_screen(&view.orbit, 0, SIZE, SIZE).unwrap();
+    assert!((handle[0] - 32.5).abs() < 1e-3 && (handle[1] - 32.5).abs() < 1e-3 && handle[2] > 0.0);
+
+    let lit = draw(&mut view, &[axial]);
+    let positive = sample(&lit, 32, 32);
+    assert!(
+        (146..180).contains(&positive[0]) && positive[0] == positive[1] && positive[1] == positive[2],
+        "positive axial .045 GGX response: {positive:?}"
+    );
+    for off in [off, black, black_axial, tiny_emission] {
+        assert_eq!(draw(&mut view, &[off, axial]), lit);
+        assert_eq!(draw(&mut view, &[axial, off]), lit);
+    }
+    // A collapsed incident direction is local to this fragment and cannot
+    // suppress or contaminate another source, whichever precedes it.
+    for lights in [vec![collapsed, axial], vec![axial, collapsed], vec![off, collapsed, axial, black]] {
+        assert_eq!(sample(&draw(&mut view, &lights), 32, 32), positive);
+    }
+    let close = Light { place: [0.0, 0.0, 2.0f32.powi(-10)], ..axial };
+    let near = sample(&draw(&mut view, &[close]), 32, 32);
+    assert!(
+        near[0].abs_diff(positive[0]) <= 4 && near[0] > 100 && near[1] == near[0] && near[2] == near[0],
+        "small but nonzero axial distance is not a new lighting cutoff"
+    );
+    let red = Light { color: [1.0, 0.0, 0.0], ..axial };
+    let red = sample(&draw(&mut view, &[red]), 32, 32);
+    assert!(
+        red[0].abs_diff(positive[0]) <= 2 && red[1] == 0 && red[2] == 0,
+        "a zero component does not make an otherwise emitting light dark"
+    );
+
+    // The same authored light can be coincident with one actual surface and
+    // illuminate a neighboring visible one. The inset front plate is at z=0;
+    // its surrounding back plate is z=-.5. Bounds centre z=-.25, framing
+    // unit .5, so the light at .5 framing units sits at world z=0 exactly.
+    let stepped = "v -0.25 -0.25 0\nv 0.25 -0.25 0\nv 0.25 0.25 0\nv -0.25 0.25 0\n\
+                   v -1 -1 -0.5\nv 1 -1 -0.5\nv 1 1 -0.5\nv -1 1 -0.5\n\
+                   vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\n\
+                   o inset\nf 1/1/1 2/2/1 3/3/1 4/4/1\no back\nf 5/1/1 6/2/1 7/3/1 8/4/1\n";
+    let mesh = read_obj(stepped, None).unwrap();
+    let mut stepped = setup(&mesh, 0.5);
+    assert_eq!(stepped.framing_unit(), 0.5);
+    let dark = draw(&mut stepped, &[]);
+    assert_eq!(sample(&dark, 32, 32), [0, 0, 0, 255]);
+    assert_eq!(sample(&dark, 40, 32), [0, 0, 0, 255], "visible back plate beyond the inset");
+    let shared = Light { place: [0.0, 0.0, 0.5], color: [1.0; 3], intensity: 0.5 };
+    let lit = draw(&mut stepped, &[shared]);
+    assert_eq!(sample(&lit, 32, 32), [0, 0, 0, 255]);
+    let neighbor = sample(&lit, 40, 32);
+    assert!(
+        neighbor[0] > 20 && neighbor[0] == neighbor[1] && neighbor[1] == neighbor[2] && neighbor[3] == 255,
+        "same light must illuminate the actually noncoincident neighboring surface: {neighbor:?}"
+    );
+    assert_eq!(gpu.errors(), 0);
+    eprintln!(
+        "NATIVE COLLAPSED POINT LIGHT EXECUTED: zero radiance, exact centre, other lights, near-positive and neighboring surface, authored handles"
+    );
+}
+
+#[test]
 fn a_painted_texture_shows_over_the_base_colour() {
     let Some(gpu) = gpu() else { return };
     let mesh = read_obj(QUADS, None).unwrap();

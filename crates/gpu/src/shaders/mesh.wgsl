@@ -230,7 +230,20 @@ fn fs_main(i: Out) -> @location(0) vec4<f32> {
     let count = i32(view.counts.x);
     for (var k = 0; k < 4; k++) {
         if (k < count) {
-            lo += direct(n, v, normalize(view.lights[k].xyz - i.eye), view.radiances[k].xyz, albedo_lin, f0, r, metallic);
+            let emitted = view.radiances[k].xyz;
+            // A dark light contributes nothing, even where its direction
+            // would be undefined. Do not let it contaminate another light.
+            if (all(emitted == vec3<f32>(0.0))) {
+                continue;
+            }
+            let to_light = view.lights[k].xyz - i.eye;
+            // A light at this very surface point has no incident direction.
+            // Do not normalize a zero length (no arbitrary distance cutoff for other
+            // fragments, and the authored light remains in the Studio).
+            if (!(dot(to_light, to_light) > 0.0)) {
+                continue;
+            }
+            lo += direct(n, v, normalize(to_light), emitted, albedo_lin, f0, r, metallic);
         }
     }
     // the environment: diffuse light from its irradiance, reflections from the prefiltered cube
