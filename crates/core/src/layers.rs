@@ -873,18 +873,52 @@ impl CanvasSession {
 
     /// Gives paint layer `id` a mask (white: showing all of it), made current; returns its id.
     pub fn add_mask(&self, id: u64) -> Option<u64> {
-        let mask =
-            self.change(crate::message!("mask"), |d| if d.has_room(1) { d.add_mask(LayerId(id)) } else { None })?;
+        let id = LayerId(id);
+        let needed = |d: &Document| {
+            d.has_room(1) && d.layer(id).is_some_and(|l| l.kind == LayerKind::Paint) && d.mask_of(id).is_none()
+        };
+        if !needed(&self.shared.lock().doc) {
+            return None;
+        }
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        let white = vec![255u8; st.doc.width() as usize * st.doc.height() as usize * 4];
-        if let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) {
-            let _ = canvas.upload_layer(gpu, mask, &white);
-        } else if st.pixels_waiting() {
-            // an artwork opened, its canvas not made yet: the mask waits for it, white, with the
-            // layers' pixels as opened
+        if !needed(&st.doc) {
+            return None;
+        }
+        st.finish_stroke();
+        st.settle_but_beside();
+        if !needed(&st.doc) {
+            return None;
+        }
+
+        // Own the new row and its actual initial pixels under the same
+        // lock. Do not expose an uninitialized mask to frames, or upload
+        // a stale row after undo/crop. A wholly new unshown artwork also
+        // needs the white source; it is not an already-opened raster.
+        let before = st.doc.clone();
+        let mut next = before.clone();
+        let mask = next.add_mask(id)?;
+        let white = vec![255u8; next.width() as usize * next.height() as usize * 4];
+        if let Some(canvas) = st.canvas.as_mut() {
+            let gpu = st.gpu.as_ref()?;
+            if let Err(e) = canvas.upload_layer(gpu, mask, &white) {
+                log::warn!("initializing a mask: {e}");
+                return None;
+            }
+        } else {
             st.pending_pixels.push((mask, crate::project::Opened::Pixels(white)));
         }
+        st.doc = next;
+        let name = crate::message!("mask");
+        note_change(name, None, &before, &st.doc);
+        if let Some(canvas) = st.canvas.as_mut() {
+            canvas.name_next_step(name);
+            canvas.record_document_transition(before, &st.doc);
+        }
+        // Nothing was removed or rasterized: the actual old material
+        // owner stays on its layer, even when the new mask is current.
+        st.revision += 1;
         self.shared.frame(st);
         Some(mask.0)
     }

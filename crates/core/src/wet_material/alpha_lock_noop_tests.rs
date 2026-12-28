@@ -2158,6 +2158,289 @@ fn actual_missing_and_last_ordinary_row_delete_refusal_preserve_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+fn mask_admission_rows(s: &CanvasSession) -> [LayerId; 4] {
+    let owner = s.shared.lock().doc.current();
+    let other = LayerId(s.add_layer());
+    let mask = LayerId(s.add_mask(other.0).unwrap());
+    assert!(s.select_layer(other.0));
+    let group = LayerId(s.group_picked());
+    assert!(s.select_layer(owner.0));
+    let st = s.shared.lock();
+    assert_eq!(st.doc.layers().iter().map(|l| l.id).collect::<Vec<_>>(), [owner, other, mask, group]);
+    assert_eq!(st.doc.mask_of(other), Some(mask));
+    assert_eq!(st.doc.group_of(other), Some(group));
+    assert!(st.doc.mask_of(owner).is_none());
+    [owner, other, mask, group]
+}
+
+fn refused_mask_admission(s: &CanvasSession, other: LayerId, mask: LayerId, group: LayerId, unchanged: impl Fn()) {
+    let source = s.shared.lock().doc.clone();
+    for id in [other, mask, group, LayerId(u64::MAX)] {
+        let mut trial = source.clone();
+        assert!(trial.add_mask(id).is_none());
+        assert_eq!(trial, source);
+        assert!(s.add_mask(id.0).is_none());
+        unchanged();
+    }
+}
+
+fn mask_input_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native mask/material admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let [owner, other, mask, group] = mask_admission_rows(&s);
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    refused_mask_admission(&s, other, mask, group, || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    });
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Real attachment keeps the actual finite owner, but the new mask
+    // is a distinct plain raster, entirely white before publication.
+    // The admitted real document edit keeps the old pen-cancel policy.
+    let image = composite(&s);
+    let mut expected = painted.document.clone();
+    let new_mask = expected.add_mask(owner).unwrap();
+    let p = points(65., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert_eq!(s.add_mask(owner.0), Some(new_mask.0));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let masked = actual(&s);
+    assert_eq!(masked.document, expected);
+    assert_eq!(masked.document.current(), new_mask);
+    assert_eq!(masked.document.mask_of(owner), Some(new_mask));
+    assert_eq!(masked.document.group_of(other), Some(group));
+    assert_eq!(masked.document.mask_of(other), Some(mask));
+    same_material(&masked, &painted, owner);
+    for old in &painted.layers {
+        let new = masked.layers.iter().find(|r| r.0 == old.0).unwrap();
+        assert_eq!((&new.2, &new.3, &new.4), (&old.2, &old.3, &old.4));
+    }
+    let new = masked.layers.iter().find(|r| r.0 == new_mask).unwrap();
+    assert_eq!(new.2, vec![255; 96 * 96 * 4]);
+    assert!(new.3.is_none() && new.4.is_empty());
+    assert_eq!(composite(&s), image, "new white mask leaves the actual painting visible");
+    assert_eq!(masked.history.0, painted.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    let mut expected = painted.document.clone();
+    expected.keep_ids_from(&undone.document);
+    assert_eq!(undone.document, expected);
+    row_bytes_equal(&undone, &painted);
+    assert_eq!(composite(&s), image);
+    assert!(s.redo().is_some());
+    let redone = actual(&s);
+    assert_eq!(redone.document, masked.document);
+    row_bytes_equal(&redone, &masked);
+    assert_eq!(composite(&s), image);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_invalid_mask_request_preserves_legacy_material_pen_and_white_mask() {
+    mask_input_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_invalid_mask_request_preserves_aged_material_pen_and_white_mask() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    mask_input_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_invalid_mask_request_preserves_ordinary_pen_and_real_white_mask() {
+    let g = gpu().expect("native ordinary pen and mask admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    crate::tests::no_streamline(&s);
+    let [owner, other, mask, group] = mask_admission_rows(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.8, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    refused_mask_admission(&s, other, mask, group, || {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let row = |pic: &Actual| pic.layers.iter().position(|r| r.0 == owner).unwrap();
+    assert_ne!(painted.layers[row(&painted)].2, blank.layers[row(&blank)].2);
+
+    let p = points(68., 500.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1], p[2]]);
+    assert!(s.shared.lock().stroke.is_some());
+    let new_mask = LayerId(s.add_mask(owner.0).unwrap());
+    assert!(s.shared.lock().stroke.is_none());
+    let changed = actual(&s);
+    let new = changed.layers.iter().find(|r| r.0 == new_mask).unwrap();
+    assert_eq!(new.2, vec![255; 96 * 96 * 4]);
+    assert_eq!(changed.document.current(), new_mask);
+    assert_eq!(changed.document.mask_of(owner), Some(new_mask));
+    assert_ne!(changed.layers[row(&changed)].2, painted.layers[row(&painted)].2);
+    assert_eq!(changed.history.0, painted.history.0 + 2);
+    s.stroke_end(vec![p[3]]);
+    assert_eq!(actual(&s), changed);
+    assert!(s.undo().is_some());
+    let unmasked = actual(&s);
+    assert!(unmasked.document.mask_of(owner).is_none());
+    assert_eq!(unmasked.layers[row(&unmasked)].2, changed.layers[row(&changed)].2);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &painted);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_unshown_new_mask_has_white_pixels_on_initial_canvas_and_save_reopen() {
+    use crate::history_size_tests::{folder, opened, show, text};
+
+    let g = gpu().expect("native initial white-mask custody requires GPU"); // i18n: literal
+    for save_first in [false, true] {
+        let s = CanvasSession::new(48, 40);
+        let owner = s.shared.lock().doc.current();
+        let mask = LayerId(s.add_mask(owner.0).unwrap());
+        {
+            let st = s.shared.lock();
+            assert!(st.canvas.is_none());
+            assert_eq!(st.doc.mask_of(owner), Some(mask));
+            // A wholly new document previously discarded this source
+            // because there were no other pending opened pixels.
+            let [(id, crate::project::Opened::Pixels(white))] = st.pending_pixels.as_slice() else {
+                panic!("actual pending white-mask source missing"); // i18n: literal
+            };
+            assert_eq!(*id, mask);
+            assert_eq!(white.len(), 48 * 40 * 4);
+            assert!(white.iter().all(|&v| v == 255));
+        }
+        let path = folder("initial-white-mask");
+        let s = if save_first {
+            s.save(text(&path)).unwrap();
+            drop(s);
+            opened(&path, &g)
+        } else {
+            show(&s, &g);
+            s
+        };
+        let initial = actual(&s);
+        let white = initial.layers.iter().find(|r| r.0 == mask).unwrap();
+        assert_eq!(white.2, vec![255; 48 * 40 * 4]);
+        assert!(white.3.is_none());
+        assert!(s.shared.lock().pending_pixels.is_empty());
+        assert!(s.select_layer(owner.0));
+        s.set_color(1., 0., 0.);
+        assert!(s.fill_layer(owner.0));
+        // The actual shader's mask luma must show the full red owner,
+        // not the transparent texture that masked it before this fix.
+        let red = composite(&s);
+        assert!(red.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+        assert!(s.select_layer(mask.0));
+        s.set_color(0., 0., 0.);
+        assert!(s.fill_layer(mask.0));
+        let hidden = composite(&s);
+        assert!(hidden.chunks_exact(4).all(|p| p == [255, 255, 255, 255]));
+        assert!(s.undo().is_some());
+        assert_eq!(composite(&s), red);
+        drop(s);
+        if save_first {
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+    assert_eq!(g.errors(), 0);
+}
+
 #[test]
 fn actual_redundant_numeric_and_row_reorder_do_not_finish_an_ordinary_pen() {
     let g = gpu().expect("actual ordinary reorder GPU"); // i18n: literal
