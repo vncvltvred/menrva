@@ -644,6 +644,13 @@ impl Layer {
         self.marks.get(owner).copied().unwrap_or(0)
     }
 
+    fn mark_change_admitted(&self, owner: &str, mark: i64) -> bool {
+        self.mark(owner) != mark
+            && !owner.is_empty()
+            && owner.len() <= MOST_MARK_OWNER
+            && (mark == 0 || self.marks.len() < MOST_MARKS || self.marks.contains_key(owner))
+    }
+
     /// Whether its pixels are drawn from what it holds besides them (its text, or a plugin's items),
     /// or it has none (a filter layer): only that changes them, so edits to its pixels alone (a
     /// fill, an adjustment, a transform) wait until it is rasterized.
@@ -1233,19 +1240,23 @@ impl Document {
         self.layers.iter_mut().find(|l| l.id == id)
     }
 
+    /// Whether setting this exact plugin mark would succeed and change
+    /// the actual row, including owner encoding length and mark capacity.
+    pub fn can_set_mark(&self, id: LayerId, owner: &str, mark: i64) -> bool {
+        self.layer(id).is_some_and(|layer| layer.mark_change_admitted(owner, mark))
+    }
+
     /// `mark` kept with layer `id` for plugin `owner` (0 takes it off): false, changing nothing, if
-    /// there is no such layer, it holds that already, or it holds [`MOST_MARKS`] of others'.
+    /// there is no such layer, the owner is invalid, it holds that already, or it holds [`MOST_MARKS`] of others'.
     pub fn set_mark(&mut self, id: LayerId, owner: &str, mark: i64) -> bool {
         let Some(layer) = self.layer_mut(id) else { return false };
-        if layer.mark(owner) == mark || owner.is_empty() || owner.len() > MOST_MARK_OWNER {
+        if !layer.mark_change_admitted(owner, mark) {
             return false;
         }
         if mark == 0 {
             layer.marks.remove(owner);
-        } else if layer.marks.len() < MOST_MARKS || layer.marks.contains_key(owner) {
-            layer.marks.insert(owner.to_owned(), mark);
         } else {
-            return false;
+            layer.marks.insert(owner.to_owned(), mark);
         }
         true
     }
@@ -2771,6 +2782,43 @@ mod tests {
         let read: Document = serde_json::from_value(json).unwrap();
         assert!(read.layer(id).unwrap().marks.is_empty());
         assert_eq!(read.layer(id).unwrap().name, d.layer(id).unwrap().name);
+    }
+
+    #[test]
+    fn layer_mark_admission_is_exact_for_owner_bytes_and_full_capacity() {
+        let mut d = Document::new(10, 10);
+        let id = d.current();
+        let exact = "é".repeat(MOST_MARK_OWNER / 2);
+        let too_long = format!("{exact}a");
+        assert_eq!(exact.len(), MOST_MARK_OWNER);
+        assert_eq!(too_long.len(), MOST_MARK_OWNER + 1);
+        let check = |d: &mut Document, id, owner: &str, number, admitted| {
+            let before = d.clone();
+            assert_eq!(d.can_set_mark(id, owner, number), admitted);
+            assert_eq!(*d, before);
+            assert_eq!(d.set_mark(id, owner, number), admitted);
+            if !admitted {
+                assert_eq!(*d, before);
+            }
+        };
+        check(&mut d, id, "", 1, false);
+        check(&mut d, id, &too_long, 1, false);
+        check(&mut d, LayerId(u64::MAX), &exact, 1, false);
+        check(&mut d, id, &exact, 0, false);
+        check(&mut d, id, &exact, i64::MIN, true);
+        check(&mut d, id, &exact, i64::MIN, false);
+        for i in 1..MOST_MARKS {
+            check(&mut d, id, &format!("org.example.p{i}"), i as i64, true);
+        }
+        assert_eq!(d.layer(id).unwrap().marks.len(), MOST_MARKS);
+        check(&mut d, id, "org.example.extra", 1, false);
+        check(&mut d, id, "org.example.extra", 0, false);
+        check(&mut d, id, &exact, i64::MAX, true);
+        assert_eq!(d.layer(id).unwrap().mark(&exact), i64::MAX);
+        check(&mut d, id, &exact, 0, true);
+        check(&mut d, id, &exact, 0, false);
+        check(&mut d, id, "org.example.extra", 1, true);
+        assert_eq!(d.layer(id).unwrap().marks.len(), MOST_MARKS);
     }
 
     #[test]

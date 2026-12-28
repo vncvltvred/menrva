@@ -2897,6 +2897,250 @@ fn actual_invalid_opacity_does_not_close_ordinary_pen_or_unrelated_blend() {
     assert_eq!(g.errors(), 0);
 }
 
+const FIRST_FIXTURE_MARK: &str = "org.example.mark0";
+const EXTRA_FIXTURE_MARK: &str = "org.example.extra";
+
+fn full_label_row(s: &CanvasSession) -> LayerId {
+    use menrva_engine::document::MOST_MARKS;
+    let owner = s.shared.lock().doc.current();
+    for i in 0..MOST_MARKS {
+        assert!(s.set_layer_mark(&format!("org.example.mark{i}"), owner.0, (i + 1) as i64));
+    }
+    let st = s.shared.lock();
+    assert_eq!(st.doc.layer(owner).unwrap().marks.len(), MOST_MARKS);
+    assert_eq!(st.doc.layer(owner).unwrap().mark(FIRST_FIXTURE_MARK), 1);
+    owner
+}
+
+fn refused_label_calls(s: &CanvasSession, owner: LayerId, unchanged: impl Fn()) {
+    let too_long = "é".repeat(129);
+    let before = s.shared.lock().doc.clone();
+    for (id, key, number) in [
+        (owner, FIRST_FIXTURE_MARK, 1),
+        (owner, EXTRA_FIXTURE_MARK, 3),
+        (owner, EXTRA_FIXTURE_MARK, 0),
+        (owner, "", 1),
+        (owner, too_long.as_str(), 1),
+        (LayerId(u64::MAX), FIRST_FIXTURE_MARK, 2),
+        (owner, FIRST_FIXTURE_MARK, 1),
+    ] {
+        let mut trial = before.clone();
+        assert!(!trial.can_set_mark(id, key, number));
+        assert!(!trial.set_mark(id, key, number));
+        assert_eq!(trial, before);
+        assert!(!s.set_layer_mark(key, id.0, number));
+        unchanged();
+    }
+}
+
+fn label_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native plugin label and material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let owner = full_label_row(&s);
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    refused_label_calls(&s, owner, || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    });
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // An already-owned mark can truly change even at capacity.
+    // This genuine metadata edit keeps the existing open-Wet
+    // cancellation policy and the original store.
+    activate();
+    let before_label = actual(&s);
+    let mut expected = before_label.document.clone();
+    assert!(expected.set_mark(owner, FIRST_FIXTURE_MARK, -7));
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert!(s.set_layer_mark(FIRST_FIXTURE_MARK, owner.0, -7));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let changed = actual(&s);
+    assert_eq!(changed.document, expected);
+    assert_eq!(changed.history.0, before_label.history.0 + 1);
+    assert_eq!(s.layer_mark(FIRST_FIXTURE_MARK, owner.0), -7);
+    row_bytes_equal(&changed, &painted);
+
+    // Removing one real label creates precisely one free slot. A new
+    // owner is admitted then. Each real action is a separate undo
+    // step; refused repeats do not modify the existing raster/stock.
+    let mut expected = changed.document.clone();
+    assert!(expected.set_mark(owner, FIRST_FIXTURE_MARK, 0));
+    assert!(s.set_layer_mark(FIRST_FIXTURE_MARK, owner.0, 0));
+    let removed = actual(&s);
+    assert_eq!(removed.document, expected);
+    assert_eq!(removed.history.0, changed.history.0 + 1);
+    assert!(!s.set_layer_mark(FIRST_FIXTURE_MARK, owner.0, 0));
+    assert!(actual(&s) == removed);
+    assert!(expected.set_mark(owner, EXTRA_FIXTURE_MARK, 3));
+    assert!(s.set_layer_mark(EXTRA_FIXTURE_MARK, owner.0, 3));
+    let added = actual(&s);
+    assert_eq!(added.document, expected);
+    assert_eq!(added.history.0, removed.history.0 + 1);
+    assert_eq!(s.layer_mark(EXTRA_FIXTURE_MARK, owner.0), 3);
+    row_bytes_equal(&added, &painted);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    for expected in [&removed, &changed, &painted] {
+        assert!(s.undo().is_some());
+        let undone = actual(&s);
+        assert_eq!(undone.document, expected.document);
+        row_bytes_equal(&undone, expected);
+    }
+    for expected in [&changed, &removed, &added] {
+        assert!(s.redo().is_some());
+        let redone = actual(&s);
+        assert_eq!(redone.document, expected.document);
+        row_bytes_equal(&redone, expected);
+    }
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_label_refusal_preserves_legacy_wet_pen_and_mark_capacity() {
+    label_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_label_refusal_preserves_aged_wet_pen_and_mark_capacity() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    label_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_label_refusal_does_not_close_ordinary_pen() {
+    let g = gpu().expect("native ordinary pen with plugin label admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let owner = full_label_row(&s);
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.9, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    refused_label_calls(&s, owner, || {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    assert_ne!(painted.layers[0].2, blank.layers[0].2);
+
+    // A genuine mark update still closes actual ordinary ink, then
+    // makes one independent metadata/history change as before.
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1], p[2]]);
+    assert!(s.shared.lock().stroke.is_some());
+    let mut expected = painted.document.clone();
+    assert!(expected.set_mark(owner, FIRST_FIXTURE_MARK, -7));
+    assert!(s.set_layer_mark(FIRST_FIXTURE_MARK, owner.0, -7));
+    assert!(s.shared.lock().stroke.is_none());
+    let changed = actual(&s);
+    assert_eq!(changed.document, expected);
+    assert_eq!(changed.history.0, painted.history.0 + 2);
+    assert_ne!(changed.layers[0].2, painted.layers[0].2);
+    s.stroke_end(vec![p[3]]);
+    assert_eq!(actual(&s), changed);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    assert_eq!(undone.document, painted.document);
+    row_bytes_equal(&undone, &changed);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &painted);
+    assert_eq!(g.errors(), 0);
+}
+
 fn delete_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
     let g = gpu().expect("native delete admission material custody requires GPU"); // i18n: literal
     let s = new_canvas(&g, 96, 96);

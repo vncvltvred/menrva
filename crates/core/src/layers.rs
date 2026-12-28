@@ -1460,7 +1460,14 @@ impl CanvasSession {
     /// `mark` kept with layer `id` for plugin `owner` (0 takes it off), one step undo takes back;
     /// false if that changed nothing.
     pub(crate) fn set_layer_mark(&self, owner: &str, id: u64, mark: i64) -> bool {
-        self.change(crate::message!("label layer"), |d| d.set_mark(LayerId(id), owner, mark).then_some(())).is_some()
+        let id = LayerId(id);
+        // A plugin's repeated label or refused owner/capacity needs
+        // no pen boundary. Share the engine's exact admission rule.
+        let needed = |d: &Document| d.can_set_mark(id, owner, mark);
+        self.change_noted_if(crate::message!("label layer"), None, Some(&needed), |d| {
+            d.set_mark(id, owner, mark).then_some(())
+        })
+        .is_some()
     }
 
     pub fn rename_layer(&self, id: u64, name: String) -> bool {
