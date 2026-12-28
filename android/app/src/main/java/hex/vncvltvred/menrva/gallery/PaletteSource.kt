@@ -13,6 +13,7 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Bound the encoded admission separately from the existing decoded-pixel budget. */
 internal const val PALETTE_SOURCE_MAX = 512L shl 20
@@ -31,7 +32,7 @@ internal class PaletteSource private constructor(
 ) : AutoCloseable {
     private val path = directory.resolve("source")
     private var ownsLeaf = false
-    private var closed = false
+    private val closed = AtomicBoolean(false)
     private var leafKey: Any? = null
     private var modified: FileTime? = null
     var length: Long = 0
@@ -52,6 +53,9 @@ internal class PaletteSource private constructor(
     private fun whole(): Boolean = leafInfo()?.let {
         modified != null && it.lastModifiedTime() == modified && it.size() == length
     } == true
+
+    /** Borrow the already-required Gallery archive for format classification or another decoder. */
+    fun fileForRead(): File? = path.toFile().takeIf { whole() }
 
     /** A bounded, exact-length swatches payload; never read more bytes if the staged leaf changed. */
     fun swatchesBytes(): ByteArray? {
@@ -89,8 +93,7 @@ internal class PaletteSource private constructor(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
+        if (!closed.compareAndSet(false, true)) return
         if (leafInfo() != null) runCatching { Files.deleteIfExists(path) }
         if (ownsDirectory()) runCatching { Files.deleteIfExists(directory) }
         ownsLeaf = false
@@ -107,6 +110,7 @@ internal class PaletteSource private constructor(
             open: () -> InputStream?,
             check: () -> Unit = {},
             maxBytes: Long = PALETTE_SOURCE_MAX,
+            progress: (Long) -> Unit = {},
         ): PaletteSource? {
             require(maxBytes > 0)
             check()
@@ -141,6 +145,7 @@ internal class PaletteSource private constructor(
                             if (n.toLong() > maxBytes - source.length) throw PaletteSourceTooLarge()
                             output.write(buffer, 0, n)
                             source.length += n
+                            progress(source.length)
                         }
                     }
                 }

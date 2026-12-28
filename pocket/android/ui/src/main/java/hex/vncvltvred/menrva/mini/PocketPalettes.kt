@@ -58,6 +58,7 @@ import hex.vncvltvred.menrva.gallery.InstallationPalettes
 import hex.vncvltvred.menrva.gallery.Palette
 import hex.vncvltvred.menrva.gallery.PaletteNotice
 import hex.vncvltvred.menrva.gallery.PaletteSnapshot
+import hex.vncvltvred.menrva.gallery.PaletteSource
 import hex.vncvltvred.menrva.gallery.publishedPaletteIndex
 import hex.vncvltvred.menrva.core.colourName
 import hex.vncvltvred.menrva.ui.PcIcons
@@ -148,6 +149,9 @@ class PocketPaletteStore(private val scope: CoroutineScope, app: Application, pr
 
     /** New from file: a palette file (ours, or another program's swatches) as a new palette. */
     fun importFile(uri: Uri) = store.miniFromFile(uri, addedCallback())
+
+    /** Gallery has already classified this exact stage; hand it to the installation without reopening. */
+    internal fun importStagedFile(source: PaletteSource, name: String?) = store.miniFromStage(source, name, addedCallback())
 
     /** New from photos: a palette of the picture's main colours. */
     fun fromPicture(uri: Uri) = store.fromPicture(uri, first = true, added = addedCallback())

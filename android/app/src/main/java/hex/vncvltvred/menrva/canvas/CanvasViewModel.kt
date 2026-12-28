@@ -82,11 +82,19 @@ import hex.vncvltvred.menrva.core.TransformAction
 import hex.vncvltvred.menrva.core.TransformBox
 import hex.vncvltvred.menrva.core.TransformHandle
 import hex.vncvltvred.menrva.core.TransformKind
+import hex.vncvltvred.menrva.gallery.GalleryCaptureKind
+import hex.vncvltvred.menrva.gallery.GalleryPaletteAdmission
+import hex.vncvltvred.menrva.gallery.GallerySelectedSource
 import hex.vncvltvred.menrva.gallery.InstallationPalettes
 import hex.vncvltvred.menrva.gallery.Palette
 import hex.vncvltvred.menrva.gallery.PaletteNotice
 import hex.vncvltvred.menrva.gallery.PaletteRead
 import hex.vncvltvred.menrva.gallery.PaletteSnapshot
+import hex.vncvltvred.menrva.gallery.PaletteSourceTooLarge
+import hex.vncvltvred.menrva.gallery.captureGallerySource
+import hex.vncvltvred.menrva.gallery.fullGalleryCaptureKind
+import hex.vncvltvred.menrva.gallery.galleryForeignPalette
+import hex.vncvltvred.menrva.gallery.galleryZipHead
 import hex.vncvltvred.menrva.gallery.publishedPaletteIndex
 import hex.vncvltvred.menrva.ui.CameraCaptureCoordinator
 import hex.vncvltvred.menrva.ui.CameraCaptureRequest
@@ -96,7 +104,10 @@ import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import hex.vncvltvred.menrva.core.blendModes
 import hex.vncvltvred.menrva.core.brushBlendModes
 import hex.vncvltvred.menrva.core.grainBlendModes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -3779,8 +3790,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun importWithCard(uri: android.net.Uri, open: Boolean, from: String = GALLERY_PICKER) {
         if (importBusy || exportShown != null) return
-        val name = withContext(Dispatchers.IO) { fileName(uri) } ?: tr("Untitled")
-        val made = withImportCard(name) { importOne(uri, from) } ?: return
+        val name = withContext(Dispatchers.IO) { fileName(uri) }
+        val made = withImportCard(name ?: tr("Untitled")) { importOne(uri, name, from) } ?: return
         if (open && session == null && made.size == 1) openImported(made.first())
     }
 
@@ -3797,6 +3808,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     @Volatile
     private var importCancelled = false
+
+    /** Explicit Cancel retires only the palette admission of this import, not a later one. */
+    private var importPaletteAdmission: GalleryPaletteAdmission? = null
 
     /** An import is under way (its card may have gone with Cancel while what it made is thrown away). */
     private var importBusy = false
@@ -3820,6 +3834,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The import card's Cancel: the card goes at once, and what the import makes is thrown away. */
     fun cancelImport() {
         importCancelled = true
+        importPaletteAdmission?.cancel()
         importShown = null
     }
 
@@ -3832,6 +3847,8 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      */
     private suspend fun withImportCard(name: String, work: suspend () -> Unit): List<File>? {
         importCancelled = false
+        val paletteAdmission = GalleryPaletteAdmission()
+        importPaletteAdmission = paletteAdmission
         importBusy = true
         importMade.clear()
         importStep = 0f
@@ -3876,6 +3893,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
             following.cancel()
             importShown = null
             importBusy = false
+            if (importPaletteAdmission === paletteAdmission) importPaletteAdmission = null
         }
     }
 
@@ -3917,46 +3935,119 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun isModelName(name: String) = MODEL_EXTENSIONS.any { name.endsWith(".$it", ignoreCase = true) }
 
-    private suspend fun importOne(uri: android.net.Uri, from: String) {
-        val resolver = getApplication<Application>().contentResolver
-        val head = withContext(Dispatchers.IO) { runCatching { resolver.openInputStream(uri)?.use { s -> ByteArray(4).also { s.read(it) } } }.getOrNull() }
-        val name = withContext(Dispatchers.IO) { fileName(uri) }
-        // a file that can't be read at all (one the app isn't allowed to) is no picture either
-        if (head == null) {
-            logRefused(from, uri, null, name, listOf("reading its first bytes"), "it can't be read (not allowed, or gone)")
-            message = tr("This file can't be opened.")
-            return
-        }
-        // another program's palette
-        val foreign = head != null && String(head, Charsets.US_ASCII) == "ASEF" || name?.endsWith(".aco", ignoreCase = true) == true
-        val zip = head != null && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
-        // a zip is copied once and told by the names it holds, read from its end: a big artwork
-        // isn't read into memory to find out what it is
-        val zipFile = if (zip) withContext(Dispatchers.IO) { cacheCopy(uri) } else null
-        if (zip && zipFile == null) {
-            if (!importCancelled) logRefused(from, uri, null, name, listOf("copying the zip"), if (copyNoRoom) "no room to copy it" else "its copy couldn't be read")
-            if (!importCancelled) message = if (copyNoRoom) NO_ROOM_TO_IMPORT else tr("This file can't be opened.")
-            return
-        }
+    private suspend fun importOne(uri: android.net.Uri, name: String?, from: String) {
+        val app = getApplication<Application>()
+        val resolver = app.contentResolver
+        val admission = importPaletteAdmission ?: return
+        var selected: GallerySelectedSource? = null
+        var observedHead: ByteArray? = null
+        var reportedSize: Long? = null
+        var failure: Throwable? = null
+        copyNoRoom = false
         try {
-            importOne(uri, head, name, foreign, zipFile, from)
+            withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                try {
+                    selected = captureGallerySource(
+                        app.cacheDir,
+                        open = { resolver.openInputStream(uri) },
+                        kind = { head ->
+                            observedHead = head
+                            val kind = fullGalleryCaptureKind(name, head)
+                            if (kind != GalleryCaptureKind.HeaderOnly) {
+                                // Metadata only: obtaining a second content descriptor could select
+                                // different bytes. A missing size still permits the streamed copy.
+                                reportedSize = runCatching {
+                                    resolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+                                        if (c.moveToFirst() && !c.isNull(0)) c.getLong(0).takeIf { it >= 0 } else null
+                                    }
+                                }.getOrNull()
+                                if (reportedSize?.let { it > 0 && it > app.cacheDir.usableSpace - COPY_ROOM_SPARE } == true) {
+                                    copyNoRoom = true
+                                    throw java.io.IOException("no room for gallery source") // i18n: literal — internal source diagnosis.
+                                }
+                            }
+                            kind
+                        },
+                        check = {
+                            context.ensureActive()
+                            if (importCancelled) throw java.io.IOException("cancelled") // i18n: literal — internal source diagnosis.
+                        },
+                        progress = { copied ->
+                            reportedSize?.takeIf { it > 0 }?.let { size ->
+                                importStep = (IMPORT_COPY_SHARE * copied / size).coerceAtMost(IMPORT_COPY_SHARE)
+                            }
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failure = e
+                    copyNoRoom = copyNoRoom || e is java.io.IOException && e.message.orEmpty().contains("ENOSPC")
+                }
+            }
+            val source = selected
+            val head = source?.head
+            val zipFile = source?.takeIf { galleryZipHead(it.head) }?.fileForRead()
+            if (source == null || head == null || galleryZipHead(head) && zipFile == null) {
+                if (!importCancelled) {
+                    val tooLarge = failure is PaletteSourceTooLarge
+                    logRefused(
+                        from, null, null, name, listOf("capturing the selected file"),
+                        if (copyNoRoom) "no room to copy it" else if (tooLarge) "palette file too big" else "its source couldn't be read",
+                        capturedHead = observedHead, capturedSize = reportedSize,
+                    )
+                    message = when {
+                        copyNoRoom -> NO_ROOM_TO_IMPORT
+                        tooLarge -> tr("This file is too big for {0} on this device.", tr("Palettes"))
+                        else -> tr("This file can't be opened.")
+                    }
+                }
+                return
+            }
+            if (importCancelled) return
+            importOne(uri, head, name, galleryForeignPalette(name, head), zipFile, source, admission, from)
         } finally {
-            zipFile?.delete()
+            selected?.close()
         }
     }
 
-    /** [importOne] past the file's first bytes: [zipFile], a copy of a zip, read as what it holds. */
-    private suspend fun importOne(uri: android.net.Uri, head: ByteArray?, name: String?, foreign: Boolean, zipFile: File?, from: String) {
+    /** [importOne] past the exact file prefix and any already-staged ZIP, read as what it holds. */
+    private suspend fun importOne(
+        uri: android.net.Uri,
+        head: ByteArray?,
+        name: String?,
+        foreign: Boolean,
+        zipFile: File?,
+        selected: GallerySelectedSource,
+        admission: GalleryPaletteAdmission,
+        from: String,
+    ) {
         val kind = zipFile?.let { f -> withContext(Dispatchers.IO) { hex.vncvltvred.menrva.core.zipFileKind(f.path) } }
         // the zip whole, read only for what needs all of it (a model's files)
         suspend fun zipBytes() = zipFile?.let { f -> withContext(Dispatchers.IO) { runCatching { f.readBytes() }.getOrNull() } }
         if (kind == hex.vncvltvred.menrva.core.ZipKind.Brushes && zipFile != null) {
             addBrushesFile(zipFile, name, from)
-        } else if ((foreign || kind == hex.vncvltvred.menrva.core.ZipKind.Swatches) && importSwatches(uri)) {
-            message = tr("Palette added.")
-        } else if (foreign) {
-            logRefused(from, uri, zipFile, name, listOf("palettes"), "the palette can't be read")
-            message = tr("This palette can't be read.")
+        } else if (foreign || kind == hex.vncvltvred.menrva.core.ZipKind.Swatches) {
+            if (!admission.active()) return
+            val stage = selected.takeStage()
+            val size = stage?.length
+            val read = if (stage == null) PaletteRead.Unread else {
+                paletteStore.importStagedSwatches(stage, name, first = false, admit = admission::active).await()
+            }
+            if (!admission.active()) return
+            if (read == PaletteRead.Added) {
+                message = tr("Palette added.")
+            } else {
+                val tooLarge = read == PaletteRead.TooLarge
+                // The stage was transferred and released; retain its known facts, never reopen the URI for the log.
+                logRefused(
+                    from, null, null, name, listOf("palettes"),
+                    if (tooLarge) "palette file too big" else "the palette can't be read",
+                    capturedHead = head, capturedSize = size,
+                )
+                message = if (tooLarge) tr("This file is too big for {0} on this device.", tr("Palettes")) else tr("This palette can't be read.")
+            }
         } else if (name != null && isModelName(name)) {
             newFromModel(uri, name)
         } else if (kind == hex.vncvltvred.menrva.core.ZipKind.ModelArtwork && zipFile != null) {
@@ -7979,14 +8070,16 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         tried: List<String>,
         why: String,
         brushes: Boolean = false,
+        capturedHead: ByteArray? = null,
+        capturedSize: Long? = null,
     ) {
         val line = withContext(Dispatchers.IO) {
             runCatching {
                 val resolver = getApplication<Application>().contentResolver
-                val size = file?.takeIf { it.isFile }?.length() ?: uri?.let { u ->
+                val size = capturedSize ?: file?.takeIf { it.isFile }?.length() ?: uri?.let { u ->
                     runCatching { resolver.openAssetFileDescriptor(u, "r")?.use { it.length.takeIf { l -> l >= 0 } } }.getOrNull()
                 }
-                val head = runCatching {
+                val head = capturedHead ?: runCatching {
                     (file?.takeIf { it.isFile }?.inputStream() ?: uri?.let { resolver.openInputStream(it) })?.use { firstBytes(it, 32) }
                 }.getOrNull() ?: ByteArray(0)
                 val endings = if (brushes) runCatching { plugins.offBrushFileEndings() }.getOrNull() ?: emptyList() else null
@@ -9485,9 +9578,6 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     fun paletteFromFile(uri: android.net.Uri) {
         paletteStore.fullFromFile(uri)
     }
-
-    /** The accepted palette operation remains with the installation if Gallery stops awaiting. */
-    private suspend fun importSwatches(uri: android.net.Uri): Boolean = paletteStore.importSwatches(uri).await()
 
     /** The name of the file at [uri], if its provider says. */
     private fun fileName(uri: android.net.Uri): String? = runCatching {

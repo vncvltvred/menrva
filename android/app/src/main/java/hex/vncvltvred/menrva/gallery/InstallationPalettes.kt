@@ -15,6 +15,7 @@ import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -235,12 +236,40 @@ internal class InstallationPalettes private constructor(private val app: Applica
         }
     }
 
-    /** Full Gallery's recognized swatch file: the caller can stop awaiting without canceling it. */
-    fun importSwatches(uri: Uri) = publication.scope.async {
-        val read = readSource(uri, first = false, kind = PaletteSourceKind.Swatches)
-        if (read == PaletteRead.TooLarge) publication.report(PaletteNotice.TooLarge)
-        read == PaletteRead.Added
+    /**
+     * A palette already classified by Gallery: ownership of its exact stage transfers here.
+     * Neither a later provider open nor a second archive copy is needed. A caller can cease
+     * awaiting it; explicit admission retirement is checked again before publication.
+     */
+    fun importStagedSwatches(
+        source: PaletteSource,
+        name: String?,
+        first: Boolean,
+        admit: () -> Boolean = { true },
+        after: (PaletteRead) -> Unit = {},
+    ): kotlinx.coroutines.Deferred<PaletteRead> {
+        val job = try {
+            publication.scope.async {
+                val read = try {
+                    prepared(first, admit) {
+                        source.swatchesBytes()?.let { bytes -> runCatching { store.preparePaletteFile(bytes, name) }.getOrNull() }
+                    }
+                } finally {
+                    withContext(NonCancellable + Dispatchers.IO) { source.close() }
+                }
+                read.also(after)
+            }
+        } catch (e: Throwable) {
+            source.close()
+            throw e
+        }
+        // Even if a canceled scope never entered the job, its admitted stage is released.
+        job.invokeOnCompletion { source.close() }
+        return job
     }
+
+    fun miniFromStage(source: PaletteSource, name: String?, added: () -> Unit) =
+        importStagedSwatches(source, name, first = true, after = { settled(it, PaletteNotice.FileUnread, added) })
 
     /** Full's New from file: only a refused swatch parse of the captured source tries its image. */
     fun fullFromFile(uri: Uri) = publication.scope.launch {

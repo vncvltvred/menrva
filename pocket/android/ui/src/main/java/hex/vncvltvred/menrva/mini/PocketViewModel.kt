@@ -51,13 +51,20 @@ import hex.vncvltvred.menrva.core.presetWidth
 import hex.vncvltvred.menrva.core.saveFailureToTell
 import hex.vncvltvred.menrva.core.textBox
 import hex.vncvltvred.menrva.core.textStyleFaces
+import hex.vncvltvred.menrva.gallery.GalleryCaptureKind
+import hex.vncvltvred.menrva.gallery.PaletteSource
+import hex.vncvltvred.menrva.gallery.PaletteSourceTooLarge
+import hex.vncvltvred.menrva.gallery.captureGallerySource
 import hex.vncvltvred.menrva.ui.CameraCaptureCoordinator
 import hex.vncvltvred.menrva.ui.CameraCaptureRequest
 import hex.vncvltvred.menrva.ui.CameraPurpose
 import hex.vncvltvred.menrva.ui.CanvasAboutWrites
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -2202,9 +2209,28 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     fun importFiles(uris: List<android.net.Uri>, from: String = "Pocket's Import (picker)", said: (Int) -> Unit) { // i18n: literal (where it came from, for the log)
         val context: Application = getApplication()
         viewModelScope.launch {
-            val came = withContext(Dispatchers.IO) { uris.map { uri -> uri to bringIn(context, uri) } }
+            val came = mutableListOf<Pair<android.net.Uri, FileKind?>>()
+            for (uri in uris) {
+                var imported: BroughtIn? = null
+                try {
+                    withContext(Dispatchers.IO) {
+                        val work = currentCoroutineContext()
+                        imported = bringIn(context, uri) { work.ensureActive() }
+                    }
+                    val result = imported
+                    if (result?.kind == FileKind.Palette) {
+                        val stage = result.takePalette()
+                        if (stage != null) palettes.importStagedFile(stage, result.name).await()
+                    }
+                    came += uri to result?.kind
+                } catch (_: PaletteSourceTooLarge) {
+                    say(tr("Palettes"), tr("This file is too big for {0} on this device.", tr("Palettes")))
+                    came += uri to FileKind.Palette // the specific refusal was already told
+                } finally {
+                    imported?.close()
+                }
+            }
             items = withContext(Dispatchers.IO) { listed() }
-            for ((uri, kind) in came) if (kind == FileKind.Palette) palettes.importFile(uri)
             // a plugin is asked about here, on Prefs › Plugins' question
             came.firstOrNull { it.second == FileKind.Plugin }?.let { (uri, _) -> offerPlugin(uri, from) }
             if (came.any { it.second == FileKind.Brushes }) {
@@ -2215,24 +2241,55 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /**
-     * The file at [uri] brought in as what it is (see [importFiles]), off the main thread: what it
-     * was taken as, a palette to read yet; none if it couldn't be.
-     */
-    private fun bringIn(context: Application, uri: android.net.Uri): FileKind? {
-        val name = providedName(context, uri)
-        val head = readHead(context, uri)
-        when (val kind = fileKind(name, head)) {
-            FileKind.Plugin, FileKind.Palette -> return kind
-            FileKind.Brushes -> return copyIn(context, uri)?.let { f -> keepBrushFile(f, name) }
-            FileKind.Artwork -> {}
+    /** A classified palette owns its exact admitted stage until the installation takes it. */
+    private class BroughtIn(val kind: FileKind, val name: String? = null, private var palette: PaletteSource? = null) : AutoCloseable {
+        fun takePalette(): PaletteSource? = palette.also { palette = null }
+        override fun close() {
+            palette?.close()
+            palette = null
         }
-        // a zip is told by what it holds: brushes or swatches named otherwise, else an artwork
-        val zip = if (isZip(head)) copyIn(context, uri) ?: return null else null
+    }
+
+    /** The file at [uri] classified/imported off Main; a palette carries the exact stage instead of its URI. */
+    private fun bringIn(context: Application, uri: android.net.Uri, check: () -> Unit): BroughtIn? {
+        val name = providedName(context, uri)
+        var requested = GalleryCaptureKind.HeaderOnly
+        val selected = try {
+            captureGallerySource(
+                context.cacheDir,
+                open = { context.contentResolver.openInputStream(uri) },
+                kind = { head ->
+                    requested = when (fileKind(name, head)) {
+                        FileKind.Palette -> GalleryCaptureKind.Palette
+                        FileKind.Artwork -> if (isZip(head)) GalleryCaptureKind.Archive else GalleryCaptureKind.HeaderOnly
+                        else -> GalleryCaptureKind.HeaderOnly
+                    }
+                    requested
+                },
+                check = check,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PaletteSourceTooLarge) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        val head = selected?.head
+        // A failed admitted palette/archive may not be replaced by another provider response.
+        if (selected == null && requested != GalleryCaptureKind.HeaderOnly) return null
         try {
+            when (fileKind(name, head)) {
+                FileKind.Plugin -> return BroughtIn(FileKind.Plugin)
+                FileKind.Palette -> return selected?.takeStage()?.let { BroughtIn(FileKind.Palette, name, it) }
+                FileKind.Brushes -> return copyIn(context, uri)?.let { f -> keepBrushFile(f, name) }?.let { BroughtIn(it) }
+                FileKind.Artwork -> {}
+            }
+            // A ZIP is told by what its exact staged bytes hold; no second large copy.
+            val zip = if (isZip(head)) selected?.fileForRead() ?: return null else null
             when (zip?.let { f -> runCatching { hex.vncvltvred.menrva.core.zipFileKind(f.path) }.getOrNull() }) {
-                hex.vncvltvred.menrva.core.ZipKind.Brushes -> return zip?.let { f -> keepBrushFile(f, name) }
-                hex.vncvltvred.menrva.core.ZipKind.Swatches -> return FileKind.Palette
+                hex.vncvltvred.menrva.core.ZipKind.Brushes -> return zip?.let { f -> keepBrushFile(f, name) }?.let { BroughtIn(it) }
+                hex.vncvltvred.menrva.core.ZipKind.Swatches -> return selected?.takeStage()?.let { BroughtIn(FileKind.Palette, name, it) }
                 else -> {}
             }
             val dir = newFolder()
@@ -2251,9 +2308,9 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                 ImportKind.Package -> (zip ?: copyIn(context, uri))?.let { f -> try { importPackage(f, dir) } finally { if (f !== zip) f.delete() } } ?: false
             }
             if (!ok) runCatching { store.discard(dir) }
-            return if (ok) FileKind.Artwork else null
+            return if (ok) BroughtIn(FileKind.Artwork) else null
         } finally {
-            zip?.delete()
+            selected?.close()
         }
     }
 

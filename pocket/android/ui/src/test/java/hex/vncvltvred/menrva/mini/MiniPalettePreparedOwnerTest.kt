@@ -14,6 +14,7 @@ class MiniPalettePreparedOwnerTest {
         assertTrue(owner.contains("InstallationPalettes.forApp(app)"))
         assertTrue(owner.contains("if (store.addNamedFirst(NEW_PALETTE_NAME)) madeFirst()"))
         assertTrue(owner.contains("store.miniFromFile(uri, addedCallback())"))
+        assertTrue(owner.contains("store.miniFromStage(source, name, addedCallback())"))
         assertTrue(owner.contains("store.fromPicture(uri, first = true, added = addedCallback())"))
         assertTrue(owner.contains("store.fromPhoto(bitmap, addedCallback())"))
         assertFalse(owner.contains("Palettes.open("))

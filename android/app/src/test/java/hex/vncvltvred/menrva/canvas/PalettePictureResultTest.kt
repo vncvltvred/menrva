@@ -38,7 +38,7 @@ class PalettePictureResultTest {
     @Test
     fun actualCameraDecoderAdmissionAndCleanupStayOwnedWhileGlobalRefreshSettles() {
         val source = File("src/main/java/hex/vncvltvred/menrva/canvas/CanvasViewModel.kt").readText()
-        val image = source.substringAfter("private suspend fun paletteFromImageNow(").substringBefore("private suspend fun importSwatches(")
+        val image = source.substringAfter("private suspend fun paletteFromImageNow(").substringBefore("fun paletteFromFile(")
         assertTrue(image.contains("paletteStore.cameraPicture(uri) { ownsCameraCapture(camera) }"))
         assertTrue(image.contains("if (ownsCameraCapture(camera)) when (read)"))
         val shared = File("src/main/java/hex/vncvltvred/menrva/gallery/InstallationPalettes.kt").readText()
