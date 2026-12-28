@@ -1597,6 +1597,298 @@ fn actual_invalid_and_repeated_layer_choices_preserve_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+// Exercise the same admitted legacy private-group state as the native
+// privacy tests, but with an actual public paint owner below it and an
+// unlifted pen. Grouping/copying selects its top root's real parent.
+fn cross_group_copy_rows(s: &CanvasSession) -> [LayerId; 5] {
+    let owner = s.shared.lock().doc.current();
+    let sibling = LayerId(s.add_layer());
+    s.set_color(0.7, 0.25, 0.1);
+    assert!(s.fill_layer(sibling.0));
+    let a = LayerId(s.add_layer());
+    s.set_color(0.1, 0.2, 0.8);
+    assert!(s.fill_layer(a.0));
+    let b = LayerId(s.add_layer());
+    s.set_color(0.2, 0.8, 0.1);
+    assert!(s.fill_layer(b.0));
+    let group = LayerId(s.combine_down(b.0).unwrap());
+    // Imported/legacy group exclusion is an existing admitted document
+    // state, not a claim of a new group privacy UI.
+    assert!(s.shared.lock().doc.set_private(group, true));
+    assert!(s.select_layer(owner.0));
+    assert!(s.pick_layer(b.0));
+    let st = s.shared.lock();
+    assert_eq!(st.doc.layers().iter().map(|l| l.id).collect::<Vec<_>>(), [owner, sibling, a, b, group]);
+    assert_eq!(st.doc.chosen(), [owner, b]);
+    assert_eq!(st.doc.group_of(b), Some(group));
+    assert!(st.doc.layer(group).unwrap().private);
+    assert!(!st.doc.layer(owner).unwrap().private);
+    [owner, sibling, a, b, group]
+}
+
+fn refused_group_copy(s: &CanvasSession, unchanged: impl Fn()) {
+    let d = s.shared.lock().doc.clone();
+    // Genuine public root within the chosen private parent's target
+    // cannot be grouped or copied there, even before GPU work.
+    let mut grouping = d.clone();
+    assert!(grouping.group_chosen().is_none());
+    assert_eq!(grouping, d);
+    let mut copying = d.clone();
+    assert!(copying.duplicate_chosen().is_none());
+    assert_eq!(copying, d);
+    assert_eq!(s.group_picked(), 0);
+    unchanged();
+    assert!(!s.duplicate_picked());
+    unchanged();
+}
+
+// Undo of an ID-allocating command intentionally retains the highest
+// issued native document watermark; compare every other actual field.
+fn same_document_with_retained_ids(expected: &Document, actual: &Document) {
+    let mut expected = expected.clone();
+    expected.keep_ids_from(actual);
+    assert_eq!(&expected, actual);
+}
+
+fn group_copy_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native group/copy material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let [owner, sibling, a, b, private_group] = cross_group_copy_rows(&s);
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    refused_group_copy(&s, || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    });
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Real same-domain grouping of the public owner and sibling is
+    // admitted. Its genuine edit still cancels the old unlifted Wet pen.
+    assert!(s.select_layer(owner.0));
+    assert!(s.pick_layer(sibling.0));
+    activate();
+    let before_group = actual(&s);
+    let mut expected = before_group.document.clone();
+    let group = expected.group_chosen().unwrap();
+    let p = points(65., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert_eq!(s.group_picked(), group.0);
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let grouped = actual(&s);
+    assert_eq!(grouped.document, expected);
+    assert_eq!(grouped.document.current(), owner);
+    assert_eq!(grouped.document.group_of(owner), Some(group));
+    assert_eq!(grouped.document.group_of(sibling), Some(group));
+    assert_eq!(grouped.document.group_of(b), Some(private_group));
+    assert!(!grouped.document.layer(group).unwrap().private);
+    assert!(grouped.document.layer(private_group).unwrap().private);
+    row_bytes_equal(&grouped, &painted);
+    assert_eq!(grouped.history.0, before_group.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Pick the whole new group with its current child, so the engine
+    // must deduplicate the child and copy the two real public pixel rows.
+    // A material copy remains a raster, never a second finite stock.
+    assert!(s.pick_layer(group.0));
+    activate();
+    let before_copy = actual(&s);
+    let mut expected = before_copy.document.clone();
+    let pairs = expected.duplicate_chosen().unwrap();
+    assert_eq!(pairs.iter().map(|r| r.0).collect::<Vec<_>>(), [owner, sibling]);
+    let copy_owner = pairs[0].1;
+    let copy_sibling = pairs[1].1;
+    let copy_group = expected.group_of(copy_owner).unwrap();
+    assert_ne!(copy_group, group);
+    assert_eq!(expected.group_of(copy_sibling), Some(copy_group));
+    assert_eq!(expected.current(), copy_owner);
+    let p = points(76., 1500.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert!(s.duplicate_picked());
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let copied = actual(&s);
+    assert_eq!(copied.document, expected);
+    same_material(&copied, &painted, owner);
+    for old in &before_copy.layers {
+        let new = copied.layers.iter().find(|r| r.0 == old.0).unwrap();
+        assert_eq!((&new.2, &new.3, &new.4), (&old.2, &old.3, &old.4));
+    }
+    for (from, to) in pairs {
+        let original = before_copy.layers.iter().find(|r| r.0 == from).unwrap();
+        let copy = copied.layers.iter().find(|r| r.0 == to).unwrap();
+        assert_eq!(copy.2, original.2);
+        assert!(copy.3.is_none() && copy.4.is_empty(), "copies do not mint material");
+    }
+    assert_eq!(copied.document.group_of(a), Some(private_group));
+    assert!(copied.document.layer(private_group).unwrap().private);
+    assert_eq!(copied.history.0, before_copy.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Restore exact source owner and picked grouping; ID allocation must
+    // never run backwards even after removing the actual raster copies.
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    same_document_with_retained_ids(&before_copy.document, &undone.document);
+    row_bytes_equal(&undone, &before_copy);
+    assert!(s.redo().is_some());
+    let redone = actual(&s);
+    same_document_with_retained_ids(&copied.document, &redone.document);
+    row_bytes_equal(&redone, &copied);
+    assert!(s.undo().is_some());
+    assert!(s.undo().is_some()); // pick original group
+    let original_group = actual(&s);
+    same_document_with_retained_ids(&grouped.document, &original_group.document);
+    row_bytes_equal(&original_group, &grouped);
+    assert!(s.undo().is_some()); // actual public grouping
+    let original = actual(&s);
+    same_document_with_retained_ids(&before_group.document, &original.document);
+    row_bytes_equal(&original, &before_group);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_cross_domain_group_copy_refusal_preserves_legacy_wet_pen() {
+    group_copy_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_cross_domain_group_copy_refusal_preserves_aged_wet_pen_and_raster_copy() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    group_copy_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_cross_domain_group_copy_refusal_does_not_close_ordinary_pen() {
+    let g = gpu().expect("native ordinary pen/group copy admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    crate::tests::no_streamline(&s);
+    let [owner, sibling, _, _, _] = cross_group_copy_rows(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.9, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    refused_group_copy(&s, || {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let row = |pic: &Actual| pic.layers.iter().position(|r| r.0 == owner).unwrap();
+    assert_ne!(painted.layers[row(&painted)].2, blank.layers[row(&blank)].2);
+
+    assert!(s.select_layer(owner.0));
+    assert!(s.pick_layer(sibling.0));
+    let before = actual(&s);
+    let mut expected = before.document.clone();
+    let group = expected.group_chosen().unwrap();
+    assert_eq!(s.group_picked(), group.0);
+    let grouped = actual(&s);
+    assert_eq!(grouped.document, expected);
+    row_bytes_equal(&grouped, &before);
+    assert_eq!(grouped.history.0, before.history.0 + 1);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    same_document_with_retained_ids(&before.document, &undone.document);
+    row_bytes_equal(&undone, &before);
+    assert_eq!(g.errors(), 0);
+}
+
 #[test]
 fn actual_redundant_numeric_and_row_reorder_do_not_finish_an_ordinary_pen() {
     let g = gpu().expect("actual ordinary reorder GPU"); // i18n: literal

@@ -767,23 +767,37 @@ impl CanvasSession {
     /// Puts the current and picked layers in a new group where the top of them was; returns the
     /// group, or 0.
     pub fn group_picked(&self) -> u64 {
-        self.change(crate::message!("group layers"), |d| d.group_chosen().map(|g| g.0)).unwrap_or(0)
+        // Grouping can refuse actual selected roots across a private
+        // ancestry boundary. Trial that exact admission before any pen
+        // settlement, and publish only a successful real operation.
+        let needed = |d: &Document| d.clone().group_chosen().is_some();
+        self.change_noted_if(crate::message!("group layers"), None, Some(&needed), |d| {
+            let mut trial = d.clone();
+            let group = trial.group_chosen()?;
+            *d = trial;
+            Some(group.0)
+        })
+        .unwrap_or(0)
     }
 
     /// Copies of the current and picked layers, together above the top of them; the copies are
     /// what is chosen then. False if there is no room for them.
     pub fn duplicate_picked(&self) -> bool {
+        // Refusal of the chosen roots, or of their exact pixel-layer
+        // budget, must not close unrelated drawing or settle beside it.
+        if chosen_copy_trial(&self.shared.lock().doc).is_none() {
+            return false;
+        }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if chosen_copy_trial(&st.doc).is_none() {
+            return false;
+        }
         st.finish_stroke();
         st.settle();
         let before = st.doc.clone();
-        let mut trial = st.doc.clone();
-        let Some(pairs) = trial.duplicate_chosen() else { return false };
-        if !st.doc.has_room(pairs.len()) {
-            return false;
-        }
+        let Some((trial, pairs)) = chosen_copy_trial(&before) else { return false };
         st.doc = trial;
         note_layers(crate::message!("duplicate layers"), before.layers().len(), &st.doc);
         st.copies_made(&pairs);
@@ -1643,6 +1657,15 @@ impl CanvasSession {
     }
 }
 
+/// Exact selected-unit copy and budget admission on disposable metadata.
+/// The engine owns group/mask deduplication, privacy and new-ID allocation.
+/// Nothing in the trial touches the native pixel store or live ID allocator.
+fn chosen_copy_trial(d: &Document) -> Option<(Document, Vec<(LayerId, LayerId)>)> {
+    let mut trial = d.clone();
+    let pairs = trial.duplicate_chosen()?;
+    d.has_room(pairs.len()).then_some((trial, pairs))
+}
+
 /// Whether layer `id` exists and `differs` holds for it.
 fn changed(d: &Document, id: u64, differs: impl FnOnce(&menrva_engine::document::Layer) -> bool) -> bool {
     d.layer(LayerId(id)).is_some_and(differs)
@@ -2264,6 +2287,31 @@ mod tests {
     use super::{DropRow, LayerType, ShownRow, layer_row_opens, only_chosen, place_drop};
     use crate::CanvasSession;
     use menrva_engine::document::Document;
+
+    #[test]
+    fn chosen_copy_trial_respects_actual_pixel_layer_cap_without_mutating_ids() {
+        // One-pixel metadata document reaches the hard cap under every
+        // admitted device budget; no global budget changes or GPU layers.
+        let mut d = Document::new(1, 1);
+        assert_eq!(d.layer_cap(), menrva_engine::document::MOST_LAYERS);
+        while d.has_room(1) {
+            d.add_layer();
+        }
+        let before = d.clone();
+        assert!(super::chosen_copy_trial(&d).is_none());
+        assert_eq!(d, before);
+        let current = d.current();
+        assert!(d.delete_layer(current));
+        assert!(d.has_room(1));
+        let before = d.clone();
+        let (next, pairs) = super::chosen_copy_trial(&d).unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, d.current());
+        assert_eq!(pairs[0].1, next.current());
+        assert!(d.layer(pairs[0].1).is_none());
+        assert!(!next.has_room(1));
+        assert_eq!(d, before);
+    }
 
     /// Another layer chosen, or one picked, is a change of what is chosen alone (the composite's
     /// caches are kept: #484); one hidden, renamed or added is not, nor one chosen with it.
