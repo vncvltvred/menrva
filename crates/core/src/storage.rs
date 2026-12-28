@@ -210,6 +210,35 @@ impl NewExportBytes {
     pub fn verify(&self) -> io::Result<()> {
         self.owner.verify()
     }
+
+    /// Remove only the unchanged staged payload; a substituted leaf is
+    /// not cleanup authority even inside an otherwise owned directory.
+    pub fn discard(&self) -> io::Result<()> {
+        self.owner.verify()?;
+        remove(&self.owner.path)
+    }
+
+    /// An exclusive hard-link publication legitimately changes ctime.
+    /// Reclaim its staging link only when the two distinct names still
+    /// identify the same held file with unchanged length and mtime, so
+    /// the successfully published link retains the bytes. This is a
+    /// conservative check, not hostile-race-atomic unlink.
+    pub fn discard_published_link(&self, published: &Path) -> io::Result<()> {
+        let path = &self.owner.path;
+        let changed = || io::Error::other("temporary export link ownership changed"); // i18n: literal — internal custody diagnostic
+        if std::fs::canonicalize(path)? == std::fs::canonicalize(published)? {
+            return Err(changed());
+        }
+        let source = OwnedPath::from_open_file(path, &self._file.file)?;
+        let destination = OwnedPath::from_open_file(published, &self._file.file)?;
+        if source.len != self.owner.len || source.modified != self.owner.modified {
+            return Err(changed());
+        }
+        source.verify()?;
+        destination.verify()?;
+        source.verify()?;
+        remove(path)
+    }
 }
 
 /// Write an absent leaf of an exclusively reserved export area. Unlike write_whole, do not

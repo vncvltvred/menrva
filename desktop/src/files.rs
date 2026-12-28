@@ -1600,7 +1600,12 @@ impl ExportTarget {
 /// Successfully creating a new directory is the ownership boundary. Never
 /// reuse a candidate that already exists, and never clean up outside this area.
 /// The directory also contains the core's own adjacent temporary writes.
-struct ExportStaging(PathBuf, ExportDirectoryIdentity);
+struct ExportStaging(PathBuf, ExportDirectoryIdentity, ExportCleanup);
+
+enum ExportCleanup {
+    WriterSubtree,
+    CheckedBytePayload,
+}
 
 /// The directory's identity (not modification times, which our writer changes).
 /// If an external actor substitutes the path, do not publish from or clean it up.
@@ -1644,7 +1649,7 @@ impl ExportStaging {
             match builder.create(&path) {
                 Ok(()) => {
                     let owner = ExportDirectoryIdentity::read(&path)?;
-                    return Ok(Self(path, owner));
+                    return Ok(Self(path, owner, ExportCleanup::WriterSubtree));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -1664,13 +1669,19 @@ impl ExportStaging {
 
 impl Drop for ExportStaging {
     fn drop(&mut self) {
-        // Owned subtree only, including core .tmp files or unfinished PNGs.
-        // In particular no inference of ownership from `.part` suffixes.
         if self.verify().is_err() {
             log::warn!("leaving export staging alone: directory ownership changed or disappeared");
             return;
         }
-        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+        // The direct byte writer retains an actual opened-file receipt.
+        // Its caller removes only that exact payload; never recurse into
+        // unknown contents merely because the enclosing directory is ours.
+        // Legacy multi-file encoders still own their private writer subtree.
+        let removed = match self.2 {
+            ExportCleanup::WriterSubtree => std::fs::remove_dir_all(&self.0),
+            ExportCleanup::CheckedBytePayload => std::fs::remove_dir(&self.0),
+        };
+        if let Err(e) = removed {
             if e.kind() != std::io::ErrorKind::NotFound {
                 log::warn!("cleaning owned export staging: {e}");
             }
@@ -1732,12 +1743,48 @@ struct StagedByteExport {
 impl StagedByteExport {
     fn publish(self) -> std::io::Result<()> {
         self.receipt.verify()?;
-        self.stage.publish()
+        self.stage.publish()?;
+        // Exclusive rename removes the staged name. Hard-link fallback
+        // leaves that link, and changes the inode's ctime. It is safe to
+        // retire only while the complete published and staged names still
+        // identify the same original held file.
+        self.cleanup_published_link();
+        Ok(())
+    }
+
+    fn cleanup_published_link(&self) {
+        if self.stage._area.verify().is_err() {
+            return;
+        }
+        let Some((from, target)) = self.stage.files.first() else { return };
+        match std::fs::symlink_metadata(from) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::warn!("leaving unverified byte-export link alone: {e}"),
+            Ok(_) => {
+                if let Err(e) = self.receipt.discard_published_link(&target.path) {
+                    log::warn!("leaving unverified byte-export link alone: {e}");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StagedByteExport {
+    fn drop(&mut self) {
+        if self.stage._area.verify().is_ok()
+            && let Err(e) = self.receipt.discard()
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("leaving unverified byte-export payload alone: {e}");
+        }
+        // Drop the receipt before the enclosing directory's empty-only
+        // cleanup. A refused or substituted payload remains recoverable.
     }
 }
 
 fn stage_selected_byte_export(target: ExportTarget, bytes: &[u8]) -> std::io::Result<StagedByteExport> {
-    let stage = StagedExport::single(target)?;
+    let mut stage = StagedExport::single(target)?;
+    stage._area.2 = ExportCleanup::CheckedBytePayload;
     // This path is a newly named leaf inside an exclusive directory. The core writes
     // directly through its own create_new handle, never through a shared ".next" name.
     let receipt = menrva_core::write_new_export_bytes(stage.single_path()?, bytes)?;
@@ -3083,6 +3130,99 @@ mod tests {
         assert!(!root.join("absent-folder").exists());
         assert_eq!(std::fs::read(&sibling).unwrap(), b"unrelated sibling");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 5);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn selected_byte_export_refusal_and_cancel_do_not_remove_replaced_or_unknown_stage_payloads() {
+        let root = folder("selected-byte-export-foreign-stage");
+        let destination = root.join("Study.brushset");
+        let previous = b"previous chosen file";
+        let bytes = b"our complete encoded bytes";
+        let foreign = vec![0x5a; bytes.len()];
+        std::fs::write(&destination, previous).unwrap();
+
+        let mut preserved = Vec::new();
+        for publish in [false, true] {
+            let staged = stage_selected_byte_export(ExportTarget::chosen(destination.clone()), bytes).unwrap();
+            let path = staged.stage.single_path().unwrap().to_path_buf();
+            let area = path.parent().unwrap().to_path_buf();
+            let displaced = area.join("displaced-original");
+            std::fs::rename(&path, &displaced).unwrap();
+            std::fs::write(&path, &foreign).unwrap();
+            if publish {
+                assert!(staged.publish().is_err());
+            } else {
+                drop(staged);
+            }
+            assert_eq!(std::fs::read(&destination).unwrap(), previous);
+            assert_eq!(std::fs::read(&path).unwrap(), foreign);
+            assert_eq!(std::fs::read(&displaced).unwrap(), bytes);
+            preserved.push((path, displaced));
+        }
+
+        // An unrelated sibling, even inside the admitted directory, does not
+        // prevent an unchanged original payload from being cleaned on cancel.
+        let staged = stage_selected_byte_export(ExportTarget::chosen(destination.clone()), bytes).unwrap();
+        let path = staged.stage.single_path().unwrap().to_path_buf();
+        let unknown = path.parent().unwrap().join("unrelated-sibling");
+        std::fs::write(&unknown, &foreign).unwrap();
+        drop(staged);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&unknown).unwrap(), foreign);
+        assert_eq!(std::fs::read(&destination).unwrap(), previous);
+
+        // A fresh explicit retry still succeeds and leaves every unverified
+        // earlier byte alone, including both substituted payloads.
+        stage_selected_byte_export(ExportTarget::chosen(destination.clone()), bytes).unwrap().publish().unwrap();
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert_eq!(std::fs::read(&unknown).unwrap(), foreign);
+        for (path, original) in preserved {
+            assert_eq!(std::fs::read(path).unwrap(), foreign);
+            assert_eq!(std::fs::read(original).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn selected_byte_export_hard_link_fallback_retires_only_actual_published_source_link() {
+        let root = folder("selected-byte-export-hard-link-cleanup");
+        let target = root.join("Study.brushset");
+        let bytes = b"complete encoded bytes";
+        let staged = stage_selected_byte_export(ExportTarget::chosen(target.clone()), bytes).unwrap();
+        let source = staged.stage.single_path().unwrap().to_path_buf();
+        let area = source.parent().unwrap().to_path_buf();
+        // Exercise the actual existing no-clobber fallback independently of
+        // the native exclusive-rename availability on the test filesystem.
+        if finish_new_export(&source, &target, Ok(false)).is_err() {
+            // A filesystem without hard links may refuse. Never fall back to copy.
+            assert!(!target.exists());
+            drop(staged);
+            assert!(!area.exists());
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        staged.cleanup_published_link();
+        assert!(!source.exists());
+        drop(staged);
+        assert!(!area.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+
+        // A replacement following the successful hard link is no longer
+        // the held file. Neither normal drop nor special link cleanup can
+        // remove the unrelated owner, while the published bytes survive.
+        let next = root.join("Another.brushset");
+        let staged = stage_selected_byte_export(ExportTarget::chosen(next.clone()), bytes).unwrap();
+        let source = staged.stage.single_path().unwrap().to_path_buf();
+        finish_new_export(&source, &next, Ok(false)).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        let unrelated = vec![0x6a; bytes.len()];
+        std::fs::write(&source, &unrelated).unwrap();
+        staged.cleanup_published_link();
+        drop(staged);
+        assert_eq!(std::fs::read(&source).unwrap(), unrelated);
+        assert_eq!(std::fs::read(&next).unwrap(), bytes);
         std::fs::remove_dir_all(root).unwrap();
     }
 
