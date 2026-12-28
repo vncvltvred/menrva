@@ -19,6 +19,8 @@ use menrva_engine::{
 use menrva_gpu::{STORE_OIL_MATERIAL, is_oil_kind};
 #[cfg(test)]
 mod activation_tests;
+#[cfg(test)]
+mod alpha_lock_noop_tests;
 mod bound;
 #[cfg(test)]
 mod crowding_tests;

@@ -1273,11 +1273,9 @@ impl CanvasSession {
     /// Turns layer `id`'s alpha lock on or off: one step, named as measured ("Undo Alpha Lock on").
     pub fn set_layer_alpha_lock(&self, id: u64, on: bool) -> bool {
         let label = if on { crate::message!("Alpha Lock on") } else { crate::message!("Alpha Lock off") };
-        self.change(label, |d| {
-            changed(d, id, |l| l.alpha_lock != on)
-                .then(|| d.set_alpha_lock(LayerId(id), on))
-                .filter(|ok| *ok)
-                .map(|_| ())
+        let differs = |d: &Document| changed(d, id, |l| l.alpha_lock != on);
+        self.change_noted_if(label, None, Some(&differs), |d| {
+            differs(d).then(|| d.set_alpha_lock(LayerId(id), on)).filter(|ok| *ok).map(|_| ())
         })
         .is_some()
     }
@@ -1790,9 +1788,29 @@ impl CanvasSession {
         moved: Option<Option<LayerId>>,
         f: impl FnOnce(&mut Document) -> Option<T>,
     ) -> Option<T> {
+        self.change_noted_if(name, moved, None, f)
+    }
+
+    /// A command with an exact read-only no-op predicate may refuse
+    /// before settling other artwork input. Recheck under the actual
+    /// change lock, because keeping text/fill releases the first lock.
+    /// Commands without such a predicate keep their original path.
+    fn change_noted_if<T>(
+        &self,
+        name: &str,
+        moved: Option<Option<LayerId>>,
+        needed: Option<&dyn Fn(&Document) -> bool>,
+        f: impl FnOnce(&mut Document) -> Option<T>,
+    ) -> Option<T> {
+        if needed.is_some_and(|needed| !needed(&self.shared.lock().doc)) {
+            return None;
+        }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if needed.is_some_and(|needed| !needed(&st.doc)) {
+            return None;
+        }
         st.finish_stroke();
         // (the document alone changes: a layer still being laid beside goes on being laid. Laid at once
         // here, another layer chosen right after a transform held the app for seconds)
