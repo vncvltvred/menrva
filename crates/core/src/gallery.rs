@@ -2647,7 +2647,9 @@ impl ArtworkStore {
         self.move_gallery_drag_checked(receipt, Some(gap), || target.still_current(self) && reviewed())
     }
 
-    fn move_gallery_drag_checked(
+    /// The desktop held-row owner also retains the exact displayed saved
+    /// markers. Recheck that admission around the real native order plan.
+    pub fn move_gallery_drag_checked(
         &self,
         receipt: &GalleryDragSource,
         gap: Option<&GalleryDropGap>,
@@ -7968,6 +7970,53 @@ mod tests {
         assert!(no_stage());
         drop((offer, retry));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_gallery_gap_and_back_recheck_host_admission_at_actual_native_order_plan() {
+        let root = std::env::temp_dir().join(format!("menrva-native-reviewed-gap-{}", fresh_name()));
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let a = artwork(&store, "Source", None); // i18n: literal — native fixture
+        let b = artwork(&store, "Anchor", None); // i18n: literal — native fixture
+        let c = artwork(&store, "Other", None); // i18n: literal — native fixture
+        let stack = store.stack(vec![a.clone(), b.clone()]);
+        let saved = store.list(Some(stack.clone()));
+        let child = saved
+            .iter()
+            .find(|entry| match entry {
+                GalleryEntry::Artwork { artwork } => artwork.name == "Source",
+                _ => false,
+            })
+            .unwrap();
+        let path = Path::new(child.dir());
+        let bytes = fs::read(path.join(ARTWORK_FILE)).unwrap();
+        let dest = root.join(name_of(path));
+        let source = store.capture_gallery_drag(child).unwrap();
+        let at = store.list(None);
+        let anchor = at.iter().find(|entry| entry.dir() == c).unwrap();
+        let gap = store.capture_gallery_drop_gap(&store.root(), None, Some(anchor)).unwrap();
+        let root_order = fs::read(root.join(ORDER_FILE)).unwrap();
+        let inside_order = fs::read(Path::new(&stack).join(ORDER_FILE)).unwrap();
+        for placement in [Some(&gap), None] {
+            let checks = std::cell::Cell::new(0);
+            assert!(!store.move_gallery_drag_checked(&source, placement, || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n == 0
+            }));
+            assert_eq!(checks.get(), 2);
+            assert_eq!(fs::read(path.join(ARTWORK_FILE)).unwrap(), bytes);
+            assert!(!dest.exists());
+            assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), root_order);
+            assert_eq!(fs::read(Path::new(&stack).join(ORDER_FILE)).unwrap(), inside_order);
+        }
+        assert!(store.move_gallery_drag_checked(&source, Some(&gap), || true));
+        assert_eq!(fs::read(dest.join(ARTWORK_FILE)).unwrap(), bytes);
+        assert!(!path.exists());
+        drop(source);
+        drop(gap);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
