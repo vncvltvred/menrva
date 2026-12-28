@@ -417,6 +417,18 @@ interface files {
     /// What it keeps of a granted folder, JSON; gone when another folder takes its place.
     note: func(folder: string) -> result<option<string>, error>;
     set-note: func(folder: string, note: option<string>) -> result<_, error>;
+    /// Optional exact local note state. None generation/revision means no verified choice identity.
+    record note-state-reply {
+        note: option<string>,
+        generation: option<string>,
+        revision: option<string>,
+    }
+    record note-version {
+        generation: string,
+        revision: string,
+    }
+    note-state: func(folder: string) -> result<note-state-reply, error>;
+    set-note-checked: func(folder: string, generation: string, expected-revision: string, note: option<string>) -> result<note-version, error>;
 }
 
 /// Pictures laid in the artwork's own space, over the art and round it, never part of it.

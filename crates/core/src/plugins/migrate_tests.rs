@@ -717,6 +717,8 @@ fn a_plugin_writing_out_files_after_a_change_keeps_no_stroke_waiting_for_them() 
     for method in [
         "files.copy",
         "files.fingerprint",
+        "files.note_state",
+        "files.set_note_checked",
         "files.zip",
         "files.unzip",
         "document.export",

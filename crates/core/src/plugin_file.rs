@@ -2110,6 +2110,11 @@ pub(crate) fn folder_choice_path(dir: &Path, id: &str, key: &str) -> PathBuf {
 }
 
 impl ChosenFolder {
+    /// Opaque committed choice identity for a checked note retry; absent on migrated legacy choices.
+    pub(crate) fn note_generation(&self) -> Option<&str> {
+        self.generation.as_deref()
+    }
+
     pub(crate) fn records(&self, dir: &Path, id: &str, key: &str) -> PathBuf {
         match &self.generation {
             Some(generation) => dir.join(id).join(CHOSEN).join(format!("{key}.noted-{generation}.json")),

@@ -654,7 +654,12 @@ impl Plugins {
                             if choice.location != grant.location || choice.label != grant.label {
                                 continue;
                             }
-                            grants.insert_noted(short, grant, choice.records(store, id, &control.key));
+                            grants.insert_noted_generation(
+                                short,
+                                grant,
+                                choice.records(store, id, &control.key),
+                                choice.note_generation(),
+                            );
                         }
                         None => grants.insert(short, grant),
                     }

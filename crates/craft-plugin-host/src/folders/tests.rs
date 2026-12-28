@@ -245,6 +245,103 @@ fn a_folder_s_notes_are_kept_whole_where_its_grant_says_and_go_with_it() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+struct NoNoteRoom;
+impl Storage for NoNoteRoom {
+    fn write(&self, _path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
+        // i18n: literal — synthetic storage failure.
+        Err(std::io::Error::other("no room for note"))
+    }
+}
+
+struct NoteWrittenThenRefused;
+impl Storage for NoteWrittenThenRefused {
+    fn write_whole(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        Files.write_whole(path, bytes)?;
+        // i18n: literal — synthetic ambiguous write outcome.
+        Err(std::io::Error::other("note committed before receipt was lost"))
+    }
+}
+
+#[test]
+fn checked_folder_note_retry_requires_exact_raw_bytes_and_choice_generation() {
+    let store = dir("checked-note");
+    let scratch = store.join("scratch");
+    let first = store.join("first.json");
+    let second = store.join("second.json");
+    // i18n: literal — synthetic folder label.
+    let grant = Grant { location: "/synthetic/folder".into(), label: "Sync".into() };
+    let mut grants = Grants::default();
+    grants.insert_noted_generation("folder", grant.clone(), first.clone(), Some("first-choice"));
+    std::fs::write(&first, b"[1]").unwrap();
+    let at = FolderCall { grants: &grants, access: None, scratch: &scratch, data: None, storage: &Files };
+    let state = call("files.note_state", &json!({"folder":"folder"}), &at).unwrap();
+    assert_eq!(state["note"], json!([1]));
+    assert_eq!(state["revision"], crate::digest::sha256(b"[1]"));
+    let update = json!({
+        "folder":"folder", "generation":state["generation"], "expected_revision":state["revision"], "note":[2]
+    });
+    let full = FolderCall { storage: &NoNoteRoom, ..at };
+    assert_eq!(call("files.set_note_checked", &update, &full).map_err(|e| e.code), Err("refused"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"[1]");
+    assert_eq!(call("files.note_state", &json!({"folder":"folder"}), &full).unwrap(), state);
+    let late =
+        FolderCall { grants: &grants, access: None, scratch: &scratch, data: None, storage: &NoteWrittenThenRefused };
+    assert_eq!(call("files.set_note_checked", &update, &late).map_err(|e| e.code), Err("refused"));
+    let confirmed = call("files.note_state", &json!({"folder":"folder"}), &late).unwrap();
+    assert_eq!(confirmed["note"], json!([2]));
+    assert_eq!(confirmed["revision"], crate::digest::sha256(b"[2]"));
+    // Same parsed JSON, different actual saved bytes: no authority to overwrite a changed note.
+    std::fs::write(&first, b"[ 1 ]").unwrap();
+    let at = FolderCall { grants: &grants, access: None, scratch: &scratch, data: None, storage: &Files };
+    assert_eq!(call("files.set_note_checked", &update, &at).map_err(|e| e.code), Err("refused"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"[ 1 ]");
+    std::fs::write(&first, b"[1]").unwrap();
+    let written = call("files.set_note_checked", &update, &at).unwrap();
+    assert_eq!(written["revision"], crate::digest::sha256(b"[2]"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"[2]");
+    // A new card choice with the same initial bytes is still a different note owner.
+    grants.insert_noted_generation("folder", grant.clone(), second.clone(), Some("second-choice"));
+    std::fs::write(&second, b"[1]").unwrap();
+    let at = FolderCall { grants: &grants, access: None, scratch: &scratch, data: None, storage: &Files };
+    assert_eq!(call("files.set_note_checked", &update, &at).map_err(|e| e.code), Err("refused"));
+    assert_eq!(std::fs::read(&second).unwrap(), b"[1]");
+    assert_eq!(std::fs::read(&first).unwrap(), b"[2]");
+    // Existing legacy card note API is unchanged and cannot pretend to have a version.
+    grants.insert_noted("folder", grant, second.clone());
+    let at = FolderCall { grants: &grants, access: None, scratch: &scratch, data: None, storage: &Files };
+    let state = call("files.note_state", &json!({"folder":"folder"}), &at).unwrap();
+    assert_eq!(state, json!({"note":[1], "generation":null, "revision":null}));
+    assert_eq!(call("files.set_note_checked", &update, &at).map_err(|e| e.code), Err("unsupported"));
+    assert_eq!(call("files.note", &json!({"folder":"folder"}), &at).unwrap(), json!({"note":[1]}));
+    std::fs::remove_dir_all(store).unwrap();
+}
+
+#[test]
+fn checked_folder_note_state_distinguishes_absence_and_actual_persisted_generic_grant() {
+    let store = dir("checked-generic-note");
+    let scratch = store.join("scratch");
+    let mut grants = Grants::read(&store, "jane.sync");
+    // i18n: literal — synthetic folder label.
+    let handle = grants.grant("/synthetic/folder", "Sync").unwrap();
+    grants.write(&Files, &store, "jane.sync").unwrap();
+    let at = FolderCall { grants: &grants, access: None, scratch: &scratch, data: None, storage: &Files };
+    let state = call("files.note_state", &json!({"folder":handle}), &at).unwrap();
+    assert_eq!(state["revision"], "absent");
+    assert!(state["generation"].as_str().unwrap().starts_with("grant:"));
+    let update = json!({
+        "folder":handle, "generation":state["generation"], "expected_revision":state["revision"], "note":[8]
+    });
+    let saved = call("files.set_note_checked", &update, &at).unwrap();
+    assert_eq!(saved["revision"], crate::digest::sha256(b"[8]"));
+    assert_eq!(call("files.set_note_checked", &update, &at).map_err(|e| e.code), Err("refused"));
+    let delete = json!({
+        "folder":handle, "generation":saved["generation"], "expected_revision":saved["revision"], "note":null
+    });
+    assert_eq!(call("files.set_note_checked", &delete, &at).unwrap()["revision"], "absent");
+    assert_eq!(call("files.note_state", &json!({"folder":handle}), &at).unwrap(), state);
+    std::fs::remove_dir_all(store).unwrap();
+}
+
 /// Failure deleting an old receipt is not permission to reuse its namespace. The old FolderCall
 /// and a delayed Place cannot mutate either destination after revoke/regrant/restart.
 #[test]

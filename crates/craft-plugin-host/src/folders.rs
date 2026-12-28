@@ -229,6 +229,8 @@ pub struct Grants {
     persisted: BTreeSet<String>,
     /// Where the notes of a folder granted another way are kept, by its handle.
     notes: BTreeMap<String, PathBuf>,
+    /// The app's independently committed card choice, not a generic persisted grant.
+    noted_generations: BTreeMap<String, String>,
     /// The plugin's own folder, where the notes of those it picked are kept.
     home: Option<PathBuf>,
 }
@@ -389,6 +391,7 @@ impl Grants {
         self.generations.remove(handle);
         self.persisted.remove(handle);
         self.notes.remove(handle);
+        self.noted_generations.remove(handle);
         self.folders.remove(handle).is_some()
     }
 
@@ -398,6 +401,7 @@ impl Grants {
         self.generations.remove(handle);
         self.persisted.remove(handle);
         self.notes.remove(handle);
+        self.noted_generations.remove(handle);
         self.folders.insert(handle.to_owned(), grant);
     }
 
@@ -406,6 +410,25 @@ impl Grants {
     pub fn insert_noted(&mut self, handle: &str, grant: Grant, notes: PathBuf) {
         self.insert(handle, grant);
         self.notes.insert(handle.to_owned(), notes);
+    }
+
+    /// The same, with the actual committed card choice's opaque generation (none for a legacy
+    /// selection). Do not derive a generation from a reused control name or the display label.
+    pub fn insert_noted_generation(&mut self, handle: &str, grant: Grant, notes: PathBuf, generation: Option<&str>) {
+        self.insert_noted(handle, grant, notes);
+        if let Some(generation) = generation
+            .filter(|g| !g.is_empty() && g.len() <= 64 && g.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            self.noted_generations.insert(handle.to_owned(), generation.to_owned());
+        }
+    }
+
+    fn note_generation(&self, handle: &str) -> Option<String> {
+        if self.persisted.contains(handle) {
+            self.generations.get(handle).map(|g| format!("grant:{g}"))
+        } else {
+            self.noted_generations.get(handle).map(|g| format!("card:{g}"))
+        }
     }
 
     /// Where folder `handle`'s notes are kept: where the app said, or in the plugin's own folder
@@ -648,6 +671,10 @@ fn copy(args: &Value, at: &FolderCall<'_>) -> Answer {
 /// Read a durable receipt without interpreting a failed read, malformed JSON, or oversize state
 /// as a fresh grant. Only a genuinely absent regular note is new.
 pub fn read_note(path: &Path) -> std::io::Result<Option<Value>> {
+    read_note_raw(path).map(|note| note.map(|(value, _)| value))
+}
+
+fn read_note_raw(path: &Path) -> std::io::Result<Option<(Value, Vec<u8>)>> {
     use std::io::{Error, ErrorKind, Read};
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -667,16 +694,22 @@ pub fn read_note(path: &Path) -> std::io::Result<Option<Value>> {
     if value.is_null() {
         return Err(Error::new(ErrorKind::InvalidData, "a null note is deleted, not stored"));
     }
-    Ok(Some(value))
+    Ok(Some((value, bytes)))
+}
+
+fn note_revision(bytes: Option<&[u8]>) -> String {
+    bytes.map_or_else(|| "absent".to_owned(), crate::digest::sha256)
 }
 
 /// `files.note { folder }`: what the plugin keeps of a granted folder (any JSON, `null` if
 /// nothing); `files.set_note { folder, note }` keeps it whole (`null` lets it go). The notes go
-/// when another folder takes its place.
+/// when another folder takes its place. The optional state/checked pair additionally binds the
+/// current grant or card selection and exact raw note bytes (not merely parsed JSON equality).
 fn note(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
     let handle = args.get("folder").and_then(Value::as_str).ok_or_else(|| ApiError::bad("`folder` is missing"))?;
-    // The checked persisted identity and the note mutation are one local transition.
-    let _transition = at.grants.persisted.contains(handle).then(grant_transition);
+    // Serialize host note reads/mutations, also for a card selection with its own unique note
+    // namespace. This is application-local coordination, not a filesystem-provider atomic CAS.
+    let _transition = grant_transition();
     at.grants.current(handle)?;
     let path = at.grants.notes_path(handle).ok_or_else(|| ApiError::unsupported("no notes are kept of that folder"))?;
     if method == "files.note" {
@@ -685,6 +718,51 @@ fn note(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
             .unwrap_or(Value::Null);
         return Ok(json!({ "note": note }));
     }
+    let read_state = || {
+        read_note_raw(&path)
+            // i18n: literal — plugin protocol error.
+            .map_err(|e| ApiError::refused(format!("the folder note couldn't be read: {e}")))
+    };
+    let generation = at.grants.note_generation(handle);
+    if method == "files.note_state" {
+        let raw = read_state()?;
+        let revision = generation.as_ref().map(|_| note_revision(raw.as_ref().map(|(_, bytes)| bytes.as_slice())));
+        let note = raw.map_or(Value::Null, |(value, _)| value);
+        return Ok(json!({ "note": note, "generation": generation, "revision": revision }));
+    }
+    let checked = method == "files.set_note_checked";
+    if checked {
+        let generation = generation.as_deref().ok_or_else(|| {
+            // i18n: literal — plugin protocol capability.
+            ApiError::unsupported("no verified folder note generation")
+        })?;
+        let expected_generation = args.get("generation").and_then(Value::as_str).ok_or_else(|| {
+            // i18n: literal — plugin protocol argument.
+            ApiError::bad("`generation` is required")
+        })?;
+        let expected_revision = args.get("expected_revision").and_then(Value::as_str).ok_or_else(|| {
+            // i18n: literal — plugin protocol argument.
+            ApiError::bad("`expected_revision` is required")
+        })?;
+        if generation != expected_generation
+            || note_revision(read_state()?.as_ref().map(|(_, bytes)| bytes.as_slice())) != expected_revision
+        {
+            // i18n: literal — never overwrite a changed receipt as part of a retry.
+            return Err(ApiError::refused("the folder note or grant changed"));
+        }
+    }
+    let confirmed = |expected: String| -> Answer {
+        if !checked {
+            return Ok(json!({}));
+        }
+        at.grants.current(handle)?;
+        let revision = note_revision(read_state()?.as_ref().map(|(_, bytes)| bytes.as_slice()));
+        if revision != expected {
+            // i18n: literal — plugin protocol diagnostic.
+            return Err(ApiError::refused("the written folder note could not be confirmed"));
+        }
+        Ok(json!({ "generation": generation, "revision": revision }))
+    };
     let note = args.get("note").ok_or_else(|| ApiError::bad("`note` is missing"))?;
     if note.is_null() {
         match std::fs::symlink_metadata(&path) {
@@ -694,14 +772,14 @@ fn note(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(ApiError::refused(format!("the folder note couldn't be removed: {e}"))),
         }
-        return Ok(json!({}));
+        return confirmed("absent".to_owned());
     }
     let bytes = serde_json::to_vec(note).unwrap_or_default();
     if bytes.len() > MOST_NOTE {
         return Err(ApiError::new("too_big", format!("a folder's notes are at most {MOST_NOTE} bytes")));
     }
     at.storage.write_whole(&path, &bytes).map_err(|e| ApiError::refused(format!("it couldn't be kept: {e}")))?;
-    Ok(json!({}))
+    if checked { confirmed(note_revision(Some(&bytes))) } else { Ok(json!({})) }
 }
 
 /// `files.pick_folder`: the platform's folder picker shown for plugin `plugin`'s request `request`
@@ -792,13 +870,16 @@ pub fn regrant(storage: &dyn Storage, store: &Path, id: &str, handle: &str, loca
 }
 
 /// Method `method` (`files.list`, `files.read`, `files.write`, `files.rename`, `files.note`,
-/// `files.set_note`) with `args` naming one of the plugin's granted folders (`folder`): its answer.
+/// `files.set_note`, `files.note_state`, `files.set_note_checked`) with `args` naming one of the
+/// plugin's granted folders (`folder`): its answer.
 /// `files.folders` lists the grants, and `files.copy` copies a file between folders.
 pub fn call(method: &str, args: &Value, at: &FolderCall<'_>) -> Answer {
     match method {
         "files.folders" => return Ok(at.grants.to_json()),
         "files.copy" => return copy(args, at),
-        "files.note" | "files.set_note" => return note(method, args, at),
+        "files.note" | "files.set_note" | "files.note_state" | "files.set_note_checked" => {
+            return note(method, args, at);
+        }
         _ => {}
     }
     let handle = args.get("folder").and_then(Value::as_str).ok_or_else(|| ApiError::bad("`folder` is missing"))?;
