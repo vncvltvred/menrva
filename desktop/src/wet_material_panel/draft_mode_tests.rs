@@ -556,6 +556,203 @@ fn native_retained_time_button_disables_for_hidden_owner_and_reenables_on_reveal
 }
 
 #[test]
+#[ignore = "requires real native GPU and original local CIE D65/1931 sources"] // i18n: literal
+fn native_retained_climate_controls_are_future_drafts_not_partial_pen_or_fresh_setup_authority() {
+    use menrva_core::{PenSample, PointerKind};
+    let gpu = menrva_gpu::Gpu::headless().expect("actual native GPU"); // i18n: literal
+    let session = CanvasSession::new(64, 64);
+    session.use_gpu(gpu.clone());
+    session.show_in(64, 64);
+    let original = |key| std::fs::read(std::env::var_os(key).expect("original local CIE fixture")).unwrap(); // i18n: literal
+    let palette = Arc::new(
+        Palette::authored_four(&original("PROCRAFT_PIGMENT_D65_CSV"), &original("PROCRAFT_PIGMENT_CMF_CSV")).unwrap(),
+    );
+    let loaded = CureSettings {
+        formulation: chemistry::Formulation { oil: OilFamily::LinseedLike, medium: Medium::VolatileBearing },
+        depth: 0.5,
+        initial_oxygen: 1.,
+        conditioning: 0.4,
+    };
+    let pending = CureSettings {
+        formulation: chemistry::Formulation { oil: OilFamily::WalnutLike, medium: Medium::Bodied },
+        depth: 2.,
+        initial_oxygen: 0.2,
+        conditioning: 0.85,
+    };
+    let base = WetSettings {
+        material: WetPigment::WarmEarth,
+        continuous_contact: true,
+        stroke_load: 180_000,
+        binder_share: 512,
+        mobility: 0,
+        drag: 0,
+        leveling: 0,
+        viscosity: 0,
+        pickup: 0,
+        deposit: 750,
+        ..WetSettings::default()
+    };
+    session.set_brush_size(0.26);
+    session.set_brush_opacity(0.88);
+    session.set_input_settings(0., 0., 0., 0., true, vec![]);
+    session.set_pen_pressure_scale(1.);
+    session.set_pen_tilt_known(true);
+    assert!(session.set_bound_wet_material_settings(base, Some(palette.clone()), Some(loaded)));
+    let paint = |x0: f32, x1: f32, y: f32, n: u32, time: f64| {
+        let sample = |i: u32| PenSample {
+            x: x0 + (x1 - x0) * i as f32 / (n - 1) as f32,
+            y,
+            pressure: 0.82,
+            tilt: 0.31,
+            orientation: 0.6,
+            roll: 0.,
+            time_ms: time + f64::from(i) * 9.,
+        };
+        session.stroke_begin(PointerKind::Stylus, vec![sample(0)]);
+        session.stroke_add((1..n - 1).map(sample).collect());
+        session.stroke_end(vec![sample(n - 1)]);
+    };
+    paint(13., 51., 32., 35, 100.);
+    assert!(session.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+    let first_climate = chemistry::Environment::new_independent(20., 0.25, 0.8, 1., 1., 0.75).unwrap();
+    assert!(session.advance_bound_wet_material(first_climate, 8 * 72));
+    assert!(session.wet_material_receipt().unwrap().fixed > 0);
+    let pickup = WetSettings { stroke_load: 0, deposit: 0, pickup: 420, mobility: 1024, ..base };
+    assert!(session.set_bound_wet_material_settings(pickup, None, Some(loaded)));
+    session.set_brush_size(0.19);
+    let owner = session.layers().iter().find(|l| l.current).unwrap().id;
+    let info = || {
+        let i = session.bound_wet_material_info().unwrap();
+        (i.palette.id(), i.revision, i.clock, i.cohorts, i.fragments, i.max_advance_ticks)
+    };
+    let retained = info();
+    assert_eq!((retained.2, retained.3), (8 * 72, 1));
+    let marker = session.capture_wet_optical_cell([32, 32]).unwrap();
+    assert!(session.wet_optical_capture_current(&marker));
+    let old_r = session.wet_material_receipt();
+    let old_age = session.wet_cohort_receipt();
+    let edits = session.edits();
+    let _ = session.take_wet_material_notice();
+
+    let ctx = Context::default();
+    crate::look::install_fonts_now(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1800., 3600.));
+    let curing = CuringPanel::default();
+    let mut panel = WetMaterialPanel::default();
+    let mut time = 0.;
+    let mut frame = |panel: &mut WetMaterialPanel, events: Vec<Event>| {
+        time += 0.1;
+        let mut out = ctx
+            .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                panel.show(ui, &session, &curing, None)
+            });
+        out.textures_delta.clear();
+        out
+    };
+    frame(&mut panel, vec![]);
+    assert_eq!(panel.cure, loaded);
+    assert_eq!(panel.draft, pickup);
+    let default_climate = panel.boundary.environment(panel.temperature, panel.humidity, panel.oxygen).unwrap();
+    let labels = [tr("Hypothetical temperature °C"), tr("Relative humidity"), tr("Boundary oxygen activity")];
+    let widths = ctx.style().spacing.slider_width;
+    // Test-only response rectangles come from the real native Sliders,
+    // not invented label offsets. Drive their actual track with input.
+    let fractions = [0.79, 0.84, 0.26];
+    for (i, fraction) in fractions.into_iter().enumerate() {
+        let out = frame(&mut panel, vec![]);
+        assert!(visible(&out, labels[i]).is_some());
+        let r = panel.climate_rects[i].expect("actual native climate control"); // i18n: literal
+        let at = egui::pos2(r.left() + fraction * widths.min(r.width()), r.center().y);
+        assert!(screen.contains(at) && r.contains(at));
+        frame(&mut panel, pointer(at, true));
+        frame(&mut panel, pointer(at, false));
+        frame(&mut panel, vec![]);
+    }
+    assert!(panel.temperature > default_climate.temperature_c());
+    assert!(panel.humidity > default_climate.relative_humidity());
+    assert!(panel.oxygen < default_climate.oxygen_activity());
+    let env = panel.boundary.environment(panel.temperature, panel.humidity, panel.oxygen).unwrap();
+    assert_ne!(env, default_climate);
+    let out = frame(&mut panel, vec![]);
+    let independent = visible(&out, tr("Independent boundary exchange")).unwrap();
+    frame(&mut panel, pointer(independent, true));
+    frame(&mut panel, pointer(independent, false));
+    let out = frame(&mut panel, vec![]);
+    assert!(visible(&out, tr("Volatile loss factor (0–1)")).is_some());
+    assert!(visible(&out, tr("Humidity conditioning factor (0–1)")).is_some());
+    let chosen = panel.boundary.environment(panel.temperature, panel.humidity, panel.oxygen).unwrap();
+    assert_eq!(chosen, env); // initial independent factors equal linked ones
+    let _ = frame(&mut panel, vec![]);
+    assert!(panel.notice.is_none());
+    assert_eq!(info(), retained);
+    assert!(session.wet_optical_capture_current(&marker));
+    assert_eq!(session.edits(), edits);
+    assert_eq!(session.wet_material_receipt(), old_r);
+    assert_eq!(session.wet_cohort_receipt(), old_age);
+    assert_eq!(session.wet_cure_settings(), Some(loaded));
+
+    // A future starting-supply draft is separate, too. This is an
+    // explicit test fixture draft assignment, not a native application
+    // or a claim about which source the stored material uses.
+    panel.cure = pending;
+    frame(&mut panel, vec![]);
+    assert_eq!(panel.cure, pending);
+    assert_eq!(session.wet_cure_settings(), Some(loaded));
+    assert!(session.wet_optical_capture_current(&marker));
+    assert_eq!(session.edits(), edits);
+    paint(27.5, 37.5, 32., 12, 2000.);
+    let r = session.wet_material_receipt().unwrap();
+    assert!(r.picked > 0 && r.picked < u64::from(base.stroke_load) && r.introduced == 0 && r.deposited == 0);
+    assert_eq!(r.picked, u64::from(r.returned));
+    let after_pickup = info();
+    assert_eq!(after_pickup.0, retained.0);
+    assert_eq!(after_pickup.1, retained.1 + 1);
+    assert_eq!((after_pickup.2, after_pickup.3), (retained.2, retained.3));
+    assert_eq!(session.wet_cohort_receipt().unwrap().clock, retained.2);
+    assert_eq!(session.wet_cure_settings(), Some(loaded));
+    frame(&mut panel, vec![]);
+    assert_eq!(panel.cure, pending);
+    assert_eq!(panel.boundary.environment(panel.temperature, panel.humidity, panel.oxygen).unwrap(), chosen);
+
+    // Native explicit action consumes only the actual climate draft. On
+    // the same real checked source after undo, direct native advancement
+    // with those precise widget values is an independent UI-route oracle.
+    panel.ticks = 8;
+    let out = frame(&mut panel, vec![]);
+    let at = visible(&out, tr("Advance retained material time")).unwrap();
+    let before = session.edits();
+    frame(&mut panel, pointer(at, true));
+    assert_eq!(session.edits(), before);
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    assert_eq!(session.edits(), before + 2);
+    let timed = info();
+    assert_eq!(timed.1, after_pickup.1 + 1);
+    assert_eq!(timed.2, after_pickup.2 + 8);
+    let timed_r = session.wet_material_receipt();
+    let timed_age = session.wet_cohort_receipt();
+    let timed_cell = session.capture_wet_optical_cell([32, 32]).unwrap();
+    let timed_image = session.layer_thumbnail(owner, 64).unwrap();
+    assert!(timed_age.as_ref().is_some_and(|r| r.advance.as_ref().is_some_and(|a| a.ticks == 8)));
+    assert_eq!(session.wet_cure_settings(), Some(loaded));
+    assert_eq!(panel.cure, pending);
+    assert!(session.undo().is_some());
+    assert_eq!(info(), after_pickup);
+    assert!(session.advance_bound_wet_material(chosen, 8));
+    assert_eq!(info(), timed);
+    assert_eq!(session.wet_material_receipt(), timed_r);
+    assert_eq!(session.wet_cohort_receipt(), timed_age);
+    let reproduced = session.capture_wet_optical_cell([32, 32]).unwrap();
+    assert_eq!(reproduced.cell(), timed_cell.cell());
+    assert_eq!(reproduced.age_clock(), timed_cell.age_clock());
+    assert_eq!(reproduced.revision(), timed_cell.revision());
+    assert_eq!(session.layer_thumbnail(owner, 64).unwrap(), timed_image);
+    assert_eq!(session.wet_cure_settings(), Some(loaded));
+    assert_eq!(panel.cure, pending);
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
 #[ignore = "requires real native GPU and original local CIE D65/1931 source files"] // i18n: literal
 fn native_retained_time_press_cannot_follow_current_selection_to_ordinary_or_hidden_layer() {
     use menrva_core::{HiddenBy, PenSample, PointerKind};

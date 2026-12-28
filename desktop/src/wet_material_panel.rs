@@ -29,6 +29,8 @@ pub(crate) struct WetMaterialPanel {
     oxygen: f64,
     boundary: BoundaryExchangeDraft,
     ticks: u32,
+    #[cfg(test)]
+    climate_rects: [Option<egui::Rect>; 3],
     study_id: u16,
     strata: strata_study::Panel,
 }
@@ -46,6 +48,8 @@ impl Default for WetMaterialPanel {
             oxygen: 1.,
             boundary: BoundaryExchangeDraft::default(),
             ticks: 8,
+            #[cfg(test)]
+            climate_rects: [None; 3],
             study_id: 1,
             strata: Default::default(),
         }
@@ -434,15 +438,20 @@ impl WetMaterialPanel {
                     tr("fragments")
                 ));
                 ui.small(tr("Time advances only on the explicit action below. Volatile loss can change age without fixing stock; real wall time does not apply."));
-                ui.add(
+                let _temperature = ui.add(
                     egui::Slider::new(
                         &mut self.temperature,
                         chemistry::MIN_TEMPERATURE_C..=chemistry::MAX_TEMPERATURE_C,
                     )
                     .text(tr("Hypothetical temperature °C")),
                 );
-                ui.add(egui::Slider::new(&mut self.humidity, 0.0..=1.0).text(tr("Relative humidity")));
-                ui.add(egui::Slider::new(&mut self.oxygen, 0.0..=1.0).text(tr("Boundary oxygen activity")));
+                let _humidity = ui.add(egui::Slider::new(&mut self.humidity, 0.0..=1.0).text(tr("Relative humidity")));
+                let _oxygen =
+                    ui.add(egui::Slider::new(&mut self.oxygen, 0.0..=1.0).text(tr("Boundary oxygen activity")));
+                #[cfg(test)]
+                {
+                    self.climate_rects = [Some(_temperature.rect), Some(_humidity.rect), Some(_oxygen.rect)];
+                }
                 self.boundary.show(ui, |ui, label, value| {
                     ui.add(egui::Slider::new(value, 0.0..=1.0).text(label));
                 });
