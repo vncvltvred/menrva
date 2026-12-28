@@ -172,7 +172,16 @@ impl Construction {
     }
 }
 fn ratio_text(result: Result<f64, ps::ProjectiveError>) -> String {
-    result.map_or_else(|e| e.to_string(), |v| format!("{v:.5}"))
+    result.map_or_else(
+        |e| e.to_string(),
+        |v| {
+            let fixed = format!("{v:.5}");
+            // Preserve the familiar fixed display unless it erases a real
+            // positive result. Scientific fallback round-trips the actual
+            // model f64; it neither inflates precision nor changes the ratio.
+            if v > 0. && fixed == "0.00000" { format!("{v:e}") } else { fixed }
+        },
+    )
 }
 fn vanishing_text(result: Result<ps::Vanishing, ps::ProjectiveError>) -> String {
     match result {
@@ -187,6 +196,88 @@ mod tests {
     use super::*;
     use crate::scientific_reference_panel::{Preview, ReferencePanel};
     use image::ImageEncoder as _;
+
+    #[test]
+    fn native_construction_positive_tiny_area_ratio_retains_nonzero_model_value() {
+        // The actual projective plane + upright source mapping, not a
+        // formatted approximation or hand-authored ratio passed to UI.
+        let source = image::RgbImage::from_pixel(2048, 2048, image::Rgb([60, 70, 80]));
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(source.as_raw(), 2048, 2048, image::ColorType::Rgb8.into())
+            .unwrap();
+        drop(source);
+        let (receipt, image) = sr::capture_bytes(&bytes).unwrap();
+        drop(image);
+        let map = receipt.proxy(2048, 2048).unwrap();
+        let mut draft = Draft::default();
+        for (x, y) in [
+            (0., 0.),
+            (2048., 0.),
+            (2048., 2048.),
+            (0., 2048.),
+            (128., 128.),
+            (129., 128.),
+            (128., 129.),
+            (512., 512.),
+            (1536., 512.),
+            (512., 1536.),
+        ] {
+            assert!(draft.add(p(x / 2048., y / 2048.), map));
+        }
+        let points = draft.points(map);
+        let plan = plane(&points).unwrap();
+        let ratio = plan.area_ratio(&points[4..7], &points[7..10]).unwrap();
+        assert!((ratio - 1. / 1_048_576.).abs() < 1e-16);
+        assert_eq!(format!("{ratio:.5}"), "0.00000");
+        let expected = ratio_text(Ok(ratio));
+        assert!(expected.contains('e'));
+        assert_eq!(expected.parse::<f64>().unwrap().to_bits(), ratio.to_bits());
+        let ctx = egui::Context::default();
+        let mut construction = Construction::default();
+        let mut frame = |draft: &Draft| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1400.))),
+                    ..Default::default()
+                },
+                |ui| construction.controls(ui, draft, map),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        fn find(s: &egui::Shape, prefix: &str) -> Option<String> {
+            match s {
+                egui::Shape::Text(t) => t.galley.text().strip_prefix(prefix).map(str::to_owned),
+                egui::Shape::Vec(children) => children.iter().find_map(|c| find(c, prefix)),
+                _ => None,
+            }
+        }
+        let label = format!("{}: ", tr("Triangle area ratio #5–7 / #8–10"));
+        let shown = |o: &egui::FullOutput| {
+            o.shapes.iter().find_map(|s| find(&s.shape, &label)).expect("actual native area-ratio readout")
+        };
+        let first = frame(&draft);
+        assert_eq!(shown(&first), expected);
+        for j in 0..3 {
+            draft.marks.swap(j + 4, j + 7);
+        }
+        let reversed = frame(&draft);
+        assert_eq!(shown(&reversed), "1048576.00000");
+        // A genuinely degenerate triangle must still present the actual
+        // core error, never a fabricated positive-scientific value.
+        draft.marks[4].unit = Some(p(0.25, 0.25));
+        draft.marks[5].unit = Some(p(0.5, 0.25));
+        draft.marks[6].unit = Some(p(0.75, 0.25));
+        let p = draft.points(map);
+        assert_eq!(plane(&p).unwrap().area_ratio(&p[4..7], &p[7..10]), Err(ps::ProjectiveError::Degenerate));
+        assert_eq!(shown(&frame(&draft)), ps::ProjectiveError::Degenerate.to_string());
+        assert_eq!(ratio_text(Ok(0.)), "0.00000");
+        assert_eq!(ratio_text(Ok(0.5)), "0.50000");
+        assert_eq!(ratio_text(Ok(5.1e-6)), "0.00001");
+        assert_eq!(ratio_text(Ok(4.9e-6)).parse::<f64>().unwrap().to_bits(), 4.9e-6_f64.to_bits());
+    }
+
     #[test]
     fn native_projective_overlay_uses_actual_captured_reference_and_respects_invalid_chart() {
         let ctx = egui::Context::default();
