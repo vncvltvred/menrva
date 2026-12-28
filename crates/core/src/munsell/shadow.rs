@@ -141,12 +141,22 @@ pub fn ratio_row(light: usize, ratio: f64) -> Result<RatioRow, Error> {
     }
     let src = source_metrics(light).ok_or(Error::UnknownReference)?;
     let ys = src.normalized_y_percent * ratio;
-    let d65_xyz = src.d65_xyz.map(|v| v * ratio);
-    // Already Bradford-adapted: no duplicate chromatic adaptation or MgO
-    // correction, and no multiplication of 8-bit nonlinear display codes.
-    let xyz = d65_xyz.map(|v| v / 100.);
-    let d65_lab = xyz_lab(xyz);
-    let (ideal, gamut) = preview(mul(XYZ_TO_RGB, xyz));
+    let (d65_xyz, d65_lab, ideal_srgb) = if ratio == 1. {
+        // Unity is the exact admitted source, including its original
+        // unquantized Lab and its actual gamut admission. Multiplying
+        // the original normalized XYZ by 100 and then dividing back
+        // can perturb the Lab bits; do not re-derive a competing source.
+        let chip = chips().get(light).ok_or(Error::UnknownReference)?;
+        (src.d65_xyz, src.d65_lab, chip.in_gamut.then_some(chip.rgb))
+    } else {
+        let d65_xyz = src.d65_xyz.map(|v| v * ratio);
+        // Already Bradford-adapted: no duplicate chromatic adaptation
+        // or MgO correction, and no nonlinear 8-bit code multiplication.
+        let xyz = d65_xyz.map(|v| v / 100.);
+        let d65_lab = xyz_lab(xyz);
+        let (ideal, gamut) = preview(mul(XYZ_TO_RGB, xyz));
+        (d65_xyz, d65_lab, gamut.then_some(ideal))
+    };
     let (mut closest, mut closest_in_gamut) = best_matches(d65_lab)?;
     // Unity is exactly the actual selected source, not a competing tie.
     if ratio == 1. {
@@ -165,7 +175,7 @@ pub fn ratio_row(light: usize, ratio: f64) -> Result<RatioRow, Error> {
         neutral_equivalent_value,
         d65_xyz,
         d65_lab,
-        ideal_srgb: gamut.then_some(ideal),
+        ideal_srgb,
         closest,
         closest_in_gamut,
     })
@@ -307,6 +317,75 @@ mod tests {
         assert_eq!(ratio_plan(&[bad, bad], 0.5), Err(Error::TooManyLights));
         assert_eq!(ratio_plan(&[bad, usize::MAX], 0.5), Err(Error::UnknownReference));
     }
+
+    #[test]
+    fn munsell_shadow_unity_exact_source_bits_and_genuine_gamut_transition() {
+        // Find a genuine admitted source for which the former XYZ100
+        // round-trip changes a Lab bit. Discovery uses the actual atlas
+        // and pinned platform arithmetic, not a fabricated target or
+        // assumptions about a particular libm rounding implementation.
+        let witness = chips()
+            .iter()
+            .enumerate()
+            .find_map(|(index, _)| {
+                let src = source_metrics(index).unwrap();
+                let former = xyz_lab(src.d65_xyz.map(|v| v / 100.));
+                (former.map(f64::to_bits) != src.d65_lab.map(f64::to_bits)).then_some(index)
+            })
+            .expect("original XYZ100 to XYZ1 round-trip must distinguish a real source");
+        let edge = i("7.5G 9/10");
+        for index in [witness, i("2.5R 1/2"), i("N0"), i("N5"), i("N10"), edge] {
+            let src = source_metrics(index).unwrap();
+            let chip = chips()[index];
+            let row = ratio_row(index, 1.).unwrap();
+            assert_eq!(row.d65_xyz.map(f64::to_bits), src.d65_xyz.map(f64::to_bits));
+            assert_eq!(row.d65_lab.map(f64::to_bits), src.d65_lab.map(f64::to_bits));
+            assert_eq!(row.light_normalized_y_percent.to_bits(), src.normalized_y_percent.to_bits());
+            assert_eq!(row.shadow_normalized_y_percent.to_bits(), src.normalized_y_percent.to_bits());
+            assert_eq!(row.illuminant_c_xy, src.illuminant_c_sample_xy());
+            assert_eq!(row.closest.index, index);
+            assert_eq!(row.closest.source_delta_e00.to_bits(), 0_f64.to_bits());
+            assert_eq!(row.ideal_srgb, chip.in_gamut.then_some(chip.rgb));
+            assert!(chips()[row.closest_in_gamut.index].in_gamut);
+            if chip.in_gamut {
+                assert_eq!(row.closest_in_gamut, row.closest);
+            }
+        }
+        let src = source_metrics(edge).unwrap();
+        assert_eq!(src.illuminant_c_xy, [0.2545, 0.3855]);
+        assert_eq!(src.raw_y_percent_mgo, Some(78.66));
+        assert!(!chips()[edge].in_gamut);
+        assert_eq!(chips()[edge].rgb, 0x49ffc7); // clipped atlas source, not an ideal preview.
+        // Independent Bradford/linear-sRGB calculation from the literal
+        // source row: unity green > 1, while 99% is genuinely in range.
+        let lin = mul(XYZ_TO_RGB, src.d65_xyz.map(|v| v / 100.));
+        near(lin[1], 1.000293863158271);
+        let below = ratio_row(edge, 0.99).unwrap();
+        let unity = ratio_row(edge, 1.).unwrap();
+        near(mul(XYZ_TO_RGB, below.d65_xyz.map(|v| v / 100.))[1], 0.9902909245266883);
+        assert_eq!(below.ideal_srgb, Some(0x48fec6));
+        assert_eq!(unity.ideal_srgb, None);
+        assert_eq!(below.d65_xyz.map(f64::to_bits), src.d65_xyz.map(|v| (v * 0.99).to_bits()));
+        assert_eq!(below.d65_lab.map(f64::to_bits), xyz_lab(below.d65_xyz.map(|v| v / 100.)).map(f64::to_bits));
+        assert_eq!(ratio_row(edge, 0.99).unwrap(), below);
+        // The existing admitted signed-zero input and original arithmetic
+        // keep their own IEEE identity; unity is the only special route.
+        for factor in [0.0_f64, -0.0_f64] {
+            let row = ratio_row(edge, factor).unwrap();
+            let expected_xyz = src.d65_xyz.map(|v| v * factor);
+            assert_eq!(row.ratio.to_bits(), factor.to_bits());
+            assert_eq!(row.shadow_normalized_y_percent.to_bits(), (src.normalized_y_percent * factor).to_bits());
+            assert_eq!(row.d65_xyz.map(f64::to_bits), expected_xyz.map(f64::to_bits));
+            assert_eq!(row.d65_lab.map(f64::to_bits), xyz_lab(expected_xyz.map(|v| v / 100.)).map(f64::to_bits));
+            assert!(row.illuminant_c_xy.is_none());
+            assert_eq!(row.ideal_srgb, Some(0));
+            assert_eq!(row.closest.index, i("N0"));
+        }
+        eprintln!(
+            "NATIVE MUNSELL SHADOW EXACT UNITY SOURCE, GENUINE OUTSIDE GAMUT TRANSITION AND SIGNED ZERO EXECUTED"
+        );
+    }
+
     #[test]
     fn munsell_shadow_artist_line_is_different_from_scaled_xyz() {
         let light = i("10B 7/12");

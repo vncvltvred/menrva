@@ -49,6 +49,10 @@ pub(super) struct ShadowState {
     second_rect: Option<Rect>,
     #[cfg(test)]
     second_id: Option<egui::Id>,
+    #[cfg(test)]
+    direct_rect: Option<Rect>,
+    #[cfg(test)]
+    percent_id: Option<egui::Id>,
 }
 impl Default for ShadowState {
     fn default() -> Self {
@@ -69,6 +73,10 @@ impl Default for ShadowState {
             second_rect: None,
             #[cfg(test)]
             second_id: None,
+            #[cfg(test)]
+            direct_rect: None,
+            #[cfg(test)]
+            percent_id: None,
         }
     }
 }
@@ -218,6 +226,8 @@ impl ShadowState {
             self.copy = None;
             self.second_rect = None;
             self.second_id = None;
+            self.direct_rect = None;
+            self.percent_id = None;
         }
         let Some(source) = chips().get(first) else {
             ui.label(tr("No exact light reference."));
@@ -234,7 +244,11 @@ impl ShadowState {
         chip(ui, first, tr("Selected light reference").to_owned());
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.mode, RatioMode::Anchor, tr("Neutral pair"));
-            ui.selectable_value(&mut self.mode, RatioMode::Direct, tr("Direct ratio"));
+            let _direct = ui.selectable_value(&mut self.mode, RatioMode::Direct, tr("Direct ratio"));
+            #[cfg(test)]
+            {
+                self.direct_rect = Some(_direct.rect);
+            }
         });
         match self.mode {
             RatioMode::Anchor => {
@@ -246,7 +260,13 @@ impl ShadowState {
                 });
             }
             RatioMode::Direct => {
-                ui.add(egui::Slider::new(&mut self.percent, 0..=100).suffix("%").text(tr("Neutral intensity factor")));
+                let _slider = ui.add(
+                    egui::Slider::new(&mut self.percent, 0..=100).suffix("%").text(tr("Neutral intensity factor")),
+                );
+                #[cfg(test)]
+                {
+                    self.percent_id = Some(_slider.id);
+                }
             }
         }
         ui.label(tr("Optional second lit reference · exact notation"));
@@ -344,6 +364,189 @@ impl ShadowState {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+
+    #[test]
+    fn native_shadow_actual_99_unity_99_gamut_and_exact_source_clipboard() {
+        use egui::{
+            FullOutput, OutputCommand, Shape,
+            accesskit::{Action, ActionData, ActionRequest, TreeId},
+        };
+        use menrva_core::munsell::source_metrics;
+        let mut state = ShadowState::default();
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let first = lookup_notation("7.5G 9/10").unwrap();
+        let second = lookup_notation("2.5R 1/2").unwrap();
+        assert!(!chips()[first].in_gamut);
+        assert_eq!(chips()[first].rgb, 0x49ffc7);
+        let mut time = 0.;
+        let mut run = |s: &mut ShadowState, events| {
+            time += 1. / 60.;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680., 2500.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| s.show(ui, first),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let pointer = |at, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let click = |s: &mut ShadowState, at: Pos2, run: &mut dyn FnMut(&mut ShadowState, Vec<Event>) -> FullOutput| {
+            let _ = run(s, pointer(at, true));
+            let out = run(s, pointer(at, false));
+            let _ = run(s, vec![]);
+            out
+        };
+        let copied = |out: FullOutput| {
+            out.platform_output.commands.into_iter().find_map(|command| match command {
+                OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+        };
+        macro_rules! hit {
+            ($field:ident) => {{
+                let at = state.$field.expect(stringify!($field)).center();
+                click(&mut state, at, &mut run)
+            }};
+        }
+        // Real accessible slider SetValue requests, routed by the pinned
+        // egui Slider's own action adapter and u8 bounds, not assignments.
+        let select_percent =
+            |s: &mut ShadowState, value: u8, run: &mut dyn FnMut(&mut ShadowState, Vec<Event>) -> FullOutput| {
+                let before = s.percent;
+                assert_ne!(before, value);
+                let id = s.percent_id.unwrap();
+                let out = run(
+                    s,
+                    vec![Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::SetValue,
+                        target_tree: TreeId::ROOT,
+                        target_node: id.accesskit_id(),
+                        data: Some(ActionData::NumericValue(f64::from(value))),
+                    })],
+                );
+                assert_eq!(s.percent, value);
+                assert!(s.copy.is_none(), "changed intensity cannot expose the previous plan's copy");
+                assert!(!out.platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyText(_))));
+                let _ = run(s, vec![]);
+                assert!(s.copy.is_none());
+            };
+        fn has_label(shape: &Shape, text: &str) -> bool {
+            match shape {
+                Shape::Text(t) => t.galley.text().contains(text),
+                Shape::Vec(children) => children.iter().any(|s| has_label(s, text)),
+                _ => false,
+            }
+        }
+        fn has_swatch(shape: &Shape, color: Color32) -> bool {
+            match shape {
+                Shape::Rect(r) => {
+                    r.fill == color && (r.rect.width() - 26.).abs() < 0.1 && (r.rect.height() - 18.).abs() < 0.1
+                }
+                Shape::Vec(children) => children.iter().any(|s| has_swatch(s, color)),
+                _ => false,
+            }
+        }
+        let has_fill = |out: &FullOutput, rgb: u32| {
+            let [r, g, b] = [16, 8, 0].map(|shift| ((rgb >> shift) & 255) as u8);
+            out.shapes.iter().any(|s| has_swatch(&s.shape, Color32::from_rgb(r, g, b)))
+        };
+        let visible = |out: &FullOutput, text: &str| out.shapes.iter().any(|s| has_label(&s.shape, text));
+        fn receipt_rows(text: &str) -> Vec<Vec<&str>> {
+            let mut lines = text.lines().skip_while(|line| !line.starts_with("lit\tratio\t"));
+            assert_eq!(lines.next().unwrap().split('\t').count(), 20);
+            lines.take(2).map(|line| line.split('\t').collect()).collect()
+        }
+        let _ = run(&mut state, vec![]);
+        let _ = run(&mut state, vec![]);
+        hit!(direct_rect);
+        assert_eq!(state.mode, RatioMode::Direct);
+        hit!(second_rect);
+        let _ = run(&mut state, vec![Event::Paste("2.5R 1/2".into())]);
+        let _ = run(&mut state, vec![]);
+        assert_eq!(state.second, "2.5R 1/2");
+        assert!(state.second_refusal.is_none());
+
+        select_percent(&mut state, 99, &mut run);
+        hit!(calculate);
+        let out = run(&mut state, vec![]);
+        let p = state.plan.as_ref().unwrap();
+        let below = p.ratio[0];
+        assert_eq!(p.ratio[1].light, second);
+        assert_eq!(below.ratio.to_bits(), 0.99_f64.to_bits());
+        assert_eq!(below.ideal_srgb, Some(0x48fec6));
+        assert!(visible(&out, "Ideal signal preview (not a chip) #48FEC6"));
+        assert!(has_fill(&out, 0x48fec6));
+        assert!(!has_fill(&out, 0x49ffc7));
+        let below_copy = tsv(p);
+        assert_eq!(copied(hit!(copy)).unwrap(), below_copy);
+        let rows = receipt_rows(&below_copy);
+        assert_eq!(&rows[0][17..19], &["#48FEC6", "displayable synthetic signal; not an atlas chip"]);
+
+        let old_copy = state.copy.unwrap().center();
+        select_percent(&mut state, 100, &mut run);
+        assert_eq!(state.plan.as_ref().unwrap().ratio[0], below);
+        assert_eq!(copied(click(&mut state, old_copy, &mut run)), None);
+        hit!(calculate);
+        let out = run(&mut state, vec![]);
+        let p = state.plan.as_ref().unwrap();
+        assert!(visible(&out, "Ideal signal outside sRGB; no clipped sample rendered."));
+        assert!(!visible(&out, "Ideal signal preview (not a chip) #49FFC7"));
+        assert!(!has_fill(&out, 0x49ffc7) && !has_fill(&out, 0x48fec6));
+        for r in &p.ratio {
+            let src = source_metrics(r.light).unwrap();
+            assert_eq!(r.ratio.to_bits(), 1_f64.to_bits());
+            assert_eq!(r.d65_xyz.map(f64::to_bits), src.d65_xyz.map(f64::to_bits));
+            assert_eq!(r.d65_lab.map(f64::to_bits), src.d65_lab.map(f64::to_bits));
+            assert_eq!(r.closest.index, r.light);
+            assert_eq!(r.closest.source_delta_e00.to_bits(), 0_f64.to_bits());
+        }
+        assert_eq!(p.ratio[0].ideal_srgb, None);
+        let at_unity = p.ratio[0];
+        let expected = tsv(p);
+        let unity_copy = copied(hit!(copy)).unwrap();
+        assert_eq!(unity_copy, expected);
+        let rows = receipt_rows(&unity_copy);
+        assert_eq!(&rows[0][17..20], &["n/a", "outside sRGB; no preview", "outside sRGB atlas source"]);
+        for (i, row) in rows.into_iter().enumerate() {
+            let src = source_metrics([first, second][i]).unwrap();
+            assert_eq!(row[0], name([first, second][i]));
+            assert_eq!(row[1].parse::<f64>().unwrap().to_bits(), 1_f64.to_bits());
+            for (column, value) in [
+                (5, src.d65_xyz[0]),
+                (6, src.d65_xyz[1]),
+                (7, src.d65_xyz[2]),
+                (14, src.d65_lab[0]),
+                (15, src.d65_lab[1]),
+                (16, src.d65_lab[2]),
+            ] {
+                assert_eq!(row[column].parse::<f64>().unwrap().to_bits(), value.to_bits());
+            }
+        }
+        let old_copy = state.copy.unwrap().center();
+        select_percent(&mut state, 99, &mut run);
+        assert_eq!(state.plan.as_ref().unwrap().ratio[0], at_unity);
+        assert_eq!(copied(click(&mut state, old_copy, &mut run)), None);
+        hit!(calculate);
+        let out = run(&mut state, vec![]);
+        assert_eq!(state.plan.as_ref().unwrap().ratio[0], below);
+        assert!(has_fill(&out, 0x48fec6) && !has_fill(&out, 0x49ffc7));
+        assert!(!visible(&out, "Ideal signal outside sRGB; no clipped sample rendered."));
+        assert_eq!(copied(hit!(copy)).unwrap(), below_copy);
+        eprintln!(
+            "NATIVE SHADOW 99 UNITY 99 ACTUAL SLIDER, UNCLIPPED PREVIEWS, EXACT CLIPBOARD AND STALE COPY REFUSAL EXECUTED"
+        );
+    }
+
     #[test]
     fn native_shadow_copy_roundtrip_actual_sources_and_display_refusal() {
         let mut state = ShadowState::default();
