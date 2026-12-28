@@ -485,7 +485,7 @@ pub(crate) struct ReviewedGallerySource {
     dir: String,
     owner: std::sync::Arc<DeleteOwner>,
     review: std::sync::Arc<DeleteObservation>,
-    markers: Vec<ReviewedMarker>,
+    markers: std::collections::HashMap<PathBuf, ReviewedMarker>,
 }
 
 impl ReviewedGallerySource {
@@ -499,13 +499,14 @@ impl ReviewedGallerySource {
         if !review.matches(&owner) {
             return None;
         }
-        let mut markers = vec![ReviewedMarker::capture(
-            &owner.target.path.join(if stack { "stack.json" } else { "artwork.json" }),
-            &review.title.marker,
-        )?];
+        let marker_path = owner.target.path.join(if stack { "stack.json" } else { "artwork.json" });
+        let marker = ReviewedMarker::capture(&marker_path, &review.title.marker)?;
+        let mut markers = std::collections::HashMap::from([(marker_path, marker)]);
         for (path, _, expected) in &review.members {
             if let Some(expected) = expected {
-                markers.push(ReviewedMarker::capture(&path.join("artwork.json"), expected)?);
+                let path = path.join("artwork.json");
+                let marker = ReviewedMarker::capture(&path, expected)?;
+                markers.insert(path, marker);
             }
         }
         let source = Self { dir, owner: std::sync::Arc::new(owner), review, markers };
@@ -518,8 +519,70 @@ impl ReviewedGallerySource {
 
     pub(crate) fn still_current(&self) -> bool {
         Path::new(&self.dir) == self.owner.target.path
-            && self.markers.iter().all(ReviewedMarker::still_current)
+            && self.markers.values().all(ReviewedMarker::still_current)
             && self.review.matches(&self.owner)
+    }
+
+    /// During a reviewed merge a destination stack can gain members, and a
+    /// source stack can lose them, without becoming another title owner.
+    /// Keep verifying its actual held descriptor and directory independently.
+    pub(crate) fn title_still_current(&self) -> bool {
+        let owner = &self.owner;
+        let path = owner.target.path.join(if owner.stack { "stack.json" } else { "artwork.json" });
+        Path::new(&self.dir) == owner.target.path
+            && owner.root.verify().is_ok()
+            && owner.parent.as_ref().is_none_or(|p| p.verify().is_ok())
+            && owner.target.verify().is_ok()
+            && self.markers.get(&path).is_some_and(ReviewedMarker::still_current)
+            && GalleryTitleObservation::read(&owner.root.path, &owner.target.path, owner.stack).ok().as_ref()
+                == Some(self.review.title.as_ref())
+    }
+
+    /// Recheck an individual reviewed artwork at its actual move, after
+    /// other approved stack children may already have moved. Do not scan
+    /// the changing whole stack or silently admit a new member.
+    pub(crate) fn member_still_current(&self, path: &Path) -> bool {
+        let owner = &self.owner;
+        if path == owner.target.path {
+            return !owner.stack && self.still_current();
+        }
+        if !owner.stack || path.parent() != Some(owner.target.path.as_path()) || !self.title_still_current() {
+            return false;
+        }
+        let Ok(index) = self.review.members.binary_search_by(|(member, _, _)| member.as_path().cmp(path)) else {
+            return false;
+        };
+        let (_, key, Some(expected)) = &self.review.members[index] else { return false };
+        let Some(member) = owner.members.get(index) else { return false };
+        let marker = path.join("artwork.json");
+        member.path == path
+            && member.key == *key
+            && member.verify().is_ok()
+            && self.markers.get(&marker).is_some_and(ReviewedMarker::still_current)
+            && observed_marker(&marker).ok().flatten().as_ref() == Some(expected)
+    }
+
+    /// All rows in one deliberate selection share one deduplicated strict
+    /// opener-lock acquisition. Never probe and release before moving.
+    pub(crate) fn lease_all(sources: &[Self], locks: &Path) -> Result<Vec<std::fs::File>, Blocked> {
+        if !sources.iter().all(Self::still_current) {
+            return Err(Blocked::Changed);
+        }
+        let dirs = sources
+            .iter()
+            .flat_map(|source| {
+                std::iter::once(Some(source.path())).chain(source.owner.members.iter().map(|p| p.path.to_str()))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Blocked::Changed)?;
+        let lease = crate::held_artwork::hold_for_delete(dirs.into_iter(), locks).map_err(|why| match why {
+            crate::held_artwork::DeleteLockFailure::Busy => Blocked::Busy,
+            crate::held_artwork::DeleteLockFailure::Unavailable => Blocked::Changed,
+        })?;
+        if !sources.iter().all(Self::still_current) {
+            return Err(Blocked::Changed);
+        }
+        Ok(lease)
     }
 
     /// The exact strict desktop opener locks, not a test-and-release probe.

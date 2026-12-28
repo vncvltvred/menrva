@@ -4171,6 +4171,15 @@ impl ArtworkStore {
     /// A new stack in `at` holding `artworks` (moved into it), where `place` was: by default the
     /// first of them, and they keep the gallery's order; with `place`, in the order given.
     fn make_stack(&self, artworks: &[PathBuf], place: Option<&Path>) -> PathBuf {
+        self.make_stack_checked(artworks, place, None)
+    }
+
+    fn make_stack_checked(
+        &self,
+        artworks: &[PathBuf],
+        place: Option<&Path>,
+        review: Option<&StackSourceReview<'_>>,
+    ) -> PathBuf {
         let _keeping = keeping();
         let Some(snapshot) = self.order(&self.root) else {
             return PathBuf::new();
@@ -4188,6 +4197,11 @@ impl ArtworkStore {
                 return PathBuf::new();
             }
             sources.push(source);
+        }
+        // Desktop review still names every original source, after the real
+        // native move sources have been captured and before stack creation.
+        if review.is_some_and(|review| !(review.all)()) {
+            return PathBuf::new();
         }
         let names: Vec<String> = artworks.iter().map(|a| name_of(a)).collect();
         let inside: Vec<String> = if place.is_some() {
@@ -4215,6 +4229,9 @@ impl ArtworkStore {
             if snapshot.admission.verify().is_err() || child.admission.verify().is_err() {
                 break;
             }
+            if review.is_some_and(|review| !(review.member)(&source.member.path)) {
+                continue;
+            }
             if source.move_into(&child.admission).is_ok() {
                 taken.push(name_of(&source.member.path));
             }
@@ -4227,6 +4244,16 @@ impl ArtworkStore {
         snapshot.commit(&moved(&rest, &name_of(&dir), to as i64), None);
         dir
     }
+}
+
+// Native host's exact displayed source evidence remains live through the
+// actual preflight and each physical member move, not just at button click.
+// The destination/source stack title remains independent of the intentional
+// changes to membership during this operation.
+struct StackSourceReview<'a> {
+    all: &'a dyn Fn() -> bool,
+    member: &'a dyn Fn(&Path) -> bool,
+    target: &'a dyn Fn(&Path) -> bool,
 }
 
 // An explicit desktop stack pick names every displayed, published member.
@@ -4296,11 +4323,34 @@ impl ArtworkStore {
     /// any folder move, stack creation, pruning, or order publication.
     /// The traditional UniFFI entry point remains unchanged.
     pub fn stack_picked_reviewed(&self, dirs: Vec<String>, reviewed: &[&GalleryStackPick]) -> Option<String> {
-        self.stack_picked_inner(dirs, Some(reviewed))
+        self.stack_picked_inner(dirs, Some(reviewed), None)
     }
 
-    fn stack_picked_inner(&self, dirs: Vec<String>, reviewed: Option<&[&GalleryStackPick]>) -> Option<String> {
+    /// Native desktop's additional exact original listing review of all
+    /// selected rows (including loose artworks) and their retained opener
+    /// locks. Keep the existing native admitted order/member snapshots.
+    pub fn stack_picked_reviewed_sources(
+        &self,
+        dirs: Vec<String>,
+        reviewed: &[&GalleryStackPick],
+        all: impl Fn() -> bool,
+        member: impl Fn(&Path) -> bool,
+        target: impl Fn(&Path) -> bool,
+    ) -> Option<String> {
+        let review = StackSourceReview { all: &all, member: &member, target: &target };
+        self.stack_picked_inner(dirs, Some(reviewed), Some(&review))
+    }
+
+    fn stack_picked_inner(
+        &self,
+        dirs: Vec<String>,
+        reviewed: Option<&[&GalleryStackPick]>,
+        review: Option<&StackSourceReview<'_>>,
+    ) -> Option<String> {
         let _keeping = keeping();
+        if review.is_some_and(|review| !(review.all)()) {
+            return None;
+        }
         let root_snapshot = self.order(&self.root)?;
         let order = &root_snapshot.names;
         let wanted: Vec<String> =
@@ -4323,7 +4373,11 @@ impl ArtworkStore {
             }
         }
         let Some(into) = stacks.first().map(|p| (**p).clone()) else {
-            return Some(self.make_stack(&picked, None).to_string_lossy().into_owned());
+            let made = self.make_stack_checked(&picked, None, review);
+            if review.is_some() && made.as_os_str().is_empty() {
+                return None;
+            }
+            return Some(made.to_string_lossy().into_owned());
         };
         let into_snapshot = self.order(&into)?;
         // Refuse an interrupted source inventory before starting any moves.
@@ -4346,22 +4400,47 @@ impl ArtworkStore {
                 return None;
             }
         }
+        // Check every selected original row again after the actual source and
+        // target order snapshots, before any physical move or pruning.
+        if review.is_some_and(|review| !(review.all)()) {
+            return None;
+        }
         // each moved whole or left where it is (a folder of that name there already, or a move
         // that failed): nothing is lost either way
+        let review_refused = std::cell::Cell::new(false);
+        let moved_any = std::cell::Cell::new(false);
+        let refuse_move = || {
+            if review.is_some() {
+                review_refused.set(true);
+            }
+            false
+        };
         let take_in = |from: &Path| {
+            if review.is_some_and(|review| !(review.member)(from) || !(review.target)(&into)) {
+                return refuse_move();
+            }
             if root_snapshot.admission.verify().is_err() || into_snapshot.admission.verify().is_err() {
-                return false;
+                return refuse_move();
             }
             let Ok(source) = GalleryMoveSource::capture(self, from) else {
-                return false;
+                return refuse_move();
             };
             if let Some(receipts) = &approved
                 && source.parent.pin.path != self.root
                 && !receipts.get(source.parent.pin.path.as_path()).is_some_and(|receipt| receipt.owns_source(&source))
             {
-                return false;
+                return refuse_move();
             }
-            !source.stack && source.move_into(&into_snapshot.admission).is_ok()
+            if review.is_some_and(|review| !(review.member)(from) || !(review.target)(&into)) {
+                return refuse_move();
+            }
+            let moved = !source.stack && source.move_into(&into_snapshot.admission).is_ok();
+            if moved {
+                moved_any.set(true);
+                true
+            } else {
+                refuse_move()
+            }
         };
         let mut inside: Vec<String> = Vec::new();
         for p in &picked {
@@ -4376,13 +4455,31 @@ impl ArtworkStore {
                         .cloned(),
                 );
                 drop(source);
-                // Emptied by this explicit move: prune only a verified empty owned stack.
-                self.prune_empty_stack(p);
+                // Emptied by this explicit move: prune only the same reviewed
+                // title owner, never a newly substituted empty stack.
+                if review.is_some_and(|review| !(review.target)(p) || !(review.target)(&into)) {
+                    review_refused.set(true);
+                } else if !review_refused.get() && self.prune_empty_stack(p) {
+                    moved_any.set(true);
+                }
             } else if take_in(p) {
                 inside.push(name_of(p));
             }
         }
-        into_snapshot.commit(&inside, None);
+        if review.is_some_and(|review| !(review.target)(&into)) {
+            review_refused.set(true);
+        }
+        // A late refused receipt before any actual move/prune is still a
+        // refusal, not authority to rewrite either Gallery order.
+        if review_refused.get() && !moved_any.get() {
+            return None;
+        }
+        if review_refused.get() {
+            log::warn!("reviewed stack source changed after a partial merge; keeping actual completed moves");
+        }
+        if review.is_none_or(|review| (review.target)(&into)) {
+            into_snapshot.commit(&inside, None);
+        }
         // where the first picked was, the others out of the gallery's order
         let gone = |n: &String| picked.iter().any(|p| name_of(p) == *n && *p != into && !p.exists());
         let at = picked.first().and_then(|f| order.iter().position(|n| *n == name_of(f))).unwrap_or(0);
@@ -5537,7 +5634,7 @@ impl ArtworkStore {
     /// in the rest and keeps its name; the others go once emptied. With no stack picked it is a
     /// new stack, as `stack` makes. Returns its folder.
     pub fn stack_picked(&self, dirs: Vec<String>) -> String {
-        self.stack_picked_inner(dirs, None).unwrap_or_default()
+        self.stack_picked_inner(dirs, None, None).unwrap_or_default()
     }
 
     /// The stack in `dir` named `name` ("Stack" if it is empty).
@@ -7787,6 +7884,81 @@ mod tests {
         assert!(no_stage());
         drop((offer, retry));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reviewed_stack_sources_recheck_actual_native_move_plan_before_new_stack_creation() {
+        let root = std::env::temp_dir().join(format!("menrva-reviewed-new-stack-{}", fresh_name()));
+        let store = ArtworkStore::open(root.to_string_lossy().into_owned());
+        let a = artwork(&store, "Original A", None); // i18n: literal — native fixture
+        let b = artwork(&store, "Original B", None); // i18n: literal — native fixture
+        store.move_entry(a.clone(), 0, None);
+        store.move_entry(b.clone(), 1, None);
+        let doc_a = Path::new(&a).join(ARTWORK_FILE);
+        let doc_b = Path::new(&b).join(ARTWORK_FILE);
+        let a_bytes = fs::read(&doc_a).unwrap();
+        let b_bytes = fs::read(&doc_b).unwrap();
+        let order = fs::read(root.join(ORDER_FILE)).unwrap();
+        let visible = store.list(None);
+        let checks = std::cell::Cell::new(0);
+        // Revoke at the real make-stack preflight after native move sources
+        // are captured, not before entering the method.
+        let refused = store.stack_picked_reviewed_sources(
+            vec![a.clone(), b.clone()],
+            &[],
+            || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n == 0
+            },
+            |_| true,
+            |_| true,
+        );
+        assert!(refused.is_none());
+        assert_eq!(checks.get(), 2);
+        assert_eq!(store.list(None), visible);
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
+        assert_eq!(fs::read(&doc_a).unwrap(), a_bytes);
+        assert_eq!(fs::read(&doc_b).unwrap(), b_bytes);
+        // A fresh exact review enters the existing physical new-stack route.
+        let made =
+            store.stack_picked_reviewed_sources(vec![a.clone(), b.clone()], &[], || true, |_| true, |_| true).unwrap();
+        let into = Path::new(&made);
+        assert_eq!(store.list(Some(made.clone())).len(), 2);
+        assert_eq!(fs::read(into.join(name_of(Path::new(&a))).join(ARTWORK_FILE)).unwrap(), a_bytes);
+        assert_eq!(fs::read(into.join(name_of(Path::new(&b))).join(ARTWORK_FILE)).unwrap(), b_bytes);
+        assert!(!Path::new(&a).exists() && !Path::new(&b).exists());
+
+        // Existing destination: revoke its title receipt after the actual
+        // native stack/order admission, before even the first physical move.
+        let c = artwork(&store, "Original loose C", None); // i18n: literal — native fixture
+        store.move_entry(c.clone(), 1, None);
+        let visible = store.list(None);
+        let target = store.capture_stack_pick(visible.iter().find(|entry| entry.dir() == made).unwrap()).unwrap();
+        let root_order = fs::read(root.join(ORDER_FILE)).unwrap();
+        let stack_order = fs::read(into.join(ORDER_FILE)).unwrap();
+        let c_doc = Path::new(&c).join(ARTWORK_FILE);
+        let c_bytes = fs::read(&c_doc).unwrap();
+        let refused = store.stack_picked_reviewed_sources(
+            vec![made.clone(), c.clone()],
+            &[&target],
+            || true,
+            |_| true,
+            |_| false,
+        );
+        assert!(refused.is_none());
+        assert_eq!(store.list(None), visible);
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), root_order);
+        assert_eq!(fs::read(into.join(ORDER_FILE)).unwrap(), stack_order);
+        assert_eq!(fs::read(&c_doc).unwrap(), c_bytes);
+        let fresh = store
+            .stack_picked_reviewed_sources(vec![made.clone(), c.clone()], &[&target], || true, |_| true, |_| true)
+            .unwrap();
+        assert_eq!(fresh, made);
+        assert_eq!(store.list(Some(made.clone())).len(), 3);
+        assert_eq!(fs::read(into.join(name_of(Path::new(&c))).join(ARTWORK_FILE)).unwrap(), c_bytes);
+        drop(target);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
