@@ -2863,6 +2863,27 @@ pub(super) fn settle(dir: &Path, files: &mut HistoryFiles, placed: Placed) {
             files.held.clear();
         }
     }
+    // A failed previous-version operation may hold an earlier document
+    // only in a staging directory. Those stages do not contain copies of
+    // the shared undo indexes and bodies. Even if the ordinary previous
+    // dependency cache was already populated, it proves nothing about
+    // these unresolved owners. Keep the successful current save, but
+    // defer every ordinary history prune until the stage is reconciled.
+    let unresolved = match crate::previous::unresolved_version_stages(dir) {
+        Ok(false) => false,
+        Ok(true) => {
+            log::warn!("retaining history for an unresolved previous-version stage");
+            true
+        }
+        Err(e) => {
+            log::warn!("retaining history until previous-version staging can be checked: {e}");
+            true
+        }
+    };
+    if unresolved {
+        files.previous = None;
+        return;
+    }
     // Resolve only once when the kept version changes, but never cache
     // an I/O/decode refusal as an empty history. A successful save of
     // current artwork must not prune unverified earlier dependencies.
@@ -2900,6 +2921,13 @@ pub(super) fn settle(dir: &Path, files: &mut HistoryFiles, placed: Placed) {
 /// A save of the art into `dir` found the storage full: the history kept there goes, if that makes
 /// room worth it (the artwork opens without it until a save has room for one again). True if it did.
 pub(super) fn let_go(dir: &Path, files: &mut HistoryFiles) -> bool {
+    // Under storage exhaustion, the ordinary intentional history eviction
+    // cannot sacrifice the sole history of an unresolved earlier version.
+    // Refuse the write instead of destroying evidence the user may need.
+    if !matches!(crate::previous::unresolved_version_stages(dir), Ok(false)) {
+        log::warn!("storage full: retaining history for unresolved previous-version evidence");
+        return false;
+    }
     let at = dir.join(FOLDER);
     let old = dir.join(OLD_FILE);
     let bytes = files_in(&at).values().sum::<u64>() + fs::metadata(&old).map_or(0, |m| m.len());
@@ -2971,6 +2999,33 @@ pub(crate) mod tests_only {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unresolved_previous_stage_prevents_storage_full_history_release() {
+        let root =
+            std::env::temp_dir().join(format!("menrva-unresolved-history-full-{}", crate::gallery::fresh_name()));
+        let history = root.join(FOLDER);
+        fs::create_dir_all(&history).unwrap();
+        let piece = history.join("only-earlier-body");
+        let exact = vec![0x5a; WORTH_LETTING_GO as usize];
+        fs::write(&piece, &exact).unwrap();
+        let unresolved = root.join("previous.restoring");
+        fs::create_dir(&unresolved).unwrap();
+        let old = root.join(OLD_FILE);
+        fs::write(&old, b"retained older history").unwrap(); // i18n: literal — native fixture
+        let mut files = HistoryFiles::default();
+        assert!(!let_go(&root, &mut files));
+        assert_eq!(fs::read(&piece).unwrap(), exact);
+        assert_eq!(fs::read(&old).unwrap(), b"retained older history");
+        assert!(unresolved.is_dir());
+
+        // Without unresolved prior evidence, the existing explicit
+        // storage-full eviction policy and threshold remain available.
+        fs::remove_dir(unresolved).unwrap();
+        assert!(let_go(&root, &mut files));
+        assert!(!history.exists() && !old.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn earlier_history_dependencies_distinguish_actual_absence_from_unavailable_named_history() {

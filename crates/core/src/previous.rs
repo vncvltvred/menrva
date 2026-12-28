@@ -460,6 +460,22 @@ fn put_in_place(made: &Path, place: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// A previous-version operation may have been interrupted at any of
+/// these names. Its document can be the sole name of an undo index in
+/// the artwork's shared history folder. Treat every existing leaf and
+/// any indeterminate observation as unresolved; never inspect or prune
+/// a stage to derive authority to release history here.
+pub(crate) fn unresolved_version_stages(dir: &Path) -> io::Result<bool> {
+    for name in [MAKING, REPLACED, RESTORING] {
+        match fs::symlink_metadata(dir.join(name)) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the folder named `name`, in an artwork's folder, is a kept version or one being made
 /// (not an artwork of its own, whatever it holds).
 pub(crate) fn is_version_folder(name: &str) -> bool {
@@ -485,6 +501,23 @@ mod tests {
 
     fn read(dir: &Path, name: &str) -> Option<String> {
         fs::read_to_string(dir.join(name)).ok()
+    }
+
+    #[test]
+    fn unresolved_version_stage_presence_is_never_empty_dependency_authority() {
+        let dir = folder("unresolved-version-stage");
+        assert!(!unresolved_version_stages(&dir).unwrap());
+        for name in [MAKING, REPLACED, RESTORING] {
+            let stage = dir.join(name);
+            fs::create_dir(&stage).unwrap();
+            assert!(unresolved_version_stages(&dir).unwrap());
+            fs::remove_dir(&stage).unwrap();
+            fs::write(&stage, b"unverified non-directory recovery evidence").unwrap(); // i18n: literal — native fixture
+            assert!(unresolved_version_stages(&dir).unwrap());
+            fs::remove_file(stage).unwrap();
+            assert!(!unresolved_version_stages(&dir).unwrap());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

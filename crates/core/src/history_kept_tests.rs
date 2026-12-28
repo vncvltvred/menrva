@@ -820,6 +820,92 @@ fn earlier_version_history_survives_transient_document_and_index_read_refusal_an
     assert_eq!(gpu.errors(), 0);
 }
 
+#[test]
+fn interrupted_previous_restore_retains_shared_earlier_undo_through_current_save_and_recovery() {
+    use std::{collections::BTreeMap, fs};
+    let gpu = gpu().expect("actual native GPU for interrupted earlier-history custody"); // i18n: literal — native fixture
+    let root = folder("interrupted-previous-shared-history");
+    let store = crate::gallery::ArtworkStore::open(text(&root));
+    let dir = PathBuf::from(store.new_folder(None));
+    small_artwork(&gpu, &dir);
+    let old = trail(&opened(&dir, &gpu));
+    let a_marker = fs::read(dir.join("artwork.json")).unwrap();
+    let a_dependencies: BTreeMap<_, _> = tests_only::named(&dir)
+        .into_iter()
+        .map(|file| {
+            let bytes = fs::read(&file).unwrap();
+            (file, bytes)
+        })
+        .collect();
+    let saved_index = |marker: &Path| {
+        let document: Value = serde_json::from_slice(&fs::read(marker).unwrap()).unwrap();
+        dir.join(FOLDER).join(format!("{}.index", document["undo_history"].as_str().unwrap()))
+    };
+    let a_index = saved_index(&dir.join("artwork.json"));
+    assert!(a_dependencies.contains_key(&a_index) && a_dependencies.len() > 1);
+
+    let b = opened(&dir, &gpu);
+    go_on(&b);
+    b.save(text(&dir)).unwrap();
+    drop(b);
+    let previous = dir.join(crate::previous::FOLDER);
+    let restoring = dir.join("previous.restoring");
+    assert_eq!(fs::read(previous.join("artwork.json")).unwrap(), a_marker);
+    assert_ne!(saved_index(&dir.join("artwork.json")), a_index);
+
+    // Real Gallery restore interrupts after replacing previous with B.
+    // A's marker is now solely in the stage, and its undo bodies are
+    // still shared, not duplicated into that directory.
+    cut_short::after(Some(0));
+    let interrupted = catch_unwind(AssertUnwindSafe(|| store.restore_previous_version(text(&dir))));
+    cut_short::after(None);
+    assert!(interrupted.err().is_some_and(|e| e.is::<cut_short::Ended>()));
+    assert_eq!(fs::read(restoring.join("artwork.json")).unwrap(), a_marker);
+    assert!(!restoring.join(FOLDER).exists());
+    assert_ne!(saved_index(&previous.join("artwork.json")), a_index);
+    drop(store);
+    let restarted = crate::gallery::ArtworkStore::open(text(&root));
+    assert!(!restarted.restore_previous_version(text(&dir)));
+
+    // A legitimate edit/save of the visible B must remain possible,
+    // even though the old A stage is not ready to be automatically used.
+    // A new current and previous B would ordinarily reclaim A's index.
+    let b = opened(&dir, &gpu);
+    go_on(&b);
+    b.save(text(&dir)).unwrap();
+    assert_eq!(b.edits_saved(), Some(b.edits()));
+    assert_ne!(saved_index(&dir.join("artwork.json")), a_index);
+    assert_ne!(saved_index(&previous.join("artwork.json")), a_index);
+    assert_eq!(fs::read(restoring.join("artwork.json")).unwrap(), a_marker);
+    for (file, expected) in &a_dependencies {
+        assert_eq!(&fs::read(file).unwrap(), expected, "exact retained A dependency {}", file.display());
+    }
+    let newer = trail(&b);
+    drop(b);
+
+    // Explicit synthetic recovery of the known A stage: retain the B
+    // previous separately, then admit A through the ordinary Restore.
+    // This fixture does not pretend an unknown stage may be auto-promoted.
+    fs::rename(&previous, dir.join("previous.displaced-test")).unwrap();
+    fs::rename(&restoring, &previous).unwrap();
+    assert!(restarted.restore_previous_version(text(&dir)));
+    same_trail(&trail(&opened(&dir, &gpu)), &old, "exact A undo after interrupted restore and B save"); // i18n: literal — native fixture
+    assert!(restarted.restore_previous_version(text(&dir)));
+    same_trail(&trail(&opened(&dir, &gpu)), &newer, "exact B undo after explicit A recovery"); // i18n: literal — native fixture
+
+    // With the ambiguous operation now resolved, ordinary history
+    // dependency pruning is again allowed on a subsequent whole save.
+    assert!(!crate::previous::unresolved_version_stages(&dir).unwrap());
+    let b = opened(&dir, &gpu);
+    assert!(b.set_name("Current after earlier recovery".into())); // i18n: literal — native fixture title
+    b.save(text(&dir)).unwrap();
+    tidy(&dir, "ordinary prune after explicit recovery"); // i18n: literal — native fixture
+    drop(b);
+    drop(restarted);
+    assert_eq!(gpu.errors(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// What a layer keeps for wet brushes between strokes (its store), dried by a step, comes back with it
 /// after the artwork is opened again; and one the layer has still is kept once, with the layer.
 #[test]
