@@ -14,7 +14,7 @@
 //! leaves the previous version whole.
 
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -2011,16 +2011,14 @@ impl StagedHashOwner {
 
 /// One staged publication, with the exact hash/cache owner (if any).
 struct StagedFile {
-    tmp: PathBuf,
+    tmp: StagedTemp,
     to: PathBuf,
     owner: Option<StagedHashOwner>,
 }
 
-fn invalidate_published_hashes(saved: &mut Saved, published: &[StagedFile]) {
-    for file in published {
-        if let Some(owner) = file.owner {
-            owner.invalidate(saved);
-        }
+fn invalidate_published_hashes(saved: &mut Saved, published: impl IntoIterator<Item = Option<StagedHashOwner>>) {
+    for owner in published.into_iter().flatten() {
+        owner.invalidate(saved);
     }
 }
 
@@ -2049,17 +2047,16 @@ mod staged_hash_tests {
             Some(StagedHashOwner::Reference),
             Some(StagedHashOwner::MoreReference(1)),
             Some(StagedHashOwner::Layer(b)), // a later, unpublished owner
-        ]
-        .map(|owner| StagedFile { tmp: PathBuf::new(), to: PathBuf::new(), owner });
-        invalidate_published_hashes(&mut saved, &staged[..0]);
+        ];
+        invalidate_published_hashes(&mut saved, staged[..0].iter().copied());
         assert_eq!(saved.layers.len(), 2);
-        invalidate_published_hashes(&mut saved, &staged[..3]);
+        invalidate_published_hashes(&mut saved, staged[..3].iter().copied());
         assert_eq!(saved.layers, std::collections::HashMap::from([(b, 11)]));
         assert_eq!(saved.layer_data, std::collections::HashMap::from([(a, 12), (b, 13)]));
         assert_eq!(saved.reference_picture, Some(14));
         assert_eq!(saved.more_pictures, [Some(15), Some(16), Some(17)]);
         assert_eq!(saved.sets, sets);
-        invalidate_published_hashes(&mut saved, &staged[..6]);
+        invalidate_published_hashes(&mut saved, staged[..6].iter().copied());
         assert_eq!(saved.layers, std::collections::HashMap::from([(b, 11)]));
         assert_eq!(saved.layer_data, std::collections::HashMap::from([(b, 13)]));
         assert_eq!(saved.reference_picture, None);
@@ -2123,13 +2120,14 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     // (what it writes beside isn't taken for a save cut short meanwhile)
     let _saving = SavingInto::begin(dir);
     fs::create_dir_all(dir.join("layers")).map_err(|e| file_error(crate::message!("making the folder"), e))?;
+    let first_ordinal = new_save_ordinal(dir).map_err(|e| file_error(crate::message!("saving"), e))?;
     // Everything new is written beside its place first and only then put in place, the document
     // last: a save cut short while writing (the slow part) leaves the last one as it was. Written
     // in place one by one, a save after a crop cut short left layers of the new size beside a
     // document of the old, which the next open would drop. A first save cut short once its
     // document is written is put in place when the gallery next looks (see `finish_first_save`).
     let mut staged: Vec<StagedFile> = Vec::new();
-    let stage = |result: Result<PathBuf, MobileError>, to: PathBuf, owner, staged: &mut Vec<StagedFile>| {
+    let stage = |result: Result<StagedTemp, MobileError>, to: PathBuf, owner, staged: &mut Vec<StagedFile>| {
         let staged = result.map(|tmp| staged.push(StagedFile { tmp, to, owner }));
         cut_short::step();
         staged
@@ -2149,7 +2147,11 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // conservative parallel budget: packed input and encoder buffers may still be large.
         let each = w as usize * h as usize * 4 * 2;
         let results = menrva_engine::par::side_by_side_within(&layers, each, |(id, hash, rgba)| {
-            stage_beside(&layer_path(dir, *id), |p| write_layer_checked(p, w, h, rgba, *hash))
+            stage_beside(&layer_path(dir, *id), first_ordinal, |p, out| {
+                let bytes = layer_file_bytes(w, h, rgba)?;
+                out.write_all(&bytes).map_err(|e| file_error(crate::message!("writing a layer"), e))?;
+                check_layer_after_write(p, w, h, *hash)
+            })
         });
         // every one written kept track of, so a failure among them leaves none of them beside
         let mut failed = None;
@@ -2169,7 +2171,9 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             file.document.layers().iter().filter(|l| l.kind == LayerKind::Mask).map(|l| l.id).collect();
         let thumbnails = menrva_engine::par::side_by_side_within(&layers, each / 8, |(id, _, rgba)| {
             let (tw, th, small) = layer_thumbnail_of(rgba, w, h, masks.contains(id), LAYER_THUMBNAIL_SIDE);
-            stage_beside(&layer_thumbnail_path(dir, *id), |p| write_png(p, tw, th, &small, &[]))
+            stage_beside(&layer_thumbnail_path(dir, *id), first_ordinal, |_, out| {
+                write_staged_png(out, tw, th, &small, &[])
+            })
         });
         for ((id, _, _), result) in layers.iter().zip(thumbnails) {
             let to = layer_thumbnail_path(dir, *id);
@@ -2184,8 +2188,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         for (id, bytes) in &files {
             let to = layer_path(dir, *id);
             stage(
-                stage_beside(&to, |p| {
-                    crate::storage::write(p, bytes).map_err(|e| file_error(crate::message!("writing a layer"), e))
+                stage_beside(&to, first_ordinal, |_, out| {
+                    out.write_all(bytes).map_err(|e| file_error(crate::message!("writing a layer"), e))
                 }),
                 to,
                 layer_owner(*id),
@@ -2199,7 +2203,12 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         let thumb = dir.join("thumbnail.png");
         if let Some((pw, ph, rgba)) = model.and_then(|m| m.picture) {
             let (tw, th, small) = thumbnail(&rgba, pw, ph, THUMBNAIL_SIDE);
-            stage(stage_beside(&thumb, |p| write_png(p, tw, th, &small, &[])), thumb, None, &mut staged)?;
+            stage(
+                stage_beside(&thumb, first_ordinal, |_, out| write_staged_png(out, tw, th, &small, &[])),
+                thumb,
+                None,
+                &mut staged,
+            )?;
         } else if let Some((tw, th, small)) =
             composite.map(|t| (t.width, t.height, straight_alpha(&t.rgba))).or(unshown)
         {
@@ -2210,16 +2219,20 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 table.apply_rgba(&mut small, false);
             }
             let icc = file.document.picture_icc();
-            stage(stage_beside(&thumb, |p| write_png(p, tw, th, &small, &icc)), thumb, None, &mut staged)?;
+            stage(
+                stage_beside(&thumb, first_ordinal, |_, out| write_staged_png(out, tw, th, &small, &icc)),
+                thumb,
+                None,
+                &mut staged,
+            )?;
         }
         // the Reference window's picture, unless the folder has it already
         let picture_path = dir.join(crate::reference_window::REFERENCE_PICTURE);
         if let Some(png) = reference_picture.as_deref()
             && (saved.reference_picture != Some(pixels_hash(png)) || !picture_path.exists())
         {
-            let written = stage_beside(&picture_path, |p| {
-                crate::storage::write(p, png)
-                    .map_err(|e| file_error(crate::message!("writing the reference picture"), e))
+            let written = stage_beside(&picture_path, first_ordinal, |_, out| {
+                out.write_all(png).map_err(|e| file_error(crate::message!("writing the reference picture"), e))
             });
             stage(written, picture_path, Some(StagedHashOwner::Reference), &mut staged)?;
         }
@@ -2230,8 +2243,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             if saved.more_pictures.get(i).copied().flatten() == Some(pixels_hash(png)) && path.exists() {
                 continue;
             }
-            let written = stage_beside(&path, |p| {
-                crate::storage::write(p, png).map_err(|e| file_error(crate::message!("writing a reference picture"), e))
+            let written = stage_beside(&path, first_ordinal, |_, out| {
+                out.write_all(png).map_err(|e| file_error(crate::message!("writing a reference picture"), e))
             });
             stage(written, path, Some(StagedHashOwner::MoreReference(i)), &mut staged)?;
         }
@@ -2249,8 +2262,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                     continue;
                 }
             };
-            let written = stage_beside(&path, |p| {
-                crate::storage::write(p, bytes.as_slice())
+            let written = stage_beside(&path, first_ordinal, |_, out| {
+                out.write_all(bytes.as_slice())
                     .map_err(|e| file_error(crate::message!("writing a reference picture"), e))
             });
             stage(written, path, None, &mut staged)?;
@@ -2261,8 +2274,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             if saved.layer_data.get(id) == Some(&pixels_hash(data)) && path.exists() {
                 continue;
             }
-            let written = stage_beside(&path, |p| {
-                crate::storage::write(p, data.as_slice())
+            let written = stage_beside(&path, first_ordinal, |_, out| {
+                out.write_all(data.as_slice())
                     .map_err(|e| file_error(crate::message!("writing a layer's plugin data"), e))
             });
             stage(written, path, Some(StagedHashOwner::LayerData(*id)), &mut staged)?;
@@ -2297,16 +2310,16 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 planes_read.insert(id, planes);
             }
             let path = crate::layer_store::store_path(dir, id);
-            let written = stage_beside(&path, |p| {
-                crate::storage::write(p, &bytes).map_err(|e| file_error(crate::message!("writing a layer's store"), e))
+            let written = stage_beside(&path, first_ordinal, |_, out| {
+                out.write_all(&bytes).map_err(|e| file_error(crate::message!("writing a layer's store"), e))
             });
             stage(written, path, layer_owner(id), &mut staged)?;
             stored.push(id);
         }
         for (id, bytes) in &store_files {
             let path = crate::layer_store::store_path(dir, *id);
-            let written = stage_beside(&path, |p| {
-                crate::storage::write(p, bytes).map_err(|e| file_error(crate::message!("writing a layer's store"), e))
+            let written = stage_beside(&path, first_ordinal, |_, out| {
+                out.write_all(bytes).map_err(|e| file_error(crate::message!("writing a layer's store"), e))
             });
             stage(written, path, layer_owner(*id), &mut staged)?;
             stored.push(*id);
@@ -2314,9 +2327,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // a plugin's artwork's own data, whole, before the document that names its kind
         if let Some(data) = plugin_data.as_deref() {
             let path = dir.join(PLUGIN_DATA);
-            let written = stage_beside(&path, |p| {
-                crate::storage::write(p, data)
-                    .map_err(|e| file_error(crate::message!("writing the plugin's artwork"), e))
+            let written = stage_beside(&path, first_ordinal, |_, out| {
+                out.write_all(data).map_err(|e| file_error(crate::message!("writing the plugin's artwork"), e))
             });
             stage(written, path, None, &mut staged)?;
         }
@@ -2335,9 +2347,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
                 let path = outside_path(dir, layer.id, hash);
                 if !path.is_file() {
                     let Ok(bytes) = paint.encode() else { continue };
-                    let written = stage_beside(&path, |p| {
-                        crate::storage::write(p, &bytes)
-                            .map_err(|e| file_error(crate::message!("writing off-canvas paint"), e))
+                    let written = stage_beside(&path, first_ordinal, |_, out| {
+                        out.write_all(&bytes).map_err(|e| file_error(crate::message!("writing off-canvas paint"), e))
                     });
                     stage(written, path, None, &mut staged)?;
                 }
@@ -2346,10 +2357,7 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         }
         let doc = dir.join("artwork.json");
         let write_document = |file: &ArtworkFile| {
-            stage_beside(&doc, |p| {
-                use std::io::Write;
-                let file_out =
-                    crate::storage::create(p).map_err(|e| file_error(crate::message!("writing the artwork"), e))?;
+            stage_beside(&doc, first_ordinal, |_, file_out| {
                 let mut out = std::io::BufWriter::new(file_out);
                 serde_json::to_writer(&mut out, file)
                     .map_err(|e| file_error(crate::message!("writing the artwork"), e))?;
@@ -2389,22 +2397,25 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     // on the disk before any takes its place: the machine stopping just after (the battery, a power
     // cut) could otherwise leave the new names on files never written, the last save gone with them
     let written = written.and_then(|()| {
-        staged.iter().try_for_each(|file| {
-            crate::storage::flush(&file.tmp).map_err(|e| file_error(crate::message!("saving"), e))
-        })?;
+        #[cfg(test)]
+        artwork_stage_tests::before_flush(&staged);
+        staged.iter().try_for_each(|file| file.tmp.flush())?;
         // The document cannot publish names whose new files were substituted
         // after the history was written. Fail before ANY artwork renames.
         if let Some(history) = &kept {
             history.verify()?;
         }
-        Ok(())
+        // A replacement observed while other members were flushing, or
+        // while history was being checked, is not an admitted staged file.
+        staged.iter().try_for_each(|file| file.tmp.verify())
     });
     // In place, in the order written (the document last). An OS rename failure can
     // leave a successfully published prefix even though the whole save has failed.
     let mut published = 0;
     let placed = written.and_then(|()| {
         staged.iter().try_for_each(|file| {
-            fs::rename(&file.tmp, &file.to).map_err(|e| file_error(crate::message!("saving"), e))?;
+            file.tmp.verify()?;
+            fs::rename(&file.tmp.path, &file.to).map_err(|e| file_error(crate::message!("saving"), e))?;
             published += 1;
             cut_short::step();
             Ok(())
@@ -2414,9 +2425,9 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // A stale hash would let a retry skip a layer undone to its old bytes even
         // though its disk file now holds the failed snapshot's new bytes. Forget
         // only owners whose exact destination the OS reported successfully renamed.
-        invalidate_published_hashes(saved, &staged[..published]);
-        for file in &staged {
-            let _ = fs::remove_file(&file.tmp);
+        invalidate_published_hashes(saved, staged[..published].iter().map(|file| file.owner));
+        for file in staged.into_iter().skip(published) {
+            file.tmp.release();
         }
         if let Some(written) = kept
             && let Err(cleanup) = written.take_back()
@@ -2455,8 +2466,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         // its pixels' hash isn't known: the next save writes it again
         saved.layers.remove(id);
     }
-    // layer files the document no longer has (and any left beside by a save cut short), now that
-    // the document saying so is in place
+    // layer files the document no longer has, now that the document saying so is in place.
+    // A numeric temporary left by another attempt is not ours to remove from its name alone.
     saved.layers.retain(|id, _| file.document.layer(*id).is_some());
     saved.layer_data.retain(|id, _| file.document.layer(*id).is_some());
     if let Ok(entries) = fs::read_dir(dir.join("layers")) {
@@ -2482,6 +2493,9 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             .collect();
         for entry in entries.flatten() {
             let path = entry.path();
+            if path.file_name().and_then(|name| name.to_str()).and_then(staged_for).is_some() {
+                continue;
+            }
             if !keep.contains(&path) {
                 let _ = fs::remove_file(path);
             }
@@ -4462,23 +4476,371 @@ pub(crate) fn write_atomically(
 }
 
 /// The number of the next write beside a file: each its own, one after another in this run.
-fn next_write() -> u64 {
+fn next_write() -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    WRITES.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()
+}
+
+/// First-save recovery selects numeric ordinals, not wall-clock times. A new
+/// interrupted attempt after a restart must be later than all existing
+/// numeric evidence, including files with other destination names.
+fn new_save_ordinal(dir: &Path) -> std::io::Result<u64> {
+    match fs::symlink_metadata(dir.join("artwork.json")) {
+        Ok(_) => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let mut after = 0;
+    for at in [dir.to_path_buf(), dir.join("layers")] {
+        for entry in fs::read_dir(at)? {
+            if let Some((_, n)) = entry?.file_name().to_str().and_then(staged_for) {
+                after = after.max(n.checked_add(1).ok_or_else(|| {
+                    std::io::Error::other("first-save ordinal exhausted") // i18n: literal — internal recovery diagnostic
+                })?);
+            }
+        }
+    }
+    Ok(after)
+}
+
+/// A completed staged member's observed identity; no cleanup-on-Drop, so an
+/// interrupted save can still find the same numeric recovery evidence.
+struct StagedTemp {
+    path: PathBuf,
+    owner: crate::storage::OwnedPath,
+}
+
+impl StagedTemp {
+    fn verify(&self) -> Result<(), MobileError> {
+        self.owner.verify().map_err(|e| file_error(crate::message!("saving"), e))
+    }
+
+    fn flush(&self) -> Result<(), MobileError> {
+        self.verify()?;
+        crate::storage::flush(&self.path).map_err(|e| file_error(crate::message!("saving"), e))?;
+        self.verify()
+    }
+
+    fn release(self) {
+        if let Err(e) = self.owner.remove() {
+            log::warn!("leaving refused staged artwork member alone: {e}");
+        }
+    }
 }
 
 /// What a save of an artwork writes into `path` written beside it first (removed again if the write
 /// fails), under a name that keeps the whole name of the file it goes to
 /// (`<name>.<n>.tmp`, `n` larger for each written later): a save cut short once its document was
 /// written can then be put in place (see [`finish_first_save`]).
-fn stage_beside(path: &Path, write: impl FnOnce(&Path) -> Result<(), MobileError>) -> Result<PathBuf, MobileError> {
+fn stage_beside(
+    path: &Path,
+    first_ordinal: u64,
+    write: impl FnOnce(&Path, &mut crate::storage::File) -> Result<(), MobileError>,
+) -> Result<StagedTemp, MobileError> {
+    stage_beside_with_ordinals(path, || next_write().and_then(|n| first_ordinal.checked_add(n)), write)
+}
+
+fn stage_beside_with_ordinals(
+    path: &Path,
+    mut next: impl FnMut() -> Option<u64>,
+    write: impl FnOnce(&Path, &mut crate::storage::File) -> Result<(), MobileError>,
+) -> Result<StagedTemp, MobileError> {
+    let saving = |e| file_error(crate::message!("saving"), e);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = path.with_file_name(format!("{name}.{}.tmp", next_write()));
-    if let Err(e) = write(&tmp) {
-        let _ = crate::storage::remove(&tmp);
+    let mut reserved = None;
+    for _ in 0..128 {
+        let n = next().ok_or_else(|| saving(std::io::Error::other("staged ordinal exhausted")))?; // i18n: literal — internal recovery diagnostic
+        let tmp = path.with_file_name(format!("{name}.{n}.tmp"));
+        match crate::storage::create_new(&tmp) {
+            Ok(file) => {
+                reserved = Some((tmp, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(saving(e)),
+        }
+    }
+    let (path, mut file) = reserved.ok_or_else(|| {
+        saving(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "staged temporary namespace exhausted")) // i18n: literal — internal recovery diagnostic
+    })?;
+    // The encoder writes the reservation itself, never reopens its name to
+    // truncate it. Establish the receipt from that handle after encoding.
+    let result = write(&path, &mut file);
+    let owner = file.owned_path(&path);
+    if let Err(e) = result {
+        if let Ok(owner) = owner {
+            StagedTemp { path, owner }.release();
+        }
         return Err(e);
     }
-    Ok(tmp)
+    let staged = StagedTemp { path, owner: owner.map_err(saving)? };
+    staged.verify()?;
+    Ok(staged)
+}
+
+fn write_staged_png(
+    out: &mut crate::storage::File,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    icc: &[u8],
+) -> Result<(), MobileError> {
+    out.write_all(&png_bytes(width, height, rgba, icc)?).map_err(|e| file_error(crate::message!("saving"), e))
+}
+
+#[cfg(test)]
+mod artwork_stage_tests {
+    use super::*;
+    use std::cell::RefCell;
+    #[cfg(unix)]
+    use std::rc::Rc;
+    use std::sync::PoisonError;
+
+    type FlushHook = Box<dyn FnOnce(&[StagedFile])>;
+    thread_local! {
+        static BEFORE_FLUSH: RefCell<Option<FlushHook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn before_flush(staged: &[StagedFile]) {
+        let hook = BEFORE_FLUSH.with_borrow_mut(Option::take);
+        if let Some(hook) = hook {
+            hook(staged);
+        }
+    }
+
+    fn with_before_flush<T>(hook: impl FnOnce(&[StagedFile]) + 'static, run: impl FnOnce() -> T) -> T {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                BEFORE_FLUSH.with_borrow_mut(|hook| *hook = None);
+            }
+        }
+        BEFORE_FLUSH.with_borrow_mut(|prior| {
+            assert!(prior.is_none());
+            *prior = Some(Box::new(hook));
+        });
+        let _clear = Clear;
+        run()
+    }
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("menrva-artwork-stage-{}", crate::gallery::fresh_name()));
+            fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_bytes(out: &mut crate::storage::File, bytes: &[u8]) -> Result<(), MobileError> {
+        out.write_all(bytes).map_err(|e| file_error(crate::message!("saving"), e))
+    }
+
+    #[test]
+    fn artwork_stage_reservation_preserves_collisions_and_releases_only_owned_partial_write() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root = Scratch::new();
+        let path = root.0.join("artwork.json");
+        fs::write(&path, b"last committed artwork").unwrap();
+        let collision = path.with_file_name("artwork.json.3.tmp");
+        fs::write(&collision, b"older recovery evidence").unwrap();
+        let next = path.with_file_name("artwork.json.4.tmp");
+        let mut names = [3, 4].into_iter();
+        let disk = crate::storage::FullDisk::at(&root.0, 3);
+        assert!(
+            stage_beside_with_ordinals(&path, || names.next(), |_, out| write_bytes(out, b"new revision")).is_err()
+        );
+        assert!(disk.refused() > 0);
+        assert_eq!(fs::read(&collision).unwrap(), b"older recovery evidence");
+        assert_eq!(fs::read(&path).unwrap(), b"last committed artwork");
+        assert!(!next.exists(), "only the failed reservation is removed");
+        disk.make_room(100);
+        let mut names = [3, 4].into_iter();
+        let staged =
+            stage_beside_with_ordinals(&path, || names.next(), |_, out| write_bytes(out, b"new revision")).unwrap();
+        assert_eq!(staged.path, next);
+        staged.flush().unwrap();
+        fs::rename(&staged.path, &path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new revision");
+        assert_eq!(fs::read(&collision).unwrap(), b"older recovery evidence");
+        assert!(!next.exists());
+        drop(disk);
+        crate::storage::simulated::fresh();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artwork_stage_writes_exclusively_opened_file_and_refuses_substituted_name() {
+        use std::os::unix::fs::symlink;
+        let root = Scratch::new();
+        let path = root.0.join("artwork.json");
+        fs::write(&path, b"last committed artwork").unwrap();
+        let link = path.with_file_name("artwork.json.3.tmp");
+        symlink(&path, &link).unwrap();
+        for (ordinal, fail) in [(4, false), (5, true)] {
+            let displaced = root.0.join(format!("displaced-{ordinal}"));
+            let next = path.with_file_name(format!("artwork.json.{ordinal}.tmp"));
+            let mut names = [3, ordinal].into_iter();
+            let result = stage_beside_with_ordinals(
+                &path,
+                || names.next(),
+                |temp, out| {
+                    assert_eq!(temp, next);
+                    // The real writer has its own admitted handle, before any
+                    // payload has been written. Replace only its directory entry.
+                    fs::rename(temp, &displaced).unwrap();
+                    fs::write(temp, b"foreign temporary").unwrap();
+                    write_bytes(out, b"our encoded bytes")?;
+                    if fail {
+                        return Err(file_error(crate::message!("saving"), std::io::Error::other("controlled refusal"))); // i18n: literal — native fixture
+                    }
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read(&next).unwrap(), b"foreign temporary");
+            assert_eq!(fs::read(&displaced).unwrap(), b"our encoded bytes");
+            assert_eq!(fs::read(&path).unwrap(), b"last committed artwork");
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        }
+    }
+
+    fn painted(name: &str, rgba: &[u8]) -> Arc<CanvasSession> {
+        CanvasSession::from_image(
+            crate::layers::ThumbnailImage { width: 8, height: 8, rgba: rgba.to_vec() },
+            name.into(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_artwork_save_refuses_replaced_stage_before_any_publication_and_retries_exact_pixels() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root = Scratch::new();
+        let dir = root.0.join("artwork");
+        let path = dir.to_string_lossy().into_owned();
+        let old = [120u8, 20, 40, 255].repeat(64);
+        let new = [40u8, 60, 170, 255].repeat(64);
+        let original = painted("Prior artwork", &old); // i18n: literal — native fixture title
+        original.save(path.clone()).unwrap();
+        let id = original.shared.lock().doc.current();
+        drop(original);
+        let doc = fs::read(dir.join("artwork.json")).unwrap();
+        let layer = layer_path(&dir, id);
+        let png = fs::read(&layer).unwrap();
+        let changed = painted("New artwork", &new); // i18n: literal — native fixture title
+        assert_eq!(changed.shared.lock().doc.current(), id);
+        let receipt = Rc::new(RefCell::new(None));
+        let found = Rc::clone(&receipt);
+        let preserved = root.0.join("encoded-new-layer");
+        let displaced = preserved.clone();
+        let foreign = png.clone();
+        let to = layer.clone();
+        let failed = with_before_flush(
+            move |staged| {
+                let member = staged.iter().find(|m| m.to == to).expect("actual staged pixel member");
+                fs::rename(&member.tmp.path, &displaced).unwrap();
+                // A valid same-size older layer, not malformed bytes.
+                fs::write(&member.tmp.path, foreign).unwrap();
+                found.replace(Some(member.tmp.path.clone()));
+            },
+            || changed.save(path.clone()),
+        );
+        assert!(failed.is_err());
+        let substitute = receipt.borrow_mut().take().unwrap();
+        assert_eq!(fs::read(dir.join("artwork.json")).unwrap(), doc);
+        assert_eq!(fs::read(&layer).unwrap(), png);
+        assert_eq!(fs::read(&substitute).unwrap(), png);
+        assert_eq!(layer_png(&fs::read(&preserved).unwrap(), 8, 8).unwrap(), new);
+        assert_eq!(changed.edits_saved(), None);
+        // The actual refused save cleaned every other owned numeric stage,
+        // not its replacement. Retry must also leave that unknown file alone.
+        let left: Vec<_> = fs::read_dir(dir.join("layers"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).and_then(staged_for).is_some())
+            .collect();
+        assert_eq!(left, [substitute.clone()]);
+        changed.save(path.clone()).unwrap();
+        assert_eq!(changed.edits_saved(), Some(changed.edits()));
+        assert_eq!(layer_png(&fs::read(&layer).unwrap(), 8, 8).unwrap(), new);
+        assert_eq!(fs::read(&substitute).unwrap(), png);
+        let reopened = CanvasSession::open(path).unwrap();
+        assert_eq!(reopened.name(), changed.name());
+        assert!(reopened.prepare_offscreen());
+        assert_eq!(reopened.canvas_thumbnail(8).unwrap().rgba, new);
+        reopened.release_canvas();
+        crate::storage::simulated::fresh();
+    }
+
+    #[test]
+    fn interrupted_first_save_new_ordinal_is_after_every_retained_older_member() {
+        let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::storage::simulated::fresh();
+        let root = Scratch::new();
+        let older = root.0.join("older");
+        let old = [140u8, 30, 50, 255].repeat(64);
+        let new = [30u8, 50, 140, 255].repeat(64);
+        let source = painted("Older recovery", &old); // i18n: literal — native fixture title
+        source.save(older.to_string_lossy().into_owned()).unwrap();
+        let id = source.shared.lock().doc.current();
+        drop(source);
+        let old_doc = fs::read(older.join("artwork.json")).unwrap();
+        let old_png = fs::read(layer_path(&older, id)).unwrap();
+        let dir = root.0.join("interrupted");
+        fs::create_dir_all(dir.join("layers")).unwrap();
+        // A previous process's complete numeric recovery evidence. Its
+        // largest ordinal is for a different member from our new layer.
+        let old_layer = dir.join("layers").join(format!("{}.png.900.tmp", id.0));
+        let old_marker = dir.join("artwork.json.901.tmp");
+        fs::write(&old_layer, &old_png).unwrap();
+        fs::write(&old_marker, &old_doc).unwrap();
+        assert_eq!(new_save_ordinal(&dir).unwrap(), 902);
+        let changed = painted("Newer recovery", &new); // i18n: literal — native fixture title
+        assert_eq!(changed.shared.lock().doc.current(), id);
+        let path = dir.to_string_lossy().into_owned();
+        let expected_name = changed.name();
+        let ended =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                with_before_flush(
+                    |staged| {
+                        // The actual new encoder supplied a numeric evidence set,
+                        // ready for the same normal first-save recovery routine.
+                        assert!(staged.iter().all(|m| {
+                            staged_for(m.tmp.path.file_name().unwrap().to_str().unwrap()).unwrap().1 >= 902
+                        }));
+                        cut_short::after(Some(0));
+                        cut_short::step();
+                    },
+                    || changed.save(path.clone()),
+                )
+            }))
+            .unwrap_err();
+        assert!(ended.is::<cut_short::Ended>());
+        cut_short::after(None);
+        drop(changed);
+        assert!(!dir.join("artwork.json").exists());
+        assert_eq!(fs::read(&old_layer).unwrap(), old_png);
+        assert_eq!(fs::read(&old_marker).unwrap(), old_doc);
+        assert!(finish_first_save(&dir).unwrap());
+        assert_eq!(layer_png(&fs::read(layer_path(&dir, id)).unwrap(), 8, 8).unwrap(), new);
+        let opened = CanvasSession::open(path).unwrap();
+        assert_eq!(opened.name(), expected_name);
+        assert!(opened.prepare_offscreen());
+        assert_eq!(opened.canvas_thumbnail(8).unwrap().rgba, new);
+        opened.release_canvas();
+        assert_eq!(fs::read(&old_layer).unwrap(), old_png);
+        assert_eq!(fs::read(&old_marker).unwrap(), old_doc);
+        crate::storage::simulated::fresh();
+    }
 }
 
 /// Of a file a save wrote beside its place (`<name>.<n>.tmp`), the name it goes to (one with an
@@ -4772,6 +5134,11 @@ pub(crate) fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8], icc: 
 /// layer of a 2732 × 2048 canvas took 114 KB, as the fast PNG packing spends bits on every run of
 /// 258 clear bytes. Lossless: what is left out is all zeros, which is what opening fills in.
 pub(crate) fn write_layer_file(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), MobileError> {
+    let bytes = layer_file_bytes(width, height, rgba)?;
+    crate::storage::write(path, bytes).map_err(|e| file_error(crate::message!("saving"), e))
+}
+
+fn layer_file_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, MobileError> {
     // pixels of another size would be written with the wrong rows (#485): refused
     let expected = width as usize * height as usize * 4;
     if rgba.len() != expected {
@@ -4782,7 +5149,7 @@ pub(crate) fn write_layer_file(path: &Path, width: u32, height: u32, rgba: &[u8]
     }
     let (w, h) = painted_extent(rgba, width, height);
     if (w, h) == (width, height) {
-        return write_png(path, width, height, rgba, &[]);
+        return png_bytes(width, height, rgba, &[]);
     }
     let (row, kept) = (width as usize * 4, w as usize * 4);
     let mut part = Vec::with_capacity(kept * h as usize);
@@ -4791,7 +5158,7 @@ pub(crate) fn write_layer_file(path: &Path, width: u32, height: u32, rgba: &[u8]
     }
     // (a clear layer: one clear pixel)
     part.resize(kept * h as usize, 0);
-    write_png(path, w, h, &part, &[])
+    png_bytes(w, h, &part, &[])
 }
 
 /// [`write_layer_file`], then the file read back from the storage and its pixels checked against
@@ -4806,6 +5173,10 @@ pub(crate) fn write_layer_checked(
     hash: u64,
 ) -> Result<(), MobileError> {
     write_layer_file(path, width, height, rgba)?;
+    check_layer_after_write(path, width, height, hash)
+}
+
+fn check_layer_after_write(path: &Path, width: u32, height: u32, hash: u64) -> Result<(), MobileError> {
     #[cfg(test)]
     damaged_writes::after_writing(path);
     verify_written_layer(path, width, height, hash)
