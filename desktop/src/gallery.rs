@@ -6705,7 +6705,7 @@ mod tests {
         let modified = std::fs::metadata(&doc).unwrap().modified().unwrap();
         let displayed = store.published_artwork_at(&c).unwrap();
         let replace = |retained: &str| {
-            std::fs::rename(&doc, root.join(retained)).unwrap();
+            std::fs::rename(&doc, root.0.join(retained)).unwrap();
             std::fs::write(&doc, &bytes).unwrap();
             std::fs::File::options().write(true).open(&doc).unwrap().set_modified(modified).unwrap();
             assert_eq!(store.published_artwork_at(&c), Some(displayed.clone()));
