@@ -61,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -84,8 +85,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.node.GlobalPositionAwareModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
@@ -198,11 +202,13 @@ fun StoreWindow(
     // (the page kept as it goes, and as it was while it comes: what is read of it meanwhile shows once it is there)
     val drawn = remember { arrayOfNulls<RegistryPage>(1) }
     browse.page?.let { if (rests || drawn[0]?.card?.id != it.card.id) drawn[0] = it }
-    var menu by remember { mutableStateOf<StoreMenu?>(null) }
+    var menu by remember(browse) { mutableStateOf<StoreMenu?>(null) }
+    var menuHost by remember { mutableStateOf<LayoutCoordinates?>(null, referentialEqualityPolicy()) }
     val fresh = freshness(browse)
     CompositionLocalProvider(LocalIndication provides NoIndication) {
         BoxWithConstraints(
             Modifier.fillMaxSize().drawBehind { drawRect(colours.dim, alpha = up().coerceIn(0f, 1f)) }.testTag("store-dim")
+                .onGloballyPositioned { menuHost = it }
                 // nothing under it is touched while it is up, and a tap beside the window closes it
                 .pointerInput(Unit) {
                     awaitEachGesture {
@@ -215,6 +221,20 @@ fun StoreWindow(
             val whole = remember(maxWidth, maxHeight) { core.place(maxWidth.value, maxHeight.value, false) }
             val split = remember(maxWidth, maxHeight) { core.place(maxWidth.value, maxHeight.value, true) }
             val onePane = split.listWidth <= 0f
+            fun menuFrom(request: StoreMenu): Rect? {
+                // Both lists can be composed during a page turn; only the one actually being
+                // used may own its control. On a narrow window an open page has no list at all.
+                val pageOpen = browse.page != null
+                if (!browse.windowOpen || !backs || browse.askingUrl || browse.pictures.opened != null ||
+                    (pageOpen && onePane) || request.anchor.beside != pageOpen
+                ) return null
+                val layout = if (pageOpen) split else whole
+                if (request.anchor.headStays != layout.headStays || request.anchor.oneRow != (!pageOpen && whole.oneRow)) return null
+                return request.anchor.bounds(request.from, menuHost)
+            }
+            fun offerMenu(request: StoreMenu) {
+                if (menuFrom(request) != null) menu = request
+            }
             KeepListPlace(wide, beside, kept, browse, whole.columns.toInt(), open, onePane, core)
             // from just below the screen to its place
             val below = with(LocalDensity.current) { ((maxHeight + whole.height.dp) / 2).toPx() }
@@ -231,14 +251,14 @@ fun StoreWindow(
                 if (!open || !rests) {
                     val pane = remember(browse, colours, moves, core, moving, fresh) { StorePane(browse, colours, moves, core, moving, false, fresh) }
                     Box(Modifier.goes(open).graphicsLayer { translationX = if (onePane) -turn.along.value * size.width else 0f }) {
-                        StoreListPane(pane, whole.oneRow, whole.headStays, whole.columns.toInt(), wide, 0.dp, foot) { menu = it }
+                        StoreListPane(pane, whole.oneRow, whole.headStays, whole.columns.toInt(), wide, 0.dp, foot, ::offerMenu)
                     }
                 }
                 if (!onePane && (open || !rests)) {
                     val pane = remember(browse, colours, moves, core, moving, fresh) { StorePane(browse, colours, moves, core, moving, true, fresh) }
                     Box(Modifier.goes(!open)) {
                         // (as wide as the window, its cards kept clear of the page: on their way they come from anywhere in it)
-                        StoreListPane(pane, false, split.headStays, split.columns.toInt(), beside, (split.width - split.listWidth).dp, foot) { menu = it }
+                        StoreListPane(pane, false, split.headStays, split.columns.toInt(), beside, (split.width - split.listWidth).dp, foot, ::offerMenu)
                     }
                 }
                 val page = drawn[0]
@@ -254,7 +274,22 @@ fun StoreWindow(
                     }
                 }
             }
-            StoreMenuOver(menu, moves) { menu = null }
+            val requested = menu
+            val from = requested?.let(::menuFrom)
+            if (requested != null && from == null) SideEffect {
+                if (menu === requested && menuFrom(requested) == null) menu = null
+            }
+            StoreMenuOver(
+                requested?.takeIf { from != null }, from, moves, current = { menuFrom(it) != null },
+                onDismiss = { if (menu === it) menu = null },
+                onPick = { request, index ->
+                    if (menu === request) {
+                        val admitted = menuFrom(request) != null && index in request.names.indices
+                        menu = null
+                        if (admitted) request.onChoose(index)
+                    }
+                },
+            )
             StorePictureOver(browse.pictures)
             over()
         }
@@ -393,29 +428,124 @@ private fun KeepListPlace(
     }
 }
 
-/** The choices of the control [label], up under [from]: [names] with the one [at] ticked. */
-private class StoreMenu(val label: String, val from: LayoutCoordinates, val names: List<String>, val at: Int, val onChoose: (Int) -> Unit)
+private enum class StoreControl { SORT, SHOW }
+
+private fun Rect.hasArea() = left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite() && width > 0f && height > 0f
+
+private fun LayoutCoordinates.visibleStoreBounds(): Rect? =
+    if (isAttached) runCatching { boundsInWindow() }.getOrNull()?.takeIf { it.hasArea() } else null
+
+/** One actual mounted control, with a new attachment receipt after detach, reuse or loss of visibility. */
+private class StoreMenuAnchor(val beside: Boolean, val control: StoreControl, val oneRow: Boolean, val headStays: Boolean) {
+    class Placement(val node: Any, coordinates: LayoutCoordinates, visible: Rect) {
+        var coordinates by mutableStateOf(coordinates, referentialEqualityPolicy())
+        var visible by mutableStateOf(visible)
+    }
+
+    private var node: Any? = null
+    private var placed by mutableStateOf<Placement?>(null)
+
+    fun attach(next: Any) {
+        if (node !== next) {
+            node = next
+            placed = null
+        }
+    }
+
+    fun place(node: Any, coordinates: LayoutCoordinates) {
+        if (this.node !== node) return
+        val visible = coordinates.visibleStoreBounds()
+        if (visible == null) {
+            reset(node)
+            return
+        }
+        val before = placed
+        if (before != null && before.node === node) {
+            before.coordinates = coordinates
+            before.visible = visible
+        } else {
+            placed = Placement(node, coordinates, visible)
+        }
+    }
+
+    fun reset(node: Any) {
+        if (placed?.node === node) placed = null
+    }
+
+    fun detach(node: Any) {
+        if (this.node === node) {
+            this.node = null
+            reset(node)
+        }
+    }
+
+    fun current(): Placement? = placed?.takeIf {
+        it.visible.hasArea() && it.coordinates.visibleStoreBounds() != null
+    }
+
+    fun bounds(wanted: Placement, host: LayoutCoordinates?): Rect? {
+        if (host == null || !host.isAttached || current() !== wanted) return null
+        return runCatching { host.localBoundingBoxOf(wanted.coordinates, clipBounds = false) }.getOrNull()?.takeIf { it.hasArea() }
+    }
+}
+
+/** Lazy layout can detach or reuse a node without another usable global position callback. */
+private data class StoreMenuAnchorElement(val anchor: StoreMenuAnchor) : ModifierNodeElement<StoreMenuAnchorNode>() {
+    override fun create() = StoreMenuAnchorNode(anchor)
+    override fun update(node: StoreMenuAnchorNode) = node.use(anchor)
+}
+
+private class StoreMenuAnchorNode(private var anchor: StoreMenuAnchor) : Modifier.Node(), GlobalPositionAwareModifierNode {
+    fun use(next: StoreMenuAnchor) {
+        if (anchor !== next) {
+            anchor.detach(this)
+            anchor = next
+            if (isAttached) anchor.attach(this)
+        }
+    }
+
+    override fun onAttach() = anchor.attach(this)
+    override fun onGloballyPositioned(coordinates: LayoutCoordinates) = anchor.place(this, coordinates)
+    override fun onDetach() = anchor.detach(this)
+    override fun onReset() = anchor.reset(this)
+}
+
+/** The exact control's choices and attachment as asked for, not just the control's translated label. */
+private class StoreMenu(
+    val anchor: StoreMenuAnchor, val from: StoreMenuAnchor.Placement, val names: List<String>, val at: Int, val onChoose: (Int) -> Unit,
+)
+
+private class StoreMenuShown(val request: StoreMenu, val from: Rect)
 
 /**
  * [menu] under its control, over the window: the interface's own menu, growing from the control's value and going as its
- * menus do ([MenuGrowth]). The first touch off it, or Back, only closes it.
+ * menus do ([MenuGrowth]). The first touch off it, or Back, only closes it. An invalid anchor has neither a card nor a
+ * touch interceptor; an ordinary close can fade at its last valid position.
  */
 @Composable
-private fun StoreMenuOver(menu: StoreMenu?, moves: StoreWindowMoves, onDismiss: () -> Unit) {
-    BackHandler(menu != null, onDismiss)
-    // (kept as it goes)
-    val last = remember { arrayOfNulls<StoreMenu>(1) }
-    if (menu != null) last[0] = menu
+private fun StoreMenuOver(
+    menu: StoreMenu?, from: Rect?, moves: StoreWindowMoves,
+    current: (StoreMenu) -> Boolean, onDismiss: (StoreMenu) -> Unit, onPick: (StoreMenu, Int) -> Unit,
+) {
+    BackHandler(menu != null) { menu?.let(onDismiss) }
+    val last = remember { arrayOfNulls<StoreMenuShown>(1) }
+    if (menu != null && from != null) last[0] = StoreMenuShown(menu, from)
     val shown = last[0] ?: return
+    val request = shown.request
+    if (!current(request)) {
+        last[0] = null
+        return
+    }
     val gone by rememberUpdatedState(onDismiss)
-    androidx.compose.runtime.key(shown.label) {
-        MenuGrowth(menu != null) { alpha, scale ->
-            if (menu != null) {
+    val pick by rememberUpdatedState(onPick)
+    androidx.compose.runtime.key(request.anchor, request.from) {
+        MenuGrowth(menu === request) { alpha, scale ->
+            if (menu === request) {
                 Box(
-                    Modifier.fillMaxSize().testTag("store-menu-off").pointerInput(Unit) {
+                    Modifier.fillMaxSize().testTag("store-menu-off").pointerInput(request) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false).consume()
-                            gone()
+                            gone(request)
                             do {
                                 val event = awaitPointerEvent()
                                 event.changes.forEach { it.consume() }
@@ -429,24 +559,19 @@ private fun StoreMenuOver(menu: StoreMenu?, moves: StoreWindowMoves, onDismiss: 
                 scaleX = scale
                 scaleY = scale
                 transformOrigin = TransformOrigin(1f, 0f)
-            }.testTag("store-menu").then(if (menu != null) Modifier.keepsItsTouches() else Modifier.takingNoTouches())
+            }.testTag("store-menu").then(if (menu === request) Modifier.keepsItsTouches() else Modifier.takingNoTouches())
             Layout(
-                {
-                    moves.menu(look, shown.names, shown.at) {
-                        gone()
-                        shown.onChoose(it)
-                    }
-                },
+                { moves.menu(look, request.names, request.at) { pick(request, it) } },
                 Modifier.fillMaxSize(),
             ) { menus, room ->
                 val card = menus.first().measure(Constraints(maxWidth = room.maxWidth, maxHeight = room.maxHeight))
                 layout(room.maxWidth, room.maxHeight) {
-                    // its right end over the control's, in the window it is over
-                    val from = coordinates?.takeIf { shown.from.isAttached }?.localBoundingBoxOf(shown.from, clipBounds = false) ?: Rect.Zero
+                    // its right end over the live control, or the last valid position while it goes
+                    val at = shown.from
                     val edge = 8.dp.roundToPx()
                     card.place(
-                        (from.right.roundToInt() - card.width).coerceIn(0, (room.maxWidth - card.width).coerceAtLeast(0)),
-                        (from.bottom.roundToInt() + 4.dp.roundToPx()).coerceIn(0, (room.maxHeight - card.height - edge).coerceAtLeast(0)),
+                        (at.right.roundToInt() - card.width).coerceIn(0, (room.maxWidth - card.width).coerceAtLeast(0)),
+                        (at.bottom.roundToInt() + 4.dp.roundToPx()).coerceIn(0, (room.maxHeight - card.height - edge).coerceAtLeast(0)),
                     )
                 }
             }
@@ -508,7 +633,7 @@ private fun StoreListPane(
             }
             if (!pane.beside) StoreClose(browse, colours, Modifier.turns("close", pane, steady = true))
         }
-        if (headStays) Column(Modifier.padding(start = 12.dp, end = 12.dp + clear)) { StoreControls(pane, oneRow, onMenu) }
+        if (headStays) Column(Modifier.padding(start = 12.dp, end = 12.dp + clear)) { StoreControls(pane, oneRow, headStays, onMenu) }
         val rows = remember(browse.list?.cards, columns) { browse.list?.cards.orEmpty().chunked(columns) }
         LazyColumn(
             Modifier.weight(1f).fillMaxWidth().imePadding().testTag("store-list"),
@@ -520,7 +645,7 @@ private fun StoreListPane(
         ) {
             items(rows.size) { i ->
                 Column {
-                    if (i == 0 && !headStays) StoreControls(pane, oneRow, onMenu)
+                    if (i == 0 && !headStays) StoreControls(pane, oneRow, headStays, onMenu)
                     // (each as tall as the tallest beside it)
                     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         for (card in rows[i]) {
@@ -536,7 +661,7 @@ private fun StoreListPane(
             // (without a key: there alone before the list is read, it would hold the list at its end as the cards come)
             item {
                 Column {
-                    if (rows.isEmpty() && !headStays) StoreControls(pane, oneRow, onMenu)
+                    if (rows.isEmpty() && !headStays) StoreControls(pane, oneRow, headStays, onMenu)
                     Box(Modifier.turns("foot", pane, steady = true)) { foot() }
                 }
             }
@@ -546,15 +671,15 @@ private fun StoreListPane(
 
 /** What is over the cards: the search with the order and which show beside it or under it, then how many show, or why none do. */
 @Composable
-private fun ColumnScope.StoreControls(pane: StorePane, oneRow: Boolean, onMenu: (StoreMenu) -> Unit) {
+private fun ColumnScope.StoreControls(pane: StorePane, oneRow: Boolean, headStays: Boolean, onMenu: (StoreMenu) -> Unit) {
     val (browse, colours) = pane.browse to pane.colours
     val core = pane.core
     val sort: @Composable (Modifier) -> Unit = { m ->
         val sorts = core.sorts()
-        StoreChoice(tr("Sort by"), sorts.map { it.second }, sorts.indexOfFirst { it.first == browse.sort }.coerceAtLeast(0), colours, m, onMenu) { browse.sortBy(sorts[it].first) }
+        StoreChoice(pane.beside, oneRow, headStays, StoreControl.SORT, tr("Sort by"), sorts.map { it.second }, sorts.indexOfFirst { it.first == browse.sort }.coerceAtLeast(0), colours, m, onMenu) { browse.sortBy(sorts[it].first) }
     }
     val show: @Composable (Modifier) -> Unit = { m ->
-        StoreChoice(tr("Show"), core.shows(), browse.show.ordinal, colours, m, onMenu) { browse.show(RegistryShow.entries[it]) }
+        StoreChoice(pane.beside, oneRow, headStays, StoreControl.SHOW, tr("Show"), core.shows(), browse.show.ordinal, colours, m, onMenu) { browse.show(RegistryShow.entries[it]) }
     }
     // two cards, or one of two rows with a line between
     val round = colours.cardCorner
@@ -587,12 +712,12 @@ private fun ColumnScope.StoreControls(pane: StorePane, oneRow: Boolean, onMenu: 
 
 /** A control's row: [label] and the one of [names] chosen, [at]; blue while it is held, as the panels' rows that are buttons; tapped, its choices come up under it. */
 @Composable
-private fun StoreChoice(label: String, names: List<String>, at: Int, colours: StoreWindowLook, modifier: Modifier, onMenu: (StoreMenu) -> Unit, onChoose: (Int) -> Unit) {
-    var here by remember { mutableStateOf<LayoutCoordinates?>(null) }
+private fun StoreChoice(beside: Boolean, oneRow: Boolean, headStays: Boolean, control: StoreControl, label: String, names: List<String>, at: Int, colours: StoreWindowLook, modifier: Modifier, onMenu: (StoreMenu) -> Unit, onChoose: (Int) -> Unit) {
+    val anchor = remember(beside, control, oneRow, headStays) { StoreMenuAnchor(beside, control, oneRow, headStays) }
     val press = rememberPress()
     Row(
-        modifier.onGloballyPositioned { here = it }.background(colours.accent.copy(alpha = press.lit))
-            .tappedBy(press) { here?.let { onMenu(StoreMenu(label, it, names, at, onChoose)) } }.height(44.dp).padding(horizontal = 16.dp),
+        modifier.then(StoreMenuAnchorElement(anchor)).background(colours.accent.copy(alpha = press.lit))
+            .tappedBy(press) { anchor.current()?.let { onMenu(StoreMenu(anchor, it, names, at, onChoose)) } }.height(44.dp).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, color = lerp(colours.row, colours.onAccent, press.lit), fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))

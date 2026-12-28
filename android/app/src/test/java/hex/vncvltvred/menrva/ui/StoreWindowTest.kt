@@ -143,9 +143,11 @@ class StoreWindowTest {
     private val core = StoreWindowCore(
         place = { w, h, open ->
             val narrow = w < 700f
-            val width = if (narrow) w else w * 0.92f
+            val low = h < 480f
+            val full = narrow || low
+            val width = if (full) w else w * 0.92f
             val beside = if (!open) width else if (narrow) 0f else width * 0.3f
-            StoreWindowPlace(narrow, width, if (narrow) h else h * 0.92f, beside, if (open) width - beside else 0f, 720f, ((beside - 12f) / 312f).toInt().coerceAtLeast(1).toUInt(), beside >= 760f, true)
+            StoreWindowPlace(full, width, if (full) h else h * 0.92f, beside, if (open) width - beside else 0f, 720f, ((beside - 12f) / 312f).toInt().coerceAtLeast(1).toUInt(), beside >= 760f, !low)
         },
         row = { first, chosen, columns -> (chosen?.takeIf { it > first + 2u }?.minus(1u) ?: first) / columns },
         sorts = { listOf(RegistrySort.UPDATED to "Recently updated", RegistrySort.LISTED to "Recently listed", RegistrySort.NAME to "Name") },
@@ -330,6 +332,91 @@ class StoreWindowTest {
         compose.waitForIdle()
         compose.onNodeWithText("Not installed").assertDoesNotExist()
         assertTrue(browse.windowOpen && browse.page == null)
+    }
+
+    @Test
+    fun attachedStoreChoiceKeepsItsRealPositionThroughSameControlResizeAndPicksOnce() {
+        open()
+        compose.onNodeWithText("Sort by").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Recently listed").assertIsDisplayed()
+        val first = compose.onNodeWithTag("store-menu").fetchSemanticsNode().boundsInRoot
+        // Still the same wide header/control, not the stacked or lazy version of that control.
+        turn(1100, 800)
+        val row = compose.onNodeWithText("Sort by").fetchSemanticsNode().boundsInRoot
+        val moved = compose.onNodeWithTag("store-menu").fetchSemanticsNode().boundsInRoot
+        assertTrue(moved.right < first.right)
+        assertEquals(row.right, moved.right, 0.6f)
+        assertTrue(moved.top > row.top)
+        compose.onNodeWithText("Recently listed").performTouchInput { click() }
+        compose.waitForIdle()
+        assertEquals(RegistrySort.LISTED, browse.sort)
+        compose.onNodeWithTag("store-menu").assertDoesNotExist()
+        compose.onNodeWithTag("store-menu-off").assertDoesNotExist()
+        assertTrue(browse.windowOpen)
+    }
+
+    @Test
+    fun anOldWideChoiceAndHeldTapCannotCrossIntoTheBesideOrOnePanePage() {
+        open()
+        compose.onNodeWithText("Sort by").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Recently listed").performTouchInput { down(center) }
+        compose.runOnUiThread { browse.openPage("p1") }
+        compose.waitForIdle()
+        compose.onNodeWithTag("store-menu").assertDoesNotExist()
+        compose.onNodeWithTag("store-menu-off").assertDoesNotExist()
+        // The old row was physically held when the new pane replaced its anchor.
+        compose.onNodeWithTag("store-dim").performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(RegistrySort.UPDATED, browse.sort)
+        assertEquals("p1", browse.page?.card?.id)
+
+        compose.onNodeWithText("Show").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Not installed").assertIsDisplayed()
+        turn(600, 800)
+        compose.onNodeWithTag("store-menu").assertDoesNotExist()
+        compose.onNodeWithTag("store-menu-off").assertDoesNotExist()
+        compose.onNodeWithTag("store-list").assertDoesNotExist()
+        back()
+        assertNull(browse.page)
+        assertTrue(browse.windowOpen)
+        compose.onNodeWithText("Sort by").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Recently listed").performClick()
+        compose.waitForIdle()
+        assertEquals(RegistrySort.LISTED, browse.sort)
+    }
+
+    @Test
+    fun scrollingLowViewportControlsOffTheirLazyRowRetiresTheMenuAndReturningDoesNotReopenIt() {
+        open()
+        compose.onNodeWithText("Sort by").performClick()
+        compose.waitForIdle()
+        turn(880, 400)
+        // Moving the control from the fixed header into the lazy row retires the old request.
+        compose.onNodeWithTag("store-menu").assertDoesNotExist()
+        compose.onNodeWithTag("store-menu-off").assertDoesNotExist()
+        // The real low-window route puts the header controls inside the lazy list.
+        at("store-list", "Sort by").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("store-menu-off").assertExists()
+        compose.onNodeWithTag("store-list").performScrollToIndex(6)
+        compose.waitForIdle()
+        compose.onNodeWithTag("store-menu").assertDoesNotExist()
+        compose.onNodeWithTag("store-menu-off").assertDoesNotExist()
+        assertEquals(RegistrySort.UPDATED, browse.sort)
+
+        compose.onNodeWithTag("store-list").performScrollToIndex(0)
+        compose.waitForIdle()
+        compose.onNodeWithTag("store-menu").assertDoesNotExist()
+        at("store-list", "Sort by").performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("Recently listed").performClick()
+        compose.waitForIdle()
+        assertEquals(RegistrySort.LISTED, browse.sort)
+        assertTrue(browse.windowOpen)
     }
 
     /** The clock is the test's from here on. */
