@@ -2078,6 +2078,49 @@ impl CanvasSession {
         scene.set_names().into_iter().zip(st.colour_docs()).map(row).collect()
     }
 
+    /// Reviews the actual shown layer of a texture set shared by multiple
+    /// meshes. The receipt retains only the native session identity and
+    /// exact document revision, part, channel and document-local layer ID.
+    pub fn capture_shared_model_layer_delete(
+        &self,
+        part: u32,
+        channel: u32,
+        id: u64,
+        shown_name: String,
+    ) -> Option<Arc<SharedModelLayerDeleteReview>> {
+        let st = self.shared.lock();
+        let layer = LayerId(id);
+        if st.doc.layer(layer)?.name != shown_name {
+            return None;
+        }
+        let review = SharedModelLayerDeleteReview {
+            owner: Arc::downgrade(&self.shared),
+            part: part as usize,
+            channel: channel as usize,
+            revision: st.revision,
+            layer,
+            used: std::sync::atomic::AtomicBool::new(false),
+        };
+        review.current(&st).then(|| Arc::new(review))
+    }
+
+    /// Deletes only the exact admitted shared model layer. No stale or
+    /// foreign receipt can settle another document's pending input before
+    /// the existing layer mutation's native state admission.
+    pub fn delete_shared_model_layer_reviewed(&self, review: Arc<SharedModelLayerDeleteReview>) -> bool {
+        if review.owner.as_ptr() != Arc::as_ptr(&self.shared)
+            || review.used.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return false;
+        }
+        let needed = |st: &State| review.current(st);
+        self.change_noted_if_state(crate::message!("delete layer"), None, Some(&needed), |d| {
+            *d = crate::layers::delete_row_trial(d, review.layer)?;
+            Some(())
+        })
+        .is_some()
+    }
+
     /// The texture set painted on (the layers show its layers).
     pub fn texture_set(&self) -> u32 {
         self.shared.lock().scene.as_ref().map_or(0, |s| u32::try_from(s.current).unwrap_or(0))
@@ -5578,6 +5621,32 @@ pub struct ModelLight {
     pub hue: f32,
     pub saturation: f32,
     pub intensity: f32,
+}
+
+/// One explicit shared-layer deletion question. It cannot keep a closed
+/// Canvas's GPU or model alive, and cannot be used on a second session.
+#[derive(uniffi::Object)]
+pub struct SharedModelLayerDeleteReview {
+    owner: Weak<crate::Shared>,
+    part: usize,
+    channel: usize,
+    revision: u64,
+    layer: LayerId,
+    used: std::sync::atomic::AtomicBool,
+}
+
+impl SharedModelLayerDeleteReview {
+    fn current(&self, st: &State) -> bool {
+        !st.closed
+            && st.revision == self.revision
+            && st.scene.as_ref().is_some_and(|scene| {
+                scene.current == self.part
+                    && scene.channel == self.channel
+                    && scene.mesh.submeshes.iter().filter(|mesh| mesh.part == self.part).take(2).count() == 2
+            })
+            && !st.plugin_layer_off(self.layer)
+            && crate::layers::delete_row_trial(&st.doc, self.layer).is_some()
+    }
 }
 
 /// A Rust-only desktop editing receipt for a light hit in one exact authored
@@ -11957,6 +12026,99 @@ map_Kd blue.png
         eprintln!(
             "NATIVE DEVICE VIEW OWNERS EXECUTED: actual camera, corner-hit projection, screen turn, corner relocation, explicit commit/undo/redo and flat texture view"
         );
+    }
+
+    fn model_with_shared_delete_targets() -> Arc<CanvasSession> {
+        let obj = format!(
+            "{}v -1 2 0\nv 1 2 0\nv 0 3 0\no Spare\nusemtl Spare material\nf 9/1 10/2 11/3\n",
+            TWO_MESHES.replacen("o Left", "usemtl Shared\no Left", 1)
+        );
+        CanvasSession::open_model(obj.into_bytes(), "shared-delete.obj".into(), Vec::new(), "Shared".into(), 64)
+            .unwrap()
+    }
+
+    #[test]
+    fn reviewed_shared_layer_delete_refuses_foreign_same_id_and_part_or_revision_aba() {
+        let a = model_with_shared_delete_targets();
+        let b = model_with_shared_delete_targets();
+        let id = a.add_layer();
+        assert_ne!(id, 0);
+        assert_eq!(b.add_layer(), id, "the two documents actually reused the same numeric ID");
+        let name = || a.layers().into_iter().find(|layer| layer.id == id).unwrap().name;
+        let capture = || a.capture_shared_model_layer_delete(0, 0, id, name()).unwrap();
+        let offered = capture();
+        let b_before = (b.layers(), b.info().revision, b.info().can_undo);
+        assert!(!b.delete_shared_model_layer_reviewed(offered.clone()));
+        assert_eq!((b.layers(), b.info().revision, b.info().can_undo), b_before);
+        assert!(!offered.used.load(std::sync::atomic::Ordering::Relaxed));
+
+        a.choose_texture_set(1);
+        a.choose_texture_set(0);
+        let returned = (a.layers(), a.info().revision, a.info().can_undo);
+        assert!(!a.delete_shared_model_layer_reviewed(offered));
+        assert_eq!((a.layers(), a.info().revision, a.info().can_undo), returned);
+
+        let channel = capture();
+        a.set_model_channel(1);
+        let before = (a.layers(), a.info().revision);
+        assert!(!a.delete_shared_model_layer_reviewed(channel));
+        assert_eq!((a.layers(), a.info().revision), before);
+        a.set_model_channel(0);
+
+        let renamed = capture();
+        assert!(a.rename_layer(id, "Renamed".into())); // i18n: literal — native fixture name
+        let before = (a.layers(), a.info().revision);
+        assert!(!a.delete_shared_model_layer_reviewed(renamed));
+        assert_eq!((a.layers(), a.info().revision), before);
+
+        let locked = capture();
+        assert!(a.set_layer_locked(id, true));
+        let before = (a.layers(), a.info().revision);
+        assert!(a.capture_shared_model_layer_delete(0, 0, id, name()).is_none());
+        assert!(!a.delete_shared_model_layer_reviewed(locked));
+        assert_eq!((a.layers(), a.info().revision), before);
+        assert!(a.set_layer_locked(id, false));
+
+        let fresh = capture();
+        assert!(a.delete_shared_model_layer_reviewed(fresh.clone()));
+        assert!(!a.layers().iter().any(|layer| layer.id == id));
+        assert!(!a.delete_shared_model_layer_reviewed(fresh));
+        assert_eq!((b.layers(), b.info().revision, b.info().can_undo), b_before);
+    }
+
+    #[test]
+    fn reviewed_shared_layer_delete_preserves_foreign_pixels_and_undoes_one_actual_deletion() {
+        let a = model_with_shared_delete_targets();
+        let b = model_with_shared_delete_targets();
+        if !shown(&a) || !shown(&b) {
+            return eprintln!("SKIPPED NATIVE SHARED MODEL LAYER DELETE GPU");
+        }
+        let id = a.add_layer();
+        assert_ne!(id, 0);
+        assert_eq!(b.add_layer(), id);
+        a.set_color(0.9, 0.1, 0.2);
+        b.set_color(0.1, 0.8, 0.3);
+        assert!(a.fill_layer(id) && b.fill_layer(id));
+        let a_pixels = a.copy_layer_contents(id).unwrap().rgba;
+        let b_pixels = b.copy_layer_contents(id).unwrap().rgba;
+        assert_ne!(a_pixels, b_pixels);
+        let b_before = (b.layers(), b.info().revision, b.info().can_undo);
+        let row = a.layers().into_iter().find(|layer| layer.id == id).unwrap();
+        let offered = a.capture_shared_model_layer_delete(0, 0, id, row.name).unwrap();
+        assert!(!b.delete_shared_model_layer_reviewed(offered.clone()));
+        assert_eq!(b.copy_layer_contents(id).unwrap().rgba, b_pixels);
+        assert_eq!((b.layers(), b.info().revision, b.info().can_undo), b_before);
+
+        assert!(a.delete_shared_model_layer_reviewed(offered.clone()));
+        assert!(!a.delete_shared_model_layer_reviewed(offered));
+        assert!(!a.layers().iter().any(|layer| layer.id == id));
+        assert!(a.undo().is_some());
+        assert_eq!(a.copy_layer_contents(id).unwrap().rgba, a_pixels);
+        assert!(a.redo().is_some());
+        assert!(!a.layers().iter().any(|layer| layer.id == id));
+        assert_eq!(b.copy_layer_contents(id).unwrap().rgba, b_pixels);
+        assert_eq!((b.layers(), b.info().revision, b.info().can_undo), b_before);
+        eprintln!("NATIVE SHARED MODEL LAYER DELETE GPU EXECUTED");
     }
 
     #[test]

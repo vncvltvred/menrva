@@ -1762,7 +1762,7 @@ fn chosen_delete_trial(d: &Document) -> Option<Document> {
 
 /// Exact row deletion, including the existing last-paint replacement
 /// rule. Trial both admission and the actual new ID on metadata only.
-fn delete_row_trial(d: &Document, id: LayerId) -> Option<Document> {
+pub(crate) fn delete_row_trial(d: &Document, id: LayerId) -> Option<Document> {
     if d.layer(id).is_none() || d.destructive_unit_locked(id) {
         return None;
     }

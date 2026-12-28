@@ -817,17 +817,19 @@ internal fun LeaveUnsavedAlert(vm: CanvasViewModel) {
 /** A layer a texture set's meshes share is about to go from all of them. */
 @Composable
 internal fun SharedLayerAlert(vm: CanvasViewModel) {
-    Alert(
-        vm.deletingShared,
-        title = { tr("Delete shared layer?") },
-        message = { tr("“{0}” is on every mesh of this texture set.", it.name) },
-        action = tr("Delete"),
-        onCancel = { vm.deletingShared = null },
-        onAction = {
-            vm.deletingShared = null
-            vm.delete(it)
-        },
-    )
+    val question = vm.deletingShared
+    val shownKey = androidx.compose.runtime.remember { arrayOfNulls<Any>(1) }
+    if (question != null) shownKey[0] = question.identity
+    androidx.compose.runtime.key(shownKey[0]) {
+        Alert(
+            question,
+            title = { tr("Delete shared layer?") },
+            message = { tr("“{0}” is on every mesh of this texture set.", it.name) },
+            action = tr("Delete"),
+            onCancel = { question?.let { vm.answerSharedLayer(it, false) } },
+            onAction = { vm.answerSharedLayer(it, true) },
+        )
+    }
 }
 
 /** What a model newly opened may not paint well with, said once. */

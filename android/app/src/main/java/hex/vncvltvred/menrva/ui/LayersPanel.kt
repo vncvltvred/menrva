@@ -738,6 +738,7 @@ private fun SwipeRow(
     onPick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val deleteTarget = vm.layerDeleteTarget()
     SlidingLayerRow(l.id, if (l.kind == LayerType.MASK) 2 else 3, open, enabled, onOpen, onPick, actions = {
         SwipeAction(if (l.locked) tr("Unlock") else tr("Lock"), SwipeFill, SwipeInk) {
             vm.toggleLocked(l)
@@ -750,7 +751,7 @@ private fun SwipeRow(
         // the only layer can't go: it is cleared instead (text, or a filter, goes: there's no paint to clear)
         val alone = vm.layers.count { it.kind != LayerType.MASK } == 1 && !l.text && l.filter == null
         SwipeAction(if (alone) tr("Clear") else tr("Delete"), SwipeDelete, Color.White) {
-            if (alone) vm.clear(l) else vm.deleteAsking(l)
+            if (alone) vm.clear(l) else deleteTarget?.let { vm.deleteAsking(it, l) }
             onOpen(false)
         }
     }, content = content)

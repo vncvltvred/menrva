@@ -42,6 +42,7 @@ import hex.vncvltvred.menrva.core.colourModelKey
 import hex.vncvltvred.menrva.core.colourModelOfKey
 import hex.vncvltvred.menrva.core.ModelFile
 import hex.vncvltvred.menrva.core.StudioLightGrab
+import hex.vncvltvred.menrva.core.SharedModelLayerDeleteReview
 import hex.vncvltvred.menrva.core.StudioLightSettings
 import hex.vncvltvred.menrva.core.SourceKind
 import hex.vncvltvred.menrva.core.ChromaticKind
@@ -3675,12 +3676,49 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** A layer the meshes of a texture set share, asked about before it goes. */
-    var deletingShared by mutableStateOf<LayerInfo?>(null)
+    private val sharedLayerDelete = SharedLayerDeleteOwner<CanvasSession, SharedModelLayerDeleteReview> { it.destroy() }
+    internal val deletingShared get() = sharedLayerDelete.question
 
-    /** Deletes [l], asking first when several meshes share it. */
-    fun deleteAsking(l: LayerInfo) {
+    internal fun layerDeleteTarget(): SharedLayerDeleteOwner.Target<CanvasSession>? =
+        session?.let { sharedLayerDelete.target(it, textureSet, modelChannel) }
+
+    /** Deletes the actual shown row, asking first when several meshes share it. */
+    internal fun deleteAsking(target: SharedLayerDeleteOwner.Target<CanvasSession>, l: LayerInfo) {
+        val s = session ?: return
+        if (!sharedLayerDelete.accepts(target, s, textureSet, modelChannel) || layers.none { it === l }) return
+        if (modelOpen && (s.textureSet().toInt() != target.part || s.modelChannel().toInt() != target.channel)) return
         val shared = modelOpen && submeshes.count { it.textureSet.toInt() == textureSet } > 1
-        if (shared) deletingShared = l else delete(l)
+        if (!shared) {
+            delete(l)
+            return
+        }
+        if (l.locked || s.layerDestructiveLocked(l.id)) {
+            lockedDeleteTold = true
+            return
+        }
+        val review = s.captureSharedModelLayerDelete(target.part.toUInt(), target.channel.toUInt(), l.id, l.name)
+        if (review == null) {
+            message = tr("Couldn't be deleted")
+            return
+        }
+        sharedLayerDelete.ask(target, l.name, review)
+    }
+
+    internal fun answerSharedLayer(question: SharedLayerDeleteOwner.Question<CanvasSession, SharedModelLayerDeleteReview>, delete: Boolean) {
+        val accepted = sharedLayerDelete.consume(question, session, textureSet, modelChannel) ?: return
+        val s = accepted.target.canvas
+        try {
+            if (!delete || session !== s || s.textureSet().toInt() != accepted.target.part ||
+                s.modelChannel().toInt() != accepted.target.channel) return
+            if (!s.deleteSharedModelLayerReviewed(accepted.review)) {
+                message = tr("Couldn't be deleted")
+                return
+            }
+            refresh()
+            if (layersShown) refreshThumbnails()
+        } finally {
+            accepted.review.destroy()
+        }
     }
 
     /** What a model newly opened warns of, while its dialog shows. */
@@ -3783,6 +3821,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     private fun followTextureSet(s: CanvasSession) {
         val actual = s.textureSet().toInt()
         if (actual == textureSet) return
+        sharedLayerDelete.retire()
         closeChannelTray()
         resetLayerThumbnails()
         textureSet = actual
@@ -3805,6 +3844,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         channelTileChosen = s.channelTileChosen()
         val now = s.modelChannel().toInt()
         if (now == modelChannel) return false
+        sharedLayerDelete.retire()
         channelColors[modelChannel] = floatArrayOf(hue, saturation, brightness)
         resetLayerThumbnails()
         modelChannel = now
@@ -4999,6 +5039,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * more video (only once saved: the storage full, they stay pictures).
      */
     private fun leave(s: CanvasSession, dir: File?, saved: Boolean, then: (() -> Unit)?) {
+        sharedLayerDelete.retire()
         recordingPurge.retire()
         strokeSound.follow(null, false)
         s.detachProjection()
@@ -5414,6 +5455,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [lapse]: the artwork's time-lapse, if it was opened off the app's thread (else opened here). */
     private fun start(s: CanvasSession, dir: File, lapse: TimeLapse? = null) {
+        sharedLayerDelete.retire()
         recordingPurge.retire()
         // Gradient Map maps by the library
         s.useGradients(gradientLibrary)
@@ -12360,6 +12402,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        sharedLayerDelete.retire()
         recordingPurge.retire()
         palettePicks.abandon()
         cameraCaptures.abandon()
