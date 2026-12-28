@@ -300,6 +300,8 @@ pub(crate) struct PigmentPanel {
     #[cfg(test)]
     solo_rect: Option<Rect>,
     #[cfg(test)]
+    solo_rects: [Option<Rect>; SLOTS],
+    #[cfg(test)]
     depth_rect: Option<Rect>,
     #[cfg(test)]
     depth_id: Option<egui::Id>,
@@ -369,6 +371,8 @@ impl Default for PigmentPanel {
             copy_rect: None,
             #[cfg(test)]
             solo_rect: None,
+            #[cfg(test)]
+            solo_rects: [None; SLOTS],
             #[cfg(test)]
             depth_rect: None,
             #[cfg(test)]
@@ -499,20 +503,28 @@ impl PigmentPanel {
             return Err(tr("Apply the explicit protocol before importing.").into());
         }
         let p = self.protocol.clone().ok_or_else(|| tr("No admitted protocol").to_owned())?;
-        if self.pigments.get(i).is_none() {
-            return Err(tr("Unknown pigment slot").into());
-        }
+        let was_empty = self.pigments.get(i).ok_or_else(|| tr("Unknown pigment slot").to_owned())?.is_none();
+        // A loaded constituent's amount belongs to the user's mixture,
+        // not the next successfully admitted coefficient file. Capture
+        // dormancy before replacement; failed admission changes neither
+        // the study nor the independent four-slot preparation.
+        let dormant_replacement = !was_empty && self.weights[i] == 0.;
         let admitted = Slot::csv(&source_label(name), p, bytes).map_err(|e| e.to_string())?;
-        if let Some(slot) = self.pigments.get_mut(i) {
-            *slot = Some(admitted);
-        }
-        if let Some(weight) = self.weights.get_mut(i) {
-            if *weight == 0. {
-                *weight = 1.;
-            }
+        self.pigments[i] = Some(admitted);
+        if was_empty && self.weights[i] == 0. {
+            self.weights[i] = 1.;
         }
         self.palette_changed();
-        self.changed();
+        if dormant_replacement {
+            // Mixture::new excludes zero-volume sources and the frozen
+            // positive source receipts also exclude them. The calculated
+            // main mixture remains exact. The separate recipe is invalidated;
+            // detached studies using this slot own their historical receipts.
+            self.status = Some(tr("Replaced inactive coefficient source; its zero amount and current mixture are unchanged. Prepare the four-slot material palette again if needed.").into());
+        } else {
+            self.changed();
+            self.status = Some(tr("Admitted; calculate the updated mixture.").into());
+        }
         Ok(())
     }
     fn stage_ground_choice(&mut self, choice: Option<Result<(String, Vec<u8>), String>>) -> Option<Result<(), String>> {
@@ -927,7 +939,9 @@ impl PigmentPanel {
                         && let Some(chosen) = Self::pick_bytes(tr("Choose actual local pigment K/S table"))
                     {
                         let outcome = chosen.and_then(|(name, bytes)| self.import_coefficients(i, &name, &bytes));
-                        self.notice(outcome);
+                        if let Err(e) = outcome {
+                            self.notice(Err(e));
+                        }
                     }
                     let clear = ui.add_enabled(active, egui::Button::new(tr("Clear")));
                     #[cfg(test)]
@@ -959,8 +973,11 @@ impl PigmentPanel {
                     }
                     let solo = ui.add_enabled(active, egui::Button::new(tr("Solo sample")));
                     #[cfg(test)]
-                    if i == 0 {
-                        self.solo_rect = Some(solo.rect);
+                    {
+                        self.solo_rects[i] = Some(solo.rect);
+                        if i == 0 {
+                            self.solo_rect = Some(solo.rect);
+                        }
                     }
                     if solo.clicked() {
                         for (n, w) in self.weights.iter_mut().enumerate() {
@@ -1599,6 +1616,82 @@ mod tests {
         let replacement = copy(&mut p);
         assert!(replacement.contains(sha_b) && !replacement.contains(sha_a));
         assert_ne!(p.report.as_ref().unwrap().film, old_film);
+    }
+
+    #[test]
+    fn native_pigment_dormant_slot_replacement_preserves_solo_and_calculated_receipt() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        let mut csv = String::from("wavelength_nm,k_virtual,s_virtual\n");
+        for nm in mix::wavelengths() {
+            csv.push_str(&format!("{nm},0.25,1.5\n"));
+        }
+        let calculate = |p: &mut PigmentPanel| {
+            for _ in 0..3 {
+                let _ = frame(&ctx, p, true, vec![]);
+            }
+            let r = p.calculate_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, r).0, None);
+        };
+        let copy = |p: &mut PigmentPanel| {
+            for _ in 0..2 {
+                let _ = frame(&ctx, p, true, vec![]);
+            }
+            let r = p.copy_rect.unwrap();
+            click(&ctx, p, true, r)
+                .1
+                .into_iter()
+                .find_map(|c| match c {
+                    OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for _ in 0..3 {
+            let _ = frame(&ctx, &mut p, true, vec![]);
+        }
+        let r = p.solo_rects[1].unwrap();
+        assert_eq!(click(&ctx, &mut p, true, r).0, None);
+        assert_eq!(p.weights, [0., 1., 0., 0.]);
+        calculate(&mut p);
+        let initial = p.report.as_ref().unwrap();
+        let mixture = initial.mixture.clone();
+        let film = initial.film.clone();
+        let receipt = copy(&mut p);
+        assert!(receipt.contains("Evaluated source slot 2: original virtual snapshot V1, profile 1"));
+        assert!(!receipt.contains("Evaluated source slot 4:"));
+        let old = p.pigments[3].clone();
+        let refused = p.import_coefficients(3, "Rejected", b"not a table");
+        assert!(refused.is_err());
+        assert_eq!(p.pigments[3], old);
+        assert_eq!(p.weights, [0., 1., 0., 0.]);
+        assert_eq!(copy(&mut p), receipt);
+        p.import_coefficients(3, "New dormant source.csv", csv.as_bytes()).unwrap();
+        assert_ne!(p.pigments[3], old);
+        assert_eq!(p.weights, [0., 1., 0., 0.]);
+        assert_eq!(p.report.as_ref().unwrap().mixture, mixture);
+        assert_eq!(p.report.as_ref().unwrap().film, film);
+        assert_eq!(copy(&mut p), receipt);
+        calculate(&mut p);
+        assert_eq!(p.report.as_ref().unwrap().mixture, mixture);
+        assert_eq!(p.report.as_ref().unwrap().film, film);
+        assert_eq!(copy(&mut p), receipt);
+        // Genuinely empty slot initialization remains distinct. Clear the
+        // dormant first slot using its real native source action.
+        let r = p.clear_slot_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, r).0, None);
+        assert!(p.pigments[0].is_none());
+        p.import_coefficients(0, "First admission into empty slot.csv", csv.as_bytes()).unwrap();
+        assert_eq!(p.weights, [1., 1., 0., 0.]);
+        assert!(p.report.is_none());
+        calculate(&mut p);
+        assert!(copy(&mut p).contains("Evaluated source slot 1: exact admitted coefficient CSV"));
+        // A genuine active replacement leaves the authored nonzero weight
+        // intact but invalidates the previous optical result.
+        p.import_coefficients(1, "Active replacement.csv", csv.as_bytes()).unwrap();
+        assert_eq!(p.weights, [1., 1., 0., 0.]);
+        assert!(p.report.is_none());
     }
 
     #[test]
@@ -2318,8 +2411,15 @@ mod tests {
         assert_ne!(original.id(), scaled.id());
         assert_eq!(scaled.slots(), original.slots());
         assert_eq!(original.depth_scale(), 1., "previously returned immutable Arc cannot be altered");
-        // Successful actual replacement clears the prepared local draft.
+        // A dormant replacement must clear the four-slot preparation
+        // even though the solo mixture and calculated film are unchanged.
+        let r = p.calculate_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, r).0, None);
+        let before_dormant = p.report.as_ref().unwrap().film.clone();
+        assert_eq!(p.weights, [1., 0., 0., 0.]);
         p.import_coefficients(3, "Renamed explicit source", &csv).unwrap();
+        assert_eq!(p.weights, [1., 0., 0., 0.]);
+        assert_eq!(p.report.as_ref().unwrap().film, before_dormant);
         assert!(p.prepared_palette().is_none());
         let _ = frame(&ctx, &mut p, true, vec![]);
         let r = p.prepare_rect.unwrap();

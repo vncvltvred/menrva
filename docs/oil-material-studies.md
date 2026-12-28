@@ -30,8 +30,11 @@ Zero-volume slots do not get listed as constituents. The independent
 compares the direct mass-number proxy and an exact ratio of density-converted
 volumes, using the same model, declared bulk densities and shared film/backing;
 no measured model accuracy is inferred. Failed source replacement
-preserves the existing admitted slot and result; valid replacement requires
-recalculation. The worksheet's source hash is not instrument calibration,
+preserves the existing admitted slot and result. A successful replacement
+of an occupied zero-volume slot keeps it inactive and retains the calculated
+positive-volume mixture, while the separate four-slot material preparation
+is invalidated. Replacing a positive-volume constituent requires recalculation;
+only first admission into a genuinely empty zero-amount slot defaults to one. The worksheet's source hash is not instrument calibration,
 measurement uncertainty or physical pigment authentication. Exact original
 bytes remain with the admitted slot (the separate native material palette
 continues its existing custody). The kernel also supports constrained fitting
