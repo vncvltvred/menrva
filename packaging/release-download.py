@@ -71,14 +71,17 @@ def select_artifacts(pages, expected, required, run_id, sha, repository_id, rece
         name = item["name"]
         if not name.startswith("release-"):
             continue
-        require(name in expected and name not in selected, f"unexpected or duplicate artifact {name}")
+        require(name in expected, f"unexpected artifact {name}")
         if receipts is not None:
-            # An earlier optional artifact can remain in the run after a
-            # failed rerun. Never select it without that producer's output.
-            if name not in receipts:
+            # A prior attempt can still appear in the run inventory. Select
+            # only the explicitly receipted numeric ID, never by name/order;
+            # absence of that ID still refuses at the final membership check.
+            receipt = receipts.get(name)
+            if receipt is None or item["id"] != receipt[0]:
                 continue
-            require((item["id"], item.get("digest")) == receipts[name],
+            require(item.get("digest") == receipt[1],
                     f"artifact does not match exact producer output {name}")
+        require(name not in selected, f"duplicate artifact {name}")
         run = item.get("workflow_run")
         require(isinstance(run, dict) and run.get("id") == run_id
                 and type(run.get("id")) is int
@@ -379,6 +382,30 @@ sys.exit(94)
         else:
             raise AssertionError("accepted missing artifact with retained receipt")
         print("Producer outputs: five CLI refusals, stale optional exclusion, retained output and missing-output refusal passed.")
+        # Both old and newly uploaded artifact records can appear together
+        # (for example before a previous attempt's inventory entry disappears).
+        # Exact producer receipts must select the current ID in either order.
+        replacement = metadata("release-apk", b"earlier attempt", 91)
+        current = next(item for item in rows if item["name"] == "release-apk")
+        receipts = producer_receipts(env, spec, inventory["REQUIRED"])
+        for order in (rows + [replacement], [replacement] + rows):
+            select = select_artifacts(pages(order), spec, inventory["REQUIRED"], run_id, sha,
+                                      repository_id, receipts)
+            assert select["release-apk"] == current
+        def refuse_receipt(items):
+            try:
+                select_artifacts(pages(items), spec, inventory["REQUIRED"], run_id, sha,
+                                 repository_id, receipts)
+            except ValueError:
+                return
+            raise AssertionError("accepted missing, substituted or duplicated receipt")
+        others = [item for item in rows if item["name"] != "release-apk"]
+        refuse_receipt(others + [replacement])
+        altered = dict(current, digest=replacement["digest"])
+        refuse_receipt(others + [altered, replacement])
+        refuse_receipt(rows + [current])
+        print("Current receipt selection: old/new in either order accepted; stale-only, digest mismatch, duplicate ID refused.")
+
 
 
 def main():
