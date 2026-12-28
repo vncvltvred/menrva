@@ -16,6 +16,28 @@ pub struct PreparedReferencePicture {
     png: Mutex<Option<Vec<u8>>>,
 }
 
+/// An immutable picture captured while the host's retained pane still owns its current index.
+/// The worker can copy its PNG off Main, without reading a later occupant of the index.
+#[derive(uniffi::Object)]
+pub struct ReferencePictureSnapshot {
+    owner: Weak<crate::Shared>,
+    png: Arc<Vec<u8>>,
+}
+
+#[uniffi::export]
+impl ReferencePictureSnapshot {
+    pub fn png(&self) -> Vec<u8> {
+        self.png.as_ref().clone()
+    }
+}
+
+fn reference_picture_arc_at(st: &crate::State, index: u32) -> Option<&Arc<Vec<u8>>> {
+    match index.checked_sub(1) {
+        None => st.reference_picture.as_ref(),
+        Some(more) => st.more_references.get(more as usize)?.picture.as_ref(),
+    }
+}
+
 /// The window's imported picture, beside the artwork's layers.
 pub(crate) const REFERENCE_PICTURE: &str = "reference.png";
 
@@ -542,6 +564,20 @@ impl CanvasSession {
     pub fn reference_picture_at(&self, index: u32) -> Option<Vec<u8>> {
         let Some(more) = index.checked_sub(1) else { return self.reference_picture() };
         self.shared.lock().more_references.get(more as usize).and_then(|m| m.picture.as_deref().cloned())
+    }
+
+    /// Capture the exact current picture under the state lock. Only its immutable Arc is cloned
+    /// here; the potentially large encoded bytes are copied by the caller's worker.
+    pub fn reference_picture_snapshot_at(&self, index: u32) -> Option<Arc<ReferencePictureSnapshot>> {
+        let png = reference_picture_arc_at(&self.shared.lock(), index)?.clone();
+        Some(Arc::new(ReferencePictureSnapshot { owner: Arc::downgrade(&self.shared), png }))
+    }
+
+    /// The retained picture still belongs to this session's current index. This is an identity
+    /// check, not an equality search: even a replacement with identical PNG bytes is different.
+    pub fn reference_picture_snapshot_matches_at(&self, index: u32, snapshot: Arc<ReferencePictureSnapshot>) -> bool {
+        snapshot.owner.ptr_eq(&Arc::downgrade(&self.shared))
+            && reference_picture_arc_at(&self.shared.lock(), index).is_some_and(|png| Arc::ptr_eq(png, &snapshot.png))
     }
 
     /// `png` is now window `index`'s imported picture (see [`CanvasSession::set_reference_picture`]).
@@ -1512,6 +1548,72 @@ mod tests {
         let edits = opened.edits();
         opened.set_reference_window(state());
         assert_eq!(opened.edits(), edits);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_reference_picture_snapshot_follows_retained_reindexed_pane_not_replacement() {
+        let dir = folder("reference-picture-restoration");
+        let s = CanvasSession::new(64, 48);
+        let root = picture(8, 6);
+        let a = picture(6, 10);
+        let b = picture(11, 7);
+        s.set_reference_window(state());
+        s.set_reference_picture(root.clone());
+        assert_eq!(s.add_reference_window(state()), Some(1));
+        let b_state = ReferenceWindowState { x: 93.0, ..state() };
+        assert_eq!(s.add_reference_window(b_state), Some(2));
+        s.set_reference_picture_at(1, a.clone());
+        s.set_reference_picture_at(2, b.clone());
+        s.save(path(&dir)).unwrap();
+        let opened = CanvasSession::open(path(&dir)).unwrap();
+        let before = opened.edits();
+        let first = opened.reference_picture_snapshot_at(1).unwrap();
+        let retained = opened.reference_picture_snapshot_at(2).unwrap();
+        let primary = opened.reference_picture_snapshot_at(0).unwrap();
+        assert!(opened.reference_picture_snapshot_at(3).is_none());
+        assert_eq!(first.png(), a);
+        assert_eq!(retained.png(), b);
+        assert_eq!(primary.png(), root);
+        assert_eq!(opened.edits(), before);
+        assert!(opened.reference_picture_snapshot_matches_at(2, Arc::clone(&retained)));
+        assert!(opened.reference_picture_snapshot_matches_at(0, Arc::clone(&primary)));
+
+        // Before the worker copies/decompresses the accepted picture, its pane takes a new index.
+        opened.remove_reference_window(1);
+        assert_eq!(opened.reference_window_count(), 2);
+        assert_eq!(opened.reference_window_at(1), Some(b_state));
+        assert!(opened.reference_picture_snapshot_matches_at(1, Arc::clone(&retained)));
+        assert!(!opened.reference_picture_snapshot_matches_at(2, Arc::clone(&retained)));
+        assert!(!opened.reference_picture_snapshot_matches_at(1, Arc::clone(&first)));
+        assert_eq!(retained.png(), b);
+        assert_eq!(first.png(), a);
+
+        // Another pane reuses the old index, and another independent session has the same bytes.
+        assert_eq!(opened.add_reference_window(state()), Some(2));
+        opened.set_reference_picture_at(2, b.clone());
+        assert!(!opened.reference_picture_snapshot_matches_at(2, Arc::clone(&retained)));
+        let other = CanvasSession::new(64, 48);
+        assert_eq!(other.add_reference_window(state()), Some(1));
+        other.set_reference_picture_at(1, b.clone());
+        assert!(!other.reference_picture_snapshot_matches_at(1, Arc::clone(&retained)));
+
+        // An identical-looking replacement and Clear both retire the old accepted storage identity.
+        opened.set_reference_picture_at(1, b.clone());
+        assert!(!opened.reference_picture_snapshot_matches_at(1, Arc::clone(&retained)));
+        let latest = opened.reference_picture_snapshot_at(1).unwrap();
+        assert!(opened.reference_picture_snapshot_matches_at(1, Arc::clone(&latest)));
+        opened.clear_reference_picture_at(1);
+        assert!(!opened.reference_picture_snapshot_matches_at(1, Arc::clone(&latest)));
+        assert!(opened.reference_picture_snapshot_at(1).is_none());
+        assert_eq!(latest.png(), b);
+        assert!(opened.reference_picture_snapshot_matches_at(0, primary));
+        opened.save(path(&dir)).unwrap();
+        let final_read = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(final_read.reference_picture_at(0), Some(root));
+        assert_eq!(final_read.reference_picture_at(1), None);
+        assert_eq!(final_read.reference_picture_at(2), Some(b));
+        assert_eq!(final_read.reference_window_at(1), Some(b_state));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
