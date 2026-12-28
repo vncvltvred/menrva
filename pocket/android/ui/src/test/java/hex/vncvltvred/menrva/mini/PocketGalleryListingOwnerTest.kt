@@ -127,6 +127,6 @@ class PocketGalleryListingOwnerTest {
         assertTrue(ui.contains("pointerInput(rowOwner, item.dir, selecting, look.menu)"))
         assertTrue(ui.contains("vm.ownsGalleryRow(rowsOwner, item)"))
         assertTrue(ui.contains("val finishDrop by rememberUpdatedState"))
-        assertTrue(ui.contains("finishDrop(d.copy(at = at))"))
+        assertTrue(ui.contains("finishDrop(d.copy(at = at, moved = true))"))
     }
 }

@@ -30,6 +30,8 @@ import hex.vncvltvred.menrva.core.GuideSettings
 import hex.vncvltvred.menrva.core.AnimationSettings
 import hex.vncvltvred.menrva.core.ArtworkStore
 import hex.vncvltvred.menrva.core.GalleryCreationDestination
+import hex.vncvltvred.menrva.core.GalleryEntry
+import hex.vncvltvred.menrva.core.GalleryMobileDragRow
 import hex.vncvltvred.menrva.core.GalleryMobilePick
 import hex.vncvltvred.menrva.core.animationNextDue
 import hex.vncvltvred.menrva.core.animationNextStep
@@ -2689,11 +2691,51 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** The artwork in [dir] dropped onto [onto]: an artwork makes a stack with it there (this one on top), a stack takes it in on top. */
-    fun dropOnto(dir: String, onto: String) = gallery { if (dir != onto) store.putOnto(dir, onto) }
+    /** For a stack drag target we retain its exact container, not its whole
+     * child tree; inserting around hidden children remains possible. */
+    private fun dragEntry(item: GalleryItem): GalleryEntry? = when (val entry = item.nativeEntry) {
+        is GalleryEntry.Stack -> GalleryEntry.Stack(entry.dir, entry.name, emptyList())
+        else -> entry
+    }
 
-    /** The artwork in [dir] moved to [to] in what the gallery shows without it: the open stack's (taken into it), or the gallery's own. */
-    fun moveArtwork(dir: String, to: Int, into: String?) = gallery { store.moveEntry(dir, to.toLong(), into) }
+    internal suspend fun reviewGalleryDragRow(owner: Any, item: GalleryItem): GalleryMobileDragRow? {
+        val entry = dragEntry(item) ?: return null
+        if (!ownsGalleryRow(owner, item)) return null
+        val receipt = withContext(Dispatchers.IO) {
+            runCatching { store.captureMobileGalleryDragRow(entry) }
+                .onFailure { Log.e(TAG, "reviewing the held artwork", it) }.getOrNull()
+        }
+        if (!ownsGalleryRow(owner, item)) {
+            receipt?.destroy()
+            return null
+        }
+        return receipt
+    }
+
+    internal suspend fun galleryDragCurrent(row: GalleryMobileDragRow): Boolean =
+        withContext(Dispatchers.IO) { runCatching { store.mobileGalleryDragRowCurrent(row) }.getOrDefault(false) }
+
+    internal fun dropReviewedGallery(held: GalleryMobileDragRow, target: GalleryMobileDragRow) =
+        reviewedGalleryDrop { store.putMobileGalleryDragOnto(held, target) }
+
+    internal fun moveReviewedGallery(
+        held: GalleryMobileDragRow, before: GalleryItem?, after: GalleryItem?, spring: GalleryMobileDragRow?,
+    ) {
+        val left = before?.let(::dragEntry)
+        val right = after?.let(::dragEntry)
+        if ((before != null && left == null) || (after != null && right == null)) return
+        reviewedGalleryDrop { store.moveMobileGalleryDrag(held, left, right, spring) }
+    }
+
+    private fun reviewedGalleryDrop(change: () -> Boolean) {
+        viewModelScope.launch {
+            val moved = withContext(Dispatchers.IO) {
+                runCatching(change).onFailure { Log.e(TAG, "moving a reviewed artwork", it) }.getOrDefault(false)
+            }
+            if (!moved) tell(tr("the folder can't be read"))
+            refreshAfterGalleryMutation()
+        }
+    }
 
     private fun navigateGallery(stack: GalleryItem?) {
         invalidateGalleryListing()
@@ -2716,15 +2758,6 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     fun closeStack() {
         if (openStack == null || screen != PocketScreen.Gallery || session != null) return
         navigateGallery(null)
-    }
-
-    private fun gallery(change: () -> Unit) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) {
-                runCatching(change).onFailure { Log.e(TAG, "changing the gallery", it) }
-            }
-            refreshAfterGalleryMutation()
-        }
     }
 
     /** Lights a model by the environment it was last lit by (an asset in environments/), read off the main thread: without one its metal shows dark. */

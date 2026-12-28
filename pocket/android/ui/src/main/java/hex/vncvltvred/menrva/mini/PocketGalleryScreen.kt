@@ -48,6 +48,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +59,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -73,11 +76,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.CanvasPreset
 import hex.vncvltvred.menrva.core.GalleryMobilePick
+import hex.vncvltvred.menrva.core.GalleryMobileDragRow
 import hex.vncvltvred.menrva.core.presetLabel
 import hex.vncvltvred.menrva.core.profileChip
 import hex.vncvltvred.menrva.core.standardPresets
 import hex.vncvltvred.menrva.ui.PcIcons
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** The gallery: the wordmark, the artworks two across (three turned), and the toolbar at the bottom right. */
@@ -106,35 +111,87 @@ fun PocketGallery(vm: PocketViewModel) {
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
     var previewing by remember(visit) { mutableStateOf<List<GalleryItem>?>(null) }
-    // a long press lifts an artwork to drag onto another (a stack); a swipe opens a cell's menu
+    // A lift belongs to its initiating pointer and exact original rows.
+    // Only the explicitly aimed, reviewed spring can change that route.
+    val dragScope = rememberCoroutineScope()
     var drag by remember { mutableStateOf<GalleryDrag?>(null) }
     var swiped by remember(rowsOwner) { mutableStateOf<String?>(null) }
-    val thumbs = remember(visit) { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
-    val cells = remember(visit) { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
-    // the artwork or stack held over long enough to tint: a drop there stacks; sooner, it reorders
-    var tinted by remember { mutableStateOf<String?>(null) }
-    val overNow = drag?.takeIf { it.moved && vm.openStack == null }?.over(thumbs)
-    LaunchedEffect(overNow, rowsOwner) {
+    val thumbs = remember(rowsOwner) { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
+    val cells = remember(rowsOwner) { mutableMapOf<String, androidx.compose.ui.geometry.Rect>() }
+    var tinted by remember { mutableStateOf<GalleryDragTint?>(null) }
+    fun retireDrag() {
+        drag = null
         tinted = null
-        val target = overNow ?: return@LaunchedEffect
+    }
+
+    fun routeCurrent(d: GalleryDrag): Boolean = vm.screen == PocketScreen.Gallery &&
+        d.contact.admitsRoute(vm.galleryVisit, vm.galleryRowsOwner, d.spring?.visit, d.spring?.stack, vm.openStack)
+
+    DisposableEffect(Unit) { onDispose { retireDrag() } }
+    LaunchedEffect(visit, rowsOwner) {
+        if (drag?.let { !routeCurrent(it) } == true) retireDrag()
+    }
+
+    // The visual tint is granted only after pinning the actual aimed card.
+    val overNow = drag?.takeIf { it.moved && it.source != null && routeCurrent(it) && vm.openStack == null }?.over(thumbs)
+    LaunchedEffect(overNow, rowsOwner, drag?.contact, drag?.source) {
+        tinted = null
+        val original = drag ?: return@LaunchedEffect
+        val target = vm.items.firstOrNull { it.dir == overNow } ?: return@LaunchedEffect
+        fun stillAimed(): GalleryDrag? = drag?.takeIf {
+            it.contact === original.contact && it.source != null && it.spring == null &&
+                routeCurrent(it) && vm.ownsGalleryRow(rowsOwner, target) && it.over(thumbs) == target.dir
+        }
         kotlinx.coroutines.delay(GalleryPress.TINT_MS)
-        tinted = target
-        // held on a stack a little longer, it springs open, the artwork still in hand
-        val stack = vm.items.firstOrNull { it.dir == target && it.isStack } ?: return@LaunchedEffect
+        if (stillAimed() == null) return@LaunchedEffect
+        val receipt = vm.reviewGalleryDragRow(rowsOwner, target) ?: return@LaunchedEffect
+        if (stillAimed() == null) {
+            receipt.destroy()
+            return@LaunchedEffect
+        }
+        tinted = GalleryDragTint(original.contact, rowsOwner, target, receipt)
+        if (!target.isStack) return@LaunchedEffect
+
         kotlinx.coroutines.delay(GalleryPress.SPRING_MS - GalleryPress.TINT_MS)
-        if (drag != null) {
+        if (stillAimed() == null) return@LaunchedEffect
+        if (!vm.galleryDragCurrent(receipt)) {
             tinted = null
-            vm.showStack(stack)
+            return@LaunchedEffect
+        }
+        val live = stillAimed() ?: return@LaunchedEffect
+        tinted = null
+        vm.showStack(target)
+        if (vm.openStack === target && vm.galleryVisit !== original.contact.visit) {
+            drag = live.copy(spring = GalleryDragSpring(vm.galleryVisit, target, receipt))
+        } else {
+            retireDrag()
         }
     }
+
     fun dropped(d: GalleryDrag) {
+        val held = d.source ?: return
+        if (!routeCurrent(d)) return
         val open = vm.openStack
+        val sameGeometry = rowsOwner === vm.galleryRowsOwner && visit === vm.galleryVisit
+        if (!sameGeometry && d.spring == null) return
+        val rows = vm.items
+        val aim = tinted?.takeIf { it.contact === d.contact && sameGeometry &&
+            vm.ownsGalleryRow(it.rowsOwner, it.item) }
         val slack = with(density) { (PocketSize.GalleryGap / 2).toPx() }
-        val drop = galleryDrop(d.dir, d.at, vm.items.map { it.dir }, cells, thumbs, tinted, inStack = open != null, slack = slack)
-        tinted = null
+        // Before the exact spring's new geometry arrives, releasing into
+        // that container uses its admitted children, never root rectangles.
+        val drop = galleryDrop(d.dir, d.at, rows.map { it.dir },
+            if (sameGeometry) cells else emptyMap(), if (sameGeometry) thumbs else emptyMap(),
+            aim?.item?.dir, inStack = open != null, slack = slack)
         when (drop) {
-            is GalleryDrop.Onto -> vm.dropOnto(d.dir, drop.target)
-            is GalleryDrop.Move -> vm.moveArtwork(d.dir, drop.to, open?.dir)
+            is GalleryDrop.Onto -> aim?.takeIf { it.item.dir == drop.target }?.let {
+                vm.dropReviewedGallery(held, it.receipt)
+            }
+            is GalleryDrop.Move -> galleryVisibleGap(d.dir, rows, drop.to)?.let { gap ->
+                if (gap.before != null || gap.after != null || d.spring != null) {
+                    vm.moveReviewedGallery(held, gap.before, gap.after, d.spring?.receipt)
+                }
+            }
             GalleryDrop.Stay -> Unit
         }
     }
@@ -176,6 +233,7 @@ fun PocketGallery(vm: PocketViewModel) {
         ),
     )
     androidx.activity.compose.BackHandler(enabled = backCloses != null) {
+        retireDrag()
         when (backCloses) {
             GalleryBack.Alert -> vm.alert = null
             GalleryBack.Menu -> vm.menu = null
@@ -199,21 +257,39 @@ fun PocketGallery(vm: PocketViewModel) {
             // a lifted artwork is followed and dropped here, not in its cell, which may go meanwhile (a
             // stack springing open in the gallery's place, or the cell scrolled away)
             .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val e = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
-                        val d = drag ?: continue
-                        val ch = e.changes.firstOrNull() ?: continue
-                        // (the grid doesn't scroll under it)
-                        e.changes.forEach { it.consume() }
-                        val at = boxAt + ch.position
-                        if (!ch.pressed) {
-                            drag = null
-                            if (d.moved) finishDrop(d.copy(at = at)) else tinted = null
-                        } else if (d.moved || (at - d.at).getDistance() > viewConfiguration.touchSlop) {
-                            drag = d.copy(at = at, moved = true)
+                try {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val e = awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                            val d = drag ?: continue
+                            val relevant = e.changes.filter { it.pressed || it.previousPressed }
+                            val ch = relevant.singleOrNull()
+                            // Compose's synthetic cancellation is consumed;
+                            // another finger, an invalid sample or a lost
+                            // original contact must not release our artwork.
+                            if (ch == null || !d.contact.accepts(
+                                    ch.id.value, ch.uptimeMillis, ch.previousPressed, ch.isConsumed,
+                                    ch.type == d.pointerType, ch.position.validGalleryPoint() &&
+                                        ch.historical.all { it.position.validGalleryPoint() },
+                                )) {
+                                retireDrag()
+                                continue
+                            }
+                            e.changes.forEach { it.consume() }
+                            val at = boxAt + ch.position
+                            val moved = d.moved || (at - d.at).getDistance() > viewConfiguration.touchSlop ||
+                                ch.historical.any { (boxAt + it.position - d.at).getDistance() > viewConfiguration.touchSlop }
+                            if (!ch.pressed) {
+                                drag = null
+                                if (moved && d.source != null) finishDrop(d.copy(at = at, moved = true))
+                                tinted = null
+                            } else if (moved) {
+                                drag = d.copy(at = at, moved = true)
+                            }
                         }
                     }
+                } finally {
+                    retireDrag()
                 }
             },
     ) {
@@ -257,7 +333,7 @@ fun PocketGallery(vm: PocketViewModel) {
             ) {
                 items(vm.items, key = { it.dir }) { item ->
                     // a cell scrolled away no longer takes a drop
-                    DisposableEffect(item.dir) {
+                    DisposableEffect(item.dir, rowsOwner) {
                         onDispose {
                             thumbs.remove(item.dir)
                             cells.remove(item.dir)
@@ -265,9 +341,9 @@ fun PocketGallery(vm: PocketViewModel) {
                     }
                     GalleryCell(
                         item, rowsOwner, grid, selecting, picked.any { it.item === item },
-                        CellLook(ghost = drag?.let { it.moved && it.dir == item.dir } == true, hovered = tinted == item.dir, menu = swiped == item.dir),
-                        onThumb = { thumbs[item.dir] = it },
-                        onCell = { cells[item.dir] = it },
+                        CellLook(ghost = drag?.let { it.moved && it.dir == item.dir } == true, hovered = tinted?.item === item, menu = swiped == item.dir),
+                        onThumb = { if (vm.ownsGalleryRow(rowsOwner, item)) thumbs[item.dir] = it },
+                        onCell = { if (vm.ownsGalleryRow(rowsOwner, item)) cells[item.dir] = it },
                         onTap = {
                             if (vm.ownsGalleryRow(rowsOwner, item)) {
                                 when {
@@ -280,9 +356,21 @@ fun PocketGallery(vm: PocketViewModel) {
                                 }
                             }
                         },
-                        onLift = { at, grab, size ->
-                            if (vm.ownsGalleryRow(rowsOwner, item) && !selecting && !item.isStack) {
-                                drag = GalleryDrag(item, at, grab, size, moved = false)
+                        onLift = { down, at, grab, size ->
+                            if (vm.ownsGalleryRow(rowsOwner, item) && !selecting && !item.isStack && drag == null &&
+                                at.validGalleryPoint() && down.position.validGalleryPoint()) {
+                                val contact = GalleryDragContact(down.id.value, down.uptimeMillis, visit, rowsOwner)
+                                drag = GalleryDrag(item, at, grab, size, moved = false, contact = contact, pointerType = down.type)
+                                dragScope.launch {
+                                    val source = vm.reviewGalleryDragRow(rowsOwner, item)
+                                    val live = drag?.takeIf { it.contact === contact && routeCurrent(it) }
+                                    if (source != null && live != null) {
+                                        drag = live.copy(source = source)
+                                    } else {
+                                        source?.destroy()
+                                        if (live != null) retireDrag()
+                                    }
+                                }
                             }
                         },
                         onSwipe = { open ->
@@ -636,18 +724,43 @@ object GalleryPress {
 }
 
 /** An artwork lifted to drag: [at] the finger and [grab] its place on the thumbnail (root pixels), whether it has moved. */
-data class GalleryDrag(
+internal data class GalleryDrag(
     val item: GalleryItem,
     val at: androidx.compose.ui.geometry.Offset,
     val grab: androidx.compose.ui.geometry.Offset,
     val thumbSize: androidx.compose.ui.geometry.Size,
     val moved: Boolean,
+    val contact: GalleryDragContact,
+    val pointerType: PointerType,
+    val source: GalleryMobileDragRow? = null,
+    val spring: GalleryDragSpring? = null,
 ) {
     val dir: String get() = item.dir
 
     /** The other artwork whose thumbnail ([thumbs], root pixels) the finger is over. */
     fun over(thumbs: Map<String, androidx.compose.ui.geometry.Rect>): String? = galleryDropTarget(dir, at, thumbs)
 }
+
+internal class GalleryDragContact(val pointer: Long, private val downMs: Long, val visit: Any, private val rowsOwner: Any) {
+    fun accepts(id: Long, atMs: Long, previousPressed: Boolean, consumed: Boolean, sameKind: Boolean, valid: Boolean): Boolean =
+        id == pointer && atMs >= downMs && previousPressed && !consumed && sameKind && valid
+
+    fun admitsRoute(currentVisit: Any, currentRows: Any, springVisit: Any?, springStack: GalleryItem?, openStack: GalleryItem?): Boolean =
+        if (springVisit == null) currentVisit === visit && currentRows === rowsOwner
+        else currentVisit === springVisit && springStack != null && openStack === springStack
+}
+
+internal data class GalleryDragSpring(val visit: Any, val stack: GalleryItem, val receipt: GalleryMobileDragRow)
+internal data class GalleryDragTint(val contact: GalleryDragContact, val rowsOwner: Any, val item: GalleryItem, val receipt: GalleryMobileDragRow)
+internal data class GalleryVisibleGap(val before: GalleryItem?, val after: GalleryItem?)
+
+internal fun galleryVisibleGap(dragged: String, shown: List<GalleryItem>, at: Int): GalleryVisibleGap? {
+    val others = shown.filterNot { it.dir == dragged }
+    if (at !in 0..others.size) return null
+    return GalleryVisibleGap(others.getOrNull(at - 1), others.getOrNull(at))
+}
+
+private fun androidx.compose.ui.geometry.Offset.validGalleryPoint(): Boolean = x.isFinite() && y.isFinite()
 
 /** The artwork other than [dragged] whose thumbnail in [thumbs] holds [at]. */
 fun galleryDropTarget(dragged: String, at: androidx.compose.ui.geometry.Offset, thumbs: Map<String, androidx.compose.ui.geometry.Rect>): String? =
@@ -717,7 +830,7 @@ private fun GalleryCell(
     onThumb: (androidx.compose.ui.geometry.Rect) -> Unit,
     onCell: (androidx.compose.ui.geometry.Rect) -> Unit,
     onTap: () -> Unit,
-    onLift: (androidx.compose.ui.geometry.Offset, androidx.compose.ui.geometry.Offset, androidx.compose.ui.geometry.Size) -> Unit,
+    onLift: (PointerInputChange, androidx.compose.ui.geometry.Offset, androidx.compose.ui.geometry.Offset, androidx.compose.ui.geometry.Size) -> Unit,
     onSwipe: (Boolean) -> Unit,
     swipeActions: List<() -> Unit>,
     shareAt: AnchorBox,
@@ -750,6 +863,10 @@ private fun GalleryCell(
                         while (true) {
                             val e = awaitPointerEvent()
                             val ch = e.changes.firstOrNull { it.id == down.id } ?: return@withTimeoutOrNull CellPress.Taken
+                            if (e.changes.any { it.id != down.id && (it.pressed || it.previousPressed) } ||
+                                !ch.position.validGalleryPoint() || ch.historical.any { !it.position.validGalleryPoint() }) {
+                                return@withTimeoutOrNull CellPress.Taken
+                            }
                             if (ch.pressed) moved = ch.position - down.position
                             val what = cellPress(ch.pressed, ch.isConsumed, moved, slop) ?: continue
                             if (what == CellPress.Swipe) ch.consume()
@@ -780,7 +897,7 @@ private fun GalleryCell(
                             // held: the thumbnail lifts; the gallery follows the finger from here and drops
                             // it (letting go in place: nothing)
                             lifted = true
-                            onLift(cellAt + down.position, down.position + cellAt - thumbAt, thumbSize)
+                            onLift(down, cellAt + down.position, down.position + cellAt - thumbAt, thumbSize)
                             while (true) {
                                 val e = awaitPointerEvent()
                                 val ch = e.changes.firstOrNull { it.id == down.id } ?: break

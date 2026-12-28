@@ -2718,6 +2718,38 @@ impl GalleryDragSource {
     }
 }
 
+/// A captured mobile drag card. A destination stack is intentionally a
+/// named container, not consent to move all of its children. Unlike a
+/// multi-selection, an unreadable child need not prevent inserting beside a
+/// valid visible anchor or dropping an artwork onto that container.
+#[derive(uniffi::Object)]
+pub struct GalleryMobileDragRow {
+    source: GalleryDragSource,
+    artwork: Option<GalleryArtworkReceipt>,
+    stack_name: Option<String>,
+}
+
+impl GalleryMobileDragRow {
+    fn path(&self) -> &Path {
+        &self.source.member.path
+    }
+
+    fn current(&self, store: &ArtworkStore) -> bool {
+        if !store.maintain_lists || !self.source.still_current(store) {
+            return false;
+        }
+        if let Some(artwork) = &self.artwork {
+            return artwork.still_current(store);
+        }
+        self.stack_name.as_ref().is_some_and(|name| {
+            fs::read(self.path().join(STACK_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|json| json.get("name").and_then(serde_json::Value::as_str) == Some(name.as_str()))
+        })
+    }
+}
+
 struct GalleryGapNeighbor {
     member: DuplicateDir,
     stack: bool,
@@ -5896,6 +5928,134 @@ impl ArtworkStore {
         dir.to_string_lossy().into_owned()
     }
 
+    /// Capture the exact held artwork or aimed named container. Stack
+    /// children are not granted any mutation authority by this row receipt.
+    pub fn capture_mobile_gallery_drag_row(&self, entry: GalleryEntry) -> Option<Arc<GalleryMobileDragRow>> {
+        let _keeping = keeping();
+        if !self.maintain_lists {
+            return None;
+        }
+        let source = self.capture_gallery_drag(&entry)?;
+        let (artwork, stack_name) = match &entry {
+            GalleryEntry::Artwork { artwork } => {
+                let receipt = self.capture_published_artwork_receipt(&artwork.dir)?;
+                if receipt.artwork(self).as_ref() != Some(artwork) {
+                    return None;
+                }
+                (Some(receipt), None)
+            }
+            GalleryEntry::Stack { name, .. } => (None, Some(name.clone())),
+        };
+        let row = GalleryMobileDragRow { source, artwork, stack_name };
+        row.current(self).then(|| Arc::new(row))
+    }
+
+    pub fn mobile_gallery_drag_row_current(&self, row: Arc<GalleryMobileDragRow>) -> bool {
+        let _keeping = keeping();
+        row.current(self)
+    }
+
+    /// A drop onto the exact card that completed the dwell. The existing
+    /// two-artwork stack/insert-at-front native plan retains both owners.
+    pub fn put_mobile_gallery_drag_onto(
+        &self,
+        held: Arc<GalleryMobileDragRow>,
+        target: Arc<GalleryMobileDragRow>,
+    ) -> bool {
+        let all = || held.current(self) && target.current(self);
+        let member = |path: &Path| {
+            (held.path() == path && held.current(self)) || (target.path() == path && target.current(self))
+        };
+        self.put_onto_from_drag(&held.source, &target.source, all, member)
+    }
+
+    /// Insert at two reviewed visible anchors (rather than a displayed integer
+    /// index in an order that can also contain unreadable physical folders).
+    /// Only an explicitly sprung exact stack may authorize a different
+    /// destination. A zero-anchor spring is permitted solely if the actual
+    /// admitted destination has no physical members.
+    pub fn move_mobile_gallery_drag(
+        &self,
+        held: Arc<GalleryMobileDragRow>,
+        before: Option<GalleryEntry>,
+        after: Option<GalleryEntry>,
+        spring: Option<Arc<GalleryMobileDragRow>>,
+    ) -> bool {
+        let _keeping = keeping();
+        if held.source.stack || !held.current(self) {
+            return false;
+        }
+        let into = if let Some(target) = &spring {
+            if held.source.parent.path != self.root
+                || !target.source.stack
+                || !target.source.root.same_owner(&held.source.root)
+                || !target.current(self)
+            {
+                return false;
+            }
+            target.path()
+        } else {
+            held.source.parent.path.as_path()
+        };
+        if before.is_none() && after.is_none() {
+            let Some(target) = &spring else { return false };
+            let Some(snapshot) = self.order(into) else { return false };
+            if !snapshot.names.is_empty()
+                || !target.source.member.same_owner(&snapshot.admission.dir().pin)
+                || !held.source.root.same_owner(&snapshot.admission.root.pin)
+                || snapshot.admission.still_matches(&snapshot.names, None).is_err()
+                || !held.current(self)
+                || !target.current(self)
+            {
+                return false;
+            }
+            let Some(source) = held.source.current(self) else { return false };
+            if source.move_into(&snapshot.admission).is_err() {
+                return false;
+            }
+            snapshot.commit(&[name_of(&source.member.path)], None);
+            return true; // preserve the existing completed physical move result
+        }
+        // Capture the exact visible neighbor owners on the release, including
+        // their document markers; no lookup of a different current UI row.
+        let left = match &before {
+            Some(entry) => match self.capture_mobile_gallery_drag_row(entry.clone()) {
+                Some(row) => Some(row),
+                None => return false,
+            },
+            None => None,
+        };
+        let right = match &after {
+            Some(entry) => match self.capture_mobile_gallery_drag_row(entry.clone()) {
+                Some(row) => Some(row),
+                None => return false,
+            },
+            None => None,
+        };
+        if left.as_ref().is_some_and(|row| row.path() == held.path())
+            || right.as_ref().is_some_and(|row| row.path() == held.path())
+        {
+            return false;
+        }
+        let Some(gap) = self.capture_gallery_drop_gap(&into.to_string_lossy(), before.as_ref(), after.as_ref()) else {
+            return false;
+        };
+        let reviewed = || {
+            held.current(self)
+                && left.as_ref().is_none_or(|row| row.current(self))
+                && right.as_ref().is_none_or(|row| row.current(self))
+        };
+        if let Some(target) = spring.as_ref() {
+            self.move_gallery_drag_into_reviewed(&held.source, &gap, &target.source, || {
+                target.current(self) && reviewed()
+            })
+        } else if held.source.parent.same_owner(&gap.into) {
+            self.move_gallery_drag_checked(&held.source, Some(&gap), reviewed)
+        } else {
+            false
+        }
+    }
+
     /// Pin the displayed row, including every exact stack member. A partial
     /// projection or a newer physical child is not a valid selection.
     pub fn capture_mobile_gallery_pick(&self, entry: GalleryEntry) -> Option<Arc<GalleryMobilePick>> {
@@ -8886,6 +9046,92 @@ mod tests {
         drop((current_one, current_two, now_one, now_two, latest_one, latest_two));
         let _ = fs::remove_dir_all(kept);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn mobile_reviewed_drag_uses_visible_neighbors_and_only_the_exact_sprung_stack() {
+        let root = std::env::temp_dir().join(format!("menrva-mobile-drag-{}", fresh_name()));
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let h = store.new_folder(None);
+        let damaged = b"{not a readable artwork";
+        fs::write(Path::new(&h).join(ARTWORK_FILE), damaged).unwrap();
+        let (a, b, c) = (artwork(&store, "A", None), artwork(&store, "B", None), artwork(&store, "C", None));
+        let names = |dirs: &[&String]| dirs.iter().map(|dir| name_of(Path::new(dir))).collect::<Vec<_>>();
+        fs::write(root.join(ORDER_FILE), names(&[&h, &a, &b, &c]).join("\n") + "\n").unwrap();
+        let row = |dir: &str| store.list(None).into_iter().find(|entry| entry.dir() == dir).unwrap();
+        let held = store.capture_mobile_gallery_drag_row(row(&c)).unwrap();
+        let before = row(&a);
+        let after = row(&b);
+        assert!(store.move_mobile_gallery_drag(held.clone(), Some(before.clone()), Some(after.clone()), None));
+        assert_eq!(
+            fs::read_to_string(root.join(ORDER_FILE)).unwrap().lines().map(str::to_owned).collect::<Vec<_>>(),
+            names(&[&h, &a, &c, &b]),
+        );
+        let order = fs::read(root.join(ORDER_FILE)).unwrap();
+        assert!(!store.move_mobile_gallery_drag(held.clone(), Some(after), Some(before), None));
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
+        assert_eq!(fs::read(Path::new(&h).join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
+
+        // An incomplete/hidden stack is not a truly empty zero-anchor target.
+        let stack = root.join(fresh_name());
+        fs::create_dir(&stack).unwrap();
+        assert!(write_stack_name(&stack, "Spring"));
+        let stack_text = stack.to_string_lossy().into_owned();
+        let target = store.capture_mobile_gallery_drag_row(row(&stack_text)).unwrap();
+        let hidden = store.new_folder(Some(stack_text.clone()));
+        fs::write(Path::new(&hidden).join(ARTWORK_FILE), damaged).unwrap();
+        assert!(!store.move_mobile_gallery_drag(held.clone(), None, None, Some(target.clone())));
+        assert!(Path::new(&c).is_dir());
+        assert_eq!(fs::read(Path::new(&hidden).join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
+        // Explicit spring receipt is retained across navigation; same path
+        // with a newly made stack cannot accept the old root-held artwork.
+        let retained = root.join("retired-spring");
+        fs::rename(&stack, &retained).unwrap();
+        fs::create_dir(&stack).unwrap();
+        assert!(write_stack_name(&stack, "Spring"));
+        assert!(!store.mobile_gallery_drag_row_current(target.clone()));
+        assert!(!store.move_mobile_gallery_drag(held.clone(), None, None, Some(target.clone())));
+        assert!(!store.put_mobile_gallery_drag_onto(held.clone(), target));
+        assert!(Path::new(&c).is_dir());
+        assert_eq!(
+            fs::read(retained.join(name_of(Path::new(&hidden))).join(ARTWORK_FILE)).unwrap().as_slice(),
+            damaged
+        );
+
+        // A genuinely empty, freshly and explicitly aimed stack accepts the
+        // transfer even before its cell geometry arrives.
+        let current = store.capture_mobile_gallery_drag_row(row(&stack_text)).unwrap();
+        assert!(store.move_mobile_gallery_drag(held, None, None, Some(current)));
+        assert!(stack.join(name_of(Path::new(&c))).join(ARTWORK_FILE).is_file());
+        assert!(!Path::new(&c).exists());
+
+        // A named stack with an unreadable child can still accept insertion
+        // at an actual visible anchor; no unseen physical index is guessed.
+        let anchor = artwork(&store, "Visible anchor", None);
+        let partial = store.stack(vec![anchor]);
+        let hidden = store.new_folder(Some(partial.clone()));
+        fs::write(Path::new(&hidden).join(ARTWORK_FILE), damaged).unwrap();
+        let partial_target = store.capture_mobile_gallery_drag_row(row(&partial)).unwrap();
+        let visible = store.list(Some(partial.clone())).into_iter().next().unwrap();
+        let transfer = artwork(&store, "Transfer", None);
+        let transfer_source = store.capture_mobile_gallery_drag_row(row(&transfer)).unwrap();
+        assert!(store.move_mobile_gallery_drag(transfer_source, Some(visible), None, Some(partial_target)));
+        assert!(Path::new(&partial).join(name_of(Path::new(&transfer))).join(ARTWORK_FILE).is_file());
+        assert_eq!(fs::read(Path::new(&hidden).join(ARTWORK_FILE)).unwrap().as_slice(), damaged);
+
+        let onto_source = artwork(&store, "Onto source", None);
+        let onto_target = artwork(&store, "Onto target", None);
+        let source = store.capture_mobile_gallery_drag_row(row(&onto_source)).unwrap();
+        let target = store.capture_mobile_gallery_drag_row(row(&onto_target)).unwrap();
+        assert!(store.put_mobile_gallery_drag_onto(source, target));
+        assert!(store.list(None).iter().any(|entry| match entry {
+            GalleryEntry::Stack { artworks, .. } =>
+                artworks.iter().any(|artwork| artwork.name == "Onto source")
+                    && artworks.iter().any(|artwork| artwork.name == "Onto target"),
+            _ => false,
+        }));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
