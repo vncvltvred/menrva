@@ -62,14 +62,14 @@ case "$cmd" in
       [ "$arm" = 1 ] && [ "$intel" = 1 ] || exit 57
       cp "$CHECK_PROGRAM" "$3"; chmod +x "$3"
     elif [ "$1" = -info ]; then
-      [ "$#" = 2 ] && [ -x "$2" ] || exit 57
+      [ "$#" = 2 ] && [ "$2" = "$EXPECTED_UNIVERSAL" ] && [ -x "$2" ] || exit 57
     else
       # Apple's -verify_arch consumes every following argument as an architecture.
       # The input file must precede it; reject the previously accepted wrong order.
-      [ "$#" = 4 ] && [ -x "$1" ] && [ "$2" = -verify_arch ] &&
+      [ "$#" = 4 ] && [ "$1" = "$EXPECTED_UNIVERSAL" ] && [ -x "$1" ] && [ "$2" = -verify_arch ] &&
         [ "$3" = arm64 ] && [ "$4" = x86_64 ] || exit 57
-      printf 'lipo:verified both slices\n' >>"$TRACE"
       [ "${MOCK_FAIL:-}" != verify-arch ] || exit 58
+      printf 'lipo:verified both slices\n' >>"$TRACE"
     fi ;;
   strip|plutil|sleep) : ;;
   codesign)
@@ -120,7 +120,7 @@ rm -f "$work/mock-universal"
 mock_create "$intel_slice" "$arm_slice"; [ -x "$work/mock-universal" ]
 rm -f "$work/mock-universal"
 # Empty environment prevents accidental real credentials or signing receipt paths.
-common=("PATH=$mocks:/usr/bin:/bin" "HOME=$work/home" "RUNNER_TEMP=$work/temp" "TRACE=$work/trace" "CHECK_PROGRAM=$work/release-check" "GITHUB_ENV=$work/env" "GITHUB_STEP_SUMMARY=$work/summary" "GITHUB_OUTPUT=$work/output")
+common=("PATH=$mocks:/usr/bin:/bin" "HOME=$work/home" "RUNNER_TEMP=$work/temp" "TRACE=$work/trace" "CHECK_PROGRAM=$work/release-check" "EXPECTED_UNIVERSAL=$work/target/macos-package/Menrva.app/Contents/MacOS/menrva" "GITHUB_ENV=$work/env" "GITHUB_STEP_SUMMARY=$work/summary" "GITHUB_OUTPUT=$work/output")
 cert=("APPLE_CERTIFICATE_P12=Zml4dHVyZQ==" "APPLE_CERTIFICATE_PASSWORD=fixture-password")
 identity="APPLE_SIGN_IDENTITY=0123456789ABCDEF0123456789ABCDEF01234567"
 notary=("APPLE_API_KEY_P8=synthetic-fixture-key" "APPLE_API_KEY_ID=fixture-id" "APPLE_API_ISSUER=fixture-issuer")
@@ -183,7 +183,16 @@ for fail in verify-arch app-sign app-verify release-check hdiutil empty-dmg dmg-
   reset
   if package "${notary_package[@]}" "MOCK_FAIL=$fail"; then echo "unexpected package success $fail" >&2; exit 1; fi
   no_receipt
+  if [[ "$fail" = verify-arch ]]; then
+    if grep -Fqx -e 'lipo:verified both slices' -e 'app-sign' "$work/trace"; then echo 'premature verification trace'; exit 1; fi
+  fi
 done
+# Verify cannot pass against a different executable, even a same-byte fixture.
+reset
+if env -i "${common[@]}" "$mocks/lipo" "$work/release-check" -verify_arch arm64 x86_64; then
+  echo 'verified wrong executable' >&2; exit 1
+fi
+if grep -Fqx 'lipo:verified both slices' "$work/trace"; then echo 'wrong executable trace'; exit 1; fi
 reset; if package "$identity" "APPLE_API_KEY_PATH=$work/temp/fixture.p8"; then echo 'missing notary credentials accepted' >&2; exit 1; fi; no_receipt
 # Run the actual platform-summary shell block, including its upload-ID gate.
 # Extract only its precisely indented run body from the checked-in workflow.
@@ -206,4 +215,4 @@ report 123 developer-id-notarized; grep -Fq 'notarization ticket stapled and val
 report 123 ''; grep -Fq 'No recognized completed package signing receipt' "$work/summary"
 report '' developer-id-notarized; grep -Fq 'No universal DMG upload receipt.' "$work/summary"
 if grep -q 'Gatekeeper assessment passed' "$work/summary"; then echo 'claim without upload receipt' >&2; exit 1; fi
-printf 'macOS receipt tests passed: configuration, 3 simulated success modes, 14 package and 4 setup failures, 5 upload-summary cases, 10 creation controls\n'
+printf 'macOS receipt tests passed: configuration, 3 simulated success modes, 14 package and 4 setup failures, 5 upload-summary cases, 10 creation controls, wrong-executable and failed-verify trace controls\n'
