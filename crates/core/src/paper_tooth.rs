@@ -5,6 +5,8 @@
 //! generated or explicitly declared by the user, never inferred from
 //! a photograph or a height map. No water solver, actual paint mass,
 //! pigment chemistry, or measured paper/microscopy claim.
+pub mod surface_partition;
+
 use crate::{
     CanvasSession,
     colour_education::{decode, encode},

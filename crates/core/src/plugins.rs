@@ -6114,7 +6114,9 @@ mod tests {
 
     #[test]
     fn paper_tooth_native_active_plugin_height_capture_preserves_live_paper_and_other_maps() {
-        use crate::paper_tooth::{Error, Field, Fingerprint, Maps, Origin, Preset, Settings, response};
+        use crate::paper_tooth::{
+            Error, Field, Fingerprint, Maps, Origin, Preset, Settings, response, surface_partition,
+        };
         const PAPER: &str = INFINITE;
         let dir = store("paper-tooth-scientific-native");
         let plugins = featured_app(&dir, PAPER, "paper");
@@ -6152,6 +6154,24 @@ mod tests {
         fields.replace(Field::Height, shot.height).unwrap();
         assert_eq!(fields.get(Field::Absorption), previous.get(Field::Absorption));
         assert_eq!(fields.get(Field::Fiber), previous.get(Field::Fiber));
+        // The optional surface geometry study consumes the exact actual
+        // captured height, not the paper proxy response or a rendered color.
+        let check_partition = |height: &crate::paper_tooth::Map| {
+            let distribution = surface_partition::curve(height).unwrap();
+            assert_eq!(distribution.source, height.fingerprint());
+            for cut in [0, 64, 128, 192, 255, 256] {
+                let out = surface_partition::compare(height, cut).unwrap();
+                let count = height.pixels().iter().filter(|&&h| u16::from(h) >= cut).count() as u32;
+                assert_eq!(distribution.upper[usize::from(cut)], count);
+                assert_eq!(out.actual.upper.cells, count);
+                assert_eq!(out.rank_bands.upper.cells, count);
+                assert_eq!(
+                    out.actual.mask,
+                    height.pixels().iter().map(|&h| if u16::from(h) >= cut { 255 } else { 0 }).collect::<Vec<_>>()
+                );
+            }
+        };
+        check_partition(fields.get(Field::Height));
         let stamp = s.capture_tooth_brush().unwrap();
         let preview = response(&fields, &stamp, Settings::default()).unwrap();
         assert_eq!(preview.totals.delivered, preview.totals.absorbed + preview.totals.surface);
@@ -6180,6 +6200,7 @@ mod tests {
         assert!(a.receipt.picture_derived);
         assert_eq!(a.receipt.original_tile, Fingerprint::of(&live.tile));
         assert_ne!(a.receipt.original_tile, shot.receipt.original_tile);
+        check_partition(&a.height);
         assert_eq!(fields.get(Field::Absorption), previous.get(Field::Absorption));
         assert_eq!(fields.get(Field::Fiber), previous.get(Field::Fiber));
         assert_eq!(s.shared.lock().plugin_paper.as_ref(), Some(&live));
