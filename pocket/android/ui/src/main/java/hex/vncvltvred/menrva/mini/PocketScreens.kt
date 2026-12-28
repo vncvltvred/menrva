@@ -39,6 +39,53 @@ data class GalleryItem(
     val isStack: Boolean get() = stack || artworks.isNotEmpty()
 }
 
+/** The native listing's actual inventory status, not an inference that an
+ * unreadable or empty-looking stack is physically missing. */
+internal data class PocketGalleryPage(
+    val rows: List<GalleryItem>,
+    val complete: Boolean,
+    val emptyStack: Boolean = false,
+    val missingStack: Boolean = false,
+)
+
+/** Main-owned publication. Each request owns its exact visit, even on
+ * returning to A after B. Only the captured folder goes to the native worker. */
+internal class PocketGalleryListingOwner {
+    class Request(val visit: Any, val folder: String?)
+
+    sealed interface Outcome {
+        data class Show(val rows: List<GalleryItem>, val incomplete: Boolean) : Outcome
+        data object Unreadable : Outcome
+        data object ReturnToRoot : Outcome
+    }
+
+    private var pending: Request? = null
+
+    fun begin(visit: Any, folder: String?, screen: PocketScreen, session: Any?): Request? {
+        if (screen != PocketScreen.Gallery || session != null) return null
+        return Request(visit, folder).also { pending = it }
+    }
+
+    fun invalidate() {
+        pending = null
+    }
+
+    fun finish(
+        request: Request, visit: Any, folder: String?, screen: PocketScreen, session: Any?, page: PocketGalleryPage?,
+    ): Outcome? {
+        if (pending !== request || request.visit !== visit || request.folder != folder ||
+            screen != PocketScreen.Gallery || session != null
+        ) return null
+        pending = null
+        if (page == null) return Outcome.Unreadable
+        if (folder != null && page.rows.isEmpty() && page.missingStack) return Outcome.ReturnToRoot
+        // Mini keeps a genuinely empty stack open. A complete inventory can
+        // still project no rows if a child header was unreadable.
+        val uncertainEmpty = folder != null && page.rows.isEmpty() && !page.emptyStack
+        return Outcome.Show(page.rows, !page.complete || uncertainEmpty)
+    }
+}
+
 /** The gallery's (or a stack's) [entries] in their order: an artwork a cell, a stack one cell too. */
 fun galleryItems(entries: List<GalleryEntry>): List<GalleryItem> = entries.map { e ->
     when (e) {

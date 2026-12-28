@@ -10,6 +10,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
@@ -362,8 +363,18 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var screen by mutableStateOf<PocketScreen>(PocketScreen.Gallery)
         private set
 
-    var items by mutableStateOf<List<GalleryItem>>(emptyList())
+    var items by mutableStateOf<List<GalleryItem>>(emptyList(), referentialEqualityPolicy())
         private set
+
+    var galleryListingPending by mutableStateOf(false)
+        private set
+    var galleryListingIncomplete by mutableStateOf(false)
+        private set
+    var galleryVisit by mutableStateOf(Any())
+        private set
+    var galleryRowsOwner by mutableStateOf(Any())
+        private set
+    private val galleryListings = PocketGalleryListingOwner()
 
     /** Clone is open: the cluster's Paint button shows its glyph, lit. */
     var cloning by mutableStateOf(false)
@@ -372,13 +383,52 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var openStack by mutableStateOf<GalleryItem?>(null)
         private set
 
-    /** What the gallery lists: the open stack's artworks, or the gallery's own. */
-    private fun listed(): List<GalleryItem> {
-        val stack = openStack ?: return galleryItems(store.list(null))
-        // a stack emptied stays open, showing none (the phone keeps it); one gone itself: the gallery's own
-        if (File(stack.dir).isDirectory) return galleryItems(store.list(stack.dir))
-        openStack = null
-        return galleryItems(store.list(null))
+    private fun beginGalleryListing(): PocketGalleryListingOwner.Request? {
+        val request = galleryListings.begin(galleryVisit, openStack?.dir, screen, session) ?: return null
+        galleryListingPending = true
+        return request
+    }
+
+    private fun invalidateGalleryListing() {
+        galleryListings.invalidate()
+        galleryListingPending = false
+    }
+
+    private fun publishGalleryItems(rows: List<GalleryItem>) {
+        galleryRowsOwner = Any()
+        items = rows
+    }
+
+    /** A retained row callback belongs to the exact published list. */
+    internal fun ownsGalleryRow(owner: Any, item: GalleryItem): Boolean =
+        screen == PocketScreen.Gallery && session == null && galleryRowsOwner === owner &&
+            items.any { it === item }
+
+    /** Only the immutable admitted folder goes to IO. Changing route and
+     * showing or declaring the listing incomplete are Main-only actions. */
+    private suspend fun readGalleryListing(request: PocketGalleryListingOwner.Request) {
+        val page = withContext(Dispatchers.IO) {
+            runCatching {
+                val listing = store.listWithStatus(request.folder)
+                PocketGalleryPage(galleryItems(listing.entries), listing.complete, listing.emptyStack, listing.missingStack)
+            }.onFailure { Log.e(TAG, "reading the gallery", it) }.getOrNull()
+        }
+        val outcome = galleryListings.finish(request, galleryVisit, openStack?.dir, screen, session, page) ?: return
+        galleryListingPending = false
+        when (outcome) {
+            PocketGalleryListingOwner.Outcome.ReturnToRoot -> navigateGallery(null)
+            PocketGalleryListingOwner.Outcome.Unreadable -> galleryListingIncomplete = true
+            is PocketGalleryListingOwner.Outcome.Show -> {
+                galleryListingIncomplete = outcome.incomplete
+                publishGalleryItems(outcome.rows)
+            }
+        }
+    }
+
+    /** An accepted mutation refreshes the then-visible page, never the folder
+     * which was showing when the earlier mutation began. */
+    private suspend fun refreshAfterGalleryMutation() {
+        beginGalleryListing()?.let { readGalleryListing(it) }
     }
 
     /** New artworks go in the open stack, as the gallery shows them. */
@@ -618,9 +668,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refresh() {
-        viewModelScope.launch {
-            items = withContext(Dispatchers.IO) { listed() }
-        }
+        val request = beginGalleryListing() ?: return
+        viewModelScope.launch { readGalleryListing(request) }
     }
 
     /**
@@ -2248,7 +2297,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                     imported?.close()
                 }
             }
-            items = withContext(Dispatchers.IO) { listed() }
+            refreshAfterGalleryMutation()
             // a plugin is asked about here, on Prefs › Plugins' question
             came.firstOrNull { it.second == FileKind.Plugin }?.let { (uri, _) -> offerPlugin(uri, from) }
             if (came.any { it.second == FileKind.Brushes }) {
@@ -2458,14 +2507,16 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             val started = System.currentTimeMillis()
             deleting = Deleting(names[all.first()].orEmpty(), 0f)
             var kept: String? = null
-            items = withContext(Dispatchers.IO) {
-                all.forEachIndexed { i, dir ->
-                    deleting = Deleting(names[dir].orEmpty(), i.toFloat() / all.size)
-                    runCatching { store.deleteAll(listOf(dir))?.let { kept = it } }.onFailure { Log.e(TAG, "deleting an artwork", it) }
+            all.forEachIndexed { i, dir ->
+                deleting = Deleting(names[dir].orEmpty(), i.toFloat() / all.size)
+                val failure = withContext(Dispatchers.IO) {
+                    runCatching { store.deleteAll(listOf(dir)) }
+                        .onFailure { Log.e(TAG, "deleting an artwork", it) }.getOrNull()
                 }
-                deleting = deleting?.copy(done = 1f)
-                listed()
+                if (failure != null) kept = failure
             }
+            deleting = deleting?.copy(done = 1f)
+            refreshAfterGalleryMutation()
             delay((Deleting.SHOWN_MS - (System.currentTimeMillis() - started)).coerceAtLeast(0L))
             deleting = null
             kept?.let(::tell)
@@ -2477,7 +2528,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun canCopyEarlier(item: GalleryItem): Boolean = !item.isStack &&
         screen == PocketScreen.Gallery && session == null && !busy && !earlierCopyBusy &&
-        items.any { it.dir == item.dir && !it.isStack }
+        items.any { it === item && !it.isStack }
 
     fun askEarlierCopy(item: GalleryItem) {
         if (!canCopyEarlier(item)) return
@@ -2524,26 +2575,35 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     /** The artwork in [dir] moved to [to] in what the gallery shows without it: the open stack's (taken into it), or the gallery's own. */
     fun moveArtwork(dir: String, to: Int, into: String?) = gallery { store.moveEntry(dir, to.toLong(), into) }
 
-    /** A tap on a stack's cell: the gallery shows its artworks. */
-    fun showStack(stack: GalleryItem) {
-        if (!stack.isStack) return
+    private fun navigateGallery(stack: GalleryItem?) {
+        invalidateGalleryListing()
+        galleryVisit = Any()
         openStack = stack
+        galleryListingIncomplete = false
+        // The admitted stack's own child rows can appear immediately when it
+        // springs open during a drag. Going back cannot show the old stack.
+        publishGalleryItems(stack?.artworks.orEmpty())
         refresh()
+    }
+
+    /** A tap on a current stack's cell: the gallery shows its artworks. */
+    fun showStack(stack: GalleryItem) {
+        if (!stack.isStack || openStack != null || !ownsGalleryRow(galleryRowsOwner, stack)) return
+        navigateGallery(stack)
     }
 
     /** Back from a stack's artworks to the gallery. */
     fun closeStack() {
-        if (openStack == null) return
-        openStack = null
-        refresh()
+        if (openStack == null || screen != PocketScreen.Gallery || session != null) return
+        navigateGallery(null)
     }
 
     private fun gallery(change: () -> Unit) {
         viewModelScope.launch {
-            items = withContext(Dispatchers.IO) {
+            withContext(Dispatchers.IO) {
                 runCatching(change).onFailure { Log.e(TAG, "changing the gallery", it) }
-                listed()
             }
+            refreshAfterGalleryMutation()
         }
     }
 
@@ -2597,6 +2657,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             val safeMode = plugins.safeModeOffer
             if (safeMode == null) plugins.apply(made.first) else askSafeMode(safeMode)
             giveKeptColours(made.first)
+            invalidateGalleryListing()
+            galleryVisit = Any()
             session = made.first
             lightModel(made.first)
             // brush files brought in while no canvas was open, in either interface
@@ -2662,7 +2724,10 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         // what safe mode reads on the next start: plugins running while the app is in front
         plugins.plugins.setForeground(front)
         // what changed in a plugin's folder meanwhile (another app may write there) comes in
-        if (front && screen is PocketScreen.Gallery) galleryShown()
+        if (front && screen is PocketScreen.Gallery) {
+            refresh()
+            galleryShown()
+        }
         val s = session ?: return
         s.setShown(front)
         // (the system may end the app while it is away: its brushes and their sliders are kept too)
@@ -2802,6 +2867,10 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         if (s != null) keepColour(s)
         val waitFor = released
         canvasInfoOpen = false
+        invalidateGalleryListing()
+        galleryVisit = Any()
+        galleryRowsOwner = Any()
+        galleryListingIncomplete = false
         screen = backFrom(canvas) ?: PocketScreen.Gallery
         session = null
         followStrokeSound()
@@ -2838,6 +2907,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
                 after?.invoke()
             }
         } else {
+            refresh()
             after?.invoke()
         }
     }
