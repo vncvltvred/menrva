@@ -1018,6 +1018,106 @@ mod tests {
     }
 
     #[test]
+    fn munsell_native_spectral_tiny_rms_calculate_copy_and_unrepresentable_refusal() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir =
+            Scratch(std::env::temp_dir().join(format!("menrva-spectral-small-rms-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let mut b = [0.; N];
+        b[79] = 3e-200;
+        b[80] = 4e-200;
+        let mut weights = [[0.; 3]; N];
+        weights[0] = [1., 0., 0.];
+        weights[1] = [0., 1., 0.];
+        weights[2] = [0., 0., 1.];
+        let inputs = [
+            (Slot::A, csv_scalar("wavelength_nm,reflectance_fraction", [0.; N])),
+            (Slot::B, csv_scalar("wavelength_nm,reflectance_fraction", b)),
+            (Slot::ReferenceLight, csv_scalar("wavelength_nm,relative_spd", [1.; N])),
+            (Slot::ReferenceObserver, csv_obs(weights)),
+        ];
+        let ctx = Context::default();
+        crate::look::install_fonts(&ctx);
+        let mut s = SpectralState::default();
+        resolution_frame(&ctx, &mut s, vec![]);
+        resolution_frame(&ctx, &mut s, vec![]);
+        let import = |s: &mut SpectralState, slot: Slot, path: &Path| {
+            let i = slot.index();
+            let at = s.hits.slots[i].unwrap().center();
+            resolution_click(&ctx, s, at);
+            assert_eq!(s.active, slot);
+            s.drafts[i] = Draft {
+                path: path.to_string_lossy().into_owned(),
+                name: format!("Original numerical small RMS fixture {i}"),
+                geometry: Geometry::FortyFive0,
+                backing: Backing::Opaque,
+                uv: Uv::Controlled,
+                setup: "Independent numerical fixture".into(),
+                origin: Origin::Synthetic,
+                ..Default::default()
+            };
+            resolution_frame(&ctx, s, vec![]);
+            if slot.reflectance() {
+                let at = s.hits.confirm.unwrap().center();
+                resolution_click(&ctx, s, at);
+                assert!(s.drafts[i].confirmation.is_some());
+            }
+            let at = s.hits.import.unwrap().center();
+            resolution_click(&ctx, s, at);
+            assert!(s.present(slot), "{:?}", s.notice[i]);
+        };
+        for (slot, bytes) in inputs {
+            let path = dir.0.join(format!("source{}.csv", slot.index()));
+            std::fs::write(&path, bytes).unwrap();
+            import(&mut s, slot, &path);
+        }
+        assert_eq!(s.samples[1].as_ref().unwrap().values(), &b);
+        let before = s.samples.clone();
+        let at = s.hits.calculate.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let report = s.report.unwrap().reference.unwrap();
+        let wanted = 5e-200 / 9.;
+        assert!((report.rms_reflectance_delta / wanted - 1.).abs() < 2e-15);
+        assert_eq!(report.response_l2, 0.);
+        assert_eq!(report.max_reflectance_delta, 4e-200);
+        assert!(report.cie.is_none());
+        let at = s.hits.copy.unwrap().center();
+        let out = resolution_click(&ctx, &mut s, at);
+        let copied =
+            out.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t) } else { None }).unwrap();
+        assert!(copied.contains("Reflectance max absolute difference 4.000000000e-200, RMS 5.555555556e-201"));
+        assert!(copied.contains("Response L2 0.000000000"));
+        assert!(copied.contains("No standardized CIE Lab"));
+        assert_eq!(s.samples, before);
+        // Another actual independently imported CSV carries a positive
+        // sparse subnormal fraction, whose RMS itself rounds to zero.
+        let mut single = [0.; N];
+        single[79] = f64::from_bits(1);
+        let path = dir.0.join("unrepresentable.csv");
+        std::fs::write(&path, csv_scalar("wavelength_nm,reflectance_fraction", single)).unwrap();
+        import(&mut s, Slot::B, &path);
+        assert!(s.report.is_none());
+        assert_eq!(s.samples[1].as_ref().unwrap().values()[79].to_bits(), 1);
+        let at = s.hits.calculate.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        assert_eq!(s.report.unwrap().reference, Err(Error::RmsPrecision));
+        let at = s.hits.copy.unwrap().center();
+        let out = resolution_click(&ctx, &mut s, at);
+        let copied =
+            out.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t) } else { None }).unwrap();
+        assert!(copied.contains(Error::RmsPrecision.message()));
+        assert!(!copied.contains("RMS 0.000000000"));
+        assert_eq!(s.samples[0], before[0]);
+        eprintln!("NATIVE SPECTRAL SMALL RMS ACTUAL CSV ADMISSION CALCULATION AND COPY EXECUTED");
+    }
+
+    #[test]
     fn munsell_native_spectral_grid_one_sample_import_phase_copy_and_source_custody() {
         struct Scratch(PathBuf);
         impl Drop for Scratch {

@@ -188,6 +188,7 @@ pub enum Error {
     Method,
     Origin,
     Normalization,
+    RmsPrecision,
 }
 impl Error {
     pub fn message(self) -> &'static str {
@@ -217,6 +218,9 @@ impl Error {
             Self::Normalization => {
                 "No adequate positive overlap with the second matching function, or condition exceeded bounded numerical normalization range."
             }
+            Self::RmsPrecision => crate::tr(
+                "Positive reflectance differences have an RMS below representable nonzero numerical precision. No pair result admitted.",
+            ),
         }
     }
 }
@@ -458,24 +462,32 @@ pub struct PairResult {
     pub rms_reflectance_delta: f64,
     pub cie: Option<CieDifference>,
 }
+/// Compact sampled numerical readout only. Keep ordinary fixed precision
+/// and show truly nonzero values that would round to zero in scientific
+/// notation. This is not an uncertainty or detectability threshold.
+pub fn sampled_metric_text(value: f64, decimals: u8) -> String {
+    displayed_rounded(value, usize::from(decimals.min(9)), false)
+}
 impl PairResult {
     pub fn description(self) -> String {
-        let xyz = |v: Triple| format!("{:.9}, {:.9}, {:.9}", v[0], v[1], v[2]);
+        let number = |v| sampled_metric_text(v, 9);
+        let xyz = |v: Triple| v.map(number).join(", ");
         let mut out = format!(
-            "Normalized three-channel white: {}\nA: {}\nB: {}\nB−A: {}\nResponse L2 {:.9} (not a perceptual metric)\nReflectance max absolute difference {:.9}, RMS {:.9} (fractions)",
+            "Normalized three-channel white: {}\nA: {}\nB: {}\nB−A: {}\nResponse L2 {} (not a perceptual metric)\nReflectance max absolute difference {}, RMS {} (fractions)", // i18n: literal — canonical scientific receipt.
             xyz(self.white),
             xyz(self.a),
             xyz(self.b),
             xyz(self.delta),
-            self.response_l2,
-            self.max_reflectance_delta,
-            self.rms_reflectance_delta
+            number(self.response_l2),
+            number(self.max_reflectance_delta),
+            number(self.rms_reflectance_delta)
         );
         if let Some(c) = self.cie {
-            out.push_str(&format!("\nHash-verified CIE observer, sampled XYZ and common-white Lab: A {}; B {}; ΔE00 {:.6}, ΔE76 {:.6} (rounded numerical values, no universal perceptual tolerance)",xyz(c.a_lab),xyz(c.b_lab),c.de00,c.de76));
+            out.push_str(&format!("\nHash-verified CIE observer, sampled XYZ and common-white Lab: A {}; B {}; ΔE00 {}, ΔE76 {} (rounded numerical values, no universal perceptual tolerance)",xyz(c.a_lab),xyz(c.b_lab),sampled_metric_text(c.de00,6),sampled_metric_text(c.de76,6))); // i18n: literal — canonical scientific receipt.
         } else {
             out.push_str("\nNo standardized CIE Lab or ΔE00: observer not hash-verified CIE, or white unsuitable. Relative responses alone do not imply perceptual distance.");
         }
+        out.push_str("\nNumerical readouts rounded for display; nonzero values that would disappear use scientific notation. Tiny residuals may reflect arithmetic roundoff, not instrument precision."); // i18n: literal — canonical scientific receipt.
         out
     }
 }
@@ -550,6 +562,18 @@ fn compare_values(a: &[f64; N], b: &[f64; N], light: &Illuminant, observer: &Obs
         max_delta = max_delta.max(d.abs());
         sum_sq += d * d;
     }
+    let mean_sq = sum_sq / N as f64;
+    let rms = if max_delta == 0.0 || mean_sq.is_normal() {
+        // Preserve the incumbent ordinary path bit-for-bit, including
+        // true identical spectra.
+        mean_sq.sqrt()
+    } else {
+        // Each ratio is in [-1,1], with at least one magnitude 1.
+        // Dividing before squaring avoids a subnormal/zero square of a
+        // real, already representable reflectance difference.
+        let scaled: f64 = a.iter().zip(b).map(|(&a, &b)| ((a - b) / max_delta).powi(2)).sum();
+        max_delta * (scaled / N as f64).sqrt()
+    };
     let k = table.k;
     let mut white = table.sums.map(|n| n * k);
     white[1] = 100.0;
@@ -571,6 +595,11 @@ fn compare_values(a: &[f64; N], b: &[f64; N], light: &Illuminant, observer: &Obs
     } else {
         None
     };
+    if max_delta > 0.0 && rms == 0.0 {
+        // A real RMS can itself round to zero after division by sqrt(N).
+        // Keep existing normalization/observer refusal precedence.
+        return Err(Error::RmsPrecision);
+    }
     Ok(PairResult {
         white,
         a,
@@ -578,7 +607,7 @@ fn compare_values(a: &[f64; N], b: &[f64; N], light: &Illuminant, observer: &Obs
         delta,
         response_l2: l2,
         max_reflectance_delta: max_delta,
-        rms_reflectance_delta: (sum_sq / N as f64).sqrt(),
+        rms_reflectance_delta: rms,
         cie,
     })
 }
@@ -942,6 +971,102 @@ mod tests {
             compare_appearance(&a, &a, &light, &observer, ViewingConditions::default()),
             Err(SpectralAppearanceError::Observer)
         );
+    }
+
+    #[test]
+    fn spectral_pair_scaled_rms_preserves_representable_residual_and_explicit_refusal() {
+        let a = rho([0.0; N]);
+        let observer = toy();
+        let light = lamp([1.0; N]);
+        let tiny = 1e-200_f64;
+        let mut sparse = [0.; N];
+        // Two real admitted samples outside the toy observer support.
+        // The relative response legitimately matches, but spectral
+        // reflectance RMS is 5*tiny/9, not zero.
+        sparse[79] = 3. * tiny;
+        sparse[80] = 4. * tiny;
+        let b = rho(sparse);
+        assert_eq!(*b.values(), sparse);
+        assert_eq!(sparse[79].powi(2) + sparse[80].powi(2), 0.0, "former mean-square loss");
+        let p = compare_pair(&a, &b, &light, &observer).unwrap();
+        assert_eq!(p.response_l2, 0.0);
+        assert_eq!(p.max_reflectance_delta, 4. * tiny);
+        let expected = 5. * tiny / 9.;
+        assert!((p.rms_reflectance_delta / expected - 1.).abs() < 2e-15);
+        assert!(p.rms_reflectance_delta > 0. && p.cie.is_none());
+        let text = p.description();
+        assert!(text.contains("Reflectance max absolute difference 4.000000000e-200, RMS 5.555555556e-201"));
+        assert!(text.contains("Response L2 0.000000000"));
+        assert_eq!(
+            compare_pair(&b, &a, &light, &observer).unwrap().rms_reflectance_delta.to_bits(),
+            p.rms_reflectance_delta.to_bits()
+        );
+        assert_eq!(compare_pair(&a, &a, &light, &observer).unwrap().rms_reflectance_delta, 0.);
+
+        // Normal small values with a subnormal mean square also avoid
+        // its quantized square root. Dense all-band residuals are direct.
+        let near = 1e-155_f64;
+        assert!((near * near).is_subnormal());
+        for value in [near, tiny] {
+            let p = compare_pair(&a, &rho([value; N]), &light, &observer).unwrap();
+            assert_eq!(p.rms_reflectance_delta.to_bits(), value.to_bits());
+        }
+        let min = f64::from_bits(1);
+        let dense = rho([min; N]);
+        assert_eq!(*dense.values(), [min; N]);
+        assert_eq!(compare_pair(&a, &dense, &light, &observer).unwrap().rms_reflectance_delta.to_bits(), 1);
+        let mut single = [0.; N];
+        single[79] = min;
+        let single = rho(single);
+        assert_eq!(single.values()[79], min);
+        assert_eq!(compare_pair(&a, &single, &light, &observer), Err(Error::RmsPrecision));
+        // sqrt(count/81) crosses half of the smallest subnormal at
+        // exactly 21 active bands; no arbitrary cutoff or floor.
+        for count in [20usize, 21] {
+            let mut bands = [0.; N];
+            bands[..count].fill(min);
+            let result = compare_pair(&a, &rho(bands), &light, &observer);
+            if count == 20 {
+                assert_eq!(result, Err(Error::RmsPrecision));
+            } else {
+                assert_eq!(result.unwrap().rms_reflectance_delta.to_bits(), 1);
+            }
+        }
+
+        // Ordinary path is unchanged at its exact incumbent rounding.
+        let mut ordinary = [0.; N];
+        ordinary[79] = 0.3;
+        ordinary[80] = 0.4;
+        let previous = ((0.3_f64 * 0.3 + 0.4_f64 * 0.4) / N as f64).sqrt();
+        let ordinary = compare_pair(&a, &rho(ordinary), &light, &observer).unwrap();
+        assert_eq!(ordinary.rms_reflectance_delta.to_bits(), previous.to_bits());
+        assert_eq!(sampled_metric_text(0., 9), "0.000000000");
+        assert_eq!(sampled_metric_text(-0., 9), "0.000000000");
+        eprintln!("NATIVE SPECTRAL REPRESENTABLE REFLECTANCE RMS AND TRUE UNDERFLOW REFUSAL EXECUTED");
+    }
+
+    #[test]
+    fn spectral_holdout_scaled_rms_preserves_actual_phase_rank() {
+        use grid_resolution::{SamplingGrid, study};
+        let mut values = [0.; N];
+        values[21] = 9e-200;
+        let source = rho(values);
+        let before = source.clone();
+        let l = lamp([1.; N]);
+        let o = toy();
+        let grid = SamplingGrid::new(20, 0).unwrap();
+        let result = study(&source, &l, &o, grid).unwrap();
+        assert_eq!(result.comparison.response_l2, 0.);
+        assert!((result.comparison.rms_reflectance_delta / 1e-200 - 1.).abs() < 2e-15);
+        let worst = result.worst_rms().unwrap();
+        // The phase retaining the narrow band linearly spreads it to
+        // six neighbors. Their relative errors 3/4,1/2,1/4 on each
+        // side have sum squares 7/4; all other phases omit one band.
+        assert_eq!(worst.grid.phase_nm(), 5);
+        assert!((worst.comparison.rms_reflectance_delta / (1e-200 * 1.75_f64.sqrt()) - 1.).abs() < 2e-15);
+        assert_eq!(source, before);
+        assert_eq!(result.worst_response().unwrap().grid.phase_nm(), 0, "response tie retained");
+        eprintln!("NATIVE SPECTRAL HOLDOUT SMALL RMS ACTUAL PHASE RANK EXECUTED");
     }
 
     #[test]

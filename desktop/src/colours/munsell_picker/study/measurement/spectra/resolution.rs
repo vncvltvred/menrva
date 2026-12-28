@@ -5,7 +5,7 @@ use super::*;
 use menrva_core::munsell::spectral::{
     STEP_NM,
     grid_resolution::{self as grid, SamplingGrid, Study},
-    wavelengths,
+    sampled_metric_text, wavelengths,
 };
 use std::fmt::Write as _;
 
@@ -251,23 +251,24 @@ impl ResolutionPanel {
         ui.separator();
         ui.strong(format!("All {} tested phases on this record", s.phases.len()));
         if let Some(p) = s.worst_response() {
-            ui.label(format!(
-                "Largest relative-response L2 {:.7} at phase {} nm (not a perceptual metric).",
-                p.comparison.response_l2,
-                p.grid.phase_nm()
+            ui.label(menrva_core::trf(
+                "Largest relative-response L2 {0} at phase {1} nm (not a perceptual metric).",
+                &[("0", &sampled_metric_text(p.comparison.response_l2, 7)), ("1", &p.grid.phase_nm())],
             ));
         }
         if let Some(p) = s.worst_rms() {
-            ui.label(format!(
-                "Largest sample RMS difference {:.7} at phase {} nm.",
-                p.comparison.rms_reflectance_delta,
-                p.grid.phase_nm()
+            ui.label(menrva_core::trf(
+                "Largest sample RMS difference {0} at phase {1} nm.",
+                &[("0", &sampled_metric_text(p.comparison.rms_reflectance_delta, 7)), ("1", &p.grid.phase_nm())],
             ));
         }
         if let Some(p) = s.worst_cie()
             && let Some(v) = p.comparison.cie
         {
-            ui.label(format!("Largest sampled ΔE00 {:.7} at phase {} nm.", v.de00, p.grid.phase_nm()));
+            ui.label(menrva_core::trf(
+                "Largest sampled ΔE00 {0} at phase {1} nm.",
+                &[("0", &sampled_metric_text(v.de00, 7)), ("1", &p.grid.phase_nm())],
+            ));
         } else {
             ui.small("No standardized ΔE00: exact CIE observer and suitable sampled white required.");
         }
@@ -276,16 +277,20 @@ impl ResolutionPanel {
                 let c = p.comparison;
                 let d = c
                     .cie
-                    .map(|v| format!("ΔE00 {:.6}; ΔE76 {:.6}", v.de00, v.de76))
+                    .map(|v| {
+                        format!("ΔE00 {}; ΔE76 {}", sampled_metric_text(v.de00, 6), sampled_metric_text(v.de76, 6))
+                    })
                     .unwrap_or_else(|| "CIE metrics unavailable".into());
-                ui.small(format!(
-                    "Phase {} nm · {} retained · max {:.6} · RMS {:.6} · response L2 {:.6} · {}",
-                    p.grid.phase_nm(),
-                    p.retained_count,
-                    c.max_reflectance_delta,
-                    c.rms_reflectance_delta,
-                    c.response_l2,
-                    d
+                ui.small(menrva_core::trf(
+                    "Phase {0} nm · {1} retained · max {2} · RMS {3} · response L2 {4} · {5}",
+                    &[
+                        ("0", &p.grid.phase_nm()),
+                        ("1", &p.retained_count),
+                        ("2", &sampled_metric_text(c.max_reflectance_delta, 6)),
+                        ("3", &sampled_metric_text(c.rms_reflectance_delta, 6)),
+                        ("4", &sampled_metric_text(c.response_l2, 6)),
+                        ("5", &d),
+                    ],
                 ));
             }
         });
