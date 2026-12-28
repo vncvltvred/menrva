@@ -30,6 +30,8 @@ mod pressure_squeeze_tests;
 mod relief_contact_tests;
 #[cfg(test)]
 mod settled_stamp_tests;
+#[cfg(test)]
+mod tool_choice_tests;
 pub use bound::{BoundWetInfo, CureSettings, WetCohortReceipt};
 pub(crate) use bound::{InfoCache, Preparation};
 use menrva_engine::oil_bristle_continuous::{self as continuous, Footprint};
@@ -420,6 +422,9 @@ pub(crate) struct Pending {
     preparation: Option<Preparation>,
     binding: Option<MaterialBinding>,
     paper: Option<path::paper::PaperContact>,
+    /// The tool actually admitted at pen down; the next selected or
+    /// temporarily borrowed tool does not reclassify this settled stroke.
+    tool: ToolKind,
     pointer: Pointer,
     diameter: f32,
     opacity: f32,
@@ -604,7 +609,11 @@ impl State {
         }
     }
     fn wet_common_reason(&self) -> Option<&'static str> {
-        if self.tool != ToolKind::Paint {
+        self.wet_common_reason_for_tool(self.tool)
+    }
+
+    fn wet_common_reason_for_tool(&self, tool: ToolKind) -> Option<&'static str> {
+        if tool != ToolKind::Paint {
             return Some("Choose Paint for Wet Material.");
         }
         if !crate::layer_store::oil_encoding(&self.doc) {
@@ -655,7 +664,11 @@ impl State {
         None
     }
     fn wet_reason_for(&self, prepared: Option<&Preparation>) -> Option<&'static str> {
-        if let Some(why) = self.wet_common_reason() {
+        self.wet_reason_for_tool(prepared, self.tool)
+    }
+
+    fn wet_reason_for_tool(&self, prepared: Option<&Preparation>, tool: ToolKind) -> Option<&'static str> {
+        if let Some(why) = self.wet_common_reason_for_tool(tool) {
             return Some(why);
         }
         let canvas = self.canvas.as_ref()?;
@@ -811,6 +824,7 @@ impl State {
             preparation,
             binding,
             paper,
+            tool: self.tool,
             pointer: pointer.into(),
             diameter,
             opacity: sliders.opacity.clamp(0., 1.),
@@ -904,7 +918,12 @@ impl State {
         {
             return Err("Wet Material stroke target or explicit recipe changed.".into());
         }
-        if let Some(why) = self.wet_reason() {
+        // A valid Pending already began with the Paint tool. A directly
+        // chosen next tool or the pen button's temporary borrow may have
+        // changed the live selector meanwhile, just as with a dry builder.
+        // Recheck every current document/owner constraint, but use the
+        // actual admitted stroke's tool rather than the next stroke's.
+        if let Some(why) = self.wet_reason_for_tool(self.wet_preparation.as_ref(), p.tool) {
             return Err(why.into());
         }
         self.flush();

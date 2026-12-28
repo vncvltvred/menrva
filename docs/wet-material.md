@@ -36,9 +36,14 @@ pigment identities or fresh wet paint.
    it does not clear or convert an ordinary layer. A compatible existing
    material owner can continue. The Wet badge on Paint indicates the active mode. Paint with the native pen/finger input and
    the size and opacity sliders. Current contact is capped at a 48-pixel
-   nominal diameter; bounded complete strokes commit on lift. The source
-   captures every admitted native dab at actual canvas resolution, using
-   the compact stroke footprint with the necessary neighbor halo.
+   nominal diameter; bounded complete strokes commit on lift. A stroke
+   admitted with Paint keeps that tool if the next tool is chosen or
+   temporarily borrowed before lift. A new Erase or Smudge stroke in this
+   mode is still refused; change back to Paint or explicitly exit Wet
+   Material before ordinary erasing or smudging. All current document and
+   material-owner admission checks still apply to the completing stroke.
+   The source captures every admitted native dab at actual canvas resolution,
+   using the compact stroke footprint with the necessary neighbor halo.
 4. Optional **Pressure-sensitive paper reach** requires both continuous bristle contact and the active native Paper tooth. It uses the actual settled bristle's normalized contact load, not stamp alpha/opacity, to extend virtual contact below the original paper peak. Non-pressure pointers keep the bristle model's existing full-load convention. Only the tooth branch changes; the prior soft grain, zero-tooth and zero-strength controls retain their old behavior. A flat support has no pressure-dependent tooth relief. It is not measured force or micrometer depth, absorption, paint-film indentation, or any additional paint budget. The setting is off by default and is session-only; palette-only and chronological native paint use the same contact gate. A changed/missing paper or noncontinuous geometry refuses the operation rather than guessing a load.
 5. Overlap distinct wet strokes to pick up, move and redeposit actual stock.
    A zero-charge brush only moves or picks up existing mobile stock.
