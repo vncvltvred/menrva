@@ -121,6 +121,10 @@ The separate [Pigment cluster population worksheet](pigment-population-study.md)
 compares prescribed equal-size mergers and binary splits while conserving
 exact primary-particle stock. It does not infer real paint kinetics,
 particle diameters, viscosity or optical response.
+The [Evaporation counterflow ledger](evaporation-counterflow-study.md)
+compares depth-dependent nonvolatile tracer transport at identical
+net volume replenishment with a prescribed, fully closed four-face
+loop. It predicts neither a Marangoni velocity nor a final ring deposit.
 
 **Paper / Tooth** uses independent bounded height, absorption and axial fiber
 fields. It can import explicitly declared numeric maps, or read the actual

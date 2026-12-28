@@ -7,6 +7,8 @@ use menrva_core::{
 };
 mod channel_energy;
 use channel_energy::ChannelEnergyPanel;
+mod counterflow;
+use counterflow::CounterflowPanel;
 mod curvature;
 use curvature::CurvaturePanel;
 mod cyanotype_curve;
@@ -66,9 +68,10 @@ enum Page {
     PaperStrain,
     Flocculation,
     ChannelEnergy,
+    Counterflow,
 }
 impl Page {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -90,6 +93,7 @@ impl Page {
         Self::PaperStrain,
         Self::Flocculation,
         Self::ChannelEnergy,
+        Self::Counterflow,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -114,6 +118,7 @@ impl Page {
             Self::PaperStrain => tr("Paper dimensional strain"),
             Self::ChannelEnergy => tr("Channel crack energy"),
             Self::Flocculation => tr("Pigment clusters"),
+            Self::Counterflow => tr("Evaporation counterflow"),
         }
     }
 }
@@ -147,6 +152,7 @@ pub(crate) struct FilmPanel {
     paper_strain: PaperStrainPanel,
     channel_energy: ChannelEnergyPanel,
     flocculation: FlocculationPanel,
+    counterflow: CounterflowPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -184,6 +190,7 @@ impl Default for FilmPanel {
             paper_strain: PaperStrainPanel::default(),
             channel_energy: ChannelEnergyPanel::default(),
             flocculation: FlocculationPanel::default(),
+            counterflow: CounterflowPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -256,6 +263,7 @@ impl FilmPanel {
             Page::PaperStrain => self.paper_strain.show(ui),
             Page::ChannelEnergy => self.channel_energy.show(ui),
             Page::Flocculation => self.flocculation.show(ui),
+            Page::Counterflow => self.counterflow.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -504,6 +512,7 @@ mod tests {
         let rheology_before = panel.thixotropy.evidence();
         let channel_before = panel.channel_energy.evidence();
         let population_before = panel.flocculation.evidence().clone();
+        let counterflow_before = panel.counterflow.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
         let shrinkage_before = panel.shrinkage.evidence();
@@ -528,6 +537,7 @@ mod tests {
             Page::DirectionalGloss,
             Page::Flocculation,
             Page::ChannelEnergy,
+            Page::Counterflow,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -543,6 +553,11 @@ mod tests {
             assert!(!output.shapes.is_empty());
             assert_eq!(panel.page, target);
             assert_eq!(panel.film, before, "navigation does not rewrite virtual sample");
+            assert_eq!(
+                panel.counterflow.evidence(),
+                counterflow_before,
+                "navigation does not evaluate the counterflow ledger"
+            );
             assert_eq!(
                 panel.channel_energy.evidence(),
                 channel_before,
