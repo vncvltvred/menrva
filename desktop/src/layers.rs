@@ -12,7 +12,7 @@
 use menrva_core::tr;
 
 use crate::scroll::{RowDrag, ScrollArea};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
@@ -117,6 +117,20 @@ struct VersionMapWork {
     cloned_capacity: usize,
     row_lookups: usize,
     row_values: usize,
+}
+
+// Actual ordinary row relationship work. The former branch scans the
+// original snapshot; the indexed branch uses the same production closure.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MaskMembershipWork {
+    indexed_rows: usize,
+    owners: usize,
+    capacity: usize,
+    queries: usize,
+    scan_visits: usize,
+    index_queries: usize,
+    empty_queries: usize,
 }
 
 /// Closed group rows borrow the immutable per-show LayerInfo snapshot.
@@ -325,6 +339,10 @@ pub struct Layers {
     /// Where the dragged row was drawn last (for the tests to see it under the pointer).
     #[cfg(test)]
     dragged_drawn: Option<Rect>,
+    #[cfg(test)]
+    former_mask_membership: bool,
+    #[cfg(test)]
+    mask_membership_work: MaskMembershipWork,
     #[cfg(test)]
     former_closed_contents: bool,
     #[cfg(test)]
@@ -635,7 +653,42 @@ impl Layers {
         // a closed group's layers are left out
         let collapsed: Vec<u64> =
             layers.iter().filter(|l| l.kind == LayerType::Group && l.collapsed).map(|l| l.id).collect();
-        let parents: HashMap<u64, Option<u64>> = layers.iter().map(|l| (l.id, l.parent)).collect();
+        // This snapshot already needs a pass to collect parents. Collect
+        // actual mask owners in that same pass, without an extra source
+        // traversal per row height and RowLook. Documents without masks
+        // do not allocate a set, and need no hash lookup to answer false.
+        let mut mask_parents = HashSet::new();
+        #[cfg(test)]
+        let former_mask_membership = self.former_mask_membership;
+        #[cfg(test)]
+        let mask_work = std::cell::Cell::new(MaskMembershipWork::default());
+        let parents: HashMap<u64, Option<u64>> = layers
+            .iter()
+            .map(|l| {
+                #[cfg(test)]
+                {
+                    if former_mask_membership {
+                        return (l.id, l.parent);
+                    }
+                    let mut work = mask_work.get();
+                    work.indexed_rows += 1;
+                    mask_work.set(work);
+                }
+                if l.kind == LayerType::Mask
+                    && let Some(owner) = l.parent
+                {
+                    mask_parents.insert(owner);
+                }
+                (l.id, l.parent)
+            })
+            .collect();
+        #[cfg(test)]
+        {
+            let mut work = mask_work.get();
+            work.owners = mask_parents.len();
+            work.capacity = mask_parents.capacity();
+            mask_work.set(work);
+        }
         let hidden = |l: &LayerInfo| {
             let mut at = l.parent;
             for _ in 0..64 {
@@ -667,7 +720,27 @@ impl Layers {
                 l
             }))
         };
-        let masked = |l: &LayerInfo| layers.iter().any(|m| m.kind == LayerType::Mask && m.parent == Some(l.id));
+        let indexed_masked = |l: &LayerInfo| !mask_parents.is_empty() && mask_parents.contains(&l.id);
+        #[cfg(not(test))]
+        let masked = indexed_masked;
+        #[cfg(test)]
+        let masked = |l: &LayerInfo| {
+            let mut work = mask_work.get();
+            work.queries += 1;
+            let present = if former_mask_membership {
+                // Literal former predicate and its actual short-circuit visits.
+                layers.iter().any(|m| {
+                    work.scan_visits += 1;
+                    m.kind == LayerType::Mask && m.parent == Some(l.id)
+                })
+            } else {
+                work.index_queries += 1;
+                work.empty_queries += usize::from(mask_parents.is_empty());
+                indexed_masked(l)
+            };
+            mask_work.set(work);
+            present
+        };
         // a closed group's row grows as it closes
         let height_of = |l: &LayerInfo| match l.kind {
             LayerType::Group => {
@@ -1045,6 +1118,10 @@ impl Layers {
             }
         }
         self.locked.show(ctx, look);
+        #[cfg(test)]
+        {
+            self.mask_membership_work = mask_work.get();
+        }
         match hang {
             panel::Hang::Button(_) => rect,
             panel::Hang::Floating(window) => window,
@@ -4344,6 +4421,155 @@ mod tests {
         assert!(after.iter().any(|l| l.id == closed_inner && l.collapsed));
         assert!(borrowed.row(owner).is_positive());
         assert_eq!(borrowed.row(ids[23]), Rect::NOTHING);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_layer_mask_membership_index_keeps_exact_rows_and_bounds_snapshot_visits() {
+        const COUNT: usize = 128;
+        let gpu = menrva_gpu::Gpu::headless().expect("native mask membership thumbnails");
+        let session = CanvasSession::new(32, 32);
+        let mut ids = vec![session.layers()[0].id];
+        for _ in 1..COUNT {
+            let id = session.add_layer();
+            assert_ne!(id, 0);
+            ids.push(id);
+        }
+        let owner = ids[COUNT - 1];
+        let other = ids[COUNT - 2];
+        session.use_gpu(gpu.clone());
+        session.show_in(200, 200);
+        assert!(session.select_layer(owner));
+        session.set_color(0.73, 0.18, 0.51);
+        assert!(session.fill_layer(owner));
+        assert!(session.set_layer_alpha_lock(owner, true));
+        gpu.flush();
+        assert!(session.desktop_thumbnail_work_allowed());
+        let mut former = PanelRun::unshown(std::sync::Arc::clone(&session));
+        former.layers.former_mask_membership = true;
+        let mut indexed = PanelRun::unshown(std::sync::Arc::clone(&session));
+        let capture = |run: &mut PanelRun| {
+            let output = run.frame_output(Vec::new());
+            (output, run.layers.mask_membership_work)
+        };
+        let work = |old: MaskMembershipWork, new: MaskMembershipWork, rows, owners| {
+            assert_eq!(
+                (old.indexed_rows, old.owners, old.capacity, old.index_queries, old.empty_queries),
+                (0, 0, 0, 0, 0)
+            );
+            assert_eq!(old.queries, new.queries);
+            assert_eq!(new.indexed_rows, rows);
+            assert_eq!(new.owners, owners);
+            assert_eq!(new.index_queries, new.queries);
+            assert_eq!(new.scan_visits, 0);
+            if owners == 0 {
+                assert_eq!(new.capacity, 0);
+                assert_eq!(new.empty_queries, new.queries);
+                assert_eq!(old.scan_visits, old.queries * rows);
+            } else {
+                assert!(new.capacity >= owners);
+                assert_eq!(new.empty_queries, 0);
+                assert!(old.scan_visits > old.queries);
+            }
+        };
+        for _ in 0..8 {
+            former.frame(Vec::new());
+            indexed.frame(Vec::new());
+        }
+        let original = session.layers();
+        let edits = session.edits();
+        for _ in 0..3 {
+            let (_, old) = capture(&mut former);
+            let (_, new) = capture(&mut indexed);
+            work(old, new, COUNT, 0);
+            // Both panel height passes and every RowLook call really used
+            // the former scan; there were no masks to short-circuit it.
+            assert_eq!(old.queries, 3 * COUNT);
+            assert_eq!(old.scan_visits, 3 * COUNT * COUNT);
+            assert_eq!(former.layers.last_rows, indexed.layers.last_rows);
+            assert_eq!(indexed.row(owner).height(), ROW_HEIGHT);
+            assert_eq!(indexed.row(other).height(), ROW_HEIGHT);
+        }
+        assert_eq!(session.layers(), original);
+        assert_eq!(session.edits(), edits);
+
+        // Actual visible pair, plus a hidden pair inside an actual closed
+        // group. Ordinary membership uses the full snapshot (not just
+        // shown rows), while group miniatures keep their own former painter.
+        let mask = session.add_mask(owner).unwrap();
+        let nested_owner = ids[COUNT - 4];
+        let group = session.combine_down(ids[COUNT - 3]).unwrap();
+        let nested_mask = session.add_mask(nested_owner).unwrap();
+        assert!(session.set_group_collapsed(group, true));
+        assert!(session.select_layer(mask));
+        assert!(session.set_layer_visible(mask, false));
+        gpu.flush();
+        assert!(session.desktop_thumbnail_work_allowed());
+        let paired = session.layers();
+        let edits = session.edits();
+        assert_eq!(paired.len(), COUNT + 3);
+        assert!(paired.iter().any(|l| l.id == mask && l.current && !l.visible && l.parent == Some(owner)));
+        assert!(paired.iter().any(|l| l.id == nested_mask && l.parent == Some(nested_owner)));
+        // Force actual native readback of the existing owner and new mask
+        // in both panels, using the same ordinary thumbnail pipeline.
+        former.layers.thumbnails.remove(&owner);
+        indexed.layers.thumbnails.remove(&owner);
+        let wanted = [mask, owner];
+        let (mut old_images, mut new_images) = (HashMap::new(), HashMap::new());
+        for _ in 0..16 {
+            let (old, old_work) = capture(&mut former);
+            let (new, new_work) = capture(&mut indexed);
+            work(old_work, new_work, paired.len(), 2);
+            assert_eq!(former.layers.last_rows, indexed.layers.last_rows);
+            thumbnail_receipts(&former, &old, wanted, &mut old_images);
+            thumbnail_receipts(&indexed, &new, wanted, &mut new_images);
+        }
+        for id in wanted {
+            let source = actual_thumbnail_texels(&session, id);
+            assert_eq!(old_images.get(&id), Some(&source));
+            assert_eq!(new_images.get(&id), Some(&source));
+            assert_eq!(former.row(id).height(), MASKED_ROW_HEIGHT);
+            assert_eq!(indexed.row(id).height(), MASKED_ROW_HEIGHT);
+        }
+        assert_eq!(indexed.row(other).height(), ROW_HEIGHT);
+        assert_eq!(indexed.row(nested_owner), Rect::NOTHING);
+        assert_eq!(indexed.row(nested_mask), Rect::NOTHING);
+        let old_texture = wanted.map(|id| former.layers.thumbnails[&id].1.id());
+        let new_texture = wanted.map(|id| indexed.layers.thumbnails[&id].1.id());
+        for _ in 0..3 {
+            let (old, old_work) = capture(&mut former);
+            let (new, new_work) = capture(&mut indexed);
+            work(old_work, new_work, paired.len(), 2);
+            assert_eq!(former.layers.last_rows, indexed.layers.last_rows);
+            for (a, b) in old_texture.into_iter().zip(new_texture) {
+                let old_mesh = thumbnail_meshes(&old, a);
+                assert!(!old_mesh.is_empty());
+                assert_eq!(thumbnail_meshes(&new, b), old_mesh);
+            }
+        }
+        assert_eq!(session.layers(), paired);
+        assert_eq!(session.edits(), edits);
+        // Real row tap still chooses the paint owner, never its mask.
+        indexed.tap(indexed.row(owner).center());
+        assert!(session.layers().iter().any(|l| l.id == owner && l.current));
+
+        // The index is the present immutable snapshot, not retained across
+        // mask removal, nested-group mutation or a changed layer count.
+        assert!(session.delete_layer(mask));
+        gpu.flush();
+        let (_, old) = capture(&mut former);
+        let (_, new) = capture(&mut indexed);
+        work(old, new, paired.len() - 1, 1);
+        assert_eq!(former.layers.last_rows, indexed.layers.last_rows);
+        assert_eq!(indexed.row(mask), Rect::NOTHING);
+        assert_eq!(indexed.row(owner).height(), ROW_HEIGHT);
+        assert!(session.delete_layer(nested_mask));
+        gpu.flush();
+        let (_, old) = capture(&mut former);
+        let (_, new) = capture(&mut indexed);
+        work(old, new, paired.len() - 2, 0);
+        assert_eq!(former.layers.last_rows, indexed.layers.last_rows);
+        assert_eq!(indexed.row(owner).height(), ROW_HEIGHT);
         assert_eq!(gpu.errors(), 0);
     }
 
