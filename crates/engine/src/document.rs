@@ -1789,13 +1789,48 @@ impl Document {
         any
     }
 
+    /// A live clipped filter needs the actual clipping backdrop, not a
+    /// convenient raster below a selection. The prefix is the unclipped base
+    /// and each preceding clipped paint sibling; attached masks are part of
+    /// their paint units. A hidden/zero-opacity filter has no visible effect.
+    fn clipped_filter_base_for_merge(&self, id: LayerId) -> Option<LayerId> {
+        let layer = self.layer(id)?;
+        if layer.filter.is_none() || !layer.visible || layer.opacity <= 0.0 {
+            return None;
+        }
+        self.clip_base(id)
+    }
+
+    /// All actual members below each clipped filter through its base must
+    /// be in the destructive set. A selected whole group uses the regular
+    /// group compositor instead (its children aren't standalone uppers).
+    fn merge_clipped_filter_inputs_present(&self, lower: LayerId, uppers: &[LayerId]) -> bool {
+        let mut included = None;
+        for &id in uppers {
+            let Some(base) = self.clipped_filter_base_for_merge(id) else { continue };
+            let (Some(from), Some(to)) = (self.index_of(base), self.index_of(id)) else { return false };
+            let Some(prefix) = self.layers.get(from..to) else { return false };
+            // clip_base traversed only paint siblings; the intervening
+            // rows are those siblings and their masks. Never skip an
+            // unpicked live backdrop member while consuming its filter.
+            let included = included.get_or_insert_with(|| {
+                std::iter::once(lower).chain(uppers.iter().copied()).collect::<std::collections::HashSet<_>>()
+            });
+            if prefix.iter().any(|row| row.kind == LayerKind::Paint && !included.contains(&row.id)) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Merging what is chosen: its bottom item that holds paint, and what is chosen above that
     /// (layers and groups), bottom first, for the renderer to draw into it, each layer's mask (the
     /// bottom one's too) applied to it first. A chosen group goes whole, everything in it merged
     /// with the rest: one at the bottom is flattened into one layer first (see
     /// [`Document::flatten`]), named after its bottom layer, which the rest then merge into. None
     /// unless there is something to merge (a group alone: two layers in it), or if any of it, or
-    /// anything in a chosen group, is locked, or the consumed rasters mix public and private inputs.
+    /// anything in a chosen group, is locked, the consumed rasters mix public and private inputs,
+    /// or a live clipped filter has omitted members of its actual clipping backdrop.
     pub fn merge_chosen_plan(&self) -> Option<(LayerId, Vec<LayerId>)> {
         if self.chosen_locked() {
             return None;
@@ -1822,7 +1857,9 @@ impl Document {
             .copied()
             .filter(|id| self.layer(*id).is_some_and(|l| matches!(l.kind, LayerKind::Group | LayerKind::Paint)))
             .collect();
-        if self.raster_merge_privacy(std::iter::once(lower).chain(uppers.iter().copied())).is_none() {
+        if !self.merge_clipped_filter_inputs_present(lower, &uppers)
+            || self.raster_merge_privacy(std::iter::once(lower).chain(uppers.iter().copied())).is_none()
+        {
             return None;
         }
         (!uppers.is_empty() || painted(lower) > 1).then_some((lower, uppers))
@@ -1831,7 +1868,7 @@ impl Document {
     /// Removes `uppers` (each with everything in it) once they were drawn into `lower`, which
     /// becomes current; the picks are cleared.
     pub fn finish_merge_chosen(&mut self, lower: LayerId, uppers: &[LayerId]) -> bool {
-        if !self.merge_raster_receiver(lower) {
+        if !self.merge_raster_receiver(lower) || !self.merge_clipped_filter_inputs_present(lower, uppers) {
             return false;
         }
         let Some(private) = self.raster_merge_privacy(std::iter::once(lower).chain(uppers.iter().copied())) else {
@@ -2383,8 +2420,13 @@ impl Document {
     /// descendants do not participate in the top-layer merge.
     pub fn admitted_merge_down_pair(&self, id: LayerId) -> Option<(LayerId, LayerId)> {
         let (upper, lower) = self.merge_down_pair(id)?;
-        (!self.is_locked(id) && !self.destructive_unit_locked(upper) && !self.destructive_unit_locked(lower))
-            .then_some((upper, lower))
+        (!self.is_locked(id)
+            && !self.destructive_unit_locked(upper)
+            && !self.destructive_unit_locked(lower)
+            // A two-row operation can only carry a live clipped filter's
+            // actual input by merging it into its own clipping base.
+            && self.clipped_filter_base_for_merge(upper).is_none_or(|base| base == lower))
+        .then_some((upper, lower))
     }
 
     /// Removes `id` after it was merged down; the layer below becomes current. For a group, its
@@ -3102,6 +3144,95 @@ mod tests {
         // purported baked merge into the filter's nonexistent paint.
         assert!(doc.delete_layer(filter_mask));
         assert!(doc.layer(filter).unwrap().filter.is_some());
+    }
+
+    #[test]
+    fn clipped_filter_merge_requires_its_actual_complete_backdrop_but_keeps_representable_plans() {
+        let mut doc = Document::new(16, 16);
+        let receiver = doc.current();
+        let base = doc.add_layer();
+        let sibling = doc.add_layer();
+        assert!(doc.set_clipped(sibling, true));
+        let filter =
+            doc.add_filter_layer(LayerFilter::new("org.example.invert", [("value".to_owned(), 0.7)]), "Invert");
+        assert!(doc.set_clipped(filter, true));
+        assert_eq!(doc.clip_base(filter), Some(base));
+        for (lower, uppers) in [(receiver, vec![filter]), (sibling, vec![filter]), (receiver, vec![base, filter])] {
+            assert!(doc.set_current(filter));
+            doc.clear_picks();
+            assert!(doc.toggle_pick(lower));
+            for upper in &uppers {
+                if *upper != filter {
+                    assert!(doc.toggle_pick(*upper));
+                }
+            }
+            let before = doc.clone();
+            assert_eq!(doc.merge_chosen_plan(), None);
+            assert!(!doc.finish_merge_chosen(lower, &uppers));
+            assert_eq!(doc, before);
+        }
+        let before = doc.clone();
+        assert_eq!(doc.merge_down_pair(filter), Some((filter, sibling)));
+        assert_eq!(doc.admitted_merge_down_pair(filter), None);
+        assert!(!doc.finish_merge_down(filter));
+        assert_eq!(doc, before);
+
+        // A complete actual prefix, not just a matching base ID.
+        assert!(doc.choose_between(receiver, filter));
+        assert_eq!(doc.merge_chosen_plan(), Some((receiver, vec![base, sibling, filter])));
+        assert!(doc.finish_merge_chosen(receiver, &[base, sibling, filter]));
+        assert_eq!(doc.layers().len(), 1);
+
+        // The direct filter-onto-its-own-base route remains admitted.
+        let mut doc = Document::new(16, 16);
+        let base = doc.current();
+        let filter = doc.add_filter_layer(LayerFilter::new("org.example.invert", []), "Invert");
+        assert!(doc.set_clipped(filter, true));
+        assert_eq!(doc.admitted_merge_down_pair(filter), Some((filter, base)));
+        assert!(doc.finish_merge_down(filter));
+
+        // Ordinary clipped paint retains its previous merge plan.
+        let mut doc = Document::new(16, 16);
+        let receiver = doc.current();
+        let base = doc.add_layer();
+        let ordinary = doc.add_layer();
+        assert!(doc.set_clipped(ordinary, true));
+        assert!(doc.toggle_pick(receiver));
+        assert_eq!(doc.merge_chosen_plan(), Some((receiver, vec![ordinary])));
+        assert!(doc.finish_merge_chosen(receiver, &[ordinary]));
+        assert!(doc.layer(base).is_some());
+
+        // A whole group preserves the internal clipping context as a
+        // composite, rather than selecting its clipped filter alone.
+        let mut doc = Document::new(16, 16);
+        let receiver = doc.current();
+        let base = doc.add_layer();
+        let filter = doc.add_filter_layer(LayerFilter::new("org.example.invert", []), "Invert");
+        let group = doc.combine_down(filter).unwrap();
+        assert_eq!(doc.group_of(base), Some(group));
+        assert!(doc.set_clipped(filter, true));
+        assert!(doc.set_current(group));
+        assert!(doc.toggle_pick(receiver));
+        assert_eq!(doc.merge_chosen_plan(), Some((receiver, vec![group])));
+
+        // Own hidden/zero-opacity filters are genuinely no-effect
+        // and may still be explicitly consumed as before.
+        for hidden in [false, true] {
+            let mut doc = Document::new(16, 16);
+            let receiver = doc.current();
+            let base = doc.add_layer();
+            let filter = doc.add_filter_layer(LayerFilter::new("org.example.invert", []), "Invert");
+            assert!(doc.set_clipped(filter, true));
+            if hidden {
+                assert!(doc.set_visible(filter, false));
+            } else {
+                assert!(doc.set_opacity(filter, 0.0));
+            }
+            assert!(doc.toggle_pick(receiver));
+            assert_eq!(doc.merge_chosen_plan(), Some((receiver, vec![filter])));
+            assert!(doc.finish_merge_chosen(receiver, &[filter]));
+            assert!(doc.layer(base).is_some());
+        }
     }
 
     #[test]

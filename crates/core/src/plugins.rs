@@ -5729,6 +5729,135 @@ mod tests {
     }
 
     #[test]
+    fn actual_clipped_filter_incomplete_merge_preserves_backdrop_and_complete_stack_still_merges() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use crate::selection::SelectionJoin;
+        use crate::{PenSample, PointerKind};
+        use menrva_engine::document::LayerId;
+        const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
+        let dir = store("clipped-filter-prefix-merge");
+        let plugins = app_at(&dir);
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        let gpu = gpu().expect("native clipped filter prefix requires GPU"); // i18n: literal
+        let s = new_canvas(&gpu, 32, 32);
+        s.use_plugins(Arc::clone(&plugins));
+        crate::tests::no_streamline(&s);
+        let receiver = s.shared.lock().doc.current();
+        s.set_color(1., 1., 1.);
+        assert!(s.fill_layer(receiver.0));
+        let base = LayerId(s.add_layer());
+        s.set_color(1., 0., 0.);
+        assert!(s.fill_layer(base.0));
+        let sibling = LayerId(s.add_layer());
+        s.set_color(0., 0., 1.);
+        s.select_shape(false, 0., 0., 16., 32., SelectionJoin::Add);
+        assert!(s.fill_layer(sibling.0));
+        s.select_none();
+        assert!(s.set_layer_clipped(sibling.0, true));
+        let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+        assert_ne!(filter.0, 0);
+        assert!(s.set_layer_clipped(filter.0, true));
+        let pair = || [crate::tests::pixel(&s, 8, 16), crate::tests::pixel(&s, 24, 16)];
+        assert_eq!(pair(), [[255, 255, 0, 255], [0, 255, 255, 255]]);
+        let snap = || {
+            let mut st = s.shared.lock();
+            st.flush();
+            let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            (
+                st.doc.clone(),
+                c.history_at(),
+                st.revision,
+                [receiver, base, sibling].into_iter().map(|id| c.read_layer(g, id).unwrap()).collect::<Vec<_>>(),
+                c.read_composite(g).unwrap(),
+            )
+        };
+        for (lower, extra) in [(receiver, None), (sibling, None), (receiver, Some(base))] {
+            assert!(s.select_layer(lower.0));
+            assert!(s.pick_layer(filter.0));
+            if let Some(extra) = extra {
+                assert!(s.pick_layer(extra.0));
+            }
+            let before = snap();
+            assert!(!s.merge_picked());
+            assert!(!s.merge_down(filter.0));
+            assert_eq!(snap(), before);
+            assert_eq!(pair(), [[255, 255, 0, 255], [0, 255, 255, 255]]);
+        }
+        assert!(s.select_layer(receiver.0));
+        assert!(s.pick_layer(filter.0));
+        let pen =
+            |x, time| PenSample { x, y: 16., pressure: 0.8, tilt: 0.3, orientation: 0.1, roll: 0., time_ms: time };
+        s.set_color(0., 1., 0.);
+        s.set_brush_size(0.24);
+        s.stroke_begin(PointerKind::Stylus, vec![pen(7., 100.)]);
+        s.stroke_add(vec![pen(12., 110.)]);
+        s.stroke_end(vec![pen(20., 120.)]);
+        assert!(s.undo().is_some());
+        let before = snap();
+        assert_eq!(before.1.1, 1);
+        s.stroke_begin(PointerKind::Stylus, vec![pen(7., 500.)]);
+        s.stroke_add(vec![pen(12., 510.)]);
+        let (history, revision) = {
+            let st = s.shared.lock();
+            assert!(st.stroke.is_some());
+            (st.canvas.as_ref().unwrap().history_at(), st.revision)
+        };
+        assert!(!s.merge_picked());
+        {
+            let st = s.shared.lock();
+            assert!(st.stroke.is_some());
+            assert_eq!(st.doc, before.0);
+            assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+            assert_eq!(st.revision, revision);
+        }
+        s.stroke_end(vec![pen(20., 520.)]);
+        assert_ne!(snap().3[0], before.3[0]);
+        assert!(s.undo().is_some());
+
+        // The actual complete clipping prefix is a valid merge. The
+        // old unsupported skip no longer loses an editable filter.
+        assert!(s.select_layer(filter.0));
+        for layer in [receiver, base, sibling] {
+            assert!(s.pick_layer(layer.0));
+        }
+        let before = snap();
+        assert!(s.merge_picked());
+        {
+            let mut st = s.shared.lock();
+            st.flush();
+            let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+            assert_eq!(c.history_at().0, before.1.0 + 1);
+            assert_eq!(c.read_layer(g, receiver).unwrap(), before.4);
+            assert!(st.doc.layer(filter).is_none());
+        }
+        assert_eq!(pair(), [[255, 255, 0, 255], [0, 255, 255, 255]]);
+        assert!(s.undo().is_some());
+        let restored = snap();
+        assert_eq!(restored.0, before.0);
+        assert_eq!((&restored.3, &restored.4), (&before.3, &before.4));
+        assert!(s.redo().is_some());
+        assert_eq!(pair(), [[255, 255, 0, 255], [0, 255, 255, 255]]);
+
+        // Directly into the filter's actual base (no missing prefix) is
+        // still the established native filter-as-upper operation.
+        let s = new_canvas(&gpu, 32, 32);
+        s.use_plugins(Arc::clone(&plugins));
+        let base = s.shared.lock().doc.current();
+        s.set_color(1., 0., 0.);
+        assert!(s.fill_layer(base.0));
+        let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+        assert!(s.set_layer_clipped(filter.0, true));
+        assert!(s.merge_down(filter.0));
+        assert_eq!(crate::tests::pixel(&s, 16, 16), [0, 255, 255, 255]);
+        assert!(s.undo().is_some());
+        assert!(s.shared.lock().doc.layer(filter).is_some_and(|l| l.clipped && l.filter.is_some()));
+        assert_eq!(crate::tests::pixel(&s, 16, 16), [0, 255, 255, 255]);
+        assert_eq!(gpu.errors(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn actual_clipped_filter_merge_many_evaluates_invert_and_undo_restores_editable_filter() {
         use crate::history_size_tests::{gpu, new_canvas};
         use menrva_engine::document::LayerId;
