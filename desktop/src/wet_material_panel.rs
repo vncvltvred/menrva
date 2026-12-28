@@ -419,6 +419,7 @@ impl WetMaterialPanel {
             show_material_receipt(ui, r);
         }
         ui.separator();
+        let input_refusal = session.wet_material_edit_input_refusal();
         if let Some(info) = &current {
             ui.strong(tr("Retained spectral material"));
             ui.label(format!(
@@ -484,7 +485,10 @@ impl WetMaterialPanel {
                     });
                 }
                 if ui
-                    .add_enabled(limit > 0 && hidden.is_none(), egui::Button::new(tr("Advance retained material time")))
+                    .add_enabled(
+                        limit > 0 && hidden.is_none() && input_refusal.is_none(),
+                        egui::Button::new(tr("Advance retained material time")),
+                    )
                     .clicked()
                 {
                     match self.boundary.environment(self.temperature, self.humidity, self.oxygen) {
@@ -496,6 +500,9 @@ impl WetMaterialPanel {
                             self.notice = Some((e.to_string(), true));
                         }
                     }
+                }
+                if let Some(reason) = input_refusal {
+                    ui.weak(reason);
                 }
                 if let Some(r) = session.wet_cohort_receipt() {
                     if let Some(a) = r.advance {
@@ -556,9 +563,18 @@ impl WetMaterialPanel {
                 proposal.depth(),
             ));
             ui.small(tr("Applies this sample's proposed absolute target to existing material as one undoable edit, conserving pigment and binder. It cannot rewet already fixed material. This is not a chemical history of your painting."));
-            if ui.button(tr("Apply model setting target to current material layer")).clicked() {
+            if ui
+                .add_enabled(
+                    input_refusal.is_none(),
+                    egui::Button::new(tr("Apply model setting target to current material layer")),
+                )
+                .clicked()
+            {
                 let _ = session.apply_wet_setting_target(target);
                 self.notice = session.take_wet_material_notice();
+            }
+            if let Some(reason) = input_refusal {
+                ui.weak(reason);
             }
         } else {
             ui.weak(tr(

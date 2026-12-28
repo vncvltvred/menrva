@@ -1000,8 +1000,8 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let result = (|| -> Result<Option<(WetReceipt, WetCohortReceipt)>, String> {
-            if st.wet_pending.is_some() || st.stroke.is_some() {
-                return Err("Lift the pen before advancing material model time.".into());
+            if let Some(why) = st.wet_explicit_edit_input_reason(&self.shared) {
+                return Err(why.into());
             }
             if let Some(why) = st.wet_common_reason() {
                 return Err(why.into());

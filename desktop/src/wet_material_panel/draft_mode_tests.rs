@@ -537,8 +537,42 @@ fn native_retained_time_button_disables_for_hidden_owner_and_reenables_on_reveal
     assert!(session.set_solo(None));
     assert_eq!(session.hidden_by(), None);
     assert_eq!(metadata(), seeded);
+
+    // Even on the revealed owner with valid time budget, an actual
+    // unlifted pen must prevent the native control dispatch. The same
+    // panel's climate draft is still visible and editable.
+    session.stroke_begin(PointerKind::Stylus, vec![pen(19., 0.6, 1000.)]);
+    session.stroke_add(vec![pen(29., 0.9, 1010.)]);
+    let reason = session.wet_material_edit_input_refusal().unwrap();
+    let edits = session.edits();
+    let versions = session.layer_versions();
+    let out = frame(&mut panel, vec![]);
+    assert!(visible(&out, reason).is_some());
+    assert!(visible(&out, tr("Hypothetical temperature °C")).is_some());
+    let at = visible(&out, button).unwrap();
+    frame(&mut panel, pointer(at, true));
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    assert!(panel.notice.is_none());
+    assert!(session.take_wet_material_notice().is_none());
+    assert_eq!(session.wet_material_edit_input_refusal(), Some(reason));
+    assert_eq!(metadata(), seeded);
+    assert_eq!(session.edits(), edits);
+    assert_eq!(session.layer_versions(), versions);
+    assert_eq!(session.wet_material_receipt(), brush_receipt);
+    assert_eq!(session.wet_cohort_receipt(), age_receipt);
+    // Independent actual core authority remains even for a stale caller.
+    assert!(!session.advance_bound_wet_material(chemistry::Environment::default(), 8));
+    assert_eq!(session.take_wet_material_notice(), Some((reason.to_owned(), true)));
+    assert_eq!(session.edits(), edits);
+    assert_eq!(metadata(), seeded);
+    session.stroke_cancel();
+    let _ = session.take_wet_material_notice();
+    assert!(session.wet_material_edit_input_refusal().is_none());
+    assert_eq!(metadata(), seeded);
     let edits = session.edits();
     let out = frame(&mut panel, vec![]);
+    assert!(visible(&out, reason).is_none());
     assert!(reasons.iter().all(|r| visible(&out, r).is_none()));
     let at = visible(&out, button).unwrap();
     frame(&mut panel, pointer(at, true));
@@ -552,6 +586,137 @@ fn native_retained_time_button_disables_for_hidden_owner_and_reenables_on_reveal
     assert_eq!(session.edits(), edits + 2);
     assert!(panel.notice.as_ref().is_some_and(|(_, error)| !error));
     assert!(session.wet_cohort_receipt().and_then(|r| r.advance).is_some_and(|a| a.ticks == 8));
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
+fn native_absolute_setting_button_waits_for_real_pen_and_applies_after_actual_lift() {
+    use menrva_core::{PenSample, PointerKind};
+
+    let gpu = menrva_gpu::Gpu::headless().expect("actual native GPU"); // i18n: literal
+    let session = CanvasSession::new(64, 64);
+    session.use_gpu(gpu.clone());
+    session.show_in(64, 64);
+    let owner = session.layers().first().unwrap().id;
+    let settings = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        binder_share: 512,
+        mobility: 0,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        deposit: 340,
+        ..WetSettings::default()
+    };
+    session.set_brush_size(0.19);
+    session.set_brush_opacity(0.84);
+    assert!(session.set_wet_material_settings(Some(settings)));
+    let p = |x, y, pressure, time_ms| PenSample { x, y, pressure, tilt: 0.4, orientation: 0.6, roll: 0., time_ms };
+    session.stroke_begin(PointerKind::Stylus, vec![p(18., 24., 0.44, 100.)]);
+    session.stroke_add(vec![p(27., 24., 0.85, 110.), p(36., 24., 0.55, 120.)]);
+    session.stroke_end(vec![p(45., 24., 0.82, 130.)]);
+    let seeded = session.wet_material_receipt();
+    assert!(seeded.is_some_and(|r| r.deposited > 0));
+    let _ = session.take_wet_material_notice();
+
+    // A genuinely evolved independent sample, prepared through the actual
+    // native CuringPanel action. It is a bounded virtual fraction, not
+    // a synthetic proposal or measured property of the painting.
+    let mut curing = CuringPanel::default();
+    curing.fixture_advance(3 * 24 * chemistry::TICKS_PER_MODEL_HOUR);
+    let model_ctx = Context::default();
+    crate::look::install_fonts_now(&model_ctx);
+    let mut now = 0.;
+    let mut show_model = |c: &mut CuringPanel, events: Vec<Event>| {
+        now += 0.1;
+        let mut out = model_ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600., 1800.))),
+                time: Some(now),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                c.show(ui);
+            },
+        );
+        out.textures_delta.clear();
+    };
+    show_model(&mut curing, vec![]);
+    let at = curing.fixture_action_rect(FixtureAction::Prepare(Sample::A)).unwrap().center();
+    show_model(&mut curing, pointer(at, true));
+    show_model(&mut curing, pointer(at, false));
+    let proposal = curing.prepared_proposal().unwrap();
+    let target = proposal.target_fixed_q16();
+    assert!(target > 0);
+
+    let ctx = Context::default();
+    crate::look::install_fonts_now(&ctx);
+    let mut panel = WetMaterialPanel::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1800., 3600.));
+    let mut now = 0.;
+    let mut frame = |panel: &mut WetMaterialPanel, events: Vec<Event>| {
+        now += 0.1;
+        let mut out = ctx
+            .run_ui(RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+                panel.show(ui, &session, &curing, None)
+            });
+        out.textures_delta.clear();
+        out
+    };
+    let button = tr("Apply model setting target to current material layer");
+    let out = frame(&mut panel, vec![]);
+    assert!(visible(&out, button).is_some());
+    assert!(session.wet_material_edit_input_refusal().is_none());
+
+    session.stroke_begin(PointerKind::Stylus, vec![p(18., 43., 0.44, 500.)]);
+    session.stroke_add(vec![p(28., 43., 0.85, 510.)]);
+    let edits = session.edits();
+    let versions = session.layer_versions();
+    let reason = session.wet_material_edit_input_refusal().unwrap();
+    let out = frame(&mut panel, vec![]);
+    assert!(visible(&out, reason).is_some());
+    let at = visible(&out, button).unwrap();
+    assert!(screen.contains(at));
+    frame(&mut panel, pointer(at, true));
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    assert!(panel.notice.is_none());
+    assert!(session.take_wet_material_notice().is_none());
+    assert_eq!(session.wet_material_edit_input_refusal(), Some(reason));
+    assert_eq!(session.edits(), edits);
+    assert_eq!(session.layer_versions(), versions);
+    assert_eq!(session.wet_material_receipt(), seeded);
+    assert_eq!(curing.prepared_proposal(), Some(proposal));
+    assert!(!session.apply_wet_setting_target(target));
+    assert_eq!(session.take_wet_material_notice(), Some((reason.to_owned(), true)));
+    assert_eq!(session.edits(), edits);
+
+    session.stroke_add(vec![p(36., 43., 0.55, 520.)]);
+    session.stroke_end(vec![p(45., 43., 0.82, 530.)]);
+    assert!(session.wet_material_edit_input_refusal().is_none());
+    assert!(session.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+    assert_ne!(session.layer_versions(), versions);
+    let visible_before = session.layer_thumbnail(owner, 64).unwrap();
+    let before = session.edits();
+    let out = frame(&mut panel, vec![]);
+    assert!(visible(&out, reason).is_none());
+    let at = visible(&out, button).unwrap();
+    frame(&mut panel, pointer(at, true));
+    assert_eq!(session.edits(), before);
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    assert_eq!(session.edits(), before + 2);
+    let receipt = session.wet_material_receipt().unwrap();
+    assert!(receipt.fixed > 0);
+    assert!(panel.notice.as_ref().is_some_and(|(_, error)| !error));
+    assert_eq!(curing.prepared_proposal(), Some(proposal));
+    let edited = session.layer_thumbnail(owner, 64).unwrap();
+    assert!(session.undo().is_some());
+    assert_eq!(session.layer_thumbnail(owner, 64).unwrap(), visible_before);
+    assert!(session.redo().is_some());
+    assert_eq!(session.layer_thumbnail(owner, 64).unwrap(), edited);
     assert_eq!(gpu.errors(), 0);
 }
 

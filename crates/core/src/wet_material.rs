@@ -768,6 +768,29 @@ impl State {
         }
         Ok(())
     }
+    /// Explicit setting/time changes belong after all actual pen input,
+    /// including an already lifted plugin-held stroke, and cannot join a
+    /// plugin's open edit. The session lock has already ordered a real
+    /// frame-queued lift; don't refuse completed input still rendering.
+    fn wet_explicit_edit_input_reason(&self, shared: &crate::Shared) -> Option<&'static str> {
+        if self.wet_pending.is_some()
+            || self.stroke.is_some()
+            || self.stroke_waits()
+            || shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
+        {
+            Some(crate::tr("Lift the pen before changing retained material."))
+        } else if self.plugin_stepping != 0
+            || self.held_pen_passes()
+            || !self.held_pen.is_empty()
+            || self.held_wet_material_input()
+        {
+            Some(crate::tr(
+                "Wait for the plugin edit and queued pen input to finish before changing retained material.",
+            ))
+        } else {
+            None
+        }
+    }
     fn wet_error(&mut self, s: impl Into<String>) {
         self.wet_notice = Some((s.into(), true));
     }
@@ -1265,14 +1288,21 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// Native UI input admission hint for explicit setting/time actions.
+    /// The action rechecks this under its actual command owner; this is
+    /// not a guarantee that the target, climate or material is eligible.
+    pub fn wet_material_edit_input_refusal(&self) -> Option<&'static str> {
+        self.shared.lock().wet_explicit_edit_input_reason(&self.shared)
+    }
+
     /// Apply a separately selected model-sample absolute fixed fraction to the
     /// actual material layer. No clock, previous curing history or physical
     /// conversion is implied. One committed history step; no paint is minted.
     pub fn apply_wet_setting_target(&self, target: u16) -> bool {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if st.wet_pending.is_some() {
-            st.wet_error("Lift the pen before applying a material setting target.");
+        if let Some(why) = st.wet_explicit_edit_input_reason(&self.shared) {
+            st.wet_error(why);
             self.shared.frame(st);
             return false;
         }

@@ -319,6 +319,226 @@ fn actual_plugin_wait_preserves_bound_and_chronological_input_for_write_or_read(
     fixture(Some(palette), Some(CureSettings::default()));
 }
 
+fn explicit_material_edit_wait_fixture(
+    palette: Option<Arc<crate::spectral_palette::Palette>>,
+    curing: Option<CureSettings>,
+) {
+    use crate::oil_curing::Environment;
+
+    let g = gpu().expect("native material setting/time input admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        binder_share: t::ONE / 2,
+        deposit: t::ONE / 3,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        ..WetSettings::default()
+    };
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    let command = || {
+        if curing.is_some() {
+            s.advance_bound_wet_material(Environment::default(), 8)
+        } else {
+            s.apply_wet_setting_target(32768)
+        }
+    };
+    let refused = |waiting: bool| {
+        let why = s.wet_material_edit_input_refusal().expect("actual unsettled input reason"); // i18n: literal
+        assert!(why.contains(if waiting { "plugin edit" } else { "Lift the pen" })); // i18n: literal
+        assert!(!command());
+        assert_eq!(s.take_wet_material_notice(), Some((why.to_owned(), true)));
+    };
+
+    activate();
+    draw(&s, points(21., 100.));
+    let seed = actual(&s);
+    let p = points(43., 500.);
+    draw(&s, p);
+    let painted = actual(&s);
+    let painted_receipt = s.wet_material_receipt();
+    let painted_age = s.wet_cohort_receipt();
+    assert!(painted_receipt.is_some_and(|r| r.deposited > 0));
+    assert!(s.wet_material_edit_input_refusal().is_none());
+    assert!(command());
+    let edited = actual(&s);
+    let edited_receipt = s.wet_material_receipt();
+    let edited_age = s.wet_cohort_receipt();
+    assert_eq!(edited.history.0, painted.history.0 + 1);
+    if curing.is_some() {
+        assert_eq!(s.bound_wet_material_info().unwrap().clock, 8);
+        assert!(edited_age.as_ref().unwrap().advance.as_ref().is_some_and(|r| r.ticks == 8));
+    } else {
+        assert!(edited_receipt.unwrap().fixed > 0);
+        assert_ne!(edited.raw, painted.raw);
+    }
+    assert!(s.undo().is_some());
+    same_material(&actual(&s), &painted);
+    assert!(s.undo().is_some());
+    same_material(&actual(&s), &seed);
+    activate();
+
+    // A real open Wet stroke with queued additions and prediction cannot
+    // be finished or reordered by either explicit material edit.
+    let before = actual(&s);
+    assert_eq!(before.history.1, 2);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(p[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..p[2] }]);
+    let captured = pending(&s);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    refused(false);
+    assert!(!s.apply_wet_setting_target(32768));
+    assert!(!s.advance_bound_wet_material(Environment::default(), 8));
+    assert!(pending(&s) == captured);
+    assert_eq!(queue(&s), waiting);
+    assert!(actual(&s) == before);
+    assert_eq!(s.wet_material_receipt(), prior_r);
+    assert_eq!(s.wet_cohort_receipt(), prior_age);
+
+    // A *completed* real frame-queued lift is different. Shared::lock
+    // orders it before command admission; this same command may now
+    // consume the settled stock as the next independent history step.
+    assert!(!s.stroke_lift(vec![p[3]]));
+    assert!(s.shared.lift_waits());
+    assert!(command());
+    s.shared.set_frames_take_pen(false);
+    assert!(!s.shared.lift_waits() && !s.shared.input_waiting());
+    let _ = s.shared.take_lift_ended();
+    let combined = actual(&s);
+    same_material(&combined, &edited);
+    assert_eq!(combined.history.0, before.history.0 + 2);
+    assert_eq!(combined.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), edited_receipt);
+    assert_eq!(s.wet_cohort_receipt(), edited_age);
+    assert!(s.undo().is_some());
+    same_material(&actual(&s), &painted);
+    assert!(s.undo().is_some());
+    same_material(&actual(&s), &seed);
+    activate();
+
+    // The plugin mark is not the correct permission boundary. Refuse
+    // before any settlement or solver even on an otherwise idle plugin
+    // step, and after the full held pen physically lifts but has not run.
+    let before = actual(&s);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    let step = s.plugin_step();
+    refused(true);
+    assert!(actual(&s) == before);
+    draw(&s, p);
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(!s.shared.stroke_open.load(Ordering::Acquire));
+    assert!(s.shared.lock().held_wet_material_input());
+    refused(true);
+    assert!(!s.apply_wet_setting_target(32768));
+    assert!(!s.advance_bound_wet_material(Environment::default(), 8));
+    assert!(s.shared.lock().held_wet_material_input());
+    assert!(actual(&s) == before);
+    assert_eq!(s.wet_material_receipt(), prior_r);
+    assert_eq!(s.wet_cohort_receipt(), prior_age);
+    drop(step);
+    let replayed = actual(&s);
+    same_material(&replayed, &painted);
+    assert_eq!(replayed.history.0, before.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), painted_receipt);
+    assert_eq!(s.wet_cohort_receipt(), painted_age);
+    assert!(s.wet_material_edit_input_refusal().is_none());
+    assert!(command());
+    let replay_edit = actual(&s);
+    same_material(&replay_edit, &edited);
+    assert_eq!(replay_edit.history.0, before.history.0 + 2);
+    assert_eq!(s.wet_material_receipt(), edited_receipt);
+    assert_eq!(s.wet_cohort_receipt(), edited_age);
+
+    // A refused actual eraser begin is still physically open although
+    // there is no admitted material builder. Explicit cancellation ends it.
+    s.stroke_begin(PointerKind::StylusEraser, vec![p[0]]);
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.shared.stroke_open.load(Ordering::Acquire));
+    refused(false);
+    assert!(actual(&s) == replay_edit);
+    s.stroke_cancel();
+    assert!(s.wet_material_edit_input_refusal().is_none());
+    assert!(actual(&s) == replay_edit);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_absolute_material_setting_waits_for_legacy_pen_and_plugin_owner() {
+    explicit_material_edit_wait_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires native GPU and original local CIE source files"] // i18n: literal
+fn actual_bound_setting_and_model_time_wait_for_real_pen_and_plugin_owner() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    explicit_material_edit_wait_fixture(Some(palette.clone()), None);
+    explicit_material_edit_wait_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_ineligible_material_edit_does_not_finish_unrelated_ordinary_pen() {
+    use crate::oil_curing::Environment;
+
+    let g = gpu().expect("native ordinary pen and material edit refusal requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.8, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    // Previously the sample-setting command closed this actual ordinary
+    // stroke and then returned false because there was no material owner.
+    let why = s.wet_material_edit_input_refusal().unwrap();
+    assert!(why.contains("Lift the pen")); // i18n: literal
+    assert!(!s.apply_wet_setting_target(32768));
+    assert_eq!(s.take_wet_material_notice(), Some((why.to_owned(), true)));
+    assert!(!s.advance_bound_wet_material(Environment::default(), 8));
+    assert_eq!(s.take_wet_material_notice(), Some((why.to_owned(), true)));
+    {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    }
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    assert_ne!(painted.visible, blank.visible);
+    assert!(painted.store.is_none());
+    assert!(s.wet_material_edit_input_refusal().is_none());
+    // Being input-idle is not admission for an ordinary raster.
+    assert!(!s.apply_wet_setting_target(32768));
+    assert!(!s.advance_bound_wet_material(Environment::default(), 8));
+    assert!(actual(&s) == painted);
+    assert_eq!(g.errors(), 0);
+}
+
 #[test]
 fn actual_plugin_wait_retains_ordinary_stop_and_timeout_behavior() {
     let g = gpu().expect("native ordinary plugin wait control requires GPU"); // i18n: literal
