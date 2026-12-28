@@ -11,7 +11,18 @@ declared formulation and protocol; they are not averaged RGB or K/S ratios.
 Choose the original authored virtual set or import actual separate coefficient
 CSV files. Set film thickness and an ideal or explicitly admitted backing
 spectrum. The model reports reflection, film absorption, backing absorption and
-the original coefficient curves. The kernel also supports constrained fitting
+the original coefficient curves. Each successfully evaluated positive-volume
+constituent also freezes its original 1-based slot identity. The visible
+calculation and copied receipt distinguish the admitted CSV's original byte
+length and SHA-256 from its parsed coefficients; same names and numerically
+equivalent CSVs need not be identical byte sources. Virtual constituents
+instead retain their original V1 profile number, not a fabricated CSV hash.
+Zero-volume slots do not get listed as constituents. Failed source replacement
+preserves the existing admitted slot and result; valid replacement requires
+recalculation. The worksheet's source hash is not instrument calibration,
+measurement uncertainty or physical pigment authentication. Exact original
+bytes remain with the admitted slot (the separate native material palette
+continues its existing custody). The kernel also supports constrained fitting
 from two contrasting known drawdowns; that inverse method is not exposed as
 a shortcut for identifying unknown pigments from RGB. The independent
 [Two-backing inverse conditioning study](pigment-inverse-conditioning.md)

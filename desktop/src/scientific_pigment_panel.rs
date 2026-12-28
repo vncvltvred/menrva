@@ -34,8 +34,73 @@ enum GroundMode {
     Imported,
 }
 
+/// Frozen import provenance, aligned with the evaluated positive-volume
+/// constituents, not reconstructed from a later draft or numeric equality.
+#[derive(Debug, PartialEq, Eq)]
+struct EvaluatedSource {
+    slot: usize,
+    kind: EvaluatedSourceKind,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum EvaluatedSourceKind {
+    Csv { bytes: usize, sha256: String },
+    VirtualSnapshotV1 { profile: u8 },
+}
+impl EvaluatedSource {
+    fn capture(slot: usize, source: &Slot) -> Result<Self, String> {
+        let kind = match source.source() {
+            palette::SlotSource::Csv(bytes) => EvaluatedSourceKind::Csv {
+                bytes: bytes.len(),
+                // Reuse the finite-backing worksheet's exact original
+                // admitted-byte hash; never hash reserialized coefficients.
+                sha256: mix::backing_layers::csv_source_sha256(source)
+                    .ok_or_else(|| tr("Admitted coefficient source identity unavailable.").to_owned())?,
+            },
+            palette::SlotSource::VirtualSnapshotV1 { profile } => {
+                EvaluatedSourceKind::VirtualSnapshotV1 { profile: *profile }
+            }
+        };
+        Ok(Self { slot, kind })
+    }
+    fn text(&self) -> String {
+        match &self.kind {
+            EvaluatedSourceKind::Csv { bytes, sha256 } => format!(
+                "Evaluated source slot {}: exact admitted coefficient CSV ({bytes} bytes, SHA-256 {sha256})\n", // i18n: literal — canonical scientific clipboard source receipt.
+                self.slot + 1
+            ),
+            EvaluatedSourceKind::VirtualSnapshotV1 { profile } => format!(
+                "Evaluated source slot {}: original virtual snapshot V1, profile {profile}\n", // i18n: literal — canonical scientific clipboard source receipt.
+                self.slot + 1
+            ),
+        }
+    }
+    fn show(&self, ui: &mut Ui) {
+        match &self.kind {
+            EvaluatedSourceKind::Csv { bytes, sha256 } => {
+                ui.small(format!(
+                    "{} {} · {} · {} {} · SHA-256 {sha256}",
+                    tr("Evaluated source slot"),
+                    self.slot + 1,
+                    tr("Exact admitted coefficient CSV"),
+                    bytes,
+                    tr("bytes")
+                ));
+            }
+            EvaluatedSourceKind::VirtualSnapshotV1 { profile } => {
+                ui.small(format!(
+                    "{} {} · {} {profile}",
+                    tr("Evaluated source slot"),
+                    self.slot + 1,
+                    tr("Original virtual snapshot V1, profile")
+                ));
+            }
+        }
+    }
+}
+
 struct Report {
     mixture: Mixture,
+    sources: Vec<EvaluatedSource>,
     film: FilmResult,
     ground: Spectrum,
     display: Option<DisplayReference>,
@@ -64,7 +129,7 @@ impl Report {
             receipt_number(self.film.thickness),
             ground_description
         );
-        for c in self.mixture.components() {
+        for (c, source) in self.mixture.components().iter().zip(&self.sources) {
             text.push_str(&format!(
                 "Constituent: {} · normalized volume fraction {} · {:?}\n", // i18n: literal — canonical scientific clipboard receipt.
                 c.pigment.name(),
@@ -75,6 +140,7 @@ impl Report {
                     mix::Route::FittedDrawdown(_) => "two-backing fitted coefficients",
                 }
             ));
+            text.push_str(&source.text());
         }
         if let Some(l) = light {
             text.push_str(&format!("Light: {}\n", l.receipt().description()));
@@ -435,16 +501,39 @@ impl PigmentPanel {
             return;
         }
         let result = (|| -> Result<Report, String> {
-            let portions: Vec<_> = self
+            // Both the original portions and frozen source receipts
+            // traverse the same slot/weight snapshot in the same order.
+            // Include zero/invalid portions in Mixture::new exactly as
+            // before; only its admitted positive-volume constituents
+            // get a receipt, including noncontiguous slot identities.
+            let slots = self
                 .pigments
                 .iter()
                 .zip(self.weights)
-                .filter_map(|(p, volume)| p.as_ref().map(|slot| Portion { pigment: slot.pigment(), volume }))
-                .collect();
+                .enumerate()
+                .filter_map(|(index, (p, volume))| p.as_ref().map(|slot| (index, slot, volume)));
+            let portions: Vec<_> =
+                slots.clone().map(|(_, slot, volume)| Portion { pigment: slot.pigment(), volume }).collect();
             let mixture = Mixture::new(&portions).map_err(|e| e.to_string())?;
+            let mut components = mixture.components().iter();
+            let sources = slots
+                .filter(|(_, _, volume)| *volume > 0.)
+                .map(|(index, slot, _)| {
+                    // Mixture preserves input order and exact pigment data.
+                    // Refuse attribution rather than associate a changed
+                    // component layout with another slot's source receipt.
+                    if !components.next().is_some_and(|c| &c.pigment == slot.pigment()) {
+                        return Err(tr("Evaluated mixture source order did not match its admitted slots.").to_owned());
+                    }
+                    EvaluatedSource::capture(index, slot)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if components.next().is_some() {
+                return Err(tr("Evaluated mixture source order did not match its admitted slots.").into());
+            }
             let ground = self.ground_now().ok_or_else(|| tr("No ground").to_owned())?;
             let film = mixture.film(self.thickness, &ground).map_err(|e| e.to_string())?;
-            let mut report = Report { mixture, film, ground, display: None, display_error: None };
+            let mut report = Report { mixture, sources, film, ground, display: None, display_error: None };
             if let (Some(l), Some(o)) = (&self.light, &self.observer) {
                 // In addition to admission, verify the exact typed owner at
                 // each calculation. Never trust a user filename or label.
@@ -827,9 +916,11 @@ impl PigmentPanel {
             return None;
         };
         ui.strong(tr("Calculated spectral film"));
-        for item in report.mixture.components() {
+        for (item, source) in report.mixture.components().iter().zip(&report.sources) {
             ui.small(format!("{}  ·  {:.3}%", item.pigment.name(), item.volume_fraction * 100.));
+            source.show(ui);
         }
+        ui.small(tr("Evaluated CSV source bytes identify the admitted file, not the pigment, measurement accuracy or calibration."));
         plot(ui, &report.ground, &report.film.reflectance);
         ui.small(tr("Solid line: modeled film reflectance. Muted line: independently chosen opaque backing. One sample each 5 nm; no human-perception weighting of the curve."));
         if let Some(e) = &report.display_error {
@@ -1104,6 +1195,141 @@ mod tests {
         }
         assert!(receipt_number(f64::from_bits(1)).len() < 16);
         eprintln!("NATIVE PIGMENT EXACT NUMERIC RECEIPT POSITIVE AND TRUE ZERO EXECUTED");
+    }
+
+    #[test]
+    fn native_pigment_mixture_frozen_positive_slot_csv_identity_equal_numbers() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        // Two different original CSV byte encodings, exactly equal parsed
+        // K/S, source labels and protocol; the third remains zero-volume.
+        let csv = |k: &str, s: &str| {
+            let mut t = String::from("wavelength_nm,k_virtual,s_virtual\n");
+            for nm in mix::wavelengths() {
+                t.push_str(&format!("{nm},{k},{s}\n"));
+            }
+            t
+        };
+        let a = csv("1", "3");
+        let b = csv("1.0", "3.0");
+        let other = csv("2", "5");
+        let sha_a = "378755005a7be8d5ceb7d45ad2f2f60ea40e243ccf566e367b771420c35aa364";
+        let sha_b = "f3fbb9c30f582f0c83c2868d36c4e8693c012c4b710640c66adcd34401415df7";
+        let sha_other = "6313c7efed13cf307cc4f98d65e7e5cc3ddd549917448b63b820e41513638513";
+        assert_eq!((a.len(), b.len(), other.len()), (682, 1006, 682));
+        p.import_coefficients(1, "Same coefficient.csv", a.as_bytes()).unwrap();
+        p.import_coefficients(2, "Noncontributing.csv", other.as_bytes()).unwrap();
+        p.weights = [0., 2., 0., 3.];
+        p.changed();
+        let evaluate = |p: &mut PigmentPanel| {
+            for _ in 0..3 {
+                assert_eq!(frame(&ctx, p, true, vec![]).0, None);
+            }
+            let at = p.calculate_rect.unwrap();
+            assert_eq!(click(&ctx, p, true, at).0, None);
+        };
+        let copy = |p: &mut PigmentPanel| -> String {
+            let at = p.copy_rect.unwrap();
+            let (applied, commands) = click(&ctx, p, true, at);
+            assert_eq!(applied, None);
+            commands
+                .into_iter()
+                .find_map(|c| match c {
+                    OutputCommand::CopyText(s) => Some(s),
+                    _ => None,
+                })
+                .expect("actual native mixture clipboard")
+        };
+        let visible = |p: &mut PigmentPanel, token: &str| {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 2400.))),
+                    ..Default::default()
+                },
+                |ui| assert_eq!(p.show(ui, true), None),
+            );
+            let found = out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    t.galley.text().contains(token) && s.clip_rect.contains(t.pos + t.galley.size() / 2.)
+                }
+                _ => false,
+            });
+            out.textures_delta.clear();
+            found
+        };
+        evaluate(&mut p);
+        let r = p.report.as_ref().unwrap();
+        assert_eq!(
+            r.sources,
+            [
+                EvaluatedSource { slot: 1, kind: EvaluatedSourceKind::Csv { bytes: 682, sha256: sha_a.into() } },
+                EvaluatedSource { slot: 3, kind: EvaluatedSourceKind::VirtualSnapshotV1 { profile: 3 } },
+            ]
+        );
+        let old_mix = r.mixture.clone();
+        let old_film = r.film.clone();
+        assert!(visible(&mut p, sha_a));
+        assert!(!visible(&mut p, sha_other));
+        let first = copy(&mut p);
+        assert!(first.contains(&format!(
+            "Evaluated source slot 2: exact admitted coefficient CSV (682 bytes, SHA-256 {sha_a})\n"
+        )));
+        assert!(first.contains("Evaluated source slot 4: original virtual snapshot V1, profile 3\n"));
+        assert!(!first.contains("Evaluated source slot 3:"));
+        assert!(!first.contains(sha_other));
+        let old_slot = p.pigments[1].clone();
+        let invalid = p.import_coefficients(1, "Replacement.csv", b"wavelength_nm,k_virtual,s_virtual\n380,1,3\n");
+        assert!(invalid.is_err());
+        p.notice(invalid);
+        assert_eq!(p.pigments[1], old_slot);
+        assert_eq!(p.report.as_ref().unwrap().film, old_film);
+        assert!(visible(&mut p, sha_a));
+        assert_eq!(copy(&mut p), first);
+        // Replacement is valid and changes actual source bytes without
+        // altering any accepted pigment number or display name.
+        p.import_coefficients(1, "Same coefficient.csv", b.as_bytes()).unwrap();
+        assert!(p.report.is_none());
+        evaluate(&mut p);
+        let r = p.report.as_ref().unwrap();
+        assert_eq!(r.mixture, old_mix);
+        assert_eq!(r.film, old_film);
+        assert_eq!(
+            r.sources,
+            [
+                EvaluatedSource { slot: 1, kind: EvaluatedSourceKind::Csv { bytes: 1006, sha256: sha_b.into() } },
+                EvaluatedSource { slot: 3, kind: EvaluatedSourceKind::VirtualSnapshotV1 { profile: 3 } },
+            ]
+        );
+        assert!(visible(&mut p, sha_b));
+        assert!(!visible(&mut p, sha_a));
+        let second = copy(&mut p);
+        assert_ne!(first, second);
+        assert!(second.contains(&format!(
+            "Evaluated source slot 2: exact admitted coefficient CSV (1006 bytes, SHA-256 {sha_b})\n"
+        )));
+        assert!(!second.contains(sha_a) && !second.contains(sha_other));
+        let numeric_rows = |t: &str| {
+            t.lines().filter(|l| !l.starts_with("Evaluated source slot ")).map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(numeric_rows(&first), numeric_rows(&second));
+        // Now both numerically equal same-name sources contribute, in
+        // noncontiguous slots rather than being collapsed by name/value.
+        p.import_coefficients(3, "Same coefficient.csv", a.as_bytes()).unwrap();
+        evaluate(&mut p);
+        let r = p.report.as_ref().unwrap();
+        assert_eq!(r.mixture.components()[0].pigment, r.mixture.components()[1].pigment);
+        assert!(visible(&mut p, sha_a));
+        assert!(visible(&mut p, sha_b));
+        let third = copy(&mut p);
+        assert!(third.contains(&format!(
+            "Evaluated source slot 2: exact admitted coefficient CSV (1006 bytes, SHA-256 {sha_b})\n"
+        )));
+        assert!(third.contains(&format!(
+            "Evaluated source slot 4: exact admitted coefficient CSV (682 bytes, SHA-256 {sha_a})\n"
+        )));
+        assert!(!third.contains(sha_other));
+        assert!(p.prepared_palette().is_none());
     }
 
     #[test]
