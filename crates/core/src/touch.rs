@@ -3979,6 +3979,15 @@ impl CanvasSession {
             return None;
         }
         let st = self.shared.lock();
+        // Both active native oil modes refuse a borrowed eraser or
+        // smudge at pen-down. Their refusal is the explanation, not a
+        // claim that the gesture actually erased or smudged. Leave the
+        // ordinary Gesture controls notice allowance for an eligible
+        // later stroke; the separate borrowed-tool toolbar feedback and
+        // restoration still run unchanged.
+        if st.wet_settings.is_some() || st.live_oil.is_some() {
+            return None;
+        }
         let current = st.doc.current();
         // (a mask holding nothing hides its layer or shows it, so erasing it may show)
         let own = st.doc.layer(current).is_some_and(|l| l.kind == LayerKind::Paint && !l.drawn_from_data());
@@ -5390,6 +5399,232 @@ mod tests {
 
     fn turned_in(out: &[TouchCommand]) -> Vec<&TouchCommand> {
         out.iter().filter(|c| matches!(c, TouchCommand::StrokeTurned { .. })).collect()
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct NoticeMaterialState {
+        document: menrva_engine::document::Document,
+        canvas: u64,
+        revision: u64,
+        history: (usize, usize, u64),
+        version: u64,
+        visible: Vec<u8>,
+        store: Option<menrva_gpu::LayerStore>,
+        planes: Vec<Vec<u8>>,
+    }
+
+    fn notice_material_state(s: &CanvasSession) -> NoticeMaterialState {
+        let mut st = s.shared.lock();
+        st.flush();
+        let id = st.doc.current();
+        let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+        let store = c.store(id).cloned();
+        let planes = store
+            .as_ref()
+            .map(|r| r.planes.iter().map(|id| c.read_layer(g, *id).unwrap()).collect())
+            .unwrap_or_default();
+        NoticeMaterialState {
+            document: st.doc.clone(),
+            canvas: c.id(),
+            revision: st.revision,
+            history: c.history_at(),
+            version: c.layer_version(id),
+            visible: c.read_layer(g, id).unwrap(),
+            store,
+            planes,
+        }
+    }
+
+    fn oil_notice_fixture(
+        g: &menrva_gpu::Gpu,
+        relief: bool,
+        palette: Option<std::sync::Arc<crate::spectral_palette::Palette>>,
+        curing: Option<crate::wet_material::CureSettings>,
+    ) {
+        use crate::{live_oil::OilReliefPreset, oil_transport::ONE, wet_material::WetSettings};
+        let s = crate::history_size_tests::new_canvas(g, 96, 96);
+        s.set_brush_size(0.19);
+        s.set_brush_opacity(0.84);
+        s.set_touch_settings(TouchSettings { draw_and_hold: false, hold: None, ..TouchSettings::default() });
+        if relief {
+            assert!(s.set_live_oil_preset(Some(OilReliefPreset::Ridge)));
+        } else {
+            let r = WetSettings {
+                continuous_contact: true,
+                stroke_load: 90_000,
+                binder_share: ONE / 2,
+                deposit: ONE / 3,
+                drag: 0,
+                leveling: 0,
+                pickup: 0,
+                ..WetSettings::default()
+            };
+            assert!(if palette.is_some() {
+                s.set_bound_wet_material_settings(r, palette, curing)
+            } else {
+                s.set_wet_material_settings(Some(r))
+            });
+        }
+        let settings = s.wet_material_settings();
+        let preset = s.live_oil_preset();
+        let gestures = || TouchSettings {
+            pen: Some(GestureAction::Erase),
+            touch: Some(GestureAction::Smudge),
+            draw_and_hold: false,
+            hold: None,
+            ..TouchSettings::default()
+        };
+        let refusal = || {
+            let notice = if relief { s.take_live_oil_notice() } else { s.take_wet_material_notice() };
+            let (why, error) = notice.unwrap();
+            assert!(error);
+            assert_eq!(
+                why,
+                if relief { "Choose the Paint tool for Live Oil Relief." } else { "Choose Paint for Wet Material." }
+            );
+            assert_eq!(s.wet_material_settings(), settings);
+            assert_eq!(s.live_oil_preset(), preset);
+            assert!(turned_told(|t| !t.first.load(Ordering::Relaxed) && !t.blank.load(Ordering::Relaxed)));
+        };
+        // A refusal on a genuinely blank layer must not consume either
+        // of the ordinary explanatory allowances.
+        let empty = notice_material_state(&s);
+        assert!(empty.store.is_none());
+        let previous_empty_tool = s.shared.lock().previous_tool;
+        s.set_touch_settings(gestures());
+        let blank = crosses(&s, 1, PointerKind::Stylus, 10.);
+        assert!(turned_in(&blank).is_empty());
+        assert!(blank.contains(&TouchCommand::StrokeTool { tool: Some(ToolKind::Erase) }));
+        assert!(blank.contains(&TouchCommand::StrokeTool { tool: None }));
+        assert_eq!(s.info().tool, ToolKind::Paint);
+        assert_eq!(s.shared.lock().previous_tool, previous_empty_tool);
+        assert_eq!(notice_material_state(&s), empty);
+        refusal();
+        s.set_touch_settings(TouchSettings { draw_and_hold: false, hold: None, ..TouchSettings::default() });
+        let draw = |id, y, ms| {
+            let down = s.touch_down(id, PointerKind::Stylus, at(26., y, ms));
+            let moving = s.touch_move(id, at(39., y, ms + 20.));
+            let up = s.touch_up(id, at(47., y, ms + 40.));
+            assert!(turned_in(&down).is_empty() && turned_in(&moving).is_empty() && turned_in(&up).is_empty());
+        };
+        // Retain real oil material and a genuine redo before refusing
+        // tools over already painted pixels. Test both actual modes, not
+        // artificial notices injected into the touch owner.
+        draw(2, 21., 1000.);
+        let seed = notice_material_state(&s);
+        assert!(!seed.planes.is_empty() && seed.visible.iter().any(|&v| v != 0));
+        draw(3, 43., 2000.);
+        assert_ne!(notice_material_state(&s).planes, seed.planes);
+        assert!(s.undo().is_some());
+        let before = notice_material_state(&s);
+        assert_eq!(before.history.1, 1);
+        assert_eq!(before.planes, seed.planes);
+        let wet = s.wet_material_receipt();
+        let age = s.wet_cohort_receipt();
+        let previous = s.shared.lock().previous_tool;
+        let _ = s.take_wet_material_notice();
+        let _ = s.take_live_oil_notice();
+
+        s.set_touch_settings(gestures());
+        for (i, (pointer, tool, frames)) in [
+            (PointerKind::Stylus, ToolKind::Erase, false),
+            (PointerKind::Finger, ToolKind::Smudge, false),
+            (PointerKind::Stylus, ToolKind::Erase, true),
+            (PointerKind::Finger, ToolKind::Smudge, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = i as u64 + 4;
+            let ms = 5000. + i as f64 * 2000.;
+            let down = s.touch_down(id, pointer, at(26., 21., ms));
+            assert_eq!(s.info().tool, tool);
+            assert!(down.contains(&TouchCommand::StrokeTool { tool: Some(tool) }));
+            assert!(turned_in(&down).is_empty());
+            {
+                let st = s.shared.lock();
+                assert!(st.wet_pending.is_none() && st.stroke.is_none());
+                assert_eq!(st.previous_tool, previous);
+            }
+            s.shared.set_frames_take_pen(frames);
+            let mut out = s.touch_move(id, at(39., 21., ms + 20.));
+            out.extend(s.touch_up(id, at(47., 21., ms + 40.)));
+            // On the frame route the actual lift is taken by the lock
+            // before the host's next tick reports it.
+            let after = notice_material_state(&s);
+            s.shared.set_frames_take_pen(false);
+            out.extend(s.touch_tick(ms + 60.));
+            assert!(out.contains(&TouchCommand::StrokeTool { tool: None }));
+            assert!(out.contains(&TouchCommand::StrokeEnded));
+            assert!(turned_in(&out).is_empty(), "{out:?}");
+            assert_eq!(s.info().tool, ToolKind::Paint);
+            assert_eq!(s.shared.lock().previous_tool, previous);
+            assert!(!s.shared.stroke_open.load(Ordering::Acquire));
+            assert_eq!(after, before);
+            assert_eq!(s.wet_material_receipt(), wet);
+            assert_eq!(s.wet_cohort_receipt(), age);
+            refusal();
+        }
+        assert_eq!(g.errors(), 0);
+    }
+
+    fn first_native_ordinary_turn_notices(g: &menrva_gpu::Gpu) {
+        let s = crate::history_size_tests::new_canvas(g, 96, 96);
+        s.set_tool(ToolKind::Erase);
+        s.set_brush_size(0.25);
+        s.set_brush_opacity(1.);
+        s.set_tool(ToolKind::Paint);
+        s.set_brush_size(0.19);
+        s.set_color(0.7, 0.2, 0.1);
+        let id = s.layers()[0].id;
+        assert!(s.fill_layer(id));
+        let before = notice_material_state(&s);
+        assert!(before.visible.iter().any(|&v| v != 0));
+        s.set_touch_settings(TouchSettings {
+            pen: Some(GestureAction::Erase),
+            touch: Some(GestureAction::Smudge),
+            draw_and_hold: false,
+            hold: None,
+            ..TouchSettings::default()
+        });
+        let first = crosses(&s, 1, PointerKind::Stylus, 100.);
+        assert_eq!(turned_in(&first), [&TouchCommand::StrokeTurned { purpose: GesturePurpose::Erase, pen: true }]);
+        assert!(first.contains(&TouchCommand::StrokeTool { tool: Some(ToolKind::Erase) }));
+        assert!(first.contains(&TouchCommand::StrokeTool { tool: None }));
+        let erased = notice_material_state(&s);
+        assert_ne!(erased.visible, before.visible);
+        assert_eq!(erased.history.0, before.history.0 + 1);
+        assert!(turned_told(|t| t.first.load(Ordering::Relaxed) && !t.blank.load(Ordering::Relaxed)));
+        // A truly empty ordinary layer still gets the existing second
+        // explanation when its finger's Smudge cannot leave visible paint.
+        assert_ne!(s.add_layer(), 0);
+        let second = crosses(&s, 2, PointerKind::Finger, 3000.);
+        assert_eq!(turned_in(&second), [&TouchCommand::StrokeTurned { purpose: GesturePurpose::Smudge, pen: false }]);
+        assert!(turned_told(|t| t.first.load(Ordering::Relaxed) && t.blank.load(Ordering::Relaxed)));
+        let third = crosses(&s, 3, PointerKind::Finger, 5000.);
+        assert!(turned_in(&third).is_empty());
+        assert!(third.contains(&TouchCommand::StrokeTool { tool: Some(ToolKind::Smudge) }));
+        assert!(third.contains(&TouchCommand::StrokeTool { tool: None }));
+        assert_eq!(s.info().tool, ToolKind::Paint);
+        assert_eq!(g.errors(), 0);
+    }
+
+    #[test]
+    fn actual_refused_oil_borrows_keep_tool_feedback_but_not_ordinary_explanation() {
+        let g = crate::history_size_tests::gpu().expect("native oil gesture notice requires GPU"); // i18n: literal
+        oil_notice_fixture(&g, false, None, None);
+        oil_notice_fixture(&g, true, None, None);
+        first_native_ordinary_turn_notices(&g);
+    }
+
+    #[test]
+    #[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
+    fn actual_refused_bound_and_chronological_oil_borrows_keep_ordinary_explanation() {
+        let g = crate::history_size_tests::gpu().expect("native spectral oil gesture notice requires GPU"); // i18n: literal
+        let [palette, _] = crate::oil_render::spectral_fixture_pair();
+        oil_notice_fixture(&g, false, Some(palette.clone()), None);
+        oil_notice_fixture(&g, false, Some(palette), Some(crate::wet_material::CureSettings::default()));
+        first_native_ordinary_turn_notices(&g);
     }
 
     /// #617: a pen set to erase in Gesture controls, the brush in hand. The app is told of the first
