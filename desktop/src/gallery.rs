@@ -699,19 +699,21 @@ const LIFTED: (f32, f32) = (1.07, 0.25);
 const DROPPED: (f32, f32) = (1.0, 0.25);
 
 struct EarlierCopyConfirmation {
-    dir: String,
+    original: menrva_core::GalleryRestoreReceipt,
     source_title: String,
     review: menrva_core::EarlierCopyReview,
 }
 
+type EarlierCopyChecked = (menrva_core::GalleryRestoreReceipt, Option<menrva_core::EarlierCopyReview>);
+
 enum EarlierCopyJob {
-    Checking { dir: String, task: std::thread::JoinHandle<Option<menrva_core::EarlierCopyReview>> },
+    Checking(std::thread::JoinHandle<EarlierCopyChecked>),
     Copying(std::thread::JoinHandle<Option<menrva_core::GalleryArtworkReceipt>>),
 }
 impl EarlierCopyJob {
     fn finished(&self) -> bool {
         match self {
-            Self::Checking { task, .. } => task.is_finished(),
+            Self::Checking(task) => task.is_finished(),
             Self::Copying(task) => task.is_finished(),
         }
     }
@@ -3212,17 +3214,44 @@ impl Gallery {
 
     fn earlier_copy_source_unavailable(&mut self) {
         self.restore_alert.tell(tr("Couldn't copy earlier version"),
-            tr("The artwork could not be found at its checked Gallery location. Find it again before making an earlier copy. Your Gallery view was not changed."),None);
+            tr("The artwork or its earlier version changed or could not be found at its checked Gallery location. Find it again before making an earlier copy. Your Gallery view was not changed."),None);
     }
 
-    fn ask_earlier_copy(&mut self, source: GalleryArtwork, review: menrva_core::EarlierCopyReview) {
+    fn earlier_copy_lease(&mut self, dir: &str) -> Option<Vec<std::fs::File>> {
+        match crate::held_artwork::hold_for_delete(std::iter::once(dir), &self.locks) {
+            Ok(lease) => Some(lease),
+            Err(crate::held_artwork::DeleteLockFailure::Busy) => {
+                self.elsewhere_alert.tell(
+                    tr("Earlier copy"),
+                    tr("It is open in another Menrva window. Close it there first."),
+                    None,
+                );
+                None
+            }
+            Err(crate::held_artwork::DeleteLockFailure::Unavailable) => {
+                self.restore_alert.tell(
+                    tr("Couldn't copy earlier version"),
+                    tr("The artwork couldn't be locked for making an earlier copy. Nothing was copied. Try again."),
+                    None,
+                );
+                None
+            }
+        }
+    }
+
+    fn ask_earlier_copy(
+        &mut self,
+        source: GalleryArtwork,
+        original: menrva_core::GalleryRestoreReceipt,
+        review: menrva_core::EarlierCopyReview,
+    ) {
         // Use the actual current saved display title. It can differ from
         // the old tile, or from the historical title of the resulting copy.
         // User-authored braces/Unicode remain literal in the formatted text.
         let source_title = source.display_name();
         let title = trf("Copy the earlier version of “{0}”?", &[("0", &source_title)]);
         let message = earlier_copy_said(review.info, earlier_clock(), review.offer.files);
-        self.earlier_copy_offer = Some(EarlierCopyConfirmation { dir: source.dir, source_title, review });
+        self.earlier_copy_offer = Some(EarlierCopyConfirmation { original, source_title, review });
         self.restore_alert.ask(crate::alert::Asking {
             title,
             message,
@@ -3249,8 +3278,8 @@ impl Gallery {
             if answer != Answer::Action || self.earlier_copy_job.is_some() {
                 return;
             }
-            let EarlierCopyConfirmation { dir, source_title, review } = checked;
-            let Some(source) = self.store.published_artwork_at(&dir) else {
+            let EarlierCopyConfirmation { original, source_title, review } = checked;
+            let Some(source) = original.earlier_copy_artwork(&self.store) else {
                 self.earlier_copy_source_unavailable();
                 return;
             };
@@ -3258,18 +3287,17 @@ impl Gallery {
                 // The exact source still exists, but the question's label
                 // became stale while it was visible. Show the new title
                 // before going ahead, without changing the offered bytes.
-                self.ask_earlier_copy(source, review);
+                self.ask_earlier_copy(source, original, review);
                 return;
             }
-            if !self.not_open_elsewhere(vec![dir.clone()], tr("Earlier copy")).is_empty() {
-                let store = self.store.clone();
-                match std::thread::Builder::new()
-                    .name("earlier-copy".into())
-                    .spawn(move || store.copy_earlier_version_receipt(dir, review.offer))
-                {
-                    Ok(task) => self.earlier_copy_job = Some(EarlierCopyJob::Copying(task)),
-                    Err(_) => self.earlier_copy_notice(),
-                }
+            let Some(lease) = self.earlier_copy_lease(original.path()) else { return };
+            let store = self.store.clone();
+            match std::thread::Builder::new().name("earlier-copy".into()).spawn(move || {
+                let _lease = lease;
+                store.copy_earlier_version_from_restore(&original, review.offer)
+            }) {
+                Ok(task) => self.earlier_copy_job = Some(EarlierCopyJob::Copying(task)),
+                Err(_) => self.earlier_copy_notice(),
             }
             return;
         }
@@ -3278,22 +3306,21 @@ impl Gallery {
         };
         let dir = restore.path().to_owned();
         if answer == Answer::Extra && self.earlier_copy_job.is_none() {
-            // Earlier copy performs its own current-source check and separate confirmation.
-            drop(restore);
-            if self.store.published_artwork_at(&dir).is_none() {
+            // Transfer the actual Restore question's original location
+            // and earlier-version receipt into the second-stage worker.
+            // Its historical bytes are independently manifest-checked.
+            if restore.earlier_copy_artwork(&self.store).is_none() {
                 self.earlier_copy_source_unavailable();
                 return;
             }
-            if self.not_open_elsewhere(vec![dir.clone()], tr("Earlier copy")).is_empty() {
-                return;
-            }
+            let Some(lease) = self.earlier_copy_lease(&dir) else { return };
             let store = self.store.clone();
-            let source = dir.clone();
-            match std::thread::Builder::new()
-                .name("earlier-copy-check".into())
-                .spawn(move || store.earlier_copy_review(source))
-            {
-                Ok(task) => self.earlier_copy_job = Some(EarlierCopyJob::Checking { dir, task }),
+            match std::thread::Builder::new().name("earlier-copy-check".into()).spawn(move || {
+                let _lease = lease;
+                let review = store.earlier_copy_review_from_restore(&restore);
+                (restore, review)
+            }) {
+                Ok(task) => self.earlier_copy_job = Some(EarlierCopyJob::Checking(task)),
                 Err(_) => self.earlier_copy_notice(),
             }
         } else if answer == Answer::Action {
@@ -3480,14 +3507,14 @@ impl Gallery {
             return;
         };
         match job {
-            EarlierCopyJob::Checking { dir, task } => {
-                let review = task.join().ok().flatten();
-                match (self.store.published_artwork_at(&dir), review) {
+            EarlierCopyJob::Checking(task) => match task.join() {
+                Ok((original, review)) => match (original.earlier_copy_artwork(&self.store), review) {
                     (None, _) => self.earlier_copy_source_unavailable(),
-                    (Some(source), Some(review)) => self.ask_earlier_copy(source, review),
+                    (Some(source), Some(review)) => self.ask_earlier_copy(source, original, review),
                     (Some(_), None) => self.earlier_copy_notice(),
-                }
-            }
+                },
+                Err(_) => self.earlier_copy_notice(),
+            },
             EarlierCopyJob::Copying(task) => {
                 if let Some(destination) = task.join().ok().flatten() {
                     self.earlier_copy_completed(destination);
@@ -3935,8 +3962,9 @@ impl Gallery {
         }
     }
 
-    /// Those of `dirs` that no other ProCraft has open (nor, of a stack, an artwork in it): that one
-    /// goes on saving into the folder. If any is, that is said under `title`.
+    /// Advisory lock probe retained only for testing the historical lock
+    /// names, not as authority for a production mutation.
+    #[cfg(test)]
     fn not_open_elsewhere(&mut self, dirs: Vec<String>, title: &str) -> Vec<String> {
         let (open, free): (Vec<_>, Vec<_>) =
             dirs.into_iter().partition(|dir| crate::held_artwork::open_elsewhere(dir, &self.locks));
@@ -9758,6 +9786,8 @@ mod tests {
             time: 0.,
             size: vec2(1200., 900.),
         };
+        let locks = root.join("fixture-locks");
+        shown.gallery.locks = locks.clone();
         shown.frame(Vec::new());
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1;
         let at = Gallery::thumb_box(*cell).center();
@@ -9788,6 +9818,94 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
+        let prior = path.join("previous/artwork.json");
+        let note = std::fs::read(path.join("previous/kept.txt")).unwrap();
+        let order = std::fs::read(root.join("order.txt")).unwrap();
+        let replace = |retained: &str| {
+            let modified = std::fs::metadata(&prior).unwrap().modified().unwrap();
+            std::fs::rename(&prior, root.join(retained)).unwrap();
+            std::fs::write(&prior, &old).unwrap();
+            std::fs::File::options().write(true).open(&prior).unwrap().set_modified(modified).unwrap();
+        };
+        let unchanged = |shown: &Shown| {
+            assert!(shown.gallery.earlier_copy_job.is_none() && shown.gallery.earlier_copy_offer.is_none());
+            assert_eq!(std::fs::read(path.join("artwork.json")).unwrap(), current);
+            assert_eq!(std::fs::read(&prior).unwrap(), old);
+            assert_eq!(std::fs::read(path.join("previous/kept.txt")).unwrap(), note);
+            assert_eq!(std::fs::read(root.join("order.txt")).unwrap(), order);
+        };
+        let reopen = |shown: &mut Shown| {
+            shown.gallery.restore_alert = crate::alert::Alert::default();
+            shown.frame(Vec::new());
+            shown.frame(vec![Event::PointerMoved(at), secondary(true)]);
+            shown.frame(vec![secondary(false)]);
+            assert!(shown.gallery.restoring.is_some());
+        };
+        let refused = |shown: &Shown| {
+            unchanged(shown);
+            assert!(shown.gallery.restore_alert.asking().unwrap().message.contains("checked Gallery location"));
+        };
+
+        // The first question was about an actual kept marker. Equal content
+        // in a substitute at the same path cannot start the earlier check.
+        replace("retained-before-extra.json");
+        answer(&mut shown, crate::alert::Answer::Extra);
+        refused(&shown);
+
+        // The actual manifest worker can finish before the UI observes it.
+        // A replace during this gap cannot receive a new actionable prompt.
+        reopen(&mut shown);
+        answer(&mut shown, crate::alert::Answer::Extra);
+        let until = Instant::now() + Duration::from_secs(90);
+        while !shown.gallery.earlier_copy_job.as_ref().expect("actual earlier-copy worker").finished() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        replace("retained-after-check.json");
+        shown.frame(Vec::new());
+        shown.gallery.earlier_copy_poll(&shown.ctx.clone());
+        refused(&shown);
+
+        // The checked confirmation likewise retains the original receipt
+        // rather than a reusable path + identical manifest hash.
+        reopen(&mut shown);
+        answer(&mut shown, crate::alert::Answer::Extra);
+        wait(&mut shown);
+        assert!(shown.gallery.earlier_copy_offer.is_some());
+        replace("retained-before-copy.json");
+        answer(&mut shown, crate::alert::Answer::Action);
+        refused(&shown);
+
+        // A lock path failure cannot authorize the actual checking worker.
+        reopen(&mut shown);
+        let blocked = root.join("foreign-lock-path");
+        std::fs::write(&blocked, b"unrelated lock path").unwrap();
+        shown.gallery.locks = blocked.clone();
+        answer(&mut shown, crate::alert::Answer::Extra);
+        unchanged(&shown);
+        assert!(shown.gallery.restore_alert.asking().unwrap().message.contains("Nothing was copied."));
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"unrelated lock path");
+        shown.gallery.locks = locks;
+        // The second confirmation also cannot dispatch a copy while an
+        // actual competing desktop editor holds the source.
+        reopen(&mut shown);
+        answer(&mut shown, crate::alert::Answer::Extra);
+        wait(&mut shown);
+        assert!(shown.gallery.earlier_copy_offer.is_some());
+        let mut other = crate::held_artwork::Held::default();
+        assert!(other.take(&dir, &shown.gallery.locks));
+        answer(&mut shown, crate::alert::Answer::Action);
+        unchanged(&shown);
+        assert!(shown.gallery.elsewhere_alert.is_open());
+        other.keep_only(&[]);
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        for retained in ["retained-before-extra.json", "retained-after-check.json", "retained-before-copy.json"] {
+            assert_eq!(std::fs::read(root.join(retained)).unwrap(), old);
+        }
+
+        // Fresh explicit review of the now-current earlier version still
+        // supports cancelling its separate confirmation and making a copy.
+        reopen(&mut shown);
         answer(&mut shown, crate::alert::Answer::Extra);
         wait(&mut shown);
         assert_eq!(shown.gallery.store.list(None).len(), 1);
@@ -9884,6 +10002,7 @@ mod tests {
             time: 0.,
             size: vec2(1200., 900.),
         };
+        shown.gallery.locks = root.join("fixture-locks");
         shown.frame(Vec::new());
         let answer = |shown: &mut Shown, answer| {
             shown.gallery.restore_alert = Alert::default();

@@ -4665,15 +4665,37 @@ impl GalleryRestoreReceipt {
         self.kept.info
     }
 
-    fn still_current(&self, store: &ArtworkStore) -> bool {
-        self.current.still_current(store)
-            && !crate::project::being_saved(&self.current.member.path)
+    fn previous_current(&self) -> bool {
+        !crate::project::being_saved(&self.current.member.path)
             && self.previous.path == self.current.member.path.join(crate::previous::FOLDER)
             && self.previous.verify().is_ok()
             && self.marker.verify_at(&self.previous.path.join(ARTWORK_FILE)).is_ok()
             && crate::previous::kept(&self.current.member.path).is_some_and(|kept| kept == self.kept)
             && self.previous.verify().is_ok()
-            && self.current.still_current(store)
+    }
+
+    fn still_current(&self, store: &ArtworkStore) -> bool {
+        self.current.still_current(store) && self.previous_current() && self.current.still_current(store)
+    }
+
+    // Making an earlier copy, unlike restoring, doesn't replace the
+    // current document. Its title can be renamed in the same actual
+    // directory, but a different directory or a different kept version
+    // is never the earlier version selected in the original question.
+    fn earlier_copy_owner_current(&self, store: &ArtworkStore) -> bool {
+        self.current.location_current(store) && self.previous_current() && self.current.location_current(store)
+    }
+
+    /// Actual current title of the originally reviewed location and kept
+    /// version. This deliberately does not promise the current document
+    /// revision is unchanged; the copy only reads the reviewed earlier one.
+    pub fn earlier_copy_artwork(&self, store: &ArtworkStore) -> Option<GalleryArtwork> {
+        let _keeping = keeping();
+        if !self.earlier_copy_owner_current(store) {
+            return None;
+        }
+        let artwork = store.published_artwork_at(self.path())?;
+        self.earlier_copy_owner_current(store).then_some(artwork)
     }
 
     /// The current artwork named by the same held receipt used for the confirmation.
@@ -4711,19 +4733,22 @@ impl GalleryArtworkReceipt {
         &self.path
     }
 
-    /// Cheap named identity recheck, without recovery, ordering or a document read.
-    pub fn still_current(&self, store: &ArtworkStore) -> bool {
+    fn location_current(&self, store: &ArtworkStore) -> bool {
         self.root.path == store.root
             && self.member.path.parent() == Some(self.parent.path.as_path())
             && self.root.verify().is_ok()
             && self.parent.verify().is_ok()
             && self.member.verify().is_ok()
-            && self.marker.verify_at(&self.member.path.join(ARTWORK_FILE)).is_ok()
             && store.owns_listing(&self.parent.path)
             && listing_controls(&self.member.path) == Some((true, false))
             && !being_made(&self.member.path)
             && !is_deleted(&self.member.path)
             && !crate::previous::is_version_folder(&name_of(&self.member.path))
+    }
+
+    /// Cheap named identity recheck, without recovery, ordering or a document read.
+    pub fn still_current(&self, store: &ArtworkStore) -> bool {
+        self.location_current(store) && self.marker.verify_at(&self.member.path.join(ARTWORK_FILE)).is_ok()
     }
 
     /// The actual unchanged document behind this receipt; no path-only title inference.
@@ -5184,13 +5209,43 @@ impl ArtworkStore {
         .ok()
     }
 
+    /// Desktop's original Restore question still owns the source and kept
+    /// version when the separate earlier-copy manifest is checked. Capture
+    /// no new earlier owner by pathname after a queued operation starts.
+    pub fn earlier_copy_review_from_restore(&self, source: &GalleryRestoreReceipt) -> Option<crate::EarlierCopyReview> {
+        let dir = Path::new(source.path());
+        self.with_closed_earlier_source(dir, || {
+            if !source.earlier_copy_owner_current(self) {
+                return Err(crate::NativeBackupError::Changed);
+            }
+            let capture = crate::project::native_backup::capture_earlier_copy(dir, None, None)?;
+            if !source.earlier_copy_owner_current(self) {
+                return Err(crate::NativeBackupError::Changed);
+            }
+            Ok(crate::EarlierCopyReview { offer: capture.offer, info: capture.info })
+        })
+        .ok()
+    }
+
+    /// Desktop's already confirmed historical bytes and the original
+    /// directory/kept owner survive the actual stage and publication.
+    pub fn copy_earlier_version_from_restore(
+        &self,
+        source: &GalleryRestoreReceipt,
+        offer: crate::EarlierCopyOffer,
+    ) -> Option<GalleryArtworkReceipt> {
+        self.copy_earlier_version_inner(Path::new(source.path()), &offer, Some(source))
+            .inspect_err(|e| log::warn!("copying a reviewed earlier version: {e}"))
+            .ok()
+    }
+
     /// The exact published member, retaining the worker's actual directory and document identity.
     pub fn copy_earlier_version_receipt(
         &self,
         dir: String,
         offer: crate::EarlierCopyOffer,
     ) -> Option<GalleryArtworkReceipt> {
-        self.copy_earlier_version_inner(Path::new(&dir), &offer)
+        self.copy_earlier_version_inner(Path::new(&dir), &offer, None)
             .inspect_err(|e| log::warn!("copying an earlier version: {e}"))
             .ok()
     }
@@ -5199,9 +5254,12 @@ impl ArtworkStore {
         &self,
         dir: &Path,
         offer: &crate::EarlierCopyOffer,
+        original: Option<&GalleryRestoreReceipt>,
     ) -> Result<GalleryArtworkReceipt, crate::NativeBackupError> {
         use crate::NativeBackupError as Error;
-        if offer.identity.len() != 64 || !offer.identity.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let reviewed =
+            || original.is_none_or(|source| Path::new(source.path()) == dir && source.earlier_copy_owner_current(self));
+        if !reviewed() || offer.identity.len() != 64 || !offer.identity.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Changed);
         }
         let parent = self.root.parent().ok_or_else(|| Error::Invalid("missing local Gallery parent".into()))?;
@@ -5211,6 +5269,9 @@ impl ArtworkStore {
         // container while the source lease is held, not after rendering.
         let mut stage = EarlierCopyStage::begin(parent)?;
         let (root, source, into, capture) = self.with_closed_earlier_source(dir, || {
+            if !reviewed() {
+                return Err(Error::Changed);
+            }
             let root = DuplicateDir::capture(&self.root)?;
             let source = DuplicateDir::capture(dir)?;
             let dest_parent = dir.parent().ok_or_else(|| Error::Invalid("missing original Gallery parent".into()))?;
@@ -5220,6 +5281,9 @@ impl ArtworkStore {
             into.verify()?;
             stage.verify()?;
             let capture = crate::project::native_backup::capture_earlier_copy(dir, Some(&stage), Some(offer))?;
+            if !reviewed() {
+                return Err(Error::Changed);
+            }
             root.verify()?;
             source.verify()?;
             into.verify()?;
@@ -5236,7 +5300,7 @@ impl ArtworkStore {
             source.verify()?;
             into.verify()?;
             stage.verify()?;
-            if !self.earlier_source(dir) {
+            if !self.earlier_source(dir) || !reviewed() {
                 return Err(Error::Changed);
             }
             let name = fresh_name();
@@ -5247,6 +5311,9 @@ impl ArtworkStore {
             // publication, not by a check followed by an ordinary rename.
             root.verify()?;
             source.verify()?;
+            if !reviewed() {
+                return Err(Error::Changed);
+            }
             marker.verify_at(&stage.path().join(ARTWORK_FILE)).inspect_err(|_| {
                 stage.retain_uncertain("earlier copy document marker changed before publication"); // i18n: literal — internal custody diagnostic
             })?;
@@ -6795,6 +6862,144 @@ mod tests {
         assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), third);
         assert_eq!(fs::read(previous.join("kept.txt")).unwrap(), newer_note);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows))]
+    #[test]
+    fn reviewed_earlier_copy_keeps_original_kept_and_location_through_real_native_publication() {
+        use crate::history_size_tests::{gpu, new_canvas, opened, text};
+        use std::{cell::RefCell, rc::Rc};
+
+        // Duplicate only the regular files of this isolated native fixture.
+        // Equal historical bytes demonstrate why the existing path-bound
+        // manifest alone cannot establish an originally offered directory.
+        fn clone_tree(from: &Path, into: &Path) {
+            fs::create_dir(into).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = into.join(entry.file_name());
+                let kind = entry.file_type().unwrap();
+                if kind.is_dir() {
+                    clone_tree(&entry.path(), &target);
+                } else {
+                    assert!(kind.is_file());
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let gpu = gpu().expect("actual native earlier-copy renderer required");
+        let base = std::env::temp_dir().join(format!("menrva-reviewed-earlier-original-{}", fresh_name()));
+        let root = base.join("gallery");
+        fs::create_dir_all(&root).unwrap();
+        let store = ArtworkStore::open(text(&root));
+        let source = PathBuf::from(store.new_folder(None));
+        let canvas = new_canvas(&gpu, 12, 10);
+        canvas
+            .insert_image(crate::ThumbnailImage { width: 12, height: 10, rgba: [39, 71, 155, 255].repeat(120) }, false)
+            .unwrap();
+        let exact = canvas.canvas_thumbnail(12).unwrap();
+        assert!(canvas.save_if_idle(text(&source)).unwrap());
+        drop(canvas);
+        assert!(crate::previous::keep(&source, crate::previous::Why::Opened).unwrap());
+        let previous = source.join(crate::previous::FOLDER);
+        let earlier = fs::read(previous.join(ARTWORK_FILE)).unwrap();
+        let note = fs::read(previous.join("kept.txt")).unwrap();
+        assert_eq!(store.list(None).len(), 1);
+        let order = fs::read(root.join(ORDER_FILE)).unwrap();
+        let original = store.previous_restore_offer(&text(&source)).unwrap();
+        let review = store.earlier_copy_review_from_restore(&original).unwrap();
+        let offer = review.offer;
+        store.rename(text(&source), "Same current owner, new title".into()); // i18n: literal — native fixture
+        assert!(original.artwork(&store).is_none(), "Restore still requires the old current marker");
+        assert_eq!(original.earlier_copy_artwork(&store).unwrap().name, "Same current owner, new title");
+        assert_eq!(store.earlier_copy_review_from_restore(&original).unwrap().offer, offer);
+        let current = fs::read(source.join(ARTWORK_FILE)).unwrap();
+
+        // Equal exact historical document bytes at the same earlier path
+        // still aren't the originally reviewed marker.
+        let marker = previous.join(ARTWORK_FILE);
+        let retained_marker = base.join("original-kept-document.json");
+        let modified = fs::metadata(&marker).unwrap().modified().unwrap();
+        fs::rename(&marker, &retained_marker).unwrap();
+        fs::write(&marker, &earlier).unwrap();
+        fs::File::options().write(true).open(&marker).unwrap().set_modified(modified).unwrap();
+        assert_eq!(store.earlier_copy_review(text(&source)).unwrap().offer, offer);
+        assert!(original.earlier_copy_artwork(&store).is_none());
+        assert!(store.earlier_copy_review_from_restore(&original).is_none());
+        assert!(store.copy_earlier_version_from_restore(&original, offer.clone()).is_none());
+        assert_eq!(fs::read(&retained_marker).unwrap(), earlier);
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
+        drop(original);
+
+        // The same exact bytes are freshly reviewed. After real render/
+        // history qualification but before exclusive publication, the
+        // previously retained directory is replaced by an identical tree.
+        let original = store.previous_restore_offer(&text(&source)).unwrap();
+        let offer = store.earlier_copy_review_from_restore(&original).unwrap().offer;
+        let stage_and_dest = Rc::new(RefCell::new(None));
+        let observed = stage_and_dest.clone();
+        let prior = previous.clone();
+        let retained_previous = base.join("retained-previous");
+        let aside = retained_previous.clone();
+        let expected = earlier.clone();
+        let refused = earlier_copy_hook::with_before_publish(
+            Box::new(move |stage, dest| {
+                assert_eq!(fs::read(stage.join(ARTWORK_FILE)).unwrap(), expected);
+                fs::rename(&prior, &aside).unwrap();
+                clone_tree(&aside, &prior);
+                *observed.borrow_mut() = Some((stage.to_owned(), dest.to_owned()));
+            }),
+            || store.copy_earlier_version_from_restore(&original, offer.clone()),
+        );
+        assert!(refused.is_none());
+        let (stage, dest) = stage_and_dest.borrow_mut().take().expect("actual publication boundary");
+        assert!(!stage.exists() && !dest.exists());
+        assert_eq!(fs::read(retained_previous.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(fs::read(retained_previous.join("kept.txt")).unwrap(), note);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(fs::read(source.join(ARTWORK_FILE)).unwrap(), current);
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
+        assert_eq!(store.earlier_copy_review(text(&source)).unwrap().offer, offer);
+        drop(original);
+
+        // A complete original artwork directory (not just its earlier
+        // marker) may be replaced under the same path with identical
+        // current and earlier bytes. A captured offer cannot copy it.
+        let original = store.previous_restore_offer(&text(&source)).unwrap();
+        let offer = store.earlier_copy_review_from_restore(&original).unwrap().offer;
+        let retained_source = base.join("retained-source");
+        fs::rename(&source, &retained_source).unwrap();
+        clone_tree(&retained_source, &source);
+        assert_eq!(store.earlier_copy_review(text(&source)).unwrap().offer, offer);
+        assert!(original.earlier_copy_artwork(&store).is_none());
+        assert!(store.copy_earlier_version_from_restore(&original, offer).is_none());
+        assert_eq!(store.list(None).len(), 1);
+        assert_eq!(fs::read(root.join(ORDER_FILE)).unwrap(), order);
+        assert_eq!(fs::read(retained_source.join(ARTWORK_FILE)).unwrap(), current);
+        drop(original);
+
+        // Only a new explicit review of the actual current location may
+        // copy the exact historical bytes, even after a legitimate rename.
+        let fresh = store.previous_restore_offer(&text(&source)).unwrap();
+        let offer = store.earlier_copy_review_from_restore(&fresh).unwrap().offer;
+        store.rename(text(&source), "Explicit fresh title".into()); // i18n: literal — native fixture
+        assert_eq!(fresh.earlier_copy_artwork(&store).unwrap().name, "Explicit fresh title");
+        let current_after_rename = fs::read(source.join(ARTWORK_FILE)).unwrap();
+        let publication = store.copy_earlier_version_from_restore(&fresh, offer).expect("exact reviewed earlier copy");
+        let copy = PathBuf::from(publication.path());
+        assert_eq!(copy.parent(), Some(root.as_path()));
+        assert_eq!(fs::read(copy.join(ARTWORK_FILE)).unwrap(), earlier);
+        let recovered = opened(&copy, &gpu);
+        assert_eq!(recovered.canvas_thumbnail(12).unwrap(), exact);
+        drop(recovered);
+        assert_eq!(fs::read(source.join(ARTWORK_FILE)).unwrap(), current_after_rename);
+        assert_eq!(fs::read(previous.join(ARTWORK_FILE)).unwrap(), earlier);
+        assert_eq!(fs::read(previous.join("kept.txt")).unwrap(), note);
+        assert_eq!(fs::read(retained_source.join(ARTWORK_FILE)).unwrap(), current);
+        assert_eq!(gpu.errors(), 0);
+        drop((publication, fresh, store));
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", windows))]

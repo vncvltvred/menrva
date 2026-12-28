@@ -122,6 +122,8 @@ pub(crate) fn hold_for_delete<'a>(
 }
 
 /// Whether the artwork in folder `dir`, or one in the stack there, is open in another ProCraft.
+/// Test the advisory historical lock names only; mutations use actual leases.
+#[cfg(test)]
 pub fn open_elsewhere(dir: &str, locks: &Path) -> bool {
     let locked = |dir: &str| {
         let file = File::options().read(true).write(true).open(locks.join(lock_name(dir)));
