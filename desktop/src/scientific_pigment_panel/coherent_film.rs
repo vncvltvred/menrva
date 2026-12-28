@@ -31,6 +31,8 @@ pub(super) struct CoherentFilmPanel {
     #[cfg(test)]
     rebuilds: [usize; 2],
     #[cfg(test)]
+    preview_evaluations: usize,
+    #[cfg(test)]
     buttons: [Option<egui::Rect>; 8],
 }
 impl CoherentFilmPanel {
@@ -66,8 +68,29 @@ impl CoherentFilmPanel {
         if self.display.as_ref().is_none_or(|d| {
             d.input != self.input || d.axis != self.axis || d.light_sha != light_sha || d.observer_sha != observer_sha
         }) {
-            let result = lab::preview(result.a.axis(self.axis), light, observer)
-                .and_then(|a| lab::preview(result.b.axis(self.axis), light, observer).map(|b| [a, b]));
+            // The admitted core comparison owns one film under both
+            // angles. Only an exact equal-angle result is the same
+            // spectral input to these authenticated display references.
+            // Keep distinct A/B swatch values and the original receipt
+            // and axis cache gates; no preview on failed standard admission.
+            let axis = self.axis;
+            #[cfg(test)]
+            let evaluations = &mut self.preview_evaluations;
+            #[cfg(test)]
+            {
+                *evaluations += 1;
+            }
+            let result = lab::preview(result.a.axis(axis), light, observer).and_then(|a| {
+                if result.a.incidence.to_bits() == result.b.incidence.to_bits() {
+                    Ok([a, a])
+                } else {
+                    #[cfg(test)]
+                    {
+                        *evaluations += 1;
+                    }
+                    lab::preview(result.b.axis(axis), light, observer).map(|b| [a, b])
+                }
+            });
             self.display = Some(DisplayCache {
                 input: self.input,
                 axis: self.axis,
@@ -295,4 +318,211 @@ fn swatch(ui: &mut Ui, label: &str, d: DisplayReference) {
             ui.small(tr("Clipped display only"));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use lab::{Film, FilmSpectrum};
+
+    struct View {
+        ctx: Context,
+        time: f64,
+    }
+    impl View {
+        fn new() -> Self {
+            let ctx = Context::default();
+            crate::look::install_fonts(&ctx);
+            Self { ctx, time: 0. }
+        }
+        fn frame(
+            &mut self,
+            panel: &mut CoherentFilmPanel,
+            light: Option<&Illuminant>,
+            observer: Option<&Observer>,
+            events: Vec<Event>,
+        ) {
+            self.time += 1. / 60.;
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000., 1600.));
+            let mut out = self.ctx.run_ui(
+                RawInput { screen_rect: Some(screen), time: Some(self.time), events, ..Default::default() },
+                |ui| panel.show(ui, light, observer),
+            );
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty());
+        }
+        fn click(
+            &mut self,
+            panel: &mut CoherentFilmPanel,
+            i: usize,
+            light: Option<&Illuminant>,
+            observer: Option<&Observer>,
+        ) {
+            let pos = panel.button_rect(i).unwrap().center();
+            for pressed in [true, false] {
+                self.frame(
+                    panel,
+                    light,
+                    observer,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            self.frame(panel, light, observer, vec![]);
+        }
+    }
+
+    fn old_pair(input: Input) -> Comparison {
+        Comparison {
+            a: lab::spectrum(input.film, input.incidence[0]).unwrap(),
+            b: lab::spectrum(input.film, input.incidence[1]).unwrap(),
+        }
+    }
+    fn spectrum_bits(actual: &FilmSpectrum, old: &FilmSpectrum) {
+        assert_eq!(actual.incidence.to_bits(), old.incidence.to_bits());
+        assert_eq!(actual.refraction.map(f64::to_bits), old.refraction.map(f64::to_bits));
+        for axis in Axis::ALL {
+            let a = actual.axis(axis);
+            let b = old.axis(axis);
+            assert_eq!((*a.reflected()).map(f64::to_bits), (*b.reflected()).map(f64::to_bits));
+            assert_eq!((*a.transmitted()).map(f64::to_bits), (*b.transmitted()).map(f64::to_bits));
+            assert_eq!(a.phase_average().reflected.to_bits(), b.phase_average().reflected.to_bits());
+            assert_eq!(a.phase_average().transmitted.to_bits(), b.phase_average().transmitted.to_bits());
+        }
+    }
+    fn current_pair(p: &CoherentFilmPanel) -> Comparison {
+        let (key, result) = p.result.as_ref().unwrap();
+        assert_eq!(*key, p.input);
+        let current = result.as_ref().unwrap();
+        let former = old_pair(*key);
+        spectrum_bits(&current.a, &former.a);
+        spectrum_bits(&current.b, &former.b);
+        former
+    }
+    #[test]
+    fn native_coherent_match_nonzero_angle_keeps_exact_pair_and_no_unverified_preview() {
+        let mut view = View::new();
+        let mut p = CoherentFilmPanel {
+            enabled: true,
+            input: Input { incidence: [15., 50.], ..Input::default() },
+            ..Default::default()
+        };
+        let mut light = String::from("wavelength_nm,relative_spd\n");
+        let mut observer = String::from("wavelength_nm,x_bar,y_bar,z_bar\n");
+        for nm in menrva_core::pigment_mixture::wavelengths() {
+            light.push_str(&format!("{nm},1\n"));
+            observer.push_str(&format!("{nm},0.9,1,0.7\n"));
+        }
+        let light = Illuminant::from_csv("D65 misleading name", light.as_bytes()).unwrap();
+        let observer = Observer::from_csv("1931 misleading name", observer.as_bytes()).unwrap();
+        view.frame(&mut p, Some(&light), Some(&observer), vec![]);
+        current_pair(&p);
+        assert_eq!(p.rebuilds, [1, 0]);
+        assert_eq!(p.preview_evaluations, 0);
+        view.click(&mut p, 3, Some(&light), Some(&observer));
+        assert_eq!(p.input.incidence, [15., 15.]);
+        let old = current_pair(&p);
+        spectrum_bits(&old.a, &old.b);
+        assert_eq!(p.rebuilds, [2, 0]);
+        assert!(p.display.is_none());
+        assert_eq!(p.preview_evaluations, 0);
+        view.click(&mut p, 4, None, None);
+        view.click(&mut p, 7, None, None);
+        assert_eq!(p.rebuilds, [2, 0]);
+        assert_eq!(p.preview_evaluations, 0);
+        assert_eq!(p.axis, Axis::S);
+        assert!(p.transmission);
+        current_pair(&p);
+        view.click(&mut p, 2, None, None);
+        assert_eq!(p.input, Input::default());
+        current_pair(&p);
+        assert_eq!(p.rebuilds, [3, 0]);
+        assert_eq!(p.preview_evaluations, 0);
+    }
+
+    fn assert_preview_bits(actual: Preview, old: Preview) {
+        for (a, b) in [
+            (actual.reflected, old.reflected),
+            (actual.transmitted, old.transmitted),
+            (actual.phase_reflected, old.phase_reflected),
+            (actual.phase_transmitted, old.phase_transmitted),
+        ] {
+            assert_eq!(a.sampled.white.map(f64::to_bits), b.sampled.white.map(f64::to_bits));
+            assert_eq!(a.sampled.object.map(f64::to_bits), b.sampled.object.map(f64::to_bits));
+            assert_eq!(a.adapted_xyz.map(f64::to_bits), b.adapted_xyz.map(f64::to_bits));
+            assert_eq!(a.linear_srgb.map(f64::to_bits), b.linear_srgb.map(f64::to_bits));
+            assert_eq!((a.rgb, a.in_gamut), (b.rgb, b.in_gamut));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires original local public CIE files (documented env paths)"]
+    fn native_coherent_matched_angle_display_evaluates_once_with_exact_standard_receipt_and_refusal() {
+        let paths = ["PROCRAFT_PIGMENT_D65_CSV", "PROCRAFT_PIGMENT_CMF_CSV"].map(|v| std::env::var_os(v).unwrap());
+        let [light_bytes, observer_bytes] = paths.map(|v| std::fs::read(v).unwrap());
+        let light = Illuminant::from_csv("Original D65", &light_bytes).unwrap();
+        let observer = Observer::from_csv("Original 1931", &observer_bytes).unwrap();
+        let mut view = View::new();
+        let mut p = CoherentFilmPanel {
+            enabled: true,
+            input: Input { incidence: [15., 50.], ..Input::default() },
+            ..Default::default()
+        };
+        let verify = |p: &CoherentFilmPanel| {
+            let old = current_pair(p);
+            let display = p.display.as_ref().unwrap();
+            assert_eq!(display.input, p.input);
+            assert_eq!(display.axis, p.axis);
+            assert_eq!(display.light_sha, light.receipt().sha256());
+            assert_eq!(display.observer_sha, observer.receipt().sha256());
+            let actual = display.result.unwrap();
+            let old_a = lab::preview(old.a.axis(p.axis), &light, &observer).unwrap();
+            let old_b = lab::preview(old.b.axis(p.axis), &light, &observer).unwrap();
+            assert_preview_bits(actual[0], old_a);
+            assert_preview_bits(actual[1], old_b);
+        };
+        view.frame(&mut p, Some(&light), Some(&observer), vec![]);
+        assert_eq!(p.preview_evaluations, 2);
+        verify(&p);
+        view.click(&mut p, 3, Some(&light), Some(&observer));
+        assert_eq!(p.input.incidence, [15., 15.]);
+        assert_eq!(p.preview_evaluations, 3);
+        verify(&p);
+        view.click(&mut p, 4, Some(&light), Some(&observer));
+        assert_eq!(p.axis, Axis::S);
+        assert_eq!(p.preview_evaluations, 4);
+        verify(&p);
+        view.click(&mut p, 7, Some(&light), Some(&observer));
+        assert!(p.transmission);
+        assert_eq!(p.preview_evaluations, 4);
+        verify(&p);
+
+        view.frame(&mut p, None, Some(&observer), vec![]);
+        assert!(p.display.is_none());
+        assert_eq!(p.preview_evaluations, 4);
+        view.frame(&mut p, Some(&light), Some(&observer), vec![]);
+        assert_eq!(p.preview_evaluations, 5);
+        verify(&p);
+        p.input.incidence[1] = 35.;
+        view.frame(&mut p, Some(&light), Some(&observer), vec![]);
+        assert_eq!(p.preview_evaluations, 7);
+        verify(&p);
+
+        p.input = Input { film: Film { indices: [4., 1., 4.], thickness_nm: 10. }, incidence: [45.; 2] };
+        view.frame(&mut p, Some(&light), Some(&observer), vec![]);
+        assert!(matches!(p.result.as_ref().map(|(_, r)| r), Some(Err(lab::Error::Propagation))));
+        assert!(p.display.is_none());
+        assert_eq!(p.preview_evaluations, 7);
+        view.click(&mut p, 2, Some(&light), Some(&observer));
+        assert_eq!(p.preview_evaluations, 9);
+        verify(&p);
+    }
 }

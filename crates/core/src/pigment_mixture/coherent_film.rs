@@ -14,6 +14,7 @@ const EPS: f64 = 2e-12;
 #[cfg(test)]
 std::thread_local! {
     static COHERENT_PHASE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COHERENT_SPECTRUM_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +259,8 @@ fn spectrum_axis(q: [f64; 3], zero_thickness: bool, phases: &mut PhaseSamples) -
 }
 
 pub fn spectrum(film: Film, incidence: f64) -> Result<FilmSpectrum, Error> {
+    #[cfg(test)]
+    COHERENT_SPECTRUM_WORK.with(|work| work.set(work.get() + 1));
     if !film.indices.into_iter().all(|v| bounded(v, 1., 4.)) {
         return Err(Error::Index);
     }
@@ -295,7 +298,17 @@ pub fn spectrum(film: Film, incidence: f64) -> Result<FilmSpectrum, Error> {
 }
 
 pub fn compare(input: Input) -> Result<Comparison, Error> {
-    Ok(Comparison { a: spectrum(input.film, input.incidence[0])?, b: spectrum(input.film, input.incidence[1])? })
+    let a = spectrum(input.film, input.incidence[0])?;
+    // Both sides describe the same immutable film. Exact angle identity
+    // after successful A admission guarantees the same entire spectrum.
+    // Keep complete independent value owners and distinguish +0 / -0,
+    // including their stored incidence and refracted-direction bits.
+    let b = if input.incidence[0].to_bits() == input.incidence[1].to_bits() {
+        a.clone()
+    } else {
+        spectrum(input.film, input.incidence[1])?
+    };
+    Ok(Comparison { a, b })
 }
 
 /// Optional numerical spectral-power preview, not a diffuse object
@@ -552,6 +565,109 @@ mod tests {
             assert_eq!(spectrum(film, incidence), former_spectrum(film, incidence, &old_work));
             assert_eq!(old_work.get(), 0);
             assert_eq!(COHERENT_PHASE_WORK.with(std::cell::Cell::get), 0);
+        }
+    }
+
+    #[test]
+    fn native_coherent_equal_angle_pair_reuses_only_exact_admitted_spectrum() {
+        fn bits(actual: &FilmSpectrum, old: &FilmSpectrum) {
+            assert_eq!(actual.incidence.to_bits(), old.incidence.to_bits());
+            assert_eq!(actual.refraction.map(f64::to_bits), old.refraction.map(f64::to_bits));
+            for axis in Axis::ALL {
+                let a = actual.axis(axis);
+                let b = old.axis(axis);
+                for (ar, br) in a.reflected().iter().zip(b.reflected()) {
+                    assert_eq!(ar.to_bits(), br.to_bits());
+                }
+                for (at, bt) in a.transmitted().iter().zip(b.transmitted()) {
+                    assert_eq!(at.to_bits(), bt.to_bits());
+                }
+                assert_eq!(a.phase_average().reflected.to_bits(), b.phase_average().reflected.to_bits());
+                assert_eq!(a.phase_average().transmitted.to_bits(), b.phase_average().transmitted.to_bits());
+            }
+        }
+        let reset = || {
+            COHERENT_PHASE_WORK.with(|work| work.set(0));
+            COHERENT_SPECTRUM_WORK.with(|work| work.set(0));
+        };
+        let count =
+            || (COHERENT_SPECTRUM_WORK.with(std::cell::Cell::get), COHERENT_PHASE_WORK.with(std::cell::Cell::get));
+        let verify = |input: Input| {
+            reset();
+            let old = (|| {
+                Ok::<_, Error>(Comparison {
+                    a: spectrum(input.film, input.incidence[0])?,
+                    b: spectrum(input.film, input.incidence[1])?,
+                })
+            })();
+            let old_count = count();
+            reset();
+            let new = compare(input);
+            let new_count = count();
+            let matched = input.incidence[0].to_bits() == input.incidence[1].to_bits();
+            match (&old, &new) {
+                (Ok(old), Ok(new)) => {
+                    bits(&new.a, &old.a);
+                    bits(&new.b, &old.b);
+                    if matched {
+                        assert_eq!(old_count.0, 2);
+                        assert_eq!(new_count, (1, old_count.1 / 2));
+                        bits(&new.a, &new.b);
+                        assert_ne!(new.a.axis(Axis::S).reflected().as_ptr(), new.b.axis(Axis::S).reflected().as_ptr());
+                    } else {
+                        assert_eq!(new_count, old_count);
+                    }
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(a, b);
+                    assert_eq!(new_count, old_count);
+                }
+                _ => panic!("different input admission"),
+            }
+            new
+        };
+        for indices in [[1., 2.2, 1.5], [1., 1., 1.5], [1., 1.5, 1.5], [1.7; 3], [4., 1., 4.], [1., 4., 1.]] {
+            for thickness_nm in [0., 0.01, 160., 600.] {
+                let film = Film { indices, thickness_nm };
+                for angle in [-0.0, 0., 15., 45., 80., 81., f64::NAN] {
+                    let _ = verify(Input { film, incidence: [angle, angle] });
+                    let _ = verify(Input { film, incidence: [0., angle] });
+                }
+            }
+        }
+        for incidence in [[-0., 0.], [0., -0.]] {
+            let actual = verify(Input { film: Film::default(), incidence }).unwrap();
+            assert_eq!(count(), (2, 2 * N));
+            assert_eq!(actual.a.incidence.to_bits(), incidence[0].to_bits());
+            assert_eq!(actual.b.incidence.to_bits(), incidence[1].to_bits());
+        }
+        let actual = verify(Input { incidence: [30., 30.], ..Input::default() }).unwrap();
+        assert_eq!(count(), (1, N));
+        bits(&actual.a, &actual.b);
+        let _ = verify(Input::default()).unwrap();
+        assert_eq!(count(), (2, 2 * N));
+
+        for (input, error, calls) in [
+            (
+                Input { film: Film { indices: [0., 2., 1.], thickness_nm: f64::NAN }, incidence: [90.; 2] },
+                Error::Index,
+                1,
+            ),
+            (
+                Input { film: Film { thickness_nm: f64::NAN, ..Film::default() }, incidence: [90.; 2] },
+                Error::Thickness,
+                1,
+            ),
+            (Input { incidence: [f64::NAN; 2], ..Input::default() }, Error::Incidence, 1),
+            (
+                Input { film: Film { indices: [4., 1., 4.], thickness_nm: 10. }, incidence: [45.; 2] },
+                Error::Propagation,
+                1,
+            ),
+            (Input { incidence: [0., 81.], ..Input::default() }, Error::Incidence, 2),
+        ] {
+            assert!(matches!(verify(input), Err(e) if e == error));
+            assert_eq!(count().0, calls);
         }
     }
 
