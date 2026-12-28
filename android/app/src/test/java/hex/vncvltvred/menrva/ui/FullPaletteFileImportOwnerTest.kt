@@ -126,8 +126,11 @@ class FullPaletteFileImportOwnerTest {
         val root = "src/main/java/hex/vncvltvred/menrva"
         val panel = File("$root/ui/ColorPanel.kt").readText().substringAfter("private fun NewPaletteButton(").substringBefore("private fun SwatchGrid(")
         val model = File("$root/canvas/CanvasViewModel.kt").readText()
-        assertTrue(panel.contains("uri?.let(vm::paletteFromFile)"))
+        assertTrue(panel.contains("vm.requestPalettePick(PalettePickKind.File)"))
+        assertFalse(panel.contains("rememberLauncherForActivityResult"))
         assertFalse(panel.contains("rememberCoroutineScope"))
+        val appRoot = File("$root/ui/AppRoot.kt").readText()
+        assertTrue(appRoot.contains("PalettePickHost(vm.palettePicks, vm::paletteFromFile, vm::paletteFromImage"))
         assertFalse(panel.contains("importSwatches("))
         val accepted = model.substringAfter("fun paletteFromFile(").substringBefore("private fun fileName(")
         assertTrue(accepted.contains("paletteStore.fullFromFile(uri)"))

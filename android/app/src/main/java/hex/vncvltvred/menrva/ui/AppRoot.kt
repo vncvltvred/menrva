@@ -59,6 +59,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun AppRoot(vm: CanvasViewModel) {
     CameraCaptureHost(vm.cameraCaptures, ".files", vm::cameraResult, vm::cameraFailed)
+    PalettePickHost(vm.palettePicks, vm::paletteFromFile, vm::paletteFromImage, failed = vm::palettePickFailed)
     // inside the status bar and the camera's cutout, while a plugin asks
     val keptClear = clearance(vm.plugins, vm.pluginList)
     val interfaceSize = fittedInterfaceSize(vm.plugins, vm.pluginList, keptClear)

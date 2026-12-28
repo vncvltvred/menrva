@@ -58,6 +58,8 @@ import hex.vncvltvred.menrva.gallery.captureGallerySource
 import hex.vncvltvred.menrva.ui.CameraCaptureCoordinator
 import hex.vncvltvred.menrva.ui.CameraCaptureRequest
 import hex.vncvltvred.menrva.ui.CameraPurpose
+import hex.vncvltvred.menrva.ui.PalettePickCoordinator
+import hex.vncvltvred.menrva.ui.PalettePickKind
 import hex.vncvltvred.menrva.ui.CanvasAboutWrites
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import java.io.File
@@ -86,6 +88,7 @@ enum class Panel { Brushes, Studio, Layers, Colours, Adjustments, Selection, Tra
  */
 class PocketViewModel(app: Application) : AndroidViewModel(app) {
     internal val cameraCaptures = CameraCaptureCoordinator()
+    internal val palettePicks = PalettePickCoordinator()
 
     // (a stack emptied stays, "0 artworks", as the phone keeps it)
     private val store = ArtworkStore.openKeepingEmptyStacks(File(app.filesDir, "artworks").path)
@@ -1737,9 +1740,22 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     internal fun requestCamera() {
         val s = session ?: return
         val canvas = screen as? PocketScreen.Canvas ?: return
-        if (leaving || cameraCaptures.pending != null) return
+        if (leaving || cameraCaptures.pending != null || palettePicks.pending != null) return
         if (cameraCaptures.begin(getApplication<Application>().cacheDir, s, canvas.dir, CameraPurpose.Insert) == null) {
             say(tr("Take a photo"), tr("this picture can't be opened"))
+        }
+    }
+
+    internal fun requestPalettePick(kind: PalettePickKind) {
+        if (session == null || leaving || screen !is PocketScreen.Canvas || cameraCaptures.pending != null) return
+        palettePicks.begin(kind)
+    }
+
+    internal fun palettePickFailed(kind: PalettePickKind) {
+        when (kind) {
+            PalettePickKind.File -> say(tr("Palette"), tr("this file isn't one"))
+            PalettePickKind.Photos -> say(tr("Palette"), tr("this picture can't be read"))
+            PalettePickKind.CameraPreview -> say(tr("Take a photo"), tr("no camera app is available"))
         }
     }
 
@@ -2869,6 +2885,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var canvasTouching: () -> Boolean = { false }
 
     override fun onCleared() {
+        palettePicks.abandon()
         cameraCaptures.abandon()
         retireGuideSliders()
         strokeSound.follow(null, false)

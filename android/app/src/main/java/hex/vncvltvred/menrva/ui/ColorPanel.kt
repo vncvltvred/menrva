@@ -1569,13 +1569,6 @@ private fun PaletteMenu(vm: CanvasViewModel, i: Int, p: Palette, onRename: () ->
 @Composable
 private fun NewPaletteButton(vm: CanvasViewModel) {
     var open by remember { mutableStateOf(false) }
-    // a file: a palette's, or a picture to take colours from
-    val file = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(vm::paletteFromFile)
-    }
-    val photos = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let(vm::paletteFromImage)
-    }
     Box(Modifier.padding(top = 12.dp).size(40.dp, 41.dp).clickable { open = true }, contentAlignment = Alignment.Center) {
         Icon(PcIcons.PlusMedium, contentDescription = tr("New palette"), tint = Pc.PanelGlyph, modifier = Modifier.requiredSize(41.dp))
         LibraryMenu(open, androidx.compose.ui.graphics.TransformOrigin(1f, 0f), MenuPlace { a, size -> IntOffset(a.left - size.width, a.bottom) }, onDismiss = { open = false }, overPanel = true) {
@@ -1589,11 +1582,11 @@ private fun NewPaletteButton(vm: CanvasViewModel) {
             }
             MenuItem(PcIcons.MenuFolder, tr("New from file")) {
                 open = false
-                file.launch(arrayOf("*/*"))
+                vm.requestPalettePick(PalettePickKind.File)
             }
             MenuItem(PcIcons.MenuPhoto, tr("New from photos")) {
                 open = false
-                photos.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly))
+                vm.requestPalettePick(PalettePickKind.Photos)
             }
             MenuDivider()
             MenuItem(PcIcons.MenuRestore, tr("Restore example palettes")) {

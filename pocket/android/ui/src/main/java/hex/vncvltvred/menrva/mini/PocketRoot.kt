@@ -18,6 +18,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import hex.vncvltvred.menrva.ui.CameraCaptureHost
+import hex.vncvltvred.menrva.ui.PalettePickHost
 
 /**
  * Pocket's interface, whole: what a hosting activity shows, dark unless the light interface is on.
@@ -26,6 +27,13 @@ import hex.vncvltvred.menrva.ui.CameraCaptureHost
 @Composable
 fun PocketRoot(vm: PocketViewModel = viewModel(), shareLog: (() -> Unit)? = null, switchInterface: ((String?) -> Unit)? = null) {
     CameraCaptureHost(vm.cameraCaptures, ".minishare", vm::cameraResult, vm::cameraFailed)
+    PalettePickHost(
+        vm.palettePicks,
+        file = { vm.palettes.importFile(it) },
+        photos = { vm.palettes.fromPicture(it) },
+        preview = { vm.palettes.fromPhoto(it) },
+        failed = vm::palettePickFailed,
+    )
     // the clock and the status icons dark over the light interface, light over the dark one
     val view = LocalView.current
     val light = vm.lightInterface

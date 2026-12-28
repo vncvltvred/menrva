@@ -99,6 +99,8 @@ import hex.vncvltvred.menrva.gallery.publishedPaletteIndex
 import hex.vncvltvred.menrva.ui.CameraCaptureCoordinator
 import hex.vncvltvred.menrva.ui.CameraCaptureRequest
 import hex.vncvltvred.menrva.ui.CameraPurpose
+import hex.vncvltvred.menrva.ui.PalettePickCoordinator
+import hex.vncvltvred.menrva.ui.PalettePickKind
 import hex.vncvltvred.menrva.ui.CanvasAboutWrites
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import hex.vncvltvred.menrva.core.blendModes
@@ -277,6 +279,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     internal val cameraCaptures = CameraCaptureCoordinator()
+    internal val palettePicks = PalettePickCoordinator()
 
     /** Frosted panels open over the canvas, for the engine to blur what is behind them. */
     val backdrops = hex.vncvltvred.menrva.ui.Backdrops { regions, windows -> session?.setGlass(regions, windows) }
@@ -6087,10 +6090,20 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** A camera output is reserved at launch, carrying its exact artwork and purpose. */
     internal fun requestCamera(purpose: CameraPurpose) {
         val s = session ?: return
-        if (leaving || screen != Screen.CANVAS || cameraCaptures.pending != null) return
+        if (leaving || screen != Screen.CANVAS || cameraCaptures.pending != null || palettePicks.pending != null) return
         if (cameraCaptures.begin(getApplication<Application>().cacheDir, s, artworkDir?.path, purpose) == null) {
             message = tr("This picture can't be opened.")
         }
+    }
+
+    /** A global palette input belongs to a retained picker token until the platform returns it. */
+    internal fun requestPalettePick(kind: PalettePickKind) {
+        if (kind == PalettePickKind.CameraPreview || session == null || leaving || screen != Screen.CANVAS || cameraCaptures.pending != null) return
+        palettePicks.begin(kind)
+    }
+
+    internal fun palettePickFailed(kind: PalettePickKind) {
+        message = if (kind == PalettePickKind.File) tr("This file can't be opened.") else tr("This picture can't be read.")
     }
 
     private fun ownsCameraCapture(request: CameraCaptureRequest): Boolean =
@@ -12155,6 +12168,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        palettePicks.abandon()
         cameraCaptures.abandon()
         runCatching { systemClipboard?.removePrimaryClipChangedListener(clipChanged) }
         strokeSound.follow(null, false)

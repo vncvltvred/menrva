@@ -5,9 +5,6 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -61,6 +58,7 @@ import hex.vncvltvred.menrva.gallery.PaletteSnapshot
 import hex.vncvltvred.menrva.gallery.PaletteSource
 import hex.vncvltvred.menrva.gallery.publishedPaletteIndex
 import hex.vncvltvred.menrva.core.colourName
+import hex.vncvltvred.menrva.ui.PalettePickKind
 import hex.vncvltvred.menrva.ui.PcIcons
 import java.io.File
 import java.lang.ref.WeakReference
@@ -340,9 +338,6 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
     val store = vm.palettes
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     val density = LocalDensity.current
-    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { b -> b?.let { store.fromPhoto(it) } }
-    val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u -> u?.let { store.fromPicture(it) } }
-    val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { u -> u?.let { store.importFile(it) } }
     val scroll = rememberScrollState()
     LaunchedEffect(store.added) {
         store.added?.let { i ->
@@ -361,7 +356,7 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
         // the buttons keep to the right edge on a wider phone
         val extra = LocalWidthExtra.current
         Box(Modifier.offset(stretched(s.CameraX, extra), top + s.ButtonsTop)) {
-            RoundButton(PcIcons.MenuCamera, tr("Create palette from camera"), size = s.Button, fill = c.glass) { runCatching { camera.launch(null) } }
+            RoundButton(PcIcons.MenuCamera, tr("Create palette from camera"), size = s.Button, fill = c.glass) { vm.requestPalettePick(PalettePickKind.CameraPreview) }
         }
         Box(Modifier.offset(stretched(s.AddX, extra), top + s.ButtonsTop).anchored(addAt, density)) {
             RoundButton(PcIcons.Add, tr("Add palette"), size = s.Button, fill = c.glass) {
@@ -370,9 +365,9 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
                     listOf(
                         listOf(
                             MenuItem(tr("Create new palette"), PcIcons.ModePalettes) { store.createNew() },
-                            MenuItem(tr("New from file"), PcIcons.MenuFolder) { runCatching { file.launch(arrayOf("*/*")) } },
+                            MenuItem(tr("New from file"), PcIcons.MenuFolder) { vm.requestPalettePick(PalettePickKind.File) },
                             MenuItem(tr("New from photos"), PcIcons.MenuPhoto) {
-                                runCatching { photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
+                                vm.requestPalettePick(PalettePickKind.Photos)
                             },
                         ),
                         listOf(MenuItem(tr("Restore example palettes"), PcIcons.MenuRestore) { store.restoreExamples() }),
