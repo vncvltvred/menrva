@@ -557,6 +557,8 @@ pub struct MeshView {
     /// How the stroke being carried on was last carried, and the squares it has reached so far (a
     /// bit each: see [`carry_tiles`]).
     carried: Option<(Landing, Vec<u32>)>,
+    #[cfg(test)]
+    former_tile_rects: bool,
     /// Strokes are carried on whole each time, and an albedo's levels all made again: for tests
     /// comparing the two.
     carries_whole: bool,
@@ -1104,6 +1106,8 @@ impl MeshView {
             projector: None,
             on_screen: None,
             carried: None,
+            #[cfg(test)]
+            former_tile_rects: false,
             carries_whole: false,
             texels_drawn: 0,
             mipper: None,
@@ -2424,7 +2428,16 @@ impl MeshView {
     fn square_parts(&self, squares: &[u32]) -> Vec<IRect> {
         let (tile, across) = carry_tiles(self.texture_size);
         let spare = 2 * u64::from(tile) * u64::from(tile);
-        apart(tile_rects(squares, across, tile, self.texture_size), spare, CARRY_PARTS)
+        apart(self.tile_rectangles(squares, across, tile), spare, CARRY_PARTS)
+    }
+
+    fn tile_rectangles(&self, words: &[u32], across: u32, tile: u32) -> Vec<IRect> {
+        // The former route is compiled only into the paired actual-GPU fixture.
+        #[cfg(test)]
+        if self.former_tile_rects {
+            return former_tile_rects(words, across, tile, self.texture_size);
+        }
+        tile_rects(words, across, tile, self.texture_size)
     }
 
     /// The squares of the texture that what lies within `area` of the screen lands in, as
@@ -2906,7 +2919,7 @@ impl MeshView {
         if !gpu.computes() {
             let f = self.footprint_marks.get_or_insert_with(|| FootprintMarks::new(gpu));
             let words = f.marked(gpu, stroke, &region, across)?;
-            return Some(tile_rects(&words, across, tile, side));
+            return Some(self.tile_rectangles(&words, across, tile));
         }
         let f = self.footprint.get_or_insert_with(|| Footprint::new(gpu));
         gpu.queue.write_buffer(&f.uniform, 0, bytemuck::cast_slice(&region));
@@ -2944,7 +2957,7 @@ impl MeshView {
             mapped.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect()
         };
         f.read.unmap();
-        Some(tile_rects(&words, across, tile, side))
+        Some(self.tile_rectangles(&words, across, tile))
     }
 
     /// Grain space from the model's (columns): framing units about the model's middle, or (when
@@ -3439,6 +3452,58 @@ impl FootprintMarks {
 /// square) as rectangles of texels within a `side` square: each row's runs of marked tiles, a run
 /// joined to the one above when they span the same tiles.
 fn tile_rects(words: &[u32], across: u32, tile: u32, side: u32) -> Vec<IRect> {
+    let marked = |x: u32, y: u32| {
+        let t = y * across + x;
+        words.get((t / 32) as usize).is_some_and(|w| w & (1 << (t % 32)) != 0)
+    };
+    let px = |t: u32| (t * tile).min(side) as i32;
+    let mut out: Vec<IRect> = Vec::new();
+    // Both rows' disjoint runs are in ascending start order, and only an exact
+    // matching span can continue a rectangle. Reuse these two frontiers and
+    // never materialize a second copy of the current row's runs.
+    let mut open: Vec<(u32, u32, usize)> = Vec::new();
+    let mut still = Vec::new();
+    for y in 0..across {
+        still.clear();
+        let mut above = 0;
+        let mut x = 0;
+        while x < across {
+            if !marked(x, y) {
+                x += 1;
+                continue;
+            }
+            let a = x;
+            x += 1;
+            while x < across && marked(x, y) {
+                x += 1;
+            }
+            let b = x;
+            // Starts already passed cannot match this or any later run.
+            while open.get(above).is_some_and(|&(oa, _, _)| oa < a) {
+                above += 1;
+            }
+            match open.get(above).filter(|&&(oa, ob, _)| (oa, ob) == (a, b)) {
+                Some(&(_, _, i)) => {
+                    if let Some(r) = out.get_mut(i) {
+                        r.y1 = px(y + 1);
+                    }
+                    still.push((a, b, i));
+                }
+                None => {
+                    out.push(IRect::new(px(a), px(y), px(b), px(y + 1)));
+                    still.push((a, b, out.len() - 1));
+                }
+            }
+        }
+        std::mem::swap(&mut open, &mut still);
+    }
+    out.retain(|r| !r.is_empty());
+    out
+}
+
+/// Literal former row vectors and match search for the exact native comparison.
+#[cfg(test)]
+fn former_tile_rects(words: &[u32], across: u32, tile: u32, side: u32) -> Vec<IRect> {
     let marked = |x: u32, y: u32| {
         let t = y * across + x;
         words.get((t / 32) as usize).is_some_and(|w| w & (1 << (t % 32)) != 0)
@@ -5443,6 +5508,208 @@ mod tests {
         // two runs side by side in a row
         let rects = tile_rects(&mark(&[(0, 1), (2, 1)]), 3, 8, 20);
         assert_eq!(rects, [IRect::new(0, 8, 8, 16), IRect::new(16, 8, 20, 16)]);
+    }
+
+    #[test]
+    fn tile_frontiers_preserve_exact_former_rectangles_across_words_and_clipped_edges() {
+        // Independent tile occupancy, also proving no rectangle overlaps, missing
+        // words stay unmarked and the partial final tile cannot extend past side.
+        let check = |words: &[u32], across: u32, tile: u32, side: u32| {
+            let actual = tile_rects(words, across, tile, side);
+            assert_eq!(actual, former_tile_rects(words, across, tile, side), "ordered exact runs");
+            let mut seen = vec![false; (across * across) as usize];
+            for r in actual {
+                assert!(r.x0 >= 0 && r.y0 >= 0 && r.x1 <= side as i32 && r.y1 <= side as i32 && !r.is_empty());
+                assert_ne!(tile, 0);
+                for y in r.y0 as u32 / tile..(r.y1 as u32).div_ceil(tile) {
+                    for x in r.x0 as u32 / tile..(r.x1 as u32).div_ceil(tile) {
+                        let k = (y * across + x) as usize;
+                        assert!(!seen[k]);
+                        seen[k] = true;
+                    }
+                }
+            }
+            for y in 0..across {
+                for x in 0..across {
+                    let k = y * across + x;
+                    let wanted = tile > 0
+                        && x * tile < side
+                        && y * tile < side
+                        && words.get((k / 32) as usize).is_some_and(|w| w & (1 << (k % 32)) != 0);
+                    assert_eq!(seen[k as usize], wanted);
+                }
+            }
+        };
+        for m in 0..=u16::MAX {
+            check(&[u32::from(m)], 4, 8, 29);
+        }
+        let mut rng = 0x8f87_353eu32;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        for across in [0u32, 1, 2, 3, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 71, 72] {
+            let n = (across * across).div_ceil(32) as usize;
+            for i in 0..48 {
+                let tile = [0u32, 1, 7, 8, 9, 16, 63][i % 7];
+                let side = match i % 4 {
+                    0 => 0,
+                    1 => (across * tile).saturating_sub(tile.saturating_sub(1)),
+                    2 => across * tile / 2,
+                    _ => across * tile + 3,
+                };
+                let len = [0, n / 2, n, n + 1][(i / 4) % 4];
+                let words: Vec<_> = (0..len).map(|_| next()).collect();
+                check(&words, across, tile, side);
+            }
+        }
+        // The maximum actual carry width (a texture side of 575) with many
+        // narrow, repeated spans gives the deliberately separated frontier case.
+        let (tile, across) = carry_tiles(575);
+        assert_eq!((tile, across), (8, 72));
+        let mut words = vec![0u32; (across * across).div_ceil(32) as usize];
+        for y in 0..across {
+            for x in (0..across).step_by(2) {
+                let k = y * across + x;
+                words[(k / 32) as usize] |= 1 << (k % 32);
+            }
+        }
+        check(&words, across, tile, 575);
+        assert_eq!(tile_rects(&words, across, tile, 575).len(), 36);
+    }
+
+    #[test]
+    fn native_projected_stroke_frontiers_keep_exact_carry_footprint_paint_and_history() {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::stroke::Stamp;
+
+        const SIDE: u32 = 137;
+        const SCREEN: u32 = 96;
+        const OBJ: &str = "v -2 -1 0\nv -0.1 -1 0\nv -0.1 1 0\nv -2 1 0\n\
+                          v 0.1 -1 0\nv 2 -1 0\nv 2 1 0\nv 0.1 1 0\n\
+                          vt 0.05 0.05\nvt 0.4 0.05\nvt 0.4 0.95\nvt 0.05 0.95\n\
+                          vt 0.6 0.05\nvt 0.95 0.05\nvt 0.95 0.95\nvt 0.6 0.95\n\
+                          vn 0 0 1\no Left\nusemtl Paint\nf 1/1/1 2/2/1 3/3/1 4/4/1\n\
+                          o Right\nf 5/5/1 6/6/1 7/7/1 8/8/1\n";
+        let mesh = menrva_engine::mesh::read_obj(OBJ, None).unwrap();
+        assert_eq!(mesh.parts.len(), 1);
+        assert_eq!(mesh.submeshes.len(), 2);
+        let mut executed = false;
+        for old_backend in [false, true] {
+            let gpu = if old_backend { Gpu::headless_old() } else { Gpu::headless() };
+            let Ok(gpu) = gpu else {
+                if !old_backend {
+                    return eprintln!("SKIPPED NATIVE PROJECTED TILE FRONTIER: no headless GPU");
+                }
+                eprintln!("SKIPPED NATIVE PROJECTED TILE FRONTIER: no fragment fallback GPU");
+                continue;
+            };
+            let run = |former: bool| {
+                let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, wgpu::TextureFormat::Rgba8Unorm, 1);
+                view.former_tile_rects = former;
+                view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+                let mut screen_doc = Document::new(SCREEN, SCREEN);
+                let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
+                let style = StrokeStyle { hardness: 0.2, ..StrokeStyle::new(StrokeTool::Paint, [0.8, 0.2, 0.1], 0.9) };
+                screen.begin_stroke(screen_doc.current(), style);
+                let mut doc = Document::new(SIDE, SIDE);
+                doc.background_visible = false;
+                let mut paint = Canvas::new(&gpu, &doc).unwrap();
+                let id = doc.current();
+                paint.begin_drawn_stroke(id, style);
+                let mut bounds = IRect::EMPTY;
+                let mut phases = Vec::new();
+                for (phase, points) in [
+                    vec![Vec2::new(32.0, 45.0), Vec2::new(64.0, 51.0)],
+                    vec![Vec2::new(38.0, 51.0)],
+                    vec![Vec2::new(28.0, 56.0)],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let stamps: Vec<_> = points.iter().map(|&p| Stamp::round(p, 6.0, 0.8)).collect();
+                    screen.add_stamps(&stamps);
+                    screen.render(&gpu, &mut screen_doc, None);
+                    let fresh = points.iter().fold(IRect::EMPTY, |a, &p| a.union(IRect::around(p, 8.0)));
+                    bounds = bounds.union(fresh);
+                    if phase == 2 {
+                        // A different landing repaints afresh; the right UV island
+                        // formerly painted must now remain untouched by this stroke.
+                        view.orbit.rotation = Orbit::rotation_of(0.12, 0.06);
+                        view.set_painted(1, false);
+                    }
+                    let carry = StrokeCarry {
+                        part: 0,
+                        stroke: screen.stroke_view(),
+                        was: None,
+                        size: (SCREEN, SCREEN),
+                        bounds,
+                        fresh: (phase != 0).then_some(fresh),
+                    };
+                    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("native tile frontier carry"),
+                    });
+                    let parts = view.carry_stroke(&gpu, &mut encoder, &carry, paint.stroke_target());
+                    gpu.queue.submit([encoder.finish()]);
+                    assert!(!parts.is_empty(), "actual changed projected regions");
+                    paint.stroke_drawn_in(&parts);
+                    paint.render(&gpu, &mut doc, None);
+                    let all = view.carried_parts();
+                    let first = if phase == 0 {
+                        let reach = all.iter().copied().fold(IRect::EMPTY, IRect::union);
+                        let first = view.footprint(&gpu, paint.stroke_view(), reach).unwrap();
+                        assert!(
+                            first.iter().any(|r| r.x0 > SIDE as i32 / 2),
+                            "initial right island must really receive paint"
+                        );
+                        Some(first)
+                    } else {
+                        None
+                    };
+                    phases.push((parts, all, view.texels_drawn(), first));
+                }
+                let reach = view.carried_parts().into_iter().fold(IRect::EMPTY, IRect::union);
+                let footprint = view.footprint(&gpu, paint.stroke_view(), reach).unwrap();
+                assert!(!footprint.is_empty());
+                paint.end_stroke_within(footprint.clone());
+                paint.render(&gpu, &mut doc, None);
+                let laid = paint.read_layer(&gpu, id).unwrap();
+                assert!(laid.chunks_exact(4).any(|p| p[3] > 0));
+                assert!(laid.chunks_exact(4).any(|p| p[3] == 0));
+                for (k, p) in laid.chunks_exact(4).enumerate() {
+                    if p[3] != 0 {
+                        let (x, y) = ((k as u32 % SIDE) as i32, (k as u32 / SIDE) as i32);
+                        assert!(x < SIDE as i32 * 3 / 5, "unpainted right island may not retain the earlier carry");
+                        assert!(footprint.iter().any(|r| r.x0 <= x && x < r.x1 && r.y0 <= y && y < r.y1));
+                    }
+                }
+                assert!(paint.undo_step().is_some());
+                paint.undo();
+                paint.render(&gpu, &mut doc, None);
+                assert!(paint.read_layer(&gpu, id).unwrap().iter().all(|&v| v == 0));
+                assert!(paint.redo_step().is_some());
+                paint.redo();
+                paint.render(&gpu, &mut doc, None);
+                assert_eq!(paint.read_layer(&gpu, id).unwrap(), laid);
+                view.set_albedo_view(&gpu, 0, paint.composite_view());
+                view.show_environment(&gpu, false);
+                let picture = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
+                assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
+                (phases, footprint, laid, picture)
+            };
+            assert_eq!(run(true), run(false), "actual former vectors and retained frontiers, same GPU backend");
+            assert_eq!(gpu.errors(), 0);
+            executed = true;
+            eprintln!(
+                "NATIVE PROJECTED TILE FRONTIER EXECUTED: compute={}, exact carry regions, footprint, committed bytes, undo/redo, viewport",
+                gpu.computes()
+            );
+        }
+        assert!(executed);
     }
 
     #[test]
