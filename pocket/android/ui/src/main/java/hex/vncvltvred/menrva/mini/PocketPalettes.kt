@@ -129,11 +129,24 @@ class PocketPaletteStore(private val scope: CoroutineScope, app: Application, pr
     fun restoreExamples() = store.restoreExamples()
     fun makeActive(i: Int) = store.chooseDefault(i)
     fun duplicate(i: Int) = store.duplicate(i)
-    fun delete(i: Int) = store.delete(i)
 
     /** A menu or name field may act only on its exact published row, not a matching-looking copy. */
     fun onPalette(i: Int, was: Palette?, change: (Int) -> Unit) {
         paletteNow(palettes, i, was)?.let(change)
+    }
+
+    /**
+     * A delete question follows the actual row across a default choice or a known insertion.
+     * If it is gone, replaced, or now the last one, refuse rather than delete a look-alike.
+     */
+    fun deleteQuestion(i: Int, was: Palette): AlertShown? {
+        val refused = { say(tr("Palette"), tr("Couldn't be deleted")) }
+        if (paletteDeletionIndex(palettes, i, was) == null) {
+            refused()
+            return null
+        }
+        val action = paletteDeleteAction({ palettes }, i, was, store::delete, refused)
+        return deleteAlert(tr("Delete Palette"), tr("Do you want to delete this palette? You can't undo this."), action)
     }
 
     /** Puts 0xRRGGBB in palette [i]'s [slot], or empties it when null. */
@@ -183,6 +196,18 @@ const val NEW_PALETTE_PLACE = 0
 /** Where the palette that stood [i]th as [was] stands in [palettes] now; none if it is there no more. */
 fun paletteNow(palettes: List<Palette>, i: Int, was: Palette?): Int? =
     publishedPaletteIndex(palettes, i, was)
+
+/** A confirmed deletion needs the actual surviving row and must leave at least one palette. */
+internal fun paletteDeletionIndex(palettes: List<Palette>, i: Int, was: Palette): Int? =
+    if (palettes.size > 1) paletteNow(palettes, i, was) else null
+
+/** Resolve again when the person confirms, never using the index alone or a value-equal row. */
+internal fun paletteDeleteAction(
+    palettes: () -> List<Palette>, i: Int, was: Palette, delete: (Int) -> Unit, refused: () -> Unit,
+): () -> Unit = {
+    val at = paletteDeletionIndex(palettes(), i, was)
+    if (at == null) refused() else delete(at)
+}
 
 /** What a new palette is called. */
 val NEW_PALETTE_NAME get() = tr("Untitled")
@@ -501,7 +526,7 @@ private fun paletteMenu(vm: PocketViewModel, context: Context, i: Int, was: Pale
         add(MenuItem(tr("Share"), PcIcons.MenuShare) { store.onPalette(i, was) { store.share(context, it) } })
     }
     val delete = MenuItem(tr("Delete"), PcIcons.MenuTrash, danger = true) {
-        vm.alert = deleteAlert(tr("Delete Palette"), tr("Do you want to delete this palette? You can't undo this.")) { store.onPalette(i, was) { store.delete(it) } }
+        vm.alert = store.deleteQuestion(i, was)
     }
     return listOf(first, listOf(delete))
 }

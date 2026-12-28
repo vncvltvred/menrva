@@ -34,7 +34,7 @@ internal class PaletteInstallations<T> {
 }
 
 /** The rows and their active index always come from the same Main-thread publication. */
-internal class PaletteSnapshot(val rows: List<Palette>, val active: Int)
+internal class PaletteSnapshot(val rows: List<Palette>, val active: Int, val rowsEpoch: ULong)
 
 internal enum class PaletteNotice { NotKept, FileUnread, PictureUnread, PhotoEmpty, TooLarge }
 
@@ -67,18 +67,24 @@ internal class PalettePublication(
     fun refresh(changed: Boolean = false, insertion: PaletteInsertion = PaletteInsertion.None) {
         val previous = snapshot
         var next = read()
-        // Only a known insertion may carry exact prior row objects to a new position. Never
-        // infer identity by searching equal-looking palettes (deliberate duplicate imports).
-        if (insertion == PaletteInsertion.Front && next.rows.size == previous.rows.size + 1 &&
-            next.rows.drop(1) == previous.rows
+        // The native row epoch distinguishes a default-only choice from a replaced/merged list,
+        // even when its displayed rows look equal. Only one known local insertion may also carry
+        // exact previous objects to new positions; a foreign row adoption advances the epoch again.
+        val oneLocalChange = next.rowsEpoch == previous.rowsEpoch + 1UL
+        if (next.rowsEpoch == previous.rowsEpoch && next.rows == previous.rows) {
+            next = PaletteSnapshot(previous.rows, next.active, next.rowsEpoch)
+        } else if (oneLocalChange && insertion == PaletteInsertion.Front &&
+            next.rows.size == previous.rows.size + 1 && next.rows.drop(1) == previous.rows
         ) {
-            next = PaletteSnapshot(listOf(next.rows.first()) + previous.rows, next.active)
-        } else if (insertion == PaletteInsertion.Append && next.rows.size > previous.rows.size &&
-            next.rows.take(previous.rows.size) == previous.rows
+            next = PaletteSnapshot(listOf(next.rows.first()) + previous.rows, next.active, next.rowsEpoch)
+        } else if (oneLocalChange && insertion == PaletteInsertion.Append &&
+            next.rows.size > previous.rows.size && next.rows.take(previous.rows.size) == previous.rows
         ) {
-            next = PaletteSnapshot(previous.rows + next.rows.drop(previous.rows.size), next.active)
+            next = PaletteSnapshot(previous.rows + next.rows.drop(previous.rows.size), next.active, next.rowsEpoch)
         }
-        if (changed || next.rows != previous.rows || next.active != previous.active) snapshot = next
+        if (changed || next.rowsEpoch != previous.rowsEpoch || next.rows != previous.rows || next.active != previous.active) {
+            snapshot = next
+        }
         if (failed()) report(PaletteNotice.NotKept)
     }
 
@@ -124,8 +130,9 @@ internal class InstallationPalettes private constructor(private val app: Applica
     private val publication = PalettePublication(
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
         read = {
-            val rows = store.list().map { p -> Palette(p.name, List(PALETTE_SLOTS) { i -> p.colors.getOrNull(i)?.toInt() }) }
-            PaletteSnapshot(rows, store.defaultPalette().toInt())
+            val native = store.mobilePaletteSnapshot()
+            val rows = native.rows.map { p -> Palette(p.name, List(PALETTE_SLOTS) { i -> p.colors.getOrNull(i)?.toInt() }) }
+            PaletteSnapshot(rows, native.active.toInt(), native.rowsEpoch)
         },
         failed = { store.takeFailure() != null },
     )

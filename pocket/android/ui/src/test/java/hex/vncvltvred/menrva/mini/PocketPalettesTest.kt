@@ -6,6 +6,8 @@ import hex.vncvltvred.menrva.gallery.PALETTE_SLOTS
 import hex.vncvltvred.menrva.gallery.Palette
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** The Palettes page, its menus and the Delete alert, as measured on a 390 × 844-pt phone. */
@@ -149,5 +151,50 @@ class PocketPalettesTest {
         // gone meanwhile, or none there as it was asked: nothing is done
         assertNull(paletteNow(listOf(sky, sand), 1, sea))
         assertNull(paletteNow(now, 9, null))
+    }
+
+    @Test
+    fun confirmedDeletionFollowsExactRowAndRefusesReplacementOrLastPalette() {
+        val sea = palette("Sea", 0x004466)
+        val same = sea.copy()
+        val sky = palette("Sky", 0x2288FF)
+        var rows = mutableListOf(same, sea, sky)
+        val deleted = mutableListOf<Palette>()
+        var refused = 0
+        fun question(i: Int, was: Palette) = paletteDeleteAction(
+            { rows }, i, was, { deleted += rows.removeAt(it) }, { refused++ },
+        )
+
+        // The actual confirmation action reads the current list, after an insertion moves the row.
+        val confirmSea = question(1, sea)
+        rows.add(0, palette("Photo", 0x123456))
+        confirmSea()
+        assertSame(sea, deleted.single())
+        assertSame(same, rows[1])
+        assertEquals(0, refused)
+
+        // A replacement with identical visible swatches is not a surviving owner.
+        val confirmSame = question(1, same)
+        val replacement = same.copy()
+        rows[1] = replacement
+        confirmSame()
+        assertEquals(1, deleted.size)
+        assertSame(replacement, rows[1])
+        assertEquals(1, refused)
+
+        // Another accepted operation left only the target; the native never-last rule still wins.
+        val last = palette("Last", 0xABCDEF)
+        rows = mutableListOf(last, sky)
+        val confirmLast = question(0, last)
+        rows.removeAt(1)
+        confirmLast()
+        assertSame(last, rows.single())
+        assertEquals(1, deleted.size)
+        assertEquals(2, refused)
+        assertNull(paletteDeletionIndex(rows, 0, last))
+
+        val source = java.io.File("src/main/java/hex/vncvltvred/menrva/mini/PocketPalettes.kt").readText()
+        assertTrue(source.contains("vm.alert = store.deleteQuestion(i, was)"))
+        assertTrue(source.contains("paletteDeleteAction({ palettes }, i, was, store::delete, refused)"))
     }
 }

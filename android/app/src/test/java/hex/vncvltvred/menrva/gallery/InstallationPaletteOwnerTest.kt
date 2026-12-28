@@ -28,10 +28,11 @@ class InstallationPaletteOwnerTest {
             val registry = PaletteInstallations<PalettePublication>()
             val kept = mutableListOf(palette("Existing"))
             var active = 0
+            var epoch = 0UL
             var opens = 0
             fun open() = PalettePublication(process, {
                 opens++
-                PaletteSnapshot(kept.map { it.copy() }, active)
+                PaletteSnapshot(kept.map { it.copy() }, active, epoch)
             }, { false })
             val full = registry.forFile("/installed/files/palettes.json", ::open)
             val gate = CompletableDeferred<Unit>()
@@ -40,6 +41,7 @@ class InstallationPaletteOwnerTest {
                 full.change(PaletteInsertion.Front) {
                     kept.add(0, palette("Imported"))
                     active = 0
+                    epoch++
                 }
             }
             val waiting = origin.launch { accepted.await() }
@@ -57,7 +59,7 @@ class InstallationPaletteOwnerTest {
             assertEquals(1, publishedPaletteIndex(mini.snapshot.rows, 0, old))
             assertEquals(2, opens)
             val separate = registry.forFile("/another-install/files/palettes.json") {
-                PalettePublication(process, { PaletteSnapshot(listOf(palette("Separate")), 0) }, { false })
+                PalettePublication(process, { PaletteSnapshot(listOf(palette("Separate")), 0, 0UL) }, { false })
             }
             assertNotSame(full, separate)
             assertEquals(listOf("Separate"), separate.snapshot.rows.map { it.name })
@@ -71,7 +73,8 @@ class InstallationPaletteOwnerTest {
     fun pendingWarningReachesNextPresenterAndDeliberateDuplicatesStayDistinct() = runBlocking<Unit> {
         val kept = mutableListOf(palette("Same"))
         var fail = false
-        val owner = PalettePublication(this, { PaletteSnapshot(kept.map { it.copy() }, 0) }, {
+        var epoch = 0UL
+        val owner = PalettePublication(this, { PaletteSnapshot(kept.map { it.copy() }, 0, epoch) }, {
             val had = fail
             fail = false
             had
@@ -84,6 +87,7 @@ class InstallationPaletteOwnerTest {
         val old = owner.snapshot.rows.single()
         owner.change(PaletteInsertion.Front) {
             kept.add(0, palette("Same"))
+            epoch++
             fail = true
         }
         assertEquals(owner.snapshot.rows[0], owner.snapshot.rows[1])
@@ -94,11 +98,62 @@ class InstallationPaletteOwnerTest {
         owner.present(secondWindow) { seen += it }
         assertEquals(listOf(PaletteNotice.NotKept), seen)
         owner.dismiss(firstWindow) // a late old stop cannot remove the new interface
-        owner.change(PaletteInsertion.Append) { kept.add(palette("Same")) }
+        owner.change(PaletteInsertion.Append) {
+            kept.add(palette("Same"))
+            epoch++
+        }
         assertSame(old, owner.snapshot.rows[1])
         owner.report(PaletteNotice.FileUnread)
         assertEquals(listOf(PaletteNotice.NotKept, PaletteNotice.FileUnread), seen)
         owner.dismiss(secondWindow)
+    }
+
+    @Test
+    fun defaultOnlyEpochKeepsPendingRowOwnerButIndependentEqualLookingRowsRetireIt() = runBlocking<Unit> {
+        val kept = mutableListOf(palette("Same"), palette("Same"), palette("Sky"))
+        var active = 0
+        var epoch = 10UL
+        val owner = PalettePublication(this, { PaletteSnapshot(kept.map { it.copy() }, active, epoch) }, { false })
+        val chosenForDeletion = owner.snapshot.rows[1]
+        assertEquals(owner.snapshot.rows[0], chosenForDeletion)
+        assertNotSame(owner.snapshot.rows[0], chosenForDeletion)
+
+        // The actual process publication changes only the default while Mini's question is open.
+        owner.change { active = 2 }
+        assertEquals(2, owner.snapshot.active)
+        assertSame(chosenForDeletion, owner.snapshot.rows[1])
+        assertEquals(1, publishedPaletteIndex(owner.snapshot.rows, 1, chosenForDeletion))
+
+        // A proven local insertion moves the exact row, and the next default choice keeps it.
+        owner.change(PaletteInsertion.Front) {
+            kept.add(0, palette("Photo"))
+            active = 0
+            epoch++
+        }
+        assertSame(chosenForDeletion, owner.snapshot.rows[2])
+        owner.change { active = 3 }
+        assertEquals(3, owner.snapshot.active)
+        assertEquals(2, publishedPaletteIndex(owner.snapshot.rows, 1, chosenForDeletion))
+
+        // A native hidden metadata change/adoption may leave all visible rows equal. Even a
+        // passive refresh must publish new row objects if the native continuity epoch changed.
+        val visible = owner.snapshot.rows
+        epoch++
+        owner.refresh()
+        assertEquals(visible, owner.snapshot.rows)
+        assertNotSame(chosenForDeletion, owner.snapshot.rows[2])
+        assertNull(publishedPaletteIndex(owner.snapshot.rows, 1, chosenForDeletion))
+
+        // A local append plus external adoption advances twice. Do not carry old row identities
+        // across this ambiguous insertion just because the visible prefix happens to match.
+        val beforeMerge = owner.snapshot.rows[0]
+        owner.change(PaletteInsertion.Append) {
+            kept.add(palette("Later"))
+            epoch += 2UL
+        }
+        assertEquals(beforeMerge, owner.snapshot.rows[0])
+        assertNotSame(beforeMerge, owner.snapshot.rows[0])
+        assertNull(publishedPaletteIndex(owner.snapshot.rows, 0, beforeMerge))
     }
 
     @Test
@@ -112,6 +167,8 @@ class InstallationPaletteOwnerTest {
         assertTrue(mini.contains("InstallationPalettes.forApp(app)"))
         assertTrue(!full.contains("Palettes.open(") && !mini.contains("Palettes.open("))
         assertTrue(shared.contains("CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)"))
+        assertTrue(shared.contains("val native = store.mobilePaletteSnapshot()"))
+        assertTrue(shared.contains("next.rowsEpoch == previous.rowsEpoch"))
         assertTrue(shared.contains("preparing.withLock"))
         assertTrue(shared.contains("if (first) store.commitPreparedFirst(p) else store.commitPreparedAppend(p)"))
         assertTrue(shared.contains("fun importStagedSwatches("))
