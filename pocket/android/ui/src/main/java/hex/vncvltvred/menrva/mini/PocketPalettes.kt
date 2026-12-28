@@ -29,6 +29,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.referentialEqualityPolicy
@@ -86,15 +87,19 @@ class PocketPaletteStore(private val scope: CoroutineScope, app: Application, pr
 
     /** The actual palette just added, for the list to bring into view once. */
     private var addedRow by mutableStateOf<Palette?>(null, referentialEqualityPolicy())
-    var added: Int?
-        get() = publishedPaletteIndex(palettes, -1, addedRow)
-        set(value) { addedRow = value?.let { palettes.getOrNull(it) } }
+    internal val added: Palette? get() = addedRow
 
-    /** A name field belongs to the exact displayed row, never just a row number. */
-    private var renameVisit by mutableStateOf<Palette?>(null, referentialEqualityPolicy())
-    var renaming: Int?
-        get() = publishedPaletteIndex(palettes, -1, renameVisit)
-        set(value) { renameVisit = value?.let { palettes.getOrNull(it) } }
+    /** A delayed import must not scroll the focused name field away or consume a newer addition. */
+    internal fun addedIndex(was: Palette): Int? =
+        if (addedRow === was && renaming == null) publishedPaletteIndex(palettes, -1, was) else null
+
+    internal fun consumeAdded(was: Palette) {
+        if (addedRow === was && renaming == null) addedRow = null
+    }
+
+    private val names = PaletteRenameOwner({ palettes }, store::rename)
+    internal val renameVisit: PaletteRenameVisit? get() = names.visit
+    val renaming: Int? get() = names.index
 
     internal fun present(owner: Any) = store.present(owner) { notices ->
         say(tr("Palettes"), notices.joinToString("\n") {
@@ -118,13 +123,9 @@ class PocketPaletteStore(private val scope: CoroutineScope, app: Application, pr
         if (store.addNamedFirst(NEW_PALETTE_NAME)) madeFirst()
     }
 
-    /** Palette [i] named [name] as typed (a blank name keeps the old one); the renaming ends. */
-    fun rename(i: Int, name: String) {
-        renaming = null
-        val n = name.trim()
-        if (n.isEmpty() || i !in palettes.indices) return
-        store.rename(i, n)
-    }
+    /** Each explicit edit has its own draft and completion, even on the same retained row. */
+    internal fun beginRename(i: Int, was: Palette) = names.begin(i, was)
+    internal fun finishRename(visit: PaletteRenameVisit) = names.finish(visit)
 
     fun restoreExamples() = store.restoreExamples()
     fun makeActive(i: Int) = store.chooseDefault(i)
@@ -186,7 +187,7 @@ class PocketPaletteStore(private val scope: CoroutineScope, app: Application, pr
 
     /** The exact new palette is already first and active; the list brings it into view. */
     private fun madeFirst() {
-        added = NEW_PALETTE_PLACE
+        addedRow = palettes.getOrNull(NEW_PALETTE_PLACE)
     }
 }
 
@@ -207,6 +208,47 @@ internal fun paletteDeleteAction(
 ): () -> Unit = {
     val at = paletteDeletionIndex(palettes(), i, was)
     if (at == null) refused() else delete(at)
+}
+
+/** Compose keys use equality, so a value-equal imported palette must not inherit this row's UI. */
+internal class PaletteRowKey(private val row: Palette) {
+    override fun equals(other: Any?): Boolean = other is PaletteRowKey && other.row === row
+    override fun hashCode(): Int = System.identityHashCode(row)
+}
+
+/** A field's exact edit visit, retained when its actual row moves to another visible position. */
+internal class PaletteRenameVisit(val row: Palette, val index: Int) {
+    var draft by mutableStateOf("")
+}
+
+/** Keep the usual Return or focus-loss rename, but only for the initiating visit and live row. */
+internal class PaletteRenameOwner(
+    private val rows: () -> List<Palette>,
+    private val rename: (Int, String) -> Unit,
+) {
+    private var active by mutableStateOf<PaletteRenameVisit?>(null, referentialEqualityPolicy())
+    val index: Int? get() = active?.let { paletteNow(rows(), it.index, it.row) }
+    val visit: PaletteRenameVisit? get() = active?.takeIf { index != null }
+
+    fun begin(i: Int, was: Palette) {
+        val at = paletteNow(rows(), i, was) ?: return
+        if (active?.row === was) return
+        // Choosing another field is an intentional departure from this one. Keep its draft now
+        // rather than letting its delayed focus-loss callback finish the next field.
+        active?.let(::finish)
+        // The previous native edit may have replaced the published rows. Never guess which
+        // of those new values is the row the tap actually named.
+        val current = paletteNow(rows(), at, was) ?: return
+        active = PaletteRenameVisit(was, current)
+    }
+
+    fun finish(visit: PaletteRenameVisit) {
+        if (active !== visit) return
+        active = null
+        val name = visit.draft.trim()
+        if (name.isEmpty()) return
+        paletteNow(rows(), visit.index, visit.row)?.let { rename(it, name) }
+    }
 }
 
 /** What a new palette is called. */
@@ -364,10 +406,15 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     val density = LocalDensity.current
     val scroll = rememberScrollState()
-    LaunchedEffect(store.added) {
-        store.added?.let { i ->
-            scroll.animateScrollTo(with(density) { (s.CardPitch * i).roundToPx() })
-            store.added = null
+    val snapshot = store.snapshot
+    val rename = store.renameVisit
+    val added = store.added
+    LaunchedEffect(added?.let(::PaletteRowKey), rename) {
+        if (added != null && rename == null) {
+            store.addedIndex(added)?.let { i ->
+                scroll.animateScrollTo(with(density) { (s.CardPitch * i).roundToPx() })
+            }
+            store.consumeAdded(added)
         }
     }
     // laid out from the sheet's top (the grabber's 25 pt above this page)
@@ -403,9 +450,11 @@ fun PalettesPage(vm: PocketViewModel, modifier: Modifier) {
         }
         PaletteModes(store.cards, Modifier.offset(s.ModesX, top + s.ModesTop), k) { store.cards = it }
         Column(Modifier.padding(top = s.ListTop - s.Grabber).fillMaxSize().clipToBounds().verticalScroll(scroll).padding(bottom = 12.dp)) {
-            store.palettes.forEachIndexed { i, p ->
-                PaletteCard(vm, i, p, i == store.active, store.cards, k, screenHeight)
-                Spacer(Modifier.height(s.CardPitch - s.CardHeight))
+            snapshot.rows.forEachIndexed { i, p ->
+                key(PaletteRowKey(p)) {
+                    PaletteCard(vm, i, p, i == snapshot.active, store.cards, k, screenHeight, rename)
+                    Spacer(Modifier.height(s.CardPitch - s.CardHeight))
+                }
             }
         }
     }
@@ -433,7 +482,10 @@ private fun PaletteModes(cards: Boolean, modifier: Modifier, k: PaletteColors, o
 
 /** A palette's card: the check when active, its name and "…", then its swatches. */
 @Composable
-private fun PaletteCard(vm: PocketViewModel, i: Int, p: Palette, active: Boolean, cards: Boolean, k: PaletteColors, screenHeight: Dp) {
+private fun PaletteCard(
+    vm: PocketViewModel, i: Int, p: Palette, active: Boolean, cards: Boolean, k: PaletteColors,
+    screenHeight: Dp, rename: PaletteRenameVisit?,
+) {
     val s = PaletteSize
     val store = vm.palettes
     val context = LocalContext.current
@@ -454,11 +506,11 @@ private fun PaletteCard(vm: PocketViewModel, i: Int, p: Palette, active: Boolean
         }
         // a tap on the name renames it: typed afresh over the old name, kept at Return
         val nameAt = Modifier.offset(if (active) s.NameX else s.NameXUnchecked, s.NameBaseline - 14.dp).width(stretched(260.dp, extra))
-        if (store.renaming == i) {
-            PaletteNameField(p.name, k, nameAt) { typed -> store.onPalette(i, p) { store.rename(it, typed) } }
+        if (rename != null && rename.row === p) {
+            key(rename) { PaletteNameField(rename, k, nameAt) { store.finishRename(rename) } }
         } else {
             Text(
-                p.name, nameAt.clickable { store.onPalette(i, p) { store.renaming = it } }, color = k.name,
+                p.name, nameAt.clickable { store.beginRename(i, p) }, color = k.name,
                 fontSize = s.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
@@ -483,21 +535,20 @@ private fun PaletteCard(vm: PocketViewModel, i: Int, p: Palette, active: Boolean
 }
 
 /**
- * A palette's name typed again (as measured): empty, the old name [old] a dim placeholder and the
+ * A palette's name typed again (as measured): empty, the old name a dim placeholder and the
  * caret at its start, the keyboard up with capitals for a sentence; Return (or leaving it) keeps
- * what was typed ([onDone]: a blank name keeps the old one).
+ * what was typed in this exact visit (a blank name keeps the old one).
  */
 @Composable
-private fun PaletteNameField(old: String, k: PaletteColors, modifier: Modifier, onDone: (String) -> Unit) {
+private fun PaletteNameField(visit: PaletteRenameVisit, k: PaletteColors, modifier: Modifier, onDone: () -> Unit) {
     val c = LocalPocketColors.current
-    var text by remember { mutableStateOf("") }
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     var focused by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(visit) { focus.requestFocus() }
     androidx.compose.foundation.text.BasicTextField(
-        text, { text = it.take(64) },
+        visit.draft, { visit.draft = it.take(64) },
         modifier.focusRequester(focus).onFocusChanged { f ->
-            if (f.isFocused) focused = true else if (focused) onDone(text)
+            if (f.isFocused) focused = true else if (focused) onDone()
         },
         textStyle = androidx.compose.ui.text.TextStyle(color = k.name, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold),
         singleLine = true,
@@ -505,11 +556,11 @@ private fun PaletteNameField(old: String, k: PaletteColors, modifier: Modifier, 
             capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Sentences,
             imeAction = androidx.compose.ui.text.input.ImeAction.Default,
         ),
-        keyboardActions = androidx.compose.foundation.text.KeyboardActions { onDone(text) },
+        keyboardActions = androidx.compose.foundation.text.KeyboardActions { onDone() },
         cursorBrush = androidx.compose.ui.graphics.SolidColor(c.accent),
         decorationBox = { inner ->
             Box {
-                if (text.isEmpty()) Text(old, color = k.placeholder, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (visit.draft.isEmpty()) Text(visit.row.name, color = k.placeholder, fontSize = PaletteSize.NameSize.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 inner()
             }
         },
@@ -521,7 +572,7 @@ private fun paletteMenu(vm: PocketViewModel, context: Context, i: Int, was: Pale
     val store = vm.palettes
     val first = buildList {
         if (!active) add(MenuItem(tr("Set as active"), PcIcons.MenuCheckCircle) { store.onPalette(i, was) { store.makeActive(it) } })
-        add(MenuItem(tr("Rename"), PcIcons.MenuRename) { store.onPalette(i, was) { store.renaming = it } })
+        add(MenuItem(tr("Rename"), PcIcons.MenuRename) { store.beginRename(i, was) })
         add(MenuItem(tr("Duplicate"), PcIcons.MenuDuplicate) { store.onPalette(i, was) { store.duplicate(it) } })
         add(MenuItem(tr("Share"), PcIcons.MenuShare) { store.onPalette(i, was) { store.share(context, it) } })
     }
