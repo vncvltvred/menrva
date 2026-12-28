@@ -1281,8 +1281,9 @@ impl CanvasSession {
     /// Apply a centered mode immediately, keeping the picker movement as one undo step.
     pub fn preview_layer_blend(&self, id: u64, blend: u32) -> bool {
         let Some(mode) = BlendMode::from_id(blend) else { return false };
-        self.change_live_of(BLEND_MODE_STEP, false, Some(LayerId(id)), |d| {
-            changed(d, id, |l| l.blend != mode) && d.set_blend(LayerId(id), mode)
+        let differs = |d: &Document| changed(d, id, |l| l.blend != mode);
+        self.change_live_of_if(BLEND_MODE_STEP, false, Some(LayerId(id)), Some(&differs), |d| {
+            differs(d) && d.set_blend(LayerId(id), mode)
         })
     }
 
@@ -1896,9 +1897,29 @@ impl CanvasSession {
         dragged: Option<LayerId>,
         f: impl FnOnce(&mut Document) -> bool,
     ) -> bool {
+        self.change_live_of_if(name, done, dragged, None, f)
+    }
+
+    /// Only a live command with exact no-op semantics and no completion
+    /// obligation may supply a preflight. A same slider value with
+    /// done=true can still intentionally end its real pending movement.
+    fn change_live_of_if(
+        &self,
+        name: &str,
+        done: bool,
+        dragged: Option<LayerId>,
+        needed: Option<&dyn Fn(&Document) -> bool>,
+        f: impl FnOnce(&mut Document) -> bool,
+    ) -> bool {
+        if needed.is_some_and(|needed| !needed(&self.shared.lock().doc)) {
+            return false;
+        }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        if needed.is_some_and(|needed| !needed(&st.doc)) {
+            return false;
+        }
         st.finish_stroke();
         if st.pending_name.as_deref() != Some(name) && (st.pending_doc.is_some() || name == BLEND_MODE_STEP) {
             st.settle_but_beside();

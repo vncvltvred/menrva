@@ -146,6 +146,10 @@ fn redundant_blend_locks(
     check(s.set_layer_blend(other.0, BlendMode::Multiply.id()));
     check(s.set_layer_blend(u64::MAX, BlendMode::Normal.id()));
     check(s.set_layer_blend(owner.0, u32::MAX));
+    check(s.preview_layer_blend(owner.0, BlendMode::Normal.id()));
+    check(s.preview_layer_blend(other.0, BlendMode::Multiply.id()));
+    check(s.preview_layer_blend(u64::MAX, BlendMode::Normal.id()));
+    check(s.preview_layer_blend(owner.0, u32::MAX));
     check(s.set_layer_locked(owner.0, false));
     check(s.set_layer_locked(group.0, true));
     check(s.set_layer_locked(u64::MAX, true));
@@ -516,6 +520,60 @@ fn actual_same_blend_tap_finishes_only_the_real_picker_movement() {
     assert_eq!(round_trip.document, restored.document);
     assert_eq!(round_trip.history, restored.history);
     assert_eq!(round_trip.layers[0].2, restored.layers[0].2);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_redundant_blend_preview_preserves_live_edit_boundaries() {
+    let g = gpu().expect("native blend preview ownership control requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 64, 64);
+    let owner = s.shared.lock().doc.current();
+    let before = actual(&s);
+    // A genuine unfinished opacity movement must neither be settled
+    // nor converted into a blend movement by an identical preview.
+    assert!(s.set_layer_opacity(owner.0, 0.5, false));
+    let pending = || {
+        let st = s.shared.lock();
+        (
+            st.doc.clone(),
+            st.pending_doc.clone(),
+            st.pending_name.clone(),
+            st.canvas.as_ref().unwrap().history_at(),
+            st.revision,
+        )
+    };
+    let opacity = pending();
+    assert!(opacity.1.is_some());
+    assert_ne!(opacity.2.as_deref(), Some(crate::layers::BLEND_MODE_STEP));
+    assert!(!s.preview_layer_blend(owner.0, BlendMode::Normal.id()));
+    assert_eq!(pending(), opacity);
+    assert!(!s.preview_layer_blend(u64::MAX, BlendMode::Screen.id()));
+    assert_eq!(pending(), opacity);
+    // The identical numerical opacity does not mean no-op: done=true
+    // intentionally ends the existing active edit. Its owner was not
+    // changed by the blend preflight.
+    assert!(s.set_layer_opacity(owner.0, 0.5, true));
+    let translucent = actual(&s);
+    assert_eq!(translucent.document.layer(owner).unwrap().opacity, 0.5);
+    assert_eq!(translucent.history.0, before.history.0 + 1);
+    assert!(pending().1.is_none());
+    assert!(s.preview_layer_blend(owner.0, BlendMode::Multiply.id()));
+    let blend = pending();
+    assert!(blend.1.is_some());
+    assert_eq!(blend.2.as_deref(), Some(crate::layers::BLEND_MODE_STEP));
+    assert!(!s.preview_layer_blend(owner.0, BlendMode::Multiply.id()));
+    assert_eq!(pending(), blend);
+    assert!(!s.preview_layer_blend(u64::MAX, BlendMode::Screen.id()));
+    assert_eq!(pending(), blend);
+    assert!(s.finish_layer_blend());
+    let applied = actual(&s);
+    assert_eq!(applied.document.layer(owner).unwrap().blend, BlendMode::Multiply);
+    assert_eq!(applied.history.0, translucent.history.0 + 1);
+    assert_eq!(applied.layers[0].2, before.layers[0].2);
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s).document, translucent.document);
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s).document, before.document);
     assert_eq!(g.errors(), 0);
 }
 
