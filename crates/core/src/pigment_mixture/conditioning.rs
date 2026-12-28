@@ -10,6 +10,35 @@ fn valid_step(step: f64) -> bool {
     step == 0. || step.is_finite() && (MIN_RESOLUTION..=MAX_RESOLUTION).contains(&step)
 }
 
+/// Exact byte identity and format of a successfully admitted local
+/// numerical drawdown CSV. This is provenance, not device verification
+/// or retention of the original file bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvSourceReceipt {
+    byte_count: usize,
+    sha256: String,
+    header: &'static str,
+    grid: [u16; 3],
+    rows: usize,
+}
+impl CsvSourceReceipt {
+    pub fn byte_count(&self) -> usize {
+        self.byte_count
+    }
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    pub fn header(&self) -> &'static str {
+        self.header
+    }
+    pub fn grid(&self) -> [u16; 3] {
+        self.grid
+    }
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Readings {
     pub dark: Spectrum,
@@ -18,6 +47,21 @@ pub struct Readings {
     pub film_over_light: Spectrum,
 }
 impl Readings {
+    /// Parse exactly the original supported CSV, and only after complete
+    /// admission identify the original bytes, not a reformatted table.
+    pub fn from_csv_with_receipt(bytes: &[u8]) -> Result<(Self, CsvSourceReceipt), InputError> {
+        use sha2::{Digest, Sha256};
+        let readings = Self::from_csv(bytes)?;
+        let receipt = CsvSourceReceipt {
+            byte_count: bytes.len(),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            header: CSV_HEADER,
+            grid: [FIRST_NM, FIRST_NM + (N as u16 - 1) * STEP_NM, STEP_NM],
+            rows: N,
+        };
+        Ok((readings, receipt))
+    }
+
     pub fn from_csv(bytes: &[u8]) -> Result<Self, InputError> {
         if bytes.len() > MAX_CSV_BYTES {
             return Err(InputError::Oversize);
@@ -439,6 +483,41 @@ mod tests {
         bad.dark = [f64::NAN; N];
         assert_eq!(analyze(&bad, 1., 0.), Err(InputError::Numeric));
     }
+    #[test]
+    fn exact_drawdown_csv_source_receipt_distinguishes_equal_readings_and_refuses_bad_source() {
+        let mut a = format!("{CSV_HEADER}\n");
+        let mut b = format!("{CSV_HEADER}\r\n");
+        for nm in wavelengths() {
+            a.push_str(&format!("{nm},0,1,0.1,0.3\n"));
+            b.push_str(&format!("{nm},0.0,1.0,.1,.3\r\n"));
+        }
+        let (first, original) = Readings::from_csv_with_receipt(a.as_bytes()).unwrap();
+        let (second, replacement) = Readings::from_csv_with_receipt(b.as_bytes()).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first, Readings::from_csv(a.as_bytes()).unwrap());
+        assert_ne!(original, replacement);
+        // Independent exact fixture hashes include original line endings
+        // and decimal spelling (not reserialized parsed values).
+        assert_eq!(original.byte_count(), 1366);
+        assert_eq!(original.sha256(), "f951ff8667d7889ba3e2f73f4ef3dbab3a0a29c5e816f6ed997d57f4a3962298");
+        assert_eq!(replacement.byte_count(), 1610);
+        assert_eq!(replacement.sha256(), "6013757a4b8feca87af2acfc36242afe28f2c7e68e05235f05ce6a635ce8ccf4");
+        for receipt in [original, replacement] {
+            assert_eq!(receipt.header(), CSV_HEADER);
+            assert_eq!(receipt.grid(), [380, 780, 5]);
+            assert_eq!(receipt.rows(), 81);
+        }
+        let study = analyze(&first, 0.37, 0.001).unwrap();
+        assert_eq!(study, analyze(&second, 0.37, 0.001).unwrap());
+        let (k, s) = study.bands[0].nominal.unwrap();
+        // Independent r=.1, t=sqrt(.18), d=.37 two-flux inversion.
+        assert!((k - 1.786305425150982).abs() < 1e-9);
+        assert!((s - 0.5670810873495182).abs() < 1e-9);
+        assert!(Readings::from_csv_with_receipt(b"invalid CSV").is_err());
+        let truncated = a.lines().take(81).collect::<Vec<_>>().join("\n");
+        assert_eq!(Readings::from_csv_with_receipt(truncated.as_bytes()), Err(InputError::Grid));
+    }
+
     #[test]
     fn literal_drawdown_csv_exact_grid_bounds_and_local_band_facts() {
         let mut csv = format!("{CSV_HEADER}\n");

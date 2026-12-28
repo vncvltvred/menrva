@@ -15,8 +15,19 @@ through 0.1 in absolute reflectance fraction). The authored examples generate
 both film readings with the existing forward model, then round each to q;
 imported readings are not rounded or modified. Explicitly confirm the common
 thickness, exact backs and reading-resolution assumptions before evaluating any
-local table; changing these assumptions requires renewed confirmation. A failed import retains the
-prior admitted data and result. The user can copy all 81 per-band receipts.
+local table; changing these assumptions requires renewed confirmation. A failed
+import retains the prior admitted data and result. The admitted-source view
+identifies original CSV byte count and SHA-256, calculated after strict
+admission. The evaluated view and **Copy full inverse diagnostic** preserve
+the exact evaluated source, original UTF-8 CSV header, row count/grid and
+declared units with all 81 per-band receipts. Same basename and identical
+parsed values do not erase distinct original byte identity (for example,
+different decimal spelling or line endings). A successful replacement
+expires the old report and confirmation; a failed admission changes neither.
+The digest identifies original input bytes, not a retained original file,
+hardware verification, a physical pigment, or metrological provenance.
+Authored model reports retain their actual source parameters and virtual
+units rather than claiming a CSV origin.
 
 Hold thickness and both backing fractions exact. For each observed film
 reading y_i admit the independent interval [y_i−q/2, y_i+q/2] intersected with

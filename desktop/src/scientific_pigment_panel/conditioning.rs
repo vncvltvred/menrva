@@ -1,10 +1,79 @@
 //! Local diagnostic only; never returns an RGB, material slot or palette.
 use super::*;
-use menrva_core::pigment_mixture::conditioning::{self as cond, BandStudy, Bounds, Interval, Readings, Study};
+use menrva_core::pigment_mixture::conditioning::{
+    self as cond, BandStudy, Bounds, CsvSourceReceipt, Interval, Readings, Study,
+};
 
 struct Imported {
     label: String,
     readings: Readings,
+    receipt: CsvSourceReceipt,
+}
+#[derive(Clone, Debug, PartialEq)]
+enum EvaluatedSource {
+    Authored { k: f64, s: f64 },
+    Imported { label: String, receipt: CsvSourceReceipt },
+}
+/// All attribution belongs to the successful calculation. It is not
+/// reconstructed from editable controls, a current filename or a later
+/// re-import of an equal-valued table.
+#[derive(Clone, Debug, PartialEq)]
+struct Evaluated {
+    study: Study,
+    source: EvaluatedSource,
+    model_units: bool,
+}
+impl Evaluated {
+    fn source_text(&self) -> String {
+        match &self.source {
+            EvaluatedSource::Authored { k, s } => format!(
+                "Authored virtual uniform K={k:.17e} S={s:.17e}; film readings rounded only for a nonzero step", // i18n: literal — canonical receipt.
+            ),
+            EvaluatedSource::Imported { label, receipt } => {
+                let [first, last, step] = receipt.grid();
+                format!(
+                    "Local drawdown readings: {label}\nOriginal CSV bytes: {}\nOriginal CSV SHA-256: {}\nSource format: UTF-8 CSV, four reflectance fractions\nOriginal CSV header: {}\nOriginal/calculation grid: {first}–{last} nm / {step} nm, {} rows\nDigest identifies original admitted bytes, not validated measurement hardware or a retained copy of the file.", // i18n: literal — canonical receipt.
+                    receipt.byte_count(),
+                    receipt.sha256(),
+                    receipt.header(),
+                    receipt.rows(),
+                )
+            }
+        }
+    }
+    fn units(&self) -> &'static str {
+        if self.model_units {
+            "virtual inverse length; thickness in virtual length"
+        } else {
+            "declared mm⁻¹; thickness in mm; not instrument verified"
+        }
+    }
+    fn show_source(&self, ui: &mut Ui) {
+        ui.small(tr("Evaluated source (frozen at calculation)"));
+        match &self.source {
+            EvaluatedSource::Authored { k, s } => {
+                ui.small(format!("{} · K {k} · S {s}", tr("Authored virtual model")));
+            }
+            EvaluatedSource::Imported { label, receipt } => {
+                ui.small(format!("{}: {label}", tr("Evaluated table")));
+                ui.monospace(format!("{}: {}", tr("Evaluated CSV SHA-256"), receipt.sha256()));
+                let [first, last, step] = receipt.grid();
+                ui.small(format!(
+                    "{} · {} {} · {} {} · {first}–{last} nm / {step} nm",
+                    tr("UTF-8 CSV, four reflectance fractions"),
+                    receipt.byte_count(),
+                    tr("original bytes"),
+                    receipt.rows(),
+                    tr("rows"),
+                ));
+            }
+        }
+        ui.small(if self.model_units {
+            tr("Evaluated units: model / virtual length")
+        } else {
+            tr("Evaluated units: declared measurements / mm, not instrument verified")
+        });
+    }
 }
 pub(super) struct ConditioningPanel {
     authored: bool,
@@ -18,7 +87,7 @@ pub(super) struct ConditioningPanel {
     model_units: bool,
     confirmed: bool,
     band: usize,
-    report: Option<Study>,
+    report: Option<Evaluated>,
     status: Option<String>,
     #[cfg(test)]
     pub(super) evaluate_rect: Option<Rect>,
@@ -26,6 +95,8 @@ pub(super) struct ConditioningPanel {
     pub(super) copy_rect: Option<Rect>,
     #[cfg(test)]
     confirm_rect: Option<Rect>,
+    #[cfg(test)]
+    unit_rects: [Option<Rect>; 2],
 }
 impl Default for ConditioningPanel {
     fn default() -> Self {
@@ -49,6 +120,8 @@ impl Default for ConditioningPanel {
             copy_rect: None,
             #[cfg(test)]
             confirm_rect: None,
+            #[cfg(test)]
+            unit_rects: [None; 2],
         }
     }
 }
@@ -70,8 +143,8 @@ impl ConditioningPanel {
         self.changed();
     }
     fn import(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
-        let readings = Readings::from_csv(bytes).map_err(|e| e.to_string())?;
-        self.imported = Some(Imported { label: source_label(name), readings });
+        let (readings, receipt) = Readings::from_csv_with_receipt(bytes).map_err(|e| e.to_string())?;
+        self.imported = Some(Imported { label: source_label(name), readings, receipt });
         self.authored = false;
         self.model_units = true;
         self.confirmed = false;
@@ -80,17 +153,23 @@ impl ConditioningPanel {
     }
     fn evaluate(&mut self) {
         self.report = None;
-        let result = (|| -> Result<Study, String> {
+        let result = (|| -> Result<Evaluated, String> {
             if self.authored {
                 let input = Readings::virtual_uniform(self.k, self.s, self.d, self.g0, self.g1, self.step)
                     .map_err(|e| e.to_string())?;
-                cond::analyze(&input, self.d, self.step).map_err(|e| e.to_string())
+                let study = cond::analyze(&input, self.d, self.step).map_err(|e| e.to_string())?;
+                Ok(Evaluated { study, source: EvaluatedSource::Authored { k: self.k, s: self.s }, model_units: true })
             } else {
                 if !self.confirmed {
                     return Err(tr("Confirm the local drawdown assumptions first").into());
                 }
                 let source = self.imported.as_ref().ok_or_else(|| tr("No admitted local drawdown table").to_owned())?;
-                cond::analyze(&source.readings, self.d, self.step).map_err(|e| e.to_string())
+                let study = cond::analyze(&source.readings, self.d, self.step).map_err(|e| e.to_string())?;
+                Ok(Evaluated {
+                    study,
+                    source: EvaluatedSource::Imported { label: source.label.clone(), receipt: source.receipt.clone() },
+                    model_units: self.model_units,
+                })
             }
         })();
         match result {
@@ -99,23 +178,6 @@ impl ConditioningPanel {
                 self.status = None;
             }
             Err(e) => self.status = Some(e),
-        }
-    }
-    fn source_label(&self) -> String {
-        if self.authored {
-            format!(
-                "Authored virtual uniform K={:.17e} S={:.17e}; film readings rounded only for a nonzero step",
-                self.k, self.s
-            )
-        } else {
-            self.imported.as_ref().map(|s| format!("Local drawdown readings: {}", s.label)).unwrap_or_default()
-        }
-    }
-    fn units(&self) -> &'static str {
-        if self.authored || self.model_units {
-            "virtual inverse length; thickness in virtual length"
-        } else {
-            "declared mm⁻¹; thickness in mm; not instrument verified"
         }
     }
     fn counts(report: &Study) -> (usize, usize, usize, usize) {
@@ -132,16 +194,17 @@ impl ConditioningPanel {
     fn exact_range(i: Interval) -> String {
         format!("[{:.17e}, {:.17e}]", i.lo, i.hi)
     }
-    fn text(&self, report: &Study) -> String {
+    fn text(report: &Evaluated) -> String {
+        let study = &report.study;
         let mut text = format!(
             "Two-backing inverse resolution study — model only\n{}\n{}\nCommon exact thickness assumption: {:.17e}\nAbsolute reading step: {:.17e}, independent ±half-step clipped to 0–1\nBackings held exact; componentwise enclosures are not confidence intervals, jointly attainable ranges, or certified metrology.\n",
-            self.source_label(),
-            self.units(),
-            report.thickness,
-            report.step
+            report.source_text(),
+            report.units(),
+            study.thickness,
+            study.step
         );
         text.push_str("nm\tdark backing\tlight backing\tfilm/dark\tfilm/light\tdark observed interval\tlight observed interval\tstrict nominal K,S or refusal\tresolution result\tR interval\tT interval\tK interval\tS interval\n");
-        for b in &report.bands {
+        for b in &study.bands {
             let nominal = match b.nominal {
                 Ok((k, s)) => format!("{k:.17e},{s:.17e}"),
                 Err(e) => e.to_string(),
@@ -173,7 +236,7 @@ impl ConditioningPanel {
     }
     #[cfg(test)]
     pub(super) fn fixture_report(&self) -> Option<&Study> {
-        self.report.as_ref()
+        self.report.as_ref().map(|r| &r.study)
     }
     fn band_ui(ui: &mut Ui, b: &BandStudy) {
         ui.strong(format!("{} nm", b.nm));
@@ -226,6 +289,7 @@ impl ConditioningPanel {
             self.evaluate_rect = None;
             self.copy_rect = None;
             self.confirm_rect = None;
+            self.unit_rects = [None; 2];
         }
         ui.label(tr("How much separate absorption/scattering information survives finite reflectance resolution? Two known opaque backings, identical homogeneous diffuse film of one known positive thickness, same preparation and measurement setup. No RGB or pigment identification."));
         ui.small(tr("Both backing readings and thickness are held exact; only the two film-over-backing readings have an independently declared ±half-step resolution window. Not calibrated instrument uncertainty, confidence intervals, or a guarantee that all—or any—interval combinations fit."));
@@ -283,11 +347,22 @@ impl ConditioningPanel {
         } else {
             if let Some(source) = &self.imported {
                 ui.small(format!("{}: {}", tr("Admitted table"), source.label));
+                ui.monospace(format!("{}: {}", tr("Original CSV SHA-256"), source.receipt.sha256()));
+                ui.small(format!(
+                    "{} {} · {}",
+                    source.receipt.byte_count(),
+                    tr("original bytes"),
+                    tr("UTF-8 CSV, four reflectance fractions")
+                ));
             }
             let before = self.model_units;
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.model_units, true, tr("Model / virtual length"));
-                ui.selectable_value(&mut self.model_units, false, tr("Declared measurements / mm"));
+                let _model = ui.selectable_value(&mut self.model_units, true, tr("Model / virtual length"));
+                let _measured = ui.selectable_value(&mut self.model_units, false, tr("Declared measurements / mm"));
+                #[cfg(test)]
+                {
+                    self.unit_rects = [Some(_model.rect), Some(_measured.rect)];
+                }
             });
             if before != self.model_units {
                 self.confirmed = false;
@@ -351,7 +426,9 @@ impl ConditioningPanel {
         let Some(report) = &self.report else {
             return;
         };
-        let (fit, weak, overlap, bounds) = Self::counts(report);
+        report.show_source(ui);
+        let study = &report.study;
+        let (fit, weak, overlap, bounds) = Self::counts(study);
         ui.label(format!(
             "{} {fit}/{} · {} {weak} · {} {overlap} · {} {bounds}",
             tr("Strict point-fit bands"),
@@ -361,7 +438,7 @@ impl ConditioningPanel {
             tr("conditional finite enclosures")
         ));
         ui.add(egui::Slider::new(&mut self.band, 0..=mix::N - 1).text(tr("5 nm band index (0 = 380 nm)")));
-        if let Some(b) = report.bands.get(self.band) {
+        if let Some(b) = study.bands.get(self.band) {
             Self::band_ui(ui, b);
         }
         ui.small(tr("Ranges are componentwise, not necessarily jointly attainable or tight. Floating-point model arithmetic is not certified interval metrology. No correction for surface reflection, nonuniform thickness, covariance or model discrepancy."));
@@ -371,7 +448,7 @@ impl ConditioningPanel {
             self.copy_rect = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.text(report));
+            ui.ctx().copy_text(Self::text(report));
         }
         ui.small(tr("Study only. This cannot replace a pigment slot, create a palette, infer paint from RGB, or change the canvas."));
     }
@@ -381,7 +458,7 @@ impl ConditioningPanel {
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, OutputCommand, PointerButton, Pos2, RawInput};
-    fn frame(ctx: &Context, p: &mut ConditioningPanel, events: Vec<Event>) -> Vec<OutputCommand> {
+    fn frame_output(ctx: &Context, p: &mut ConditioningPanel, events: Vec<Event>) -> egui::FullOutput {
         let mut output = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 1400.))),
@@ -393,7 +470,10 @@ mod tests {
         let drew = !output.shapes.is_empty();
         output.textures_delta.clear();
         assert!(drew);
-        output.platform_output.commands
+        output
+    }
+    fn frame(ctx: &Context, p: &mut ConditioningPanel, events: Vec<Event>) -> Vec<OutputCommand> {
+        frame_output(ctx, p, events).platform_output.commands
     }
     fn click(ctx: &Context, p: &mut ConditioningPanel, r: Rect) -> Vec<OutputCommand> {
         let at = r.center();
@@ -409,6 +489,152 @@ mod tests {
         result
     }
     #[test]
+    fn native_inverse_drawdown_same_name_byte_provenance_and_refused_import_keep_evaluated_source() {
+        fn has_text(s: &egui::Shape, expected: &str, clip: Rect) -> bool {
+            match s {
+                egui::Shape::Text(t) => t.galley.text() == expected && clip.contains(t.pos + t.galley.size() / 2.),
+                egui::Shape::Vec(v) => v.iter().any(|s| has_text(s, expected, clip)),
+                _ => false,
+            }
+        }
+        let contains_text =
+            |out: &egui::FullOutput, text: &str| out.shapes.iter().any(|s| has_text(&s.shape, text, s.clip_rect));
+        let copy = |ctx: &Context, p: &mut ConditioningPanel| {
+            frame(ctx, p, vec![]);
+            let r = p.copy_rect.expect("actual native inverse Copy control");
+            let copied: Vec<_> = click(ctx, p, r)
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(copied.len(), 1);
+            assert_eq!(copied[0], ConditioningPanel::text(p.report.as_ref().unwrap()));
+            copied.into_iter().next().unwrap()
+        };
+        let eval = |ctx: &Context, p: &mut ConditioningPanel| {
+            frame(ctx, p, vec![]);
+            let r = p.evaluate_rect.unwrap();
+            click(ctx, p, r);
+        };
+        let confirm = |ctx: &Context, p: &mut ConditioningPanel| {
+            frame(ctx, p, vec![]);
+            let r = p.confirm_rect.unwrap();
+            click(ctx, p, r);
+            assert!(p.confirmed);
+        };
+        let declared = |ctx: &Context, p: &mut ConditioningPanel| {
+            frame(ctx, p, vec![]);
+            let r = p.unit_rects[1].unwrap();
+            click(ctx, p, r);
+            assert!(!p.model_units);
+        };
+        let mut a = format!("{}\n", cond::CSV_HEADER);
+        let mut b = format!("{}\r\n", cond::CSV_HEADER);
+        for nm in mix::wavelengths() {
+            a.push_str(&format!("{nm},0,1,0.1,0.3\n"));
+            b.push_str(&format!("{nm},0.0,1.0,.1,.3\r\n"));
+        }
+        let hash_a = "f951ff8667d7889ba3e2f73f4ef3dbab3a0a29c5e816f6ed997d57f4a3962298";
+        let hash_b = "6013757a4b8feca87af2acfc36242afe28f2c7e68e05235f05ce6a635ce8ccf4";
+        let name = "Same drawdown.csv";
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = ConditioningPanel::default();
+        // This is the exact owner called after selecting a local file.
+        // Import itself never runs Evaluate or supplies confirmation.
+        p.import(name, a.as_bytes()).unwrap();
+        frame(&ctx, &mut p, vec![]);
+        eval(&ctx, &mut p);
+        assert!(p.report.is_none() && p.copy_rect.is_none());
+        declared(&ctx, &mut p);
+        assert!(!p.confirmed);
+        confirm(&ctx, &mut p);
+        eval(&ctx, &mut p);
+        let first = p.report.as_ref().unwrap().clone();
+        let output = frame_output(&ctx, &mut p, vec![]);
+        assert!(contains_text(&output, &format!("{}: {hash_a}", tr("Original CSV SHA-256"))));
+        assert!(contains_text(&output, &format!("{}: {hash_a}", tr("Evaluated CSV SHA-256"))));
+        assert!(contains_text(&output, tr("Evaluated units: declared measurements / mm, not instrument verified")));
+        assert!(contains_text(
+            &output,
+            &format!(
+                "{} · 1366 {} · 81 {} · 380–780 nm / 5 nm",
+                tr("UTF-8 CSV, four reflectance fractions"),
+                tr("original bytes"),
+                tr("rows")
+            )
+        ));
+        let first_copy = copy(&ctx, &mut p);
+        assert!(first_copy.contains(&format!("Local drawdown readings: {name}")));
+        assert!(first_copy.contains("Original CSV bytes: 1366"));
+        assert!(first_copy.contains(&format!("Original CSV SHA-256: {hash_a}")));
+        assert!(first_copy.contains(&format!("Original CSV header: {}", cond::CSV_HEADER)));
+        assert!(first_copy.contains("Original/calculation grid: 380–780 nm / 5 nm, 81 rows"));
+        assert!(first_copy.contains("Source format: UTF-8 CSV, four reflectance fractions"));
+        assert!(first_copy.contains("declared mm⁻¹; thickness in mm; not instrument verified"));
+        assert!(!first_copy.contains(hash_b));
+        assert_eq!(first.study.bands.len(), mix::N);
+        let (k, s) = first.study.bands[0].nominal.unwrap();
+        assert!((k - 1.786305425150982).abs() < 1e-9);
+        assert!((s - 0.5670810873495182).abs() < 1e-9);
+
+        // Actual malformed replacement leaves the prior admitted source,
+        // declarations, evaluated report, visible identity and Copy alone.
+        let bad = a.replace("385,0,1,0.1,0.3", "380,0,1,0.1,0.3");
+        let error = p.import(name, bad.as_bytes()).unwrap_err();
+        p.status = Some(error); // same failure-result path as the native file picker
+        let out = frame_output(&ctx, &mut p, vec![]);
+        assert!(p.confirmed && !p.model_units);
+        assert_eq!(p.report.as_ref(), Some(&first));
+        assert_eq!(p.imported.as_ref().unwrap().receipt.sha256(), hash_a);
+        assert!(contains_text(&out, &format!("{}: {hash_a}", tr("Evaluated CSV SHA-256"))));
+        assert_eq!(copy(&ctx, &mut p), first_copy);
+
+        // Different valid original bytes, same basename and all 81 equal
+        // numeric rows: old report and confirmation must expire.
+        p.import(name, b.as_bytes()).unwrap();
+        let out = frame_output(&ctx, &mut p, vec![]);
+        assert!(p.report.is_none() && p.copy_rect.is_none());
+        assert!(!p.confirmed && p.model_units);
+        assert!(contains_text(&out, &format!("{}: {hash_b}", tr("Original CSV SHA-256"))));
+        assert!(!contains_text(&out, &format!("{}: {hash_a}", tr("Evaluated CSV SHA-256"))));
+        eval(&ctx, &mut p);
+        assert!(p.report.is_none());
+        declared(&ctx, &mut p);
+        confirm(&ctx, &mut p);
+        eval(&ctx, &mut p);
+        let second = p.report.as_ref().unwrap().clone();
+        assert_eq!(second.study, first.study);
+        assert_ne!(second, first);
+        let second_copy = copy(&ctx, &mut p);
+        assert!(second_copy.contains(&format!("Original CSV SHA-256: {hash_b}")));
+        assert!(second_copy.contains("Original CSV bytes: 1610"));
+        assert_eq!(first_copy.split_once("\nnm\t").unwrap().1, second_copy.split_once("\nnm\t").unwrap().1);
+        assert_ne!(second_copy, first_copy);
+        // The detached first report still owns its exact original identity.
+        assert_eq!(ConditioningPanel::text(&first), first_copy);
+
+        // Units-only change requires renewed confirmation and creates a new
+        // evaluated declaration for the same data identity/numerical rows.
+        frame(&ctx, &mut p, vec![]);
+        let r = p.unit_rects[0].unwrap();
+        click(&ctx, &mut p, r);
+        assert!(p.model_units && !p.confirmed && p.report.is_none());
+        frame(&ctx, &mut p, vec![]);
+        assert!(p.copy_rect.is_none());
+        confirm(&ctx, &mut p);
+        eval(&ctx, &mut p);
+        let model_copy = copy(&ctx, &mut p);
+        assert_eq!(p.report.as_ref().unwrap().study, second.study);
+        assert!(model_copy.contains(&format!("Original CSV SHA-256: {hash_b}")));
+        assert!(model_copy.contains("virtual inverse length; thickness in virtual length"));
+        assert_eq!(model_copy.split_once("\nnm\t").unwrap().1, second_copy.split_once("\nnm\t").unwrap().1);
+        assert_eq!(ConditioningPanel::text(&second), second_copy);
+    }
+
+    #[test]
     fn actual_inverse_diagnostic_native_evaluate_copy_import_and_refusals() {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
@@ -420,8 +646,8 @@ mod tests {
         assert!(p.report.is_none());
         click(&ctx, &mut p, r);
         let strong = p.report.as_ref().unwrap();
-        assert_eq!(ConditioningPanel::counts(strong), (mix::N, 0, 0, mix::N));
-        let expected = p.text(strong);
+        assert_eq!(ConditioningPanel::counts(&strong.study), (mix::N, 0, 0, mix::N));
+        let expected = ConditioningPanel::text(strong);
         let r = p.copy_rect.unwrap();
         assert!(click(&ctx, &mut p, r).iter().any(|c| matches!(c,OutputCommand::CopyText(s) if s==&expected)));
         p.preset(0.8, 1.7, 0.37, 0.4999, 0.5001);
@@ -429,7 +655,7 @@ mod tests {
         frame(&ctx, &mut p, vec![]);
         let r = p.evaluate_rect.unwrap();
         click(&ctx, &mut p, r);
-        assert_eq!(ConditioningPanel::counts(p.report.as_ref().unwrap()), (0, mix::N, mix::N, 0));
+        assert_eq!(ConditioningPanel::counts(&p.report.as_ref().unwrap().study), (0, mix::N, mix::N, 0));
         let mut csv = format!("{}\n", cond::CSV_HEADER);
         for nm in mix::wavelengths() {
             csv.push_str(&format!("{nm},0,1,0.1,0.3\n"));
@@ -446,8 +672,8 @@ mod tests {
         let r = p.evaluate_rect.unwrap();
         click(&ctx, &mut p, r);
         let previous = p.report.as_ref().unwrap().clone();
-        assert_eq!(previous.bands[0].y0, 0.1);
-        assert_eq!(previous.bands[0].y1, 0.3);
+        assert_eq!(previous.study.bands[0].y0, 0.1);
+        assert_eq!(previous.study.bands[0].y1, 0.3);
         assert!(p.import("Bad", b"rgb,1,2,3").is_err());
         assert_eq!(p.report.as_ref(), Some(&previous));
         assert_eq!(p.imported.as_ref().unwrap().label, "Local numerical table");
