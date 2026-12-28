@@ -3141,12 +3141,10 @@ fn actual_label_refusal_does_not_close_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
-fn rasterize_rows(s: &CanvasSession) -> [LayerId; 3] {
+fn fixture_text_info(text: &str) -> crate::TextInfo {
     use crate::{TextAlignment, TextInfo};
-    use menrva_engine::document::LayerFilter;
-    let owner = s.shared.lock().doc.current();
-    let info = TextInfo {
-        text: "R".to_owned(),
+    TextInfo {
+        text: text.to_owned(),
         font: "sans-serif".to_owned(),
         style: "Regular".to_owned(), // i18n: literal
         size: 20.0,
@@ -3167,8 +3165,13 @@ fn rasterize_rows(s: &CanvasSession) -> [LayerId; 3] {
         y: 2.0,
         width: 0.0,
         runs: Vec::new(),
-    };
-    let text = LayerId(s.text_begin(None, info).unwrap());
+    }
+}
+
+fn rasterize_rows(s: &CanvasSession) -> [LayerId; 3] {
+    use menrva_engine::document::LayerFilter;
+    let owner = s.shared.lock().doc.current();
+    let text = LayerId(s.text_begin(None, fixture_text_info("R")).unwrap());
     // Actual host text-pixel upload, deterministic premultiplied image
     // receipt, independent of system font availability in tests.
     let mut rgba = vec![0; 96 * 96 * 4];
@@ -3413,6 +3416,293 @@ fn actual_rasterize_refusal_does_not_close_ordinary_pen() {
     let undone = actual(&s);
     assert_eq!(undone.document, painted.document);
     row_bytes_equal(&undone, &rasterized);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &painted);
+    assert_eq!(g.errors(), 0);
+}
+
+fn text_begin_rows(s: &CanvasSession) -> [LayerId; 4] {
+    let [owner, text, filter] = rasterize_rows(s);
+    assert!(s.select_layer(filter.0));
+    let locked = LayerId(s.text_begin(None, fixture_text_info("L")).unwrap());
+    assert!(s.put_text_pixels([0u8, 0, 255, 255].repeat(96 * 96)));
+    s.text_end(true);
+    // The separate text row itself stays unlocked: the actual group
+    // supplies its inherited lock. The owner and first text stay public.
+    let group = LayerId(s.combine_down(locked.0).unwrap());
+    assert!(s.set_layer_locked(group.0, true));
+    assert!(s.select_layer(owner.0));
+    let st = s.shared.lock();
+    assert!(st.doc.layer(locked).unwrap().text.is_some());
+    assert!(!st.doc.layer(locked).unwrap().locked);
+    assert!(st.doc.is_locked(locked));
+    assert!(!st.doc.is_locked(text) && !st.doc.is_locked(owner));
+    [owner, text, filter, locked]
+}
+
+fn refused_text_begin_calls(s: &CanvasSession, ids: [LayerId; 4], unchanged: impl Fn()) {
+    let [owner, _, filter, locked] = ids;
+    let before = s.shared.lock().doc.clone();
+    for id in [owner, filter, locked, LayerId(u64::MAX)] {
+        assert!(before.layer(id).is_none_or(|l| l.text.is_none() || before.is_locked(id)));
+        assert!(s.text_begin(Some(id.0), fixture_text_info("X")).is_none());
+        unchanged();
+    }
+}
+
+fn text_edit_snapshot(s: &CanvasSession) -> (Actual, u64, Document, bool, bool) {
+    let picture = actual(s);
+    let id = s.editing_text().unwrap();
+    let st = s.shared.lock();
+    let edit = st.text_edit.as_ref().unwrap();
+    (picture, id, edit.before.clone(), edit.has_step(true), edit.has_step(false))
+}
+
+fn change_and_finish_actual_text(s: &CanvasSession, text: LayerId, rows: [LayerId; 4]) -> Vec<u8> {
+    assert_eq!(s.editing_text(), Some(text.0));
+    let info = s.layer_text(text.0).unwrap();
+    assert!(s.set_text(crate::TextInfo { text: "RR".to_owned(), ..info }).is_some());
+    let mut pixels = vec![0; 96 * 96 * 4];
+    for y in 3..15 {
+        for x in 4..17 {
+            let at = (y * 96 + x) * 4;
+            pixels[at..at + 4].copy_from_slice(&[0, 255, 0, 255]);
+        }
+    }
+    assert!(s.put_text_pixels(pixels.clone()));
+    let active = text_edit_snapshot(s);
+    // Stale/locked requests cannot end this different real existing
+    // text edit, its held pixels, or the pending undo transaction.
+    refused_text_begin_calls(s, rows, || assert!(text_edit_snapshot(s) == active));
+    s.text_end(true);
+    assert!(s.editing_text().is_none());
+    assert_eq!(s.layer_text(text.0).unwrap().text, "RR");
+    pixels
+}
+
+#[test]
+fn text_begin_capacity_projects_the_actual_prior_edit_keep_or_restore() {
+    use menrva_engine::document::MOST_LAYERS;
+    // Actual native session and Document admission, no GPU or global
+    // budget changes. Fill one-pixel metadata to the hard cap minus one.
+    let s = CanvasSession::new(1, 1);
+    let before = {
+        let mut st = s.shared.lock();
+        assert_eq!(st.doc.layer_cap(), MOST_LAYERS);
+        while st.doc.has_room(2) {
+            st.doc.add_layer();
+        }
+        assert!(st.doc.has_room(1));
+        st.doc.clone()
+    };
+    let empty = LayerId(s.text_begin(None, fixture_text_info("")).unwrap());
+    let snapshot = || {
+        let st = s.shared.lock();
+        (st.doc.clone(), st.text_edit.as_ref().unwrap().before.clone(), st.revision)
+    };
+    let empty_state = snapshot();
+    assert!(!empty_state.0.has_room(1));
+    // Reopening this provisional empty row would discard it, then
+    // fail. Preserve the actual edit instead.
+    assert!(s.text_begin(Some(empty.0), fixture_text_info("")).is_none());
+    assert_eq!(s.editing_text(), Some(empty.0));
+    assert_eq!(snapshot(), empty_state);
+    // A different new text is valid: Keep removes the empty row and
+    // creates one free slot, preserving the old replacement semantics.
+    let full = LayerId(s.text_begin(None, fixture_text_info("R")).unwrap());
+    assert_ne!(empty, full);
+    assert_eq!(s.editing_text(), Some(full.0));
+    let full_state = snapshot();
+    assert!(full_state.0.layer(empty).is_none());
+    assert!(!full_state.0.has_room(1));
+    // Nonempty current text would be kept at capacity; another new
+    // row refuses without ending that actual edit.
+    assert!(s.text_begin(None, fixture_text_info("X")).is_none());
+    assert_eq!(s.editing_text(), Some(full.0));
+    assert_eq!(snapshot(), full_state);
+    s.text_end(false);
+    assert!(s.editing_text().is_none());
+    same_document_with_retained_ids(&before, &s.shared.lock().doc);
+}
+
+fn text_begin_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native text begin refusal and material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let rows = text_begin_rows(&s);
+    let [owner, text, _, _] = rows;
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    refused_text_begin_calls(&s, rows, || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.editing_text().is_none());
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    });
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // An actual unlocked text row stays eligible and still cancels
+    // a genuine different unlifted Wet stroke under the old policy.
+    activate();
+    let before_edit = actual(&s);
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert_eq!(s.text_begin(Some(text.0), s.layer_text(text.0).unwrap()), Some(text.0));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let pixels = change_and_finish_actual_text(&s, text, rows);
+    let edited = actual(&s);
+    assert_eq!(edited.document.current(), text);
+    assert_eq!(edited.history.0, before_edit.history.0 + 1);
+    assert_eq!(edited.layers.iter().find(|r| r.0 == text).unwrap().2, pixels);
+    same_material(&edited, &painted, owner);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    assert_eq!(undone.document, before_edit.document);
+    row_bytes_equal(&undone, &before_edit);
+    assert!(s.redo().is_some());
+    let redone = actual(&s);
+    assert_eq!(redone.document, edited.document);
+    row_bytes_equal(&redone, &edited);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_text_begin_refusal_preserves_legacy_wet_pen_and_current_edit() {
+    text_begin_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_text_begin_refusal_preserves_aged_wet_pen_and_current_edit() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    text_begin_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_text_begin_refusal_does_not_close_ordinary_pen() {
+    let g = gpu().expect("native ordinary pen and text begin admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let rows = text_begin_rows(&s);
+    let [owner, text, _, _] = rows;
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.9, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    refused_text_begin_calls(&s, rows, || {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let find = |p: &Actual, id: LayerId| p.layers.iter().position(|r| r.0 == id).unwrap();
+    assert_ne!(painted.layers[find(&painted, owner)].2, blank.layers[find(&blank, owner)].2);
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1], p[2]]);
+    assert!(s.shared.lock().stroke.is_some());
+    assert_eq!(s.text_begin(Some(text.0), s.layer_text(text.0).unwrap()), Some(text.0));
+    assert!(s.shared.lock().stroke.is_none());
+    s.stroke_end(vec![p[3]]);
+    let pixels = change_and_finish_actual_text(&s, text, rows);
+    let edited = actual(&s);
+    assert_eq!(edited.history.0, painted.history.0 + 2);
+    assert_ne!(edited.layers[find(&edited, owner)].2, painted.layers[find(&painted, owner)].2);
+    assert_eq!(edited.layers[find(&edited, text)].2, pixels);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    assert_eq!(undone.document, painted.document);
+    assert_eq!(undone.layers[find(&undone, text)].2, painted.layers[find(&painted, text)].2);
+    assert_eq!(undone.layers[find(&undone, owner)].2, edited.layers[find(&edited, owner)].2);
     assert!(s.undo().is_some());
     row_bytes_equal(&actual(&s), &painted);
     assert_eq!(g.errors(), 0);

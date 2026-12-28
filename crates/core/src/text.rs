@@ -229,6 +229,17 @@ pub(crate) struct TextEdit {
 }
 
 impl TextEdit {
+    /// Exactly the document metadata the existing Keep path retains.
+    /// A new empty text row or an unchanged existing edit is restored
+    /// from its before document, rather than kept as a new step.
+    fn kept_by_end(&self, doc: &Document) -> bool {
+        let new = self.before.layer(self.layer).is_none();
+        let empty = doc.layer(self.layer).and_then(|l| l.text.as_ref()).is_none_or(|t| t.text.trim().is_empty());
+        let unchanged =
+            !new && self.before.layer(self.layer).map(|l| &l.text) == doc.layer(self.layer).map(|l| &l.text);
+        !(new && empty) && !unchanged
+    }
+
     /// Whether a width change can be undone (`undo`) or redone inside the edit.
     pub(crate) fn has_step(&self, undo: bool) -> bool {
         !if undo { &self.steps } else { &self.undone }.is_empty()
@@ -397,15 +408,30 @@ impl CanvasSession {
     /// Starts editing text: a new text layer above the current one with `info` (`id` none), or
     /// text layer `id`. Returns the layer being edited, or none if `id` isn't a text layer.
     pub fn text_begin(&self, id: Option<u64>, info: TextInfo) -> Option<u64> {
-        self.text_end(true);
+        let id = id.map(LayerId);
+        let admitted = |d: &Document| match id {
+            Some(id) => d.layer(id).is_some_and(|l| l.text.is_some() && !d.is_locked(id)),
+            None => d.has_room(1),
+        };
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        // Admit against the exact metadata that keeping the current
+        // text edit would produce. An empty provisional row at the
+        // canvas cap may therefore be replaced; a stale requested
+        // row may not end a different edit or unlifted pen.
+        let after_keep = st.text_edit.as_ref().filter(|e| !e.kept_by_end(&st.doc)).map_or(&st.doc, |e| &e.before);
+        if !admitted(after_keep) {
+            return None;
+        }
+        self.text_end_held(st, true);
+        if !admitted(&st.doc) {
+            return None;
+        }
         st.finish_stroke();
         st.settle_but_beside();
         let before = st.doc.clone();
         let layer = match id {
             Some(id) => {
-                let id = LayerId(id);
                 st.doc.layer(id).filter(|l| l.text.is_some() && !st.doc.is_locked(id))?;
                 st.doc.set_current(id);
                 id
@@ -564,37 +590,7 @@ impl CanvasSession {
     /// how it was (a new one goes away). New text left empty goes away too, and an edit that
     /// changed nothing makes no step.
     pub fn text_end(&self, keep: bool) {
-        let mut guard = self.shared.lock();
-        let st = &mut *guard;
-        // the width changes made inside it are all part of its one step
-        let Some(TextEdit { layer, before, .. }) = st.text_edit.take() else { return };
-        let new = before.layer(layer).is_none();
-        let empty = st.doc.layer(layer).and_then(|l| l.text.as_ref()).is_none_or(|t| t.text.trim().is_empty());
-        let unchanged = !new && before.layer(layer).map(|l| &l.text) == st.doc.layer(layer).map(|l| &l.text);
-        let keep = keep && !(new && empty) && !unchanged;
-        if let Some(canvas) = st.canvas.as_mut() {
-            if keep {
-                canvas.name_next_step(crate::message!("Text editing"));
-            }
-            canvas.release_layer(keep, keep.then(|| before.clone()));
-        }
-        if !keep {
-            let edited = std::mem::replace(&mut st.doc, before);
-            st.doc.keep_ids_from(&edited);
-        }
-        if keep {
-            // new text starts with this look
-            st.doc.text_style = st.doc.layer(layer).and_then(|l| l.text.as_ref()).map(LayerText::look);
-            // the step made, so undo and redo of it can go back to editing this text
-            st.flush();
-            if let Some(step) = st.canvas.as_deref().and_then(|c| Some((c.id(), c.undo_step()?))) {
-                st.text_steps.push((step, layer));
-                let over = st.text_steps.len().saturating_sub(TEXT_STEPS_KEPT);
-                st.text_steps.drain(..over);
-            }
-        }
-        st.revision += 1;
-        self.shared.frame(st);
+        self.text_end_held(&mut self.shared.lock(), keep);
     }
 
     /// The text layer undo would take back to editing first: the next step undone is a finished
@@ -866,6 +862,38 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// End the existing text transaction under the same lock as an
+    /// admitted replacement, using the unchanged keep/restore rule.
+    fn text_end_held(&self, st: &mut State, keep: bool) {
+        // the width changes made inside it are all part of its one step
+        let Some(edit) = st.text_edit.take() else { return };
+        let keep = keep && edit.kept_by_end(&st.doc);
+        let TextEdit { layer, before, .. } = edit;
+        if let Some(canvas) = st.canvas.as_mut() {
+            if keep {
+                canvas.name_next_step(crate::message!("Text editing"));
+            }
+            canvas.release_layer(keep, keep.then(|| before.clone()));
+        }
+        if !keep {
+            let edited = std::mem::replace(&mut st.doc, before);
+            st.doc.keep_ids_from(&edited);
+        }
+        if keep {
+            // new text starts with this look
+            st.doc.text_style = st.doc.layer(layer).and_then(|l| l.text.as_ref()).map(LayerText::look);
+            // the step made, so undo and redo of it can go back to editing this text
+            st.flush();
+            if let Some(step) = st.canvas.as_deref().and_then(|c| Some((c.id(), c.undo_step()?))) {
+                st.text_steps.push((step, layer));
+                let over = st.text_steps.len().saturating_sub(TEXT_STEPS_KEPT);
+                st.text_steps.drain(..over);
+            }
+        }
+        st.revision += 1;
+        self.shared.frame(st);
+    }
+
     /// The colour chosen while text is edited: what is typed from now on takes it, and the
     /// characters chosen (when any are) change to it, as text with none yet does. Whether the
     /// text changed (to draw again).
