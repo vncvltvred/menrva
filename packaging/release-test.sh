@@ -124,6 +124,24 @@ GITHUB_SERVER_URL=https://example.com notes v1.0.0-nightly.20261205.1
 grep -qF "(https://example.com/owner/repo/compare/v1.0.0...v1.0.0-nightly.20261205.1)." "$out" ||
   { echo "FAIL notes on another server: $(cat "$out")"; failed=1; }
 
+# Simulate a history error without corrupting the real throwaway Git repository.
+# The old blanket error suppression emitted first-release notes in this case.
+real_git="$(command -v git)"
+mkdir -p "$repo/mock-bin"
+cat >"$repo/mock-bin/git" <<'MOCK'
+#!/bin/bash
+if [[ "$1" == describe ]]; then echo 'synthetic history read failure' >&2; exit 128; fi
+exec "$REAL_GIT" "$@"
+MOCK
+chmod +x "$repo/mock-bin/git"
+(
+  cd "$repo" && PATH="$repo/mock-bin:$PATH" REAL_GIT="$real_git" "$BASH" "$HERE/nightly-notes.sh" v1.0.1-nightly.20261207.1
+) >"$out" 2>"$repo/history-error"
+status=$?
+if [[ "$status" != 128 || -s "$out" ]] || ! grep -Fxq 'synthetic history read failure' "$repo/history-error"; then
+  echo 'FAIL nightly history error did not refuse notes'; failed=1
+fi
+
 if ! python3 -B "$HERE/distro-tag-test.py"; then failed=1; fi
 if [ "$failed" = 0 ]; then echo "release-name.sh: canonical tag versions/codes and dry-run defaults right, every bad tag refused; nightly-notes.sh: notes right"; fi
 exit "$failed"

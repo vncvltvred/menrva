@@ -13,8 +13,11 @@ commit="${2:-$tag}"
 url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY to owner/repo}"
 
 # the nearest release tag the commit's history holds, other than this one
-previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "$tag" "$commit" 2>/dev/null || true)"
+# A successful hash-only fallback means there is no matching reachable tag.
+# Other failures (including broken history) must fail the release-notes step.
 full="$(git rev-parse "$commit^{commit}")"
+previous="$(git describe --tags --always --abbrev=0 --match 'v[0-9]*' --exclude "$tag" "$full")"
+case "$previous" in v[0-9]*) ;; *) previous= ;; esac
 echo "These are in-development builds between releases, to test fixes and features that might be implemented for major releases; feedback is welcome. Source: [${full:0:7}]($url/commit/$full)"
 echo
 echo "Nightly builds are (not stable)."
