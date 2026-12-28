@@ -10,11 +10,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Row
@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -123,6 +124,9 @@ fun ThumbnailImage.toImageBitmap(): ImageBitmap? {
 fun BrushLibrarySheet(vm: PocketViewModel, session: CanvasSession) {
     var detent by remember { mutableStateOf(Detent.Half) }
     val rev = vm.revision
+    // Keep the same horizontal anchor, including a partial card, on return
+    // from a full library. A new canvas owns its own scroll state.
+    val cardsScroll = key(session) { rememberLazyListState() }
     // Import from Files: one file at a time, taken as brushes
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { vm.importBrushFile(it) } }
     val importFile = { runCatching { files.launch(arrayOf("*/*")) }; Unit }
@@ -131,7 +135,7 @@ fun BrushLibrarySheet(vm: PocketViewModel, session: CanvasSession) {
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     PocketSheet(detent, { detent = it }, { vm.open(null) }) {
         if (detent == Detent.Half) {
-            val libraries = remember(rev) { session.brushLibraries() }
+            val libraries = remember(session, rev) { session.brushLibraries() }
             SheetHeader(tr("Brush Libraries"), titleX = PocketSize.LibrariesTitleX) {
                 Box(Modifier.anchored(addAt, density)) {
                     RoundButton(PcIcons.Add, tr("Add")) {
@@ -146,21 +150,69 @@ fun BrushLibrarySheet(vm: PocketViewModel, session: CanvasSession) {
                     }
                 }
             }
-            val inUse = remember(rev) { session.currentBrush() }
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = LibraryCardSize.Inset),
-                horizontalArrangement = Arrangement.spacedBy(LibraryCardSize.Gap),
-            ) {
-                libraries.forEachIndexed { i, lib ->
-                    LibraryCard(session, i, lib, if (lib.current) inUse.set.toInt() to inUse.index.toInt() else null) {
-                        if (!lib.current) session.openBrushLibraryById(lib.id)
-                        vm.libraryChanged()
-                        detent = Detent.Full
+            val inUse = remember(session, rev) { session.currentBrush() }
+            val previewUpdate = rev to vm.plugins.list
+            LibraryCards(libraries, cardsScroll) { lib, previewsVisible ->
+                LibraryCard(
+                    session, lib, if (lib.current) inUse.set.toInt() to inUse.index.toInt() else null,
+                    previewUpdate, previewsVisible,
+                ) {
+                    if (vm.session === session && lib.id != 0uL) {
+                        val opened = session.openBrushLibraryById(lib.id) ||
+                            (lib.current && session.brushLibraries().any { it.id == lib.id && it.current })
+                        if (opened) {
+                            vm.libraryChanged()
+                            detent = Detent.Full
+                        }
                     }
                 }
             }
         } else {
             key(session) { LibraryPage(vm, session, rev, importFile) { detent = Detent.Half } }
+        }
+    }
+}
+
+/** The clipped horizontal brush strip of a measured card, relative to the
+ * same logical main axis as LazyRow's viewport and item offsets. */
+internal fun cardBrushColumnVisible(
+    itemOffset: Int, itemSize: Int, brushStart: Int, brushWidth: Int, viewportStart: Int, viewportEnd: Int,
+): Boolean {
+    if (itemSize <= 0 || brushStart < 0 || brushWidth <= 0 || viewportStart >= viewportEnd) return false
+    val start = brushStart.toLong().coerceAtMost(itemSize.toLong())
+    val end = (brushStart.toLong() + brushWidth).coerceAtMost(itemSize.toLong())
+    return start < end && itemOffset.toLong() + end > viewportStart && itemOffset.toLong() + start < viewportEnd
+}
+
+/** The existing horizontal measurements and scrolling inset, lazily composed
+ * by the stable library number. A visible edge of a card's sets does not
+ * actually show its brush strip and therefore admits no previews. */
+@Composable
+internal fun LibraryCards(
+    libraries: List<BrushLibraryInfo>,
+    scroll: LazyListState,
+    modifier: Modifier = Modifier,
+    card: @Composable (BrushLibraryInfo, Boolean) -> Unit,
+) {
+    val k = LibraryCardSize
+    val density = LocalDensity.current
+    val brushStart = with(density) { k.BrushX.roundToPx() }
+    val brushWidth = with(density) { k.BrushWidth.roundToPx() }
+    val brushColumns = remember(scroll, brushStart, brushWidth) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            val layout = scroll.layoutInfo
+            layout.visibleItemsInfo.filter {
+                cardBrushColumnVisible(it.offset, it.size, brushStart, brushWidth, layout.viewportStartOffset, layout.viewportEndOffset)
+            }.map { it.key }.toSet()
+        }
+    }
+    LazyRow(
+        modifier, state = scroll,
+        contentPadding = PaddingValues(horizontal = k.Inset),
+        horizontalArrangement = Arrangement.spacedBy(k.Gap),
+    ) {
+        items(libraries, key = { it.id.toLong() }) { lib ->
+            card(lib, lib.id.toLong() in brushColumns.value)
         }
     }
 }
@@ -173,13 +225,19 @@ fun BrushLibrarySheet(vm: PocketViewModel, session: CanvasSession) {
  * brush. Each column is scrolled to what it shows ([cardScroll]).
  */
 @Composable
-private fun LibraryCard(session: CanvasSession, place: Int, lib: BrushLibraryInfo, inUse: Pair<Int, Int>?, onTap: () -> Unit) {
+private fun LibraryCard(
+    session: CanvasSession, lib: BrushLibraryInfo, inUse: Pair<Int, Int>?,
+    previewUpdate: Any?, previewsVisible: Boolean, onTap: () -> Unit,
+) {
     val c = LocalPocketColors.current
     val k = LibraryCardSize
     val shape = SmoothCornerShape(k.Corner)
     val shownSet = libraryCardSet(lib, inUse)
     val brushes = lib.sets.getOrNull(shownSet)?.brushes.orEmpty()
     val tints = remember(session) { previewTints(session) }
+    // Inactive sources are file-backed: a library refresh creates a fresh
+    // worker admission, rather than checking a file stamp on the UI thread.
+    val inactiveVisit = remember(session, lib.id, previewUpdate) { Any() }
     val shownBrush = inUse?.takeIf { it.first == shownSet }?.second ?: lib.sets.getOrNull(shownSet)?.chosen?.toInt() ?: 0
     val seen = k.ColumnsBottom - k.ColumnsTop
     val setsFirst = k.SetTop - k.ColumnsTop
@@ -217,7 +275,10 @@ private fun LibraryCard(session: CanvasSession, place: Int, lib: BrushLibraryInf
                 val b = brushes[r]
                 val on = inUse != null && inUse.first == b.set.toInt() && inUse.second == b.index.toInt()
                 key(b.set, b.index) {
-                    CardBrushRow(session, place, b.set, b.index, b.name, on, tints, Modifier.offset(k.BrushX, brushesFirst - brushesScroll + k.BrushPitch * r))
+                    CardBrushRow(
+                        session, lib, b, inactiveVisit, previewUpdate, previewsVisible, on, tints,
+                        Modifier.offset(k.BrushX, brushesFirst - brushesScroll + k.BrushPitch * r),
+                    )
                 }
             }
         }
@@ -251,14 +312,34 @@ fun libraryCardSet(lib: BrushLibraryInfo, inUse: Pair<Int, Int>?): Int =
 
 /** A brush's row on a library's card: its page row's stroke and name at the card's scale. */
 @Composable
-private fun CardBrushRow(session: CanvasSession, place: Int, set: UInt, index: UInt, name: String, on: Boolean, tints: Pair<Color?, Color?>, modifier: Modifier) {
+private fun CardBrushRow(
+    session: CanvasSession, library: BrushLibraryInfo, brush: BrushInfo, inactiveVisit: Any,
+    previewUpdate: Any?, visible: Boolean, on: Boolean, tints: Pair<Color?, Color?>, modifier: Modifier,
+) {
     val c = LocalPocketColors.current
     val k = LibraryCardSize
     val density = LocalDensity.current.density
+    val name = brush.name
     val wide = k.StrokeWide
     val pixels = Pair((wide.value * density).roundToInt().toUInt(), (k.StrokeTall.value * density).roundToInt().toUInt())
-    val preview by produceState<ImageBitmap?>(null, place, set, index, pixels) {
-        value = withContext(Dispatchers.IO) { session.brushLibraryPreview(place.toUInt(), set, index, pixels.first, pixels.second)?.toImageBitmap() }
+    val preview = if (library.current) {
+        visibleLibraryBrushPreview(
+            visible, session, brush, previewUpdate, pixels,
+            prepare = { runCatching { session.prepareLibraryBrushPreview(it) }.getOrNull() },
+            current = { runCatching { session.libraryBrushPreviewCurrent(it) }.getOrDefault(false) },
+            draw = { receipt, size ->
+                runCatching { session.readLibraryBrushPreview(receipt, size.first, size.second)?.toImageBitmap() }.getOrNull()
+            },
+        )
+    } else {
+        visibleLibraryBrushPreview(
+            visible, inactiveVisit, brush, previewUpdate, pixels,
+            prepare = { runCatching { session.prepareInactiveLibraryCardPreview(library.id, it) }.getOrNull() },
+            current = { runCatching { session.inactiveLibraryCardPreviewCurrent(it) }.getOrDefault(false) },
+            draw = { receipt, size ->
+                runCatching { session.readInactiveLibraryCardPreview(receipt, size.first, size.second)?.toImageBitmap() }.getOrNull()
+            },
+        )
     }
     Box(modifier.size(k.BrushWidth, k.BrushHeight).clip(SmoothCornerShape(k.BrushCorner)).background(if (on) c.accent else androidx.compose.ui.graphics.Color.Transparent)) {
         preview?.let {

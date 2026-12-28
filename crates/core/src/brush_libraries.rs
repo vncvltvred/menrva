@@ -85,6 +85,31 @@ impl CardSet {
         }
     }
 
+    /// A single displayed row, with the same stock-name rules as info;
+    /// admission need not create all the card's other brush names.
+    fn displayed_brush(&self, i: usize, shipped: &[menrva_engine::library::BrushSet], stock: bool) -> Option<String> {
+        let name = self.brushes.get(i)?;
+        let stock_brush = self.stock_names.as_ref().map_or_else(
+            || {
+                let bundled = stock
+                    && crate::brush_library::BUNDLED_BRUSH_NAMES
+                        .values()
+                        .find(|names| names.set == self.name)
+                        .is_some_and(|names| names.brushes.contains(name));
+                bundled
+                    || shipped.iter().enumerate().any(|(index, source)| {
+                        stock
+                            && (source.name == self.name
+                                || (index < crate::stock_library::LEGACY_SETS
+                                    && self.name == crate::stock_library::LEGACY_SET))
+                            && source.brushes.iter().any(|brush| brush.name == *name)
+                    })
+            },
+            |names| names.brushes.contains(&i),
+        );
+        Some(if stock_brush { crate::i18n::stock_brush_name(name, false) } else { name.clone() })
+    }
+
     fn info(&self, s: usize, shipped: &[menrva_engine::library::BrushSet], stock: bool) -> BrushSetInfo {
         let old_sources = || {
             shipped.iter().enumerate().filter(|(index, source)| {
@@ -125,6 +150,51 @@ impl CardSet {
                 })
                 .collect(),
         }
+    }
+}
+
+/// An inactive card has no runtime brush number; its exact displayed row
+/// belongs to a stable library and the raw indexed set/brush names.
+#[derive(uniffi::Object)]
+pub struct InactiveLibraryCardPreviewReceipt {
+    session: std::sync::Weak<crate::Shared>,
+    library: String,
+    dir: PathBuf,
+    row: BrushInfo,
+    set_name: String,
+    brush_name: String,
+    read: parking_lot::Mutex<Option<InactiveCardRead>>,
+}
+
+#[derive(Clone)]
+struct InactiveCardRead {
+    sets: std::sync::Weak<Vec<LibrarySet>>,
+    stamp: (u64, std::time::SystemTime),
+    source: crate::BrushPreviewSource,
+}
+
+impl InactiveLibraryCardPreviewReceipt {
+    fn matches_card(&self, st: &crate::State) -> bool {
+        let l = &st.libraries;
+        if l.held == self.library || l.dir.as_ref() != Some(&self.dir) {
+            return false;
+        }
+        let Some(entry) = l.list.iter().find(|e| e.id == self.library) else { return false };
+        let Some(set) = entry.sets.get(self.row.set as usize) else { return false };
+        let index = self.row.index as usize;
+        set.name == self.set_name
+            && set.brushes.get(index) == Some(&self.brush_name)
+            && set.displayed_brush(index, &st.shipped, entry.stock).as_deref() == Some(self.row.name.as_str())
+    }
+
+    fn matches_read(&self, st: &crate::State, proof: &InactiveCardRead) -> bool {
+        let Some(read) = st.libraries.read.iter().find(|r| r.id == self.library) else { return false };
+        if read.stamp != Some(proof.stamp) || proof.sets.as_ptr() != Arc::as_ptr(&read.sets) {
+            return false;
+        }
+        let Some(set) = read.sets.get(self.row.set as usize) else { return false };
+        let Some(brush) = set.brushes.get(self.row.index as usize) else { return false };
+        crate::brushes::preview_source_of_brush(st, brush, self.row.name.clone()) == proof.source
     }
 }
 
@@ -444,6 +514,98 @@ impl CanvasSession {
         let (sets, _) = self.library_read(&id, &dir?)?;
         let brush = sets.get(set as usize)?.brushes.get(index as usize)?.clone();
         self.drawn_preview(brush, width, height)
+    }
+
+    /// Admit the exact inactive card row by the stable native library
+    /// number, not its place among cards. Metadata only; no file read here.
+    pub fn prepare_inactive_library_card_preview(
+        &self,
+        library: u64,
+        row: BrushInfo,
+    ) -> Option<Arc<InactiveLibraryCardPreviewReceipt>> {
+        if row.id != 0 || library == 0 {
+            return None;
+        }
+        let st = self.shared.lock();
+        let l = &st.libraries;
+        let id = l.numbered(library)?;
+        let dir = l.dir.clone()?;
+        let entry = l.list.iter().find(|e| e.id == id)?;
+        let set = entry.sets.get(row.set as usize)?;
+        let brush_name = set.brushes.get(row.index as usize)?.clone();
+        let receipt = InactiveLibraryCardPreviewReceipt {
+            session: Arc::downgrade(&self.shared),
+            library: id,
+            dir,
+            row,
+            set_name: set.name.clone(),
+            brush_name,
+            read: parking_lot::Mutex::new(None),
+        };
+        receipt.matches_card(&st).then(|| Arc::new(receipt))
+    }
+
+    /// Interface-thread check of the exact admitted card and retained read
+    /// source, without doing file IO. The read worker checks the file stamp
+    /// before and after its work, using the existing inactive library cache.
+    pub fn inactive_library_card_preview_current(&self, receipt: Arc<InactiveLibraryCardPreviewReceipt>) -> bool {
+        if receipt.session.as_ptr() != Arc::as_ptr(&self.shared) {
+            return false;
+        }
+        let read = receipt.read.lock().clone();
+        let st = self.shared.lock();
+        receipt.matches_card(&st) && read.as_ref().is_none_or(|proof| receipt.matches_read(&st, proof))
+    }
+
+    /// Draw the exact admitted row at its requested dimensions, never the
+    /// library which later came to occupy the card's former position.
+    pub fn read_inactive_library_card_preview(
+        &self,
+        receipt: Arc<InactiveLibraryCardPreviewReceipt>,
+        width: u32,
+        height: u32,
+    ) -> Option<ThumbnailImage> {
+        if !self.inactive_library_card_preview_current(Arc::clone(&receipt)) {
+            return None;
+        }
+        let path = files(&receipt.dir, &receipt.library).0;
+        let before = stamp(&path)?;
+        if receipt.read.lock().as_ref().is_some_and(|proof| proof.stamp != before) {
+            return None;
+        }
+        let (sets, _) = self.library_read(&receipt.library, &receipt.dir)?;
+        let set = sets.get(receipt.row.set as usize)?;
+        let brush = set.brushes.get(receipt.row.index as usize)?;
+        if set.name != receipt.set_name || brush.name != receipt.brush_name || stamp(&path) != Some(before) {
+            return None;
+        }
+        let proof = {
+            let st = self.shared.lock();
+            let proof = InactiveCardRead {
+                sets: Arc::downgrade(&sets),
+                stamp: before,
+                source: crate::brushes::preview_source_of_brush(&st, brush, receipt.row.name.clone()),
+            };
+            if !receipt.matches_card(&st) || !receipt.matches_read(&st, &proof) {
+                return None;
+            }
+            proof
+        };
+        {
+            // A new pixel size may arrive while this renderer is in flight.
+            // It can use the same exact source, never replace the receipt's
+            // already-admitted source with another one.
+            let mut read = receipt.read.lock();
+            if let Some(old) = read.as_ref() {
+                if old.stamp != proof.stamp || !old.sets.ptr_eq(&proof.sets) || old.source != proof.source {
+                    return None;
+                }
+            } else {
+                *read = Some(proof);
+            }
+        }
+        let picture = self.drawn_preview(brush.clone(), width, height)?;
+        (stamp(&path) == Some(before) && self.inactive_library_card_preview_current(receipt)).then_some(picture)
     }
 
     /// Brings a library into use, the one in use kept in its files first. False, changing nothing, if
@@ -947,5 +1109,128 @@ impl CanvasSession {
         let card = sets.iter().map(|set| CardSet::of_set(set, &[], None)).collect();
         let entry = Entry { id: id.clone(), name, stock_name: Some(false), stock: false, sets: card };
         (self.update_index(&dir, |list, _| list.push(entry)) && self.bring_into_use(&dir, &id)).then_some(0)
+    }
+}
+
+#[cfg(test)]
+mod card_preview_receipt_tests {
+    use super::*;
+
+    #[test]
+    fn inactive_card_preview_owns_library_across_reorder_and_retires_file_role_or_session_replacement() {
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-inactive-card-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let s = CanvasSession::new(32, 32);
+        s.open_brushes(path.clone());
+        let original = [211, 21, 43, 255];
+        let copied = [2, 87, 144, 255];
+        let index = s.duplicate_brush(0, 0).unwrap();
+        let id = s.brush_library()[0].brushes[index as usize].id;
+        assert!(s.rename_brush_by_id(id, "Card receipt brush".into()));
+        {
+            let mut st = s.shared.lock();
+            let (set, index) = st.brush_place(id).unwrap();
+            st.library[set].brushes[index].thumbnail =
+                Some(crate::project::rgba_png(96, 29, &original.repeat(96 * 29)).into());
+        }
+        assert!(s.keep_brushes(path));
+        let original_id = s.brush_libraries()[0].id;
+        let copied_at = s.duplicate_brush_library_by_id(original_id).unwrap();
+        let copied_id = s.brush_libraries()[copied_at as usize].id;
+        assert!(s.open_brush_library_by_id(copied_id));
+        let row =
+            s.brush_library().into_iter().flat_map(|set| set.brushes).find(|b| b.name == "Card receipt brush").unwrap();
+        assert!(s.prepare_inactive_library_card_preview(copied_id, row.clone()).is_none());
+        {
+            let mut st = s.shared.lock();
+            let (set, index) = st.brush_place(row.id).unwrap();
+            st.library[set].brushes[index].thumbnail =
+                Some(crate::project::rgba_png(96, 29, &copied.repeat(96 * 29)).into());
+        }
+        let last_at = s.new_brush_library().unwrap();
+        let last_id = s.brush_libraries()[last_at as usize].id;
+        assert!(s.open_brush_library_by_id(last_id));
+        let row_from_card = || {
+            s.brush_libraries()
+                .into_iter()
+                .find(|l| l.id == copied_id)
+                .unwrap()
+                .sets
+                .into_iter()
+                .flat_map(|set| set.brushes)
+                .find(|b| b.name == "Card receipt brush")
+                .unwrap()
+        };
+        let row = row_from_card();
+        assert_eq!(row.id, 0);
+        let wrong_row = BrushInfo { name: "Not the card row".into(), ..row.clone() };
+        assert!(s.prepare_inactive_library_card_preview(copied_id, wrong_row).is_none());
+        let receipt = s.prepare_inactive_library_card_preview(copied_id, row).unwrap();
+        let picture = s.read_inactive_library_card_preview(receipt.clone(), 96, 29).unwrap();
+        assert_eq!((picture.width, picture.height), (96, 29));
+        assert_eq!(picture.rgba, copied.repeat(96 * 29));
+        assert_ne!(picture.rgba, original.repeat(96 * 29));
+        assert!(s.inactive_library_card_preview_current(receipt.clone()));
+
+        let other = CanvasSession::new(32, 32);
+        assert!(!other.inactive_library_card_preview_current(receipt.clone()));
+        assert!(other.read_inactive_library_card_preview(receipt.clone(), 96, 29).is_none());
+        assert!(s.delete_brush_library_by_id(original_id));
+        assert_eq!(s.brush_libraries()[0].id, copied_id, "the card really moved to another position");
+        assert!(s.inactive_library_card_preview_current(receipt.clone()));
+        assert_eq!(s.read_inactive_library_card_preview(receipt.clone(), 96, 29).unwrap().rgba, picture.rgba);
+
+        let file = {
+            let st = s.shared.lock();
+            files(&dir, &st.libraries.numbered(copied_id).unwrap()).0
+        };
+        let json = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{json} ")).unwrap();
+        assert!(s.read_inactive_library_card_preview(receipt.clone(), 96, 29).is_none(), "changed file stamp");
+        let fresh = s.prepare_inactive_library_card_preview(copied_id, row_from_card()).unwrap();
+        assert_eq!(s.read_inactive_library_card_preview(fresh.clone(), 96, 29).unwrap().rgba, picture.rgba);
+        assert!(!s.inactive_library_card_preview_current(receipt));
+
+        assert!(s.open_brush_library_by_id(copied_id));
+        assert!(!s.inactive_library_card_preview_current(fresh.clone()));
+        assert!(s.read_inactive_library_card_preview(fresh.clone(), 96, 29).is_none());
+        assert!(s.open_brush_library_by_id(last_id));
+        assert!(!s.inactive_library_card_preview_current(fresh));
+        let returned = s.prepare_inactive_library_card_preview(copied_id, row_from_card()).unwrap();
+        assert_eq!(s.read_inactive_library_card_preview(returned.clone(), 96, 29).unwrap().rgba, picture.rgba);
+        assert!(s.delete_brush_library_by_id(copied_id));
+        assert!(!s.inactive_library_card_preview_current(returned.clone()));
+        assert!(s.read_inactive_library_card_preview(returned, 96, 29).is_none());
+        eprintln!(
+            "NATIVE INACTIVE CARD PREVIEW EXECUTED: actual full RGBA, stable library move, stamp and role retirement, foreign/deleted"
+        );
+    }
+
+    #[test]
+    fn inactive_single_row_display_matches_existing_card_projection() {
+        let s = CanvasSession::new(32, 32);
+        let st = s.shared.lock();
+        for set in st.library.iter().take(24) {
+            let actual = CardSet::of_set(set, &st.shipped, None);
+            for card in [actual.clone(), CardSet { stock_names: None, ..actual }] {
+                for stock in [true, false] {
+                    let all = card.info(0, &st.shipped, stock);
+                    for (i, row) in all.brushes.iter().enumerate().take(8) {
+                        assert_eq!(card.displayed_brush(i, &st.shipped, stock).as_deref(), Some(row.name.as_str()));
+                    }
+                }
+            }
+        }
     }
 }

@@ -46,15 +46,25 @@ impl Eq for BrushPreviewSource {}
 fn preview_source(st: &State, at: (usize, usize)) -> Option<(BrushInfo, BrushPreviewSource)> {
     let brush = st.library.get(at.0)?.brushes.get(at.1)?;
     let info = st.brush_info(at)?;
+    let source = preview_source_of_brush(st, brush, info.name.clone());
+    Some((info, source))
+}
+
+/// The same native preview-source identity for a brush from an admitted
+/// immutable inactive-library snapshot (whose card has no live brush IDs).
+pub(crate) fn preview_source_of_brush(
+    st: &State,
+    brush: &menrva_engine::brush::Brush,
+    name: String,
+) -> BrushPreviewSource {
     let engine =
         st.hooks.as_ref().filter(|_| brush.engine.is_some()).map(|h| (std::sync::Arc::downgrade(h), h.generation()));
-    let source = BrushPreviewSource {
+    BrushPreviewSource {
         look: crate::drawn_previews::look_key(brush),
         thumbnail: brush.thumbnail.clone(),
-        name: info.name.clone(),
+        name,
         engine,
-    };
-    Some((info, source))
+    }
 }
 
 /// One exact live library row's request, for a mobile visible preview. The

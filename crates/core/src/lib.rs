@@ -387,7 +387,7 @@ pub use brush_hold::{
     BRUSH_HOLD_SLOP, BRUSH_MENU_HOLD, BRUSH_TOUCH_CLOCK_TRUST, BrushHoldMove, brush_hold_move, brush_hold_slop,
     brush_menu_hold_seconds, brush_menu_wait, brush_row_slides,
 };
-pub use brush_libraries::BrushLibraryInfo;
+pub use brush_libraries::{BrushLibraryInfo, InactiveLibraryCardPreviewReceipt};
 pub use brush_library::{
     BrushDrop, BrushDropOver, BrushPlace, BrushPlaceChange, brush_drop_copies, brush_drop_place, drag_edge_scrolled,
     drag_edge_way, prepare_brushes,
