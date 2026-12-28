@@ -510,3 +510,116 @@ fn actual_locked_descendant_aged_material_group_delete_and_flatten() {
     let [palette, _] = spectral_fixture_pair();
     locked_routes(Some(palette));
 }
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE D65/1931 files"] // i18n: literal
+fn actual_retained_clock_refuses_effective_hidden_owner_then_advances_and_conserves_on_reveal() {
+    use crate::{
+        oil_curing::Environment, oil_curing_cohorts::Layer as Book, oil_transport as t, oil_transport_planes as planes,
+    };
+    let gpu = Gpu::headless().expect("actual native GPU"); // i18n: literal
+    let [palette, _] = spectral_fixture_pair();
+    let s = new_canvas(&gpu, 64, 64);
+    let outside = s.layers().first().unwrap().id;
+    let _ = s.add_layer();
+    let owner = s.add_layer();
+    let group = s.combine_down(owner).unwrap();
+    assert!(s.select_layer(owner));
+    assert!(s.layers().iter().any(|l| l.current && l.id == owner && l.parent == Some(group)));
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        binder_share: 512,
+        mobility: 0,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        deposit: 340,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    assert!(s.set_bound_wet_material_settings(recipe, Some(palette), Some(CureSettings::default())));
+    ancestor_draw(&s, &ancestor_samples(32., 100.));
+    assert!(s.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+    let seeded = snapshot(&s, owner);
+    let seed_info = s.bound_wet_material_info().unwrap();
+    assert!(seed_info.aged && seed_info.max_advance_ticks >= 8);
+    let receipt = s.wet_material_receipt();
+    let chronology = s.wet_cohort_receipt();
+    let extent = planes::Extent::new(64, 64).unwrap();
+    let checked_book = |p: &Snapshot| {
+        let b = p.store.material.as_ref().unwrap();
+        let address = planes::Owner::new(owner, b.revision(), extent, planes::PALETTE_LAYOUT).unwrap();
+        Book::decode_checked(address, b.cohorts().unwrap().bytes().unwrap(), &p.raw).unwrap()
+    };
+    let original_book = checked_book(&seeded);
+    assert_eq!(original_book.clock(), 0);
+    let totals = |p: &Snapshot| -> [u64; t::CHANNELS] {
+        let c = planes::validate_full(extent, &p.raw).unwrap();
+        std::array::from_fn(|i| c.mobile[i] + c.fixed[i])
+    };
+    let seed_totals = totals(&seeded);
+    assert!(seed_totals.iter().sum::<u64>() > 0);
+
+    let refuse = |by: HiddenBy| {
+        assert_eq!(s.hidden_by(), Some(by));
+        let actual = snapshot(&s, owner);
+        equal_material(&actual, &seeded);
+        assert!(checked_book(&actual) == original_book);
+        let info = s.bound_wet_material_info().unwrap();
+        assert_eq!((info.revision, info.clock), (seed_info.revision, seed_info.clock));
+        assert_eq!(info.max_advance_ticks, seed_info.max_advance_ticks);
+        let edits = s.edits();
+        let state = s.info();
+        assert!(!s.advance_bound_wet_material(Environment::default(), 8));
+        assert!(s.take_wet_material_notice().is_some_and(|(m, e)| {
+            e && m == "Choose an unlocked visible ordinary paint layer without alpha lock." // i18n: literal
+        }));
+        assert!(snapshot(&s, owner) == actual);
+        assert_eq!(s.edits(), edits);
+        let now = s.info();
+        assert_eq!((now.revision, now.can_undo, now.can_redo), (state.revision, state.can_undo, state.can_redo));
+        assert_eq!(s.wet_material_receipt(), receipt);
+        assert_eq!(s.wet_cohort_receipt(), chronology);
+    };
+    assert!(s.set_layer_visible(group, false));
+    assert!(s.layers().iter().any(|l| l.id == owner && l.visible && l.current));
+    refuse(HiddenBy::Group);
+    assert!(s.set_layer_visible(group, true));
+    assert!(s.set_layer_visible(owner, false));
+    refuse(HiddenBy::Itself);
+    assert!(s.set_layer_visible(owner, true));
+    assert!(s.set_solo(Some(outside)));
+    refuse(HiddenBy::Solo);
+    assert!(s.set_solo(None));
+
+    assert_eq!(s.hidden_by(), None);
+    let before = snapshot(&s, owner);
+    equal_material(&before, &seeded);
+    let history = s.edits();
+    assert!(s.advance_bound_wet_material(Environment::default(), 8));
+    let after = snapshot(&s, owner);
+    assert_eq!(after.document, before.document);
+    let updated = s.bound_wet_material_info().unwrap();
+    assert_eq!(updated.palette.id(), seed_info.palette.id());
+    assert_eq!(updated.revision, seed_info.revision + 1);
+    assert_eq!(updated.clock, 8);
+    let advanced_book = checked_book(&after);
+    assert_eq!(advanced_book.clock(), 8);
+    assert_eq!(totals(&after), seed_totals);
+    assert_eq!(after.steps, before.steps + 1);
+    assert_eq!(s.edits(), history + 2);
+    assert!(s.wet_cohort_receipt().and_then(|r| r.advance).is_some_and(|a| a.ticks == 8));
+    assert!(s.undo().is_some());
+    let undone = snapshot(&s, owner);
+    equal_material(&undone, &before);
+    assert!(checked_book(&undone) == original_book);
+    assert_eq!(s.bound_wet_material_info().unwrap().clock, 0);
+    assert!(s.redo().is_some());
+    let redone = snapshot(&s, owner);
+    equal_material(&redone, &after);
+    assert!(checked_book(&redone) == advanced_book);
+    assert_eq!(totals(&redone), seed_totals);
+    assert_eq!(gpu.errors(), 0);
+}

@@ -408,3 +408,149 @@ fn native_hidden_chronological_reentry_after_catalogue_and_independent_rgb_curin
     assert!(session.wet_cure_settings().is_none());
     assert!(session.wet_cohort_receipt().is_none());
 }
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE D65/1931 files"] // i18n: literal
+fn native_retained_time_button_disables_for_hidden_owner_and_reenables_on_reveal() {
+    use menrva_core::{HiddenBy, PenSample, PointerKind};
+    let gpu = menrva_gpu::Gpu::headless().expect("actual native GPU"); // i18n: literal
+    let session = CanvasSession::new(64, 64);
+    session.use_gpu(gpu.clone());
+    session.show_in(64, 64);
+    let outside = session.layers().first().unwrap().id;
+    let _ = session.add_layer();
+    let child = session.add_layer();
+    let group = session.combine_down(child).unwrap();
+    assert!(session.select_layer(child));
+    assert!(session.layers().iter().any(|l| l.current && l.id == child && l.parent == Some(group)));
+    let original = |key| std::fs::read(std::env::var_os(key).expect("original local CIE fixture")).unwrap(); // i18n: literal
+    let palette = Arc::new(
+        Palette::authored_four(&original("PROCRAFT_PIGMENT_D65_CSV"), &original("PROCRAFT_PIGMENT_CMF_CSV")).unwrap(),
+    );
+    let settings = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        binder_share: 512,
+        mobility: 0,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        deposit: 340,
+        ..WetSettings::default()
+    };
+    session.set_brush_size(0.19);
+    session.set_brush_opacity(0.84);
+    assert!(session.set_bound_wet_material_settings(settings, Some(palette), Some(CureSettings::default())));
+    let pen =
+        |x, p, dt| PenSample { x, y: 32., pressure: p, tilt: 0.4, orientation: 0.6, roll: 0., time_ms: 100. + dt };
+    session.stroke_begin(PointerKind::Stylus, vec![pen(18., 0.44, 0.)]);
+    session.stroke_add(vec![pen(26., 0.8, 10.), pen(34., 0.55, 20.)]);
+    session.stroke_end(vec![pen(43., 0.85, 30.)]);
+    assert!(session.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+    assert!(session.wet_cohort_receipt().is_some_and(|r| r.stroke.is_some()));
+    let metadata = || {
+        let i = session.bound_wet_material_info().unwrap();
+        assert!(i.aged && i.cohorts > 0 && i.fragments > 0);
+        (i.palette.id(), i.revision, i.clock, i.cohorts, i.fragments, i.max_advance_ticks)
+    };
+    let seeded = metadata();
+    assert!(seeded.5 >= 8);
+    let brush_receipt = session.wet_material_receipt();
+    let age_receipt = session.wet_cohort_receipt();
+    let _ = session.take_wet_material_notice();
+
+    let ctx = Context::default();
+    crate::look::install_fonts_now(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1800., 3600.));
+    let curing = CuringPanel::default();
+    let mut panel = WetMaterialPanel::default();
+    let mut now = 0.;
+    let mut frame = |panel: &mut WetMaterialPanel, events: Vec<Event>| {
+        now += 0.25;
+        let mut out = ctx
+            .run_ui(RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() }, |ui| {
+                panel.show(ui, &session, &curing, None)
+            });
+        out.textures_delta.clear();
+        out
+    };
+    let button = tr("Advance retained material time");
+    let reasons = [
+        tr("Show the parent group before advancing retained material time."),
+        tr("Show the selected material layer before advancing retained material time."),
+        tr("Exit solo visibility before advancing retained material time."),
+    ];
+    frame(&mut panel, vec![]);
+    panel.ticks = 8;
+    let visible_before = frame(&mut panel, vec![]);
+    assert!(visible(&visible_before, button).is_some());
+    assert!(reasons.iter().all(|r| visible(&visible_before, r).is_none()));
+
+    // The child box is still on; its actual ancestor suppresses the
+    // native owner while full retained metadata remains available.
+    assert!(session.set_layer_visible(group, false));
+    for (by, reason) in [HiddenBy::Group, HiddenBy::Itself, HiddenBy::Solo].into_iter().zip(reasons) {
+        match by {
+            HiddenBy::Group => {}
+            HiddenBy::Itself => {
+                assert!(session.set_layer_visible(group, true));
+                assert!(session.set_layer_visible(child, false));
+            }
+            HiddenBy::Solo => {
+                assert!(session.set_layer_visible(child, true));
+                assert!(session.set_solo(Some(outside)));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(session.hidden_by(), Some(by));
+        let own = session.layers().into_iter().find(|l| l.id == child).unwrap();
+        assert!(own.current);
+        assert_eq!(own.visible, by != HiddenBy::Itself);
+        assert_eq!(metadata(), seeded);
+        let layer_state = session.layers();
+        let info = session.info();
+        let edits = session.edits();
+        let _ = session.take_wet_material_notice();
+        let out = frame(&mut panel, vec![]);
+        assert!(visible(&out, reason).is_some());
+        let at = visible(&out, button).expect("actual disabled control remains visible"); // i18n: literal
+        assert!(screen.contains(at));
+        frame(&mut panel, pointer(at, true));
+        frame(&mut panel, pointer(at, false));
+        frame(&mut panel, vec![]);
+        // Before the fix, this click reached core, was refused, and
+        // populated the panel's error notice despite the unchanged film.
+        assert!(panel.notice.is_none());
+        assert!(session.take_wet_material_notice().is_none());
+        assert_eq!(metadata(), seeded);
+        assert_eq!(session.wet_material_receipt(), brush_receipt);
+        assert_eq!(session.wet_cohort_receipt(), age_receipt);
+        assert_eq!(session.edits(), edits);
+        assert_eq!(session.layers(), layer_state);
+        let after = session.info();
+        assert_eq!((after.revision, after.can_undo, after.can_redo), (info.revision, info.can_undo, info.can_redo));
+        assert_eq!(panel.ticks, 8);
+    }
+
+    // A positive control uses that same native action after actual
+    // effective visibility restoration, not a direct test-only advance.
+    assert!(session.set_solo(None));
+    assert_eq!(session.hidden_by(), None);
+    assert_eq!(metadata(), seeded);
+    let edits = session.edits();
+    let out = frame(&mut panel, vec![]);
+    assert!(reasons.iter().all(|r| visible(&out, r).is_none()));
+    let at = visible(&out, button).unwrap();
+    frame(&mut panel, pointer(at, true));
+    frame(&mut panel, pointer(at, false));
+    frame(&mut panel, vec![]);
+    let after = metadata();
+    assert_eq!(after.0, seeded.0);
+    assert_eq!(after.1, seeded.1 + 1);
+    assert_eq!(after.2, seeded.2 + 8);
+    // Public edits counts both document revision and native history step.
+    assert_eq!(session.edits(), edits + 2);
+    assert!(panel.notice.as_ref().is_some_and(|(_, error)| !error));
+    assert!(session.wet_cohort_receipt().and_then(|r| r.advance).is_some_and(|a| a.ticks == 8));
+    assert_eq!(gpu.errors(), 0);
+}

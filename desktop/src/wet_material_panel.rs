@@ -462,7 +462,22 @@ impl WetMaterialPanel {
                         tr("model hours")
                     ));
                 }
-                if ui.add_enabled(limit > 0, egui::Button::new(tr("Advance retained material time"))).clicked() {
+                // Retained metadata and its time budget remain valid when
+                // the owner is hidden. Match the core's effective visibility
+                // predicate, not just the selected layer's own checkbox.
+                let hidden = session.hidden_by();
+                if let Some(by) = hidden {
+                    use menrva_core::HiddenBy;
+                    ui.weak(match by {
+                        HiddenBy::Group => tr("Show the parent group before advancing retained material time."),
+                        HiddenBy::Solo => tr("Exit solo visibility before advancing retained material time."),
+                        _ => tr("Show the selected material layer before advancing retained material time."),
+                    });
+                }
+                if ui
+                    .add_enabled(limit > 0 && hidden.is_none(), egui::Button::new(tr("Advance retained material time")))
+                    .clicked()
+                {
                     match self.boundary.environment(self.temperature, self.humidity, self.oxygen) {
                         Ok(env) => {
                             let _ = session.advance_bound_wet_material(env, self.ticks);
