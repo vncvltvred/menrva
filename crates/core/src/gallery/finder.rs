@@ -61,6 +61,8 @@ std::thread_local! {
     static ENUMERATION_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // Rows examined, ownership checks, requested stable sorts.
     static QUERY_WORK: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    // Additional display-title allocations and their exact logical bytes.
+    static TITLE_DISPLAY_COPIES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,6 +477,51 @@ impl ValidatedFinderManifest {
     }
 }
 
+/// Project the display and searchable titles from the already-owned decoded
+/// name. Ordinary titles and equal-locale generated titles need no second
+/// display String; only a genuinely different localized title does.
+fn project_title(
+    raw: String,
+    generated: bool,
+    untitled: &str,
+    cancelled: &impl Fn() -> bool,
+) -> ReadResult<(String, String, usize)> {
+    if raw.len() > MAX_TITLE {
+        return Err(ReadFailure::Limit);
+    }
+    let display = crate::artwork_title::display_with_default(&raw, generated, untitled);
+    if display.len() > MAX_TITLE {
+        return Err(ReadFailure::Limit);
+    }
+    check_cancel(cancelled)?;
+    // Keep the genuinely stored name searchable too (somebody may know an earlier export
+    // name), without exposing it as a new file identity or rewriting any manifest. Sorting
+    // is only by the displayed title, not that alias; reuse its normalized prefix so
+    // comparisons need neither a second retained string nor allocations. Record the exact
+    // final UTF-8 byte boundary, which can expand or contract under NFC and lowercase.
+    let mut searchable = finder_key(display);
+    let sort_title_end = searchable.len();
+    let title = if display == raw.as_str() {
+        raw
+    } else {
+        if generated {
+            let alias = finder_key(&raw);
+            searchable.reserve(1 + alias.len());
+            searchable.push(' ');
+            searchable.push_str(&alias);
+        }
+        #[cfg(test)]
+        if !display.is_empty() {
+            TITLE_DISPLAY_COPIES.with(|work| {
+                let (copies, bytes) = work.get();
+                work.set((copies + 1, bytes + display.len()));
+            });
+        }
+        display.to_owned()
+    };
+    Ok((title, searchable, sort_title_end))
+}
+
 struct Entry {
     component: String,
     modified: i64,
@@ -529,27 +576,7 @@ impl<F: Fn() -> bool> Scan<'_, F> {
             .as_deref()
             .is_some_and(|raw| crate::artwork_title::generated(raw, header.generated_untitled_name.as_deref()));
         let raw = header.name.unwrap_or_else(|| self.untitled.to_owned());
-        if raw.len() > MAX_TITLE {
-            return Err(ReadFailure::Limit);
-        }
-        let title = crate::artwork_title::display_with_default(&raw, generated, self.untitled).to_owned();
-        if title.len() > MAX_TITLE {
-            return Err(ReadFailure::Limit);
-        }
-        check_cancel(self.cancelled)?;
-        // Keep the genuinely stored name searchable too (somebody may know an earlier export
-        // name), without exposing it as a new file identity or rewriting any manifest. Sorting
-        // is only by the displayed title, not that alias; reuse its normalized prefix so
-        // comparisons need neither a second retained string nor allocations. Record the exact
-        // final UTF-8 byte boundary, which can expand or contract under NFC and lowercase.
-        let mut searchable = finder_key(&title);
-        let sort_title_end = searchable.len();
-        if generated && title != raw {
-            let alias = finder_key(&raw);
-            searchable.reserve(1 + alias.len());
-            searchable.push(' ');
-            searchable.push_str(&alias);
-        }
+        let (title, searchable, sort_title_end) = project_title(raw, generated, self.untitled, self.cancelled)?;
         // Conservative retained-memory accounting: per row struct, Vec spare
         // capacity, strings, shared-stack payload (charged AGAIN for each row),
         // query index and sort scratch. A bounded cloned directory name is
@@ -1194,6 +1221,134 @@ mod tests {
             assert_eq!(found("模型: {0}"), [24]);
             assert_eq!(tree(&f.0), before);
         }
+    }
+
+    #[test]
+    fn native_finder_moves_decoded_display_title_and_preserves_alias_projection_and_bounds() {
+        let f = Fixture::new();
+        // Include escaped and borrowed JSON strings, missing name, explicit
+        // empty name, authored default text, a stale and malformed receipt,
+        // an actual differing locale, equal-locale receipt, and decomposed
+        // Unicode raw alias. These are the real Header reader and provenance.
+        let locale = "Création sans titre";
+        let cases = [
+            (r#"{"name":"Ink Lab","document":{"width":1,"height":32}}"#, false),
+            (r#"{"name":"Ink \u00e9","document":{"width":2,"height":32}}"#, false),
+            (r#"{"document":{"width":3,"height":32}}"#, false),
+            (r#"{"name":"","document":{"width":4,"height":32}}"#, false),
+            (r#"{"name":"Untitled Artwork","document":{"width":5,"height":32}}"#, false),
+            (r#"{"name":"Current","generated_untitled_name":"Old","document":{"width":6,"height":32}}"#, false),
+            (r#"{"name":"Keep","generated_untitled_name":{},"document":{"width":7,"height":32}}"#, false),
+            (
+                r#"{"name":"Untitled Artwork","generated_untitled_name":"Untitled Artwork","document":{"width":8,"height":32}}"#,
+                true,
+            ),
+            (
+                r#"{"name":"Création sans titre","generated_untitled_name":"Création sans titre","document":{"width":9,"height":32}}"#,
+                false,
+            ),
+            (
+                r#"{"name":"CAFE\u0301","generated_untitled_name":"CAFE\u0301","document":{"width":10,"height":32}}"#,
+                true,
+            ),
+        ];
+        // Same-artifact old title projection. Independent of the new
+        // ownership helper, retain the former normalize/copy/boundary order.
+        let former = |raw: &str, generated: bool, default: &str| {
+            let title = crate::artwork_title::display_with_default(raw, generated, default).to_owned();
+            let mut searchable = finder_key(&title);
+            let end = searchable.len();
+            if generated && title != raw {
+                let alias = finder_key(raw);
+                searchable.reserve(1 + alias.len());
+                searchable.push(' ');
+                searchable.push_str(&alias);
+            }
+            (title, searchable, end)
+        };
+        let mut expected = Vec::new();
+        let mut old_copies = 0;
+        let mut old_bytes = 0;
+        let mut new_copies = 0;
+        let mut new_bytes = 0;
+        TITLE_DISPLAY_COPIES.with(|count| count.set((0, 0)));
+        for (i, (json, different)) in cases.into_iter().enumerate() {
+            let header: Header = serde_json::from_slice(json.as_bytes()).unwrap();
+            let generated = header
+                .name
+                .as_deref()
+                .is_some_and(|raw| crate::artwork_title::generated(raw, header.generated_untitled_name.as_deref()));
+            let raw = header.name.unwrap_or_else(|| locale.to_owned());
+            let pointer = raw.as_ptr();
+            let capacity = raw.capacity();
+            // Pinned serde_json delivers a borrowed or copied str to
+            // StringVisitor; neither transfers a large parser scratch Vec.
+            assert!(capacity <= 4 * raw.len());
+            let old = former(&raw, generated, locale);
+            assert_eq!(different, old.0 != raw);
+            if !old.0.is_empty() {
+                old_copies += 1;
+                old_bytes += old.0.len();
+            }
+            if different {
+                new_copies += 1;
+                new_bytes += old.0.len();
+            }
+            let projected = project_title(raw, generated, locale, &|| false).unwrap();
+            assert_eq!(projected, old);
+            if !different {
+                assert_eq!(projected.0.as_ptr(), pointer);
+                assert_eq!(projected.0.capacity(), capacity);
+            }
+            expected.push((i as u32 + 1, old));
+            f.write(&format!("art-{i}/artwork.json"), json.as_bytes());
+        }
+        assert_eq!((old_copies, new_copies), (9, 2));
+        assert!(old_bytes > new_bytes);
+        assert_eq!(TITLE_DISPLAY_COPIES.with(std::cell::Cell::get), (new_copies, new_bytes));
+
+        // Exact actual Scan capture invokes the same ownership helper for
+        // every manifest; no second display name on ordinary rows.
+        let before = tree(&f.0);
+        TITLE_DISPLAY_COPIES.with(|count| count.set((0, 0)));
+        let index = FinderIndex::capture_with_untitled(f.0.clone(), || false, locale).unwrap();
+        assert_eq!(TITLE_DISPLAY_COPIES.with(std::cell::Cell::get), (new_copies, new_bytes));
+        assert_eq!(index.rows().len(), expected.len());
+        assert!(!index.coverage().incomplete());
+        for (width, (title, key, end)) in expected {
+            let row = index.rows().iter().find(|r| r.width == width).unwrap();
+            assert_eq!((&row.title, &row.searchable, row.sort_title_end), (&title, &key, end));
+        }
+        assert_eq!(
+            index
+                .query("café", None, FinderSort::GalleryOrder)
+                .unwrap()
+                .iter()
+                .map(|&i| index.rows()[i].width)
+                .collect::<Vec<_>>(),
+            [10]
+        );
+        assert_eq!(tree(&f.0), before);
+
+        // Repeated ordinary maximum-width names retain the actual input
+        // allocation and all key bytes; no display copies in the warm
+        // source workload. This is a work-count, not a wall-clock claim.
+        let name = "a".repeat(MAX_TITLE);
+        TITLE_DISPLAY_COPIES.with(|count| count.set((0, 0)));
+        for _ in 0..256 {
+            let owned = name.clone();
+            let pointer = owned.as_ptr();
+            let old = former(&owned, false, locale);
+            let actual = project_title(owned, false, locale, &|| false).unwrap();
+            assert_eq!(actual, old);
+            assert_eq!(actual.0.as_ptr(), pointer);
+        }
+        assert_eq!(TITLE_DISPLAY_COPIES.with(std::cell::Cell::get), (0, 0));
+        assert_eq!(256 * MAX_TITLE, 1_048_576);
+        assert_eq!(project_title("a".repeat(MAX_TITLE + 1), false, locale, &|| true), Err(ReadFailure::Limit));
+        assert_eq!(project_title("a".into(), true, &"b".repeat(MAX_TITLE + 1), &|| true), Err(ReadFailure::Limit));
+        assert_eq!(project_title("a".into(), false, locale, &|| true), Err(ReadFailure::Cancelled));
+        assert_eq!(TITLE_DISPLAY_COPIES.with(std::cell::Cell::get), (0, 0));
     }
 
     #[test]
