@@ -920,6 +920,13 @@ pub(crate) struct Scene {
     /// square), shown as they are; and whether the view has them as they are now.
     surface_maps: Vec<[Option<Arc<Vec<u8>>>; 2]>,
     surface_shown: bool,
+    /// The exact immutable source of each map installed on the current view.
+    /// A weak receipt cannot keep a replaced map's raw pixel bytes alive;
+    /// it does keep allocation identity unambiguous until the next upload.
+    surface_uploaded: Vec<[Option<Weak<Vec<u8>>>; 2]>,
+    /// Actual map binding updates and nonempty map uploads.
+    #[cfg(test)]
+    surface_upload_work: (usize, usize),
     /// The stroke under way changes what's under it (a smudge, wet paint): the layer as the camera
     /// saw it as it began, on the screen's canvas, and as it was.
     laying: Option<wgpu::TextureView>,
@@ -1241,6 +1248,9 @@ impl Scene {
             picked: Vec::new(),
             surface_maps: Vec::new(),
             surface_shown: false,
+            surface_uploaded: Vec::new(),
+            #[cfg(test)]
+            surface_upload_work: (0, 0),
             laying: None,
             stroking: false,
             ending: false,
@@ -1377,10 +1387,41 @@ impl Scene {
         }
         let Some(view) = self.view.as_mut() else { return };
         let side = self.texture_size;
-        for (part, maps) in self.surface_maps.iter().enumerate() {
-            for (map, kind) in maps.iter().zip([menrva_gpu::SurfaceMap::Normal, menrva_gpu::SurfaceMap::Occlusion]) {
+        // The existing GPU setter has no per-map success result. A known
+        // device error/loss or unsupported dimension must retain the old
+        // full-pending retry behavior, not become an immutable receipt.
+        let healthy = || !gpu.is_lost() && gpu.errors() == 0 && side <= gpu.max_texture_size();
+        if !healthy() {
+            self.surface_uploaded.clear();
+        }
+        let known_parts = self.surface_uploaded.len();
+        self.surface_uploaded.resize_with(self.surface_maps.len(), || [None, None]);
+        for (part, (maps, uploaded)) in self.surface_maps.iter().zip(&mut self.surface_uploaded).enumerate() {
+            for ((map, last), kind) in
+                maps.iter().zip(uploaded).zip([menrva_gpu::SurfaceMap::Normal, menrva_gpu::SurfaceMap::Occlusion])
+            {
+                let same = match (map, last.as_ref()) {
+                    (None, None) => true,
+                    (Some(map), Some(last)) => std::ptr::eq(Arc::as_ptr(map), last.as_ptr()),
+                    _ => false,
+                };
+                // On a newly constructed view, keep the original first
+                // binding of every slot, including absent maps. Later edits
+                // must upload only the immutable source that actually changed.
+                if part < known_parts && same {
+                    continue;
+                }
                 view.set_surface_map(gpu, part, kind, map.as_deref().map(|m| (side, m.as_slice())));
+                *last = map.as_ref().map(Arc::downgrade);
+                #[cfg(test)]
+                {
+                    self.surface_upload_work.0 += 1;
+                    self.surface_upload_work.1 += usize::from(map.is_some());
+                }
             }
+        }
+        if !healthy() {
+            self.surface_uploaded.clear();
         }
         self.surface_shown = true;
     }
@@ -4736,6 +4777,7 @@ impl State {
                 // the surround behind the model until an environment comes
                 view.show_environment(gpu, false);
                 scene.view = Some(view);
+                scene.surface_uploaded.clear();
                 scene.surface_shown = false;
             }
             // the waiting texture sets' canvases (and channels), with the pixels they opened with,
@@ -10064,6 +10106,200 @@ f 1/1 2/2",
         assert!(scene.view.is_none() && !scene.surface_shown);
         assert_eq!(scene.surface_maps[0][0].as_deref(), Some(&SURFACE_PICTURE_LEAN.repeat(64 * 64)));
         assert_eq!(scene.surface_maps[0][1].as_deref(), Some(&SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+    }
+
+    #[test]
+    fn actual_model_surface_map_uploads_retain_unchanged_owners_and_exact_direct_pictures() {
+        use std::sync::{Arc, Weak};
+        let s = CanvasSession::open_model(TWO_SETS.into(), "two.obj".into(), Vec::new(), "Maps".into(), 64).unwrap();
+        for (part, rgb) in [(0, [182u8, 120, 65, 255]), (1, [34, 145, 200, 255])] {
+            assert!(s.set_model_texture(part, 0, rgb.repeat(64 * 64)));
+            assert!(s.set_model_texture(part, 1, [95u8, 95, 95, 255].repeat(64 * 64)));
+            assert!(s.set_model_texture(part, 2, [0u8, 0, 0, 255].repeat(64 * 64)));
+            assert!(s.set_model_texture(part, 3, SURFACE_PICTURE_FLAT.repeat(64 * 64)));
+        }
+        assert!(s.set_model_texture(0, 4, SURFACE_PICTURE_OPEN.repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE SURFACE UPLOAD IDENTITY GPU");
+        }
+        let gpu = s.shared.lock().gpu.as_ref().unwrap().clone();
+        let _ = gpu.note_textures(true);
+        let made = || {
+            let maps: Vec<_> =
+                gpu.note_textures(true).into_iter().filter(|(label, _)| label == "mesh surface map").collect();
+            assert!(maps.iter().all(|(_, bytes)| *bytes == 64 * 64 * 4));
+            maps.len()
+        };
+        s.set_model_lights(vec![super::ModelLight {
+            x: 0.0,
+            y: 0.0,
+            z: 4.0,
+            hue: 0.0,
+            saturation: 0.0,
+            intensity: 0.6,
+        }]);
+        frame(&s, 200);
+        s.choose_channel_tile(1);
+        frame(&s, 200);
+        let before_paint = s.model_pixels().unwrap().pixels;
+        s.set_color(1.0, 1.0, 1.0);
+        pen_across(&s, 55.0, 80.0, 100.0, 0.0);
+        let paint = s.model_pixels().unwrap().pixels;
+        assert_ne!(before_paint, paint, "real painted Roughness owner");
+        frame(&s, 200);
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            assert!(st.frame_thread.is_none() && st.lapse_wanted.is_none());
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        let before = owner();
+        let work = || s.shared.lock().scene.as_ref().unwrap().surface_upload_work;
+        let receipts = || s.shared.lock().scene.as_ref().unwrap().surface_uploaded.clone();
+        let revision = || s.shared.lock().revision;
+        let picture = || {
+            let (w, h, rgba) = s.model_picture(true).unwrap();
+            assert_eq!((w, h, rgba.len()), (200, 200, 200 * 200 * 4));
+            assert!(rgba.chunks_exact(4).any(|p| p[3] == 255));
+            assert!(rgba.chunks_exact(4).any(|p| p[3] == 0));
+            rgba
+        };
+        let check_current = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(scene.surface_shown);
+            assert_eq!(scene.surface_uploaded.len(), scene.surface_maps.len());
+            for (maps, kept) in scene.surface_maps.iter().zip(&scene.surface_uploaded) {
+                for (map, receipt) in maps.iter().zip(kept) {
+                    match (map, receipt) {
+                        (Some(map), Some(receipt)) => assert!(Arc::ptr_eq(map, &receipt.upgrade().unwrap())),
+                        (None, None) => (),
+                        _ => panic!("actual map and installed receipt disagree"),
+                    }
+                }
+            }
+        };
+        let same_receipt = |old: &Option<Weak<Vec<u8>>>, new: &Option<Weak<Vec<u8>>>| match (old, new) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.ptr_eq(new),
+            _ => false,
+        };
+        // Force the former all-slot upload on this same actual renderer, not
+        // a mock picture. An empty receipt vector is exactly its first-bind
+        // policy, so each call really recreates all current map textures.
+        let former_picture = || {
+            let mut st = s.shared.lock();
+            let scene = st.scene.as_mut().unwrap();
+            scene.surface_uploaded.clear();
+            scene.surface_shown = false;
+            drop(st);
+            picture()
+        };
+
+        assert_eq!(work(), (4, 3));
+        assert_eq!(made(), 3);
+        let initial = picture();
+        check_current();
+        let old_receipts = receipts();
+        let initial_revision = revision();
+        assert!(!s.set_model_texture(2, 3, SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+        assert!(!s.set_model_texture(0, 4, vec![0; 4]));
+        assert_eq!((work(), revision()), ((4, 3), initial_revision));
+
+        assert!(s.set_model_texture(0, 3, SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+        assert_eq!(revision(), initial_revision + 1);
+        assert!(!s.shared.lock().scene.as_ref().unwrap().surface_shown);
+        assert!(
+            old_receipts[0][0].as_ref().unwrap().upgrade().is_none(),
+            "weak receipt does not pin the replaced source"
+        );
+        assert!(s.submesh_thumbnail(u32::MAX, 64).unwrap().rgba.iter().all(|&v| v == 0));
+        assert_eq!(work(), (4, 3), "invalid row must not consume pending upload");
+        assert_eq!(made(), 0);
+        let normal = picture();
+        assert_ne!(normal, initial);
+        assert_eq!(work(), (5, 4));
+        assert_eq!(made(), 1);
+        let current = receipts();
+        assert!(!same_receipt(&old_receipts[0][0], &current[0][0]));
+        for (part, channel) in [(0, 1), (1, 0), (1, 1)] {
+            assert!(same_receipt(&old_receipts[part][channel], &current[part][channel]));
+        }
+        check_current();
+        assert_eq!(normal, former_picture(), "full native picture after one map versus former full upload");
+        assert_eq!(work(), (9, 7));
+        assert_eq!(made(), 3);
+        check_current();
+        let after_normal = revision();
+        assert!(s.set_model_texture(0, 3, SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+        assert_eq!(picture(), normal);
+        assert_eq!((work(), revision()), ((9, 7), after_normal), "equal bytes are still the exact same owner");
+        assert!(same_receipt(&current[0][0], &receipts()[0][0]));
+        assert_eq!(made(), 0);
+
+        // A previously absent map on the other part, then two distinct
+        // replacements before a picture, enter only their real owners.
+        assert!(s.set_model_texture(1, 4, SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+        let occluded = picture();
+        assert_ne!(occluded, normal);
+        assert_eq!(work(), (10, 8));
+        assert_eq!(made(), 1);
+        check_current();
+        assert_eq!(occluded, former_picture());
+        assert_eq!(work(), (14, 12));
+        assert_eq!(made(), 4);
+        assert!(s.set_model_texture(0, 4, SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+        assert!(s.set_model_texture(1, 3, SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+        let both = picture();
+        assert_ne!(both, occluded);
+        assert_eq!(work(), (16, 14));
+        assert_eq!(made(), 2);
+        check_current();
+        assert_eq!(both, former_picture());
+        assert_eq!(work(), (20, 18));
+        assert_eq!(made(), 4);
+        check_current();
+        assert_eq!(revision(), initial_revision + 4);
+        {
+            let st = s.shared.lock();
+            let maps = &st.scene.as_ref().unwrap().surface_maps;
+            for part in maps {
+                assert_eq!(part[0].as_deref(), Some(&SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+                assert_eq!(part[1].as_deref(), Some(&SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+            }
+        }
+        assert_eq!(owner(), before);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+
+        // A real new MeshView cannot inherit old GPU binding receipts, even
+        // though all four immutable raw sources themselves are still valid.
+        {
+            let mut st = s.shared.lock();
+            let scene = st.scene.as_mut().unwrap();
+            scene.view = None;
+            assert_eq!(scene.surface_uploaded.len(), 2);
+        }
+        frame(&s, 200);
+        assert_eq!(work(), (24, 22));
+        assert_eq!(made(), 4);
+        check_current();
+        assert_eq!(owner(), before);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(gpu.errors(), 0);
+        let _ = gpu.note_textures(false);
+        eprintln!(
+            "NATIVE SURFACE UPLOAD IDENTITY EXECUTED: exact current images, changed-only map bindings, new GPU view owns all"
+        );
     }
 
     #[test]
