@@ -2646,21 +2646,58 @@ pub(crate) fn paint_row(
     let w = rect.width() / n as f32;
     let mut placed = Vec::with_capacity(cells.len());
     for (i, c) in cells.iter().enumerate() {
-        let cell = Rect::from_min_size(pos2(rect.left() + w * i as f32, rect.top()), vec2(w, rect.height()));
-        let first = i == 0;
-        let last = i + 1 == n;
-        let corners = egui::CornerRadius {
-            nw: if first { tl as u8 } else { 0 },
-            sw: if first { bl as u8 } else { 0 },
-            ne: if last { tr as u8 } else { 0 },
-            se: if last { br as u8 } else { 0 },
-        };
-        let fill = c.map_or(argb(empty), |rgb| srgb(of_hex(rgb)));
-        // a hair over, so the cells meet without a seam
-        ui.painter().rect_filled(cell.expand2(vec2(0.25, 0.0)), corners, fill);
+        let cell = swatch_cell(rect, w, i);
+        paint_swatch_cell(ui, cell, i == 0, i + 1 == n, *c, empty, [tl, tr, br, bl]);
         placed.push((cell, *c));
     }
     placed
+}
+
+fn swatch_cell(rect: Rect, width: f32, i: usize) -> Rect {
+    Rect::from_min_size(pos2(rect.left() + width * i as f32, rect.top()), vec2(width, rect.height()))
+}
+
+fn paint_swatch_cell(
+    ui: &Ui,
+    cell: Rect,
+    first: bool,
+    last: bool,
+    rgb: Option<u32>,
+    empty: impl Shade,
+    [tl, tr, br, bl]: [f32; 4],
+) {
+    let corners = egui::CornerRadius {
+        nw: if first { tl as u8 } else { 0 },
+        sw: if first { bl as u8 } else { 0 },
+        ne: if last { tr as u8 } else { 0 },
+        se: if last { br as u8 } else { 0 },
+    };
+    let fill = rgb.map_or(argb(empty), |rgb| srgb(of_hex(rgb)));
+    // a hair over, so the cells meet without a seam
+    ui.painter().rect_filled(cell.expand2(vec2(0.25, 0.0)), corners, fill);
+}
+
+/// Compact picker rows have exactly ten slots; no heap placement list.
+/// Return identical hit rects even when the paint is already clipped, so
+/// keyboard/accessibility focus and prior pointer ownership remain intact.
+pub(crate) fn paint_fixed_row<const N: usize>(
+    ui: &Ui,
+    rect: Rect,
+    cells: &[Option<u32>; N],
+    empty: impl Shade,
+    corners: [f32; 4],
+    paint: bool,
+) -> [(Rect, Option<u32>); N] {
+    let n = N.max(1);
+    let w = rect.width() / n as f32;
+    std::array::from_fn(|i| {
+        let cell = swatch_cell(rect, w, i);
+        let rgb = cells[i];
+        if paint {
+            paint_swatch_cell(ui, cell, i == 0, i + 1 == n, rgb, empty, corners);
+        }
+        (cell, rgb)
+    })
 }
 
 /// A small hue-leaf silhouette: irregular chroma extent and value rows.

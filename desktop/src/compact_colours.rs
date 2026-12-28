@@ -11,7 +11,7 @@ use menrva_core::{HueControl, Palettes, SLIDER_HUES, hue_at, hue_position};
 
 use crate::colours::{
     self, EMPTY_SLOT, HarmonyKind, Mode, Pickers, SATURATION_GREY, SWATCH_EDGE, hex_pad, hex_row, hsv_to_rgb,
-    hue_slider, of_hex, paint_row, rgb_of, set, slider_row, srgb, take_rgb, to_hex,
+    hue_slider, of_hex, paint_fixed_row, rgb_of, set, slider_row, srgb, take_rgb, to_hex,
 };
 use crate::look::{Look, Weight, argb, pc, text};
 use crate::panel::{self, PANEL_TITLE};
@@ -269,17 +269,19 @@ impl CompactColours {
     /// The palettes' swatches, one grid after another (10 across, rounded 8), a tap taking a
     /// colour.
     fn palettes(&mut self, ui: &mut Ui, rect: Rect, palettes: &Palettes) {
-        let list = palettes.list();
+        let list = palettes.compact_swatches();
         let mut taken = None;
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
             ScrollArea::vertical().id_salt("compact palettes").show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
                 ui.add_space(4.0 - 10.0);
+                // Match egui's coarse fill-rect culling only on its regular,
+                // untransformed path. Preserve debug/alternate tessellation
+                // behavior and leave a conservative border around the viewport.
+                let clip = compact_paint_clip(ui);
                 for (n, p) in list.iter().enumerate() {
                     let (line, _) = ui.allocate_exact_size(vec2(rect.width(), 72.0), Sense::hover());
-                    for row in 0..3 {
-                        let cells: Vec<Option<u32>> =
-                            (0..10).map(|c| p.colors.get(row * 10 + c).copied().flatten()).collect();
+                    for (row, cells) in p.as_chunks::<10>().0.iter().enumerate() {
                         let strip = Rect::from_min_size(
                             pos2(line.left() + 10.0, line.top() + 24.0 * row as f32),
                             vec2(line.width() - 20.0, 24.0),
@@ -289,8 +291,9 @@ impl CompactColours {
                             2 => [0.0, 0.0, 8.0, 8.0],
                             _ => [0.0; 4],
                         };
+                        let paint = clip.is_none_or(|clip| clip.intersects(strip.expand(1.0)));
                         for (i, (cell, rgb)) in
-                            paint_row(ui, strip, &cells, EMPTY_SLOT, corners).into_iter().enumerate()
+                            paint_fixed_row(ui, strip, cells, EMPTY_SLOT, corners, paint).into_iter().enumerate()
                         {
                             let id = ui.scope_id().with(("compact swatch", n, row, i));
                             if let Some(c) = rgb
@@ -308,6 +311,16 @@ impl CompactColours {
             take_rgb(&mut self.hsv, c);
         }
     }
+}
+
+/// Skip offscreen swatch *shapes* only, never the registered widgets.
+fn compact_paint_clip(ui: &Ui) -> Option<Rect> {
+    let coarse = ui.ctx().tessellation_options(|options| {
+        options.coarse_tessellation_culling && !options.debug_ignore_clip_rects && !options.debug_paint_clip_rects
+    });
+    let ordinary =
+        ui.ctx().layer_transform_to_global(ui.layer_id()).is_none_or(|t| t == egui::emath::TSTransform::IDENTITY);
+    (coarse && ordinary).then(|| ui.clip_rect())
 }
 
 /// The modes as a row of icons, the one shown blue; returns the one tapped.
@@ -424,6 +437,239 @@ pub(crate) fn value_view(
 mod reference_lab_tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput};
+    #[test]
+    fn native_compact_palette_fixed_rows_preserve_triangles_hit_ids_offscreen_keyboard_and_scrolling() {
+        use menrva_engine::palette::{Palette, write_store};
+
+        let file = std::env::temp_dir().join(format!("menrva-compact-fixed-rows-{}.json", std::process::id()));
+        let rows = (0..40)
+            .map(|n| {
+                Palette::new(
+                    format!("Fixture {n}"),
+                    (0..30).map(|i| if i == 9 || i == 20 { None } else { Some((n * 30 + i + 1) * 0x0101) }),
+                )
+            })
+            .collect::<Vec<_>>();
+        std::fs::write(&file, write_store(&rows, 17)).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        let palettes = Palettes::open(file.to_string_lossy().into_owned());
+        assert_eq!(palettes.list().len(), 40);
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(260.0, 240.0));
+        let legacy_ctx = Context::default();
+        let fixed_ctx = Context::default();
+        let mut legacy = CompactColours::new(0xabcdef, 0.5);
+        let mut fixed = CompactColours::new(0xabcdef, 0.5);
+        // Exercise the actual pre-change path alongside the new picker in
+        // the same executable, with identical contexts, events and palette.
+        let old_picker = |pick: &mut CompactColours, ui: &mut Ui, ids: &mut Vec<(egui::Id, u32)>| {
+            let list = palettes.list();
+            let mut taken = None;
+            ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                ScrollArea::vertical().id_salt("compact palettes").show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+                    ui.add_space(4.0 - 10.0);
+                    for (n, p) in list.iter().enumerate() {
+                        let (line, _) = ui.allocate_exact_size(vec2(rect.width(), 72.0), Sense::hover());
+                        for row in 0..3 {
+                            let cells: Vec<Option<u32>> =
+                                (0..10).map(|c| p.colors.get(row * 10 + c).copied().flatten()).collect();
+                            let strip = Rect::from_min_size(
+                                pos2(line.left() + 10.0, line.top() + 24.0 * row as f32),
+                                vec2(line.width() - 20.0, 24.0),
+                            );
+                            let corners = match row {
+                                0 => [8.0, 8.0, 0.0, 0.0],
+                                2 => [0.0, 0.0, 8.0, 8.0],
+                                _ => [0.0; 4],
+                            };
+                            // Literal pre-change paint_row geometry, not the
+                            // new shared helper: this is the comparison oracle.
+                            let n_cells = cells.len().max(1);
+                            let w = strip.width() / n_cells as f32;
+                            let [tl, tr, br, bl] = corners;
+                            let mut placed = Vec::with_capacity(cells.len());
+                            for (i, c) in cells.iter().enumerate() {
+                                let cell = Rect::from_min_size(
+                                    pos2(strip.left() + w * i as f32, strip.top()),
+                                    vec2(w, strip.height()),
+                                );
+                                let first = i == 0;
+                                let last = i + 1 == n_cells;
+                                let radius = egui::CornerRadius {
+                                    nw: if first { tl as u8 } else { 0 },
+                                    sw: if first { bl as u8 } else { 0 },
+                                    ne: if last { tr as u8 } else { 0 },
+                                    se: if last { br as u8 } else { 0 },
+                                };
+                                let fill = c.map_or(argb(EMPTY_SLOT), |rgb| srgb(of_hex(rgb)));
+                                ui.painter().rect_filled(cell.expand2(vec2(0.25, 0.0)), radius, fill);
+                                placed.push((cell, *c));
+                            }
+                            for (i, (cell, rgb)) in placed.into_iter().enumerate() {
+                                let id = ui.scope_id().with(("compact swatch", n, row, i));
+                                if let Some(c) = rgb {
+                                    ids.push((id, c));
+                                    if ui.interact(cell, id, Sense::click()).clicked() {
+                                        taken = Some(c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                });
+            });
+            if let Some(c) = taken {
+                take_rgb(&mut pick.hsv, c);
+            }
+        };
+        let render = |ctx: &Context, pick: &mut CompactColours, old: bool, events: Vec<Event>, time| {
+            let mut ids = Vec::new();
+            let mut out = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300., 300.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    // Actual picker scope; all test-controlled scroll offsets are delivered as real input.
+                    ids.clear(); // run_ui may repeat a layout pass.
+                    if old {
+                        old_picker(pick, ui, &mut ids);
+                    } else {
+                        pick.palettes(ui, rect, palettes.as_ref());
+                    }
+                },
+            );
+            let painted = out
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(&shape.shape, egui::Shape::Rect(r)
+                    if (r.rect.width() - 24.5).abs() < 0.001 && (r.rect.height() - 24.0).abs() < 0.001)
+                })
+                .count();
+            // Compare ordered drawable triangles and scissors, not empty
+            // primitive batches that can disappear with early culling.
+            let mut triangles = Vec::new();
+            for primitive in ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point) {
+                let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive else {
+                    panic!("unexpected paint callback")
+                };
+                for indices in mesh.indices.chunks_exact(3) {
+                    triangles.push((
+                        primitive.clip_rect,
+                        mesh.texture_id,
+                        [
+                            mesh.vertices[indices[0] as usize],
+                            mesh.vertices[indices[1] as usize],
+                            mesh.vertices[indices[2] as usize],
+                        ],
+                    ));
+                }
+            }
+            out.textures_delta.clear();
+            (painted, triangles, ids, pick.hsv)
+        };
+        // Establish each native scroll area's prior geometry before the
+        // paired visible pass; don't infer any work on a sizing/discard pass.
+        for step in 1..=2 {
+            let time = f64::from(step) / 60.0;
+            render(&legacy_ctx, &mut legacy, true, vec![], time);
+            render(&fixed_ctx, &mut fixed, false, vec![], time);
+        }
+        let mut time = 2.0 / 60.0;
+        let mut pair = |events: Vec<Event>| {
+            time += 1.0 / 60.0;
+            let (old_count, old_mesh, ids, old_hsv) = render(&legacy_ctx, &mut legacy, true, events.clone(), time);
+            let (fixed_count, fixed_mesh, _, fixed_hsv) = render(&fixed_ctx, &mut fixed, false, events, time);
+            assert_eq!(old_mesh, fixed_mesh, "exact drawable swatch geometry/colour/order");
+            assert_eq!(old_hsv.map(f32::to_bits), fixed_hsv.map(f32::to_bits));
+            assert_eq!(old_count, 40 * 30);
+            assert_eq!(ids.len(), 40 * 28);
+            for &(id, _) in &ids {
+                let old = legacy_ctx.read_response(id).unwrap();
+                let new = fixed_ctx.read_response(id).unwrap();
+                assert_eq!(new.rect, old.rect);
+                assert_eq!(new.interact_rect, old.interact_rect);
+            }
+            (fixed_count, ids, fixed_hsv)
+        };
+        pair(vec![]);
+        let (painted, ids, _) = pair(vec![]);
+        assert!(painted > 0 && painted < 200, "painted {painted} instead of 1200 swatches");
+        let (first, _) = ids[0];
+        let (last, last_rgb) = *ids.last().unwrap();
+        assert!(!fixed_ctx.read_response(last).unwrap().interact_rect.is_positive());
+        // Offscreen Sense::click can still activate from keyboard/accessibility.
+        // Do not skip these registrations just to save painting.
+        legacy_ctx.memory_mut(|m| m.request_focus(last));
+        fixed_ctx.memory_mut(|m| m.request_focus(last));
+        let (_, _, keyboard) = pair(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(to_hex(hsv_to_rgb(keyboard)), last_rgb);
+        pair(vec![Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        let initial_top = fixed_ctx.read_response(first).unwrap().rect.top();
+        pair(vec![
+            Event::PointerMoved(pos2(120., 106.)),
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -370.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        for _ in 0..12 {
+            pair(vec![]);
+        }
+        assert!(fixed_ctx.read_response(first).unwrap().rect.top() < initial_top - 72.0);
+        let (tap, rgb) = ids
+            .into_iter()
+            .find(|(id, _)| {
+                let hit = fixed_ctx.read_response(*id).unwrap();
+                hit.interact_rect.is_positive()
+                    && hit.interact_rect.width() >= 20.0
+                    && hit.interact_rect.height() >= 20.0
+            })
+            .unwrap();
+        let at = fixed_ctx.read_response(tap).unwrap().interact_rect.center();
+        pair(vec![Event::PointerMoved(at)]);
+        pair(vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        let (_, _, picked) = pair(vec![Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(to_hex(hsv_to_rgb(picked)), rgb);
+        // Explicit alternate tessellation settings must bypass UI culling.
+        legacy_ctx.tessellation_options_mut(|o| o.coarse_tessellation_culling = false);
+        fixed_ctx.tessellation_options_mut(|o| o.coarse_tessellation_culling = false);
+        assert_eq!(pair(vec![]).0, 40 * 30);
+        assert_eq!(palettes.default_palette(), 17);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        drop(palettes);
+        let _ = std::fs::remove_file(file);
+    }
+
     #[test]
     fn colour_education_native_compact_harmony_margin_is_nondestructive() {
         let ctx = Context::default();

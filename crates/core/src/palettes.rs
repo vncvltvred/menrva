@@ -1100,6 +1100,15 @@ pub fn colour_name(rgb: u32) -> String {
 }
 
 impl Palettes {
+    /// An immutable ordered swatch-only snapshot for the compact desktop
+    /// picker. It never uses palette titles or any generated study metadata.
+    /// Keep the same unread-store recovery as list(), and copy the exact
+    /// 30 displayed slots under one owner rather than one Vec/name per palette.
+    pub fn compact_swatches(&self) -> Vec<[Option<u32>; palette::SLOTS]> {
+        self.read_again();
+        self.kept().0.iter().map(|p| std::array::from_fn(|i| p.colors.get(i).copied().flatten())).collect()
+    }
+
     /// Palettes kept nowhere (tests).
     #[cfg(test)]
     pub(crate) fn in_memory() -> Arc<Palettes> {
@@ -1310,6 +1319,48 @@ fn write_palette_file(file: &Path, text: String) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_compact_palette_snapshot_matches_exact_legacy_slots_order_and_owner() {
+        let p = Palettes::in_memory();
+        let legacy = || {
+            p.list()
+                .iter()
+                .map(|row| std::array::from_fn::<_, { palette::SLOTS }, _>(|i| row.colors.get(i).copied().flatten()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(p.compact_swatches(), legacy());
+        p.add();
+        let at = p.list().len() - 1;
+        p.rename(at as u32, "Compact authored fixture".into());
+        p.set_swatch(at as u32, 0, Some(0));
+        p.set_swatch(at as u32, 29, Some(0x39_8A_C1));
+        p.choose_default(at as u32);
+        let before = p.list();
+        let first = p.compact_swatches();
+        assert_eq!(first, legacy());
+        assert_eq!(first[at][0], Some(0));
+        assert_eq!(first[at][1], None);
+        assert_eq!(first[at][29], Some(0x39_8A_C1));
+        assert_eq!(p.list(), before);
+        assert_eq!(p.default_palette(), at as u32);
+        p.move_palette(at as u32, 0);
+        p.set_swatch(0, 1, Some(0xff_00_80));
+        let second = p.compact_swatches();
+        assert_eq!(second, legacy());
+        assert_eq!(second[0][1], Some(0xff_00_80));
+        assert_eq!(first[at][1], None, "the earlier snapshot stays owned");
+        assert_eq!(p.default_palette(), 0);
+        // Even an in-memory malformed length is interpreted exactly like
+        // the former compact rows (pad missing colors, ignore surplus).
+        {
+            let mut kept = p.kept();
+            kept.0[0].colors.truncate(1);
+            kept.0[1].colors.extend([Some(0x77_66_55); 3]);
+        }
+        assert_eq!(p.compact_swatches(), legacy());
+        assert_eq!(p.compact_swatches()[0][29], None);
+    }
 
     #[test]
     fn munsell_study_exports_exact_40_hue_palette_in_two_pages_without_replacing_default() {
