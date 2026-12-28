@@ -276,3 +276,163 @@ fn chart(ui: &mut Ui, profile: &[[f64; 2]; PROFILE_SAMPLES], incidence: f64, cur
     painter.circle_filled(pos2(marker, y(current.boundary.reflected[0])), 3.5, S);
     painter.circle_stroke(pos2(marker, y(current.boundary.reflected[1])), 4., Stroke::new(1.5, P));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape};
+
+    fn former_profile(indices: [f64; 2]) -> [[f64; 2]; PROFILE_SAMPLES] {
+        std::array::from_fn(|i| {
+            lab::boundary(indices, i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64).unwrap().reflected
+        })
+    }
+
+    #[test]
+    fn native_fresnel_profile_rebuild_and_exact_current_markers_match_former_boundary_samples() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut panel = AngularInterfacePanel { enabled: true, ..Default::default() };
+        let mut time = 0.;
+        let mut frame = |panel: &mut AngularInterfacePanel, indices, events| {
+            time += 1. / 60.;
+            let mut output = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050., 1900.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| panel.show(ui, indices),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let pointer = |at: Pos2, pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        let assert_profile = |panel: &AngularInterfacePanel, indices: [f64; 2]| {
+            let (key, profile) = panel.curve.as_ref().unwrap();
+            assert_eq!(*key, indices.map(f64::to_bits));
+            let former = former_profile(indices);
+            for (a, b) in former.iter().zip(profile) {
+                assert_eq!((*a).map(f64::to_bits), (*b).map(f64::to_bits));
+            }
+        };
+
+        let indices = [1., 1.5];
+        frame(&mut panel, indices, vec![]);
+        frame(&mut panel, indices, vec![]);
+        assert_profile(&panel, indices);
+        assert_eq!(panel.rebuilds, 1);
+        let original = panel.curve.as_ref().unwrap().1;
+        let brewster = panel.button_rect(2).unwrap().center();
+        frame(&mut panel, indices, pointer(brewster, true));
+        frame(&mut panel, indices, pointer(brewster, false));
+        let pure_p = panel.button_rect(5).unwrap().center();
+        frame(&mut panel, indices, pointer(pure_p, true));
+        frame(&mut panel, indices, pointer(pure_p, false));
+        assert_eq!(panel.input.incidence.to_bits(), lab::angles(indices).unwrap().brewster.unwrap().to_bits());
+        assert_eq!(panel.input.incident, Incident::P);
+        assert_eq!(lab::observe(indices, panel.input).unwrap().boundary.reflected[1].to_bits(), 0_f64.to_bits());
+        assert_eq!(panel.rebuilds, 1, "angle and incident controls do not rebuild the index profile");
+        assert_eq!(panel.curve.as_ref().unwrap().1, original);
+
+        let indices = [1.5, 1.];
+        frame(&mut panel, indices, vec![]);
+        assert_profile(&panel, indices);
+        assert_eq!(panel.rebuilds, 2);
+        let critical = panel.button_rect(3).unwrap().center();
+        frame(&mut panel, indices, pointer(critical, true));
+        frame(&mut panel, indices, pointer(critical, false));
+        assert_eq!(panel.input.incidence.to_bits(), lab::angles(indices).unwrap().critical.unwrap().to_bits());
+        assert!(lab::observe(indices, panel.input).unwrap().boundary.critical_or_beyond);
+        assert_eq!(panel.rebuilds, 2);
+
+        // Actual exact angular chart and marker geometry. The former
+        // per-sample public boundary loop and the current admitted panel
+        // profile must draw bit-identical shapes; keep off-grid analytical
+        // marker coordinates from the current exact observation.
+        let (former_ctx, current_ctx) = (Context::default(), Context::default());
+        crate::look::install_fonts_now(&former_ctx);
+        crate::look::install_fonts_now(&current_ctx);
+        let mut plot_time = 0.;
+        fn collect(shape: &Shape, frame: &mut Option<Rect>, circles: &mut Vec<egui::epaint::CircleShape>) {
+            match shape {
+                Shape::Rect(r) if r.rect.height() == 128. => *frame = Some(r.rect),
+                Shape::Circle(c) if c.radius == 3.5 || c.radius == 4. => circles.push(*c),
+                Shape::Vec(children) => children.iter().for_each(|s| collect(s, frame, circles)),
+                _ => {}
+            }
+        }
+        for indices in [[1.5, 1.], [1., 1.5], [4., 1.], [1., 4.], [1.8, 1.8]] {
+            frame(&mut panel, indices, vec![]);
+            assert_profile(&panel, indices);
+            let old_profile = former_profile(indices);
+            let actual = &panel.curve.as_ref().unwrap().1;
+            let angles = lab::angles(indices).unwrap();
+            for incidence in [Some(0.), angles.brewster, angles.critical, Some(MAX_INCIDENCE)]
+                .into_iter()
+                .flatten()
+                .filter(|v| *v <= MAX_INCIDENCE)
+            {
+                let observed = lab::observe(indices, Input { incidence, ..panel.input }).unwrap();
+                for width in [319.25, 480., 760.] {
+                    plot_time += 1. / 60.;
+                    let raw = || RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 600.))),
+                        time: Some(plot_time),
+                        ..Default::default()
+                    };
+                    let a = former_ctx.clone().run_ui(raw(), |ui| chart(ui, &old_profile, incidence, observed, angles));
+                    let b = current_ctx.clone().run_ui(raw(), |ui| chart(ui, actual, incidence, observed, angles));
+                    assert_eq!(a.shapes, b.shapes, "actual native curve and exact current markers");
+                    let mut rect = None;
+                    let mut circles = Vec::new();
+                    for shape in &b.shapes {
+                        collect(&shape.shape, &mut rect, &mut circles);
+                    }
+                    let rect = rect.expect("the actual 128-point chart background");
+                    assert_eq!(circles.len(), 2);
+                    let x = rect.left() + rect.width() * (incidence / MAX_INCIDENCE) as f32;
+                    for (axis, c) in circles.iter().enumerate() {
+                        let y = rect.bottom() - rect.height() * observed.boundary.reflected[axis] as f32;
+                        assert_eq!((c.center.x.to_bits(), c.center.y.to_bits()), (x.to_bits(), y.to_bits()));
+                    }
+                    let a_jobs = former_ctx.tessellate(a.shapes, a.pixels_per_point);
+                    let b_jobs = current_ctx.tessellate(b.shapes, b.pixels_per_point);
+                    assert!(!a_jobs.is_empty());
+                    assert_eq!(a_jobs.len(), b_jobs.len());
+                    for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                        assert_eq!(a.clip_rect, b.clip_rect);
+                        let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) =
+                            (&a.primitive, &b.primitive)
+                        else {
+                            panic!("actual angular charts use ordinary meshes");
+                        };
+                        assert_eq!(a.texture_id, b.texture_id);
+                        assert_eq!(a.indices, b.indices);
+                        assert_eq!(a.vertices, b.vertices);
+                    }
+                }
+            }
+        }
+
+        // Invalid index owner clears the curve; a later valid index
+        // rebuilds, rather than presenting stale earlier samples.
+        let count = panel.rebuilds;
+        frame(&mut panel, [0.99, 1.], vec![]);
+        assert!(panel.curve.is_none());
+        assert_eq!(panel.rebuilds, count);
+        frame(&mut panel, [1., 1.5], vec![]);
+        assert_profile(&panel, [1., 1.5]);
+        assert_eq!(panel.rebuilds, count + 1);
+        let disable = panel.button_rect(0).unwrap().center();
+        frame(&mut panel, [1., 1.5], pointer(disable, true));
+        frame(&mut panel, [1., 1.5], pointer(disable, false));
+        assert!(!panel.enabled && panel.curve.is_none());
+    }
+}

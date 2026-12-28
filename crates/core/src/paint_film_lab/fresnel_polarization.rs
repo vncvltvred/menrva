@@ -5,6 +5,12 @@ pub const MAX_INCIDENCE: f64 = 89.9;
 pub const PROFILE_SAMPLES: usize = 181;
 const EPS: f64 = 2e-12;
 
+#[cfg(test)]
+std::thread_local! {
+    // Admitted analytical index pair, atan/Brewster and asin/critical evaluations.
+    static ANALYTICAL_ANGLE_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Index,
@@ -95,14 +101,26 @@ pub fn angles([n1, n2]: [f64; 2]) -> Result<Angles, Error> {
     if !valid_indices([n1, n2]) {
         return Err(Error::Index);
     }
+    #[cfg(test)]
+    ANALYTICAL_ANGLE_WORK.with(|work| {
+        let [pairs, brewster, critical] = work.get();
+        work.set([pairs + 1, brewster + usize::from(n1 != n2), critical + usize::from(n1 > n2)]);
+    });
     Ok(Angles {
         brewster: (n1 != n2).then(|| (n2 / n1).atan().to_degrees()),
         critical: (n1 > n2).then(|| (n2 / n1).asin().to_degrees()),
     })
 }
 
-pub fn boundary(indices @ [n1, n2]: [f64; 2], incidence: f64) -> Result<Boundary, Error> {
+pub fn boundary(indices: [f64; 2], incidence: f64) -> Result<Boundary, Error> {
     let special = angles(indices)?;
+    boundary_at(indices, incidence, special)
+}
+
+/// The analytical angles have already been admitted for this exact pair.
+/// The same numerical boundary kernel is used for independent point
+/// observations and every unchanged sample of the illustrative profile.
+fn boundary_at([n1, n2]: [f64; 2], incidence: f64, special: Angles) -> Result<Boundary, Error> {
     if !bounded(incidence, 0., MAX_INCIDENCE) {
         return Err(Error::Incidence);
     }
@@ -190,9 +208,10 @@ pub fn observe(indices: [f64; 2], input: Input) -> Result<Observation, Error> {
 /// Fixed illustrative profile; the current and analytical special angles
 /// are evaluated independently, not rounded to these sample positions.
 pub fn profile(indices: [f64; 2]) -> Result<[[f64; 2]; PROFILE_SAMPLES], Error> {
+    let special = angles(indices)?;
     let mut values = [[0.; 2]; PROFILE_SAMPLES];
     for (i, value) in values.iter_mut().enumerate() {
-        *value = boundary(indices, i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64)?.reflected;
+        *value = boundary_at(indices, i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64, special)?.reflected;
     }
     Ok(values)
 }
@@ -268,6 +287,48 @@ mod tests {
         assert_eq!(tir.transmitted, 0.);
         assert_eq!(tir.escaped_return, 0.);
         assert_eq!(tir.analyzer_pair, [1., 0.]);
+    }
+
+    #[test]
+    fn native_polarization_profile_reuses_one_exact_analytical_angle_pair() {
+        for indices in [[1., 1.5], [1.5, 1.], [1., 4.], [4., 1.], [1.333, 1.334], [4., 4.], [1.500001, 1.5]] {
+            // Actual former profile: every sample went through the public
+            // boundary's identical index/analytical-angle calculation.
+            ANALYTICAL_ANGLE_WORK.with(|work| work.set([0; 3]));
+            let former: [[f64; 2]; PROFILE_SAMPLES] = std::array::from_fn(|i| {
+                boundary(indices, i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64).unwrap().reflected
+            });
+            let [n1, n2] = indices;
+            let expected = [1, usize::from(n1 != n2), usize::from(n1 > n2)];
+            assert_eq!(ANALYTICAL_ANGLE_WORK.with(std::cell::Cell::get), expected.map(|n| n * PROFILE_SAMPLES));
+            ANALYTICAL_ANGLE_WORK.with(|work| work.set([0; 3]));
+            let current = profile(indices).unwrap();
+            assert_eq!(ANALYTICAL_ANGLE_WORK.with(std::cell::Cell::get), expected);
+            for (old, new) in former.into_iter().zip(current) {
+                assert_eq!(old.map(f64::to_bits), new.map(f64::to_bits));
+            }
+
+            // The analytical controls are exact point observations, not
+            // estimates from the sampled curve, and retain public admission.
+            let special = angles(indices).unwrap();
+            if let Some(at) = special.brewster {
+                assert_eq!(boundary(indices, at).unwrap().reflected[1].to_bits(), 0_f64.to_bits());
+            }
+            if let Some(at) = special.critical.filter(|at| *at <= MAX_INCIDENCE) {
+                let result = boundary(indices, at).unwrap();
+                assert_eq!(result.reflected, [1.; 2]);
+                assert_eq!(result.refraction, Some(90.));
+                assert!(result.critical_or_beyond);
+            }
+        }
+        for invalid in [[0.99, 1.], [1., 4.01], [f64::NAN, 1.], [1., f64::INFINITY]] {
+            ANALYTICAL_ANGLE_WORK.with(|work| work.set([0; 3]));
+            assert_eq!(profile(invalid), Err(Error::Index));
+            assert_eq!(boundary(invalid, f64::NAN), Err(Error::Index));
+            assert_eq!(ANALYTICAL_ANGLE_WORK.with(std::cell::Cell::get), [0; 3]);
+        }
+        assert_eq!(boundary([1., 1.5], f64::NAN), Err(Error::Incidence));
+        assert_eq!(boundary([1., 1.5], MAX_INCIDENCE + 0.1), Err(Error::Incidence));
     }
 
     #[test]
