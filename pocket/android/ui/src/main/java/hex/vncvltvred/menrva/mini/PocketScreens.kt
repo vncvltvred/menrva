@@ -6,6 +6,7 @@ import hex.vncvltvred.menrva.tr
 import hex.vncvltvred.menrva.core.GalleryArtwork
 import hex.vncvltvred.menrva.core.GalleryEntry
 import java.io.File
+import kotlinx.coroutines.launch
 
 /** What Pocket shows: the gallery, or the artwork in [Canvas.dir] open on the canvas. */
 sealed interface PocketScreen {
@@ -107,7 +108,117 @@ fun galleryItems(entries: List<GalleryEntry>): List<GalleryItem> = entries.map {
 private fun item(a: GalleryArtwork) = GalleryItem(a.dir, a.name, a.width.toInt(), a.height.toInt(), a.modifiedMs, generatedUntitled = a.generatedUntitled)
     .also { it.nativeEntry = GalleryEntry.Artwork(a) }
 
-internal data class PocketGalleryPicked<T>(val item: GalleryItem, val native: T)
+/** One UI owner and independent accepted native-call leases. Retiring the
+ * UI owner refuses new leases; existing workers keep the actual native
+ * handle until they finish, even when their Gallery has been replaced. */
+internal class PocketGalleryReceipt<T>(val native: T, private val discard: (T) -> Unit) {
+    private var owner = true
+    private var references = 1
+
+    fun borrow(): PocketGalleryLease<T>? = synchronized(this) {
+        if (!owner) null else {
+            references++
+            PocketGalleryLease(this)
+        }
+    }
+
+    fun retire() {
+        val last = synchronized(this) {
+            if (!owner) return
+            owner = false
+            --references == 0
+        }
+        if (last) discard(native)
+    }
+
+    internal fun returned() {
+        val last = synchronized(this) { --references == 0 }
+        if (last) discard(native)
+    }
+}
+
+internal class PocketGalleryLease<T> internal constructor(private val receipt: PocketGalleryReceipt<T>) {
+    private val returned = java.util.concurrent.atomic.AtomicBoolean(false)
+    val native: T get() = receipt.native
+
+    fun close() {
+        if (returned.compareAndSet(false, true)) receipt.returned()
+    }
+}
+
+internal class PocketGalleryPicked<T>(val item: GalleryItem, native: T, discard: (T) -> Unit) {
+    private val receipt = PocketGalleryReceipt(native, discard)
+    val native: T get() = receipt.native
+
+    fun borrow(): PocketGalleryBorrowed<T>? = receipt.borrow()?.let { PocketGalleryBorrowed(item, it) }
+    fun retire() = receipt.retire()
+}
+
+internal class PocketGalleryBorrowed<T>(val item: GalleryItem, private val lease: PocketGalleryLease<T>) {
+    val native: T get() = lease.native
+    fun close() = lease.close()
+}
+
+/** Acquire the whole set before starting a job. A partly retired set never
+ * starts work, and Job completion also handles cancellation before entry. */
+internal class PocketGalleryPickBatch<T> private constructor(val rows: List<PocketGalleryBorrowed<T>>) {
+    fun close() = rows.forEach { it.close() }
+
+    fun launchIn(scope: kotlinx.coroutines.CoroutineScope, work: suspend (List<PocketGalleryBorrowed<T>>) -> Unit): kotlinx.coroutines.Job =
+        scope.launch { work(rows) }.also { job -> job.invokeOnCompletion { close() } }
+
+    companion object {
+        fun <T> borrow(picks: List<PocketGalleryPicked<T>>): PocketGalleryPickBatch<T>? {
+            if (picks.isEmpty()) return null
+            val rows = mutableListOf<PocketGalleryBorrowed<T>>()
+            for (pick in picks) {
+                val row = pick.borrow()
+                if (row == null) {
+                    rows.forEach { it.close() }
+                    return null
+                }
+                rows += row
+            }
+            return PocketGalleryPickBatch(rows)
+        }
+    }
+}
+
+/** A single swiped row can be awaiting a Share choice or delete confirmation.
+ * The shown popup and its composing Gallery both own the exact offer. */
+internal class PocketGallerySwipeOwner<T> {
+    private data class Offer<T>(val shown: Any, val host: Any, val picks: List<PocketGalleryPicked<T>>)
+    private var offer: Offer<T>? = null
+
+    val shown: Any? get() = offer?.shown
+
+    fun shownBy(host: Any): Any? = offer?.takeIf { it.host === host }?.shown
+
+    fun hold(shown: Any, host: Any, picks: List<PocketGalleryPicked<T>>) {
+        clear()
+        offer = Offer(shown, host, picks)
+    }
+
+    fun retire(shown: Any?) {
+        if (shown != null && offer?.shown === shown) clear()
+    }
+
+    fun clear() {
+        val held = offer
+        offer = null
+        held?.picks?.forEach { it.retire() }
+    }
+
+    fun dispatch(shown: Any, choice: () -> Unit) {
+        val held = offer?.takeIf { it.shown === shown }
+        if (held != null) offer = null
+        try {
+            choice()
+        } finally {
+            held?.picks?.forEach { it.retire() }
+        }
+    }
+}
 
 /** Selection is owned by one exact listing. Pending native reviews cannot
  * add a row after it was toggled again, Select closed, or the list retired. */
@@ -118,8 +229,9 @@ internal class PocketGallerySelection<T>(private val discard: (T) -> Unit) {
 
     fun toggle(item: GalleryItem, review: ((T?) -> Unit) -> Unit) {
         if (pending.remove(item.dir) != null) return
-        if (picks.any { it.item === item }) {
-            picks = picks.filterNot { it.item === item }
+        picks.firstOrNull { it.item === item }?.let { retired ->
+            picks = picks.filterNot { it === retired }
+            retired.retire()
             return
         }
         val ticket = Any()
@@ -129,7 +241,7 @@ internal class PocketGallerySelection<T>(private val discard: (T) -> Unit) {
                 native?.let(discard)
             } else {
                 pending.remove(item.dir)
-                if (native != null) picks = picks + PocketGalleryPicked(item, native)
+                if (native != null) picks = picks + PocketGalleryPicked(item, native, discard)
             }
         }
     }
@@ -138,7 +250,9 @@ internal class PocketGallerySelection<T>(private val discard: (T) -> Unit) {
 
     fun clear() {
         pending.clear()
+        val retired = picks
         picks = emptyList()
+        retired.forEach { it.retire() }
     }
 }
 

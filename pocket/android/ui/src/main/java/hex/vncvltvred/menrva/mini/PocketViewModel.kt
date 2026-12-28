@@ -401,6 +401,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun publishGalleryItems(rows: List<GalleryItem>) {
+        closeGallerySwipePopup(gallerySwipeOwner.shown)
         galleryRowsOwner = Any()
         items = rows
     }
@@ -419,16 +420,23 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch {
-            val review = withContext(Dispatchers.IO) {
-                runCatching { store.captureMobileGalleryPick(entry) }
-                    .onFailure { Log.e(TAG, "reviewing gallery row", it) }.getOrNull()
-            }
-            if (!ownsGalleryRow(owner, item)) {
-                review?.destroy()
-                accepted(null)
-            } else {
-                if (review == null) tell(tr("the folder can't be read"))
-                accepted(review)
+            // A cancelled withContext can discard its returned value. Keep
+            // the native acquisition in our own slot until Main takes it.
+            val pending = java.util.concurrent.atomic.AtomicReference<GalleryMobilePick?>()
+            try {
+                withContext(Dispatchers.IO) {
+                    pending.set(runCatching { store.captureMobileGalleryPick(entry) }
+                        .onFailure { Log.e(TAG, "reviewing gallery row", it) }.getOrNull())
+                }
+                if (!ownsGalleryRow(owner, item)) {
+                    accepted(null)
+                } else {
+                    val review = pending.getAndSet(null)
+                    if (review == null) tell(tr("the folder can't be read"))
+                    accepted(review)
+                }
+            } finally {
+                pending.getAndSet(null)?.destroy()
             }
         }
     }
@@ -443,10 +451,11 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         if (!ownsGalleryPicks(owner, picks)) return
         val byDir = picks.associateBy { it.item.dir }
         val ordered = items.mapNotNull { byDir[it.dir] }
-        viewModelScope.launch {
-            val current = withContext(Dispatchers.IO) { ordered.all { store.mobileGalleryPickCurrent(it.native) } }
+        val batch = PocketGalleryPickBatch.borrow(ordered) ?: return
+        batch.launchIn(viewModelScope) { held ->
+            val current = withContext(Dispatchers.IO) { held.all { store.mobileGalleryPickCurrent(it.native) } }
             if (current && ownsGalleryPicks(owner, picks)) {
-                accepted(ordered.flatMap { if (it.item.isStack) it.item.artworks else listOf(it.item) })
+                accepted(held.flatMap { if (it.item.isStack) it.item.artworks else listOf(it.item) })
             } else if (ownsGalleryPicks(owner, picks)) {
                 tell(tr("the folder can't be read"))
             }
@@ -719,8 +728,62 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** The menu open over everything, if any, and the alert asking before something goes. */
-    var menu by mutableStateOf<MenuShown?>(null)
-    var alert by mutableStateOf<AlertShown?>(null)
+    private val gallerySwipeOwner = PocketGallerySwipeOwner<GalleryMobilePick>()
+    private var shownMenu by mutableStateOf<MenuShown?>(null, referentialEqualityPolicy())
+    private var shownAlert by mutableStateOf<AlertShown?>(null, referentialEqualityPolicy())
+    var menu: MenuShown?
+        get() = shownMenu
+        set(value) {
+            if (value !== shownMenu) gallerySwipeOwner.retire(shownMenu)
+            shownMenu = value
+        }
+    var alert: AlertShown?
+        get() = shownAlert
+        set(value) {
+            if (value !== shownAlert) gallerySwipeOwner.retire(shownAlert)
+            shownAlert = value
+        }
+
+    internal fun showGallerySwipeMenu(owner: Any, host: Any, picks: List<PocketGalleryPicked<GalleryMobilePick>>, shown: MenuShown): Boolean {
+        if (!ownsGalleryPicks(owner, picks)) return false
+        closeGallerySwipePopup(gallerySwipeOwner.shown)
+        menu = shown
+        gallerySwipeOwner.hold(shown, host, picks)
+        return true
+    }
+
+    internal fun showGallerySwipeAlert(owner: Any, host: Any, picks: List<PocketGalleryPicked<GalleryMobilePick>>, shown: AlertShown): Boolean {
+        if (!ownsGalleryPicks(owner, picks)) return false
+        closeGallerySwipePopup(gallerySwipeOwner.shown)
+        alert = shown
+        gallerySwipeOwner.hold(shown, host, picks)
+        return true
+    }
+
+    private fun closeGallerySwipePopup(shown: Any?) {
+        if (shown == null) return
+        if (menu === shown) menu = null
+        if (alert === shown) alert = null
+        gallerySwipeOwner.retire(shown)
+    }
+
+    internal fun retireGallerySwipePopup(host: Any) = closeGallerySwipePopup(gallerySwipeOwner.shownBy(host))
+
+    internal fun chooseGalleryMenu(shown: MenuShown, choice: () -> Unit) {
+        if (menu !== shown) return
+        gallerySwipeOwner.dispatch(shown) {
+            menu = null
+            choice()
+        }
+    }
+
+    internal fun chooseGalleryAlert(shown: AlertShown, choice: () -> Unit) {
+        if (alert !== shown) return
+        gallerySwipeOwner.dispatch(shown) {
+            alert = null
+            choice()
+        }
+    }
 
     /** Makes 0xRRGGBB the colour painted with. */
     fun useColour(rgb: Int) {
@@ -2606,12 +2669,13 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         if (!ownsGalleryPicks(owner, picks)) { said(); return }
         val byDir = picks.associateBy { it.item.dir }
         val chosen = items.mapNotNull { byDir[it.dir] }
-        viewModelScope.launch {
+        val batch = PocketGalleryPickBatch.borrow(chosen) ?: run { said(); return }
+        batch.launchIn(viewModelScope) { held ->
             val files = withContext(Dispatchers.IO) {
-                if (!chosen.all { store.mobileGalleryPickCurrent(it.native) }) return@withContext emptyList()
+                if (!held.all { store.mobileGalleryPickCurrent(it.native) }) return@withContext emptyList()
                 val folder = freshShareFolder(context, "artworks")
                 val taken = mutableSetOf<String>()
-                chosen.flatMap { pick ->
+                held.flatMap { pick ->
                     val rows = if (pick.item.isStack) pick.item.artworks else listOf(pick.item)
                     rows.mapNotNull { item ->
                         if (!store.mobileGalleryPickArtworkCurrent(pick.native, item.dir)) return@mapNotNull null
@@ -2634,12 +2698,12 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      */
     internal fun deleteArtworks(owner: Any, picks: List<PocketGalleryPicked<GalleryMobilePick>>) {
         if (!ownsGalleryPicks(owner, picks)) return
-        val all = picks.toList()
-        viewModelScope.launch {
+        val batch = PocketGalleryPickBatch.borrow(picks) ?: return
+        batch.launchIn(viewModelScope) { all ->
             if (!withContext(Dispatchers.IO) { all.all { store.mobileGalleryPickCurrent(it.native) } }) {
                 tell(tr("Some items changed or couldn't be checked. Select them again before deleting."))
                 refreshAfterGalleryMutation()
-                return@launch
+                return@launchIn
             }
             val started = System.currentTimeMillis()
             deleting = Deleting(all.first().item.displayName, 0f)
@@ -2712,8 +2776,8 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     internal fun duplicateArtworks(owner: Any, picks: List<PocketGalleryPicked<GalleryMobilePick>>) {
         if (!ownsGalleryPicks(owner, picks)) return
-        val chosen = picks.toList()
-        viewModelScope.launch {
+        val batch = PocketGalleryPickBatch.borrow(picks) ?: return
+        batch.launchIn(viewModelScope) { chosen ->
             val all = withContext(Dispatchers.IO) {
                 chosen.all { store.mobileGalleryPickCurrent(it.native) } &&
                     chosen.map { store.duplicateMobileGalleryPick(it.native) }.all { it }
@@ -2725,9 +2789,9 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
 
     internal fun stackArtworks(owner: Any, picks: List<PocketGalleryPicked<GalleryMobilePick>>) {
         if (!ownsGalleryPicks(owner, picks) || picks.size < 2) return
-        val chosen = picks.map { it.native }
-        viewModelScope.launch {
-            val stacked = withContext(Dispatchers.IO) { store.stackMobileGalleryPicks(chosen) }
+        val batch = PocketGalleryPickBatch.borrow(picks) ?: return
+        batch.launchIn(viewModelScope) { chosen ->
+            val stacked = withContext(Dispatchers.IO) { store.stackMobileGalleryPicks(chosen.map { it.native }) }
             if (!stacked) tell(tr("the folder can't be read"))
             refreshAfterGalleryMutation()
         }
@@ -3170,6 +3234,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     var canvasTouching: () -> Boolean = { false }
 
     override fun onCleared() {
+        closeGallerySwipePopup(gallerySwipeOwner.shown)
         palettePicks.abandon()
         cameraCaptures.abandon()
         retireGuideSliders()

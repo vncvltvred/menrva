@@ -257,7 +257,7 @@ fun menuTop(y: Dp, height: Dp, bottom: Dp, least: Dp): Dp =
  * phone's buttons ([foot]), its rows scrolling when it has less room than they need.
  */
 @Composable
-fun MenuLayer(menu: MenuShown, foot: Dp = footButtons(), close: () -> Unit) {
+fun MenuLayer(menu: MenuShown, foot: Dp = footButtons(), choose: ((MenuItem) -> Unit)? = null, close: () -> Unit) {
     val k = menuColors()
     val safeTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     BoxWithConstraints(Modifier.fillMaxSize().pointerInput(menu) { detectTapGestures { close() } }) {
@@ -277,7 +277,7 @@ fun MenuLayer(menu: MenuShown, foot: Dp = footButtons(), close: () -> Unit) {
                     Row(
                         Modifier.width(if (menu.plain) MenuSize.PlainRowWidth else MenuSize.GlassRowWidth)
                             .height(if (menu.plain) MenuSize.PlainRow else MenuSize.GlassRow).clip(SmoothCornerShape(10.dp))
-                            .clickable { close(); item.act() },
+                            .clickable { if (choose != null) choose(item) else { close(); item.act() } },
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         // the choice that stands now (a plugin's menu) in the accent
@@ -306,7 +306,7 @@ fun MenuLayer(menu: MenuShown, foot: Dp = footButtons(), close: () -> Unit) {
 
 /** An alert over a shade: its title, its words, then Cancel (grey) and the act (red) as capsules. */
 @Composable
-fun AlertLayer(alert: AlertShown, isCurrent: () -> Boolean = { true }, close: () -> Unit) {
+fun AlertLayer(alert: AlertShown, isCurrent: () -> Boolean = { true }, choose: ((() -> Unit) -> Unit)? = null, close: () -> Unit) {
     val k = menuColors()
     val s = MenuSize
     Box(Modifier.fillMaxSize().background(k.dim).pointerInput(alert) { detectTapGestures { if (isCurrent() && alert.other != null) close() } }, contentAlignment = Alignment.Center) {
@@ -333,11 +333,14 @@ fun AlertLayer(alert: AlertShown, isCurrent: () -> Boolean = { true }, close: ()
                 val fill = if (i == 0) k.cancel else if (last && alert.danger) k.alertDanger else blue
                 AlertCapsule(label, fill, if (i == 0) k.cancelInk else Color.White, x, y, tall) {
                     if (!isCurrent()) return@AlertCapsule
-                    close()
-                    when {
-                        i == 0 -> alert.onOther()
-                        last -> alert.onAct()
-                        else -> alert.onMiddle()
+                    val choice = when {
+                        i == 0 -> alert.onOther
+                        last -> alert.onAct
+                        else -> alert.onMiddle
+                    }
+                    if (choose != null) choose(choice) else {
+                        close()
+                        choice()
                     }
                 }
             }

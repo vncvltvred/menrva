@@ -206,16 +206,30 @@ fun PocketGallery(vm: PocketViewModel) {
         selection.owns(chosen) && vm.ownsGalleryPicks(rowsOwner, chosen)
 
     var swipeReview by remember(rowsOwner) { mutableStateOf<Any?>(null) }
-    DisposableEffect(rowsOwner) { onDispose { swipeReview = null } }
+    val swipeHost = remember(rowsOwner) { Any() }
+    DisposableEffect(swipeHost) {
+        onDispose {
+            swipeReview = null
+            vm.retireGallerySwipePopup(swipeHost)
+        }
+    }
     val selectionOpen by rememberUpdatedState(selecting)
-    fun reviewSwipe(item: GalleryItem, accepted: (List<PocketGalleryPicked<GalleryMobilePick>>) -> Unit) {
+    // A callback either transfers its row to the shown popup or starts an
+    // immediate worker that has already borrowed it by the time it returns.
+    fun reviewSwipe(item: GalleryItem, accepted: (List<PocketGalleryPicked<GalleryMobilePick>>) -> Boolean) {
         val ticket = Any()
         swipeReview = ticket
         vm.reviewGalleryRow(rowsOwner, item) { receipt ->
             if (receipt != null && swipeReview === ticket && !selectionOpen &&
                 vm.menu == null && vm.alert == null && vm.ownsGalleryRow(rowsOwner, item)) {
                 swipeReview = null
-                accepted(listOf(PocketGalleryPicked(item, receipt)))
+                val chosen = listOf(PocketGalleryPicked(item, receipt) { it.destroy() })
+                var transferred = false
+                try {
+                    transferred = accepted(chosen)
+                } finally {
+                    if (!transferred) chosen.forEach { it.retire() }
+                }
             } else {
                 receipt?.destroy()
             }
@@ -385,25 +399,29 @@ fun PocketGallery(vm: PocketViewModel) {
                                     val anchor = shareAt.at
                                     swiped = null
                                     if (anchor != null) reviewSwipe(item) { chosen ->
-                                        vm.menu = glassMenu(listOf(GALLERY_SHARE_FORMATS.map { f ->
+                                        vm.showGallerySwipeMenu(rowsOwner, swipeHost, chosen, glassMenu(listOf(GALLERY_SHARE_FORMATS.map { f ->
                                             MenuItem(brandFormatLabel(f)) {
                                                 vm.shareArtworks(context, rowsOwner, chosen, f) { tell(tr("The artwork couldn't be shared.")) }
                                             }
-                                        }), anchor, screenHeight)
+                                        }), anchor, screenHeight))
                                     }
                                 }
                             },
                             {
                                 if (vm.ownsGalleryRow(rowsOwner, item)) {
                                     swiped = null
-                                    reviewSwipe(item) { chosen -> vm.duplicateArtworks(rowsOwner, chosen) }
+                                    reviewSwipe(item) { chosen ->
+                                        vm.duplicateArtworks(rowsOwner, chosen)
+                                        false
+                                    }
                                 }
                             },
                             {
                                 if (vm.ownsGalleryRow(rowsOwner, item)) {
                                     swiped = null
                                     reviewSwipe(item) { chosen ->
-                                        vm.alert = cellDeleteAlert(item.isStack) { vm.deleteArtworks(rowsOwner, chosen) }
+                                        vm.showGallerySwipeAlert(rowsOwner, swipeHost, chosen,
+                                            cellDeleteAlert(item.isStack) { vm.deleteArtworks(rowsOwner, chosen) })
                                     }
                                 }
                             },
@@ -523,9 +541,13 @@ fun PocketGallery(vm: PocketViewModel) {
         if (vm.customCanvasOpen) CustomCanvasPage(vm)
         previewing?.let { GalleryPreview(it) { previewing = null } }
         // a menu and the alert asking before something goes, over everything
-        vm.menu?.let { MenuLayer(it) { vm.menu = null } }
+        vm.menu?.let { shown ->
+            MenuLayer(shown, choose = { vm.chooseGalleryMenu(shown, it.act) }) {
+                if (vm.menu === shown) vm.menu = null
+            }
+        }
         vm.alert?.let { shown ->
-            AlertLayer(shown, isCurrent = { vm.alert === shown }) {
+            AlertLayer(shown, isCurrent = { vm.alert === shown }, choose = { vm.chooseGalleryAlert(shown, it) }) {
                 if (vm.alert === shown) vm.alert = null
             }
         }
