@@ -61,14 +61,17 @@ fn set(s: &CanvasSession, p: &Option<Arc<crate::spectral_palette::Palette>>) {
     });
 }
 fn paint(s: &CanvasSession) {
+    paint_at(s, 32., 100.);
+}
+fn paint_at(s: &CanvasSession, y: f32, from: f64) {
     let sample = |i: u32| PenSample {
         x: 18. + 24. * i as f32 / 12.,
-        y: 32.,
+        y,
         pressure: 0.85,
         tilt: 0.4,
         orientation: 0.6,
         roll: 0.,
-        time_ms: 100. + f64::from(i) * 4.,
+        time_ms: from + f64::from(i) * 4.,
     };
     s.stroke_begin(PointerKind::Stylus, vec![sample(0)]);
     s.stroke_add((1..12).map(sample).collect());
@@ -268,6 +271,207 @@ fn exact_routes(p: Option<Arc<crate::spectral_palette::Palette>>) {
         "NATIVE OIL STRUCTURAL CUSTODY EXECUTED bound={bound}: upper/lower, groups, mask, delete, replacement owner, exact reopen/undo/redo"
     );
 }
+// Captures actual layer bytes as well as panel rows. The latter deliberately
+// excludes private document allocator state: undo retains high-water IDs.
+#[derive(Clone, PartialEq)]
+struct GroupPicture {
+    rows: Vec<LayerInfo>,
+    current: u64,
+    chosen: Vec<u64>,
+    rgba: Vec<(u64, Vec<u8>)>,
+    composite: Vec<u8>,
+    active: Vec<u64>,
+}
+impl GroupPicture {
+    fn raster(&self, id: u64) -> &[u8] {
+        &self.rgba.iter().find(|(layer, _)| *layer == id).expect("actual paint row").1 // i18n: literal
+    }
+    fn without_session_picks(&self) -> Self {
+        // Document::picked is explicitly session-only, including its
+        // copies in history. Opening must not invent saved picks.
+        let mut copy = self.clone();
+        for row in &mut copy.rows {
+            row.picked = false;
+        }
+        copy.chosen = vec![copy.current];
+        copy
+    }
+    fn assert_same(&self, actual: &Self) {
+        assert_eq!(actual.rows, self.rows);
+        assert_eq!(actual.current, self.current);
+        assert_eq!(actual.chosen, self.chosen);
+        assert_eq!(actual.active, self.active);
+        assert!(actual.rgba == self.rgba, "exact per-row native raster bytes");
+        assert!(actual.composite == self.composite, "exact actual composite");
+    }
+}
+fn group_picture(s: &CanvasSession) -> GroupPicture {
+    let (rgba, composite, active) = {
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let (c, g) = (st.canvas.as_mut().unwrap(), st.gpu.as_ref().unwrap());
+        c.render_finished(g, &mut st.doc);
+        let rgba = st.doc.pixel_layer_ids().map(|id| (id.0, c.read_layer(g, id).unwrap())).collect();
+        let composite = c.read_composite(g).unwrap();
+        let mut active: Vec<u64> =
+            c.stores().into_iter().filter(|(_, s)| menrva_gpu::is_oil_kind(s.kind)).map(|(id, _)| id.0).collect();
+        active.sort_unstable();
+        (rgba, composite, active)
+    };
+    GroupPicture { rows: s.layers(), current: current(s), chosen: s.chosen_layers(), rgba, composite, active }
+}
+fn chronological_book(a: &Actual, id: u64) -> crate::oil_curing_cohorts::Layer {
+    use crate::oil_transport_planes as planes;
+    let b = a.store.material.as_ref().unwrap();
+    assert_eq!(a.raw.len(), planes::PLANES);
+    assert!(b.palette().bytes().is_some());
+    let owner =
+        planes::Owner::new(id, b.revision(), planes::Extent::new(64, 64).unwrap(), planes::PALETTE_LAYOUT).unwrap();
+    crate::oil_curing_cohorts::Layer::decode_checked(owner, b.cohorts().unwrap().bytes().unwrap(), &a.raw).unwrap()
+}
+fn assert_exact_group_owner(s: &CanvasSession, id: u64, expected: &Actual, book: &crate::oil_curing_cohorts::Layer) {
+    assert_eq!(active(s), [id]);
+    let got = actual(s, id).unwrap();
+    // Actual includes the exact bound revision, palette and cohort blob
+    // bodies, plane IDs, every raw plane and the visible layer bytes.
+    assert!(got == *expected, "exact aged owner not a replacement or a raster");
+    assert!(chronological_book(&got, id) == *book, "exact decoded owner and chronological custody");
+}
+
+#[test]
+#[ignore = "needs actual native GPU and original local CIE D65/1931 fixture files"] // i18n: literal
+fn actual_aged_group_duplicate_collapsed_merge_redo_reopens_with_exact_material_owner() {
+    use crate::oil_curing::Environment;
+    let gpu = Gpu::headless().expect("native aged group history requires GPU"); // i18n: literal
+    let [palette, _] = spectral_fixture_pair();
+    let dir = folder("aged-group-duplicate-collapsed-merge-redo");
+    let s = new_canvas(&gpu, 64, 64);
+    let spare = current(&s);
+    s.set_color(0.8, 0.17, 0.12);
+    assert!(s.fill_layer(spare));
+    let lower = s.add_layer();
+    s.set_color(0.05, 0.65, 0.18);
+    assert!(s.fill_layer(lower));
+    let owner = s.add_layer();
+    set(&s, &Some(palette));
+    paint(&s);
+    let young = actual(&s, owner).unwrap();
+    verify_kind(&young, true);
+    assert_eq!(chronological_book(&young, owner).clock(), 0);
+    assert!(s.advance_bound_wet_material(Environment::default(), 8 * 24));
+    let aged = actual(&s, owner).unwrap();
+    let aged_book = chronological_book(&aged, owner);
+    assert_eq!(aged_book.clock(), 8 * 24);
+    assert_ne!(aged.store.material, young.store.material);
+    // A fresh real stroke at the advanced tick leaves two actual age
+    // cohorts with different birth times. No synthetic metadata.
+    paint_at(&s, 47., 5000.);
+    let wet = actual(&s, owner).unwrap();
+    verify_kind(&wet, true);
+    let book = chronological_book(&wet, owner);
+    assert_eq!(book.clock(), 8 * 24);
+    assert_eq!(book.cohorts().iter().map(|c| c.born()).collect::<Vec<_>>(), [0, 8 * 24]);
+
+    let group = s.combine_down(owner).unwrap();
+    assert!(s.set_group_collapsed(group, true));
+    assert!(s.pick_layer(spare));
+    let original = group_picture(&s);
+    assert_eq!(original.current, owner);
+    assert_eq!(original.chosen, [spare, owner]);
+    assert_eq!(original.rows.iter().map(|l| l.id).collect::<Vec<_>>(), [group, owner, lower, spare]);
+    assert!(original.rows.iter().find(|l| l.id == group).unwrap().collapsed);
+    assert_exact_group_owner(&s, owner, &wet, &book);
+    let history = |s: &CanvasSession| s.shared.lock().canvas.as_ref().unwrap().history_at();
+    let one_group_history = history(&s);
+
+    let copy = s.duplicate_layer(group).unwrap();
+    assert_ne!(copy, group);
+    let copies: Vec<u64> = s.shared.lock().doc.contents(LayerId(copy)).into_iter().map(|id| id.0).collect();
+    assert_eq!(copies.len(), 2);
+    let (copy_lower, copy_painted) = (copies[0], copies[1]);
+    assert!([copy, copy_lower, copy_painted].iter().all(|id| !original.rows.iter().any(|l| l.id == *id)));
+    let before_merge = group_picture(&s);
+    assert_eq!(before_merge.current, copy);
+    assert_eq!(before_merge.chosen, [spare, copy]);
+    assert_eq!(
+        before_merge.rows.iter().map(|l| l.id).collect::<Vec<_>>(),
+        [copy, copy_painted, copy_lower, group, owner, lower, spare]
+    );
+    assert!(before_merge.rows.iter().find(|l| l.id == copy).unwrap().collapsed);
+    assert_eq!(before_merge.raster(copy_lower), original.raster(lower));
+    assert_eq!(before_merge.raster(copy_painted), wet.visible.as_slice());
+    assert_eq!(before_merge.raster(spare), original.raster(spare));
+    assert!(actual(&s, copy_painted).is_none() && actual(&s, copy_lower).is_none());
+    assert_exact_group_owner(&s, owner, &wet, &book);
+    let dup_history = history(&s);
+    assert_eq!(dup_history, (one_group_history.0 + 1, 0, one_group_history.2 + 1));
+
+    // A pinch across two group roots overrides the current/picked
+    // choice. Flatten(lower group) + MergeMany(copy group) must be one
+    // undoable action, with the exact older material as its inverse.
+    assert!(s.merge_between(group, copy));
+    close_assert(&s);
+    let merged = group_picture(&s);
+    let raster = merged.current;
+    assert!(!before_merge.rows.iter().any(|l| l.id == raster));
+    assert_eq!(merged.rows.iter().map(|l| l.id).collect::<Vec<_>>(), [raster, spare]);
+    assert_eq!(merged.chosen, [raster]);
+    assert!(merged.active.is_empty() && actual(&s, raster).is_none());
+    assert_eq!(merged.raster(spare), original.raster(spare));
+    assert!(merged.raster(raster).chunks_exact(4).all(|p| p[3] == 255));
+    assert_ne!(merged.raster(raster), original.raster(lower), "actual aged projection contributes to the raster");
+    assert!(s.has_private_oil_material_for_export(), "the collapsed inverse still holds the original material");
+    let merged_history = history(&s);
+    // Two real GPU substeps, one public undo count.
+    assert_eq!(merged_history, (dup_history.0 + 1, 0, dup_history.2 + 2));
+    assert_eq!(s.undo().as_deref(), Some("merge layers"));
+    before_merge.assert_same(&group_picture(&s));
+    assert_exact_group_owner(&s, owner, &wet, &book);
+    assert!(s.wet_material_settings().is_none());
+    let undone_history = (dup_history.0, 1, merged_history.2);
+    assert_eq!(history(&s), undone_history);
+
+    // Crucial persisted direction: the collapsed merge is in REDO
+    // at save, not merely a serialized step in the undo stack.
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    drop(s);
+    let s = opened(&dir, &gpu);
+    let reopened = before_merge.without_session_picks();
+    reopened.assert_same(&group_picture(&s));
+    assert_exact_group_owner(&s, owner, &wet, &book);
+    assert!(actual(&s, copy_painted).is_none() && actual(&s, copy_lower).is_none());
+    assert_eq!(history(&s), undone_history);
+    assert!(s.wet_material_settings().is_none());
+    assert_eq!(s.redo().as_deref(), Some("merge layers"));
+    merged.assert_same(&group_picture(&s));
+    assert!(actual(&s, raster).is_none());
+    assert!(s.has_private_oil_material_for_export());
+    assert_eq!(history(&s), merged_history);
+    assert_eq!(s.undo().as_deref(), Some("merge layers"));
+    reopened.assert_same(&group_picture(&s));
+    assert_exact_group_owner(&s, owner, &wet, &book);
+
+    // The preceding real duplicate also survived saved history. Undo
+    // restores the original current owner and removes exactly the copy
+    // IDs; redo gives the same IDs and raster bytes, never a new store.
+    assert_eq!(s.undo().as_deref(), Some("duplicate layer"));
+    original.without_session_picks().assert_same(&group_picture(&s));
+    assert_exact_group_owner(&s, owner, &wet, &book);
+    assert_eq!(history(&s), (one_group_history.0, 2, merged_history.2));
+    assert_eq!(s.redo().as_deref(), Some("duplicate layer"));
+    reopened.assert_same(&group_picture(&s));
+    assert_exact_group_owner(&s, owner, &wet, &book);
+    assert!(actual(&s, copy_painted).is_none() && actual(&s, copy_lower).is_none());
+    assert_eq!(history(&s), undone_history);
+    assert_eq!(s.redo().as_deref(), Some("merge layers"));
+    merged.assert_same(&group_picture(&s));
+    assert!(actual(&s, raster).is_none());
+    assert_eq!(history(&s), merged_history);
+    assert_eq!(gpu.errors(), 0);
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn actual_legacy_oil_structural_owner_retirement_and_history() {
     exact_routes(None);
