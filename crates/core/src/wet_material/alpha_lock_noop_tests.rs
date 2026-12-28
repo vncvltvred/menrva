@@ -70,6 +70,217 @@ fn queue(s: &CanvasSession) -> (Vec<[u64; 7]>, Option<Vec<[u64; 7]>>, usize) {
     let q = s.shared.queued.lock();
     (q.samples.iter().map(bits).collect(), q.predicted.as_ref().map(|p| p.iter().map(bits).collect()), q.steps.len())
 }
+fn selected_profile_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    use menrva_engine::profile::Profile;
+
+    let g = gpu().expect("native profile/material admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let owner = s.shared.lock().doc.current();
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        binder_share: t::ONE / 2,
+        deposit: t::ONE / 3,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        ..WetSettings::default()
+    };
+    let activate = |r| {
+        if palette.is_some() {
+            s.set_bound_wet_material_settings(r, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(r))
+        }
+    };
+    assert!(activate(recipe));
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+        assert_eq!(s.bound_wet_material_info().unwrap().clock, 192);
+    }
+    let seed = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert_ne!(reference.layers, seed.layers);
+    assert!(s.undo().is_some());
+    assert!(activate(recipe));
+    let before = actual(&s);
+    assert_eq!(before.history.1, 1);
+    same_material(&before, &seed, owner);
+    let prior_receipt = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 90., y: 90., pressure: 1., ..next[2] }]);
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            (p.diameter.to_bits(), p.opacity.to_bits(), p.scale.to_bits(), p.rotation.to_bits(), p.travel.to_bits()),
+            p.pressing,
+            p.input.clone(),
+            p.samples.clone(),
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_preparation.clone(),
+        )
+    };
+    let captured = pending();
+    assert_eq!(captured.4.len(), 1);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let notice = s.shared.lock().wet_notice.clone();
+    let unchanged = || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_receipt);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    };
+    // Actual built-in sRGB is a no-op; every other real profile is
+    // incompatible with durable material. None may settle the pen.
+    assert_eq!(s.profile(), Profile::Srgb.name());
+    for profile in Profile::ALL {
+        assert!(!s.change_profile(profile.name().to_owned()));
+        unchanged();
+        assert_eq!(s.shared.lock().wet_notice, notice);
+    }
+    assert!(!s.change_profile("Missing candidate profile".to_owned())); // i18n: literal
+    unchanged();
+    // The artist may also attempt to apply another valid material recipe.
+    // Its existing pending-input admission rejects it with its own notice;
+    // the same original pen, actual bound palette and age still belong.
+    assert!(!activate(WetSettings { stroke_load: 140_000, material: WetPigment::DeepBlue, ..recipe }));
+    let (why, error) = s.take_wet_material_notice().unwrap();
+    assert!(error && why.contains("Lift the pen")); // i18n: literal
+    unchanged();
+
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let completed = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    let _ = s.shared.take_lift_ended();
+    same_material(&completed, &reference, owner);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    assert_eq!(completed.history.0, before.history.0 + 1);
+    assert_eq!(completed.history.1, 0);
+
+    // With the private material only in undo, a new ordinary pen must
+    // also survive an incompatible profile request. This catches a
+    // guard limited to current visible/material rows instead of durable
+    // retained ownership. Undo both ordinary edits recovers exact lots.
+    assert!(s.set_wet_material_settings(None));
+    s.clear_layer();
+    let cleared = actual(&s);
+    assert!(cleared.layers[0].3.is_none());
+    assert!(s.has_private_oil_material_for_export());
+    crate::tests::no_streamline(&s);
+    s.set_color(0.8, 0.2, 0.1);
+    let p = points(70., 1500.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    assert!(!s.change_profile(Profile::DisplayP3.name().to_owned()));
+    {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, cleared.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    }
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let dry = actual(&s);
+    assert_eq!(dry.history.0, cleared.history.0 + 1);
+    assert_ne!(dry.layers[0].2, cleared.layers[0].2);
+    assert!(dry.layers[0].3.is_none());
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s).layers[0].2, cleared.layers[0].2);
+    assert!(s.undo().is_some());
+    same_material(&actual(&s), &completed, owner);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_profile_refusal_preserves_pending_legacy_material_and_history() {
+    selected_profile_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
+fn actual_profile_refusal_preserves_pending_palette_and_chronological_material() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    selected_profile_fixture(Some(palette.clone()), None);
+    selected_profile_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_same_profile_preserves_ordinary_pen_but_real_profile_change_keeps_undo() {
+    use menrva_engine::profile::Profile;
+
+    let g = gpu().expect("native ordinary profile no-op requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.8, 0.2, 0.1);
+    let before = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    assert!(!s.change_profile(Profile::Srgb.name().to_owned()));
+    {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, before.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    }
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_ne!(painted.layers[0].2, before.layers[0].2);
+
+    // Real assignment retains the established profile history and raw
+    // RGB numbers; the old canvas's actual pen has not become P3 paint.
+    assert!(s.change_profile(Profile::DisplayP3.name().to_owned()));
+    let changed = actual(&s);
+    let mut expected = painted.document.clone();
+    expected.assign_profile(Profile::DisplayP3, None);
+    assert_eq!(changed.document, expected);
+    assert_eq!(changed.history.0, painted.history.0 + 1);
+    assert_eq!(changed.layers[0].2, painted.layers[0].2);
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s).document, painted.document);
+    assert_eq!(actual(&s).layers[0].2, painted.layers[0].2);
+    assert!(s.redo().is_some());
+    assert_eq!(actual(&s).document, changed.document);
+    assert_eq!(actual(&s).layers[0].2, changed.layers[0].2);
+    assert_eq!(g.errors(), 0);
+}
+
 // This name reaches the engine's 256-character cap on a space. The
 // different suffixes must not fabricate an edit, and the comparison
 // must not trim that stored boundary a second time.

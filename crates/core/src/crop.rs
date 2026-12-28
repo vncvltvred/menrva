@@ -338,9 +338,18 @@ impl CanvasSession {
     /// take the new profile's look. False if no profile has that name or the canvas is in it.
     pub fn change_profile(&self, name: String) -> bool {
         let Some((to, icc)) = crate::colour::resolve(&name) else { return false };
+        // A same-profile request or an incompatible retained material
+        // carrier cannot make a document step. Refuse before settling
+        // unrelated input, and recheck at the actual change boundary.
+        let needed = |st: &State| {
+            st.doc.profile_name() != name && ((st.doc.profile == to && st.doc.icc == icc) || !st.retains_oil_material())
+        };
+        if !needed(&self.shared.lock()) {
+            return false;
+        }
         self.text_end(true);
-        self.change(&crate::history_steps::profile_step_name(&name), |d| {
-            (d.profile_name() != name).then(|| d.assign_profile(to, icc))
+        self.change_noted_if_state(&crate::history_steps::profile_step_name(&name), None, Some(&needed), |d| {
+            (d.profile_name() != name).then(|| d.assign_profile(to, icc.clone()))
         })
         .is_some()
     }

@@ -1856,13 +1856,26 @@ impl CanvasSession {
         needed: Option<&dyn Fn(&Document) -> bool>,
         f: impl FnOnce(&mut Document) -> Option<T>,
     ) -> Option<T> {
-        if needed.is_some_and(|needed| !needed(&self.shared.lock().doc)) {
+        let state_needed = |st: &crate::State| needed.is_none_or(|needed| needed(&st.doc));
+        self.change_noted_if_state(name, moved, needed.map(|_| &state_needed as &dyn Fn(&crate::State) -> bool), f)
+    }
+
+    /// Same admission boundary when the reason belongs to the actual native
+    /// owner as well as its document (for example, a retained oil carrier).
+    pub(crate) fn change_noted_if_state<T>(
+        &self,
+        name: &str,
+        moved: Option<Option<LayerId>>,
+        needed: Option<&dyn Fn(&crate::State) -> bool>,
+        f: impl FnOnce(&mut Document) -> Option<T>,
+    ) -> Option<T> {
+        if needed.is_some_and(|needed| !needed(&self.shared.lock())) {
             return None;
         }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if needed.is_some_and(|needed| !needed(&st.doc)) {
+        if needed.is_some_and(|needed| !needed(st)) {
             return None;
         }
         st.finish_stroke();
