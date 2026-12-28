@@ -269,6 +269,53 @@ os.execv(os.environ["R89_LN"], [os.environ["R89_LN"], *sys.argv[1:]])
         assert all(p.read_bytes() == bundled_icon for p in paths[1:])
         assert not (root / "mime/mime.cache").exists()
 
+    # A late foreign writer at the menu leaf must win create-only publication;
+    # refusal must not publish assets or interfere with direct app launch.
+    for mode in ("late", "refused"):
+        root, paths = asset_paths(f"menu-publication-{mode}")
+        target = root / "applications/hex.vncvltvred.menrva-appimage.desktop"
+        marker = t / f"menu-ln-{mode}"
+        run_app(plain, str(artwork), extra_env={
+            "XDG_DATA_HOME": str(root), "PATH": str(mock_bin)+os.pathsep+os.environ["PATH"],
+            "R89_LN":real_ln, "R89_TARGET":str(target), "R89_MARKER":str(marker),
+            "R89_FOREIGN":str(competing), "R89_MODE":mode})
+        assert marker.read_text() == "called" and direct.read_bytes() == os.fsencode(artwork)
+        if mode == "late":
+            assert target.read_bytes() == custom_mime
+        else:
+            assert not target.exists() and not target.is_symlink()
+        assert all(not p.exists() for p in paths) and not list(root.rglob("*.tmp.*"))
+
+    # Competing replacement while preparing an owned, marked menu fails its
+    # exact receipt check (even if a marker remains in the replacement).
+    mock_chmod = mock_bin / "chmod"
+    real_chmod = shutil.which("chmod"); assert real_chmod
+    mock_chmod.write_text("""#!/usr/bin/env python3
+import os, pathlib, sys
+target = pathlib.Path(os.environ["MENU_TARGET"])
+if sys.argv[-1].startswith(str(target)+".tmp."):
+    displaced = target.with_name("original-portable")
+    target.rename(displaced)
+    target.write_bytes(pathlib.Path(os.environ["MENU_REPLACEMENT"]).read_bytes())
+    pathlib.Path(os.environ["MENU_MARKER"]).write_text("replaced")
+os.execv(os.environ["MENU_CHMOD"], [os.environ["MENU_CHMOD"], *sys.argv[1:]])
+""")
+    mock_chmod.chmod(0o755)
+    root, paths = asset_paths("menu-marked-replacement")
+    target = launch_assets(root, plain)
+    original = target.read_bytes()
+    replace = t / "other-marked-menu"
+    replace.write_bytes(original+b"# unexpected independent marked owner\n")
+    marker = t / "menu-replaced"
+    run_app(appimage, str(artwork), extra_env={
+        "XDG_DATA_HOME":str(root), "PATH":str(mock_bin)+os.pathsep+os.environ["PATH"],
+        "MENU_TARGET":str(target), "MENU_REPLACEMENT":str(replace), "MENU_MARKER":str(marker),
+        "MENU_CHMOD":real_chmod})
+    assert marker.read_text()=="replaced" and target.read_bytes()==replace.read_bytes()
+    assert target.with_name("original-portable").read_bytes()==original
+    assert not list(root.rglob("*.tmp.*")) and direct.read_bytes()==os.fsencode(artwork)
+    assert existing.read_bytes()==chosen
+
     # A foreign portable-menu path still prevents registration altogether;
     # the direct application launch is not affected.
     root, paths = asset_paths("foreign-menu-fresh")
