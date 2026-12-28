@@ -139,6 +139,11 @@ contrasts two finite tensile ramps to the same small strain and the
 same hold in a hypothetical one-mode standard linear solid. Its
 mechanical-energy ledger separates ramp work, storage and dissipative
 loss without inferring actual paint properties or curing time.
+[Elastic wrinkle onset](elastic-wrinkle-onset-study.md) compares the
+infinitesimal sinusoidal stability of two thin stiff films on ideal
+elastic half-spaces. An exact onset classification and neutral-edge
+wavelength interval do not infer physical wrinkles, growth or paint
+curing and transport.
 [Anisotropic moisture restraint](anisotropic-moisture-restraint-study.md)
 compares a prescribed uniform moisture change in four flat aligned
 normal-plane-stress restraint conditions. Reciprocal normal compliance

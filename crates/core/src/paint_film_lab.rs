@@ -50,6 +50,8 @@ pub mod specimen_bending;
 pub mod thixotropy;
 /// Detached finite-source capillary uptake comparison.
 pub mod uptake;
+/// Detached elastic half-space infinitesimal wrinkle stability.
+pub mod wrinkling;
 
 pub const MAX_COEFFICIENT: f64 = 64.0;
 pub const MAX_THICKNESS: f64 = 16.0;

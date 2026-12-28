@@ -51,6 +51,8 @@ mod uptake;
 use uptake::UptakePanel;
 mod thixotropy;
 use thixotropy::RheologyPanel;
+mod wrinkling;
+use wrinkling::WrinklingPanel;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 enum Page {
@@ -81,9 +83,10 @@ enum Page {
     Hygroelastic,
     MoistureCurl,
     Relaxation,
+    Wrinkling,
 }
 impl Page {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -110,6 +113,7 @@ impl Page {
         Self::Hygroelastic,
         Self::MoistureCurl,
         Self::Relaxation,
+        Self::Wrinkling,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -138,6 +142,7 @@ impl Page {
             Self::ContactLine => tr("Contact-line geometry"),
             Self::MoistureCurl => tr("Through-thickness curl"),
             Self::Relaxation => tr("Stress relaxation"),
+            Self::Wrinkling => tr("Wrinkle onset"),
             Self::Hygroelastic => tr("Anisotropic moisture restraint"),
         }
     }
@@ -176,6 +181,7 @@ pub(crate) struct FilmPanel {
     contact_line: ContactLinePanel,
     moisture_curl: MoistureCurlPanel,
     relaxation: RelaxationPanel,
+    wrinkling: WrinklingPanel,
     hygroelastic: HygroelasticPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
@@ -218,6 +224,7 @@ impl Default for FilmPanel {
             contact_line: ContactLinePanel::default(),
             moisture_curl: MoistureCurlPanel::default(),
             relaxation: RelaxationPanel::default(),
+            wrinkling: WrinklingPanel::default(),
             hygroelastic: HygroelasticPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
@@ -295,6 +302,7 @@ impl FilmPanel {
             Page::ContactLine => self.contact_line.show(ui),
             Page::MoistureCurl => self.moisture_curl.show(ui),
             Page::Relaxation => self.relaxation.show(ui),
+            Page::Wrinkling => self.wrinkling.show(ui),
             Page::Hygroelastic => self.hygroelastic.show(ui),
         }
     }
@@ -548,6 +556,7 @@ mod tests {
         let contact_line_before = panel.contact_line.evidence();
         let moisture_curl_before = panel.moisture_curl.evidence();
         let relaxation_before = panel.relaxation.evidence();
+        let wrinkling_before = panel.wrinkling.evidence();
         let hygroelastic_before = panel.hygroelastic.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
@@ -578,6 +587,7 @@ mod tests {
             Page::Hygroelastic,
             Page::MoistureCurl,
             Page::Relaxation,
+            Page::Wrinkling,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -599,6 +609,7 @@ mod tests {
                 "navigation does not evaluate curl geometry"
             );
             assert_eq!(panel.relaxation.evidence(), relaxation_before, "navigation does not evaluate stress histories");
+            assert_eq!(panel.wrinkling.evidence(), wrinkling_before, "navigation does not evaluate wrinkle onset");
             assert_eq!(
                 panel.hygroelastic.evidence(),
                 hygroelastic_before,
