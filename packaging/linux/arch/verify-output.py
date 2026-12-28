@@ -22,15 +22,33 @@ def assignment(text, variable):
     return values[0].rstrip(" \t")
 
 
-def expected_version(version, source, recipe):
+def expected_version(version, source, recipe, archive, checksums):
     # Use the selected tag's converter and literal template, not a later
     # package produced by makepkg or today's unrelated source checkout.
     converter = runpy.run_path(str(source / "prepare.py"))["pkgver"]
     pkgver = converter(version)
     if not re.fullmatch(PKGVER, pkgver):
         raise ValueError("unexpected selected Arch version")
-    template = (source / "PKGBUILD.in").read_text()
-    rendered = recipe.read_text()
+    template_path = source / "PKGBUILD.in"
+    template_bytes = template_path.read_bytes()
+    template = template_bytes.decode("utf-8")
+    rendered_bytes = recipe.read_bytes()
+    rendered = rendered_bytes.decode("utf-8")
+    # Independently bind the complete selected recipe to the admitted
+    # release archive, not its builder-supplied checksum assignment.
+    admission = runpy.run_path(str(source.parent / "release_input.py"))
+    digest = admission["checksum"](checksums, archive)
+    expected_name = f"menrva-{version}-linux-{ARCH}.tar.gz"
+    if archive.name != expected_name:
+        raise ValueError("unexpected selected source archive name")
+    staged = recipe.parent / expected_name
+    if staged.is_symlink() or not staged.is_file() or admission["digest"](staged) != digest:
+        raise ValueError("staged Arch source differs from the selected archive")
+    exact = template_bytes
+    for key, value in ((b"@VERSION@", version), (b"@PKGVER@", pkgver), (b"@SHA256@", digest)):
+        exact = exact.replace(key, value.encode("ascii"))
+    if b"@" in exact or exact != rendered_bytes:
+        raise ValueError("generated Arch recipe differs from the exact selected recipe")
     pkgrel = assignment(template, "pkgrel")
     if not re.fullmatch(PKGREL, pkgrel):
         raise ValueError("unexpected selected Arch release")
@@ -100,12 +118,14 @@ def main():
     expect.add_argument("--version", required=True)
     expect.add_argument("--source", type=Path, required=True)
     expect.add_argument("--recipe", type=Path, required=True)
+    expect.add_argument("--archive", type=Path, required=True)
+    expect.add_argument("--checksums", type=Path, required=True)
     verify = commands.add_parser("verify")
     verify.add_argument("--version", required=True)
     verify.add_argument("--directory", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "expected":
-        print(expected_version(args.version, args.source, args.recipe))
+        print(expected_version(args.version, args.source, args.recipe, args.archive, args.checksums))
     else:
         for path in verify_packages(args.directory, args.version):
             print(path)

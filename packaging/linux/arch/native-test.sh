@@ -11,13 +11,16 @@ pacman -Syu --noconfirm --needed python desktop-file-utils
 mkdir -p "$out"
 python3 -B "$source/prepare.py" --version "$version" --archive "$archive" --checksums "$sums" --out "$build"
 # The selected tag owns the recipe; capture the exact version before makepkg.
-expected="$(python3 -B "$HERE/verify-output.py" expected --version "$version" --source "$source" --recipe "$build/PKGBUILD")"
+expected="$(python3 -B "$HERE/verify-output.py" expected --version "$version" --source "$source" --recipe "$build/PKGBUILD" --archive "$archive" --checksums "$sums")"
+recipe_receipt="$(sha256sum -- "$build/PKGBUILD" "$build/$(basename -- "$archive")")"
 pkgver="${expected%-*}"
 if [[ "$version" == *-* ]]; then test "$(vercmp "$pkgver" "${version%%-*}")" = -1; fi
 useradd -m builder
 chown -R builder:builder "$build"
 # makepkg must never run as root.
 runuser -u builder -- bash -c 'cd "$1" && makepkg --nodeps --noconfirm --clean' bash "$build"
+# Confirm the same admitted recipe/archive bytes after the builder exits.
+test "$(sha256sum -- "$build/PKGBUILD" "$build/$(basename -- "$archive")")" = "$recipe_receipt"
 # Query and admit both exact headers and filenames before the first install.
 packages="$(python3 -B "$HERE/verify-output.py" verify --version "$expected" --directory "$build")"
 mapfile -t pair <<<"$packages"

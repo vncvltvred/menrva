@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import importlib.util, subprocess
+import hashlib, importlib.util, subprocess
 import json
 import os
 from pathlib import Path
@@ -69,7 +69,13 @@ def attempt(base, version, files, *, allowed=False, preflight=False,
         template.write_text(template_edit(template.read_text()))
     build = base / "build output"
     build.mkdir()
-    recipe = m.render(version, "a" * 64)
+    archive = base / f"menrva-{version}-linux-x86_64.tar.gz"
+    archive.write_bytes(b"stub archive for recipe admission")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    sums = base / "SHA256SUMS.txt"
+    sums.write_text(f"{digest}  {archive.name}\n")
+    shutil.copyfile(archive, build / archive.name)
+    recipe = m.render(version, digest)
     if recipe_edit:
         recipe = recipe_edit(recipe)
     (build / "PKGBUILD").write_text(recipe)
@@ -121,13 +127,13 @@ raise SystemExit(data["status"])
         "PATH": str(bin_dir) + os.pathsep + os.defpath, "HOME": str(base),
         "LC_ALL": "C", "MOCK_HERE": str(p.parent), "MOCK_SOURCE": str(selected),
         "MOCK_BUILD": str(build), "MOCK_VERSION": version, "MOCK_PKGVER": m.pkgver(version),
-        "MOCK_BASE": version.split("-")[0],
+        "MOCK_BASE": version.split("-")[0], "MOCK_ARCHIVE": str(archive), "MOCK_SUMS": str(sums),
         "MOCK_BUILT": str(base / "built"), "MOCK_QUERIED": str(base / "queried"),
         "MOCK_ACCEPTED": str(base / "accepted"), "MOCK_OUTPUTS": json.dumps(files),
         "MOCK_AFTER_BUILD": after_build or "",
     }
     runner = ('set -euo pipefail\nHERE="$MOCK_HERE"; source="$MOCK_SOURCE"; '
-              'build="$MOCK_BUILD"; version="$MOCK_VERSION"\n' + gate
+              'build="$MOCK_BUILD"; version="$MOCK_VERSION"; archive="$MOCK_ARCHIVE"; sums="$MOCK_SUMS"\n' + gate
               + '\nprintf "%s\\n" "$main" "$web" >"$MOCK_ACCEPTED"\n')
     result = subprocess.run(["bash", "-c", runner], cwd=base, env=env,
                             capture_output=True, text=True, timeout=15)
@@ -201,6 +207,11 @@ with tempfile.TemporaryDirectory(prefix="menrva-arch-output-") as td:
         ("duplicate-generated-version", lambda s: s + "\npkgver=1.2.2\n", None),
         ("epoch", lambda s: s + "\nepoch=1\n", None),
         ("wrong-selected-names", None, lambda s: s.replace("pkgname=('menrva-bin' 'menrva-webview-bin')", "pkgname=('other')")),
+        ("skipped-checksum", lambda s: s.replace(next(line for line in s.splitlines() if line.startswith("sha256sums=")), "sha256sums=('SKIP')"), None),
+        ("substituted-checksum", lambda s: s.replace(next(line for line in s.splitlines() if line.startswith("sha256sums=")), "sha256sums=('" + "b"*64 + "')"), None),
+        ("wrong-source-arch", lambda s: s.replace("linux-x86_64.tar.gz", "linux-aarch64.tar.gz"), None),
+        ("duplicate-checksum", lambda s: s + "\nsha256sums=('SKIP')\n", None),
+        ("changed-command", lambda s: s.replace("install -Dm755 bin/menrva", "install -Dm644 bin/menrva"), None),
     ):
         control(label, version, good, preflight=True,
                 recipe_edit=recipe_edit, template_edit=template_edit)
@@ -215,6 +226,9 @@ with tempfile.TemporaryDirectory(prefix="menrva-arch-output-") as td:
     # cannot authorize the changed package version.
     mutated = m.render(version, "a" * 64).replace("pkgrel=1", "pkgrel=9")
     control("recipe-changed-after-capture", version, pair(m.pkgver(version) + "-9"),
+            after_build=mutated)
+    cases += 1
+    control("recipe-changed-after-capture-correct-version", version, good,
             after_build=mutated)
     cases += 1
 print(f"Arch output admission: {cases} actual pre-install gate cases (stub makepkg/pacman), "
