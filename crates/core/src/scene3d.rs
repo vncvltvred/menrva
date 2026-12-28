@@ -331,13 +331,132 @@ impl CanvasSession {
     /// lists or a newly allocated vector of three projected values.
     pub fn desktop_model_light_on_screen(&self, index: u32) -> Option<(ModelLight, [f32; 3])> {
         let st = self.shared.lock();
-        let (w, h) = st.window_size;
+        st.scene.as_ref()?.light_settings_at(index, st.window_size)
+    }
+
+    /// A desktop press owns the exact authored list revision hit under this
+    /// same lock, not whichever light happens to occupy its row later.
+    pub fn desktop_model_light_grab_at(&self, x: f32, y: f32) -> Option<DesktopModelLightOwner> {
+        let st = self.shared.lock();
         let scene = st.scene.as_ref()?;
-        let view = scene.view.as_ref()?;
-        let orbit = scene.studio_orbit()?;
-        let light = *scene.lights.get(index as usize)?;
-        let at = view.place_on_screen(&orbit, [light.x, light.y, light.z], w, h)?;
-        Some((light, at))
+        scene.light_owner(scene.light_at(x, y, st.window_size)?)
+    }
+
+    pub fn desktop_model_light_owner_is_current(&self, owner: &DesktopModelLightOwner) -> bool {
+        self.shared.lock().scene.as_ref().is_some_and(|scene| owner.matches(scene))
+    }
+
+    /// The settings menu must keep using the press's owner, even when another
+    /// list mutation landed after the release but before the menu was drawn.
+    pub fn desktop_model_light_settings(&self, owner: &DesktopModelLightOwner) -> Option<(ModelLight, [f32; 3])> {
+        let st = self.shared.lock();
+        let scene = st.scene.as_ref().filter(|scene| owner.matches(scene))?;
+        scene.light_settings_at(owner.index, st.window_size)
+    }
+
+    /// Admit an edit and update its receipt as one lock-held operation. A
+    /// successful edit by this holder must not retire its own remaining drag.
+    /// False means the old index is no longer admitted, not a request to
+    /// treat the press as camera movement instead.
+    fn with_owned_point_light(&self, owner: &mut DesktopModelLightOwner, change: impl FnOnce(&mut State, u32)) -> bool {
+        let mut st = self.shared.lock();
+        if !st.scene.as_ref().is_some_and(|scene| owner.matches(scene)) {
+            return false;
+        }
+        change(&mut st, owner.index);
+        let Some(revision) = st.scene.as_ref().and_then(|scene| scene.light_list_revision) else { return false };
+        owner.revision = revision;
+        true
+    }
+
+    pub fn desktop_move_model_light(&self, owner: &mut DesktopModelLightOwner, dx: f32, dy: f32) -> bool {
+        self.with_owned_point_light(owner, |st, index| self.move_point_light(st, index, dx, dy))
+    }
+
+    pub fn desktop_set_model_light(&self, owner: &mut DesktopModelLightOwner, light: ModelLight) -> bool {
+        self.with_owned_point_light(owner, |st, index| self.set_point_light(st, index, light))
+    }
+
+    /// A structural action consumes the selected visit: never refresh the
+    /// old receipt onto a row which might now mean a different light.
+    /// None is stale; Some(false) is the existing light-cap refusal.
+    pub fn desktop_duplicate_model_light(&self, owner: &DesktopModelLightOwner) -> Option<bool> {
+        let mut st = self.shared.lock();
+        if !st.scene.as_ref().is_some_and(|scene| owner.matches(scene)) {
+            return None;
+        }
+        Some(self.duplicate_point_light(&mut st, owner.index))
+    }
+
+    pub fn desktop_delete_model_light(&self, owner: &DesktopModelLightOwner) -> bool {
+        let mut st = self.shared.lock();
+        if !st.scene.as_ref().is_some_and(|scene| owner.matches(scene)) {
+            return false;
+        }
+        self.delete_point_light(&mut st, owner.index);
+        true
+    }
+
+    fn set_point_light(&self, st: &mut State, index: u32, light: ModelLight) {
+        let Some(slot) = st.scene.as_mut().and_then(|s| s.lights.get_mut(index as usize)) else { return };
+        let light = light.sane();
+        if *slot == light {
+            return;
+        }
+        *slot = light;
+        self.point_lights_changed(st);
+    }
+
+    fn duplicate_point_light(&self, st: &mut State, index: u32) -> bool {
+        let Some(scene) = st.scene.as_mut() else { return false };
+        let Some(light) = scene.lights.get(index as usize).copied() else { return false };
+        if scene.lights.len() >= MOST_LIGHTS {
+            return false;
+        }
+        let [dx, dy, dz] = DUPLICATE_OFFSET;
+        // The offset is kept within the same admitted coordinates as a directly
+        // set light, so duplicating at that limit cannot change on reopen.
+        scene.lights.push(ModelLight { x: light.x + dx, y: light.y + dy, z: light.z + dz, ..light }.sane());
+        self.point_lights_changed(st);
+        true
+    }
+
+    fn delete_point_light(&self, st: &mut State, index: u32) {
+        let Some(scene) = st.scene.as_mut() else { return };
+        if index as usize >= scene.lights.len() {
+            return;
+        }
+        scene.lights.remove(index as usize);
+        self.point_lights_changed(st);
+    }
+
+    fn move_point_light(&self, st: &mut State, index: u32, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        let (w, h) = st.window_size;
+        let Some(scene) = st.scene.as_mut() else { return };
+        let Some(view) = scene.view.as_ref() else { return };
+        let Some(orbit) = scene.studio_orbit() else { return };
+        let Some(turn) = unit_turn(orbit.rotation) else { return };
+        let Some(light) = scene.lights.get(index as usize).copied() else { return };
+        // The same projection as before, applied to the authored light alone.
+        // Do not construct a copy of all the converted lights merely to move one.
+        let [x, y, z] = view.moved_place(&orbit, [light.x, light.y, light.z], dx, dy, w, h);
+        if ![x, y, z].into_iter().all(f32::is_finite) {
+            return;
+        }
+        let moved = ModelLight { x, y, z, ..light }.sane();
+        if moved == light {
+            return;
+        }
+        let Some(slot) = scene.lights.get_mut(index as usize) else { return };
+        *slot = moved;
+        // The model is lit from now on as seen here. The position and this
+        // orientation are a single admitted edit, not two history receipts.
+        scene.light_turn = Some(turn);
+        scene.tell_view_light_turn();
+        self.point_lights_changed(st);
     }
 
     /// A point-light list edit, already admitted by its caller. Lights are
@@ -345,6 +464,10 @@ impl CanvasSession {
     /// frame. As a saved model setting, it also retires the old save/loupe receipt.
     fn point_lights_changed(&self, st: &mut State) {
         let Some(scene) = st.scene.as_mut() else { return };
+        // Reject even an ABA list change with equal visible values. A
+        // theoretical exhausted counter fails closed instead of wrapping
+        // an old desktop receipt back into admission.
+        scene.light_list_revision = scene.light_list_revision.and_then(|n| n.checked_add(1));
         scene.tell_view_point_lights();
         st.revision += 1;
         self.shared.frame(st);
@@ -938,6 +1061,9 @@ pub(crate) struct Scene {
     lit: bool,
     /// The lights it is lit by, as the interface sets them.
     lights: Vec<ModelLight>,
+    // Runtime-only authored-list revision; not a persisted light ID or
+    // renderer upload receipt. Initial file/packed lights precede any grab.
+    light_list_revision: Option<u64>,
     #[cfg(test)]
     former_point_light_frame_list: bool,
     /// Publications, authored entries converted, and former nonempty list replacements.
@@ -1344,6 +1470,7 @@ impl Scene {
             environment_shown: true,
             lit: false,
             lights: Light::DEFAULTS.iter().map(ModelLight::from_gpu).collect(),
+            light_list_revision: Some(0),
             #[cfg(test)]
             former_point_light_frame_list: false,
             #[cfg(test)]
@@ -2175,14 +2302,7 @@ impl CanvasSession {
 
     /// Changes light `index` to `light` (its place, colour and intensity).
     pub fn set_model_light(&self, index: u32, light: ModelLight) {
-        let mut st = self.shared.lock();
-        let Some(slot) = st.scene.as_mut().and_then(|s| s.lights.get_mut(index as usize)) else { return };
-        let light = light.sane();
-        if *slot == light {
-            return;
-        }
-        *slot = light;
-        self.point_lights_changed(&mut st);
+        self.set_point_light(&mut self.shared.lock(), index, light);
     }
 
     /// Adds a white light above and behind the model; false when it has as many as it can take.
@@ -2200,28 +2320,11 @@ impl CanvasSession {
 
     /// Adds a copy of light `index` beside it; false when there are as many as can be.
     pub fn duplicate_model_light(&self, index: u32) -> bool {
-        let mut st = self.shared.lock();
-        let Some(scene) = st.scene.as_mut() else { return false };
-        let Some(light) = scene.lights.get(index as usize).copied() else { return false };
-        if scene.lights.len() >= MOST_LIGHTS {
-            return false;
-        }
-        let [dx, dy, dz] = DUPLICATE_OFFSET;
-        // The offset is kept within the same admitted coordinates as a directly
-        // set light, so duplicating at that limit cannot change on reopen.
-        scene.lights.push(ModelLight { x: light.x + dx, y: light.y + dy, z: light.z + dz, ..light }.sane());
-        self.point_lights_changed(&mut st);
-        true
+        self.duplicate_point_light(&mut self.shared.lock(), index)
     }
 
     pub fn delete_model_light(&self, index: u32) {
-        let mut st = self.shared.lock();
-        let Some(scene) = st.scene.as_mut() else { return };
-        if index as usize >= scene.lights.len() {
-            return;
-        }
-        scene.lights.remove(index as usize);
-        self.point_lights_changed(&mut st);
+        self.delete_point_light(&mut self.shared.lock(), index);
     }
 
     /// The channel painted on: 0 colour, 1 roughness, 2 metalness.
@@ -2665,19 +2768,7 @@ impl CanvasSession {
     /// The light whose cube is under window point (`x`, `y`) in the studio, the nearest if more.
     pub fn model_light_at(&self, x: f32, y: f32) -> Option<u32> {
         let st = self.shared.lock();
-        let (w, h) = st.window_size;
-        let scene = st.scene.as_ref()?;
-        let view = scene.view.as_ref()?;
-        let orbit = scene.studio_orbit()?;
-        let gpu_view = scene.lights_view(view);
-        (0..gpu_view.lights.len())
-            .filter_map(|i| {
-                let [lx, ly, reach] = gpu_view.light_on_screen(&orbit, i, w, h)?;
-                let d = ((lx - x).powi(2) + (ly - y).powi(2)).sqrt();
-                (d <= reach + LIGHT_SLACK).then_some((i, d))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .and_then(|(i, _)| u32::try_from(i).ok())
+        st.scene.as_ref()?.light_at(x, y, st.window_size)
     }
 
     /// Light `index` in the studio: its middle on the window and how far its cube reaches (pixels).
@@ -2690,30 +2781,7 @@ impl CanvasSession {
         if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
             return;
         }
-        let mut st = self.shared.lock();
-        let (w, h) = st.window_size;
-        let Some(scene) = st.scene.as_mut() else { return };
-        let Some(view) = scene.view.as_ref() else { return };
-        let Some(orbit) = scene.studio_orbit() else { return };
-        let Some(turn) = unit_turn(orbit.rotation) else { return };
-        let Some(light) = scene.lights.get(index as usize).copied() else { return };
-        // The same projection as before, applied to the authored light alone.
-        // Do not construct a copy of all the converted lights merely to move one.
-        let [x, y, z] = view.moved_place(&orbit, [light.x, light.y, light.z], dx, dy, w, h);
-        if ![x, y, z].into_iter().all(f32::is_finite) {
-            return;
-        }
-        let moved = ModelLight { x, y, z, ..light }.sane();
-        if moved == light {
-            return;
-        }
-        let Some(slot) = scene.lights.get_mut(index as usize) else { return };
-        *slot = moved;
-        // The model is lit from now on as seen here. The position and this
-        // orientation are a single admitted edit, not two history receipts.
-        scene.light_turn = Some(turn);
-        scene.tell_view_light_turn();
-        self.point_lights_changed(&mut st);
+        self.move_point_light(&mut self.shared.lock(), index, dx, dy);
     }
 
     /// Whether the environment shows behind the model (else the canvas's surround).
@@ -5316,6 +5384,27 @@ pub struct ModelLight {
     pub intensity: f32,
 }
 
+/// A Rust-only desktop editing receipt for a light hit in one exact authored
+/// list. No saved ID, GPU resource, or strong reference to the model's bytes.
+#[derive(Clone)]
+pub struct DesktopModelLightOwner {
+    source: Weak<ModelSource>,
+    revision: u64,
+    index: u32,
+}
+
+impl DesktopModelLightOwner {
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    fn matches(&self, scene: &Scene) -> bool {
+        self.source.as_ptr() == Arc::as_ptr(&scene.source)
+            && scene.light_list_revision == Some(self.revision)
+            && scene.lights.get(self.index as usize).is_some()
+    }
+}
+
 /// A light added in the studio shines this strongly.
 const DEFAULT_INTENSITY: f32 = 0.35;
 
@@ -5446,6 +5535,37 @@ impl Scene {
             let first = self.view.as_ref()?.studio_orbit();
             Some(Orbit { rotation: self.light_turn.unwrap_or(first.rotation), ..first })
         })
+    }
+
+    fn light_owner(&self, index: u32) -> Option<DesktopModelLightOwner> {
+        self.lights.get(index as usize)?;
+        Some(DesktopModelLightOwner {
+            source: Arc::downgrade(&self.source),
+            revision: self.light_list_revision?,
+            index,
+        })
+    }
+
+    fn light_settings_at(&self, index: u32, (w, h): (u32, u32)) -> Option<(ModelLight, [f32; 3])> {
+        let view = self.view.as_ref()?;
+        let orbit = self.studio_orbit()?;
+        let light = *self.lights.get(index as usize)?;
+        let at = view.place_on_screen(&orbit, [light.x, light.y, light.z], w, h)?;
+        Some((light, at))
+    }
+
+    fn light_at(&self, x: f32, y: f32, (w, h): (u32, u32)) -> Option<u32> {
+        let view = self.view.as_ref()?;
+        let orbit = self.studio_orbit()?;
+        let gpu_view = self.lights_view(view);
+        (0..gpu_view.lights.len())
+            .filter_map(|i| {
+                let [lx, ly, reach] = gpu_view.light_on_screen(&orbit, i, w, h)?;
+                let d = ((lx - x).powi(2) + (ly - y).powi(2)).sqrt();
+                (d <= reach + LIGHT_SLACK).then_some((i, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .and_then(|(i, _)| u32::try_from(i).ok())
     }
 
     /// Geometry reads need only the same authored positions, not each light's
@@ -7676,6 +7796,70 @@ mod tests {
         assert_eq!(CanvasSession::open(path).unwrap().model_lights(), initial);
         eprintln!(
             "ACTUAL POINT LIGHT LIST AUTOSAVE EXECUTED: whole, single, add, duplicate, delete, restore, bounded no-ops"
+        );
+    }
+
+    #[test]
+    fn desktop_light_owner_receipt_checks_exact_source_and_list_before_each_mutation() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Owner".into(), 64).unwrap();
+        let lights = [
+            super::ModelLight { x: -3.0, y: 0.8, z: 0.5, hue: 0.1, saturation: 0.4, intensity: 0.5 },
+            super::ModelLight { x: 0.0, y: 0.8, z: 0.5, hue: 0.4, saturation: 0.6, intensity: 0.6 },
+            super::ModelLight { x: 3.0, y: 0.8, z: 0.5, hue: 0.8, saturation: 0.8, intensity: 0.7 },
+        ];
+        s.set_model_lights(lights.to_vec());
+        let owner_at = |index| s.shared.lock().scene.as_ref().unwrap().light_owner(index).unwrap();
+        let mut owner = owner_at(1);
+        s.set_model_lights(lights.to_vec());
+        s.set_model_light(1, lights[1]);
+        assert!(s.desktop_model_light_owner_is_current(&owner));
+        let before = owner.clone();
+        let changed = super::ModelLight { hue: 0.25, ..lights[1] };
+        assert!(s.desktop_set_model_light(&mut owner, changed));
+        assert!(s.desktop_model_light_owner_is_current(&owner));
+        assert!(!s.desktop_model_light_owner_is_current(&before));
+        assert_eq!(s.model_lights(), [lights[0], changed, lights[2]]);
+        assert!(s.desktop_set_model_light(&mut owner, changed), "same owner's no-op stays admitted");
+        let exact = s.model_lights();
+        // Changes which restore equal authored bytes must not revive the old
+        // receipt. The numeric index now/then belonging to someone else is
+        // neither a selection nor an authorization to mutate it.
+        s.delete_model_light(0);
+        s.set_model_lights(exact.clone());
+        let revision = s.edits();
+        assert!(!s.desktop_model_light_owner_is_current(&owner));
+        assert!(!s.desktop_move_model_light(&mut owner, 12.0, 4.0));
+        assert!(!s.desktop_set_model_light(&mut owner, lights[0]));
+        assert_eq!(s.desktop_duplicate_model_light(&owner), None);
+        assert!(!s.desktop_delete_model_light(&owner));
+        assert_eq!((s.model_lights(), s.edits()), (exact.clone(), revision));
+        let mut now = owner_at(1);
+        let other = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Other".into(), 64).unwrap();
+        other.set_model_lights(exact.clone());
+        assert!(!other.desktop_model_light_owner_is_current(&now));
+        assert!(!other.desktop_set_model_light(&mut now, lights[0]));
+        assert_eq!(other.model_lights(), exact);
+        assert_eq!(s.desktop_duplicate_model_light(&now), Some(true));
+        assert!(!s.desktop_model_light_owner_is_current(&now));
+        let full = owner_at(1);
+        assert_eq!(s.desktop_duplicate_model_light(&full), Some(false));
+        assert!(s.desktop_model_light_owner_is_current(&full));
+        assert!(s.desktop_delete_model_light(&full));
+        assert!(!s.desktop_model_light_owner_is_current(&full));
+
+        // Counter exhaustion is fail-closed, never a wrapping acceptance of
+        // an earlier revision. Legacy light APIs retain their behavior.
+        s.shared.lock().scene.as_mut().unwrap().light_list_revision = Some(u64::MAX);
+        let mut last = owner_at(0);
+        let change = super::ModelLight { intensity: 0.1, ..s.model_lights()[0] };
+        assert!(!s.desktop_set_model_light(&mut last, change));
+        assert_eq!(s.model_lights()[0], change);
+        assert!(!s.desktop_model_light_owner_is_current(&last));
+        assert!(s.shared.lock().scene.as_ref().unwrap().light_owner(0).is_none());
+        s.delete_model_light(0);
+        assert!(s.shared.lock().scene.as_ref().unwrap().light_owner(0).is_none());
+        eprintln!(
+            "NATIVE DESKTOP LIGHT RECEIPT EXECUTED: own edits, no-op, ABA, exact model, structural actions, counter exhaustion"
         );
     }
 

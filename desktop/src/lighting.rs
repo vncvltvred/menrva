@@ -11,7 +11,7 @@ use menrva_core::tr;
 
 use crate::scroll::ScrollArea;
 use egui::{Align2, Color32, Id, Order, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use menrva_core::{CanvasSession, ModelLight};
+use menrva_core::{CanvasSession, DesktopModelLightOwner, ModelLight};
 
 use crate::icons::{self, Icon};
 use crate::look::{Look, Weight, argb, dragged_by, pc, text};
@@ -145,14 +145,14 @@ struct Kept {
 /// A press in the view: the light it grabbed (none: the camera turns), where it last was and how
 /// far it has gone.
 struct Press {
-    grabbed: Option<u32>,
+    grabbed: Option<DesktopModelLightOwner>,
     start: Pos2,
     last: Pos2,
     travelled: f32,
 }
 
 impl Press {
-    fn new(grabbed: Option<u32>, start: Pos2) -> Self {
+    fn new(grabbed: Option<DesktopModelLightOwner>, start: Pos2) -> Self {
         Self { grabbed, start, last: start, travelled: 0.0 }
     }
 
@@ -172,11 +172,21 @@ impl Press {
         (moved != egui::Vec2::ZERO).then_some(moved)
     }
 
-    fn move_to(&mut self, session: &CanvasSession, at: Pos2, ppp: f32) {
-        let Some(d) = self.advance(at) else { return };
-        match self.grabbed {
-            Some(i) => session.move_model_light(i, d.x * ppp, d.y * ppp),
-            None => session.studio_turn(d.x * ppp, d.y * ppp),
+    fn move_to(&mut self, session: &CanvasSession, at: Pos2, ppp: f32) -> bool {
+        let movement = self.advance(at);
+        if let Some(owner) = self.grabbed.as_mut() {
+            // Even a below-slop click/release must retain the original
+            // list owner; do not retarget it to the occupant of that index.
+            if let Some(d) = movement {
+                session.desktop_move_model_light(owner, d.x * ppp, d.y * ppp)
+            } else {
+                session.desktop_model_light_owner_is_current(owner)
+            }
+        } else {
+            if let Some(d) = movement {
+                session.studio_turn(d.x * ppp, d.y * ppp);
+            }
+            true
         }
     }
 }
@@ -207,8 +217,8 @@ impl StudioPointer {
 pub struct LightingStudio {
     pub open: bool,
     environment_open: bool,
-    /// The light whose settings are showing.
-    light_open: Option<u32>,
+    /// The exact light visit whose settings are showing.
+    light_open: Option<DesktopModelLightOwner>,
     /// Only the same open light keeps a scroll position; a new visit starts at the title.
     settings_owner: Option<u32>,
     #[cfg(test)]
@@ -256,6 +266,7 @@ impl LightingStudio {
         self.light_open = None;
         self.settings_owner = None;
         self.press = None;
+        self.held = None;
     }
 
     /// Leaves the studio, keeping what was changed or (`keep` false) putting the lighting back.
@@ -325,21 +336,23 @@ impl LightingStudio {
                                             self.environment_open = false;
                                             self.light_open = None;
                                         } else {
-                                            let grabbed = session.model_light_at(p.x * ppp, p.y * ppp);
+                                            let grabbed = session.desktop_model_light_grab_at(p.x * ppp, p.y * ppp);
                                             self.press = Some(Press::new(grabbed, p));
                                         }
                                     }
                                 }
                                 StudioPointer::Move(p) => {
-                                    if let Some(press) = self.press.as_mut() {
-                                        press.move_to(session, p, ppp);
+                                    if self.press.as_mut().is_some_and(|press| !press.move_to(session, p, ppp)) {
+                                        self.press = None;
                                     }
                                 }
                                 StudioPointer::End(p) => {
                                     if let Some(mut press) = self.press.take() {
                                         // The last coordinate may have arrived only on release.
-                                        press.move_to(session, p, ppp);
-                                        if press.travelled <= SLOP {
+                                        if press.move_to(session, p, ppp) && press.travelled <= SLOP {
+                                            // A new visit can reuse the very same index and widget IDs.
+                                            self.settings_owner = None;
+                                            self.held = None;
                                             self.light_open = press.grabbed;
                                         }
                                     }
@@ -426,15 +439,16 @@ impl LightingStudio {
         if self.environment_open {
             self.environment_popover(ctx, look, session, screen);
         }
-        if let Some(i) = self.light_open {
-            match session.desktop_model_light_on_screen(i) {
-                Some((light, at)) => {
-                    let at = at.map(|v| v / ppp);
-                    if let Some(s) = self.light_settings(ctx, look, session, i, light, at, screen) {
-                        said = Some(s);
-                    }
+        if let Some(mut owner) = self.light_open.take() {
+            if let Some((light, at)) = session.desktop_model_light_settings(&owner) {
+                let at = at.map(|v| v / ppp);
+                let (notice, keep) = self.light_settings(ctx, look, session, &mut owner, light, at, screen);
+                if let Some(s) = notice {
+                    said = Some(s);
                 }
-                _ => self.light_open = None,
+                if keep {
+                    self.light_open = Some(owner);
+                }
             }
         }
         if crate::ui::escape(ctx) {
@@ -446,8 +460,10 @@ impl LightingStudio {
                 self.close(session, false);
             }
         }
-        if self.light_open.is_none() {
-            self.settings_owner = None;
+        if self.light_open.is_none() && self.settings_owner.take().is_some() {
+            // A stale settings visit cannot pass a held slider into another
+            // light's newly opened settings (the widget IDs are reused).
+            self.held = None;
         }
         said
     }
@@ -571,15 +587,19 @@ impl LightingStudio {
         ctx: &egui::Context,
         look: &mut Look,
         session: &CanvasSession,
-        index: u32,
+        owner: &mut DesktopModelLightOwner,
         light: ModelLight,
         at: [f32; 3],
         screen: Rect,
-    ) -> Option<&'static str> {
-        let LightSettingsPlace { rect, above, arrow_x } = light_settings_place(screen, at)?;
+    ) -> (Option<&'static str>, bool) {
+        let Some(LightSettingsPlace { rect, above, arrow_x }) = light_settings_place(screen, at) else {
+            return (None, true);
+        };
+        let index = owner.index();
         let reset = self.settings_owner != Some(index);
         self.settings_owner = Some(index);
         let mut said = None;
+        let mut keep = true;
         #[cfg(test)]
         let (mut action_rows, mut action_hits) = ([Rect::NOTHING; 2], [None; 2]);
         egui::Area::new(Id::unique("light settings"))
@@ -700,7 +720,7 @@ impl LightingStudio {
                             }
                             0.0
                         };
-                        if by != 0.0 {
+                        if by != 0.0 && keep {
                             let moved = by / (slider.width() - 2.0 * ends_in).max(1.0);
                             let v = (value + moved).clamp(0.0, 1.0);
                             let changed = match k {
@@ -708,7 +728,10 @@ impl LightingStudio {
                                 1 => ModelLight { saturation: v, ..light },
                                 _ => ModelLight { intensity: v, ..light },
                             };
-                            session.set_model_light(index, changed);
+                            if !session.desktop_set_model_light(owner, changed) {
+                                keep = false;
+                                self.held = None;
+                            }
                         }
                     }
                     let actions =
@@ -745,13 +768,13 @@ impl LightingStudio {
                             {
                                 action_hits[k] = Some(response.interact_rect);
                             }
-                            if response.clicked() {
+                            if response.clicked() && keep {
                                 if k == 0 {
-                                    session.delete_model_light(index);
-                                } else if !session.duplicate_model_light(index) {
+                                    session.desktop_delete_model_light(owner);
+                                } else if session.desktop_duplicate_model_light(owner) == Some(false) {
                                     said = Some(tr("A model can have four lights at most."));
                                 }
-                                self.light_open = None;
+                                keep = false;
                             }
                         }
                     }
@@ -790,7 +813,7 @@ impl LightingStudio {
                     });
                 }
             });
-        said
+        (said, keep)
     }
 }
 
@@ -972,7 +995,7 @@ mod tests {
             frame(&mut studio, vec![Event::PointerMoved(light), button(light, true)]);
             frame(&mut studio, vec![button(light, false)]);
             frame(&mut studio, Vec::new());
-            assert_eq!(studio.light_open, Some(0));
+            assert_eq!(studio.light_open.as_ref().map(DesktopModelLightOwner::index), Some(0));
             let layout = studio.settings_geometry.unwrap();
             assert!(screen.contains_rect(layout.rect));
             assert!(layout.rect.contains_rect(layout.viewport));
@@ -1038,7 +1061,7 @@ mod tests {
             frame(&mut studio, vec![Event::PointerMoved(light), button(light, true)]);
             frame(&mut studio, vec![button(light, false)]);
             frame(&mut studio, Vec::new());
-            assert_eq!(studio.light_open, Some(0));
+            assert_eq!(studio.light_open.as_ref().map(DesktopModelLightOwner::index), Some(0));
             assert_eq!(studio.settings_geometry.unwrap().offset, 0.0);
             let hits = scroll(&mut studio, &mut frame);
             let delete = hits[0].center();
@@ -1053,14 +1076,14 @@ mod tests {
     #[test]
     fn studio_drag_counts_the_whole_first_displacement_without_changing_click_path_slop() {
         let from = pos2(20.0, 30.0);
-        let mut press = Press::new(Some(2), from);
+        let mut press = Press::new(None, from);
         assert_eq!(press.advance(from + vec2(3.0, 1.0)), None);
         assert_eq!(press.advance(from + vec2(6.0, 2.0)), None);
         assert_eq!(press.travelled, SLOP);
         assert_eq!(press.advance(from + vec2(9.0, 3.0)), Some(vec2(9.0, 3.0)));
         assert_eq!(press.advance(from + vec2(12.0, 4.0)), Some(vec2(3.0, 1.0)));
         assert_eq!(press.advance(from + vec2(12.0, 4.0)), None);
-        assert_eq!(Press::new(Some(2), from).advance(from + vec2(12.0, 4.0)), Some(vec2(12.0, 4.0)));
+        assert_eq!(Press::new(None, from).advance(from + vec2(12.0, 4.0)), Some(vec2(12.0, 4.0)));
 
         // A bent path can exceed the click slop even if it comes back to
         // the press point. Crossing with zero net movement sends no motion.
@@ -1069,6 +1092,139 @@ mod tests {
         assert_eq!(looped.advance(from), None);
         assert_eq!(looped.travelled, 10.0);
         assert_eq!(looped.advance(from + vec2(1.0, 0.0)), Some(vec2(1.0, 0.0)));
+    }
+
+    #[test]
+    fn native_lighting_studio_grab_and_settings_reject_a_replaced_authored_list() {
+        let Ok(gpu) = menrva_gpu::Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE LIGHT EDIT OWNER GPU");
+        };
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+        let session =
+            CanvasSession::open_model(obj.to_vec(), "plane.obj".into(), Vec::new(), "Plane".into(), 64).unwrap();
+        session.use_gpu(gpu.clone());
+        let size = (800, 900);
+        session.show_in(size.0, size.1);
+        let lights = [
+            ModelLight { x: -3.0, y: 0.8, z: 0.5, hue: 0.1, saturation: 0.4, intensity: 0.5 },
+            ModelLight { x: 0.0, y: 0.8, z: 0.5, hue: 0.4, saturation: 0.6, intensity: 0.6 },
+            ModelLight { x: 3.0, y: 0.8, z: 0.5, hue: 0.8, saturation: 0.8, intensity: 0.7 },
+        ];
+        session.set_model_lights(lights.to_vec());
+        let mut studio = LightingStudio::default();
+        studio.begin(&session);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("native light editor owner"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        session.draw(
+            &target.create_view(&Default::default()),
+            format,
+            size,
+            menrva_engine::profile::Profile::Srgb,
+            std::time::Instant::now(),
+        );
+        gpu.flush();
+        let (ctx, mut look) = (egui::Context::default(), Look::default());
+        crate::look::install_fonts(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(size.0 as f32, size.1 as f32));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut frame = |studio: &mut LightingStudio, events| {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                studio.show(ui.ctx(), &mut look, &session);
+            });
+            out.textures_delta.clear();
+        };
+        let point = |i| {
+            let p = session.model_light_on_screen(i).unwrap();
+            let at = pos2(p[0], p[1]);
+            assert!(screen.contains(at) && at.y > BAR_HEIGHT);
+            assert_eq!(session.model_light_at(at.x, at.y), Some(i));
+            at
+        };
+        let receipt = || {
+            let lights = session.model_lights();
+            let positions = (0..lights.len()).map(|i| session.model_light_on_screen(i as u32)).collect::<Vec<_>>();
+            (lights, positions, session.edits())
+        };
+        frame(&mut studio, Vec::new());
+        frame(&mut studio, Vec::new());
+        for (drag, aba) in [(false, false), (true, false), (true, true)] {
+            session.set_model_lights(lights.to_vec());
+            let b = point(1);
+            frame(&mut studio, vec![Event::PointerMoved(b), button(b, true)]);
+            assert_eq!(
+                studio.press.as_ref().and_then(|p| p.grabbed.as_ref()).map(DesktopModelLightOwner::index),
+                Some(1)
+            );
+            session.delete_model_light(0); // B -> 0, C -> 1
+            if aba {
+                session.set_model_lights(lights.to_vec());
+            }
+            let current = receipt();
+            let end = if drag { b + vec2(12.0, 4.0) } else { b };
+            // The final displacement may arrive only on release. Neither
+            // this nor a below-slop click can act on the new row occupant.
+            frame(&mut studio, vec![button(end, false)]);
+            assert_eq!(receipt(), current);
+            assert!(studio.press.is_none() && studio.light_open.is_none());
+            frame(&mut studio, Vec::new());
+        }
+
+        // A fresh, genuine drag still crosses slop and updates its own
+        // receipt across multiple events rather than canceling itself.
+        session.set_model_lights(lights.to_vec());
+        let b = point(1);
+        frame(&mut studio, vec![Event::PointerMoved(b), button(b, true)]);
+        frame(&mut studio, vec![Event::PointerMoved(b + vec2(12.0, 4.0))]);
+        frame(&mut studio, vec![button(b + vec2(20.0, 5.0), false)]);
+        let moved = session.model_lights();
+        assert_eq!((moved[0], moved[2]), (lights[0], lights[2]));
+        assert_ne!(moved[1], lights[1]);
+        let new_b = point(1);
+        assert!((new_b.x - b.x - 20.0).abs() < 0.03 && (new_b.y - b.y - 5.0).abs() < 0.03);
+        assert!(studio.light_open.is_none());
+        frame(&mut studio, Vec::new());
+
+        // A real click opens B's settings. Press its actually painted Delete
+        // action, then shift the list externally before releasing the action.
+        frame(&mut studio, vec![Event::PointerMoved(new_b), button(new_b, true)]);
+        frame(&mut studio, vec![button(new_b, false)]);
+        frame(&mut studio, Vec::new());
+        assert_eq!(studio.light_open.as_ref().map(DesktopModelLightOwner::index), Some(1));
+        let delete = studio.settings_geometry.unwrap().hits[0].expect("visible settings action").center();
+        frame(&mut studio, vec![Event::PointerMoved(delete), button(delete, true)]);
+        session.delete_model_light(0);
+        let current = receipt();
+        frame(&mut studio, vec![button(delete, false)]);
+        assert_eq!(receipt(), current, "stale settings cannot delete C");
+        assert!(studio.light_open.is_none() && studio.held.is_none());
+        frame(&mut studio, Vec::new());
+
+        // The new occupant is selectable only through a fresh visit; settings
+        // geometry must be admitted against that newly captured list.
+        let c = point(1);
+        frame(&mut studio, vec![Event::PointerMoved(c), button(c, true)]);
+        frame(&mut studio, vec![button(c, false)]);
+        frame(&mut studio, Vec::new());
+        assert_eq!(studio.light_open.as_ref().map(DesktopModelLightOwner::index), Some(1));
+        assert_eq!(session.model_lights(), current.0);
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE LIGHT EDIT OWNER EXECUTED: stale click, drag, ABA and settings action; fresh multi-event drag and visit"
+        );
     }
 
     #[test]
@@ -1209,7 +1365,11 @@ mod tests {
         frame(&mut studio, Vec::new());
         frame(&mut studio, vec![Event::PointerMoved(start), button(start, true)]);
         frame(&mut studio, vec![button(start + vec2(6.0, 2.0), false)]);
-        assert_eq!(studio.light_open, Some(0), "exact Manhattan threshold still clicks");
+        assert_eq!(
+            studio.light_open.as_ref().map(DesktopModelLightOwner::index),
+            Some(0),
+            "exact Manhattan threshold still clicks"
+        );
         compare(&light_at(), &before);
         studio.light_open = None;
         frame(&mut studio, Vec::new());

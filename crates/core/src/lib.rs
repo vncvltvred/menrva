@@ -576,6 +576,8 @@ pub use scroll::{
 };
 pub use selection::{SelectionDisplay, SelectionJoin};
 
+/// Rust-only desktop editing receipt for an authored light and list revision.
+pub use scene3d::DesktopModelLightOwner;
 /// Rust-only selected normal-map study and its immutable source receipt.
 pub use scene3d::{ModelNormalMapStudy, ModelNormalMapStudyError};
 /// Rust-only camera receipt for deferred desktop submesh pictures.
