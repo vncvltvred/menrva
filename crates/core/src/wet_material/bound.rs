@@ -972,7 +972,7 @@ fn time_edit(
         ..WetReceipt::default()
     };
     if !canvas
-        .commit_bound_oil_material_region_from_read(
+        .commit_bound_oil_material_time_region_from_read(
             gpu,
             doc,
             layer,

@@ -24,6 +24,25 @@ pub fn is_oil_kind(kind: u32) -> bool {
 fn fail(why: &str) -> GpuError {
     GpuError::Failed(why.to_owned())
 }
+fn invalid_material_owner() -> GpuError {
+    fail("Invalid, stale or busy oil material region owner")
+}
+
+/// Actual semantic cause, supplied by the core owner rather than inferred
+/// from equal raw bytes. A net same-tick material exchange may be metadata-only.
+#[derive(Clone, Copy)]
+enum OilMaterialEvent {
+    Edit,
+    Time,
+}
+impl OilMaterialEvent {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Edit => "Oil material edit",
+            Self::Time => "Oil material time",
+        }
+    }
+}
 
 /// The seven plane RGB triples concatenate to 21 bytes per cell:
 /// [mobile0 LE16,fixed0 LE16,...,mobile4 LE16,fixed4 LE16,reserved0].
@@ -387,6 +406,7 @@ impl Canvas {
             planes,
             None,
             None,
+            OilMaterialEvent::Edit,
         )
     }
     /// Explicit kind4 transaction; typed source owners belong to core.
@@ -414,6 +434,7 @@ impl Canvas {
             planes,
             None,
             Some(material),
+            OilMaterialEvent::Edit,
         )
     }
 
@@ -446,6 +467,42 @@ impl Canvas {
             planes,
             Some(source),
             Some(material),
+            OilMaterialEvent::Edit,
+        )
+    }
+
+    /// Explicit witnessed model-time successor. Only the chronological core
+    /// owner computes elapsed model time. Equal pixel bytes alone never
+    /// identify a time advance; unchanged-stock paint turnover is an edit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_bound_oil_material_time_region_from_read(
+        &mut self,
+        gpu: &Gpu,
+        doc: &Document,
+        layer: LayerId,
+        expected_canvas: u64,
+        expected_version: u64,
+        rect: IRect,
+        visible: &[u8],
+        planes: &[Vec<u8>],
+        material: MaterialBinding,
+        source: &OilMaterialRead,
+    ) -> Result<bool, GpuError> {
+        if material.cohorts().is_none() || source.binding.as_ref().is_none_or(|b| b.cohorts().is_none()) {
+            return Err(invalid_material_owner());
+        }
+        self.commit_oil_material_region_inner(
+            gpu,
+            doc,
+            layer,
+            expected_canvas,
+            expected_version,
+            rect,
+            visible,
+            planes,
+            Some(source),
+            Some(material),
+            OilMaterialEvent::Time,
         )
     }
 
@@ -476,6 +533,7 @@ impl Canvas {
             planes,
             Some(source),
             None,
+            OilMaterialEvent::Edit,
         )
     }
 
@@ -492,6 +550,7 @@ impl Canvas {
         planes: &[Vec<u8>],
         source: Option<&OilMaterialRead>,
         material: Option<MaterialBinding>,
+        event: OilMaterialEvent,
     ) -> Result<bool, GpuError> {
         let kind = if material.is_some() { STORE_OIL_BOUND } else { STORE_OIL_MATERIAL };
         let full = self.full();
@@ -527,7 +586,7 @@ impl Canvas {
             || self.catching_up
             || self.stores.iter().any(|(id, s)| *id != layer && is_oil_kind(s.kind))
         {
-            return Err(fail("Invalid, stale or busy oil material region owner"));
+            return Err(invalid_material_owner());
         }
         let existing = self.stores.get(&layer).cloned();
         let fresh = existing.is_none();
@@ -618,10 +677,11 @@ impl Canvas {
             }
             let old = existing.ok_or_else(|| fail("No actual material owner"))?;
             // Exact metadata-only event still admitted for witnessed bound
-            // owners. Equal raw and visible bytes do not erase actual age.
+            // owners. Equal raw and visible bytes do not erase actual age
+            // or typed net export. Neither determines the semantic cause.
             self.push_step(Step {
                 made: 0,
-                name: Some("Oil material time".into()),
+                name: Some(event.name().into()),
                 doc: None,
                 pixels: Vec::new(),
                 selection: None,
@@ -710,7 +770,7 @@ impl Canvas {
         };
         self.push_step(Step {
             made: 0,
-            name: Some("Oil material edit".into()),
+            name: Some(event.name().into()),
             doc: None,
             pixels: snapshots,
             selection: None,
