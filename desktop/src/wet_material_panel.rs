@@ -182,6 +182,12 @@ impl WetMaterialPanel {
             if active.bundle_cohesion > 0 {
                 ui.small(format!("{}: {}", tr("Paired bristle cohesion (virtual)"), active.bundle_cohesion));
             }
+            if active.bristle_drag_guidance > 0 {
+                ui.small(format!("{}: {}", tr("Bristle-guided drag (virtual)"), active.bristle_drag_guidance));
+                if active.drag == 0 {
+                    ui.small(tr("Bristle guidance is inactive while directional drag is zero."));
+                }
+            }
             if active.native_paper_contact {
                 ui.small(tr("Native paper contact active"));
             }
@@ -282,6 +288,7 @@ impl WetMaterialPanel {
         if !self.draft.continuous_contact {
             self.draft.ribbon_strain = 0;
             self.draft.bundle_cohesion = 0;
+            self.draft.bristle_drag_guidance = 0;
             self.draft.pressure_squeeze = 0;
             self.draft.relief_contact = 0;
         }
@@ -328,6 +335,15 @@ impl WetMaterialPanel {
         control(ui, &mut self.draft.pigment_crowding, tr("Pigment crowding (virtual)"));
         ui.small(tr("Optional local flow and pickup resistance from the actual stored mobile pigment-to-binder proportion. Stronger crowding retains pigment-rich material while binder-rich material responds more readily. Fixed paint, fresh deposition, and chemical age remain independent. Zero retains the original response. This is not a measured viscosity or pigment volume concentration."));
         control(ui, &mut self.draft.drag, tr("Directional drag"));
+        ui.add_enabled_ui(self.draft.continuous_contact, |ui| {
+            control(ui, &mut self.draft.bristle_drag_guidance, tr("Bristle-guided drag (virtual)"));
+        });
+        if self.draft.bristle_drag_guidance > 0 {
+            ui.small(tr("Guides existing directional drag toward the final deformed contact ellipses, not a fixed brush angle. The same signed cardinal budget is shared; no directional motion from stationary touch, no rerouting from blocked faces, and no extra paint. Zero keeps the original direction. This is a virtual geometric preference, not measured fluid mobility."));
+            if self.draft.drag == 0 {
+                ui.small(tr("Bristle guidance is inactive while directional drag is zero."));
+            }
+        }
         control(ui, &mut self.draft.leveling, tr("Leveling"));
         control(ui, &mut self.draft.film_depth_flow, tr("Mobile-film depth response (virtual)"));
         ui.small(tr("Stronger depth response resists leveling and outward pressure squeeze in thin mobile paint, relative to a virtual reference of 4096 stock units per cell. Thick mobile paint at or above the reference is unchanged; fixed relief does not count as mobile depth. Directional drag, pickup, deposition, and curing remain independent. Zero preserves the original response. This is not measured thickness or a calibrated fluid solver."));

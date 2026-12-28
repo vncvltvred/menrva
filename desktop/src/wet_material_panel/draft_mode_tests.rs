@@ -14,6 +14,7 @@ fn chosen() -> WetSettings {
         continuous_contact: true,
         ribbon_strain: 300,
         bundle_cohesion: 673,
+        bristle_drag_guidance: 831,
         relief_contact: 456,
         pigment_crowding: 333,
         film_depth_flow: 357,
@@ -162,6 +163,7 @@ fn native_continuous_contact_controls_clear_cohesion_without_touching_canvas() {
     panel.draft = draft;
     let out = frame(&mut panel, vec![]);
     assert!(visible(&out, tr("Paired bristle cohesion (virtual)")).is_some());
+    assert!(visible(&out, tr("Bristle-guided drag (virtual)")).is_some());
     // The actual continuous-contact checkbox owns all dependent geometry.
     let at = visible(&out, tr("Continuous bristle contact")).unwrap();
     frame(&mut panel, pointer(at, true));
@@ -171,6 +173,7 @@ fn native_continuous_contact_controls_clear_cohesion_without_touching_canvas() {
         continuous_contact: false,
         ribbon_strain: 0,
         bundle_cohesion: 0,
+        bristle_drag_guidance: 0,
         pressure_squeeze: 0,
         relief_contact: 0,
         pressure_paper_reach: false,

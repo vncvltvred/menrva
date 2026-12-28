@@ -158,6 +158,46 @@ tension, measured fibre elasticity, or infer wetness from stored stock. More
 physical paint does not necessarily imply more clustering. The original
 session defaults and document format remain unchanged.
 
+## Bristle-guided directional drag (optional)
+
+With continuous bristles enabled, **Bristle-guided drag (virtual)** gradually
+biases the existing directional movement of mobile stock toward the actual
+final contact ellipses. This is independent of the separate direction-dependent
+ribbon strain: the latter deforms geometry, while guidance reads that already
+deformed, bounded canvas-space geometry for the existing transport request.
+Each engaged ellipse contributes its normalized squared radii anisotropy,
+weighted by its own final area and engagement. Circular or exactly cancelling
+orientations supply no directional preference. The aggregate traceless
+descriptor has norm at most one. Multiplying the actual signed settled
+tangent by a symmetric virtual matrix with eigenvalues between 0.5 and 1.5
+then renormalizing preserves one original cardinal budget, not the matrix's
+potential magnitude gain. The integer cardinal weights sum to 1024 for
+nonzero motion; both kernels still divide the original responsive local
+drag offer between admissible faces. Blocked/full directed offers are not
+renormalized onto other faces: their unused credit stays with the donor.
+Other explicitly active mechanisms may still use their independent accepted
+face requests within the original shared cap.
+The shared original stock, receiver capacity, crowding, viscosity, yield
+and chemistry-owned age workability limits remain authoritative. Guidance
+adds no fresh material, time, pressure, opacity or extra flow mechanism.
+Stationary contact or drag zero cannot generate motion from guidance.
+Leveling, squeeze, and any explicitly chosen volatile-gradient drive remain
+the independent existing mechanisms. A zero setting uses the exact original
+tangent path without calculating a tensor. Only continuous bristles have
+this authority; cached tips and ordinary RGB painting are unchanged.
+
+The conceptual precedent is anisotropic hydrodynamic mobility, particularly
+[Bazant and Vinogradova (2008)](https://doi.org/10.1017/S002211200800356X),
+who derive oriented interfacial mobility tensors for textured boundaries.
+Their physical slip condition concerns surface stress and fluid velocity,
+not these virtual lobe shapes. [Kusumaatmaja et al.
+(2008)](https://doi.org/10.1021/la800649a) observed history-dependent
+directional drop morphology on corrugated surfaces, including elongation
+both parallel and transverse to grooves. Consequently we do not claim
+an ellipse uniquely predicts actual oil mobility, slip length, brush fluid
+traction or wetting. The matrix bound and strength here are authored virtual
+art controls, not measured constitutive parameters or a solved fluid PDE.
+
 ## Durable state
 
 The retained Wet Material store uses a new kind-3 carrier, distinct from
