@@ -313,6 +313,13 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Bumped when artworks are saved, so thumbnails reload. */
     var galleryVersion by mutableStateOf(0)
         private set
+
+    private val galleryListingOwner = GalleryListingOwner()
+    var galleryListingPending by mutableStateOf(false)
+        private set
+    var galleryListingIncomplete by mutableStateOf(false)
+        private set
+
     var opening by mutableStateOf(false)
         private set
 
@@ -2954,25 +2961,71 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         brought.notice?.let { message = it }
     }
 
-    fun refreshGallery() {
-        viewModelScope.launch {
-            val stack = openStack
-            val entries = withContext(Dispatchers.IO) { store.list(stack?.dir ?: store.root) }
-            galleryEntries = entries
-            artworks = entries.filterIsInstance<Artwork>()
-            // an emptied stack closes
-            if (stack != null && entries.isEmpty()) {
-                openStack = null
-                refreshGallery()
+    /** All list routes enter here on Main, before their native read starts. */
+    private fun beginGalleryListing(): GalleryListingOwner.Request {
+        galleryListingPending = true
+        return galleryListingOwner.begin(galleryDir, openStack != null, screen, session)
+    }
+
+    private fun invalidateGalleryListing() {
+        galleryListingOwner.invalidate()
+        galleryListingPending = false
+    }
+
+    private fun publishGalleryEntries(entries: List<hex.vncvltvred.menrva.gallery.GalleryEntry>) {
+        galleryEntries = entries
+        artworks = entries.filterIsInstance<Artwork>()
+    }
+
+    private suspend fun readGalleryListing(request: GalleryListingOwner.Request): List<hex.vncvltvred.menrva.gallery.GalleryEntry>? {
+        val listing = withContext(Dispatchers.IO) {
+            runCatching { store.listWithStatus(request.folder) }
+                .onFailure { AppLog.e(TAG, "reading the gallery", it) }.getOrNull()
+        }
+        val outcome = galleryListingOwner.finish(request, galleryDir, openStack != null, screen, session, listing)
+            ?: return null
+        galleryListingPending = false
+        return when (outcome) {
+            GalleryListingOwner.Outcome.ReturnToRoot -> {
+                navigateGallery(null)
+                null
+            }
+            GalleryListingOwner.Outcome.Unreadable -> {
+                galleryListingIncomplete = true
+                null
+            }
+            is GalleryListingOwner.Outcome.Show -> {
+                galleryListingIncomplete = outcome.incomplete
+                publishGalleryEntries(outcome.entries)
+                outcome.entries
             }
         }
+    }
+
+    fun refreshGallery() {
+        val request = beginGalleryListing()
+        viewModelScope.launch { readGalleryListing(request) }
         // the home screen's widget shows the artwork worked on last
         viewModelScope.launch(Dispatchers.IO) { hex.vncvltvred.menrva.gallery.RecentArtworkWidget.refresh(getApplication<Application>()) }
     }
 
-    fun showStack(s: hex.vncvltvred.menrva.gallery.Stack?) {
+    private fun navigateGallery(s: hex.vncvltvred.menrva.gallery.Stack?) {
+        invalidateGalleryListing()
         openStack = s
+        galleryListingIncomplete = false
+        // The exact admitted root stack row already carries its children for the opening
+        // animation. Returning to the root cannot reuse the old stack's visible rows.
+        publishGalleryEntries(s?.artworks.orEmpty())
         refreshGallery()
+    }
+
+    fun showStack(s: hex.vncvltvred.menrva.gallery.Stack?) {
+        if (screen != Screen.GALLERY || session != null) return
+        if (s == null) {
+            if (openStack != null) navigateGallery(null)
+        } else if (openStack == null && galleryEntries.any { it === s }) {
+            navigateGallery(s)
+        }
     }
 
     /**
@@ -3930,10 +3983,9 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** The artwork just imported into [dir] opened, the gallery zooming into its cell. */
     private suspend fun openImported(dir: File) {
-        val entries = withContext(Dispatchers.IO) { store.list(galleryDir) }
-        galleryEntries = entries
-        artworks = entries.filterIsInstance<Artwork>()
-        artworks.firstOrNull { it.dir.name == dir.name }?.let { openArtwork(it) }
+        val entries = readGalleryListing(beginGalleryListing()) ?: return
+        if (screen != Screen.GALLERY || session != null) return
+        entries.filterIsInstance<Artwork>().firstOrNull { it.dir.absolutePath == dir.absolutePath }?.let { openArtwork(it) }
     }
 
     /**
@@ -4701,13 +4753,14 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** [e] dragged to [to] in the gallery or stack showing (its place in the list without it), out of its stack if it was in one. */
     fun moveInGallery(e: hex.vncvltvred.menrva.gallery.GalleryEntry, to: Int) {
-        // at once, so the cells move as the finger lifts
+        // A spring-opened stack can receive an artwork from another container. Capture the
+        // current destination, and retire a pre-move read before the optimistic cells move.
+        val into = galleryDir
+        invalidateGalleryListing()
         val shown = galleryEntries.filter { it.dir != e.dir }.toMutableList()
         shown.add(to.coerceIn(0, shown.size), e)
-        galleryEntries = shown
-        artworks = shown.filterIsInstance<Artwork>()
+        publishGalleryEntries(shown)
         viewModelScope.launch {
-            val into = galleryDir
             withContext(Dispatchers.IO) { store.move(e, to, into) }
             refreshGallery()
         }
@@ -4867,6 +4920,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         closeChannelTray()
         activeModelThumbnailOwner.revoke()
         resetSubmeshThumbnails()
+        invalidateGalleryListing()
         session = null
         wideColorWindow = false
         artworkDir = null
@@ -4877,17 +4931,12 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.GALLERY
         forgetReference()
         closingSaves.incrementAndGet()
+        val earlyListing = if (saved) beginGalleryListing() else null
         viewModelScope.launch {
             try {
                 backInGallery(
                     saved,
-                    list = {
-                        val entries = withContext(Dispatchers.IO) { store.list(openStack?.dir ?: store.root) }
-                        if (screen == Screen.GALLERY) {
-                            galleryEntries = entries
-                            artworks = entries.filterIsInstance<Artwork>()
-                        }
-                    },
+                    list = { earlyListing?.let { readGalleryListing(it) } },
                     tidy = {
                         withContext(Dispatchers.IO) {
                             // (saved: its autosave ended already; left without saving: it ends now)
@@ -4919,6 +4968,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** Gallery Recovery, once what is being saved is kept: artworks the gallery can't show stacked as Recovered Artworks. */
     suspend fun recoverLostArtworks() {
         while (closingSaves.get() > 0) kotlinx.coroutines.delay(100)
+        invalidateGalleryListing()
         withContext(Dispatchers.IO) { store.recoverLost() }
         galleryVersion++
         refreshGallery()
@@ -5280,6 +5330,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         }
         s.useColourHistory(colourHistory)
         materialRecoveryMessage = null
+        invalidateGalleryListing()
         session = s
         reopenedSeen = s.reopenedAfterLoss()
         val model = s.modelInfo()

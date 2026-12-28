@@ -7,6 +7,14 @@ import java.io.File
 import hex.vncvltvred.menrva.core.ArtworkStore as CoreArtworkStore
 import hex.vncvltvred.menrva.core.GalleryEntry as CoreGalleryEntry
 
+/** The native inventory's positive projection and its admission status. */
+internal data class GalleryListingResult(
+    val entries: List<GalleryEntry>,
+    val complete: Boolean,
+    val emptyStack: Boolean,
+    val missingStack: Boolean,
+)
+
 /** Something the gallery shows: an artwork, or a stack of them. */
 sealed interface GalleryEntry {
     val dir: File
@@ -65,6 +73,12 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
 
     /** What is in [at] (the gallery, or a stack's folder) in its order; empty stacks go away. */
     fun list(at: File = root): List<GalleryEntry> = core.list(folder(at)).map(::entry)
+
+    /** Full Gallery needs to distinguish an incomplete projection from an actually emptied stack. */
+    internal fun listWithStatus(at: File = root): GalleryListingResult {
+        val listing = core.listWithStatus(folder(at))
+        return GalleryListingResult(listing.entries.map(::entry), listing.complete, listing.emptyStack, listing.missingStack)
+    }
 
     /** The artwork changed last, in the gallery or a stack (each is saved when it is left). */
     fun mostRecent(): Artwork? = core.mostRecent()?.let(::artwork)

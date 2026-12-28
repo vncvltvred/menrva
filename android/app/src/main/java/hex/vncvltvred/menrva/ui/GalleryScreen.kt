@@ -335,8 +335,14 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                 val stackFrom = remember(stack) { stack?.let { stackCellAt[it.dir.name] } }
                 val leaving = transition.targetState == androidx.compose.animation.EnterExitState.PostExit
                 if (entries.isEmpty()) {
+                    val current = !leaving && stack?.dir == vm.openStack?.dir
+                    val empty = when {
+                        current && vm.galleryListingPending -> tr("Reading…")
+                        current && vm.galleryListingIncomplete -> tr("the folder can't be read")
+                        else -> tr("Tap + to start a new canvas")
+                    }
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(tr("Tap + to start a new canvas"), color = Pc.GalleryText, fontSize = 17.sp)
+                        Text(empty, color = Pc.GalleryText, fontSize = 17.sp)
                     }
                 } else {
                     val cell = cellSize(screenWidth, columns)
