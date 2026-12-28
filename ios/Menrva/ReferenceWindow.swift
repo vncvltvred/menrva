@@ -138,6 +138,7 @@ final class ReferenceTool {
             window.setOn(false)
             return
         }
+        model.cancelReferencePick(from: window)
         window.cancelPictureImport()
         model.session.removeReferenceWindow(index: window.index)
         for w in windows where w.index > window.index {
@@ -313,7 +314,10 @@ final class ReferencePane: Identifiable {
     /// Shown, it fades in where it is; hidden, it fades out.
     func setOn(_ on: Bool) {
         guard acceptsInteraction else { return }
-        if self.on != on { previewReads.revokeVisit() }
+        if self.on != on {
+            previewReads.revokeVisit()
+            model.cancelReferencePick(from: self)
+        }
         if !on { cancelPictureImport() }
         withAnimation(on ? Motion.referenceFadeIn : Motion.referenceFadeOut) { self.on = on }
         keep()
@@ -324,7 +328,10 @@ final class ReferencePane: Identifiable {
 
     func setMode(_ next: ReferenceMode) {
         guard acceptsInteraction else { return }
-        if mode != next { previewReads.revokeVisit() }
+        if mode != next {
+            previewReads.revokeVisit()
+            model.cancelReferencePick(from: self)
+        }
         mode = next
         keep()
         refresh()
@@ -437,6 +444,7 @@ final class ReferencePane: Identifiable {
                 }
                 // The real session already holds the PNG and reset image view in one revision.
                 _ = self.pictureCustody.finish(request, accepted: true)
+                model.cancelReferencePick(from: self)
                 self.image = picture
                 self.imageView = ReferenceView(zoom: 1, x: 0, y: 0)
             }
@@ -447,6 +455,7 @@ final class ReferencePane: Identifiable {
 
     func clear() {
         guard model.reference.owns(self), !model.canvasInfoLeaving else { return }
+        model.cancelReferencePick(from: self)
         cancelPictureImport()
         pictureCustody.clear()
         image = nil
@@ -529,8 +538,9 @@ final class ReferencePane: Identifiable {
     /// The eyedropper over the picture at `place` (`referencePicturePoint`'s: its point, and how many
     /// of its pixels a point spans), the finger at `at` on the screen: the colour there and what is
     /// around it.
-    func pick(_ picture: UIImage, _ place: [Float], at: CGPoint, pen: Bool) {
-        guard let image = picture.cgImage, place.count >= 3 else { return }
+    func pick(_ picture: UIImage, _ place: [Float], at: CGPoint, pen: Bool, gesture: UUID) {
+        guard model.ownsReferencePick(from: self, gesture: gesture),
+              let image = picture.cgImage, place.count >= 3 else { return }
         let x = min(max(Int(place[0]), 0), image.width - 1)
         let y = min(max(Int(place[1]), 0), image.height - 1)
         // as much of the picture as the loupe's window shows, around the point
@@ -538,7 +548,9 @@ final class ReferencePane: Identifiable {
         let left = min(max(x - n / 2, 0), image.width - n)
         let top = min(max(y - n / 2, 0), image.height - n)
         let around = image.cropping(to: CGRect(x: left, y: top, width: n, height: n)).map { UIImage(cgImage: $0) }
-        model.pickFromReference(around, rgb: Self.rgb(of: image, x: x, y: y), at: at, pen: pen)
+        model.pickFromReference(
+            around, rgb: Self.rgb(of: image, x: x, y: y), at: at, pen: pen, from: self, gesture: gesture
+        )
     }
 
     /// An asynchronous callback runs only for a retained, shown pane of the captured session.
@@ -669,6 +681,7 @@ struct ReferenceWindow: View {
 
     private func touches(at: CGPoint) -> some View {
         ReferenceTouches(
+            pane: ObjectIdentifier(tool),
             hold: Double(Gestures.shared.delay(.eyedropper)),
             canPick: tool.shown != nil,
             onTap: { tool.toggleBars() },
@@ -678,19 +691,23 @@ struct ReferenceWindow: View {
                     tool.pinch(Self.sizes(area, shown), from: from, to: to, spread: spread)
                 }
             },
-            onPick: { point, area, pen in
+            onPickBegin: { gesture in
+                guard tool.shown != nil else { return false }
+                return model.beginReferencePick(from: tool, gesture: gesture)
+            },
+            onPick: { gesture, point, area, pen in
                 guard let shown = tool.shown else { return }
                 let place = referencePicturePoint(
                     view: tool.view, sizes: Self.sizes(area, shown), x: Float(point.x), y: Float(point.y)
                 )
                 if let place {
-                    tool.pick(shown, place, at: CGPoint(x: at.x + point.x, y: at.y + point.y), pen: pen)
+                    tool.pick(
+                        shown, place, at: CGPoint(x: at.x + point.x, y: at.y + point.y), pen: pen, gesture: gesture
+                    )
                 }
             },
-            onPickEnd: {
-                if model.picking != nil {
-                    model.finishPick()
-                }
+            onPickEnd: { gesture, commit in
+                model.finishReferencePick(from: tool, gesture: gesture, commit: commit)
             }
         )
     }
@@ -902,15 +919,18 @@ struct ReferenceWindow: View {
 /// finger held still for the eyedropper's delay picks a colour from it, following the finger until
 /// it lets go. They never reach the canvas under the window.
 private struct ReferenceTouches: UIViewRepresentable {
+    let pane: ObjectIdentifier
     let hold: Double
     let canPick: Bool
     let onTap: () -> Void
     let onDoubleTap: () -> Void
     /// Their middle from, to, how many times as far apart, and the picture's area.
     let onMove: (CGPoint, CGPoint, CGFloat, CGSize) -> Void
-    /// Where it picks, the picture's area, and whether the Pencil (not a finger) holds it.
-    let onPick: (CGPoint, CGSize, Bool) -> Void
-    let onPickEnd: () -> Void
+    let onPickBegin: (UUID) -> Bool
+    /// The hold, where it picks, the picture's area, and whether the Pencil holds it.
+    let onPick: (UUID, CGPoint, CGSize, Bool) -> Void
+    /// The exact hold, and whether it ended normally rather than being cancelled.
+    let onPickEnd: (UUID, Bool) -> Void
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var touches: ReferenceTouches
@@ -922,6 +942,8 @@ private struct ReferenceTouches: UIViewRepresentable {
         private var fingers = 0
         /// The hold for the eyedropper is the Pencil's.
         private var pencil = false
+        private var pickGesture: UUID?
+        private var pickFinish: ((UUID, Bool) -> Void)?
 
         init(_ touches: ReferenceTouches) {
             self.touches = touches
@@ -943,6 +965,7 @@ private struct ReferenceTouches: UIViewRepresentable {
         }
 
         func update(_ next: ReferenceTouches) {
+            if touches.pane != next.pane || !next.canPick { endPick(commit: false) }
             touches = next
             held.minimumPressDuration = max(next.hold, 0.05)
             held.isEnabled = next.canPick
@@ -992,12 +1015,33 @@ private struct ReferenceTouches: UIViewRepresentable {
 
         @objc func picked(_ recognizer: UILongPressGestureRecognizer) {
             switch recognizer.state {
-            case .began, .changed:
-                touches.onPick(recognizer.location(in: view), view.bounds.size, pencil)
-            case .ended, .cancelled, .failed:
-                touches.onPickEnd()
+            case .began:
+                endPick(commit: false)
+                let gesture = UUID()
+                guard touches.onPickBegin(gesture) else { return }
+                pickGesture = gesture
+                pickFinish = touches.onPickEnd
+                touches.onPick(gesture, recognizer.location(in: view), view.bounds.size, pencil)
+            case .changed:
+                guard let gesture = pickGesture else { return }
+                touches.onPick(gesture, recognizer.location(in: view), view.bounds.size, pencil)
+            case .ended:
+                endPick(commit: true)
+            case .cancelled, .failed:
+                endPick(commit: false)
             default:
                 break
+            }
+        }
+
+        /// Use the initiating closure even if SwiftUI has since supplied a new view value.
+        func endPick(commit: Bool) {
+            let gesture = pickGesture
+            let finish = pickFinish
+            pickGesture = nil
+            pickFinish = nil
+            if let gesture, let finish {
+                finish(gesture, commit)
             }
         }
     }
@@ -1013,5 +1057,9 @@ private struct ReferenceTouches: UIViewRepresentable {
 
     func updateUIView(_: UIView, context: Context) {
         context.coordinator.update(self)
+    }
+
+    static func dismantleUIView(_: UIView, coordinator: Coordinator) {
+        coordinator.endPick(commit: false)
     }
 }

@@ -168,6 +168,10 @@ final class CanvasModel {
     /// being read.
     @ObservationIgnored private var heldPick: CanvasPick?
     @ObservationIgnored private var shownPick: CanvasPick?
+    /// A Reference hold belongs to one actual pane and one recognizer gesture, not its index.
+    @ObservationIgnored private var referencePick: (pane: ObjectIdentifier, gesture: UUID)?
+    /// An accepted Reference hold retires any older, no-longer-shown native canvas read.
+    @ObservationIgnored private var referencePickEpoch = UUID()
     /// A stroke held still and snapped to a shape; `quickShapeEditing` shows its handles.
     private(set) var quickShape: QuickShapeInfo?
     /// The core's touches take the handles only while they show: a touch on one drags it.
@@ -2975,6 +2979,7 @@ final class CanvasModel {
     /// Moves the eyedropper to window point (`x`, `y`), shown there at once, and reads what is shown
     /// there off the main thread; points that arrive meanwhile replace each other.
     func pick(x: Float, y: Float) {
+        discardReferencePick()
         let pick: CanvasPick
         if let held = heldPick {
             pick = held
@@ -3004,11 +3009,12 @@ final class CanvasModel {
         pick.wanted = nil
         let session = session
         let side = pickSide
+        let epoch = referencePickEpoch
         DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             let seen = session.pick(x: x, y: y, side: side)
             let image = seen.flatMap { Self.opaqueImage(ThumbnailImage(width: $0.side, height: $0.side, rgba: $0.pixels)) }
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.referencePickEpoch == epoch else { return }
                 if let seen, !pick.cancelled {
                     // (only what it says: the finger has gone on)
                     let before = pick.seen
@@ -3025,20 +3031,64 @@ final class CanvasModel {
         }
     }
 
+    /// Admit one Reference hold. An existing canvas hold (including its final read) keeps its
+    /// ownership; a newer actual Reference hold replaces an earlier Reference hold.
+    func beginReferencePick(from pane: ReferencePane, gesture: UUID) -> Bool {
+        guard reference.owns(pane), pane.on, !canvasInfoLeaving,
+              UIApplication.shared.applicationState != .background,
+              heldPick == nil, shownPick == nil else { return false }
+        referencePick = (pane: ObjectIdentifier(pane), gesture: gesture)
+        referencePickEpoch = UUID()
+        picking = nil
+        return true
+    }
+
+    private func matchesReferencePick(from pane: ReferencePane, gesture: UUID) -> Bool {
+        referencePick?.pane == ObjectIdentifier(pane) && referencePick?.gesture == gesture
+    }
+
+    func ownsReferencePick(from pane: ReferencePane, gesture: UUID) -> Bool {
+        matchesReferencePick(from: pane, gesture: gesture) && reference.owns(pane) &&
+            pane.on && !canvasInfoLeaving && UIApplication.shared.applicationState != .background
+    }
+
     /// The eyedropper over the reference window's picture, the finger at `at` on the screen: what
     /// it sees there, already read.
-    func pickFromReference(_ image: UIImage?, rgb: UInt32?, at: CGPoint, pen: Bool) {
+    func pickFromReference(_ image: UIImage?, rgb: UInt32?, at: CGPoint, pen: Bool, from pane: ReferencePane, gesture: UUID) {
+        guard ownsReferencePick(from: pane, gesture: gesture) else { return }
         // on the Pencil's tip, as on the canvas; clear above a finger
-        shownPick = nil
         picking = PickState(
             x: Float(at.x * pixels), y: Float(at.y * pixels), image: image, rgb: rgb, fromReference: true,
             lift: pen ? 0 : fingerLoupeLift
         )
     }
 
-    /// The eyedropper lets go: its colour becomes the current one (a quick tap ends before the
-    /// colour under it has been read: it is taken once it has).
+    private func discardReferencePick() {
+        guard referencePick != nil else { return }
+        referencePick = nil
+        if picking?.fromReference == true { picking = nil }
+    }
+
+    /// A pane's removal or source change retires only its own hold, never a later pane's loupe.
+    func cancelReferencePick(from pane: ReferencePane) {
+        guard referencePick?.pane == ObjectIdentifier(pane) else { return }
+        discardReferencePick()
+    }
+
+    func finishReferencePick(from pane: ReferencePane, gesture: UUID, commit: Bool) {
+        guard matchesReferencePick(from: pane, gesture: gesture) else { return }
+        let live = ownsReferencePick(from: pane, gesture: gesture)
+        let shown = picking
+        discardReferencePick()
+        guard commit, live, let shown, shown.fromReference else { return }
+        pickNext = false
+        takePick(shown)
+    }
+
+    /// The canvas eyedropper lets go: its colour becomes the current one (a quick tap ends before
+    /// the colour under it has been read: it is taken once it has). It cannot finish a Reference hold.
     func finishPick() {
+        guard referencePick == nil else { return }
         pickNext = false
         if let pick = heldPick {
             heldPick = nil
@@ -3046,9 +3096,6 @@ final class CanvasModel {
             if !pick.reading {
                 endPick(pick)
             }
-        } else if let shown = picking, shown.fromReference {
-            takePick(shown)
-            picking = nil
         }
     }
 
@@ -3075,6 +3122,7 @@ final class CanvasModel {
     }
 
     func cancelPick() {
+        guard referencePick == nil else { return }
         heldPick?.cancelled = true
         shownPick?.cancelled = true
         heldPick = nil
