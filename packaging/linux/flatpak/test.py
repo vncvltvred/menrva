@@ -208,6 +208,14 @@ elif tool == "flatpak":
     elif args[:3] == ["--user", "uninstall", "--noninteractive"]:
         assert args[3:] == [app] and Path("dependency-tested").is_file()
         Path("uninstalled").touch()
+        if fault == "bundle-replaced-after-test":
+            Path(bundle).write_bytes(b"foreign replacement")
+        if fault == "bundle-missing-after-test":
+            Path(bundle).unlink()
+        if fault == "bundle-identical-new-owner":
+            former = Path(bundle).read_bytes()
+            Path(bundle).rename(Path(bundle + ".old"))
+            Path(bundle).write_bytes(former)
         if fault == "uninstall-failed":
             raise SystemExit(9)
         if fault != "uninstall-noop":
@@ -248,6 +256,19 @@ def native_attempt(root, arch, fault, wanted):
         assert (artifacts / "apps-before.txt").read_text().splitlines().count(selected) == 1
         assert selected not in (artifacts / "apps-after.txt").read_text().splitlines()
         assert (artifacts / "qualification.txt").is_file()
+        assert (artifacts / "bundle-sha256.txt").is_file()
+        assert (artifacts / "bundle-owner.txt").is_file()
+        marker = "      - name: Recheck exact qualified bundle before upload"
+        start = workflow.index("        run: |\n", workflow.index(marker))+len("        run: |\n")
+        gate = "\n".join(line[10:] for line in workflow[start:workflow.index("      - uses: actions/upload-artifact", start)].splitlines() if line.startswith("          "))
+        def upload_gate():
+            return subprocess.run(["bash","-c",gate],cwd=root,env=env,capture_output=True,text=True).returncode
+        assert upload_gate() == 0
+        bundle_path = artifacts / f"menrva-1.2.3-beta.2-{arch}.flatpak"
+        bundle_path.write_bytes(b"changed after qualification")
+        assert upload_gate() != 0
+        bundle_path.unlink()
+        assert upload_gate() != 0
         assert (artifacts / "runtime-commit.txt").read_text() == "a"*64 + "\n"
         assert (artifacts / "sdk-commit.txt").read_text() == "b"*64 + "\n"
         assert (artifacts / "application-commit.txt").read_text() == "c"*64 + "\n"
@@ -260,6 +281,7 @@ def native_attempt(root, arch, fault, wanted):
         assert not (artifacts / "installed-identity.txt").exists(), fault
         assert not (artifacts / "application-commit.txt").exists(), fault
         if fault not in {"version-failed", "dependency-missing", "runtime-drift-after-test",
+                         "bundle-replaced-after-test", "bundle-missing-after-test", "bundle-identical-new-owner",
                          "app-drift-after-test", "uninstall-failed", "uninstall-noop", "missing-app-before",
                          "duplicate-app-before", "list-failed-before", "list-failed-after",
                          "list-warning-before", "list-warning-after"}:
@@ -285,6 +307,7 @@ with tempfile.TemporaryDirectory(prefix="menrva-flatpak-deployment-") as td:
                       "wrong-app-ref", "wrong-app-arch", "wrong-app-commit", "wrong-app-runtime",
                       "wrong-app-sdk", "failed-app-query", "version-failed", "dependency-missing",
                       "runtime-drift-after-test", "app-drift-after-test", "uninstall-failed",
+                      "bundle-replaced-after-test", "bundle-missing-after-test", "bundle-identical-new-owner",
                       "uninstall-noop", "missing-app-before", "duplicate-app-before",
                       "list-failed-before", "list-failed-after", "list-warning-before", "list-warning-after"):
             native_attempt(root / (arch + "-" + fault), arch, fault, False)

@@ -101,8 +101,21 @@ jobs:
           require_runtimes
           app_commit="$(ostree --repo=local-repo rev-parse "$app_ref")"
           [[ "$app_commit" =~ ^[0-9a-f]{64}$ ]] || fail 'Missing exact exported Flatpak commit'
+          [[ ! -e "$bundle" && ! -L "$bundle" ]] || fail 'Flatpak bundle destination must be fresh'
           flatpak build-bundle --arch="$ARCH" local-repo "$bundle" "$id" master
+          [[ -f "$bundle" && ! -L "$bundle" && -s "$bundle" ]] || fail 'Missing regular Flatpak bundle'
+          bundle_digest="$(sha256sum -- "$bundle")" || fail 'Could not digest exported bundle'
+          bundle_owner="$(stat -c '%d:%i:%s:%y:%z' -- "$bundle")" || fail 'Could not identify exported bundle'
+          require_bundle() {
+            local observed owner
+            [[ -f "$bundle" && ! -L "$bundle" && -s "$bundle" ]] || fail 'Qualified Flatpak bundle disappeared'
+            observed="$(sha256sum -- "$bundle")" || fail 'Could not digest qualified bundle'
+            owner="$(stat -c '%d:%i:%s:%y:%z' -- "$bundle")" || fail 'Could not identify qualified bundle'
+            [[ "$observed" == "$bundle_digest" && "$owner" == "$bundle_owner" ]] || fail 'Flatpak bundle changed during qualification'
+          }
+          require_bundle
           flatpak --user install --noninteractive --bundle "$bundle"
+          require_bundle
 
           require_app() {
             local info
@@ -134,11 +147,26 @@ jobs:
           require_app_count before 1
           flatpak --user uninstall --noninteractive "$app_ref"
           require_app_count after 0
+          require_bundle
+          printf '%s\n' "$bundle_digest" > artifacts/bundle-sha256.txt
+          printf '%s\n' "$bundle_owner" > artifacts/bundle-owner.txt
           printf '%s\n' "$runtime_commit" > artifacts/runtime-commit.txt
           printf '%s\n' "$sdk_commit" > artifacts/sdk-commit.txt
           printf '%s\n' "$app_commit" > artifacts/application-commit.txt
           printf '%s %s\n' "$app_ref" "$app_commit" "$runtime_ref" "$runtime_commit" "$sdk_ref" "$sdk_commit" > artifacts/installed-identity.txt
           printf 'Baseline native bundle install, exact app/runtime identity, version and ELF dependency test passed. GUI, portal roundtrip, WebKit and helper features unqualified.\n' > artifacts/qualification.txt
+      - name: Recheck exact qualified bundle before upload
+        env:
+          ARCH: ${{ matrix.arch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="artifacts/menrva-$MENRVA_FLATPAK_VERSION-$ARCH.flatpak"
+          [[ -f "$bundle" && ! -L "$bundle" && -s "$bundle" ]]
+          digest="$(sha256sum -- "$bundle")"
+          owner="$(stat -c '%d:%i:%s:%y:%z' -- "$bundle")"
+          [[ "$digest" == "$(cat artifacts/bundle-sha256.txt)" ]]
+          [[ "$owner" == "$(cat artifacts/bundle-owner.txt)" ]]
       - uses: actions/upload-artifact@v4
         with:
           name: flatpak-baseline-${{ matrix.arch }}
