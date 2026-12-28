@@ -3194,8 +3194,14 @@ impl MeshView {
         if reach.is_empty() {
             return Some(Vec::new());
         }
-        let tile = (side / FOOTPRINT_TILES).max(8).next_multiple_of(8);
+        let tile = footprint_tile(side);
         let across = side.div_ceil(tile);
+        // A partial footprint is not safe for a commit's undo snapshot.
+        // If admission ever changes, refuse rather than mark outside the
+        // fixed storage or silently omit tiles on the fragment path.
+        if !(1..=FOOTPRINT_TILES).contains(&across) {
+            return None;
+        }
         // from a multiple of 8 each way, so each group of the shader's lies within one tile
         let (ox, oy) = ((reach.x0.max(0) as u32) & !7, (reach.y0.max(0) as u32) & !7);
         let (w, h) = ((reach.x1.max(0) as u32).saturating_sub(ox), (reach.y1.max(0) as u32).saturating_sub(oy));
@@ -3470,6 +3476,13 @@ impl MeshView {
     }
 }
 
+/// At least the ceiling of side / tile-count, rounded up to a whole
+/// compute workgroup (8 texels). Rounding the quotient down first used
+/// to admit grids wider than the fixed marks texture and bit buffer.
+fn footprint_tile(side: u32) -> u32 {
+    side.div_ceil(FOOTPRINT_TILES).max(8).next_multiple_of(8)
+}
+
 /// The marks' bytes: a bit for each of the most tiles there can be.
 const FOOTPRINT_BYTES: u64 = (FOOTPRINT_TILES * FOOTPRINT_TILES / 8) as u64;
 
@@ -3659,7 +3672,9 @@ impl FootprintMarks {
     /// The tiles of `stroke` that hold anything within `region` (as the shader takes it), `across`
     /// to a row, as the compute pass marks them (a bit each); none if the GPU can't tell.
     fn marked(&self, gpu: &Gpu, stroke: &wgpu::TextureView, region: &[u32; 8], across: u32) -> Option<Vec<u32>> {
-        let across = across.min(FOOTPRINT_TILES);
+        if !(1..=FOOTPRINT_TILES).contains(&across) || region[5] != across {
+            return None;
+        }
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(region));
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("stroke footprint marks"),
@@ -7575,6 +7590,169 @@ mod tests {
         assert_eq!(before, (24, 24, 2));
         assert_eq!(after, (24, 4, 2), "two exact internal island groups, two temporary selected groups");
         assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn projected_footprint_grid_covers_every_admitted_side_in_fixed_storage() {
+        let mut former_overflow = 0;
+        for side in 64u32..=4096 {
+            let old = (side / FOOTPRINT_TILES).max(8).next_multiple_of(8);
+            let tile = footprint_tile(side);
+            let across = side.div_ceil(tile);
+            assert!(tile >= 8 && tile.is_multiple_of(8));
+            assert!((1..=FOOTPRINT_TILES).contains(&across), "side {side}, tile {tile}");
+            let corner = (side - 1) / tile;
+            assert_eq!(corner, across - 1);
+            assert!(u64::from(corner * across + corner) < FOOTPRINT_BYTES * 8);
+            if side.div_ceil(old) <= FOOTPRINT_TILES {
+                assert_eq!(tile, old, "previously supported grid must retain its exact tile stride");
+            } else {
+                former_overflow += 1;
+                assert_eq!(tile, old + 8);
+            }
+        }
+        assert_eq!(former_overflow, 465);
+        assert_eq!(footprint_tile(256), 8);
+        assert_eq!(footprint_tile(257), 16);
+        assert_eq!(footprint_tile(287), 16);
+        assert_eq!(footprint_tile(288), 16);
+        assert_eq!(footprint_tile(513), 24);
+    }
+
+    fn native_projected_last_texel_footprint_and_history(gpu: &Gpu) {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        const SCREEN: u32 = 64;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\n\
+             usemtl Paint\nf 1/1/1 2/2/1 3/3/1 4/4/1\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mesh.parts.len(), 1);
+        let stroke = gpu.texture_with_data(
+            &wgpu::TextureDescriptor {
+                label: Some("actual opaque red screen source"),
+                size: wgpu::Extent3d { width: SCREEN, height: SCREEN, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ALBEDO,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            &[255u8, 0, 0, 255].repeat((SCREEN * SCREEN) as usize),
+        );
+        let source = stroke.create_view(&Default::default());
+        for (side, corner) in [(256u32, 248), (257, 256), (287, 272), (288, 272), (513, 504)] {
+            let mut view = MeshView::with_samples(gpu, &mesh, side, ALBEDO, 1);
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            let mut mask = vec![0; (side * side) as usize];
+            *mask.last_mut().unwrap() = 255;
+            view.within = Some(material_source(gpu, side, &mask).unwrap());
+            let mut doc = Document::new(side, side);
+            doc.background_visible = false;
+            let mut paint = Canvas::new(gpu, &doc).unwrap();
+            let id = doc.current();
+            paint.render(gpu, &mut doc, None);
+            let blank = vec![0u8; (side * side * 4) as usize];
+            assert_eq!(paint.read_layer(gpu, id).unwrap(), blank);
+            let mut one = blank.clone();
+            one[(side * side * 4 - 4) as usize..].copy_from_slice(&[255, 0, 0, 255]);
+            let style = StrokeStyle::new(StrokeTool::Paint, [1.0, 0.0, 0.0], 1.0);
+            // A real projected full chart, restricted by a mask to only its
+            // last texel. The broad geometric stroke bounds intentionally
+            // remain; the footprint alone tells Canvas what history to keep.
+            let project = |view: &mut MeshView, paint: &mut Canvas| {
+                paint.begin_drawn_stroke(id, style);
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("actual admitted last texel"),
+                });
+                let reach = view.project_stroke(
+                    gpu,
+                    &mut encoder,
+                    0,
+                    &source,
+                    IRect::from_size(SCREEN, SCREEN),
+                    SCREEN,
+                    SCREEN,
+                    paint.stroke_target(),
+                );
+                gpu.queue.submit([encoder.finish()]);
+                assert_eq!(reach, IRect::from_size(side, side));
+                let footprint = view.footprint(gpu, paint.stroke_view(), reach).unwrap();
+                paint.stroke_drawn(reach);
+                (reach, footprint)
+            };
+            let (reach, footprint) = project(&mut view, &mut paint);
+            let want = vec![IRect::new(corner, corner, side as i32, side as i32)];
+            assert_eq!(footprint, want, "whole last tile at texture side {side}");
+            // Also exercise workgroup origin alignment with a reach that
+            // names only the last texel, rather than the whole chart.
+            let last = side as i32 - 1;
+            assert_eq!(
+                view.footprint(gpu, paint.stroke_view(), IRect::new(last, last, last + 1, last + 1)),
+                Some(want)
+            );
+            assert_eq!(view.footprint(gpu, paint.stroke_view(), IRect::EMPTY), Some(Vec::new()));
+            if let Some(frag) = view.footprint_marks.as_ref() {
+                // A malformed future caller must refuse an unrepresentable
+                // grid, not truncate it and claim a complete undo footprint.
+                assert!(frag.marked(gpu, paint.stroke_view(), &[0, 0, 1, 1, 8, 33, 0, 0], 33).is_none());
+                assert!(frag.marked(gpu, paint.stroke_view(), &[0, 0, 1, 1, 8, 33, 0, 0], 32).is_none());
+            }
+            let before = paint.steps_made();
+            paint.end_stroke_within(footprint);
+            paint.render(gpu, &mut doc, None);
+            assert_eq!(paint.steps_made(), before + 1);
+            assert_eq!(paint.read_layer(gpu, id).unwrap(), one, "actual one-pixel paint at side {side}");
+            assert!(paint.undo_step().is_some());
+            paint.undo();
+            paint.render(gpu, &mut doc, None);
+            assert_eq!(paint.read_layer(gpu, id).unwrap(), blank, "all RGBA bytes restored at side {side}");
+            assert!(paint.redo_step().is_some());
+            paint.redo();
+            paint.render(gpu, &mut doc, None);
+            assert_eq!(paint.read_layer(gpu, id).unwrap(), one, "all RGBA bytes reproduced at side {side}");
+
+            // A truly empty admitted stroke has no footprint, does not
+            // change the prior one-pixel artwork, and adds no undo step.
+            *mask.last_mut().unwrap() = 0;
+            view.within = Some(material_source(gpu, side, &mask).unwrap());
+            let previous = paint.undo_step();
+            let steps = paint.steps_made();
+            let (empty_reach, empty) = project(&mut view, &mut paint);
+            assert_eq!(empty_reach, reach);
+            assert!(empty.is_empty());
+            paint.end_stroke_within(empty);
+            paint.render(gpu, &mut doc, None);
+            assert_eq!(paint.steps_made(), steps);
+            assert_eq!(paint.undo_step(), previous);
+            assert_eq!(paint.read_layer(gpu, id).unwrap(), one);
+            assert_eq!(gpu.errors(), 0);
+        }
+        eprintln!("NATIVE PROJECTED LAST-PIXEL FOOTPRINT AND EXACT UNDO EXECUTED: compute={}", gpu.computes());
+    }
+
+    #[test]
+    fn native_projected_last_texel_footprint_compute_and_undo() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE LAST-TEXEL COMPUTE: no headless GPU");
+        };
+        if !gpu.computes() {
+            return eprintln!("SKIPPED NATIVE LAST-TEXEL COMPUTE: no compute support");
+        }
+        native_projected_last_texel_footprint_and_history(&gpu);
+    }
+
+    #[test]
+    fn native_projected_last_texel_footprint_fragment_and_undo() {
+        let Ok(gpu) = Gpu::headless_old() else {
+            return eprintln!("SKIPPED NATIVE LAST-TEXEL FRAGMENT: no old GPU");
+        };
+        assert!(!gpu.computes());
+        native_projected_last_texel_footprint_and_history(&gpu);
     }
 
     #[test]
