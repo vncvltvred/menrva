@@ -1551,7 +1551,7 @@ mod tests {
         bar.track.focus = Some(focus + 1);
         bar.track.slide = None;
         let third_card = card(focus + 2);
-        click(&mut frame, &mut bar, pos2(third_card.left() + 0.125, third_card.center().y));
+        click(&mut bar, pos2(third_card.left() + 0.125, third_card.center().y));
         assert_eq!(bar.held, (2, 0));
         assert_eq!(session.desktop_animation_snapshot().unwrap().current, Some(2));
         assert_eq!(std::fs::read(&manifest).unwrap(), original);
