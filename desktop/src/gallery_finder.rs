@@ -1988,7 +1988,13 @@ mod tests {
             };
             let refresh = search.refresh;
             let mut output = ctx.clone().run_ui(raw, |ui| search.show(ui.ctx(), root.root(), refresh));
-            let textures = output.textures_delta.set.iter().filter(|(_, delta)| delta.image.size() == [2, 1]).count();
+            let textures = output
+                .textures_delta
+                .set
+                .iter()
+                .flat_map(|(_, deltas)| deltas.iter())
+                .filter(|delta| delta.image.size() == [2, 1])
+                .count();
             output.textures_delta.clear();
             textures
         };
