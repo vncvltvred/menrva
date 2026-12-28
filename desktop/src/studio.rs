@@ -841,6 +841,8 @@ pub enum Asked {
 
 type PartImages = [egui::ColorImage; 2];
 
+const COMBINED_PREVIEW_ATTEMPTS: u8 = 3;
+const COMBINED_PREVIEW_RETRY: Duration = Duration::from_millis(250);
 const PART_PREVIEW_ATTEMPTS: u8 = 3;
 const PART_PREVIEW_RETRY: Duration = Duration::from_millis(250);
 
@@ -922,6 +924,12 @@ struct PartPreviewJob {
 type PartPreviewProbe = Box<dyn FnMut(bool, Option<&menrva_core::ThumbnailImage>) + Send>;
 
 #[cfg(test)]
+enum CombinedPreviewFault {
+    SpawnRejected,
+    Disconnected,
+}
+
+#[cfg(test)]
 enum PartPreviewFault {
     SpawnRejected,
     Disconnected,
@@ -966,6 +974,10 @@ pub struct Studio {
     preview_due: Option<Instant>,
     preview_drawing: Option<(u64, std::sync::mpsc::Receiver<Option<egui::ColorImage>>)>,
     preview_generation: u64,
+    /// Initial admission and bounded retries of this combined generation.
+    preview_attempts: u8,
+    #[cfg(test)]
+    preview_fault: Option<CombinedPreviewFault>,
     #[cfg(test)]
     preview_presented: Option<u64>,
     parts_drawing: Option<PartPreviewJob>,
@@ -1142,9 +1154,18 @@ impl Studio {
             self.preview_presented = None;
         }
         self.preview_due = Some(due);
+        self.preview_attempts = 0;
         self.parts_stale = self.dual;
         self.parts_attempts = 0;
         self.parts_retry_at = None;
+    }
+
+    /// Restore only the current combined demand. Its existing visible-page
+    /// admission gate decides whether to request the next wake; a hidden
+    /// page may retain the due time without repainting anything.
+    fn combined_preview_failed(&mut self) {
+        self.preview_due =
+            (self.preview_attempts < COMBINED_PREVIEW_ATTEMPTS).then(|| Instant::now() + COMBINED_PREVIEW_RETRY);
     }
 
     fn part_preview_failed(&mut self, ctx: &egui::Context) {
@@ -1161,21 +1182,23 @@ impl Studio {
     fn read_previews(&mut self, ctx: &egui::Context, session: &Arc<CanvasSession>) {
         use std::sync::mpsc::TryRecvError;
         if let Some((generation, rx)) = &self.preview_drawing {
-            match rx.try_recv() {
-                Ok(image) => {
-                    if *generation == self.preview_generation
-                        && let Some(i) = image
-                    {
+            let receipt = rx.try_recv();
+            if matches!(&receipt, Err(TryRecvError::Empty)) {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            } else {
+                let generation = *generation;
+                self.preview_drawing = None;
+                if generation == self.preview_generation {
+                    if let Ok(Some(i)) = receipt {
                         self.preview = Some(ctx.load_texture("studio preview", i, egui::TextureOptions::LINEAR));
                         #[cfg(test)]
                         {
-                            self.preview_presented = Some(*generation);
+                            self.preview_presented = Some(generation);
                         }
+                    } else {
+                        self.combined_preview_failed();
                     }
-                    self.preview_drawing = None;
                 }
-                Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(50)),
-                Err(TryRecvError::Disconnected) => self.preview_drawing = None,
             }
         }
         if let Some(job) = &self.parts_drawing {
@@ -1233,7 +1256,29 @@ impl Studio {
                 return;
             }
             self.preview_due = None;
-            self.preview_drawing = brush_preview(session).map(|rx| (self.preview_generation, rx));
+            self.preview_attempts += 1;
+            #[cfg(not(test))]
+            let job = brush_preview(session);
+            #[cfg(test)]
+            let job = match self.preview_fault.take() {
+                Some(CombinedPreviewFault::SpawnRejected) => None,
+                Some(CombinedPreviewFault::Disconnected) => {
+                    let (sender, result) = std::sync::mpsc::channel();
+                    drop(sender);
+                    Some(result)
+                }
+                None => brush_preview(session),
+            };
+            self.preview_drawing = job.map(|rx| (self.preview_generation, rx));
+            if self.preview_drawing.is_none() {
+                self.combined_preview_failed();
+                // This branch is admitted only on the visible Preview page.
+                // Unlike a completed receipt above, it has already passed
+                // the due-time check for this frame.
+                if let Some(due) = self.preview_due {
+                    ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+                }
+            }
         } else if parts {
             // Cards use the same revision, same full sample resolutions and actual native
             // brush renderer, not a synthetic thumbnail. Both are drawn on one worker.
@@ -1475,6 +1520,7 @@ impl Studio {
         self.parts_retry_at = None;
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.preview_due = None;
+        self.preview_attempts = 0;
         self.parts_stale = false;
         // Retain pending receivers until they finish so reopening cannot stack workers.
     }
@@ -4883,6 +4929,208 @@ mod tests {
         );
         assert_eq!(gpu.errors(), 0);
         println!("NATIVE STUDIO DUAL CANCELLED BETWEEN PARTS LATEST PAIR AND COMMITTED STROKE EXECUTED");
+    }
+
+    #[test]
+    fn native_studio_combined_preview_current_failures_retry_with_bounded_visible_demand() {
+        let gpu = menrva_gpu::Gpu::headless().expect("native combined preview GPU");
+        let session = CanvasSession::new(64, 64);
+        session.use_gpu(gpu.clone());
+        session.show_in(180, 180);
+        let plain = session
+            .brush_library()
+            .into_iter()
+            .flat_map(|s| s.brushes)
+            .find(|b| b.name == "Round Pen")
+            .expect("actual stock brush");
+        assert!(session.select_brush_by_id(plain.id));
+        let at =
+            |x: f32, t: f64| PenSample { x, y: 90., pressure: 1., tilt: 0., orientation: 0., roll: 0., time_ms: t };
+        session.stroke_begin(PointerKind::Stylus, vec![at(65., 0.)]);
+        session.stroke_add(vec![at(90., 8.)]);
+        session.stroke_end(vec![at(115., 16.)]);
+        let layer = session.layers()[0].id;
+        let original = session.copy_layer_contents(layer).expect("actual committed artwork");
+        assert!(original.rgba.chunks_exact(4).any(|p| p[3] != 0));
+        let edits = session.edits();
+        let undo = session.info().can_undo;
+
+        let ctx = egui::Context::default();
+        crate::look::install_fonts(&ctx);
+        // Observe every repaint call made by this scheduler invocation, not
+        // the aggregate window repaint (other controls may animate).
+        let repaint = Arc::new(std::sync::Mutex::new(Vec::<Duration>::new()));
+        ctx.set_repaint_observer({
+            let repaint = repaint.clone();
+            move |info| repaint.lock().unwrap().push(info.delay)
+        });
+        let mut studio = Studio::default();
+        studio.begin(&ctx, &session, None);
+        assert!(!studio.dual);
+        let saved = session.saved_brush_library();
+        let page = PAGES.iter().position(|p| p.name == "Preview").unwrap();
+        let hidden = PAGES.iter().position(|p| p.name == "Stroke Path").unwrap();
+        studio.tab = page;
+
+        let time = std::cell::Cell::new(0.);
+        let tick = |studio: &mut Studio| {
+            time.set(time.get() + 1.0 / 60.0);
+            let mut requested = Vec::new();
+            let output = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 700.))),
+                    time: Some(time.get()),
+                    ..Default::default()
+                },
+                |ui| {
+                    repaint.lock().unwrap().clear();
+                    // Actual same scheduler, without another UI's pad/animation
+                    // repaint requests or a wall-clock retry deadline race.
+                    studio.read_previews(ui.ctx(), &session);
+                    requested = repaint.lock().unwrap().clone();
+                    if studio.tab == page {
+                        let painter = ui.painter().clone();
+                        let card = Rect::from_min_size(pos2(10., 10.), vec2(360., 110.));
+                        let image = painter.add(egui::Shape::Noop);
+                        PreviewCardPaint { painter, image, card }.finish(
+                            studio.preview.as_ref(),
+                            studio.preview_due.is_some() || studio.preview_drawing.is_some(),
+                        );
+                    }
+                },
+            );
+            (output, requested)
+        };
+        let allow_retry = |studio: &mut Studio, attempts: u8| {
+            assert_eq!(studio.preview_attempts, attempts);
+            assert!(studio.preview_due.is_some() && studio.preview_drawing.is_none());
+            studio.preview_due = Some(Instant::now() + Duration::from_secs(30));
+            let (_, requested) = tick(studio);
+            assert_eq!(studio.preview_attempts, attempts);
+            assert!(studio.preview_drawing.is_none());
+            assert!(requested.iter().any(|delay| *delay > Duration::from_secs(20)));
+            studio.preview_due = Some(Instant::now() - Duration::from_secs(1));
+        };
+        let settle = |studio: &mut Studio| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let output = tick(studio);
+                if studio.preview_drawing.is_none() {
+                    return output;
+                }
+                assert!(Instant::now() < deadline, "actual combined worker did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let generation = studio.preview_generation;
+        studio.preview_fault = Some(CombinedPreviewFault::SpawnRejected);
+        let (failed, requested) = tick(&mut studio);
+        assert_eq!(studio.preview_generation, generation);
+        assert_eq!(studio.preview_attempts, 1);
+        assert!(studio.preview.is_none());
+        assert!(drawn(&failed.shapes, tr("Updating…")).is_some());
+        assert!(requested.iter().any(|delay| !delay.is_zero() && *delay <= COMBINED_PREVIEW_RETRY));
+        allow_retry(&mut studio, 1);
+        studio.preview_fault = Some(CombinedPreviewFault::Disconnected);
+        tick(&mut studio);
+        assert_eq!(studio.preview_attempts, 2);
+        assert_eq!(studio.preview_drawing.as_ref().map(|(g, _)| *g), Some(generation));
+        studio.tab = hidden;
+        let (_, requested) = settle(&mut studio);
+        assert!(requested.is_empty(), "a current failure received on a hidden page requested a wake");
+        assert_eq!(studio.preview_attempts, 2);
+        assert!(studio.preview_due.is_some());
+        // The same demand is visibly pending when we return, without
+        // admitting another native job before its retry deadline.
+        studio.tab = page;
+        studio.preview_due = Some(Instant::now() + Duration::from_secs(30));
+        let (failed, requested) = tick(&mut studio);
+        assert!(drawn(&failed.shapes, tr("Updating…")).is_some());
+        assert!(requested.iter().any(|delay| *delay > Duration::from_secs(20)));
+        assert_eq!(studio.preview_attempts, 2);
+
+        // A pending retry on another page is not work and must not keep the
+        // window awake. Returning to Preview resumes the very same demand.
+        studio.tab = hidden;
+        studio.preview_due = Some(Instant::now() - Duration::from_secs(1));
+        for _ in 0..4 {
+            let (_, requested) = tick(&mut studio);
+            assert!(requested.is_empty(), "hidden retry scheduled a repaint");
+            assert_eq!(studio.preview_attempts, 2);
+            assert!(studio.preview_due.is_some() && studio.preview_drawing.is_none());
+        }
+        studio.tab = page;
+
+        // Genuine native current None: temporarily end only the core Studio
+        // desk, retaining the window's same current-generation retry owner.
+        session.studio_end(false);
+        assert!(session.studio_preview(1060, 324).is_none());
+        tick(&mut studio);
+        assert_eq!(studio.preview_attempts, COMBINED_PREVIEW_ATTEMPTS);
+        let (exhausted, requested) = settle(&mut studio);
+        assert_eq!(studio.preview_generation, generation);
+        assert!(studio.preview_due.is_none() && studio.preview_drawing.is_none() && studio.preview.is_none());
+        assert!(drawn(&exhausted.shapes, tr("Preview unavailable")).is_some());
+        assert!(requested.is_empty(), "current terminal failure scheduled another wake");
+        for _ in 0..5 {
+            let (out, requested) = tick(&mut studio);
+            assert!(requested.is_empty(), "exhausted combined demand repainted forever");
+            assert_eq!(studio.preview_attempts, COMBINED_PREVIEW_ATTEMPTS);
+            assert!(studio.preview_drawing.is_none() && studio.preview_due.is_none());
+            assert!(drawn(&out.shapes, tr("Preview unavailable")).is_some());
+        }
+
+        // A true edit gets a new owner and its full allowance. A completed
+        // stale disconnected channel cannot spend that owner's retry budget.
+        session.studio_begin();
+        let prior = studio.value("preview_size");
+        studio.set(&session, "preview_size", if prior > 0.5 { prior - 0.1 } else { prior + 0.1 });
+        let obsolete = studio.preview_generation;
+        assert_ne!(obsolete, generation);
+        assert_eq!(studio.preview_attempts, 0);
+        studio.preview_due = Some(Instant::now() - Duration::from_secs(1));
+        studio.preview_fault = Some(CombinedPreviewFault::Disconnected);
+        tick(&mut studio);
+        assert_eq!(studio.preview_drawing.as_ref().map(|(g, _)| *g), Some(obsolete));
+        let prior = studio.value("preview_size");
+        studio.set(&session, "preview_size", if prior > 0.5 { prior - 0.1 } else { prior + 0.1 });
+        let latest = studio.preview_generation;
+        assert_ne!(latest, obsolete);
+        assert_eq!(studio.preview_attempts, 0);
+        let due = Instant::now() + Duration::from_secs(30);
+        studio.preview_due = Some(due);
+        tick(&mut studio);
+        assert_eq!(studio.preview_attempts, 0);
+        assert_eq!(studio.preview_due, Some(due));
+        assert!(studio.preview_drawing.is_none() && studio.preview.is_none());
+        studio.preview_due = Some(Instant::now() - Duration::from_secs(1));
+        let (launched, _) = tick(&mut studio);
+        let actual = if studio.preview_drawing.is_some() { settle(&mut studio).0 } else { launched };
+        assert_eq!(studio.preview_attempts, 1);
+        assert_eq!(studio.preview_presented, Some(latest));
+        assert!(studio.preview_due.is_none() && studio.preview_drawing.is_none());
+        let texture = studio.preview.as_ref().expect("actual complete latest combined preview");
+        let deltas = actual.textures_delta.set.get(&texture.id()).expect("actual native texture upload");
+        assert_eq!(deltas.len(), 1);
+        assert!(deltas[0].is_whole());
+        assert_eq!(deltas[0].options, egui::TextureOptions::LINEAR);
+        let egui::ImageData::Color(image) = &deltas[0].image;
+        assert_eq!(image.size, [1060, 324]);
+        let native = session.studio_preview(1060, 324).expect("independent unchanged current renderer");
+        let expected =
+            egui::ColorImage::from_rgba_premultiplied([native.width as usize, native.height as usize], &native.rgba);
+        assert_eq!(image.pixels, expected.pixels);
+        studio.close(&session, false);
+        assert_eq!(studio.preview_attempts, 0);
+        assert!(studio.preview_due.is_none());
+        let (_, requested) = tick(&mut studio);
+        assert!(requested.is_empty());
+        assert_eq!(session.saved_brush_library(), saved);
+        assert_eq!(session.edits(), edits);
+        assert_eq!(session.info().can_undo, undo);
+        let after = session.copy_layer_contents(layer).expect("actual artwork after all sample retries");
+        assert_eq!((after.width, after.height, after.rgba), (original.width, original.height, original.rgba));
+        assert_eq!(gpu.errors(), 0);
     }
 
     #[test]
