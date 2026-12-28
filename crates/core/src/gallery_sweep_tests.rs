@@ -1016,6 +1016,286 @@ fn explicit_recovery_only_mends_a_read_damaged_document_and_checks_newest_fallba
     fs::remove_dir_all(&root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn damaged_recovery_keeps_original_admitted_candidate_and_current_marker() {
+    use crate::gallery::mend_hook::{self, Point};
+    let root = self::root("mend-original-owner");
+    let app = open(&root);
+    let source = PathBuf::from(app.new_folder(None));
+    let current = source.join("artwork.json");
+    let staged = source.join("artwork.json.9.tmp");
+    let aside = source.join("artwork.json.damaged");
+    let original = doc("Recovery A"); // i18n: literal — native fixture
+    let replacement = doc("Recovery B"); // i18n: literal — native fixture
+    assert_eq!(original.len(), replacement.len());
+    let torn = b"{\"name\":";
+    fs::write(&current, torn).unwrap();
+    fs::write(&staged, original.as_bytes()).unwrap();
+    let modified = fs::metadata(&staged).unwrap().modified().unwrap();
+    let order = b"original-order-withholding-repair\n";
+    fs::write(root.join("order.txt"), order).unwrap();
+
+    // The actual discovery phase admitted the first saved marker. A
+    // valid different marker at the same name/mtime before mutation
+    // cannot silently become that recovery's selected evidence.
+    let retired = root.join("retained-original-stage");
+    let original_path = staged.clone();
+    let retained_path = retired.clone();
+    let newer = replacement.clone();
+    let refused = mend_hook::at(
+        &source,
+        Point::BeforeRead,
+        move || {
+            fs::rename(&original_path, &retained_path).unwrap();
+            fs::write(&original_path, newer.as_bytes()).unwrap();
+            set_changed(&original_path, modified);
+        },
+        || app.recover_lost_artworks(),
+    );
+    assert_eq!(refused, 0);
+    assert_eq!(fs::read(&current).unwrap(), torn);
+    assert!(!aside.exists());
+    assert_eq!(fs::read(&staged).unwrap(), replacement.as_bytes());
+    assert_eq!(fs::read(&retired).unwrap(), original.as_bytes());
+    assert_eq!(fs::read(root.join("order.txt")).unwrap(), order);
+
+    // Explicit fresh recovery admits the new valid exact marker instead;
+    // genuine damaged bytes and previously retained evidence both survive.
+    assert_eq!(app.recover_lost_artworks(), 1);
+    let made = app
+        .list(None)
+        .into_iter()
+        .find_map(|entry| match entry {
+            GalleryEntry::Stack { artworks, .. } => artworks.into_iter().find(|a| a.name == "Recovery B"), // i18n: literal — native fixture
+            _ => None,
+        })
+        .expect("actual newly reviewed Recovery artwork"); // i18n: literal — native fixture
+    let made = PathBuf::from(made.dir);
+    assert_eq!(fs::read(made.join("artwork.json")).unwrap(), replacement.as_bytes());
+    assert_eq!(fs::read(made.join("artwork.json.damaged")).unwrap(), torn);
+    assert_eq!(fs::read(&retired).unwrap(), original.as_bytes());
+    fs::remove_dir_all(&root).unwrap();
+
+    // Replacing the current document after both actual reads likewise
+    // cannot displace a now-readable independent artwork as "damaged".
+    let root = self::root("mend-current-owner");
+    let app = open(&root);
+    let source = PathBuf::from(app.new_folder(None));
+    let current = source.join("artwork.json");
+    let staged = source.join("artwork.json.9.tmp");
+    let aside = source.join("artwork.json.damaged");
+    fs::write(&current, torn).unwrap();
+    fs::write(&staged, original.as_bytes()).unwrap();
+    fs::write(root.join("order.txt"), order).unwrap();
+    let retired = root.join("retained-original-current");
+    let old = current.clone();
+    let kept = retired.clone();
+    let fresh = replacement.clone();
+    assert_eq!(
+        mend_hook::at(
+            &source,
+            Point::BeforePublish,
+            move || {
+                fs::rename(&old, &kept).unwrap();
+                fs::write(&old, fresh.as_bytes()).unwrap();
+            },
+            || app.recover_lost_artworks(),
+        ),
+        0
+    );
+    assert_eq!(fs::read(&current).unwrap(), replacement.as_bytes());
+    assert_eq!(fs::read(&staged).unwrap(), original.as_bytes());
+    assert_eq!(fs::read(&retired).unwrap(), torn);
+    assert!(!aside.exists());
+    assert_eq!(fs::read(root.join("order.txt")).unwrap(), order);
+    assert_eq!(app.recover_lost_artworks(), 0, "a now-visible artwork is not moved");
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn damaged_recovery_does_not_ignore_changed_or_unavailable_newer_evidence() {
+    use crate::gallery::mend_hook::{self, Point};
+    use crate::project::recovery_read_hook::with_error;
+    let root = self::root("mend-newer-evidence");
+    let app = open(&root);
+    let source = PathBuf::from(app.new_folder(None));
+    let damaged = b"{\"name\":";
+    let torn = b"{\"document\":";
+    let old = doc("Older whole"); // i18n: literal — native fixture
+    let newest = doc("Newer whole"); // i18n: literal — native fixture
+    let current = source.join("artwork.json");
+    let older = source.join("artwork.json.3.tmp");
+    let most = source.join("artwork.json.9.tmp");
+    fs::write(&current, damaged).unwrap();
+    fs::write(&older, old.as_bytes()).unwrap();
+    fs::write(&most, torn).unwrap();
+    let now = SystemTime::now();
+    set_changed(&older, now - DAY);
+    set_changed(&most, now);
+    let order = b"keep-unmodified-recovery-order\n";
+    fs::write(root.join("order.txt"), order).unwrap();
+    let before = tree(&root);
+
+    // Discovery really read malformed newest bytes before selecting the
+    // older marker. The independent mutation read must not ignore a later
+    // I/O refusal of that newer evidence.
+    with_error(&most, 1, std::io::ErrorKind::Other, || {
+        assert_eq!(app.recover_lost_artworks(), 0);
+    });
+    assert_eq!(tree(&root), before);
+    let newer_path = most.clone();
+    let became_whole = newest.clone();
+    assert_eq!(
+        mend_hook::at(
+            &source,
+            Point::BeforeRead,
+            move || {
+                fs::write(&newer_path, became_whole.as_bytes()).unwrap();
+                set_changed(&newer_path, now);
+            },
+            || app.recover_lost_artworks(),
+        ),
+        0
+    );
+    assert_eq!(fs::read(&current).unwrap(), damaged);
+    assert_eq!(fs::read(&older).unwrap(), old.as_bytes());
+    assert_eq!(fs::read(&most).unwrap(), newest.as_bytes());
+    assert!(!source.join("artwork.json.damaged").exists());
+    assert_eq!(fs::read(root.join("order.txt")).unwrap(), order);
+
+    // A new explicit recovery chooses the now-whole newer marker.
+    assert_eq!(app.recover_lost_artworks(), 1);
+    let made = app
+        .list(None)
+        .into_iter()
+        .find_map(|entry| match entry {
+            GalleryEntry::Stack { artworks, .. } => artworks.into_iter().find(|a| a.name == "Newer whole"), // i18n: literal — native fixture
+            _ => None,
+        })
+        .expect("fresh newer evidence"); // i18n: literal — native fixture
+    let made = PathBuf::from(made.dir);
+    assert_eq!(fs::read(made.join("artwork.json")).unwrap(), newest.as_bytes());
+    assert_eq!(fs::read(made.join("artwork.json.damaged")).unwrap(), damaged);
+    assert_eq!(fs::read(made.join("artwork.json.3.tmp")).unwrap(), old.as_bytes());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn damaged_recovery_exclusive_moves_preserve_foreign_destinations_and_checked_rollback() {
+    use crate::gallery::mend_hook::{self, Point};
+    let torn = b"{\"name\":";
+    let staged_doc = doc("Reviewed recovery"); // i18n: literal — native fixture
+    let other = doc("Independent artwork"); // i18n: literal — native fixture
+    let order = b"withhold-order-after-recovery-refusal\n";
+
+    // A late foreign .damaged entry must never be overwritten, even if
+    // the current file really was read as malformed.
+    let root = self::root("mend-aside-conflict");
+    let app = open(&root);
+    let source = PathBuf::from(app.new_folder(None));
+    let current = source.join("artwork.json");
+    let staged = source.join("artwork.json.9.tmp");
+    let aside = source.join("artwork.json.damaged");
+    fs::write(&current, torn).unwrap();
+    fs::write(&staged, staged_doc.as_bytes()).unwrap();
+    fs::write(root.join("order.txt"), order).unwrap();
+    let occupied = aside.clone();
+    assert_eq!(
+        mend_hook::at(
+            &source,
+            Point::BeforePublish,
+            move || fs::write(&occupied, b"unrelated retained evidence").unwrap(), // i18n: literal — native fixture
+            || app.recover_lost_artworks(),
+        ),
+        0
+    );
+    assert_eq!(fs::read(&current).unwrap(), torn);
+    assert_eq!(fs::read(&staged).unwrap(), staged_doc.as_bytes());
+    assert_eq!(fs::read(&aside).unwrap(), b"unrelated retained evidence");
+    assert_eq!(fs::read(root.join("order.txt")).unwrap(), order);
+    fs::remove_dir_all(&root).unwrap();
+
+    // A new currently saved document arrives after the old malformed
+    // member was exclusively put aside. Neither promotion nor rollback
+    // may replace the independent final name.
+    let root = self::root("mend-final-conflict");
+    let app = open(&root);
+    let source = PathBuf::from(app.new_folder(None));
+    let current = source.join("artwork.json");
+    let staged = source.join("artwork.json.9.tmp");
+    let aside = source.join("artwork.json.damaged");
+    fs::write(&current, torn).unwrap();
+    fs::write(&staged, staged_doc.as_bytes()).unwrap();
+    fs::write(root.join("order.txt"), order).unwrap();
+    let occupied = current.clone();
+    let external = other.clone();
+    assert_eq!(
+        mend_hook::at(
+            &source,
+            Point::AfterAside,
+            move || fs::write(&occupied, external.as_bytes()).unwrap(),
+            || app.recover_lost_artworks(),
+        ),
+        0
+    );
+    assert_eq!(fs::read(&current).unwrap(), other.as_bytes());
+    assert_eq!(fs::read(&staged).unwrap(), staged_doc.as_bytes());
+    assert_eq!(fs::read(&aside).unwrap(), torn);
+    assert_eq!(fs::read(root.join("order.txt")).unwrap(), order);
+    fs::remove_dir_all(&root).unwrap();
+
+    #[cfg(unix)]
+    {
+        // A late selected-file identity refusal, with no other final
+        // occupant, may put back only the exact retained damaged member.
+        let root = self::root("mend-exact-rollback");
+        let app = open(&root);
+        let source = PathBuf::from(app.new_folder(None));
+        let current = source.join("artwork.json");
+        let staged = source.join("artwork.json.9.tmp");
+        let aside = source.join("artwork.json.damaged");
+        fs::write(&current, torn).unwrap();
+        fs::write(&staged, staged_doc.as_bytes()).unwrap();
+        fs::write(root.join("order.txt"), order).unwrap();
+        let retired = root.join("retained-selected");
+        let selected = staged.clone();
+        let kept = retired.clone();
+        let fresh = other.clone();
+        assert_eq!(
+            mend_hook::at(
+                &source,
+                Point::AfterAside,
+                move || {
+                    fs::rename(&selected, &kept).unwrap();
+                    fs::write(&selected, fresh.as_bytes()).unwrap();
+                },
+                || app.recover_lost_artworks(),
+            ),
+            0
+        );
+        assert_eq!(fs::read(&current).unwrap(), torn);
+        assert!(!aside.exists());
+        assert_eq!(fs::read(&staged).unwrap(), other.as_bytes());
+        assert_eq!(fs::read(&retired).unwrap(), staged_doc.as_bytes());
+        assert_eq!(fs::read(root.join("order.txt")).unwrap(), order);
+        assert_eq!(app.recover_lost_artworks(), 1);
+        let made = app
+            .list(None)
+            .into_iter()
+            .find_map(|entry| match entry {
+                GalleryEntry::Stack { artworks, .. } => artworks.into_iter().find(|a| a.name == other),
+                _ => None,
+            })
+            .expect("fresh reviewed recovery"); // i18n: literal — native fixture
+        let made = PathBuf::from(made.dir);
+        assert_eq!(fs::read(made.join("artwork.json")).unwrap(), other.as_bytes());
+        assert_eq!(fs::read(made.join("artwork.json.damaged")).unwrap(), torn);
+        assert_eq!(fs::read(&retired).unwrap(), staged_doc.as_bytes());
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 #[test]
 fn recovery_late_read_refusal_keeps_prior_success_without_normalizing_order() {
     use crate::project::recovery_read_hook::with_error;

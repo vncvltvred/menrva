@@ -2212,6 +2212,7 @@ impl RecoveryInventory {
 struct RecoveryTarget {
     owned: DuplicateDir,
     ancestors: Vec<DuplicateDir>,
+    mend: Option<Box<RecoveryMend>>,
 }
 
 impl RecoveryTarget {
@@ -2232,7 +2233,7 @@ impl RecoveryTarget {
         if parent != Some(root) {
             return Err(duplicate_error("recovery parent changed"));
         }
-        let target = Self { owned, ancestors };
+        let target = Self { owned, ancestors, mend: None };
         if !target.verify(root) {
             return Err(duplicate_error("recovery identity changed"));
         }
@@ -2247,6 +2248,10 @@ impl RecoveryTarget {
             && self.ancestors.iter().all(|p| p.verify().is_ok())
             && recovery_owned(root, self.path())
     }
+
+    fn verify_mend(&self) -> bool {
+        self.mend.as_ref().is_none_or(|mend| mend.verify(&self.owned).is_ok())
+    }
 }
 
 /// A genuinely missing published document differs from one that cannot
@@ -2259,11 +2264,136 @@ fn recovery_artwork(dir: &Path) -> std::io::Result<Option<GalleryArtwork>> {
     }
 }
 
-/// The existing damaged-document fallback uses the newest whole staged
-/// document by modification time. Unavailable newer evidence is not damage.
-fn newest_mend_document(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+/// A retained actual repair file, not merely a candidate name/mtime.
+/// Holding the opened file lets an exclusive rename be verified as the
+/// same file at its new name, despite its legitimate change of ctime.
+struct MendFile {
+    path: PathBuf,
+    input: fs::File,
+    owner: crate::storage::OwnedPath,
+    stamp: DuplicateStamp,
+}
+
+impl MendFile {
+    fn capture(parent: &DuplicateDir, leaf: &str) -> std::io::Result<Self> {
+        parent.verify()?;
+        let path = parent.path.join(leaf);
+        let input = parent.regular(leaf)?;
+        let stamp = DuplicateStamp::from(input.metadata()?)?;
+        if stamp.directory {
+            return Err(duplicate_error("recovery file is not a regular document")); // i18n: literal — internal recovery diagnostic
+        }
+        let owner = crate::storage::OwnedPath::from_open_file(&path, &input)?;
+        let file = Self { path, input, owner, stamp };
+        file.verify(parent)?;
+        Ok(file)
+    }
+
+    fn verify(&self, parent: &DuplicateDir) -> std::io::Result<()> {
+        parent.verify()?;
+        if self.path.parent() != Some(parent.path.as_path()) {
+            return Err(duplicate_error("recovery file parent changed")); // i18n: literal — internal recovery diagnostic
+        }
+        if DuplicateStamp::from(self.input.metadata()?)? != self.stamp {
+            return Err(duplicate_error("recovery file stamp changed")); // i18n: literal — internal recovery diagnostic
+        }
+        self.owner.verify()?;
+        parent.verify()
+    }
+
+    fn whole(&self, parent: &DuplicateDir) -> std::io::Result<bool> {
+        use std::io::{Read as _, Seek as _};
+        self.verify(parent)?;
+        #[cfg(test)]
+        crate::project::recovery_read_hook::reading(&self.path)?;
+        // Preserve the existing distinction between a successfully read
+        // malformed document and an I/O refusal, but read this very file.
+        let mut input = self.input.try_clone()?;
+        input.rewind()?;
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        self.verify(parent)?;
+        Ok(serde_json::from_slice::<serde_json::Value>(&bytes).ok().is_some_and(|j| j.get("document").is_some()))
+    }
+
+    fn moved_to(&self, path: &Path) -> std::io::Result<crate::storage::OwnedPath> {
+        let actual = DuplicateStamp::from(self.input.metadata()?)?;
+        // Rename can legitimately change ctime, but not its payload size
+        // or modification time. Verify the same held file at its new name.
+        if actual.directory || actual.size != self.stamp.size || actual.modified != self.stamp.modified {
+            return Err(duplicate_error("recovery file changed as it moved")); // i18n: literal — internal recovery diagnostic
+        }
+        let owner = crate::storage::OwnedPath::from_open_file(path, &self.input)?;
+        owner.verify()?;
+        Ok(owner)
+    }
+}
+
+struct RecoveryMend {
+    parent: DuplicateDir,
+    current: Option<MendFile>,
+    candidates: MendCandidates,
+}
+
+struct MendCandidates {
+    observed: Vec<(String, DuplicateStamp)>,
+    newer_malformed: Vec<MendFile>,
+    staged: MendFile,
+}
+
+impl MendCandidates {
+    fn verify(&self, parent: &DuplicateDir) -> std::io::Result<()> {
+        if mend_inventory(parent)? != self.observed {
+            return Err(duplicate_error("staged recovery inventory changed")); // i18n: literal — internal recovery diagnostic
+        }
+        for newer in &self.newer_malformed {
+            newer.verify(parent)?;
+        }
+        self.staged.verify(parent)
+    }
+
+    fn read_again(&self, parent: &DuplicateDir) -> std::io::Result<()> {
+        self.verify(parent)?;
+        for newer in &self.newer_malformed {
+            if newer.whole(parent)? {
+                return Err(duplicate_error("newer recovery document became readable")); // i18n: literal — internal recovery diagnostic
+            }
+        }
+        if !self.staged.whole(parent)? {
+            return Err(duplicate_error("selected recovery document is no longer whole")); // i18n: literal — internal recovery diagnostic
+        }
+        self.verify(parent)
+    }
+}
+
+fn verify_mend_current(parent: &DuplicateDir, current: Option<&MendFile>) -> std::io::Result<()> {
+    if let Some(current) = current {
+        current.verify(parent)
+    } else {
+        parent.verify()?;
+        if !duplicate_missing(&parent.path.join(ARTWORK_FILE)) {
+            return Err(duplicate_error("missing recovery document changed")); // i18n: literal — internal recovery diagnostic
+        }
+        parent.verify()
+    }
+}
+
+impl RecoveryMend {
+    fn verify(&self, original: &DuplicateDir) -> std::io::Result<()> {
+        if !self.parent.same_owner(original) {
+            return Err(duplicate_error("recovery document location changed")); // i18n: literal — internal recovery diagnostic
+        }
+        original.verify()?;
+        verify_mend_current(&self.parent, self.current.as_ref())?;
+        self.candidates.verify(&self.parent)?;
+        original.verify()
+    }
+}
+
+fn mend_files(parent: &DuplicateDir) -> std::io::Result<Vec<(String, DuplicateStamp)>> {
+    parent.verify()?;
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(&parent.path)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_str().ok_or_else(|| duplicate_error("ambiguous repair file"))?;
@@ -2271,28 +2401,74 @@ fn newest_mend_document(dir: &Path) -> std::io::Result<Option<PathBuf>> {
             if !entry.file_type()?.is_file() {
                 return Err(duplicate_error("foreign repair file"));
             }
-            candidates.push((millis(entry.metadata()?.modified()?), entry.path()));
+            let stamp = DuplicateStamp::read(&entry.path())?;
+            candidates.push((name.to_owned(), stamp));
         }
     }
-    candidates.sort_by_key(|(modified, _)| *modified);
-    for (_, path) in candidates.into_iter().rev() {
-        if crate::project::whole_document_checked(&path)? {
-            return Ok(Some(path));
+    parent.verify()?;
+    Ok(candidates)
+}
+
+fn mend_inventory(parent: &DuplicateDir) -> std::io::Result<Vec<(String, DuplicateStamp)>> {
+    let mut inventory = mend_files(parent)?;
+    inventory.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(inventory)
+}
+
+/// The existing damaged-document fallback uses the newest whole staged
+/// document by modification time. Unavailable newer evidence is not damage.
+/// Keep the original chosen file and the actually read newer malformed
+/// candidates; changes/arrival of a newer candidate require a fresh repair.
+fn newest_mend_document(parent: &DuplicateDir) -> std::io::Result<Option<MendCandidates>> {
+    let mut candidates = mend_files(parent)?;
+    let mut observed = candidates.clone();
+    observed.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.sort_by_key(|(_, stamp)| millis(stamp.modified));
+    let mut newer_malformed = Vec::new();
+    for (name, expected) in candidates.into_iter().rev() {
+        let selected = MendFile::capture(parent, &name)?;
+        if selected.stamp != expected {
+            return Err(duplicate_error("staged recovery document changed during selection")); // i18n: literal — internal recovery diagnostic
         }
+        if selected.whole(parent)? {
+            let candidates = MendCandidates { observed, newer_malformed, staged: selected };
+            candidates.verify(parent)?;
+            return Ok(Some(candidates));
+        }
+        newer_malformed.push(selected);
+    }
+    if mend_inventory(parent)? != observed {
+        return Err(duplicate_error("staged recovery inventory changed")); // i18n: literal — internal recovery diagnostic
     }
     Ok(None)
 }
 
+enum RecoveryCandidate {
+    ExistingOrFirstSave,
+    Mend(Box<RecoveryMend>),
+}
+
 /// Eligible evidence, read without promoting a save, renaming a file or inventing a stack name.
 /// Unknown entries or a failed read of a candidate inventory never authorize recovery.
-fn recovery_candidate(dir: &Path) -> std::io::Result<bool> {
+fn recovery_candidate(dir: &Path) -> std::io::Result<Option<RecoveryCandidate>> {
     if !listing_repair_possible(dir) {
         return Err(duplicate_error("incomplete repair inventory")); // i18n: literal — internal repair diagnostic
     }
-    if recovery_artwork(dir)?.is_some() || crate::project::first_save_available(dir)? {
-        return Ok(true);
+    let parent = DuplicateDir::capture(dir)?;
+    let current = match listing_control(&dir.join(ARTWORK_FILE)) {
+        Some(false) => None,
+        Some(true) => Some(MendFile::capture(&parent, ARTWORK_FILE)?),
+        None => return Err(duplicate_error("unavailable recovery document")), // i18n: literal — internal repair diagnostic
+    };
+    let readable = recovery_artwork(dir)?.is_some();
+    verify_mend_current(&parent, current.as_ref())?;
+    if readable || crate::project::first_save_available(dir)? {
+        return Ok(Some(RecoveryCandidate::ExistingOrFirstSave));
     }
-    Ok(newest_mend_document(dir)?.is_some())
+    let Some(candidates) = newest_mend_document(&parent)? else { return Ok(None) };
+    verify_mend_current(&parent, current.as_ref())?;
+    candidates.verify(&parent)?;
+    Ok(Some(RecoveryCandidate::Mend(Box::new(RecoveryMend { parent, current, candidates }))))
 }
 
 /// A valid direct artwork or a member of a real named direct stack is visible; an interrupted
@@ -2308,47 +2484,156 @@ fn recovery_visible_location(root: &Path, dir: &Path) -> bool {
 /// Mends an artwork folder whose artwork file is gone or successfully
 /// read as damaged from a whole staged copy, retaining the damaged file.
 /// A temporary read error never grants authority to put that file aside.
-fn mend_artwork(dir: &Path) -> std::io::Result<bool> {
+fn mend_artwork(target: &RecoveryTarget) -> std::io::Result<bool> {
+    let dir = target.path();
     if being_made(dir) || crate::project::being_saved(dir) || crate::folders::is_open(dir) {
         return Ok(false);
     }
     if !listing_repair_possible(dir) {
         return Err(duplicate_error("incomplete repair inventory")); // i18n: literal — internal repair diagnostic
     }
-    if recovery_artwork(dir)?.is_some() || (finish_first_save(dir)? && recovery_artwork(dir)?.is_some()) {
+    let Some(mend) = &target.mend else {
+        // The observed candidate was either already readable or an
+        // interrupted first save. Preserve those existing recovery paths
+        // without adopting a new damaged-document fallback by pathname.
+        return if recovery_artwork(dir)?.is_some() {
+            Ok(true)
+        } else {
+            Ok(finish_first_save(dir)? && recovery_artwork(dir)?.is_some())
+        };
+    };
+    #[cfg(test)]
+    mend_hook::hit(dir, mend_hook::Point::BeforeRead);
+    mend.verify(&target.owned)?;
+    // Keep the independent second read/refusal boundary of recovery. Do
+    // not substitute a later valid file, or fall back to an older name.
+    let readable = recovery_artwork(dir)?.is_some();
+    mend.verify(&target.owned)?;
+    if readable {
         return Ok(true);
     }
-    let Some(left) = newest_mend_document(dir)? else { return Ok(false) };
-    // Do not displace a now-readable or temporarily unavailable current
-    // document merely because an earlier observation found invalid bytes.
-    if recovery_artwork(dir)?.is_some() {
-        return Ok(true);
+    mend.candidates.read_again(&mend.parent)?;
+    let directory = OrderDirectory::capture(dir)?;
+    if !target.owned.same_owner(&directory.pin) {
+        return Err(duplicate_error("recovery publication directory changed")); // i18n: literal — internal recovery diagnostic
     }
+    #[cfg(test)]
+    mend_hook::hit(dir, mend_hook::Point::BeforePublish);
+    directory.verify()?;
+    mend.verify(&target.owned)?;
     let file = dir.join(ARTWORK_FILE);
     let damaged = dir.join(format!("{ARTWORK_FILE}.damaged"));
-    let moved_aside = match listing_control(&file) {
-        Some(true) => {
-            if !regular_duplicate_file(&file) || !duplicate_missing(&damaged) {
-                return Ok(false);
-            }
-            fs::rename(&file, &damaged)?;
-            true
-        }
-        Some(false) => false,
-        None => return Err(duplicate_error("unavailable recovery document")), // i18n: literal — internal repair diagnostic
-    };
-    let promoted = if duplicate_missing(&file) {
-        fs::rename(&left, &file)
+    let aside = if let Some(current) = &mend.current {
+        // These are exclusive renames, not a check-then-replacing rename.
+        // Unsupported filesystems refuse, leaving the original files alone.
+        exclusive_gallery_rename(
+            &directory,
+            std::ffi::OsStr::new(ARTWORK_FILE),
+            &directory,
+            damaged.file_name().ok_or_else(|| duplicate_error("unnamed damaged document"))?, // i18n: literal — internal recovery diagnostic
+        )?;
+        Some((current, current.moved_to(&damaged)?))
     } else {
-        Err(duplicate_error("recovery document changed")) // i18n: literal — internal repair diagnostic
+        None
     };
+    #[cfg(test)]
+    mend_hook::hit(dir, mend_hook::Point::AfterAside);
+    let promoted = (|| -> std::io::Result<()> {
+        directory.verify()?;
+        mend.parent.verify()?;
+        if let Some((_, owner)) = &aside {
+            owner.verify()?;
+        }
+        mend.candidates.verify(&mend.parent)?;
+        exclusive_gallery_rename(
+            &directory,
+            mend.candidates
+                .staged
+                .path
+                .file_name()
+                .ok_or_else(|| duplicate_error("unnamed staged recovery document"))?, // i18n: literal — internal recovery diagnostic
+            &directory,
+            std::ffi::OsStr::new(ARTWORK_FILE),
+        )
+    })();
     if let Err(e) = promoted {
-        if moved_aside && duplicate_missing(&file) {
-            let _ = fs::rename(&damaged, &file);
+        if let Some((old, owner)) = &aside
+            && duplicate_missing(&file)
+        {
+            let rolled_back = (|| -> std::io::Result<()> {
+                directory.verify()?;
+                mend.parent.verify()?;
+                owner.verify()?;
+                exclusive_gallery_rename(
+                    &directory,
+                    damaged.file_name().ok_or_else(|| duplicate_error("unnamed damaged document"))?, // i18n: literal — internal recovery diagnostic
+                    &directory,
+                    std::ffi::OsStr::new(ARTWORK_FILE),
+                )?;
+                old.moved_to(&file)?.verify()?;
+                directory.verify()
+            })();
+            if let Err(rollback) = rolled_back {
+                log::warn!("retaining damaged artwork after refused recovery: {rollback}");
+            }
         }
         return Err(e);
     }
-    Ok(recovery_artwork(dir)?.is_some())
+    // A successful OS rename is not authority to read an unrelated file
+    // that may have subsequently occupied its destination.
+    let placed = mend.candidates.staged.moved_to(&file)?;
+    directory.verify()?;
+    let recovered = recovery_artwork(dir)?;
+    placed.verify()?;
+    if let Some((_, owner)) = aside {
+        owner.verify()?;
+    }
+    directory.verify()?;
+    Ok(recovered.is_some())
+}
+
+#[cfg(test)]
+pub(crate) mod mend_hook {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Point {
+        BeforeRead,
+        BeforePublish,
+        AfterAside,
+    }
+
+    type Hook = (PathBuf, Point, Box<dyn FnOnce()>);
+    thread_local! { static AT_MEND: RefCell<Option<Hook>> = const { RefCell::new(None) }; }
+
+    pub(crate) fn at<T>(dir: &Path, point: Point, change: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                AT_MEND.with_borrow_mut(|hook| *hook = None);
+            }
+        }
+        AT_MEND.with_borrow_mut(|hook| {
+            assert!(hook.is_none());
+            *hook = Some((dir.to_path_buf(), point, Box::new(change)));
+        });
+        let _clear = Clear;
+        run()
+    }
+
+    pub(super) fn hit(dir: &Path, point: Point) {
+        let change = AT_MEND.with_borrow_mut(|hook| {
+            if hook.as_ref().is_some_and(|(folder, when, _)| folder == dir && *when == point) {
+                hook.take().map(|(_, _, change)| change)
+            } else {
+                None
+            }
+        });
+        if let Some(change) = change {
+            change();
+        }
+    }
 }
 
 // A maintained ordering is a transaction of its admitted directory, not its reusable name.
@@ -6669,19 +6954,29 @@ impl ArtworkStore {
                 if !recovery_owned(&self.root, dir) {
                     continue;
                 }
+                let mut mend = None;
                 let candidate = if shown.contains(dir) {
                     true
                 } else {
-                    let Ok(candidate) = recovery_candidate(dir) else {
-                        return 0;
-                    };
-                    candidate
+                    match recovery_candidate(dir) {
+                        Ok(Some(RecoveryCandidate::ExistingOrFirstSave)) => true,
+                        Ok(Some(RecoveryCandidate::Mend(receipt))) => {
+                            mend = Some(receipt);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(_) => return 0,
+                    }
                 };
                 let visible_child_of_unnamed = dir.parent().is_some_and(|p| repair_names.contains(p));
                 if !shown.contains(dir) && candidate && !visible_child_of_unnamed {
-                    let Ok(target) = RecoveryTarget::capture(&self.root, dir) else {
+                    let Ok(mut target) = RecoveryTarget::capture(&self.root, dir) else {
                         return 0;
                     };
+                    target.mend = mend;
+                    if !target.verify_mend() {
+                        return 0;
+                    }
                     let Ok(candidate_inventory) = RecoveryInventory::capture(dir) else {
                         return 0;
                     };
@@ -6725,7 +7020,7 @@ impl ArtworkStore {
             || !inventory.iter().all(RecoveryInventory::verify)
             || visible().as_ref() != Some(&shown)
             || root.verify().is_err()
-            || !lost.iter().chain(&in_place).chain(&unnamed_stacks).all(|c| c.verify(&self.root))
+            || !lost.iter().chain(&in_place).chain(&unnamed_stacks).all(|c| c.verify(&self.root) && c.verify_mend())
         {
             return 0;
         }
@@ -6743,7 +7038,7 @@ impl ArtworkStore {
         for target in in_place {
             if root.verify().is_ok()
                 && target.verify(&self.root)
-                && let Err(e) = mend_artwork(target.path())
+                && let Err(e) = mend_artwork(&target)
             {
                 log::warn!("recovery repair deferred: {e}");
                 return 0;
@@ -6779,7 +7074,7 @@ impl ArtworkStore {
             {
                 continue;
             }
-            let mended = match mend_artwork(source) {
+            let mended = match mend_artwork(a) {
                 Ok(mended) => mended,
                 Err(e) => {
                     log::warn!("recovery repair deferred: {e}");
