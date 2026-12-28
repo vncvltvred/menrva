@@ -14,6 +14,12 @@ const ELASTIC: Color32 = Color32::from_rgb(88, 169, 212);
 const EMITTED: Color32 = Color32::from_rgb(229, 167, 86);
 const TOTAL: Color32 = Color32::from_rgb(119, 191, 137);
 
+#[cfg(test)]
+std::thread_local! {
+    // Shared-scale spectral samples visited, plotted positions evaluated.
+    static FLUORESCENCE_PLOT_WORK: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Base {
     #[default]
@@ -36,6 +42,8 @@ struct Key {
 struct Ready {
     key: Key,
     result: Result<Comparison, lab::Error>,
+    // Cached only with this admitted comparison. Zero is unused on refusal.
+    plot_peak: f64,
 }
 pub(super) struct FluorescencePanel {
     enabled: bool,
@@ -116,7 +124,8 @@ impl FluorescencePanel {
                 Source::D65 => official.ok_or(lab::Error::Standard).and_then(Light::d65),
             };
             let result = source.and_then(|l| lab::compare(&key.base, &l, key.settings));
-            self.result = Some(Ready { key, result });
+            let plot_peak = result.as_ref().map_or(0., shared_plot_peak);
+            self.result = Some(Ready { key, result, plot_peak });
             self.preview = None;
             #[cfg(test)]
             {
@@ -231,15 +240,7 @@ impl FluorescencePanel {
                 return;
             }
         };
-        let peak = r
-            .a()
-            .incoming()
-            .iter()
-            .chain(r.a().outgoing())
-            .chain(r.b().incoming())
-            .chain(r.b().outgoing())
-            .copied()
-            .fold(0., f64::max);
+        let peak = ready.plot_peak;
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(IN, tr("Incident"));
             ui.colored_label(ELASTIC, tr("Elastic return"));
@@ -306,19 +307,44 @@ fn band(ui: &mut Ui, label: &str, b: &mut Band) {
         ui.add(egui::Slider::new(&mut b.last, FIRST_NM..=780).step_by(f64::from(STEP_NM)).text(tr("Last")));
     });
 }
+/// The shared absolute scale belongs to the exact whole A/B comparison,
+/// never to a single curve or its current viewport.
+fn shared_plot_peak(r: &Comparison) -> f64 {
+    r.a().incoming().iter().chain(r.a().outgoing()).chain(r.b().incoming()).chain(r.b().outgoing()).copied().fold(
+        0.,
+        |peak, value| {
+            #[cfg(test)]
+            FLUORESCENCE_PLOT_WORK.with(|work| {
+                let [samples, points] = work.get();
+                work.set([samples + 1, points]);
+            });
+            f64::max(peak, value)
+        },
+    )
+}
 fn plot(ui: &mut Ui, r: &Response, peak: f64) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 540.), 108.), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 1., ui.visuals().extreme_bg_color);
     let at = |i: usize, v: f64| {
+        #[cfg(test)]
+        FLUORESCENCE_PLOT_WORK.with(|work| {
+            let [samples, points] = work.get();
+            work.set([samples, points + 1]);
+        });
         pos2(
             rect.left() + rect.width() * i as f32 / (N - 1) as f32,
             rect.bottom() - rect.height() * (v / peak.max(f64::MIN_POSITIVE)) as f32,
         )
     };
     for (s, color) in [(r.incoming(), IN), (r.elastic(), ELASTIC), (r.emitted(), EMITTED), (r.outgoing(), TOTAL)] {
-        for (i, pair) in s.windows(2).enumerate() {
-            painter.line_segment([at(i, pair[0]), at(i + 1, pair[1])], Stroke::new(1.5, color));
+        // Adjacent segments share their interior endpoint. Keep separate
+        // line segments (not a polyline with different join geometry).
+        let mut before = at(0, s[0]);
+        for (i, &value) in s.iter().enumerate().skip(1) {
+            let after = at(i, value);
+            painter.line_segment([before, after], Stroke::new(1.5, color));
+            before = after;
         }
     }
 }
@@ -361,4 +387,199 @@ fn swatch(ui: &mut Ui, label: &str, d: Display) {
             ui.small(tr("Clipped display only"));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Pos2, RawInput, Rect, Shape};
+
+    // The exact former shared-scale fold and independent line segments:
+    // no alternative interpolation, clipping, normalization or join.
+    fn former_peak(r: &Comparison) -> f64 {
+        r.a()
+            .incoming()
+            .iter()
+            .chain(r.a().outgoing())
+            .chain(r.b().incoming())
+            .chain(r.b().outgoing())
+            .copied()
+            .fold(0., f64::max)
+    }
+    fn former_plot(ui: &mut Ui, r: &Response, peak: f64, points: &std::cell::Cell<usize>) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 540.), 108.), Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 1., ui.visuals().extreme_bg_color);
+        let at = |i: usize, v: f64| {
+            points.set(points.get() + 1);
+            pos2(
+                rect.left() + rect.width() * i as f32 / (N - 1) as f32,
+                rect.bottom() - rect.height() * (v / peak.max(f64::MIN_POSITIVE)) as f32,
+            )
+        };
+        for (s, color) in [(r.incoming(), IN), (r.elastic(), ELASTIC), (r.emitted(), EMITTED), (r.outgoing(), TOTAL)] {
+            for (i, pair) in s.windows(2).enumerate() {
+                painter.line_segment([at(i, pair[0]), at(i + 1, pair[1])], Stroke::new(1.5, color));
+            }
+        }
+    }
+
+    #[test]
+    fn native_fluorescence_plot_cached_shared_peak_and_single_position_per_sample_match_former_segments() {
+        // Only synthetic numerical lights, not named or inferred CIE inputs.
+        let default = Settings::default();
+        let nonuniform_base = std::array::from_fn(|i| ((i * 13) % N) as f64 / (N - 1) as f64);
+        let weighted = std::array::from_fn(|i| if i % 7 == 0 { 0. } else { ((i * 19) % N + 1) as f64 });
+        let only_excitation = std::array::from_fn(|i| if i == 4 { 1. } else { 0. }); // 400 nm
+        let cases = [
+            lab::compare(&[0.25; N], &Light::synthetic(&[1.; N]).unwrap(), default).unwrap(),
+            lab::compare(&nonuniform_base, &Light::synthetic(&weighted).unwrap(), default).unwrap(),
+            lab::compare(
+                &nonuniform_base,
+                &Light::synthetic(&weighted).unwrap(),
+                Settings { yield_fraction: 0., ..default },
+            )
+            .unwrap(),
+            lab::compare(&[0.; N], &Light::synthetic(&only_excitation).unwrap(), default).unwrap(),
+        ];
+        assert!(cases[0].a().emitted().iter().any(|&v| v > 0.));
+        assert!(cases[2].a().emitted().iter().all(|&v| v == 0.));
+        assert!(cases[3].b().incoming().iter().all(|&v| v == 0.));
+        assert!(cases[3].b().outgoing().iter().all(|&v| v == 0.));
+        let former = Context::default();
+        let current = Context::default();
+        crate::look::install_fonts_now(&former);
+        crate::look::install_fonts_now(&current);
+        let mut time = 0.;
+        fn segments(shape: &Shape, out: &mut Vec<([Pos2; 2], Stroke)>) {
+            match shape {
+                Shape::LineSegment { points, stroke } => out.push((*points, *stroke)),
+                Shape::Vec(children) => children.iter().for_each(|s| segments(s, out)),
+                _ => {}
+            }
+        }
+        for r in &cases {
+            let held = r.clone();
+            let old_peak = former_peak(r);
+            FLUORESCENCE_PLOT_WORK.with(|work| work.set([0; 2]));
+            let new_peak = shared_plot_peak(r);
+            assert_eq!(new_peak.to_bits(), old_peak.to_bits());
+            assert_eq!(FLUORESCENCE_PLOT_WORK.with(std::cell::Cell::get), [4 * N, 0]);
+            for width in [37.25, 320.5, 540., 760.] {
+                time += 1. / 60.;
+                let raw = || RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 700.))),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let old_points = std::cell::Cell::new(0);
+                let mut old_passes = 0;
+                let mut new_passes = 0;
+                FLUORESCENCE_PLOT_WORK.with(|work| work.set([0; 2]));
+                let a = former.clone().run_ui(raw(), |ui| {
+                    old_passes += 1;
+                    former_plot(ui, r.a(), old_peak, &old_points);
+                    former_plot(ui, r.b(), old_peak, &old_points);
+                });
+                let b = current.clone().run_ui(raw(), |ui| {
+                    new_passes += 1;
+                    plot(ui, r.a(), new_peak);
+                    plot(ui, r.b(), new_peak);
+                });
+                assert_eq!(old_points.get(), old_passes * 8 * 2 * (N - 1));
+                assert_eq!(FLUORESCENCE_PLOT_WORK.with(std::cell::Cell::get), [0, new_passes * 8 * N]);
+                assert_eq!(a.shapes, b.shapes, "same independent native segment shapes, not a polyline");
+                let mut old_segments = Vec::new();
+                let mut new_segments = Vec::new();
+                for shape in &a.shapes {
+                    segments(&shape.shape, &mut old_segments);
+                }
+                for shape in &b.shapes {
+                    segments(&shape.shape, &mut new_segments);
+                }
+                assert_eq!(old_segments.len(), 8 * (N - 1));
+                assert_eq!(new_segments.len(), old_segments.len());
+                for ((ap, astroke), (bp, bstroke)) in old_segments.iter().zip(&new_segments) {
+                    assert_eq!(astroke, bstroke);
+                    for (a, b) in ap.iter().zip(bp) {
+                        assert_eq!((a.x.to_bits(), a.y.to_bits()), (b.x.to_bits(), b.y.to_bits()));
+                    }
+                }
+                let a_jobs = former.tessellate(a.shapes, a.pixels_per_point);
+                let b_jobs = current.tessellate(b.shapes, b.pixels_per_point);
+                assert!(!a_jobs.is_empty());
+                assert_eq!(a_jobs.len(), b_jobs.len());
+                for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                    assert_eq!(a.clip_rect, b.clip_rect);
+                    let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) =
+                        (&a.primitive, &b.primitive)
+                    else {
+                        panic!("actual fluorescence chart segment meshes");
+                    };
+                    assert_eq!(a.texture_id, b.texture_id);
+                    assert_eq!(a.indices, b.indices);
+                    assert_eq!(a.vertices, b.vertices);
+                }
+            }
+            assert_eq!(*r, held, "no source or budget mutation while rendering");
+        }
+
+        // The cached max belongs to the actual admitted Ready result in the
+        // real panel route. Count cold and warm passes, changes and refusal.
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut panel = FluorescencePanel { enabled: true, base: Base::Current, ..Default::default() };
+        let mut time = 0.;
+        let mut frame = |panel: &mut FluorescencePanel, base: Option<&Spectrum>| {
+            time += 1. / 60.;
+            FLUORESCENCE_PLOT_WORK.with(|work| work.set([0; 2]));
+            let mut passes = 0;
+            let _ = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 1800.))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    passes += 1;
+                    panel.show(ui, base, None, None);
+                },
+            );
+            let work = FLUORESCENCE_PLOT_WORK.with(std::cell::Cell::get);
+            if let Some(Ready { result: Ok(result), plot_peak, .. }) = &panel.result {
+                assert_eq!(plot_peak.to_bits(), former_peak(result).to_bits());
+                assert_eq!(work[1], passes * 8 * N);
+            } else {
+                assert_eq!(work[1], 0);
+            }
+            work[0]
+        };
+        assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 4 * N);
+        let before = panel.result.as_ref().unwrap().result.as_ref().unwrap().clone();
+        let before_peak = panel.result.as_ref().unwrap().plot_peak;
+        for _ in 0..4 {
+            assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 0);
+            assert_eq!(panel.result.as_ref().unwrap().result.as_ref().unwrap(), &before);
+        }
+        assert_eq!(panel.rebuilds, [1, 0]);
+        panel.settings.yield_fraction = 0.;
+        assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 4 * N);
+        assert_ne!(panel.result.as_ref().unwrap().result.as_ref().unwrap(), &before);
+        assert!(panel.result.as_ref().unwrap().plot_peak < before_peak, "actual emission changed the common scale");
+        assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 0);
+        assert_eq!(frame(&mut panel, Some(&[0.75; N])), 4 * N);
+        assert_eq!(frame(&mut panel, None), 0);
+        assert!(panel.result.is_none());
+        assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 4 * N);
+        panel.settings.emission.first = 450;
+        assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 0);
+        assert_eq!(panel.result.as_ref().unwrap().result, Err(lab::Error::Bands));
+        panel.settings = Settings::default();
+        panel.source = Source::D65;
+        assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 0);
+        assert!(panel.result.is_none() && panel.preview.is_none());
+        panel.source = Source::Flat;
+        assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 4 * N);
+        assert_eq!(frame(&mut panel, Some(&nonuniform_base)), 0);
+    }
 }
