@@ -30,6 +30,9 @@ web="${pair[1]}"
 test -f "$main" && test -f "$web"
 pacman -U --noconfirm "$main"
 installed="$(pacman -Qq)"
+# A successful empty/corrupt inventory is not proof of package absence.
+grep -Fxq pacman <<<"$installed"
+grep -Fxq menrva-bin <<<"$installed"
 if grep -Fxq menrva-webview-bin <<<"$installed"; then echo 'optional webview installed without request' >&2; exit 1; fi
 menrva --verify-release "$version"
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
@@ -57,6 +60,7 @@ while IFS= read -r path; do
 done <<<"$owned_paths"
 pacman -R --noconfirm menrva-webview-bin menrva-bin
 installed="$(pacman -Qq)"
+grep -Fxq pacman <<<"$installed"
 if grep -Fxq -e menrva-bin -e menrva-webview-bin <<<"$installed"; then
   echo 'package database still lists an owned package' >&2; exit 1
 fi

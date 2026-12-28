@@ -241,7 +241,7 @@ with tempfile.TemporaryDirectory(prefix="menrva-arch-removal-") as td:
     root = Path(td)
     count = 0
     for mode in ("clean", "legacy-preserved", "exec-file", "library-link", "desktop-file", "icon-link",
-                 "database-main", "database-web", "database-failed", "query-failed", "query-missing",
+                 "database-main", "database-web", "database-failed", "database-empty", "database-missing-pacman", "query-failed", "query-missing",
                  "query-relative", "remove-failed"):
         work = root / mode
         work.mkdir()
@@ -280,6 +280,8 @@ if args==['-R','--noconfirm','menrva-webview-bin','menrva-bin']:
     sys.exit(0)
 if args==['-Qq']:
     if mode=='database-failed': sys.exit(1)
+    if mode=='database-empty': sys.exit(0)
+    if mode!='database-missing-pacman': print('pacman')
     print('foreign')
     if mode=='database-main': print('menrva-bin')
     if mode=='database-web': print('menrva-webview-bin')
@@ -296,3 +298,28 @@ sys.exit(97)
             assert not (work / "removed").exists(), mode
         count += 1
 print(f"Arch installed ownership and removal: {count} actual post-install gate controls (stub pacman).")
+
+# Run the exact post-main-install optional-package gate independently; a
+# missing main package or unusable database is not evidence of optional absence.
+optional_start = script.index('installed="$(pacman -Qq)"')
+optional_end = script.index('\nmenrva --verify-release', optional_start)
+optional_gate = script[optional_start:optional_end]
+with tempfile.TemporaryDirectory(prefix="menrva-arch-optional-db-") as td:
+    mock = Path(td) / "pacman"
+    executable(mock, """#!/bin/bash
+[ "$*" = "-Qq" ] || exit 97
+case "$MOCK_CASE" in
+  good) printf 'pacman\nmenrva-bin\nbase\n' ;;
+  empty) : ;;
+  missing-pacman) printf 'menrva-bin\nbase\n' ;;
+  missing-main) printf 'pacman\nbase\n' ;;
+  optional-present) printf 'pacman\nmenrva-bin\nmenrva-webview-bin\n' ;;
+  failed-query) exit 1 ;;
+esac
+""")
+    for mode in ("good", "empty", "missing-pacman", "missing-main", "optional-present", "failed-query"):
+        result = subprocess.run(["bash", "-euo", "pipefail", "-c", optional_gate],
+                                env=dict(os.environ, PATH=td + ":" + os.environ["PATH"], MOCK_CASE=mode),
+                                capture_output=True, text=True)
+        assert (result.returncode == 0) == (mode == "good"), (mode, result.stderr)
+print("Arch optional installation database: six actual gate controls (stub pacman).")
