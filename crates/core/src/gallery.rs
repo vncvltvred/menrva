@@ -3395,6 +3395,12 @@ impl GalleryStackRename {
     pub fn dir(&self) -> &Path {
         &self.stack.path
     }
+
+    /// The exact held title file and stack owner at native field admission,
+    /// as distinct from owner-only refresh after a legitimate name change.
+    pub fn still_current(&self, store: &ArtworkStore) -> bool {
+        store.stack_rename_owner_current(self) && self.version.owner.verify().is_ok()
+    }
 }
 
 #[cfg(test)]

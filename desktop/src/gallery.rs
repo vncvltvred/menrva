@@ -438,6 +438,7 @@ pub struct Gallery {
     stack_picks: HashMap<String, menrva_core::GalleryStackPick>,
     // Compact source evidence from the actual native listing read. A deliberate
     // selection retains its original evidence across refresh/reorder.
+    title_rows: HashMap<String, Arc<crate::trash::GalleryTitleObservation>>,
     delete_rows: DeleteRows,
     delete_picks: DeleteRows,
     more_open: bool,
@@ -668,6 +669,12 @@ impl EarlierCopyJob {
 // The listing-review evidence is shared by Delete and queued Duplicate.
 type DeleteRows = HashMap<String, Arc<crate::trash::DeleteObservation>>;
 
+#[derive(Default)]
+struct GalleryRowReviews {
+    titles: HashMap<String, Arc<crate::trash::GalleryTitleObservation>>,
+    deletion: DeleteRows,
+}
+
 static DUPLICATE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Default)]
@@ -679,18 +686,25 @@ struct DuplicateBatchResult {
 /// Bind receipt creation to the actual native header read, rather than the
 /// cached display label. No handles are retained for unselected rows and no
 /// passive Gallery frames inspect the filesystem for destructive consent.
-fn reviewed_gallery_listing(store: &ArtworkStore, folder: Option<String>) -> (Vec<GalleryEntry>, DeleteRows) {
+fn reviewed_gallery_listing(store: &ArtworkStore, folder: Option<String>) -> (Vec<GalleryEntry>, GalleryRowReviews) {
     let root = std::path::PathBuf::from(store.root());
-    let mut pending = HashMap::new();
-    let mut rows = HashMap::new();
+    let mut pending: HashMap<std::path::PathBuf, crate::trash::GalleryRowObservation> = HashMap::new();
+    let mut rows = GalleryRowReviews::default();
     let entries = store.list_observed(folder, |path, stack, entry| {
         if let Some(entry) = entry {
             if let Some(before) = pending.remove(path)
-                && crate::trash::DeleteObservation::capture(&root, path, stack).as_ref() == Some(&before)
+                && let Some(after) = crate::trash::GalleryRowObservation::capture(&root, path, stack)
+                && before.title == after.title
             {
-                rows.insert(entry_dir(entry).to_owned(), Arc::new(before));
+                let dir = entry_dir(entry).to_owned();
+                rows.titles.insert(dir.clone(), before.title);
+                if let (Some(before), Some(after)) = (before.deletion, after.deletion)
+                    && before == after
+                {
+                    rows.deletion.insert(dir, Arc::new(before));
+                }
             }
-        } else if let Some(before) = crate::trash::DeleteObservation::capture(&root, path, stack) {
+        } else if let Some(before) = crate::trash::GalleryRowObservation::capture(&root, path, stack) {
             pending.insert(path.to_owned(), before);
         } else {
             pending.remove(path);
@@ -756,6 +770,7 @@ impl Gallery {
             selecting: false,
             picked: Vec::new(),
             stack_picks: HashMap::new(),
+            title_rows: HashMap::new(),
             delete_rows: HashMap::new(),
             delete_picks: HashMap::new(),
             more_open: false,
@@ -868,11 +883,11 @@ impl Gallery {
     /// Such a row never supplies an authorization to delete.
     #[cfg(test)]
     fn publish_entries(&mut self, entries: Vec<GalleryEntry>) {
-        self.publish_reviewed_entries(entries, HashMap::new());
+        self.publish_reviewed_entries(entries, GalleryRowReviews::default());
     }
 
     /// Publish the listing, source evidence and its thumbnail index together.
-    fn publish_reviewed_entries(&mut self, entries: Vec<GalleryEntry>, deletion_rows: DeleteRows) {
+    fn publish_reviewed_entries(&mut self, entries: Vec<GalleryEntry>, reviews: GalleryRowReviews) {
         // A pick is a directly displayed row, not a remembered hidden
         // folder. Keep surviving picks through ordinary refresh/reorder;
         // one that disappears must be deliberately picked again if it later
@@ -899,7 +914,8 @@ impl Gallery {
             self.stack_picks.clear();
             self.delete_picks.clear();
         }
-        self.delete_rows = deletion_rows;
+        self.title_rows = reviews.titles;
+        self.delete_rows = reviews.deletion;
         self.entries = Arc::new(entries);
         self.entry_stamps = gallery_entry_stamps(&self.entries);
         // Both positive and negative receipts are rechecked lazily after a real
@@ -1624,6 +1640,29 @@ impl Gallery {
             vec2(RENAME_FIELD.0, RENAME_FIELD.1),
         );
         (picture, field)
+    }
+
+    /// Bind the existing core edit receipt to the exact saved title shown
+    /// in this listing, before presenting the field. Equal labels, sizes
+    /// and millisecond timestamps are not interchangeable source owners.
+    fn capture_displayed_artwork_rename(&self, artwork: &GalleryArtwork) -> Option<menrva_core::GalleryArtworkReceipt> {
+        self.title_rows.get(&artwork.dir)?.capture_offer(
+            std::path::Path::new(&self.store.root()),
+            std::path::Path::new(&artwork.dir),
+            false,
+            || self.store.capture_artwork_rename(artwork),
+            |offer| offer.still_current(&self.store),
+        )
+    }
+
+    fn capture_displayed_stack_rename(&self, dir: &str, name: &str) -> Option<menrva_core::GalleryStackRename> {
+        self.title_rows.get(dir)?.capture_offer(
+            std::path::Path::new(&self.store.root()),
+            std::path::Path::new(dir),
+            true,
+            || self.store.capture_stack_rename(dir, name),
+            |offer| offer.still_current(&self.store),
+        )
     }
 
     fn rename(&mut self, ctx: &egui::Context, screen: Rect) {
@@ -2401,7 +2440,7 @@ impl Gallery {
                             if tapped && self.swiped.is_some() {
                                 self.clear_swipe();
                             } else if tapped && on_name && !self.selecting {
-                                if let Some(offer) = self.store.capture_artwork_rename(artwork) {
+                                if let Some(offer) = self.capture_displayed_artwork_rename(artwork) {
                                     let initial = artwork.display_name();
                                     self.renaming = Some((artwork.clone(), initial.clone(), false, initial));
                                     self.renaming_stack = None;
@@ -2453,7 +2492,7 @@ impl Gallery {
                                 && !self.selecting
                                 && let Some(top) = artworks.first()
                             {
-                                if let Some(offer) = self.store.capture_stack_rename(dir, name) {
+                                if let Some(offer) = self.capture_displayed_stack_rename(dir, name) {
                                     let shown =
                                         GalleryArtwork { name: name.clone(), generated_untitled: false, ..top.clone() };
                                     self.renaming = Some((shown, name.clone(), false, name.clone()));
@@ -6534,6 +6573,176 @@ mod tests {
         assert!(!shown.gallery.finder.is_open());
         assert!(Arc::ptr_eq(&entries, &shown.gallery.entries));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_gallery_rename_refuses_same_display_marker_and_directory_before_edit_field() {
+        use std::{fs, path::Path};
+        let (mut shown, _, root) = with_a_stack("rename-before-field");
+        let outside = root.with_extension("original-title-owners");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir(&outside).unwrap();
+        let store = Arc::clone(&shown.gallery.store);
+        let dir = store.new_folder(None);
+        let path = Path::new(&dir);
+        let file = path.join("artwork.json");
+        let json = |revision, tag| {
+            format!(
+                r#"{{"name":"Same visible title","document":{{"width":64,"height":32}},"changes":{revision},"tag":"{tag}"}}"#
+            )
+        };
+        let old = json(1, "A");
+        let next = json(2, "B");
+        let replacement = json(3, "C");
+        fs::write(&file, &old).unwrap();
+        fs::write(path.join("retained-pixels"), b"first saved source").unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let preserve_time = |file: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        };
+        let read = ArtworkStore::for_reading(store.root());
+        let row = || read.list(None).into_iter().find(|e| entry_dir(e) == dir).unwrap();
+        shown.gallery.refresh();
+        shown.frame(Vec::new());
+        let displayed = row();
+        let title_point = |shown: &Shown| {
+            let cell = *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == dir).unwrap().1;
+            pos2(cell.center().x, Gallery::thumb_box(cell).bottom() + 18.0)
+        };
+        let refusal = |shown: &Shown| {
+            assert!(shown.gallery.renaming.is_none() && shown.gallery.renaming_artwork.is_none());
+            assert!(shown.gallery.elsewhere_alert.is_open());
+            assert!(shown.gallery.rename_fading.is_none());
+        };
+        // Real drawn A, then a valid replacement of only its saved marker
+        // before tapping the title. The listing projection cannot tell.
+        fs::rename(&file, outside.join("original-artwork.json")).unwrap();
+        fs::write(&file, &next).unwrap();
+        preserve_time(&file);
+        assert_eq!(row(), displayed);
+        shown.click(title_point(&shown));
+        refusal(&shown);
+        assert_eq!(fs::read_to_string(&file).unwrap(), next);
+        assert_eq!(fs::read_to_string(outside.join("original-artwork.json")).unwrap(), old);
+
+        // Review B's refreshed row, then substitute an entire same-visible
+        // artwork folder before opening the next title field.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
+        fs::rename(path, outside.join("retained-B")).unwrap();
+        fs::create_dir(path).unwrap();
+        fs::write(&file, &replacement).unwrap();
+        preserve_time(&file);
+        fs::write(path.join("retained-pixels"), b"distinct current source").unwrap();
+        assert_eq!(row(), displayed);
+        shown.click(title_point(&shown));
+        refusal(&shown);
+        assert_eq!(fs::read_to_string(&file).unwrap(), replacement);
+        assert_eq!(fs::read_to_string(outside.join("retained-B/artwork.json")).unwrap(), next);
+        assert_eq!(fs::read(outside.join("retained-B/retained-pixels")).unwrap(), b"first saved source");
+
+        // The newly reviewed C can still use the actual native field and
+        // validated title transaction, changing only the intended source.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        shown.frame(Vec::new());
+        shown.click(title_point(&shown));
+        assert!(shown.gallery.renaming_artwork.is_some());
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        shown.whole(vec![Event::Text("Reviewed current title".into())]); // i18n: literal — native fixture title
+        shown.whole(key_tap(egui::Key::Enter, egui::Modifiers::NONE));
+        shown.whole(Vec::new());
+        assert!(shown.gallery.renaming.is_none() && !shown.gallery.elsewhere_alert.is_open());
+        let actual: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(actual["name"], "Reviewed current title"); // i18n: literal — native fixture title
+        assert_eq!(actual["changes"], 4);
+        assert_eq!(actual["tag"], "C");
+        assert_eq!(actual["document"]["width"], 64);
+        assert_eq!(fs::read(path.join("retained-pixels")).unwrap(), b"distinct current source");
+        assert_eq!(fs::read_to_string(outside.join("retained-B/artwork.json")).unwrap(), next);
+        assert_eq!(fs::read_to_string(outside.join("original-artwork.json")).unwrap(), old);
+        drop(shown);
+        drop(store);
+        drop(read);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_stack_title_admits_only_displayed_descriptor_not_unrelated_child_inventory() {
+        use std::{fs, path::Path};
+        let (mut shown, stack, root) = with_a_stack("stack-title-before-field");
+        let outside = root.with_extension("original-stack-title");
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir(&outside).unwrap();
+        let store = Arc::clone(&shown.gallery.store);
+        let path = Path::new(&stack);
+        let file = path.join("stack.json");
+        let old = fs::read(&file).unwrap();
+        let next = br#"{"name":"Pair","annotation":"retained new descriptor"}"#;
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let read = ArtworkStore::for_reading(store.root());
+        let row = || read.list(None).into_iter().find(|e| entry_dir(e) == stack).unwrap();
+        let title_point = |shown: &Shown| {
+            let cell = *shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == stack).unwrap().1;
+            pos2(cell.center().x, Gallery::thumb_box(cell).bottom() + 18.0)
+        };
+        shown.frame(Vec::new());
+        let displayed = row();
+        fs::rename(&file, outside.join("stack.json")).unwrap();
+        fs::write(&file, next).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_eq!(row(), displayed);
+        shown.click(title_point(&shown));
+        assert!(shown.gallery.renaming_stack.is_none() && shown.gallery.renaming.is_none());
+        assert!(shown.gallery.elsewhere_alert.is_open() && shown.gallery.rename_fading.is_none());
+        assert_eq!(fs::read(&file).unwrap(), next);
+        assert_eq!(fs::read(outside.join("stack.json")).unwrap(), old);
+
+        // An incompletely saved child cannot authorize deletion/copy of
+        // the whole stack. It does not prevent a safe exact title edit.
+        shown.gallery.elsewhere_alert = crate::alert::Alert::default();
+        let incomplete = path.join("incomplete-child");
+        fs::create_dir_all(incomplete.join("artwork.json")).unwrap();
+        shown.gallery.refresh_stack_titles();
+        assert!(shown.gallery.title_rows.contains_key(&stack));
+        assert!(!shown.gallery.delete_rows.contains_key(&stack));
+        shown.frame(Vec::new());
+        // A real new child may also arrive after the latest display, with
+        // no change to the exact descriptor being named.
+        let new_child = store.new_folder(Some(stack.clone()));
+        let child_doc = Path::new(&new_child).join("artwork.json");
+        let child = br#"{"name":"New member","document":{"width":64,"height":32}}"#;
+        fs::write(&child_doc, child).unwrap();
+        shown.click(title_point(&shown));
+        assert!(shown.gallery.renaming_stack.is_some());
+        shown.whole(Vec::new());
+        shown.whole(Vec::new());
+        shown.whole(vec![Event::Text("Reviewed stack title".into())]); // i18n: literal — native fixture
+        shown.whole(key_tap(egui::Key::Enter, egui::Modifiers::NONE));
+        shown.whole(Vec::new());
+        assert!(shown.gallery.renaming.is_none() && !shown.gallery.elsewhere_alert.is_open());
+        let actual: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(actual["name"], "Reviewed stack title"); // i18n: literal — native fixture
+        assert_eq!(actual["annotation"], "retained new descriptor");
+        assert_eq!(fs::read(&child_doc).unwrap(), child);
+        assert!(incomplete.join("artwork.json").is_dir());
+        assert_eq!(fs::read(outside.join("stack.json")).unwrap(), old);
+        drop(shown);
+        drop(store);
+        drop(read);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]

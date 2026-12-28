@@ -259,19 +259,30 @@ fn deletion_location(
     Ok((root, parent, target))
 }
 
-/// A listing-time witness contains only compact native identities and marker revisions.
-/// Do not pin the whole Gallery's open files, decode thumbnails, read pixels, or retain
-/// handles for every artwork until it is selected. An explicit Delete later upgrades
-/// this witness to the existing held-directory and artwork-lock receipt.
+/// A title belongs to this exact saved member and its marker, not just the
+/// displayed label. Rename does not claim authority over other stack members.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct DeleteObservation {
+pub(crate) struct GalleryTitleObservation {
     root: DirectoryKey,
     parent: Option<DirectoryKey>,
     target: DirectoryKey,
     stack: bool,
     marker: crate::gallery::ThumbnailFileStamp,
+}
+
+/// A listing-time destructive or copy witness additionally retains the
+/// actual physical membership of a stack. Both reviews share the title
+/// observation, and neither retains any open files for passive listings.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DeleteObservation {
+    title: std::sync::Arc<GalleryTitleObservation>,
     members: Vec<(PathBuf, DirectoryKey, Option<crate::gallery::ThumbnailFileStamp>)>,
     stack_files: Vec<PathBuf>,
+}
+
+pub(crate) struct GalleryRowObservation {
+    pub(crate) title: std::sync::Arc<GalleryTitleObservation>,
+    pub(crate) deletion: Option<DeleteObservation>,
 }
 
 // A compact snapshot does not need a directory pin. Unix can use a single
@@ -308,11 +319,7 @@ fn observed_marker(path: &Path) -> std::io::Result<Option<crate::gallery::Thumbn
     }
 }
 
-impl DeleteObservation {
-    pub(crate) fn capture(root: &Path, dir: &Path, stack: bool) -> Option<Self> {
-        Self::read(root, dir, stack).ok()
-    }
-
+impl GalleryTitleObservation {
     fn read(root: &Path, dir: &Path, stack: bool) -> std::io::Result<Self> {
         let parent_path = deletion_parent(root, dir, stack)?;
         let root = observed_directory(root)?;
@@ -326,22 +333,80 @@ impl DeleteObservation {
         let target = observed_directory(dir)?;
         item_kind(dir, stack)?;
         let marker = observed_marker(&dir.join(if stack { "stack.json" } else { "artwork.json" }))?
-            .ok_or_else(|| std::io::Error::other("deletion marker missing"))?; // i18n: literal — internal custody diagnostic
-        let (dirs, stack_files) = if stack { stack_entries(dir)? } else { (Vec::new(), Vec::new()) };
+            .ok_or_else(|| std::io::Error::other("Gallery title marker missing"))?; // i18n: literal — internal custody diagnostic
+        Ok(Self { root, parent, target, stack, marker })
+    }
+
+    fn matches_location(
+        &self,
+        root: &DirectoryPin,
+        parent: Option<&DirectoryPin>,
+        target: &DirectoryPin,
+        stack: bool,
+    ) -> bool {
+        self.root == root.key
+            && self.parent == parent.map(|p| p.key)
+            && self.target == target.key
+            && self.stack == stack
+    }
+
+    /// At a real title click, upgrade only the displayed directory and
+    /// marker. These short-lived pins bracket capture of the existing core
+    /// Rename receipt; the core offer then owns its own pinned preimage.
+    pub(crate) fn capture_offer<T>(
+        &self,
+        root: &Path,
+        dir: &Path,
+        stack: bool,
+        capture: impl FnOnce() -> Option<T>,
+        current: impl FnOnce(&T) -> bool,
+    ) -> Option<T> {
+        let (root, parent, target) = deletion_location(root, dir, stack).ok()?;
+        if !self.matches_location(&root, parent.as_ref(), &target, stack) {
+            return None;
+        }
+        let marker =
+            ReviewedMarker::capture(&dir.join(if stack { "stack.json" } else { "artwork.json" }), &self.marker)?;
+        let offer = capture()?;
+        (root.verify().is_ok()
+            && parent.as_ref().is_none_or(|p| p.verify().is_ok())
+            && target.verify().is_ok()
+            && marker.still_current()
+            && Self::read(&root.path, dir, stack).ok().as_ref() == Some(self)
+            && current(&offer))
+        .then_some(offer)
+    }
+}
+
+impl GalleryRowObservation {
+    /// Both purposes are captured together around the actual native header
+    /// read. An unavailable child inventory cannot authorize deletion or
+    /// copying, but does not discard an independently valid stack title.
+    pub(crate) fn capture(root: &Path, dir: &Path, stack: bool) -> Option<Self> {
+        let title = std::sync::Arc::new(GalleryTitleObservation::read(root, dir, stack).ok()?);
+        let deletion = DeleteObservation::read(dir, std::sync::Arc::clone(&title)).ok();
+        Some(Self { title, deletion })
+    }
+}
+
+impl DeleteObservation {
+    pub(crate) fn capture(root: &Path, dir: &Path, stack: bool) -> Option<Self> {
+        GalleryRowObservation::capture(root, dir, stack)?.deletion
+    }
+
+    fn read(dir: &Path, title: std::sync::Arc<GalleryTitleObservation>) -> std::io::Result<Self> {
+        let (dirs, stack_files) = if title.stack { stack_entries(dir)? } else { (Vec::new(), Vec::new()) };
         let mut members = Vec::with_capacity(dirs.len());
         for path in dirs {
             let key = observed_directory(&path)?;
             let stamp = observed_marker(&path.join("artwork.json"))?;
             members.push((path, key, stamp));
         }
-        Ok(Self { root, parent, target, stack, marker, members, stack_files })
+        Ok(Self { title, members, stack_files })
     }
 
     fn matches(&self, owner: &DeleteOwner) -> bool {
-        self.root == owner.root.key
-            && self.parent == owner.parent.as_ref().map(|p| p.key)
-            && self.target == owner.target.key
-            && self.stack == owner.stack
+        self.title.matches_location(&owner.root, owner.parent.as_ref(), &owner.target, owner.stack)
             && self.stack_files == owner.stack_files
             && self.members.iter().map(|(path, key, _)| (path, *key)).eq(owner.members.iter().map(|p| (&p.path, p.key)))
             && Self::capture(&owner.root.path, &owner.target.path, owner.stack).as_ref() == Some(self)
@@ -436,7 +501,7 @@ impl ReviewedGallerySource {
         }
         let mut markers = vec![ReviewedMarker::capture(
             &owner.target.path.join(if stack { "stack.json" } else { "artwork.json" }),
-            &review.marker,
+            &review.title.marker,
         )?];
         for (path, _, expected) in &review.members {
             if let Some(expected) = expected {
