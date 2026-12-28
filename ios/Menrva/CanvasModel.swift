@@ -153,8 +153,19 @@ final class CanvasModel {
     @ObservationIgnored private var notices = 0
     /// Separate retained restore warning; the ordinary band is one line only.
     private(set) var materialRecoveryMessage: String?
+    private(set) var materialRecoveryID: UUID?
+    @ObservationIgnored private var recoveryNotices = CanvasRecoveryNoticeQueue()
 
-    func dismissMaterialRecovery() { materialRecoveryMessage = nil }
+    func dismissMaterialRecovery(_ id: UUID) {
+        guard recoveryNotices.dismissMaterial(id) else { return }
+        publishMaterialRecovery()
+    }
+
+    func materialRecoveryFaded(_ id: UUID) {
+        guard recoveryNotices.finishMaterialFade(id) else { return }
+        publishMaterialRecovery()
+        advanceRecoveryNotice()
+    }
 
     /// Window pixels to a point, as the canvas's view has it.
     var pixels: CGFloat = 2
@@ -3234,15 +3245,9 @@ final class CanvasModel {
                 if let reopened = receipt.reopened {
                     self.reopenedAgain(reopened)
                 }
-                if let reason = receipt.reading.saveFailure {
-                    self.saveFailed(reason)
-                }
-                if let failure = receipt.reading.failure {
-                    self.showNotice(failure, warning: true)
+                self.presentRecoveryNotices(receipt.reading)
+                if receipt.reading.failure != nil {
                     PluginsModel.shared.read()
-                }
-                if let material = receipt.reading.material {
-                    self.materialRecoveryMessage = materialRecoveryWords(material)
                 }
             }
         }
@@ -3265,12 +3270,41 @@ final class CanvasModel {
     /// A save failed, for `reason`: said the first time since one last succeeded (the storage full
     /// once, by whichever meets it first, a save or the time-lapse).
     func saveFailed(_ reason: String) {
-        if !saveFailing {
-            saveFailing = true
-            if let said = saveFailureToTell(reason: reason) {
-                showNotice(said, warning: true)
-            }
+        if let said = saveFailureWarning(reason) { showNotice(said, warning: true) }
+    }
+
+    private func saveFailureWarning(_ reason: String) -> String? {
+        guard !saveFailing else { return nil }
+        saveFailing = true
+        return saveFailureToTell(reason: reason)
+    }
+
+    /// One accepted recovery read can carry several independent warnings. Material recovery is
+    /// modal; keep its band warnings until the dialog has actually faded, then give each its own turn.
+    private func presentRecoveryNotices(_ reading: CanvasRecoveryWatchOwner.Reading) {
+        recoveryNotices.offer(
+            save: reading.saveFailure.flatMap(saveFailureWarning), failure: reading.failure,
+            material: reading.material.map(materialRecoveryWords)
+        )
+        if recoveryNotices.blocksBand, recoveryNotices.interruptBand(notice) {
+            notice = nil
         }
+        publishMaterialRecovery()
+        advanceRecoveryNotice()
+    }
+
+    private func publishMaterialRecovery() {
+        let words = recoveryNotices.material?.text
+        let id = recoveryNotices.materialID
+        if materialRecoveryMessage != words { materialRecoveryMessage = words }
+        if materialRecoveryID != id { materialRecoveryID = id }
+    }
+
+    private func advanceRecoveryNotice() {
+        guard !gestureControlsOpen, leaveUnsaved == nil, scene.warnings.isEmpty, question == nil, blocked == nil,
+              let next = recoveryNotices.nextBand(visible: notice, id: notices + 1) else { return }
+        notices += 1
+        notice = next
     }
 
     /// A save went through: the next failure is told again.
@@ -3292,6 +3326,9 @@ final class CanvasModel {
     /// The artwork is being left: nothing goes on watching it.
     func stopWatching() {
         recoveryWatch.revoke()
+        if recoveryNotices.ownsBand(notice) { notice = nil }
+        recoveryNotices.revoke()
+        publishMaterialRecovery()
         activeModelThumbnailOwner.revoke()
         scene.stopMeshThumbnails()
         saveWatch?.invalidate()
@@ -3307,6 +3344,9 @@ final class CanvasModel {
     /// unless a plugin hides it.
     func showNotice(_ text: String, warning: Bool = false, kind: NoticeKind = .problem) {
         guard kind == .problem || Look.shared.showsNotice(kind) else { return }
+        // Ordinary notices still replace the visible notice immediately. An unfinished recovery
+        // warning waits for its next full turn rather than being lost to that replacement.
+        _ = recoveryNotices.interruptBand(notice)
         notices += 1
         notice = Notice(text: text, id: notices, warning: warning)
     }
@@ -3320,19 +3360,23 @@ final class CanvasModel {
     /// The message under the top bar has gone.
     func noticeGone(_ n: Notice) {
         if notice == n {
+            recoveryNotices.finishBand(n)
             notice = nil
+            advanceRecoveryNotice()
         }
     }
 
     /// A stroke erased or smudged (`purpose`) with the brush chosen, as the `pen` or a finger is set
     /// to: said, with the way to the page that sets it (the core says when: once or twice a run).
     func strokeTurned(_ purpose: GesturePurpose, pen: Bool) {
+        _ = recoveryNotices.interruptBand(notice)
         notices += 1
         notice = Notice(text: strokeTurnedNotice(purpose: purpose, pen: pen), id: notices, warning: true, page: purpose)
     }
 
     /// Gesture controls opens on `page`, from a message's way there.
     func openGesturePage(_ page: GesturePurpose) {
+        _ = recoveryNotices.interruptBand(notice)
         notice = nil
         panel = .none
         gesturePage = page

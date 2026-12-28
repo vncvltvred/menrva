@@ -46,10 +46,13 @@ struct AlertView: View {
     var onFirst: (() -> Void)?
     /// A field for a name under the title (a layout saved or renamed), when there is one.
     var field: Binding<String>?
+    /// Recovery's next warning waits for this alert's actual close, not a guessed duration.
+    var onFaded: () -> Void = {}
 
     /// The last one shown, kept while it goes.
     @State private var shown: AlertContent?
     @State private var up = false
+    @State private var fadeVisit = UUID()
 
     var body: some View {
         ZStack {
@@ -64,11 +67,17 @@ struct AlertView: View {
             }
         }
         .onChange(of: content?.title, initial: true) { _, _ in
+            let visit = UUID()
+            fadeVisit = visit
             if let content {
                 shown = content
                 withAnimation(Motion.alertIn) { up = true }
             } else if shown != nil {
-                withAnimation(Motion.alertOut) { up = false } completion: { shown = nil }
+                withAnimation(Motion.alertOut) { up = false } completion: {
+                    guard fadeVisit == visit, !up else { return }
+                    shown = nil
+                    onFaded()
+                }
             }
         }
     }

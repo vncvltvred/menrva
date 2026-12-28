@@ -67,10 +67,9 @@ struct NoticeBand: View {
         .allowsHitTesting(page != nil)
         .task(id: model.notice?.id) {
             guard let n = model.notice else {
-                // (gone at once as its page opens)
-                if page != nil {
-                    (shown, page) = (0, nil)
-                }
+                // The existing page action or a modal recovery pause can retire a notice before
+                // its slide-out. Never leave that interrupted band's old text on screen.
+                (shown, page) = (0, nil)
                 return
             }
             (text, page) = (n.text, n.page)

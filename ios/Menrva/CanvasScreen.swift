@@ -433,13 +433,16 @@ struct CanvasScreen: View {
                     onCancel: { model.scene.warnings = [] },
                     onAction: { model.scene.warnings = [] }
                 )
-                // The typed material warning survives ordinary one-line notices
-                // and is shown independently of existing restore/save alerts.
+                // The typed material warning survives ordinary one-line notices. Its exact
+                // presentation stays owned through the actual close fade, before the next warning.
+                let materialID = model.materialRecoveryID
                 AlertView(
                     content: materialRecoveryContent,
-                    onCancel: { model.dismissMaterialRecovery() },
-                    onAction: { model.dismissMaterialRecovery() }
+                    onCancel: { if let materialID { model.dismissMaterialRecovery(materialID) } },
+                    onAction: { if let materialID { model.dismissMaterialRecovery(materialID) } },
+                    onFaded: { if let materialID { model.materialRecoveryFaded(materialID) } }
                 )
+                .id(materialID)
                 // the time-lapse in full or cut to 30 seconds (a tap outside: neither)
                 AlertView(
                     content: model.timeLapse.lengthAsking ? AlertContent(
