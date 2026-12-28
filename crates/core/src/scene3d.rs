@@ -345,10 +345,7 @@ impl CanvasSession {
     /// frame. As a saved model setting, it also retires the old save/loupe receipt.
     fn point_lights_changed(&self, st: &mut State) {
         let Some(scene) = st.scene.as_mut() else { return };
-        if let Some(view) = scene.view.as_mut() {
-            view.lights.clear();
-            view.lights.extend(scene.lights.iter().map(|light| light.to_gpu()));
-        }
+        scene.tell_view_point_lights();
         st.revision += 1;
         self.shared.frame(st);
     }
@@ -933,6 +930,11 @@ pub(crate) struct Scene {
     lit: bool,
     /// The lights it is lit by, as the interface sets them.
     lights: Vec<ModelLight>,
+    #[cfg(test)]
+    former_point_light_frame_list: bool,
+    /// Publications, authored entries converted, and former nonempty list replacements.
+    #[cfg(test)]
+    point_light_work: (usize, usize, usize),
     /// How the light is turned against the camera it stays with: the studio's camera as it was
     /// last turned (none: never). And what it was when the studio opened.
     light_turn: Option<[f32; 4]>,
@@ -1314,6 +1316,10 @@ impl Scene {
             environment_shown: true,
             lit: false,
             lights: Light::DEFAULTS.iter().map(ModelLight::from_gpu).collect(),
+            #[cfg(test)]
+            former_point_light_frame_list: false,
+            #[cfg(test)]
+            point_light_work: (0, 0, 0),
             light_turn: None,
             light_turn_kept: None,
             studio_open: false,
@@ -5043,6 +5049,10 @@ impl State {
                 // the surround behind the model until an environment comes
                 view.show_environment(gpu, false);
                 scene.view = Some(view);
+                // A newly made renderer has its own default list. Bind the
+                // authored list (which may have come from a file or a
+                // pre-view edit) once, and thereafter on effective edits.
+                scene.tell_view_point_lights();
                 // A new view has no resident Color or scalar map bindings.
                 Arc::make_mut(&mut scene.composites_shown).fill([None; 3]);
                 scene.surface_uploaded.clear();
@@ -5168,7 +5178,15 @@ impl State {
                 }
             }
         }
-        view.lights = scene.lights.iter().map(|l| l.to_gpu()).collect();
+        #[cfg(test)]
+        if scene.former_point_light_frame_list {
+            // The former unconditional frame path, for exact raster and work
+            // comparison on the same already-created renderer.
+            scene.point_light_work.0 += 1;
+            scene.point_light_work.1 += scene.lights.len();
+            scene.point_light_work.2 += usize::from(!scene.lights.is_empty());
+            view.lights = scene.lights.iter().map(|l| l.to_gpu()).collect();
+        }
         view.light_turn = scene.light_turn.unwrap_or([0.0, 0.0, 0.0, 1.0]);
         let s = crate::SURROUND;
         let clear = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0];
@@ -5372,6 +5390,20 @@ fn unit_turn(turn: [f32; 4]) -> Option<[f32; 4]> {
 }
 
 impl Scene {
+    /// Publishes the exact authored point-light list to its retained renderer.
+    /// The file-open paths set the list before a view exists; live list changes
+    /// and every new view use this same conversion, not every window frame.
+    fn tell_view_point_lights(&mut self) {
+        let Some(view) = self.view.as_mut() else { return };
+        #[cfg(test)]
+        {
+            self.point_light_work.0 += 1;
+            self.point_light_work.1 += self.lights.len();
+        }
+        view.lights.clear();
+        view.lights.extend(self.lights.iter().map(|light| light.to_gpu()));
+    }
+
     /// The retained view's CPU-side light orientation, before any requested picture.
     fn tell_view_light_turn(&mut self) {
         if let Some(view) = self.view.as_mut() {
@@ -7348,6 +7380,183 @@ mod tests {
         assert_eq!(CanvasSession::open(path).unwrap().model_lights(), initial);
         eprintln!(
             "ACTUAL POINT LIGHT LIST AUTOSAVE EXECUTED: whole, single, add, duplicate, delete, restore, bounded no-ops"
+        );
+    }
+
+    #[test]
+    fn native_point_light_publication_keeps_exact_frame_rasters_and_only_converts_effective_sources() {
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Retained lights".into(), 64)
+            .unwrap();
+        let front = super::ModelLight { x: 0.0, y: 0.0, z: 4.0, hue: 0.0, saturation: 0.25, intensity: 0.8 };
+        let side = super::ModelLight { x: -2.0, y: 2.0, z: 1.0, hue: 0.73, saturation: 0.9, intensity: 0.65 };
+        let work = |session: &CanvasSession| session.shared.lock().scene.as_ref().unwrap().point_light_work;
+        let exact = |session: &CanvasSession| {
+            let st = session.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let bits =
+                |l: menrva_gpu::Light| (l.place.map(f32::to_bits), l.color.map(f32::to_bits), l.intensity.to_bits());
+            let old: Vec<_> = scene.lights.iter().map(|l| bits(l.to_gpu())).collect();
+            let held: Vec<_> = scene.view.as_ref().unwrap().lights.iter().copied().map(bits).collect();
+            assert_eq!(held, old);
+            (held.len(), scene.view.as_ref().unwrap().lights.capacity())
+        };
+        // The model may already have nondefault settings before any renderer.
+        s.set_model_lights(vec![front, side]);
+        s.set_model_lights(vec![front, side]);
+        assert_eq!(work(&s), (0, 0, 0));
+        assert!(s.shared.lock().scene.as_ref().unwrap().view.is_none());
+        assert!(s.set_model_texture(0, 0, [170u8, 100, 60, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 1, [95u8, 95, 95, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE RETAINED POINT LIGHT GPU");
+        }
+        frame(&s, 200);
+        assert_eq!(work(&s), (1, 2, 0));
+        assert_eq!(exact(&s).0, 2);
+        s.set_color(0.3, 0.5, 0.8);
+        dab(&s);
+        frame(&s, 200);
+        assert!(s.info().can_undo);
+        let paint = s.model_pixels().unwrap().pixels;
+        assert_eq!(work(&s), (1, 2, 0));
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.orbit(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        let before = owner();
+        // Two real idle frames must do no point-light list work. The literal
+        // former frame branch then converts and collects once on the same
+        // renderer; compare the entire native RGBA picture, not a luminance
+        // sample or a replacement software renderer.
+        let compare = |session: &CanvasSession| {
+            let prior = work(session);
+            let (n, capacity) = exact(session);
+            let actual = frame_pixels(session, 200);
+            assert_eq!(frame_pixels(session, 200), actual);
+            assert_eq!(work(session), prior);
+            assert_eq!(exact(session), (n, capacity));
+            session.shared.lock().scene.as_mut().unwrap().former_point_light_frame_list = true;
+            assert_eq!(frame_pixels(session, 200), actual);
+            session.shared.lock().scene.as_mut().unwrap().former_point_light_frame_list = false;
+            assert_eq!(work(session), (prior.0 + 1, prior.1 + n, prior.2 + usize::from(n != 0)));
+            assert_eq!(exact(session).0, n);
+            actual
+        };
+        let edit = |change: &dyn Fn(), expected: usize| {
+            let prior = work(&s);
+            let revision = s.edits();
+            change();
+            // Before a new window frame, CPU-side capture inputs already
+            // match the authored list; one actual edit produces one update.
+            assert_eq!(work(&s), (prior.0 + 1, prior.1 + expected, prior.2));
+            assert_eq!(exact(&s).0, expected);
+            assert_eq!(s.edits(), revision + 1);
+        };
+        let lit = compare(&s);
+        edit(&|| s.set_model_lights(Vec::new()), 0);
+        let unlit = compare(&s);
+        assert_ne!(lit, unlit, "the removed authored lights really changed the picture");
+        let none = work(&s);
+        let revision = s.edits();
+        s.set_model_lights(Vec::new());
+        s.set_model_light(u32::MAX, front);
+        s.delete_model_light(u32::MAX);
+        assert!(!s.duplicate_model_light(u32::MAX));
+        assert_eq!((work(&s), s.edits()), (none, revision));
+        edit(&|| assert!(s.add_model_light()), 1);
+        edit(&|| s.set_model_light(0, front), 1);
+        edit(&|| assert!(s.duplicate_model_light(0)), 2);
+        edit(&|| assert!(s.add_model_light()), 3);
+        edit(&|| assert!(s.add_model_light()), 4);
+        let full = work(&s);
+        let revision = s.edits();
+        let all = s.model_lights();
+        let mut over = all.clone();
+        over.push(side);
+        s.set_model_lights(over);
+        s.set_model_light(0, all[0]);
+        assert!(!s.add_model_light() && !s.duplicate_model_light(0));
+        assert_eq!((work(&s), s.edits()), (full, revision));
+        edit(&|| s.delete_model_light(1), 3);
+        let normal = compare(&s);
+        let before_studio = work(&s);
+        s.set_lighting_studio(true);
+        assert_eq!(work(&s), before_studio);
+        assert_ne!(compare(&s), normal);
+        let before_turn = work(&s);
+        s.studio_turn(14.0, -6.0);
+        assert_eq!(work(&s), before_turn, "orientation is not a list edit");
+        let turned = compare(&s);
+        let old = s.model_lights()[0];
+        edit(&|| s.move_model_light(0, 20.0, 0.0), 3);
+        assert_ne!(s.model_lights()[0], old);
+        assert_ne!(compare(&s), turned);
+        s.set_lighting_studio(false);
+        let normal = compare(&s);
+        let current = work(&s);
+        assert_eq!(owner(), before);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+
+        // Recreating the real GPU view must not carry default lights or an
+        // old converted-list receipt across the new owner.
+        {
+            let mut st = s.shared.lock();
+            let scene = st.scene.as_mut().unwrap();
+            scene.orbit = scene.view.as_ref().map(|view| view.orbit);
+            scene.view = None;
+        }
+        assert_eq!(frame_pixels(&s, 200), normal);
+        assert_eq!(work(&s), (current.0 + 1, current.1 + 3, current.2));
+        assert_eq!(compare(&s), normal);
+        assert_eq!(owner(), before);
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+
+        // The actual saved asset restores authored list custody before the
+        // first draw of its own new renderer, even without a live list edit.
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-retained-point-lights-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let kept = s.model_lights();
+        s.save(path.clone()).unwrap();
+        let reopened = CanvasSession::open(path).unwrap();
+        assert_eq!(reopened.model_lights(), kept);
+        assert_eq!(work(&reopened), (0, 0, 0));
+        {
+            let mut st = reopened.shared.lock();
+            st.window_size = (200, 200);
+            st.gpu = s.shared.lock().gpu.clone();
+            st.ensure_canvas();
+        }
+        frame(&reopened, 200);
+        assert_eq!(work(&reopened), (1, 3, 0));
+        let _ = compare(&reopened);
+        assert_eq!(reopened.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        assert_eq!(s.model_lights(), kept);
+        eprintln!(
+            "NATIVE RETAINED POINT LIGHTS EXECUTED: full normal/Studio RGBA, exact converted bits, effective edits and recreation, zero idle list conversions"
         );
     }
 
