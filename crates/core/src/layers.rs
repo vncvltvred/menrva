@@ -825,10 +825,15 @@ impl CanvasSession {
 
     /// Removes the current and picked layers (the last layer stays); nothing while one is locked.
     pub fn delete_picked(&self) -> bool {
-        if self.chosen_locked() {
-            return false;
-        }
-        self.change(crate::message!("delete layers"), |d| d.delete_chosen().then_some(())).is_some()
+        // The engine clears picks even when the last paint layer and
+        // its picked group cannot be removed. A refused command must
+        // retain both the actual chosen set and any open pen.
+        let needed = |d: &Document| chosen_delete_trial(d).is_some();
+        self.change_noted_if(crate::message!("delete layers"), None, Some(&needed), |d| {
+            *d = chosen_delete_trial(d)?;
+            Some(())
+        })
+        .is_some()
     }
 
     /// Merges the picked layers above the bottom one of what is chosen into it.
@@ -848,33 +853,13 @@ impl CanvasSession {
     /// beside or around it, and an only layer that can't be cleared (text, a filter) go with an empty
     /// layer taking their place; an only layer of paint stays (its row clears it).
     pub fn delete_layer(&self, id: u64) -> bool {
-        // Refuse a locked destructive scope before even settling an edit.
-        // Recheck under the change owner before the sole-group fallback.
-        if self.layer_destructive_locked(id) {
-            return false;
-        }
-        self.change(crate::message!("delete layer"), |d| {
-            let id = LayerId(id);
-            if d.layer(id).is_none() || d.destructive_unit_locked(id) {
-                return None;
-            }
-            if d.delete_layer(id) {
-                return Some(());
-            }
-            let rows = d.layers().iter().filter(|l| l.kind != LayerKind::Mask).count();
-            if rows == 1 && d.layer(id).is_none_or(|l| l.kind != LayerKind::Group && !l.drawn_from_data()) {
-                return None;
-            }
-            let mut trial = d.clone();
-            trial.set_current(id);
-            // (above the group, in the group holding it)
-            let empty = trial.add_layer();
-            if !trial.delete_layer(id) {
-                return None;
-            }
-            let name = format!("Layer {}", trial.layers().len());
-            trial.rename(empty, &name);
-            *d = trial;
+        let id = LayerId(id);
+        // A missing row, a locked scope or the last ordinary root can
+        // refuse this action. Admission includes the real replacement
+        // fallback for a group/text/filter, not just engine deletion.
+        let needed = |d: &Document| delete_row_trial(d, id).is_some();
+        self.change_noted_if(crate::message!("delete layer"), None, Some(&needed), |d| {
+            *d = delete_row_trial(d, id)?;
             Some(())
         })
         .is_some()
@@ -1664,6 +1649,38 @@ fn chosen_copy_trial(d: &Document) -> Option<(Document, Vec<(LayerId, LayerId)>)
     let mut trial = d.clone();
     let pairs = trial.duplicate_chosen()?;
     d.has_room(pairs.len()).then_some((trial, pairs))
+}
+
+/// Only a successful chosen deletion is a document transition. The
+/// engine's unconditional clearing of picks stays on the trial on refusal.
+fn chosen_delete_trial(d: &Document) -> Option<Document> {
+    let mut trial = d.clone();
+    trial.delete_chosen().then_some(trial)
+}
+
+/// Exact row deletion, including the existing last-paint replacement
+/// rule. Trial both admission and the actual new ID on metadata only.
+fn delete_row_trial(d: &Document, id: LayerId) -> Option<Document> {
+    if d.layer(id).is_none() || d.destructive_unit_locked(id) {
+        return None;
+    }
+    let mut trial = d.clone();
+    if trial.delete_layer(id) {
+        return Some(trial);
+    }
+    let rows = d.layers().iter().filter(|l| l.kind != LayerKind::Mask).count();
+    if rows == 1 && d.layer(id).is_none_or(|l| l.kind != LayerKind::Group && !l.drawn_from_data()) {
+        return None;
+    }
+    trial.set_current(id);
+    // (above the group, in the group holding it)
+    let empty = trial.add_layer();
+    if !trial.delete_layer(id) {
+        return None;
+    }
+    let name = format!("Layer {}", trial.layers().len());
+    trial.rename(empty, &name);
+    Some(trial)
 }
 
 /// Whether layer `id` exists and `differs` holds for it.

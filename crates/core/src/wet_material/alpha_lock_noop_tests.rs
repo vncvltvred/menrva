@@ -1889,6 +1889,275 @@ fn actual_cross_domain_group_copy_refusal_does_not_close_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+fn delete_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native delete admission material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let owner = s.shared.lock().doc.current();
+    let group = LayerId(s.group_picked());
+    assert_ne!(group.0, 0);
+    assert!(s.pick_layer(group.0));
+    assert_eq!(s.shared.lock().doc.chosen(), [owner, group]);
+    assert_eq!(s.shared.lock().doc.group_of(owner), Some(group));
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    assert_eq!(before.document.chosen(), [owner, group]);
+    // The real engine refuses both sole-paint/group removals. Its old
+    // false result nevertheless discards the actual picked group, which
+    // must stay confined to a disposable trial rather than the document.
+    let mut refused = before.document.clone();
+    assert!(!refused.delete_chosen());
+    assert_eq!(refused.layers(), before.document.layers());
+    assert_eq!(refused.chosen(), [owner]);
+    assert_ne!(refused, before.document);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    let captured = pending();
+    let unchanged = || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.shared.lock().doc.chosen(), [owner, group]);
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    };
+    assert!(!s.delete_picked());
+    unchanged();
+    assert!(!s.delete_layer(u64::MAX));
+    unchanged();
+    assert!(!s.delete_picked());
+    unchanged();
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.document.chosen(), [owner, group]);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // The direct row command intentionally differs from Delete Picked:
+    // it may replace the last paint inside a group with an empty layer.
+    // The real old material belongs to the removed owner and its undo.
+    let mut expected = painted.document.clone();
+    assert!(!expected.delete_layer(owner));
+    assert!(expected.set_current(owner));
+    let empty = expected.add_layer();
+    assert!(expected.delete_layer(owner));
+    let name = format!("Layer {}", expected.layers().len());
+    assert!(expected.rename(empty, &name));
+    let p = points(65., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert!(s.delete_layer(owner.0));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.wet_material_settings().is_none());
+    assert!(s.wet_prepared_palette().is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| !error && why.contains("Material mode ended")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let replaced = actual(&s);
+    assert_eq!(replaced.document, expected);
+    assert_eq!(replaced.document.current(), empty);
+    assert_eq!(replaced.document.group_of(empty), Some(group));
+    assert!(replaced.document.layer(owner).is_none());
+    assert_eq!(replaced.layers.len(), 1);
+    assert_eq!(replaced.layers[0].0, empty);
+    assert!(replaced.layers[0].2.iter().all(|&v| v == 0));
+    assert!(replaced.layers[0].3.is_none() && replaced.layers[0].4.is_empty());
+    assert!(s.has_private_oil_material_for_export());
+    assert_eq!(replaced.history.0, painted.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Existing allocator watermark is intentionally retained across undo.
+    let same_doc = |old: &Document, new: &Document| {
+        let mut expected = old.clone();
+        expected.keep_ids_from(new);
+        assert_eq!(&expected, new);
+    };
+    assert!(s.undo().is_some());
+    let restored = actual(&s);
+    same_doc(&painted.document, &restored.document);
+    row_bytes_equal(&restored, &painted);
+    assert!(s.wet_material_settings().is_none());
+    assert!(s.redo().is_some());
+    let redone = actual(&s);
+    same_doc(&replaced.document, &redone.document);
+    row_bytes_equal(&redone, &replaced);
+    assert!(s.undo().is_some());
+
+    // With a second real paint row, the same chosen group/owner can now
+    // be genuinely deleted as a whole. This is one real destructive
+    // step, not the refused last-paint operation becoming a clear.
+    assert!(s.select_layer(group.0));
+    let spare = LayerId(s.add_layer());
+    s.set_color(0.15, 0.3, 0.7);
+    assert!(s.fill_layer(spare.0));
+    assert!(s.select_layer(owner.0));
+    assert!(s.pick_layer(group.0));
+    activate();
+    let before = actual(&s);
+    same_material(&before, &painted, owner);
+    let mut expected = before.document.clone();
+    assert!(expected.delete_chosen());
+    assert_eq!(expected.layers().iter().map(|l| l.id).collect::<Vec<_>>(), [spare]);
+    assert_eq!(expected.current(), spare);
+    let p = points(75., 1500.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert!(s.delete_picked());
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.wet_material_settings().is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| !error && why.contains("Material mode ended")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let removed = actual(&s);
+    assert_eq!(removed.document, expected);
+    let old_spare = before.layers.iter().find(|r| r.0 == spare).unwrap();
+    assert_eq!(removed.layers.len(), 1);
+    assert_eq!(removed.layers[0].0, spare);
+    assert_eq!(removed.layers[0].2, old_spare.2);
+    assert!(removed.layers[0].3.is_none() && removed.layers[0].4.is_empty());
+    assert!(s.has_private_oil_material_for_export());
+    assert_eq!(removed.history.0, before.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    assert!(s.undo().is_some());
+    let restored = actual(&s);
+    same_doc(&before.document, &restored.document);
+    row_bytes_equal(&restored, &before);
+    assert!(s.wet_material_settings().is_none());
+    assert!(s.redo().is_some());
+    let redone = actual(&s);
+    same_doc(&removed.document, &redone.document);
+    row_bytes_equal(&redone, &removed);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_last_paint_delete_refusal_preserves_legacy_material_and_picks() {
+    delete_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_last_paint_delete_refusal_preserves_aged_material_and_real_removal_history() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    delete_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_missing_and_last_ordinary_row_delete_refusal_preserve_pen() {
+    let g = gpu().expect("native ordinary pen and delete admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.8, 0.1, 0.2);
+    let owner = s.shared.lock().doc.current();
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    let unchanged = || {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    };
+    assert!(!s.delete_layer(owner.0));
+    unchanged();
+    assert!(!s.delete_layer(u64::MAX));
+    unchanged();
+    assert!(!s.delete_picked());
+    unchanged();
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    assert_ne!(painted.layers[0].2, blank.layers[0].2);
+
+    let spare = LayerId(s.add_layer());
+    assert!(s.select_layer(owner.0));
+    let before = actual(&s);
+    assert!(s.delete_layer(spare.0));
+    let removed = actual(&s);
+    assert_eq!(removed.document.current(), owner);
+    assert_eq!(removed.layers.len(), 1);
+    assert_eq!(removed.layers[0].2, painted.layers[0].2);
+    assert_eq!(removed.history.0, before.history.0 + 1);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &before);
+    assert_eq!(g.errors(), 0);
+}
+
 #[test]
 fn actual_redundant_numeric_and_row_reorder_do_not_finish_an_ordinary_pen() {
     let g = gpu().expect("actual ordinary reorder GPU"); // i18n: literal
