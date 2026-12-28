@@ -2,7 +2,7 @@
 //! settling the artist's actual unlifted Wet Material input.
 use super::*;
 use crate::history_size_tests::{gpu, new_canvas};
-use menrva_engine::document::Document;
+use menrva_engine::document::{BlendMode, Document};
 use menrva_gpu::LayerStore;
 use std::sync::{Arc, atomic::Ordering};
 
@@ -105,7 +105,54 @@ fn redundant_controls(s: &CanvasSession, owner: LayerId, other: LayerId, owner_n
     check(s.set_background_visible(true));
 }
 
-fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>, controls: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlSet {
+    Alpha,
+    Layers,
+    BlendLocks,
+}
+
+fn blend_locks_setup(s: &CanvasSession, owner: LayerId, other: LayerId, solo: Option<u64>) -> LayerId {
+    assert!(s.set_layer_blend(other.0, BlendMode::Multiply.id()));
+    assert!(s.select_layer(other.0));
+    let group = LayerId(s.group_picked());
+    assert_ne!(group.0, 0);
+    assert!(s.set_layer_locked(group.0, true));
+    assert!(s.select_layer(owner.0));
+    assert!(s.set_solo(solo));
+    let st = s.shared.lock();
+    assert_eq!(st.doc.group_of(other), Some(group));
+    assert!(st.doc.layer(group).unwrap().locked);
+    assert!(st.doc.is_locked(other));
+    assert!(!st.doc.layer(other).unwrap().locked);
+    assert!(!st.doc.is_locked(owner));
+    assert_eq!(st.doc.solo, solo.map(LayerId));
+    group
+}
+
+fn redundant_blend_locks(
+    s: &CanvasSession,
+    owner: LayerId,
+    other: LayerId,
+    group: LayerId,
+    solo: Option<u64>,
+    check: impl Fn(bool),
+) {
+    // Solo's public result is intentionally true for an admitted same
+    // choice. The other controls return false when they change nothing.
+    check(!s.set_solo(solo));
+    check(s.set_solo(Some(u64::MAX)));
+    check(s.set_layer_blend(owner.0, BlendMode::Normal.id()));
+    check(s.set_layer_blend(other.0, BlendMode::Multiply.id()));
+    check(s.set_layer_blend(u64::MAX, BlendMode::Normal.id()));
+    check(s.set_layer_blend(owner.0, u32::MAX));
+    check(s.set_layer_locked(owner.0, false));
+    check(s.set_layer_locked(group.0, true));
+    check(s.set_layer_locked(u64::MAX, true));
+    check(s.set_layer_locked(u64::MAX, false));
+}
+
+fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>, controls: ControlSet) {
     let g = gpu().expect("native alpha-lock material no-op requires GPU"); // i18n: literal
     let s = new_canvas(&g, 96, 96);
     s.set_brush_size(0.19);
@@ -115,7 +162,8 @@ fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Optio
     assert_ne!(owner, other);
     assert!(s.set_layer_alpha_lock(other.0, true));
     assert!(s.select_layer(owner.0));
-    let owner_name = controls.then(|| controls_setup(&s, owner, other));
+    let owner_name = (controls == ControlSet::Layers).then(|| controls_setup(&s, owner, other));
+    let locked_group = (controls == ControlSet::BlendLocks).then(|| blend_locks_setup(&s, owner, other, Some(owner.0)));
     let recipe = WetSettings {
         continuous_contact: true,
         stroke_load: 90_000,
@@ -187,7 +235,9 @@ fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Optio
         assert_eq!(s.wet_material_receipt(), prior_receipt);
         assert_eq!(s.wet_cohort_receipt(), prior_age);
     };
-    if let Some(name) = &owner_name {
+    if let Some(group) = locked_group {
+        redundant_blend_locks(&s, owner, other, group, Some(owner.0), check);
+    } else if let Some(name) = &owner_name {
         redundant_controls(&s, owner, other, name, check);
     } else {
         for (id, on) in [(owner.0, false), (other.0, true), (u64::MAX, false), (owner.0, false)] {
@@ -207,7 +257,7 @@ fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Optio
     assert!(!completed.document.layer(owner).unwrap().alpha_lock);
     assert!(completed.document.layer(other).unwrap().alpha_lock);
 
-    if controls {
+    if controls != ControlSet::Alpha {
         // All four actual edits keep the existing settlement contract:
         // cancel the incompatible open Wet input, record the exact one
         // document change, and leave material and receipt for undo intact.
@@ -218,23 +268,52 @@ fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Optio
             s.stroke_begin(PointerKind::Stylus, vec![later[0]]);
             s.stroke_add(vec![later[1]]);
             assert!(s.shared.lock().wet_pending.is_some());
-            let changed = match edit {
-                0 => {
-                    assert!(expected.set_visible(owner, false));
-                    s.set_layer_visible(owner.0, false)
+            let changed = if let Some(group) = locked_group {
+                match edit {
+                    0 => {
+                        expected.solo = None;
+                        s.set_solo(None)
+                    }
+                    1 => {
+                        assert!(expected.set_blend(owner, BlendMode::Screen));
+                        s.set_layer_blend(owner.0, BlendMode::Screen.id())
+                    }
+                    2 => {
+                        // Already effectively locked by its group, but
+                        // writing this child's own lock is a real edit.
+                        assert!(expected.is_locked(other) && !expected.layer(other).unwrap().locked);
+                        assert!(expected.set_locked(other, true));
+                        assert!(expected.layer(other).unwrap().locked && expected.layer(group).unwrap().locked);
+                        s.set_layer_locked(other.0, true)
+                    }
+                    _ => {
+                        // Unlocking the inherited lock is also a real
+                        // edit, even though the child's own bit is false.
+                        assert!(expected.is_locked(other) && !expected.layer(other).unwrap().locked);
+                        assert!(expected.set_locked(other, false));
+                        assert!(!expected.is_locked(other) && !expected.layer(group).unwrap().locked);
+                        s.set_layer_locked(other.0, false)
+                    }
                 }
-                1 => {
-                    assert!(expected.set_clipped(other, false));
-                    s.set_layer_clipped(other.0, false)
-                }
-                2 => {
-                    let authored = "  New painted name \t"; // i18n: literal
-                    assert!(expected.rename(owner, authored));
-                    s.rename_layer(owner.0, authored.to_owned())
-                }
-                _ => {
-                    expected.background_visible = false;
-                    s.set_background_visible(false)
+            } else {
+                match edit {
+                    0 => {
+                        assert!(expected.set_visible(owner, false));
+                        s.set_layer_visible(owner.0, false)
+                    }
+                    1 => {
+                        assert!(expected.set_clipped(other, false));
+                        s.set_layer_clipped(other.0, false)
+                    }
+                    2 => {
+                        let authored = "  New painted name \t"; // i18n: literal
+                        assert!(expected.rename(owner, authored));
+                        s.rename_layer(owner.0, authored.to_owned())
+                    }
+                    _ => {
+                        expected.background_visible = false;
+                        s.set_background_visible(false)
+                    }
                 }
             };
             assert!(changed);
@@ -288,27 +367,27 @@ fn fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Optio
 
 #[test]
 fn actual_same_alpha_lock_does_not_settle_queued_wet_material() {
-    fixture(None, None, false);
+    fixture(None, None, ControlSet::Alpha);
 }
 #[test]
 #[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
 fn actual_same_alpha_lock_preserves_bound_and_chronological_material() {
     let [palette, _] = crate::oil_render::spectral_fixture_pair();
-    fixture(Some(palette.clone()), None, false);
-    fixture(Some(palette), Some(CureSettings::default()), false);
+    fixture(Some(palette.clone()), None, ControlSet::Alpha);
+    fixture(Some(palette), Some(CureSettings::default()), ControlSet::Alpha);
 }
 
 #[test]
 fn actual_redundant_layer_controls_do_not_settle_queued_wet_material() {
-    fixture(None, None, true);
+    fixture(None, None, ControlSet::Layers);
 }
 
 #[test]
 #[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
 fn actual_redundant_layer_controls_preserve_bound_and_chronological_material() {
     let [palette, _] = crate::oil_render::spectral_fixture_pair();
-    fixture(Some(palette.clone()), None, true);
-    fixture(Some(palette), Some(CureSettings::default()), true);
+    fixture(Some(palette.clone()), None, ControlSet::Layers);
+    fixture(Some(palette), Some(CureSettings::default()), ControlSet::Layers);
 }
 
 #[test]
@@ -350,6 +429,93 @@ fn actual_redundant_layer_controls_preserve_an_ordinary_pen() {
     assert_eq!(hidden.layers[0].2, painted.layers[0].2);
     assert!(s.undo().is_some());
     assert!(actual(&s).document.layer(owner).unwrap().visible);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_redundant_solo_blend_lock_preserve_queued_wet_material() {
+    fixture(None, None, ControlSet::BlendLocks);
+}
+
+#[test]
+#[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
+fn actual_redundant_solo_blend_lock_preserve_bound_and_chronological_material() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    fixture(Some(palette.clone()), None, ControlSet::BlendLocks);
+    fixture(Some(palette), Some(CureSettings::default()), ControlSet::BlendLocks);
+}
+
+#[test]
+fn actual_redundant_solo_blend_lock_preserve_an_ordinary_pen() {
+    let g = gpu().expect("native ordinary blend and lock no-op control requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    let owner = s.shared.lock().doc.current();
+    let other = LayerId(s.add_layer());
+    let group = blend_locks_setup(&s, owner, other, None);
+    let before = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    redundant_blend_locks(&s, owner, other, group, None, |changed| {
+        assert!(!changed);
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, before.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    });
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_ne!(painted.layers[0].2, before.layers[0].2);
+    assert!(s.set_layer_blend(owner.0, BlendMode::Screen.id()));
+    let applied = actual(&s);
+    assert_eq!(applied.document.layer(owner).unwrap().blend, BlendMode::Screen);
+    assert_eq!(applied.history.0, painted.history.0 + 1);
+    assert_eq!(applied.layers[0].2, painted.layers[0].2);
+    assert!(s.undo().is_some());
+    assert_eq!(actual(&s).document.layer(owner).unwrap().blend, BlendMode::Normal);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_same_blend_tap_finishes_only_the_real_picker_movement() {
+    let g = gpu().expect("native same blend tap control requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 64, 64);
+    let owner = s.shared.lock().doc.current();
+    let before = actual(&s);
+    assert!(s.preview_layer_blend(owner.0, BlendMode::Multiply.id()));
+    assert_eq!(s.shared.lock().pending_name.as_deref(), Some(crate::layers::BLEND_MODE_STEP));
+    // A missing row is not a real picker tap and cannot close it.
+    assert!(!s.set_layer_blend(u64::MAX, BlendMode::Multiply.id()));
+    assert_eq!(s.shared.lock().pending_name.as_deref(), Some(crate::layers::BLEND_MODE_STEP));
+    // This same valid mode tap is a real movement-ending action, but
+    // it still returns false and must not add a second history step.
+    assert!(!s.set_layer_blend(owner.0, BlendMode::Multiply.id()));
+    assert!(!s.finish_layer_blend());
+    let changed = actual(&s);
+    assert_eq!(changed.document.layer(owner).unwrap().blend, BlendMode::Multiply);
+    assert_eq!(changed.history.0, before.history.0 + 1);
+    assert_eq!(changed.layers[0].2, before.layers[0].2);
+    assert!(s.undo().is_some());
+    let restored = actual(&s);
+    assert_eq!(restored.document, before.document);
+    assert!(s.preview_layer_blend(owner.0, BlendMode::Multiply.id()));
+    assert!(s.preview_layer_blend(owner.0, BlendMode::Normal.id()));
+    assert!(!s.set_layer_blend(owner.0, BlendMode::Normal.id()));
+    assert!(!s.finish_layer_blend());
+    let round_trip = actual(&s);
+    assert_eq!(round_trip.document, restored.document);
+    assert_eq!(round_trip.history, restored.history);
+    assert_eq!(round_trip.layers[0].2, restored.layers[0].2);
     assert_eq!(g.errors(), 0);
 }
 

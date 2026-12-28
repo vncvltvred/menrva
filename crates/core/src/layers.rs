@@ -1192,11 +1192,24 @@ impl CanvasSession {
     /// isn't a layer.
     pub fn set_solo(&self, id: Option<u64>) -> bool {
         let solo = id.map(LayerId);
-        if solo.is_some_and(|s| self.shared.lock().doc.layer(s).is_none()) {
-            return false;
+        let admitted = |d: &Document| solo.is_none_or(|s| d.layer(s).is_some());
+        {
+            let st = self.shared.lock();
+            if !admitted(&st.doc) {
+                return false;
+            }
+            // A valid repeated solo request is still successful, but it
+            // does not settle drawing or another pending document edit.
+            if st.doc.solo == solo {
+                return true;
+            }
         }
-        self.change(crate::message!("Solo visibility"), |d| (d.solo != solo).then(|| d.solo = solo));
-        true
+        let differs = |d: &Document| admitted(d) && d.solo != solo;
+        self.change_noted_if(crate::message!("Solo visibility"), None, Some(&differs), |d| {
+            differs(d).then(|| d.solo = solo)
+        })
+        .is_some()
+            || admitted(&self.shared.lock().doc)
     }
 
     /// The layer shown alone, if one is.
@@ -1243,8 +1256,24 @@ impl CanvasSession {
     /// `blend` is a blend mode id (see [`blend_modes`]).
     pub fn set_layer_blend(&self, id: u64, blend: u32) -> bool {
         let Some(mode) = BlendMode::from_id(blend) else { return false };
-        self.change(BLEND_MODE_STEP, |d| {
-            changed(d, id, |l| l.blend != mode).then(|| d.set_blend(LayerId(id), mode)).filter(|ok| *ok).map(|_| ())
+        let differs = |d: &Document| changed(d, id, |l| l.blend != mode);
+        {
+            let mut st = self.shared.lock();
+            let Some(layer) = st.doc.layer(LayerId(id)) else { return false };
+            if layer.blend == mode {
+                // A tap on the current band may be ending an actual
+                // blend-picker movement. Keep that intentional boundary,
+                // using its existing finish operation without finishing
+                // an unrelated pen merely to discover the same mode.
+                if st.pending_name.as_deref() == Some(BLEND_MODE_STEP) {
+                    st.settle_but_beside();
+                    self.shared.frame(&mut st);
+                }
+                return false;
+            }
+        }
+        self.change_noted_if(BLEND_MODE_STEP, None, Some(&differs), |d| {
+            differs(d).then(|| d.set_blend(LayerId(id), mode)).filter(|ok| *ok).map(|_| ())
         })
         .is_some()
     }
@@ -1301,19 +1330,21 @@ impl CanvasSession {
     /// [`CanvasSession::lock_said`] says, its first letter lowered (undo says "Undo lock layer",
     /// "Undo lock Layer Group").
     pub fn set_layer_locked(&self, id: u64, on: bool) -> bool {
-        let said = lock_name(&self.shared.lock().doc, LayerId(id), on);
+        let layer = LayerId(id);
+        // Turning the own lock on differs from removing an inherited
+        // lock. The latter must still reach the actual group ancestors.
+        let differs = |d: &Document| {
+            if on { d.layer(layer).is_some_and(|l| !l.locked) } else { d.is_locked(layer) }
+        };
+        let said = lock_name(&self.shared.lock().doc, layer, on);
         let name = match said {
             "Lock layer" => crate::message!("lock layer"),
             "Unlock layer" => crate::message!("unlock layer"),
             "Lock Layer Group" => crate::message!("lock Layer Group"),
             _ => crate::message!("unlock Layer Group"),
         };
-        self.change(name, |d| {
-            let id = LayerId(id);
-            let differs = if on { d.layer(id).is_some_and(|l| !l.locked) } else { d.is_locked(id) };
-            (differs && d.set_locked(id, on)).then_some(())
-        })
-        .is_some()
+        self.change_noted_if(name, None, Some(&differs), |d| (differs(d) && d.set_locked(layer, on)).then_some(()))
+            .is_some()
     }
 
     /// The number plugin `owner` keeps with layer `id`: 0 for none, or no such layer.
