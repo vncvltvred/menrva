@@ -2435,8 +2435,9 @@ impl CanvasSession {
     /// One finger dragged by (`dx`, `dy`) window pixels across a model: it turns.
     pub fn turn_model(&self, dx: f32, dy: f32) {
         let mut st = self.shared.lock();
-        st.scene_turn(dx, dy);
-        self.shared.frame(&mut st);
+        if st.scene_turn(dx, dy) {
+            self.shared.frame(&mut st);
+        }
     }
 }
 
@@ -4487,32 +4488,51 @@ impl State {
     }
 
     /// One finger dragged by (`dx`, `dy`) window pixels: the model turns under it.
-    pub(crate) fn scene_turn(&mut self, dx: f32, dy: f32) {
-        let side = self.window_size.0.min(self.window_size.1).max(1) as f32;
-        let Some(view) = self.scene.as_mut().and_then(|s| s.view.as_mut()) else { return };
-        let o = &mut view.orbit;
+    pub(crate) fn scene_turn(&mut self, dx: f32, dy: f32) -> bool {
+        let size = self.window_size;
+        let side = size.0.min(size.1).max(1) as f32;
+        let Some(view) = self.scene.as_mut().and_then(|s| s.view.as_mut()) else { return false };
+        let mut next = view.orbit;
         let length = (dx * dx + dy * dy).sqrt();
-        o.turn(dx, dy, length / side * TURN_PER_SIDE);
+        next.turn(dx, dy, length / side * TURN_PER_SIDE);
+        if next == view.orbit || !usable_model_camera(&next, size) {
+            return false;
+        }
+        view.orbit = next;
+        true
     }
 
     /// Two fingers: pinching brings the model nearer, moving them moves it across the screen.
-    pub(crate) fn scene_gesture(&mut self, pan: Vec2, scale: f32) {
-        let side = self.window_size.0.min(self.window_size.1).max(1) as f32;
-        let Some(scene) = self.scene.as_mut() else { return };
+    pub(crate) fn scene_gesture(&mut self, pan: Vec2, scale: f32) -> bool {
+        // A malformed pan must not leave a half-applied zoom or poison the
+        // saved camera. An invalid scale still leaves an ordinary pan usable.
+        if !pan.is_finite() {
+            return false;
+        }
+        let size = self.window_size;
+        let side = size.0.min(size.1).max(1) as f32;
+        let Some(scene) = self.scene.as_mut() else { return false };
         let unit = Orbit::unit(&scene.mesh);
-        let Some(view) = scene.view.as_mut() else { return };
-        let o = &mut view.orbit;
+        let Some(view) = scene.view.as_mut() else { return false };
+        let mut next = view.orbit;
         if scale.is_finite() && scale > 0.0 {
-            o.distance = (o.distance / scale).clamp(NEAREST * unit, FARTHEST * unit);
+            next.distance = (next.distance / scale).clamp(NEAREST * unit, FARTHEST * unit);
         }
         // the target moves in the screen's plane, as far as the fingers did at its distance
-        let per_pixel = 2.0 * o.distance * (o.fov / 2.0).tan() / side;
-        let (right, up) = (o.right(), o.up());
-        for k in 0..3 {
-            if let (Some(t), Some(r), Some(u)) = (o.target.get_mut(k), right.get(k), up.get(k)) {
-                *t += (-pan.x * r + pan.y * u) * per_pixel;
+        if pan != Vec2::ZERO {
+            let per_pixel = 2.0 * next.distance * (next.fov / 2.0).tan() / side;
+            let (right, up) = (next.right(), next.up());
+            for k in 0..3 {
+                if let (Some(t), Some(r), Some(u)) = (next.target.get_mut(k), right.get(k), up.get(k)) {
+                    *t += (-pan.x * r + pan.y * u) * per_pixel;
+                }
             }
         }
+        if next == view.orbit || !usable_model_camera(&next, size) {
+            return false;
+        }
+        view.orbit = next;
+        true
     }
 
     /// Carries the stroke drawn on the screen so far onto the current texture set; once the pen
@@ -4979,6 +4999,41 @@ fn yaw_pitch(orbit: &Orbit) -> (f32, f32) {
         [v[0] / l, v[1] / l, v[2] / l]
     };
     (back[0].atan2(back[2]), back[1].clamp(-1.0, 1.0).asin())
+}
+
+/// Whether an edited model camera can actually be represented by the view's
+/// f32 look-at and projection. Finite target coordinates alone are not enough:
+/// a sufficiently large pan can round eye and target to the same position.
+fn usable_model_camera(orbit: &Orbit, size: (u32, u32)) -> bool {
+    if !(orbit.distance.is_finite()
+        && orbit.distance > 0.0
+        && orbit.fov.is_finite()
+        && orbit.fov > 0.0
+        && orbit.fov < std::f32::consts::PI
+        && orbit.target.iter().chain(&orbit.rotation).all(|v| v.is_finite()))
+    {
+        return false;
+    }
+    let eye = orbit.eye();
+    if !eye.into_iter().all(f32::is_finite) {
+        return false;
+    }
+    // The same length and cross-product admission as the renderer's look-at,
+    // without substituting the fallback direction for a collapsed camera.
+    let forward = std::array::from_fn::<_, 3, _>(|k| orbit.target[k] - eye[k]);
+    let length = forward.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !(length > 1e-12 && length.is_finite()) {
+        return false;
+    }
+    let [x, y, z] = forward.map(|v| v / length);
+    let [ux, uy, uz] = orbit.up();
+    let cross = [y * uz - z * uy, z * ux - x * uz, x * uy - y * ux];
+    let across = cross.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !(across > 1e-12 && across.is_finite()) {
+        return false;
+    }
+    let aspect = size.0.max(1) as f32 / size.1.max(1) as f32;
+    orbit.view_proj(aspect).into_iter().flatten().all(f32::is_finite)
 }
 
 /// `turn` as a unit quaternion, if it is a turn at all. Already-unit turns
@@ -8514,6 +8569,248 @@ map_Kd blue.png
             (st.gpu.is_some(), clip_x / w)
         };
         assert!(gpu_ok && middle_x > 0.0, "{middle_x}");
+    }
+
+    #[test]
+    fn model_camera_admission_rejects_actual_f32_eye_collapse_without_a_gpu() {
+        let ordinary =
+            super::Orbit { target: [0.0; 3], rotation: super::Orbit::rotation_of(0.8, 0.4), distance: 4.0, fov: 0.7 };
+        assert!(super::usable_model_camera(&ordinary, (640, 480)));
+        let far_but_represented = super::Orbit { target: [10000.0, -10000.0, 10000.0], ..ordinary };
+        assert!(super::usable_model_camera(&far_but_represented, (480, 640)), "no arbitrary target coordinate clamp");
+        let collapsed = super::Orbit { target: [f32::MAX / 4.0; 3], ..ordinary };
+        assert!(collapsed.target.into_iter().all(f32::is_finite));
+        assert_eq!(collapsed.eye(), collapsed.target);
+        assert!(!super::usable_model_camera(&collapsed, (640, 480)));
+        for invalid in [
+            super::Orbit { target: [f32::NAN, 0.0, 0.0], ..ordinary },
+            super::Orbit { rotation: [0.0, f32::INFINITY, 0.0, 1.0], ..ordinary },
+            super::Orbit { distance: 0.0, ..ordinary },
+            super::Orbit { distance: f32::MAX, ..ordinary },
+            super::Orbit { fov: 0.0, ..ordinary },
+            super::Orbit { fov: std::f32::consts::PI, ..ordinary },
+        ] {
+            assert!(!super::usable_model_camera(&invalid, (640, 480)));
+        }
+    }
+
+    #[test]
+    fn actual_model_camera_gestures_admit_only_effective_finite_projectable_navigation() {
+        use menrva_engine::geom::Vec2;
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Camera".into(), 64).unwrap();
+        assert!(s.set_model_texture(0, 0, [182u8, 120, 65, 255].repeat(64 * 64)));
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL CAMERA ADMISSION GPU");
+        }
+        frame(&s, 200);
+        s.choose_channel_tile(1);
+        frame(&s, 200);
+        s.set_color(1.0, 1.0, 1.0);
+        dab(&s);
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        let owner = || {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            assert!(st.frame_thread.is_none() && st.lapse_wanted.is_none());
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.light_turn,
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+                st.revision,
+            )
+        };
+        let before = owner();
+        let edits = s.edits();
+        let orbit = || s.shared.lock().scene.as_ref().unwrap().orbit().unwrap();
+        let pending = || s.shared.lock().needs_frame;
+        let clear_request = || {
+            // The fixture has no window thread to consume requests. Clear its
+            // frame bit explicitly so an unnecessary request is observable.
+            let mut st = s.shared.lock();
+            assert!(st.frame_thread.is_none());
+            st.needs_frame = false;
+        };
+        let initial = orbit();
+        assert!(super::usable_model_camera(&initial, (200, 200)));
+        clear_request();
+        for (dx, dy) in [(0.0, 0.0), (f32::NAN, 1.0), (1.0, f32::INFINITY), (f32::MAX, f32::MAX)] {
+            s.turn_model(dx, dy);
+            assert_eq!(orbit(), initial);
+            assert!(!pending());
+        }
+        for (px, py, scale) in
+            [(0.0, 0.0, 1.0), (f32::NAN, 0.0, 2.0), (1.0, f32::INFINITY, 0.5), (0.0, 0.0, f32::NAN), (0.0, 0.0, -1.0)]
+        {
+            s.view_gesture(100.0, 100.0, px, py, scale, 0.0);
+            assert_eq!(orbit(), initial);
+            assert!(!pending());
+        }
+        assert_eq!(owner(), before);
+
+        let side = 13;
+        let capture = || {
+            let p = s.pick(100.0, 100.0, side).unwrap();
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let seen = scene.seen.as_ref().unwrap();
+            assert_eq!((seen.orbit, seen.revision, seen.size), (scene.orbit().unwrap(), st.revision, (200, 200)));
+            (p, seen.pixels.as_ptr() as usize, seen.pixels.clone())
+        };
+        let original_picture = capture();
+        // Compare an ordinary turn with the exact original trackball operation.
+        let mut turned = initial;
+        let (dx, dy) = (35.0f32, -15.0f32);
+        turned.turn(dx, dy, (dx * dx + dy * dy).sqrt() / 200.0 * super::TURN_PER_SIDE);
+        clear_request();
+        s.turn_model(dx, dy);
+        assert_eq!(orbit(), turned);
+        assert!(pending());
+        let rotated = capture();
+        assert_ne!(rotated.2, original_picture.2, "the actual full perspective picture must change");
+        assert_ne!(rotated.1, original_picture.1);
+
+        // A finite extreme pan on this non-axis-aligned orbit is not a useful
+        // camera: the old in-place calculation either overflowed or made its
+        // f32 eye/target pair collapse. No partial scale or revision may survive.
+        let shift = |o: &mut super::Orbit, pan: Vec2| {
+            let per = 2.0 * o.distance * (o.fov / 2.0).tan() / 200.0;
+            let (right, up) = (o.right(), o.up());
+            for k in 0..3 {
+                o.target[k] += (-pan.x * right[k] + pan.y * up[k]) * per;
+            }
+        };
+        let mut collapsed = turned;
+        shift(&mut collapsed, Vec2::new(f32::MAX, 0.0));
+        assert!(collapsed.target.into_iter().all(f32::is_finite));
+        assert_eq!(collapsed.eye(), collapsed.target);
+        assert!(!super::usable_model_camera(&collapsed, (200, 200)));
+        clear_request();
+        s.view_gesture(100.0, 100.0, f32::MAX, 0.0, 1.0, 0.0);
+        assert_eq!(orbit(), turned);
+        assert!(!pending());
+        let bad_pan = [Vec2::new(f32::MAX, f32::MAX), Vec2::new(f32::MAX, -f32::MAX), Vec2::new(f32::MAX, 0.0)]
+            .into_iter()
+            .find(|pan| {
+                let mut old = turned;
+                shift(&mut old, *pan);
+                !super::usable_model_camera(&old, (200, 200))
+            })
+            .expect("the old gesture must admit a nonprojectable candidate");
+        clear_request();
+        s.view_gesture(100.0, 100.0, bad_pan.x, bad_pan.y, 1.0, 0.0);
+        assert_eq!(orbit(), turned);
+        assert!(!pending());
+        let still = capture();
+        assert_eq!((still.0.pixels, still.1, still.2), (rotated.0.pixels.clone(), rotated.1, rotated.2.clone()));
+
+        // Scale admission remains independent: a bad scale omits zoom but
+        // retains the valid pan, and ordinary combined geometry is identical.
+        let mut translated = turned;
+        shift(&mut translated, Vec2::new(5.0, -3.0));
+        clear_request();
+        s.view_gesture(100.0, 100.0, 5.0, -3.0, f32::NAN, 0.0);
+        assert_eq!(orbit(), translated);
+        assert!(pending());
+        let mut combined = translated;
+        let unit = {
+            let st = s.shared.lock();
+            super::Orbit::unit(&st.scene.as_ref().unwrap().mesh)
+        };
+        combined.distance = (combined.distance / 1.15).clamp(super::NEAREST * unit, super::FARTHEST * unit);
+        shift(&mut combined, Vec2::new(-4.0, 8.0));
+        s.view_gesture(100.0, 100.0, -4.0, 8.0, 1.15, 0.0);
+        assert_eq!(orbit(), combined);
+
+        // The established far zoom clamp is still effective only once.
+        s.view_gesture(100.0, 100.0, 0.0, 0.0, 1e-30, 0.0);
+        let far = orbit();
+        assert_eq!(far.distance, super::FARTHEST * unit);
+        clear_request();
+        s.view_gesture(100.0, 100.0, 0.0, 0.0, 1e-30, 0.0);
+        assert_eq!(orbit(), far);
+        assert!(!pending());
+        s.view_gesture(100.0, 100.0, 0.0, 0.0, far.distance / combined.distance, 0.0);
+        let final_orbit = orbit();
+        assert!((final_orbit.distance - combined.distance).abs() < 1e-5);
+        assert!(super::usable_model_camera(&final_orbit, (200, 200)));
+        assert_eq!(owner(), before);
+        assert_eq!(s.edits(), edits, "navigation retains its existing non-paint edit policy");
+
+        // The actual saved camera and its thumbnail must still be the last
+        // admitted one. A malformed later event may not poison either.
+        let final_pick = capture();
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-camera-admission-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        clear_request();
+        s.view_gesture(100.0, 100.0, f32::NAN, 3.0, 0.5, 0.0);
+        assert_eq!(orbit(), final_orbit);
+        assert!(!pending());
+        let retained = capture();
+        assert_eq!(retained.1, final_pick.1);
+        assert_eq!(retained.0.pixels, final_pick.0.pixels);
+        assert_eq!(retained.2, final_pick.2);
+        s.save(path.clone()).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("artwork.json")).unwrap()).unwrap();
+        let saved: super::SavedModel = serde_json::from_value(value["model"].clone()).unwrap();
+        let saved = saved.orbit.unwrap();
+        let bits = |o: super::Orbit| {
+            (o.target.map(f32::to_bits), o.rotation.map(f32::to_bits), o.distance.to_bits(), o.fov.to_bits())
+        };
+        assert_eq!(
+            bits(super::Orbit {
+                target: saved.target,
+                rotation: saved.rotation.unwrap(),
+                distance: saved.distance,
+                fov: saved.fov_y
+            }),
+            bits(final_orbit)
+        );
+        let reopened = CanvasSession::open_to_read(path).unwrap();
+        let reopened_orbit = reopened.shared.lock().scene.as_ref().unwrap().orbit().unwrap();
+        assert_eq!(bits(reopened_orbit), bits(final_orbit));
+
+        let n = super::THUMBNAIL_SIDE;
+        let saved_thumbnail = crate::project::read_png(&dir.join("thumbnail.png"), n, n).unwrap();
+        frame(&s, 200);
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            let view = scene.view.as_mut().unwrap();
+            let [r, g, b] = crate::SURROUND;
+            let clear = [f64::from(r), f64::from(g), f64::from(b), 1.0];
+            let thumbnail = view.picture(gpu, n, n, clear).unwrap();
+            assert_eq!(saved_thumbnail, crate::project::thumbnail(&thumbnail, n, n, n).2);
+            let pixels = view.picture(gpu, 200, 200, clear).unwrap();
+            assert_eq!(scene.seen.as_ref().unwrap().pixels, pixels);
+            assert_eq!(final_pick.0.pixels, super::window_round(&pixels, (200, 200), (100.0, 100.0), side));
+        }
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        eprintln!(
+            "ACTUAL MODEL CAMERA ADMISSION NATIVE EXECUTED: no-ops, malformed/finite collapsed pan, exact normal geometry, cache, saved pose"
+        );
     }
 
     #[test]

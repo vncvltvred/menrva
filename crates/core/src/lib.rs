@@ -5285,8 +5285,9 @@ impl CanvasSession {
             return;
         }
         if st.scene_shown() {
-            st.scene_gesture(Vec2::new(pan_x, pan_y), scale);
-            self.shared.frame(&mut st);
+            if st.scene_gesture(Vec2::new(pan_x, pan_y), scale) {
+                self.shared.frame(&mut st);
+            }
             return;
         }
         if let Some(view) = st.view.as_mut() {
