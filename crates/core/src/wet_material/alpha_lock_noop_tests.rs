@@ -2379,6 +2379,272 @@ fn actual_combine_ungroup_refusal_does_not_close_ordinary_pen() {
     assert_eq!(g.errors(), 0);
 }
 
+fn references(d: &Document) -> Vec<LayerId> {
+    d.layers().iter().filter_map(|l| l.reference.then_some(l.id)).collect()
+}
+
+fn reference_rows(s: &CanvasSession) -> [LayerId; 3] {
+    let a = s.shared.lock().doc.current();
+    s.set_color(0.8, 0.1, 0.2);
+    assert!(s.fill_layer(a.0));
+    let b = LayerId(s.add_layer());
+    s.set_color(0.1, 0.7, 0.3);
+    assert!(s.fill_layer(b.0));
+    let owner = LayerId(s.add_layer());
+    assert!(s.set_layer_reference(a.0, true));
+    let st = s.shared.lock();
+    assert_eq!(st.doc.current(), owner);
+    assert_eq!(references(&st.doc), [a]);
+    [owner, a, b]
+}
+
+fn reference_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native reference layer and material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let [owner, a, b] = reference_rows(&s);
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || {
+        assert!(if palette.is_some() {
+            s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+        } else {
+            s.set_wet_material_settings(Some(recipe))
+        })
+    };
+    activate();
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+    }
+    let seeded = actual(&s);
+    let next = points(43., 500.);
+    draw(&s, next);
+    let reference = actual(&s);
+    let receipt = s.wet_material_receipt().unwrap();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    same_material(&before, &seeded, owner);
+    assert_eq!(before.history.1, 1);
+    assert_eq!(references(&before.document), [a]);
+    let mut same = before.document.clone();
+    assert!(same.set_reference(a, true));
+    assert_eq!(same, before.document);
+    assert!(!same.set_reference(LayerId(u64::MAX), false));
+    assert_eq!(same, before.document);
+    let prior_r = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    let pending = || {
+        let st = s.shared.lock();
+        let p = st.wet_pending.as_ref().unwrap();
+        (
+            (p.settings, p.tool, p.layer, p.canvas, p.version, p.pointer),
+            p.samples.clone(),
+            p.input.clone(),
+            p.pressing,
+            p.preparation.clone(),
+            p.binding.clone(),
+            p.refused,
+            st.wet_notice.clone(),
+        )
+    };
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 91., y: 91., pressure: 1., ..next[2] }]);
+    let waiting = queue(&s);
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let captured = pending();
+    let unchanged = || {
+        assert!(actual(&s) == before);
+        assert!(pending() == captured);
+        assert_eq!(queue(&s), waiting);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(s.wet_material_receipt(), prior_r);
+        assert_eq!(s.wet_cohort_receipt(), prior_age);
+    };
+    assert!(s.set_layer_reference(a.0, true));
+    unchanged();
+    assert!(!s.set_layer_reference(u64::MAX, false));
+    unchanged();
+    assert!(!s.set_layer_reference(u64::MAX, true));
+    unchanged();
+    assert!(s.set_layer_reference(a.0, true));
+    unchanged();
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let painted = actual(&s);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.input_waiting() && !s.shared.lift_waits());
+    same_material(&painted, &reference, owner);
+    assert_eq!(painted.history.0, before.history.0 + 1);
+    assert_eq!(painted.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // Turning off reference with a valid but unmarked row is NOT a
+    // no-op while another row is marked. The exact engine clears the
+    // other row; preserve this real edit and original pen policy.
+    activate();
+    let before_clear = actual(&s);
+    let mut expected = before_clear.document.clone();
+    assert!(!expected.layer(owner).unwrap().reference);
+    assert!(expected.set_reference(owner, false));
+    assert!(references(&expected).is_empty());
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    assert_eq!(s.shared.lock().wet_pending.as_ref().unwrap().layer, owner);
+    assert!(s.set_layer_reference(owner.0, false));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let cleared = actual(&s);
+    assert_eq!(cleared.document, expected);
+    row_bytes_equal(&cleared, &painted);
+    assert_eq!(cleared.history.0, before_clear.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+
+    // With no row marked, Off on either valid row succeeds without
+    // any pen boundary. Then a genuine new reference must still take
+    // one separate step, cancelling the real old unlifted pen.
+    activate();
+    let before_mark = actual(&s);
+    let p = points(76., 1500.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let captured = pending();
+    for id in [a, owner, b] {
+        assert!(s.set_layer_reference(id.0, false));
+        assert!(actual(&s) == before_mark);
+        assert!(pending() == captured);
+    }
+    let mut expected = before_mark.document.clone();
+    assert!(expected.set_reference(b, true));
+    assert!(s.set_layer_reference(b.0, true));
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.take_wet_material_notice().is_some_and(|(why, error)| error && why.contains("cancelled")));
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let marked = actual(&s);
+    assert_eq!(marked.document, expected);
+    assert_eq!(references(&marked.document), [b]);
+    row_bytes_equal(&marked, &painted);
+    assert_eq!(marked.history.0, before_mark.history.0 + 1);
+
+    // Turning on a different row replaces the old real reference;
+    // nothing is inferred from the addressed row alone.
+    let mut expected = marked.document.clone();
+    assert!(expected.set_reference(a, true));
+    assert!(s.set_layer_reference(a.0, true));
+    let switched = actual(&s);
+    assert_eq!(switched.document, expected);
+    assert_eq!(references(&switched.document), [a]);
+    row_bytes_equal(&switched, &painted);
+    assert_eq!(switched.history.0, marked.history.0 + 1);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), age);
+    for expected in [&marked, &cleared, &painted] {
+        assert!(s.undo().is_some());
+        let undone = actual(&s);
+        assert_eq!(undone.document, expected.document);
+        row_bytes_equal(&undone, expected);
+    }
+    for expected in [&cleared, &marked, &switched] {
+        assert!(s.redo().is_some());
+        let redone = actual(&s);
+        assert_eq!(redone.document, expected.document);
+        row_bytes_equal(&redone, expected);
+    }
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_reference_noop_and_missing_preserve_legacy_wet_pen() {
+    reference_admission_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_reference_noop_and_missing_preserve_aged_wet_pen() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    reference_admission_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_reference_noop_and_missing_do_not_close_ordinary_pen() {
+    let g = gpu().expect("native ordinary pen with reference layer admission requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let [owner, a, b] = reference_rows(&s);
+    crate::tests::no_streamline(&s);
+    s.set_brush_size(0.19);
+    s.set_color(0.9, 0.1, 0.2);
+    let blank = actual(&s);
+    let p = points(43., 100.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1]]);
+    let (history, revision) = {
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        (st.canvas.as_ref().unwrap().history_at(), st.revision)
+    };
+    for (id, on, result) in [(a.0, true, true), (u64::MAX, true, false), (a.0, true, true)] {
+        assert_eq!(s.set_layer_reference(id, on), result);
+        let st = s.shared.lock();
+        assert!(st.stroke.is_some());
+        assert_eq!(st.doc, blank.document);
+        assert_eq!(st.canvas.as_ref().unwrap().history_at(), history);
+        assert_eq!(st.revision, revision);
+    }
+    s.stroke_add(vec![p[2]]);
+    s.stroke_end(vec![p[3]]);
+    let painted = actual(&s);
+    assert_eq!(painted.history.0, blank.history.0 + 1);
+    let find = |p: &Actual| p.layers.iter().position(|r| r.0 == owner).unwrap();
+    assert_ne!(painted.layers[find(&painted)].2, blank.layers[find(&blank)].2);
+    assert_eq!(references(&painted.document), [a]);
+
+    // A genuine reference switch still closes the real ordinary ink
+    // and then records its own separate metadata edit.
+    let p = points(66., 1000.);
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(vec![p[1], p[2]]);
+    assert!(s.shared.lock().stroke.is_some());
+    let mut expected = painted.document.clone();
+    assert!(expected.set_reference(b, true));
+    assert!(s.set_layer_reference(b.0, true));
+    assert!(s.shared.lock().stroke.is_none());
+    let switched = actual(&s);
+    assert_eq!(switched.document, expected);
+    assert_eq!(switched.history.0, painted.history.0 + 2);
+    assert_ne!(switched.layers[find(&switched)].2, painted.layers[find(&painted)].2);
+    s.stroke_end(vec![p[3]]);
+    assert_eq!(actual(&s), switched);
+    assert!(s.undo().is_some());
+    let undone = actual(&s);
+    assert_eq!(undone.document, painted.document);
+    row_bytes_equal(&undone, &switched);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &painted);
+    assert_eq!(g.errors(), 0);
+}
+
 fn delete_admission_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
     let g = gpu().expect("native delete admission material custody requires GPU"); // i18n: literal
     let s = new_canvas(&g, 96, 96);

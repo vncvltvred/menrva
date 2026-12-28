@@ -233,13 +233,34 @@ impl CanvasSession {
     /// Makes layer `id` the reference layer, or (not `on`) leaves none: one step, named as
     /// measured ("Undo reference layer on").
     pub fn set_layer_reference(&self, id: u64, on: bool) -> bool {
+        use menrva_engine::document::Document;
+        let id = LayerId(id);
+        // Reference Off removes every reference, even if the named
+        // row is not the one currently marked. Compare that exact
+        // document-wide result, retaining success for a valid no-op.
+        let needed = |d: &Document| d.layer(id).map(|_| d.layers().iter().any(|l| l.reference != (on && l.id == id)));
+        match needed(&self.shared.lock().doc) {
+            None => return false,
+            Some(false) => return true,
+            Some(true) => {}
+        }
         self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
+        match needed(&st.doc) {
+            None => return false,
+            Some(false) => return true,
+            Some(true) => {}
+        }
         st.finish_stroke();
         st.settle_but_beside();
+        match needed(&st.doc) {
+            None => return false,
+            Some(false) => return true,
+            Some(true) => {}
+        }
         let before = st.doc.clone();
-        if !st.doc.set_reference(LayerId(id), on) {
+        if !st.doc.set_reference(id, on) {
             return false;
         }
         if let Some(canvas) = st.canvas.as_mut() {
