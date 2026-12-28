@@ -10004,6 +10004,215 @@ mod tests {
         }
     }
 
+    /// The two existing normal tools distinguish a raw zero direction from
+    /// a valid near-pole normal. Exercise the entire retained source and the
+    /// actual view's map-present flag, not a synthetic CPU picture.
+    #[test]
+    fn actual_model_zero_normal_atlas_toggle_and_saved_source_custody() {
+        use menrva_gpu::{MeshView, SurfaceMap};
+        use sha2::{Digest, Sha256};
+        const VIEW: u32 = 65;
+        const MAP: u32 = 64;
+        let count = (MAP * MAP) as usize;
+        let obj = b"mtllib plane.mtl\nv -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+                    vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nusemtl Panel\nf 1/1/1 2/2/1 3/3/1 4/4/1\n";
+        let mtl = b"newmtl Panel\nKd .5 .5 .5\nPr 1\nPm 0\nmap_tangentSpaceNormal zero.png\n";
+        // All eight encoded zero triplets, interleaved to exercise filtering.
+        // Alpha varies independently, including completely transparent data.
+        let zero: Vec<u8> = (0..count)
+            .flat_map(|i| {
+                [127 + (i & 1) as u8, 127 + ((i >> 1) & 1) as u8, 127 + ((i >> 2) & 1) as u8, [0, 64, 128, 255][i & 3]]
+            })
+            .collect();
+        let digest = "c800584045e8b91dfb577ccd6b2bc1d62099f7c0d0abefd2a01e0e82a6b93006";
+        assert_eq!(format!("{:x}", Sha256::digest(&zero)), digest);
+        let files = vec![
+            ModelFile { name: "plane.mtl".into(), bytes: mtl.to_vec() },
+            ModelFile { name: "zero.png".into(), bytes: crate::project::png_of(MAP, MAP, &zero).unwrap() },
+        ];
+        let s = CanvasSession::open_model(obj.to_vec(), "plane.obj".into(), files, "Normal zero".into(), MAP).unwrap();
+        assert!(matches!(s.model_normal_map_study(), Err(super::ModelNormalMapStudyError::NoMap)));
+        // The actual unimported model is the reference, without a normal map.
+        if !shown(&s) {
+            return eprintln!("SKIPPED NATIVE MODEL ZERO NORMAL GPU");
+        }
+        s.set_model_lights(vec![super::ModelLight {
+            x: 4.0,
+            y: 0.0,
+            z: 4.0,
+            hue: 0.0,
+            saturation: 0.0,
+            intensity: 0.6,
+        }]);
+        s.set_model_environment_shown(false);
+        frame(&s, VIEW);
+        {
+            let mut st = s.shared.lock();
+            st.scene.as_mut().unwrap().view.as_mut().unwrap().orbit = super::Orbit {
+                target: [0.0; 3],
+                rotation: super::Orbit::rotation_of(0.0, 0.0),
+                distance: 6.0,
+                fov: 0.9,
+            };
+        }
+        let plain = frame_pixels(&s, VIEW);
+        let at = |x: u32, y: u32| ((x + y * VIEW) * 4) as usize;
+        let centre = at(VIEW / 2, VIEW / 2);
+        assert_ne!(&plain[centre..centre + 4], &plain[..4], "real visible model geometry");
+        let original_paint = s.model_pixels().unwrap().pixels;
+        let history = || {
+            let st = s.shared.lock();
+            let canvas = st.canvas.as_ref().unwrap();
+            (canvas.id(), canvas.steps_made(), canvas.undo_step(), canvas.redo_step(), st.doc.current(), st.color)
+        };
+        let original_history = history();
+        assert_eq!(s.load_model_textures(), 1, "actual original raw normal PNG admitted");
+        let zero_report = s.model_normal_map_study().unwrap();
+        assert_eq!(zero_report.report.raw_sha256_hex(), digest);
+        assert_eq!(zero_report.report.zero_direction_texels, count as u64);
+        assert_eq!(zero_report.report.angular_zero_samples, count as u32);
+        assert_eq!(zero_report.report.negative_z_texels, 0);
+        assert_eq!(zero_report.report.nonopaque_alpha_texels, (3 * count / 4) as u64);
+        assert_eq!(zero_report.report.zero_alpha_texels, (count / 4) as u64);
+        assert!(zero_report.report.angles.is_none());
+        assert_eq!(
+            frame_pixels(&s, VIEW),
+            plain,
+            "all zero codes and their bilinear mixtures fall back to the geometric normal"
+        );
+
+        // There is no model-level native normal-map visibility toggle. For
+        // this controlled comparison use the actual underlying GPU flag/setter
+        // on the already retained view, then restore its exact authored map
+        // before releasing the session lock. Never mutate the CPU source.
+        let toggled = |s: &CanvasSession, rgba: &[u8]| {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            assert_eq!(scene.surface_maps[0][0].as_deref().unwrap().as_slice(), rgba);
+            assert!(scene.surface_shown);
+            let view = scene.view.as_mut().unwrap();
+            let orbit = view.orbit;
+            let draw =
+                |v: &mut MeshView| v.picture_from(gpu, orbit, VIEW, VIEW, [0.16, 0.16, 0.16, 1.0], false).unwrap();
+            let on = draw(view);
+            view.set_surface_map(gpu, 0, SurfaceMap::Normal, None);
+            let off = draw(view);
+            view.set_surface_map(gpu, 0, SurfaceMap::Normal, Some((MAP, rgba)));
+            assert_eq!(draw(view), on, "map flag toggles restore the actual picture");
+            assert_eq!(gpu.errors(), 0);
+            (on, off)
+        };
+        let (zero_picture, off) = toggled(&s, &zero);
+        assert_eq!(zero_picture, off, "zero direction is geometrically equivalent to the disabled map");
+        let view_picture = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            let st = &mut *st;
+            let gpu = st.gpu.as_ref().unwrap();
+            let view = st.scene.as_mut().unwrap().view.as_mut().unwrap();
+            view.picture_from(gpu, view.orbit, VIEW, VIEW, [0.16, 0.16, 0.16, 1.0], false).unwrap()
+        };
+        let kept = s.edits();
+        assert!(s.set_model_texture(0, 3, zero.clone()));
+        assert_eq!(s.edits(), kept);
+        assert!(s.model_normal_map_study_is_current(&zero_report));
+        assert!(!s.set_model_texture(0, 3, vec![128, 128, 128, 0]));
+        assert!(s.model_normal_map_study_is_current(&zero_report));
+
+        // Actual UI-level model/flat and scalar-channel choices are separate
+        // from the map flag; neither should discard or reinterpret the map.
+        s.set_model_flat(true);
+        assert!(s.model_flat());
+        s.set_model_channel(1);
+        s.set_model_channel(0);
+        s.set_model_flat(false);
+        assert!(!s.model_flat());
+        frame(&s, VIEW);
+        assert_eq!(view_picture(&s), zero_picture, "same model-only picture, independently of the flat-view grid");
+        assert!(s.model_normal_map_study_is_current(&zero_report));
+        assert_eq!(history(), original_history);
+        assert_eq!(s.model_pixels().unwrap().pixels, original_paint);
+
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-zero-normal-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let gpu = s.shared.lock().gpu.as_ref().unwrap().clone();
+        let saved_picture = |raw: &[u8], report: &super::ModelNormalMapStudy, expected: &[u8]| {
+            s.save(path.clone()).unwrap();
+            let bytes = std::fs::read(dir.join("maps/0-normal.png")).unwrap();
+            assert_eq!(crate::project::png_pixels(&bytes, MAP, MAP).unwrap(), raw);
+            let again = CanvasSession::open(path.clone()).unwrap();
+            assert!(!again.model_normal_map_study_is_current(report), "a reopened file owns a new receipt");
+            let reopened = again.model_normal_map_study().unwrap();
+            assert_eq!(reopened.report, report.report);
+            {
+                let mut st = again.shared.lock();
+                assert_eq!(st.scene.as_ref().unwrap().surface_maps[0][0].as_deref().unwrap().as_slice(), raw);
+                st.gpu = Some(gpu.clone());
+                st.window_size = (200, 200);
+                st.ensure_canvas();
+            }
+            frame(&again, VIEW);
+            assert_eq!(view_picture(&again), expected, "reopened actual model-only shading");
+            assert_eq!(again.model_pixels().unwrap().pixels, original_paint);
+            assert!(again.model_normal_map_study_is_current(&reopened));
+            assert_eq!(gpu.errors(), 0);
+        };
+        saved_picture(&zero, &zero_report, &zero_picture);
+
+        // The next possible RGB8 squared decoded numerator length is 11:
+        // [129,128,128] is a real direction, not another centre triplet.
+        let adjacent = [129u8, 128, 128, 0].repeat(count);
+        assert!(s.set_model_texture(0, 3, adjacent.clone()));
+        let adjacent_report = s.model_normal_map_study().unwrap();
+        assert_eq!(adjacent_report.report.zero_direction_texels, 0);
+        let angle = adjacent_report.report.angles.as_ref().unwrap();
+        assert_eq!(angle.valid_samples, count as u32);
+        assert!((angle.minimum_length - 11.0f64.sqrt() / 255.0).abs() < 1e-12);
+        frame(&s, VIEW);
+        let (adjacent_on, adjacent_off) = toggled(&s, &adjacent);
+        assert_ne!(adjacent_on, adjacent_off, "adjacent valid direction reaches the actual shader");
+        assert!(!s.model_normal_map_study_is_current(&zero_report));
+
+        // Quantized +Z is another valid direction, only a tiny tilt. Its
+        // RGBA8 alpha is data, not coverage; do not declare it exact zero.
+        let pole = [128u8, 128, 255, 0].repeat(count);
+        assert!(s.set_model_texture(0, 3, pole));
+        let pole_report = s.model_normal_map_study().unwrap();
+        assert_eq!(pole_report.report.zero_direction_texels, 0);
+        let angles = pole_report.report.angles.as_ref().unwrap();
+        assert_eq!(angles.valid_samples, count as u32);
+        assert!((angles.minimum_tilt - (2.0f64.sqrt() / 255.0).atan().to_degrees()).abs() < 1e-12);
+        assert_eq!(angles.azimuth_indeterminate, count as u32);
+        let near = frame_pixels(&s, VIEW);
+        assert!(near[centre..centre + 4].iter().zip(&plain[centre..centre + 4]).all(|(a, b)| a.abs_diff(*b) <= 3));
+
+        let leaning = [218u8, 128, 218, 0].repeat(count);
+        assert!(s.set_model_texture(0, 3, leaning.clone()));
+        let leaning_report = s.model_normal_map_study().unwrap();
+        frame(&s, VIEW);
+        let (on, off) = toggled(&s, &leaning);
+        assert_ne!(on, off, "the same actual map toggle affects a valid direction");
+        assert_eq!(history(), original_history);
+        assert_eq!(s.model_pixels().unwrap().pixels, original_paint);
+        saved_picture(&leaning, &leaning_report, &on);
+        assert!(!s.model_normal_map_study_is_current(&adjacent_report));
+        assert!(!s.model_normal_map_study_is_current(&pole_report));
+        assert!(s.model_normal_map_study_is_current(&leaning_report));
+        assert_eq!(history(), original_history);
+    }
+
     #[test]
     fn actual_normal_source_alpha_preserves_rgb_in_rendering_native_save_and_all_exports() {
         use sha2::{Digest, Sha256};
