@@ -9,8 +9,8 @@ select_edition() {
     *) echo 'usage: --edition ipad|mini' >&2; return 2 ;;
   esac
   PROPERTIES="$ROOT/android/gradle.properties"
-  FULL_VERSION="${VERSION:-$(sed -n 's/^procraft\.version=//p' "$PROPERTIES" | tr -d '\r')}"
-  FULL_BUILD="${BUILD:-$(sed -n 's/^procraft\.versionCode=//p' "$PROPERTIES" | tr -d '\r')}"
+  FULL_VERSION="${VERSION-$(sed -n 's/^procraft\.version=//p' "$PROPERTIES" | tr -d '\r')}"
+  FULL_BUILD="${BUILD-$(sed -n 's/^procraft\.versionCode=//p' "$PROPERTIES" | tr -d '\r')}"
   [[ "$FULL_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.-]{0,127}$ && "$FULL_BUILD" =~ ^[0-9]{1,9}$ ]] || { echo 'missing/unsafe full version or build' >&2; return 2; }
   case "$EDITION" in
     ipad)
@@ -21,7 +21,11 @@ select_edition() {
       resolved="$(bash "$ROOT/packaging/mini-release-name.sh" "$FULL_VERSION")" || return
       computed_version="$(sed -n 's/^mini_version=//p' <<<"$resolved")"
       computed_build="$(sed -n 's/^mini_build=//p' <<<"$resolved")"
-      [ "${MINI_VERSION:-$computed_version}" = "$computed_version" ] && [ "${MINI_BUILD:-$computed_build}" = "$computed_build" ] || {
+      [[ "$computed_version" =~ ^[0-9A-Za-z][0-9A-Za-z.-]{0,127}$ && "$computed_build" =~ ^[0-9]{1,9}$ ]] &&
+        [ "$resolved" = "$(printf 'mini_version=%s\nmini_build=%s' "$computed_version" "$computed_build")" ] || {
+        echo 'invalid canonical Mini release resolution' >&2; return 2;
+      }
+      [ "${MINI_VERSION-$computed_version}" = "$computed_version" ] && [ "${MINI_BUILD-$computed_build}" = "$computed_build" ] || {
         echo 'Mini version/build disagrees with the canonical release resolver' >&2; return 2;
       }
       VERSION="$computed_version"; BUILD="$computed_build"; ASSET="menrva-mini-$VERSION-iphoneos"
