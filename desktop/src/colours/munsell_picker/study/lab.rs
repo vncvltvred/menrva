@@ -12,6 +12,7 @@ use super::{MunsellPicker, control, label, line, row};
 use crate::colours::{of_hex, srgb};
 use crate::look::Weight;
 
+mod circles;
 mod memory;
 mod plate_grid;
 mod weave;
@@ -78,6 +79,7 @@ struct ContextHits {
     common: Option<Rect>,
     neutral: Option<Rect>,
     assign_a: Option<Rect>,
+    circles: Option<circles::Pair>,
 }
 
 fn admitted(index: usize) -> bool {
@@ -293,6 +295,10 @@ impl MunsellPicker {
             return;
         };
         let s = &mut self.study.context;
+        #[cfg(test)]
+        {
+            s.hits.circles = None;
+        }
         s.ensure();
         let base = base.with("context lab");
         let [a, b] = halves(row(ui, width, 26.0));
@@ -346,15 +352,19 @@ impl MunsellPicker {
             line(ui, width, 24.0, tr("Context references unavailable."), 11.0, Weight::Medium);
             return;
         };
-        // Two separate, equal-area circular fields. All four fills are
-        // the real source sRGB bytes; no color filter or blending.
-        let radius = (width * 0.20).clamp(26.0, 53.0);
-        let plate = row(ui, width, radius * 2.0 + 6.0);
-        for (i, f) in samples.into_iter().enumerate() {
-            if let Some(ground) = chips().get(f.ground) {
-                let at = pos2(plate.left() + plate.width() * (0.25 + i as f32 * 0.5), plate.center().y);
-                ui.painter().circle_filled(at, radius, srgb(of_hex(ground.rgb)));
-                ui.painter().circle_filled(at, radius * s.size.ratio(), srgb(of_hex(f.center)));
+        // Original antialiased circular fields, exact nominal source
+        // codes and one continuous radius ratio. The physical centers
+        // share the same sample phase; incomplete fields stay hidden.
+        if let Some(pair) = circles::paired(ui, width) {
+            #[cfg(test)]
+            {
+                s.hits.circles = Some(pair);
+            }
+            for (at, f) in pair.centers.into_iter().zip(samples) {
+                if let Some(ground) = chips().get(f.ground) {
+                    ui.painter().circle_filled(at, pair.radius, srgb(of_hex(ground.rgb)));
+                    ui.painter().circle_filled(at, pair.radius * s.size.ratio(), srgb(of_hex(f.center)));
+                }
             }
         }
         let [left, right] = samples;
@@ -569,6 +579,168 @@ mod tests {
         epaint::{ClippedShape, Shape},
     };
     use menrva_core::{CanvasSession, munsell::lookup_notation};
+
+    #[test]
+    fn native_context_circles_complete_equal_device_phase_and_original_aa() {
+        use super::plate_grid::native_pixels;
+        use egui::emath::TSTransform;
+        use menrva_gpu::Gpu;
+        let gpu = Gpu::headless().expect("actual native GPU for circular fields");
+        let drawing = vec2(500., 760.);
+        let id = lookup_notation("5R 5/2").unwrap();
+        let left = lookup_notation("N 3/").unwrap();
+        let right = lookup_notation("N 8/").unwrap();
+        let full = Rect::from_min_size(Pos2::ZERO, drawing);
+        for (width, ppp, transform, size, compact, split) in [
+            (301., 1., TSTransform::IDENTITY, CenterSize::Medium, false, false),
+            (301., 1.25, TSTransform::new(vec2(13.375, 7.44), 0.9), CenterSize::Large, false, false),
+            (100., 1., TSTransform::IDENTITY, CenterSize::Small, false, false),
+            (301., 1., TSTransform::IDENTITY, CenterSize::Large, true, false),
+            (301., 1.25, TSTransform::new(vec2(2.25, 9.125), 0.9), CenterSize::Medium, false, true),
+        ] {
+            let ctx = Context::default();
+            crate::look::install_fonts_now(&ctx);
+            let mut picker = MunsellPicker::default();
+            let state = &mut picker.study.context;
+            state.a = Some(left);
+            state.b = Some(right);
+            state.size = size;
+            state.fields = if split { Fields::Split } else { Fields::Common };
+            let frame = |picker: &mut MunsellPicker, clip: Option<Rect>| {
+                let mut raw = RawInput { screen_rect: Some(full), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                ctx.run_ui(raw, |ui| {
+                    ui.ctx().set_transform_layer(ui.layer_id(), transform);
+                    if let Some(c) = clip {
+                        ui.set_clip_rect(c);
+                    }
+                    picker.context_lab(ui, width, Id::new("native circular device phase"), id, 0x35547B);
+                })
+            };
+            let mut out = frame(&mut picker, None);
+            let original = picker.study.context.hits.circles.expect("initial complete actual field pair");
+            let mut viewport = None;
+            if compact {
+                // Same actual Context owner in a 104pt vertical viewport,
+                // positioned where the user scrolls to the two fields.
+                let clip = Rect::from_min_size(pos2(0., original.row.top() - 1.), vec2(drawing.x, 104.));
+                let mut delta = std::mem::take(&mut out.textures_delta);
+                out = frame(&mut picker, Some(clip));
+                delta.append(std::mem::take(&mut out.textures_delta));
+                out.textures_delta = delta;
+                viewport = Some(clip);
+            }
+            assert_eq!(out.pixels_per_point, ppp);
+            let pair = picker.study.context.hits.circles.expect("both actual full fields reachable");
+            if let Some(clip) = viewport {
+                assert!(pair.row.height() <= clip.height() - 4.);
+                assert!(pair.radius < original.radius);
+            }
+            let [a, b] = pair.centers.map(|p| (transform * p) * ppp);
+            assert_eq!(a.y, b.y);
+            assert_eq!(a.x.fract(), 0.5);
+            assert_eq!(b.x.fract(), 0.5);
+            assert_eq!(a.y.fract(), 0.5);
+            assert_eq!((b.x - a.x).fract(), 0.);
+            let rp = pair.radius * transform.scaling * ppp;
+            assert!(b.x - a.x > 2. * (rp + 1.));
+            if width == 100. {
+                assert!(pair.radius < 26.);
+            }
+            let inner = rp * size.ratio();
+
+            // Inspect actual emitted circular primitives, not mock shapes.
+            // Source centers and grounds stay exact; no replacement with
+            // square/texture approximation or different radius ratios.
+            fn collect(shape: &Shape, values: &mut Vec<(Pos2, f32, egui::Color32)>) {
+                match shape {
+                    Shape::Circle(c) => values.push((c.center, c.radius, c.fill)),
+                    Shape::Vec(children) => children.iter().for_each(|s| collect(s, values)),
+                    _ => {}
+                }
+            }
+            let mut shapes = Vec::new();
+            for s in &out.shapes {
+                collect(&s.shape, &mut shapes);
+            }
+            let fields = picker.study.context.samples(0x35547B, chips()[id].rgb).unwrap();
+            for (j, field) in fields.into_iter().enumerate() {
+                let at = transform * pair.centers[j];
+                let ground = srgb(of_hex(chips()[field.ground].rgb));
+                let sample = srgb(of_hex(field.center));
+                let radius = pair.radius * transform.scaling;
+                assert!(shapes.iter().any(|(p, r, c)| *p == at && (*r - radius).abs() < 0.001 && *c == ground));
+                assert!(
+                    shapes
+                        .iter()
+                        .any(|(p, r, c)| *p == at && (*r / radius - size.ratio()).abs() < 1e-5 && *c == sample)
+                );
+            }
+            let (screen, pixels) = native_pixels(&gpu, &ctx, out, drawing);
+            let pixel = |p: Pos2, dx: i32, dy: i32| {
+                let x = p.x.floor() as i32 + dx;
+                let y = p.y.floor() as i32 + dy;
+                assert!(x >= 0 && x < screen[0] as i32 && y >= 0 && y < screen[1] as i32);
+                let n = (y as usize * screen[0] as usize + x as usize) * 4;
+                [pixels[n], pixels[n + 1], pixels[n + 2], pixels[n + 3]]
+            };
+            let sample = srgb(of_hex(chips()[id].rgb)).to_array();
+            let grounds = fields.map(|f| srgb(of_hex(chips()[f.ground].rgb)).to_array());
+            let extent = (rp + 1.).ceil() as i32;
+            let mut solid_center = 0;
+            let mut solid_ground = 0;
+            for dy in -extent..=extent {
+                for dx in -extent..=extent {
+                    let observed = [pixel(a, dx, dy), pixel(b, dx, dy)];
+                    let d = (dx as f32).hypot(dy as f32);
+                    if !split {
+                        // All AA boundary pixels translate together.
+                        // Allow two RGB8 code values for production dithering
+                        // and compositing, not unequal raster boundaries.
+                        assert!(
+                            observed[0].into_iter().zip(observed[1]).all(|(x, y)| x.abs_diff(y) <= 2),
+                            "translated native coverage at {dx},{dy} width {width} density {ppp}: {observed:?}"
+                        );
+                    }
+                    let close =
+                        |got: [u8; 4], want: [u8; 4]| got.into_iter().zip(want).all(|(x, y)| x.abs_diff(y) <= 1);
+                    if d <= inner - 2. {
+                        assert!(observed.into_iter().all(|p| close(p, sample)));
+                        solid_center += 1;
+                    } else if d >= inner + 2. && d <= rp - 2. {
+                        assert!(observed.into_iter().zip(grounds).all(|(p, g)| close(p, g)));
+                        solid_ground += 1;
+                    }
+                }
+            }
+            assert!(solid_center > 0 && solid_ground > 0);
+            // A real gap between complete outer fields stays neither
+            // ground nor center, especially in the former 100pt overlap.
+            let gap = (b.x - a.x).round() as i32 / 2;
+            let middle = pixel(a, gap, 0);
+            assert!(
+                grounds
+                    .into_iter()
+                    .chain([sample])
+                    .all(|code| middle[..3].iter().zip(&code[..3]).any(|(a, b)| a.abs_diff(*b) > 2))
+            );
+            // Crop only the bottom portion of both old fields. Actual
+            // Context must remove those now-incomplete stimuli entirely,
+            // rather than display one unfairly clipped comparison.
+            let clip = Rect::from_min_size(pos2(0., pair.row.center().y), vec2(drawing.x, 104.));
+            let cut = frame(&mut picker, Some(clip));
+            assert!(picker.study.context.hits.circles.is_none());
+            let mut circles = Vec::new();
+            for s in &cut.shapes {
+                collect(&s.shape, &mut circles);
+            }
+            assert!(circles.is_empty());
+            let _ = frame(&mut picker, None);
+            assert!(picker.study.context.hits.circles.is_some());
+        }
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE CONTEXT CIRCLES ACTUAL WGPU PHASE, AA, COMPACT FIT AND CLIPPING EXECUTED");
+    }
 
     #[test]
     fn native_appearance_table_wraps_only_rounded_hue_and_keeps_defined_near_neutral() {
