@@ -395,6 +395,167 @@ fn cross_mode_pending_fixture(palette: Option<Arc<crate::spectral_palette::Palet
     assert_eq!(g.errors(), 0);
 }
 
+// Actual public native pen and plugin-step owners, with raw material and
+// history snapshots. No synthetic Pending state or fake physical sensor.
+fn held_wet_cancel_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    let g = gpu().expect("native held material cancellation requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let wet = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        deposit: t::ONE / 3,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        ..WetSettings::default()
+    };
+    let activate = || {
+        if palette.is_some() {
+            assert!(s.set_bound_wet_material_settings(wet, palette.clone(), curing));
+        } else {
+            assert!(s.set_wet_material_settings(Some(wet)));
+        }
+    };
+    let points = |y, time| {
+        let pen =
+            |x, pressure, dt| PenSample { x, y, pressure, tilt: 0.47, orientation: 0.6, roll: 0.1, time_ms: time + dt };
+        [pen(26., 0.42, 0.), pen(32., 0.9, 10.), pen(39., 0.55, 20.), pen(47., 0.83, 30.)]
+    };
+    let draw = |p: [PenSample; 4]| {
+        s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+        s.stroke_add(p[1..3].to_vec());
+        s.stroke_end(vec![p[3]]);
+    };
+    activate();
+    draw(points(21., 100.));
+    assert!(s.wet_material_receipt().unwrap().deposited > 0);
+    let seed = actual(&s);
+    assert_eq!(seed.rows[0].4.len(), 7);
+    draw(points(44., 200.));
+    let second = actual(&s);
+    assert_ne!(seed.rows[0].4, second.rows[0].4);
+    assert!(s.undo().is_some());
+    activate();
+    let before = actual(&s);
+    assert_eq!(before.rows[0].4, seed.rows[0].4);
+    assert_eq!(before.history.1, 1);
+    let receipt = s.wet_material_receipt();
+    let age = s.wet_cohort_receipt();
+    assert!(receipt.is_some());
+    assert_eq!(age.is_some(), curing.is_some());
+
+    for (frames, lift_before) in [(false, false), (true, true)] {
+        let step = s.plugin_step();
+        let p = points(69., if frames { 400. } else { 300. });
+        s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+        s.stroke_add(vec![p[1]]);
+        {
+            let st = s.shared.lock();
+            assert!(st.stroke_waits() && st.wet_pending.is_none() && st.stroke.is_none());
+        }
+        s.shared.set_frames_take_pen(frames);
+        s.stroke_add(vec![p[2]]);
+        if frames {
+            s.stroke_predict(vec![PenSample { x: 90., y: 90., pressure: 1., ..p[2] }]);
+            assert!(s.shared.input_waiting());
+        }
+        s.stroke_cancel();
+        s.shared.set_frames_take_pen(false);
+        let cancelled = {
+            let st = s.shared.lock();
+            (!st.stroke_waits(), st.held_pen.is_empty(), st.wet_pending.is_none())
+        };
+        assert!(!s.shared.input_waiting());
+        assert!(!s.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire));
+        // A late lift must not turn the discarded input into a new edit,
+        // whether it arrives while the plugin is still holding or after.
+        if lift_before {
+            s.stroke_end(vec![p[3]]);
+        }
+        drop(step);
+        let revived = s.shared.lock().wet_pending.is_some();
+        if !lift_before {
+            s.stroke_end(vec![p[3]]);
+        }
+        // Check the actual native bytes and history first: before the fix,
+        // the revived Begin/Add/End could change material and discard redo.
+        assert_eq!(actual(&s), before);
+        assert_eq!(s.wet_material_receipt(), receipt);
+        assert_eq!(s.wet_cohort_receipt(), age);
+        assert_eq!(cancelled, (true, true, true));
+        assert!(!revived);
+        let st = s.shared.lock();
+        assert!(!st.stroke_waits() && st.held_pen.is_empty() && st.wet_pending.is_none());
+    }
+    // The cancelled input did not steal the preexisting redo.
+    assert!(s.redo().is_some());
+    let restored = actual(&s);
+    assert_eq!(restored.rows[0].2, second.rows[0].2);
+    assert_eq!(restored.rows[0].4, second.rows[0].4);
+    assert_eq!(restored.rows[0].3.as_ref().unwrap().material, second.rows[0].3.as_ref().unwrap().material);
+    assert!(s.undo().is_some());
+    activate();
+    let baseline = actual(&s);
+
+    // Independent direct completed stroke reference. A wholly waiting
+    // completed stroke before a cancelled open one must still be replayed
+    // once, by the actual plugin release, and own exactly its normal edit.
+    let good = points(37., 500.);
+    draw(good);
+    let reference = actual(&s);
+    let reference_receipt = s.wet_material_receipt().unwrap();
+    let reference_age = s.wet_cohort_receipt();
+    assert!(reference_receipt.deposited > 0);
+    assert_ne!(reference.rows[0].4, baseline.rows[0].4);
+    assert!(s.undo().is_some());
+    activate();
+    let replay_before = actual(&s);
+    assert_eq!(replay_before.rows[0].4, baseline.rows[0].4);
+    let step = s.plugin_step();
+    draw(good);
+    assert!(!s.shared.lock().stroke_waits());
+    assert!(!s.shared.lock().held_pen.is_empty());
+    let bad = points(69., 600.);
+    s.stroke_begin(PointerKind::Stylus, vec![bad[0]]);
+    s.stroke_add(bad[1..3].to_vec());
+    s.stroke_cancel();
+    assert!(!s.shared.lock().stroke_waits());
+    assert!(!s.shared.lock().held_pen.is_empty(), "the prior completed stroke still waits");
+    assert_eq!(actual(&s), replay_before);
+    drop(step);
+    assert!(s.shared.lock().wet_pending.is_none());
+    assert!(s.shared.lock().held_pen.is_empty());
+    let replayed = actual(&s);
+    assert_eq!(replayed.rows[0].2, reference.rows[0].2);
+    assert_eq!(replayed.rows[0].4, reference.rows[0].4);
+    assert_eq!(replayed.rows[0].3.as_ref().unwrap().material, reference.rows[0].3.as_ref().unwrap().material);
+    assert_eq!(s.wet_material_receipt(), Some(reference_receipt));
+    assert_eq!(s.wet_cohort_receipt(), reference_age);
+    assert_eq!(replayed.history.0, replay_before.history.0 + 1);
+    assert_eq!(replayed.history.1, 0);
+    s.stroke_end(vec![bad[3]]);
+    assert_eq!(actual(&s), replayed);
+    assert_eq!(s.wet_material_receipt(), Some(reference_receipt));
+    assert_eq!(s.wet_cohort_receipt(), reference_age);
+    assert_eq!(s.wet_material_settings(), Some(wet));
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_cancelled_plugin_held_wet_pen_cannot_replay_into_native_material() {
+    held_wet_cancel_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires native GPU and exact original CIE reference files"] // i18n: literal
+fn actual_cancelled_plugin_held_bound_or_aged_pen_preserves_native_material() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    held_wet_cancel_fixture(Some(palette.clone()), None);
+    held_wet_cancel_fixture(Some(palette), Some(CureSettings::default()));
+}
+
 #[test]
 fn actual_live_oil_activation_cannot_cancel_wet_pen_or_queued_pressure() {
     cross_mode_pending_fixture(None, None);

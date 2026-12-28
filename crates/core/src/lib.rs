@@ -5239,13 +5239,16 @@ impl CanvasSession {
         self.shared.forget_painted_turn();
         self.shared.stroke_open.store(false, std::sync::atomic::Ordering::Release);
         self.shared.drop_queued_input();
+        // Begin/Add/End defer to the plugin step before choosing a tool.
+        // Cancel that same owner first: a wholly waiting Wet Material stroke
+        // has no Pending yet, and otherwise could begin after cancellation.
+        if st.hold_cancel() {
+            return;
+        }
         if st.wet_settings.is_some() {
             st.wet_cancel_pending();
             st.pad_touching = false;
             self.shared.frame(st);
-            return;
-        }
-        if st.hold_cancel() {
             return;
         }
         st.airbrush = None;
