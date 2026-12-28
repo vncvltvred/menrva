@@ -94,6 +94,95 @@ fn ordinary_sparse_pickup_keeps_channel_mix_and_original_fixed_room() {
     assert!(f.cells().iter().all(|c| c.fixed() == fixed && c.height() == CELL_CAP - 1));
 }
 
+#[test]
+fn maximal_roi_combined_stock_above_u32_preserves_exact_pickup_and_deposit_custody() {
+    // All of these are the actual admitted kernel limits. A single
+    // pigment channel spans the overflow boundary when the film and
+    // nearly full brush are counted together, not just across channels.
+    assert_eq!((MAX_SIDE, MAX_CELLS, CELL_CAP, BRUSH_CAP), (256, 65_536, 65_535, 16_777_216));
+    let full = Cell::new(stock([CELL_CAP, 0, 0, 0, 0]), Stock::EMPTY).unwrap();
+    let hole = Cell::new(stock([CELL_CAP - 1, 0, 0, 0, 0]), Stock::EMPTY).unwrap();
+    let start = Film::from_cells(MAX_SIDE, MAX_SIDE, vec![full; MAX_CELLS]).unwrap();
+    let initial_brush = BrushLoad::new(BRUSH_CAP, stock([BRUSH_CAP - 1, 0, 0, 0, 0])).unwrap();
+    let initial_film = [4_294_901_760u64, 0, 0, 0, 0];
+    let combined = [4_311_678_975u64, 0, 0, 0, 0];
+    assert_eq!(start.totals(&BrushLoad::empty(1).unwrap()), initial_film);
+    assert_eq!(start.totals(&initial_brush), combined);
+    assert_eq!(combined[0] - u64::from(u32::MAX), 16_711_680);
+
+    let writable = vec![true; MAX_CELLS];
+    let touch = vec![ONE; MAX_CELLS];
+    let contact = Contact { writable: &writable, touch: &touch, motion: Motion::default() };
+    let exchange = rates(ONE, ONE);
+    let first_receipt = Report { picked: 1, ..Report::default() };
+
+    let mut film = start.clone();
+    let mut brush = initial_brush;
+    let mut scratch = PulseScratch::default();
+    // The actual native stroke path reuses this owner; the public
+    // pulse convenience route creates fresh scratch. Both are real.
+    assert_eq!(film.step_with_scratch(&mut brush, contact, exchange, &mut scratch).unwrap(), first_receipt);
+    assert_eq!(brush.stock().units(), [BRUSH_CAP, 0, 0, 0, 0]);
+    assert_eq!(brush.space(), 0);
+    assert_eq!(film.totals(&brush), combined);
+    // Canonical row-major prefix share floor(k / 65536) selects
+    // ONLY the last source cell for the single available brush unit.
+    // Full original destinations cannot accept pre-exchange brush paint.
+    assert!(film.cells()[..MAX_CELLS - 1].iter().all(|&c| c == full));
+    assert_eq!(film.cell(MAX_SIDE - 1, MAX_SIDE - 1), Some(hole));
+
+    {
+        let mut fresh = start.clone();
+        let mut same = initial_brush;
+        assert_eq!(fresh.step(&mut same, contact, exchange).unwrap(), first_receipt);
+        assert!(fresh == film);
+        assert_eq!(same, brush);
+    }
+
+    // A second pickup-ONLY pulse is exactly idle: no capacity remains
+    // on the brush. The now-existing one-unit hole does not get filled.
+    {
+        let mut no_pickup_room = film.clone();
+        let mut full_brush = brush;
+        assert_eq!(
+            no_pickup_room.step_with_scratch(&mut full_brush, contact, rates(ONE, 0), &mut scratch).unwrap(),
+            Report::default()
+        );
+        assert!(no_pickup_room == film);
+        assert_eq!(full_brush, brush);
+        assert_eq!(no_pickup_room.totals(&full_brush), combined);
+    }
+    // With BOTH rates still enabled, the hole is now ORIGINAL room
+    // for the new pulse. One deposit is legitimate. It cannot create
+    // pickup room in the original full brush until the next pulse.
+    assert_eq!(
+        film.step_with_scratch(&mut brush, contact, exchange, &mut scratch).unwrap(),
+        Report { deposited: 1, ..Report::default() }
+    );
+    assert!(film == start);
+    assert_eq!(brush, initial_brush);
+    assert_eq!(film.totals(&brush), combined);
+    assert_eq!(film.step_with_scratch(&mut brush, contact, exchange, &mut scratch).unwrap(), first_receipt);
+    assert!(film.cells()[..MAX_CELLS - 1].iter().all(|&c| c == full));
+    assert_eq!(film.cell(MAX_SIDE - 1, MAX_SIDE - 1), Some(hole));
+    assert_eq!(brush.stock().units(), [BRUSH_CAP, 0, 0, 0, 0]);
+    assert_eq!(film.totals(&brush), combined);
+
+    // Complementary wide-allocation control: an initially empty full
+    // capacity brush takes exactly 256 from EVERY identical donor.
+    // The last prefix product is 72,056,494,526,300,160.
+    let mut wide = start;
+    let mut empty_brush = BrushLoad::empty(BRUSH_CAP).unwrap();
+    assert_eq!(
+        wide.step_with_scratch(&mut empty_brush, contact, exchange, &mut scratch).unwrap(),
+        Report { picked: u64::from(BRUSH_CAP), ..Report::default() }
+    );
+    assert_eq!(empty_brush.stock().units(), [BRUSH_CAP, 0, 0, 0, 0]);
+    assert_eq!(wide.totals(&empty_brush), initial_film);
+    let donor = Cell::new(stock([CELL_CAP - 256, 0, 0, 0, 0]), Stock::EMPTY).unwrap();
+    assert!(wide.cells().iter().all(|&c| c == donor));
+}
+
 fn seed(owner: Owner, rect: Rect) -> (Layer, Layer, Layer) {
     let mut book = Layer::empty(owner).unwrap();
     let n = rect.pixels() as u32;
