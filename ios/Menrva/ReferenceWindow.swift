@@ -40,6 +40,14 @@ private let nextStep: CGFloat = 24
 /// What the window shows: on a model, the model itself through a camera of its own.
 enum ReferenceMode {
     case canvas, image, face, model
+
+    var previewSource: ReferencePreviewSource? {
+        switch self {
+        case .canvas: .canvas
+        case .model: .model
+        case .image, .face: nil
+        }
+    }
 }
 
 /// The artwork's Reference windows: its own first (Reference in the Canvas tab shows and hides
@@ -148,10 +156,12 @@ final class ReferencePane: Identifiable {
 
     private(set) var on = false
     private(set) var mode = ReferenceMode.canvas
-    /// The whole canvas as it is, kept up to date while the window shows it.
-    private(set) var canvas: UIImage?
-    /// `canvas` is the canvas at its own size (not made smaller): its pixels are the canvas's.
-    private(set) var canvasWhole = false
+    /// The last accepted live preview, with its actual canvas or model source.
+    private var preview: ReferencePreviewFrame?
+    /// The accepted canvas at its own size (not made smaller): its pixels are the canvas's.
+    var canvasWhole: Bool {
+        preview?.source == .canvas && preview?.whole == true
+    }
     private(set) var image: UIImage?
     /// How the window shows the canvas and a picture imported, each zoomed and moved on its own.
     private(set) var canvasView = ReferenceView(zoom: 1, x: 0, y: 0)
@@ -171,10 +181,9 @@ final class ReferencePane: Identifiable {
     @ObservationIgnored private var pictureTask: Task<Void, Never>?
     @ObservationIgnored private var pictureWork: DispatchWorkItem?
     private static let pictureQueue = DispatchQueue(label: "menrva.reference-picture", qos: .utility) // i18n: literal — queue name.
-    @ObservationIgnored private var reading = false
-    @ObservationIgnored private var stale = false
-    /// The side the canvas was last read at (0: not yet).
-    @ObservationIgnored private var readSide: UInt32 = 0
+    @ObservationIgnored private var previewReads = ReferencePreviewReadOwner()
+    /// The first canvas read may still be in flight when the pane is resized or zoomed.
+    @ObservationIgnored private var requestedCanvasSide: UInt32 = 0
 
     init(model: CanvasModel, index: UInt32) {
         self.model = model
@@ -283,7 +292,7 @@ final class ReferencePane: Identifiable {
 
     var shown: UIImage? {
         switch mode {
-        case .canvas, .model: canvas
+        case .canvas, .model: preview?.picture(for: mode.previewSource)
         case .image: image
         case .face: nil
         }
@@ -304,6 +313,7 @@ final class ReferencePane: Identifiable {
     /// Shown, it fades in where it is; hidden, it fades out.
     func setOn(_ on: Bool) {
         guard acceptsInteraction else { return }
+        if self.on != on { previewReads.revokeVisit() }
         if !on { cancelPictureImport() }
         withAnimation(on ? Motion.referenceFadeIn : Motion.referenceFadeOut) { self.on = on }
         keep()
@@ -314,6 +324,7 @@ final class ReferencePane: Identifiable {
 
     func setMode(_ next: ReferenceMode) {
         guard acceptsInteraction else { return }
+        if mode != next { previewReads.revokeVisit() }
         mode = next
         keep()
         refresh()
@@ -478,7 +489,7 @@ final class ReferencePane: Identifiable {
 
     /// The side to read the canvas at for the window as it shows now: a pixel of it for each pixel
     /// of the screen it covers, zoomed as it is (the core's referenceCanvasSide).
-    private func canvasSide() -> UInt32 {
+    private func canvasSide(model: CanvasModel) -> UInt32 {
         let shown = shownSize
         let info = model.session.info()
         return referenceCanvasSide(
@@ -490,7 +501,10 @@ final class ReferencePane: Identifiable {
     /// The canvas read again when the window, zoomed or sized, shows it at another size than it was
     /// read at.
     private func sharpen() {
-        if on, mode == .canvas, readSide != 0, canvasSide() != readSide {
+        guard on, mode == .canvas else { return }
+        let acceptedSide = preview?.source == .canvas ? preview?.side : nil
+        let side = acceptedSide ?? requestedCanvasSide
+        if side != 0, canvasSide(model: model) != side {
             refresh()
         }
     }
@@ -527,60 +541,75 @@ final class ReferencePane: Identifiable {
         model.pickFromReference(around, rgb: Self.rgb(of: image, x: x, y: y), at: at, pen: pen)
     }
 
+    /// An asynchronous callback runs only for a retained, shown pane of the captured session.
+    private func retainedPreviewSource(model: CanvasModel, session: CanvasSession) -> ReferencePreviewSource? {
+        guard model.session === session, model.reference.owns(self), on, !model.canvasInfoLeaving else { return nil }
+        return mode.previewSource
+    }
+
     /// While the window shows the canvas: reads it again whenever the core says it has been drawn
     /// anew since (a stroke under way, drawn further), so the window follows the canvas as it is
     /// drawn rather than catching up as the stroke ends (discord). Runs until its task is cancelled.
     @MainActor
-    func follow() async {
+    func follow(model: CanvasModel) async {
+        weak var owner: CanvasModel? = model
         let session = model.session
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(Int(readEvery * 1000)))
-            guard on, mode == .canvas else { continue }
+            guard !Task.isCancelled, let owner, owner.reference.owns(self), owner.session === session else { return }
+            guard retainedPreviewSource(model: owner, session: session) == .canvas else { continue }
+            let visit = previewReads.visit
             // (asked off the main thread: it waits on the canvas while a frame is drawn)
             let changed: Bool = await withCheckedContinuation { done in
                 DispatchQueue.global(qos: .utility).async { done.resume(returning: session.referenceCanvasChanged()) }
             }
-            if changed {
-                refresh()
+            if changed, !Task.isCancelled, previewReads.visit == visit,
+               retainedPreviewSource(model: owner, session: session) == .canvas {
+                refresh(model: owner)
             }
         }
     }
 
     /// Reads the canvas again for the window, at most every so often while changes come.
     func refresh() {
-        guard on, mode == .canvas || mode == .model else { return }
-        if reading {
-            stale = true
-            return
-        }
-        reading = true
-        read()
+        refresh(model: model)
     }
 
-    private func read() {
-        stale = false
+    private func refresh(model: CanvasModel) {
+        guard on, let source = mode.previewSource else { return }
+        guard !model.canvasInfoLeaving else { return }
         let session = model.session
+        // Initial restoration can ask before ReferenceTool has assembled its panes. Retained
+        // membership is checked on completion, not by recursively opening the lazy owner here.
+        guard let request = previewReads.begin(session: session, source: source) else { return }
         // as sharp as the window shows it, zoomed as it is (not a few hundred pixels blown up); a
         // model through its own camera. Windows showing the canvas at one size share one read.
-        let side = canvasSide()
-        let ofModel = mode == .model
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let read = ofModel ? session.referenceModelPicture(side: modelPixels) : session.referenceCanvas(maxSide: side)
+        let side = source == .model ? modelPixels : canvasSide(model: model)
+        if source == .canvas { requestedCanvasSide = side }
+        DispatchQueue.global(qos: .utility).async { [weak self, weak model, weak session] in
+            guard self != nil, model != nil, let session else { return }
+            let read = request.source == .model ? session.referenceModelPicture(side: side)
+                : session.referenceCanvas(maxSide: side)
             let picture = read.flatMap { CanvasModel.image($0) }
-            let whole = read?.width == session.info().width
-            DispatchQueue.main.async {
+            let whole = request.source == .canvas && read.map { $0.width == session.info().width } == true
+            DispatchQueue.main.async { [weak self, weak model, weak session] in
                 guard let self else { return }
-                if let picture {
-                    self.canvas = picture
-                    self.canvasWhole = whole
-                    self.readSide = side
+                if let model, let session, let picture,
+                   self.previewReads.accepts(
+                       request, session: session,
+                       currentSource: self.retainedPreviewSource(model: model, session: session)
+                   ) {
+                    self.preview = ReferencePreviewFrame(source: request.source, image: picture, whole: whole, side: side)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + readEvery) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + readEvery) { [weak self, weak model, weak session] in
                     guard let self else { return }
-                    if self.stale {
-                        self.read()
-                    } else {
-                        self.reading = false
+                    guard let model, let session else {
+                        _ = self.previewReads.finish(request, canRead: false)
+                        return
+                    }
+                    let live = self.retainedPreviewSource(model: model, session: session) != nil
+                    if self.previewReads.finish(request, canRead: live) {
+                        self.refresh(model: model)
                     }
                 }
             }
@@ -857,7 +886,7 @@ struct ReferenceWindow: View {
         // showing, it follows the canvas as it is drawn
         .task(id: tool.on) {
             if tool.on {
-                await tool.follow()
+                await tool.follow(model: model)
             }
         }
         .photosPicker(isPresented: $choosing, selection: $photo, matching: .images)
