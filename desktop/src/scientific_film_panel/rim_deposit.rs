@@ -10,6 +10,12 @@ const ACTIVE: Color32 = Color32::from_rgb(218, 158, 88);
 const NO_FLOW: Color32 = Color32::from_rgb(104, 174, 198);
 const SEED: Color32 = Color32::from_rgb(150, 150, 150);
 
+#[cfg(test)]
+std::thread_local! {
+    // Exact x-edge transforms, annular y-level transforms, hovered markers.
+    static RIM_CHART_WORK: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Shape {
     Flat,
@@ -561,32 +567,71 @@ fn shared_deposit_scale(a: &Field, b: &Field) -> f64 {
         .ceil()
 }
 fn chart(ui: &mut Ui, p: &RimDepositPanel, deposit: bool, scale: f64) {
+    chart_with_trace_geometry(ui, p, |painter, r| {
+        let n = p.seed.cells().len();
+        // Field admits 2..=MAX_CELLS annuli; the two replayed studies
+        // preserve that footprint. Exact shared x edges within this rect.
+        let mut edges = [0.; lab::MAX_CELLS + 1];
+        for (i, edge) in edges[..=n].iter_mut().enumerate() {
+            #[cfg(test)]
+            RIM_CHART_WORK.with(|work| {
+                let [x, y, hover] = work.get();
+                work.set([x + 1, y, hover]);
+            });
+            *edge = r.left() + r.width() * i as f32 / n as f32;
+        }
+        let y = |f: &Field, i: usize| {
+            #[cfg(test)]
+            RIM_CHART_WORK.with(|work| {
+                let [x, y, hover] = work.get();
+                work.set([x, y + 1, hover]);
+            });
+            let cell = f.cells()[i];
+            let value = if deposit { cell.deposited } else { cell.solvent };
+            r.bottom() - r.height() * (f64::from(value) / f64::from(f.annular_area(i).unwrap()) / scale) as f32
+        };
+        for (f, color) in [(&p.seed, SEED), (&p.control.after, NO_FLOW), (&p.current.after, ACTIVE)] {
+            if deposit && color == SEED {
+                continue;
+            }
+            let mut previous = None;
+            for i in 0..n {
+                // Same annulus level at both edges, not an interpolated
+                // profile; retain each vertical and horizontal segment.
+                let level = y(f, i);
+                let start = pos2(edges[i], level);
+                if let Some(prev) = previous {
+                    painter.line_segment([prev, start], Stroke::new(1.6, color));
+                }
+                let end = pos2(edges[i + 1], level);
+                painter.line_segment([start, end], Stroke::new(1.6, color));
+                previous = Some(end);
+            }
+        }
+        move |i| {
+            #[cfg(test)]
+            RIM_CHART_WORK.with(|work| {
+                let [x, y, hover] = work.get();
+                work.set([x, y, hover + 1]);
+            });
+            (edges[i] + edges[i + 1]) / 2.
+        }
+    });
+}
+
+/// Keep the actual chart's hover/tooltip and layout owner independent of
+/// its trace coordinate preparation. The marker is read after the curves
+/// just as before.
+fn chart_with_trace_geometry<F>(ui: &mut Ui, p: &RimDepositPanel, draw: impl FnOnce(&egui::Painter, Rect) -> F)
+where
+    F: FnOnce(usize) -> f32,
+{
     let width = ui.available_width().clamp(1., 640.);
     let (r, response) = ui.allocate_exact_size(vec2(width, 90.), Sense::hover());
     let n = p.seed.cells().len();
     let painter = ui.painter_at(r);
     painter.rect_filled(r, 0., ui.visuals().extreme_bg_color);
-    let x = |i: usize| r.left() + r.width() * i as f32 / n as f32;
-    let y = |f: &Field, i: usize| {
-        let cell = f.cells()[i];
-        let value = if deposit { cell.deposited } else { cell.solvent };
-        r.bottom() - r.height() * (f64::from(value) / f64::from(f.annular_area(i).unwrap()) / scale) as f32
-    };
-    for (f, color) in [(&p.seed, SEED), (&p.control.after, NO_FLOW), (&p.current.after, ACTIVE)] {
-        if deposit && color == SEED {
-            continue;
-        }
-        let mut previous = None;
-        for i in 0..n {
-            let start = pos2(x(i), y(f, i));
-            if let Some(prev) = previous {
-                painter.line_segment([prev, start], Stroke::new(1.6, color));
-            }
-            let end = pos2(x(i + 1), y(f, i));
-            painter.line_segment([start, end], Stroke::new(1.6, color));
-            previous = Some(end);
-        }
-    }
+    let marker_at = draw(&painter, r);
     if let Some(at) = response.hover_pos().filter(|a| r.contains(*a)) {
         let i = ((((at.x - r.left()) / r.width()).clamp(0., 1.) * n as f32).floor() as usize).min(n - 1);
         let mut tip = format!(
@@ -627,7 +672,7 @@ fn chart(ui: &mut Ui, p: &RimDepositPanel, deposit: bool, scale: f64) {
         if let Some(e) = p.current.last_evaporation.get(i) {
             tip.push_str(&format!("\n{} {e}", tr("Actual local evaporation")));
         } // i18n: literal
-        let marker = (x(i) + x(i + 1)) / 2.;
+        let marker = marker_at(i);
         painter.line_segment(
             [pos2(marker, r.top()), pos2(marker, r.bottom())],
             Stroke::new(1., ui.visuals().text_color()),
@@ -698,6 +743,247 @@ fn deposit_maps(ui: &mut Ui, p: &RimDepositPanel, scale: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_rim_chart_borrows_exact_shared_edges_and_annular_levels_with_unchanged_hover() {
+        use egui::{Context, Event, Pos2, RawInput, Shape as EguiShape};
+
+        // Literal former coordinate work, using the actual common native
+        // hover/tooltip and layout owner. Compute both ends of every old
+        // step and the two old hover-marker x coordinates.
+        fn former_chart(
+            ui: &mut Ui,
+            p: &RimDepositPanel,
+            deposit: bool,
+            scale: f64,
+            work: &std::cell::Cell<[usize; 3]>,
+        ) {
+            chart_with_trace_geometry(ui, p, |painter, r| {
+                let n = p.seed.cells().len();
+                let x = move |i: usize| {
+                    let [x, y, hover] = work.get();
+                    work.set([x + 1, y, hover]);
+                    r.left() + r.width() * i as f32 / n as f32
+                };
+                let y = |f: &Field, i: usize| {
+                    let [x, y, hover] = work.get();
+                    work.set([x, y + 1, hover]);
+                    let cell = f.cells()[i];
+                    let value = if deposit { cell.deposited } else { cell.solvent };
+                    r.bottom() - r.height() * (f64::from(value) / f64::from(f.annular_area(i).unwrap()) / scale) as f32
+                };
+                for (f, color) in [(&p.seed, SEED), (&p.control.after, NO_FLOW), (&p.current.after, ACTIVE)] {
+                    if deposit && color == SEED {
+                        continue;
+                    }
+                    let mut previous = None;
+                    for i in 0..n {
+                        let start = pos2(x(i), y(f, i));
+                        if let Some(prev) = previous {
+                            painter.line_segment([prev, start], Stroke::new(1.6, color));
+                        }
+                        let end = pos2(x(i + 1), y(f, i));
+                        painter.line_segment([start, end], Stroke::new(1.6, color));
+                        previous = Some(end);
+                    }
+                }
+                move |i| {
+                    let [xs, ys, hover] = work.get();
+                    work.set([xs, ys, hover + 1]);
+                    (x(i) + x(i + 1)) / 2.
+                }
+            });
+        }
+
+        fn traces(shape: &EguiShape, rect: &mut Option<Rect>, lines: &mut Vec<([Pos2; 2], Stroke)>) {
+            match shape {
+                EguiShape::Rect(r) if r.rect.height() == 90. => {
+                    if rect.is_none() {
+                        *rect = Some(r.rect);
+                    }
+                }
+                EguiShape::LineSegment { points, stroke } => lines.push((*points, *stroke)),
+                EguiShape::Vec(children) => children.iter().for_each(|s| traces(s, rect, lines)),
+                _ => {}
+            }
+        }
+        fn has_text(shape: &EguiShape, needle: &str) -> bool {
+            match shape {
+                EguiShape::Text(t) => t.galley.text().contains(needle),
+                EguiShape::Vec(children) => children.iter().any(|s| has_text(s, needle)),
+                _ => false,
+            }
+        }
+        let (former, current) = (Context::default(), Context::default());
+        for ctx in [&former, &current] {
+            crate::look::install_fonts_now(ctx);
+            ctx.all_styles_mut(|s| {
+                s.interaction.tooltip_delay = 0.;
+                s.interaction.show_tooltips_only_when_still = false;
+            });
+        }
+        let mut time = 0.;
+        let mut pair = |p: &RimDepositPanel, deposit, scale, width, events: Vec<Event>| {
+            time += 1. / 60.;
+            let n = p.seed.cells().len();
+            let series = if deposit { 2 } else { 3 };
+            let raw = |events| RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 650.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let old_work = std::cell::Cell::new([0; 3]);
+            let mut old_passes = 0;
+            let mut new_passes = 0;
+            RIM_CHART_WORK.with(|work| work.set([0; 3]));
+            let a = former.clone().run_ui(raw(events.clone()), |ui| {
+                old_passes += 1;
+                former_chart(ui, p, deposit, scale, &old_work);
+            });
+            let b = current.clone().run_ui(raw(events), |ui| {
+                new_passes += 1;
+                chart(ui, p, deposit, scale);
+            });
+            let [old_x, old_y, old_hover] = old_work.get();
+            let [new_x, new_y, new_hover] = RIM_CHART_WORK.with(std::cell::Cell::get);
+            assert_eq!(old_hover, new_hover);
+            assert_eq!(old_x, old_passes * 2 * n * series + 2 * old_hover);
+            assert_eq!(old_y, old_passes * 2 * n * series);
+            assert_eq!(new_x, new_passes * (n + 1));
+            assert_eq!(new_y, new_passes * n * series);
+            assert_eq!(a.shapes, b.shapes, "exact actual native step/hover marker/tooltip and labels");
+            let mut old_lines = Vec::new();
+            let mut new_lines = Vec::new();
+            let mut old_rect = None;
+            let mut new_rect = None;
+            for shape in &a.shapes {
+                traces(&shape.shape, &mut old_rect, &mut old_lines);
+            }
+            for shape in &b.shapes {
+                traces(&shape.shape, &mut new_rect, &mut new_lines);
+            }
+            assert_eq!(old_rect, new_rect);
+            let rect = new_rect.unwrap();
+            assert_eq!(old_lines.len(), new_lines.len());
+            let trace_count = series * (2 * n - 1);
+            assert!(old_lines.len() >= trace_count);
+            for ((ap, astroke), (bp, bstroke)) in old_lines.iter().zip(&new_lines) {
+                assert_eq!(astroke, bstroke);
+                for (a, b) in ap.iter().zip(bp) {
+                    assert_eq!((a.x.to_bits(), a.y.to_bits()), (b.x.to_bits(), b.y.to_bits()));
+                }
+            }
+            let b_shapes = b.shapes.clone();
+            let a_jobs = former.tessellate(a.shapes, a.pixels_per_point);
+            let b_jobs = current.tessellate(b.shapes, b.pixels_per_point);
+            assert!(!a_jobs.is_empty());
+            assert_eq!(a_jobs.len(), b_jobs.len());
+            for (a, b) in a_jobs.iter().zip(&b_jobs) {
+                assert_eq!(a.clip_rect, b.clip_rect);
+                let (egui::epaint::Primitive::Mesh(a), egui::epaint::Primitive::Mesh(b)) = (&a.primitive, &b.primitive)
+                else {
+                    panic!("actual rim step charts and tooltip use ordinary meshes");
+                };
+                assert_eq!(a.texture_id, b.texture_id);
+                assert_eq!(a.indices, b.indices);
+                assert_eq!(a.vertices, b.vertices);
+            }
+            (rect, new_lines, b_shapes, new_hover)
+        };
+
+        let mut p = RimDepositPanel::default();
+        for count in [2, 16, lab::MAX_CELLS as u16] {
+            p.draft = Draft { count, pigment: Pigment::Rim, ..Draft::default() };
+            p.requested = 0;
+            p.load();
+            assert!(p.notice.is_none());
+            for pulse in [0, 8] {
+                p.replay(pulse);
+                assert!(p.notice.is_none());
+                let original = p.evidence();
+                let receipt = p.loaded_chart_receipt();
+                for deposit in [false, true] {
+                    let scale = if deposit {
+                        shared_deposit_scale(&p.current.after, &p.control.after)
+                    } else {
+                        f64::from(lab::MAX_HEIGHT)
+                    };
+                    for width in [319.75, 780.] {
+                        let (r, _, _, _) = pair(&p, deposit, scale, width, vec![Event::PointerGone]);
+                        let n = usize::from(count);
+                        let expected_x = |i: usize| r.left() + r.width() * i as f32 / n as f32;
+                        for i in [0, n / 2, n - 1] {
+                            let marker = (expected_x(i) + expected_x(i + 1)) / 2.;
+                            let at = pos2(marker, r.center().y);
+                            pair(&p, deposit, scale, width, vec![Event::PointerMoved(at)]);
+                            let (_, lines, shapes, hover) = pair(&p, deposit, scale, width, vec![]);
+                            assert!(hover > 0, "actual native hovered annulus");
+                            assert!(lines.iter().any(|(points, stroke)| {
+                                stroke.width == 1.
+                                    && points[0].x.to_bits() == marker.to_bits()
+                                    && points[1].x.to_bits() == marker.to_bits()
+                                    && points[0].y.to_bits() == r.top().to_bits()
+                                    && points[1].y.to_bits() == r.bottom().to_bits()
+                            }));
+                            let expected = format!(
+                                "{} {} / {} · {} {}",
+                                tr("Annulus from center"),
+                                i + 1,
+                                n,
+                                tr("Area"),
+                                p.seed.annular_area(i).unwrap()
+                            );
+                            assert!(
+                                shapes.iter().any(|s| has_text(&s.shape, &expected)),
+                                "actual tooltip for selected annulus"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(p.evidence(), original);
+                assert_eq!(p.loaded_chart_receipt(), receipt);
+            }
+        }
+
+        // Actual complete page draws both charts with their loaded (not
+        // draft) footprint after replay and failed load. Counter is only
+        // the source coordinate work, independent of deposit maps.
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut time = 0.;
+        let mut frame = |p: &mut RimDepositPanel| {
+            time += 1. / 60.;
+            let mut passes = 0;
+            RIM_CHART_WORK.with(|work| work.set([0; 3]));
+            let _ = ctx.clone().run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 2300.))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    passes += 1;
+                    p.show(ui);
+                },
+            );
+            let n = p.seed.cells().len();
+            assert_eq!(RIM_CHART_WORK.with(std::cell::Cell::get), [passes * 2 * (n + 1), passes * 5 * n, 0]);
+        };
+        assert_eq!(p.seed.cells().len(), lab::MAX_CELLS);
+        frame(&mut p);
+        let held = p.evidence();
+        p.draft.count = 2;
+        p.draft.retention = 0;
+        p.load();
+        assert_eq!(p.evidence(), held);
+        assert_eq!(p.notice, Some(lab::Error::Concentration));
+        frame(&mut p);
+        p.replay(1);
+        frame(&mut p);
+        assert_eq!(p.seed.cells().len(), lab::MAX_CELLS);
+        assert_eq!(p.current.receipts.len(), 1);
+    }
 
     #[test]
     fn native_rim_loaded_source_conditions_and_exact_chart_clipboard_survive_draft_and_refusal() {
