@@ -7,6 +7,8 @@ use menrva_core::{
 };
 mod channel_energy;
 use channel_energy::ChannelEnergyPanel;
+mod contact_line;
+use contact_line::ContactLinePanel;
 mod counterflow;
 use counterflow::CounterflowPanel;
 mod curvature;
@@ -69,9 +71,10 @@ enum Page {
     Flocculation,
     ChannelEnergy,
     Counterflow,
+    ContactLine,
 }
 impl Page {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 23] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -94,6 +97,7 @@ impl Page {
         Self::Flocculation,
         Self::ChannelEnergy,
         Self::Counterflow,
+        Self::ContactLine,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -119,6 +123,7 @@ impl Page {
             Self::ChannelEnergy => tr("Channel crack energy"),
             Self::Flocculation => tr("Pigment clusters"),
             Self::Counterflow => tr("Evaporation counterflow"),
+            Self::ContactLine => tr("Contact-line geometry"),
         }
     }
 }
@@ -153,6 +158,7 @@ pub(crate) struct FilmPanel {
     channel_energy: ChannelEnergyPanel,
     flocculation: FlocculationPanel,
     counterflow: CounterflowPanel,
+    contact_line: ContactLinePanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -191,6 +197,7 @@ impl Default for FilmPanel {
             channel_energy: ChannelEnergyPanel::default(),
             flocculation: FlocculationPanel::default(),
             counterflow: CounterflowPanel::default(),
+            contact_line: ContactLinePanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -264,6 +271,7 @@ impl FilmPanel {
             Page::ChannelEnergy => self.channel_energy.show(ui),
             Page::Flocculation => self.flocculation.show(ui),
             Page::Counterflow => self.counterflow.show(ui),
+            Page::ContactLine => self.contact_line.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -513,6 +521,7 @@ mod tests {
         let channel_before = panel.channel_energy.evidence();
         let population_before = panel.flocculation.evidence().clone();
         let counterflow_before = panel.counterflow.evidence();
+        let contact_line_before = panel.contact_line.evidence();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
         let shrinkage_before = panel.shrinkage.evidence();
@@ -538,6 +547,7 @@ mod tests {
             Page::Flocculation,
             Page::ChannelEnergy,
             Page::Counterflow,
+            Page::ContactLine,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -553,6 +563,7 @@ mod tests {
             assert!(!output.shapes.is_empty());
             assert_eq!(panel.page, target);
             assert_eq!(panel.film, before, "navigation does not rewrite virtual sample");
+            assert_eq!(panel.contact_line.evidence(), contact_line_before, "navigation does not evaluate cap geometry");
             assert_eq!(
                 panel.counterflow.evidence(),
                 counterflow_before,

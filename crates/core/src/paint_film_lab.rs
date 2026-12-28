@@ -6,6 +6,8 @@ use std::fmt;
 
 /// Detached matched-elastic existing channel crack energy comparison.
 pub mod channel_energy;
+/// Detached equal-volume spherical-cap contact-line geometry.
+pub mod contact_line;
 /// Detached exact prescribed evaporation and counterflow ledger.
 pub mod counterflow;
 /// Detached closed-grid curvature-energy relaxation experiment.

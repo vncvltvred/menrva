@@ -125,6 +125,10 @@ The [Evaporation counterflow ledger](evaporation-counterflow-study.md)
 compares depth-dependent nonvolatile tracer transport at identical
 net volume replenishment with a prescribed, fully closed four-face
 loop. It predicts neither a Marangoni velocity nor a final ring deposit.
+[Contact-line geometry](contact-line-geometry-study.md) compares three
+idealized spherical-cap profiles at equal prescribed volume, including a
+single declared pinned-to-receding switch. It does not compute drying
+time, wetting forces, flow or final pigment deposition.
 
 **Paper / Tooth** uses independent bounded height, absorption and axial fiber
 fields. It can import explicitly declared numeric maps, or read the actual
