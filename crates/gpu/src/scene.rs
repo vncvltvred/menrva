@@ -4,7 +4,7 @@
 use menrva_engine::geom::{IRect, apart};
 use menrva_engine::mesh::Mesh;
 
-use crate::canvas::{draw_within, scissor};
+use crate::canvas::{draw_within, read_rendered_texture, scissor};
 use crate::lighting::{CUBE_LEVELS, Lighting};
 use crate::{Gpu, GpuError, SelectionLook, SurroundGrid, read_texture};
 use menrva_engine::environment::Equirect;
@@ -1340,9 +1340,8 @@ impl MeshView {
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("model picture") });
         let convert = self.convert.take();
         self.render(gpu, &mut encoder, &view, width, height, clear);
-        gpu.queue.submit([encoder.finish()]);
         self.convert = convert;
-        let mut rgba = read_texture(gpu, &target, width, height)?;
+        let mut rgba = read_rendered_texture(gpu, &target, width, height, encoder)?;
         if matches!(self.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
             for px in rgba.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
@@ -7875,6 +7874,162 @@ mod tests {
         assert_eq!(before, (24, 24, 2));
         assert_eq!(after, (24, 4, 2), "two exact internal island groups, two temporary selected groups");
         assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_model_picture_proves_render_and_first_strip_before_publishing_pixels() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROVED MODEL PICTURE");
+        };
+        const W: u32 = 113;
+        const H: u32 = 97;
+        const STRIP: u64 = 512 * 16; // odd RGB row: 452 bytes padded to 512
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+             vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\n\
+             usemtl Paint\nf 1/1/1 2/2/1 3/3/1 4/4/1\n",
+            None,
+        )
+        .unwrap();
+        let orbit = Orbit { target: [0.0; 3], rotation: Orbit::rotation_of(0.23, 0.11), distance: 6.0, fov: 0.9 };
+        let clear = [0.13, 0.07, 0.31, 1.0];
+        let convert = Some([[0.8, 0.1, 0.0], [0.1, 0.9, 0.1], [0.0, 0.1, 0.8]]);
+        for format in [ALBEDO, wgpu::TextureFormat::Bgra8Unorm] {
+            let mut view = MeshView::with_samples(&gpu, &mesh, 32, format, 1);
+            view.orbit = orbit;
+            view.show_environment(&gpu, false);
+            view.set_base(&gpu, 0, [0.8, 0.2, 0.1]);
+            view.set_convert(convert);
+            let mask = material_source(&gpu, 32, &vec![255; 32 * 32]).unwrap();
+            view.selection = Some(ShownSelection { mask, part: 0, look: SelectionLook::Fill([0.2, 0.5, 0.7]) });
+            let encode = |view: &mut MeshView, w: u32, h: u32| {
+                let target = gpu.texture(&wgpu::TextureDescriptor {
+                    label: Some("actual model picture receipt"),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let mut encoder = gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("actual model rendering") });
+                let kept = view.convert.take();
+                view.render(&gpu, &mut encoder, &target.create_view(&Default::default()), w, h, clear);
+                view.convert = kept;
+                (target, encoder)
+            };
+            let rgba = |mut bytes: Vec<u8>| {
+                if format == wgpu::TextureFormat::Bgra8Unorm {
+                    for p in bytes.as_chunks_mut::<4>().0 {
+                        p.swap(0, 2);
+                    }
+                }
+                bytes
+            };
+            // Former exact two-submission route, including the real
+            // render and profile restoration, plus the usual pixel order.
+            let (target, encoder) = encode(&mut view, W, H);
+            let before = crate::work_sent_here();
+            gpu.queue.submit([encoder.finish()]);
+            let expected = rgba(read_texture(&gpu, &target, W, H).unwrap());
+            assert_eq!(crate::work_sent_here() - before, 2);
+            assert_eq!(expected.len(), (W * H * 4) as usize);
+            assert!(expected.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(expected.chunks_exact(4).any(|p| p != &expected[..4]));
+            assert_eq!(view.picture(&gpu, W, H, clear).unwrap(), expected);
+            assert_eq!(view.convert, convert);
+
+            let (target, encoder) = encode(&mut view, W, H);
+            let before = crate::work_sent_here();
+            let single = rgba(read_rendered_texture(&gpu, &target, W, H, encoder).unwrap());
+            assert_eq!(single, expected);
+            assert_eq!(crate::work_sent_here() - before, 1);
+
+            // The same native picture and actual odd padded row, forced
+            // into small bounded strips without a huge fixture. Each copy
+            // is proved and the first strip shares its render command.
+            let (target, encoder) = encode(&mut view, W, H);
+            let before = crate::work_sent_here();
+            let striped =
+                crate::canvas::read_rendered_texture_in_strips_for_test(&gpu, &target, W, H, encoder, STRIP).unwrap();
+            assert_eq!(rgba(striped), expected);
+            assert_eq!(crate::work_sent_here() - before, u64::from(H.div_ceil(16)));
+
+            // Actual source witness for the previous bug: refuse only
+            // the encoded render, then permit the later copy+proof. It
+            // returns Ok for a target that has not rendered this model.
+            let (target, encoder) = encode(&mut view, W, H);
+            let stale_view = target.create_view(&Default::default());
+            let mut seed = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("deliberately unrelated old target pixels"),
+            });
+            drop(seed.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("known earlier green target"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &stale_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            }));
+            gpu.queue.submit([seed.finish()]);
+            gpu.refuse_work(true);
+            gpu.queue.submit([encoder.finish()]);
+            gpu.refuse_work(false);
+            let unrendered = rgba(read_texture(&gpu, &target, W, H).unwrap());
+            assert_eq!(unrendered, [0u8, 255, 0, 255].repeat((W * H) as usize));
+            assert_ne!(unrendered, expected, "the later proof did not prove the earlier render");
+
+            // Same failure with the render and first copy/mark together.
+            // The first proof fails, and later strips are never submitted.
+            let (target, encoder) = encode(&mut view, W, H);
+            let before = crate::work_sent_here();
+            gpu.refuse_work(true);
+            let denied = crate::canvas::read_rendered_texture_in_strips_for_test(&gpu, &target, W, H, encoder, STRIP);
+            gpu.refuse_work(false);
+            assert!(denied.is_err(), "no successful unrendered capture");
+            assert_eq!(crate::work_sent_here() - before, 1);
+            let (target, encoder) = encode(&mut view, W, H);
+            let before = crate::work_sent_here();
+            gpu.refuse_work(true);
+            let denied = read_rendered_texture(&gpu, &target, W, H, encoder);
+            gpu.refuse_work(false);
+            assert!(denied.is_err());
+            assert_eq!(crate::work_sent_here() - before, 1);
+            assert_eq!(view.picture(&gpu, W, H, clear).unwrap(), expected);
+            assert_eq!(view.convert, convert);
+
+            // The actual row capture's temporary orientation/visibility
+            // and texture-profile state still restore on a refused render.
+            let hidden = view.hidden.clone();
+            let kept_orbit = view.orbit;
+            let has_backdrop = view.backdrop.is_some();
+            let has_grid = view.grid.is_some();
+            gpu.refuse_work(true);
+            let refused_row = view.submesh_picture_from(&gpu, 0, 48, orbit);
+            gpu.refuse_work(false);
+            assert!(refused_row.is_err());
+            assert_eq!(view.hidden, hidden);
+            assert_eq!(view.orbit, kept_orbit);
+            assert_eq!(view.backdrop.is_some(), has_backdrop);
+            assert_eq!(view.grid.is_some(), has_grid);
+            assert_eq!(view.convert, convert);
+            assert_eq!(view.picture(&gpu, W, H, clear).unwrap(), expected);
+            assert_eq!(gpu.errors(), 0);
+        }
+        eprintln!(
+            "NATIVE PROVED MODEL PICTURES EXECUTED: same-command proof, exact RGBA/BGRA and strips, refused rendering"
+        );
     }
 
     fn native_refused_footprint_retains_full_undo(gpu: &Gpu) {

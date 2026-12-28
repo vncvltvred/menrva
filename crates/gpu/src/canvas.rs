@@ -23277,19 +23277,75 @@ fn srgb_to_linear(c: f32) -> f32 {
 /// one in strips of rows (see [`READ_STRIP_BYTES`]), two on their way at a time. What can't be
 /// had, on the GPU or here, is an error, not a crash.
 pub fn read_texture(gpu: &Gpu, texture: &wgpu::Texture, width: u32, height: u32) -> Result<Vec<u8>, GpuError> {
-    let rows = strip_rows(width, READ_STRIP_BYTES.min(gpu.device.limits().max_buffer_size));
+    read_texture_with_first(gpu, texture, width, height, None, READ_STRIP_BYTES)
+}
+
+/// Reads a newly rendered texture and proves that its actual rendering
+/// commands ran, not just a later copy from the target. The first
+/// strip's copy and mandatory proof go on the *same* encoder as the
+/// rendering. Later strips still have their own proofs and bounded
+/// readbacks; no full-size staging buffer is required.
+pub(crate) fn read_rendered_texture(
+    gpu: &Gpu,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    render: wgpu::CommandEncoder,
+) -> Result<Vec<u8>, GpuError> {
+    read_texture_with_first(gpu, texture, width, height, Some(render), READ_STRIP_BYTES)
+}
+
+#[cfg(test)]
+pub(crate) fn read_rendered_texture_in_strips_for_test(
+    gpu: &Gpu,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    render: wgpu::CommandEncoder,
+    strip_limit: u64,
+) -> Result<Vec<u8>, GpuError> {
+    read_texture_with_first(gpu, texture, width, height, Some(render), strip_limit)
+}
+
+fn read_texture_with_first(
+    gpu: &Gpu,
+    texture: &wgpu::Texture,
+    width: u32,
+    height: u32,
+    mut render: Option<wgpu::CommandEncoder>,
+    strip_limit: u64,
+) -> Result<Vec<u8>, GpuError> {
+    let require_proof = render.is_some();
+    let device_limit = gpu.device.limits().max_buffer_size;
+    let rows = if require_proof {
+        rendered_strip_rows(width, height, strip_limit, device_limit)
+            .ok_or_else(|| GpuError::Readback("no room for a proved render readback row".into()))?
+    } else {
+        strip_rows(width, strip_limit.min(device_limit))
+    };
     if rows >= height {
-        return start_reading(gpu, texture, width, height).pixels();
+        return start_reading_part_in(gpu, texture, IRect::from_size(width, height), render, require_proof).pixels();
     }
-    let total = width as usize * height as usize * 4;
+    let total = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| GpuError::Readback("rendered texture is too large to read back".into()))?;
     let mut out = Vec::new();
     out.try_reserve_exact(total).map_err(|e| GpuError::Readback(format!("no memory for {total} bytes: {e}")))?;
     let mut coming = std::collections::VecDeque::new();
     let mut y = 0;
+    if require_proof {
+        // The first piece also certifies the render. Do not begin
+        // reading subsequent strips if that work was not done.
+        let to = height.min(rows);
+        let first = IRect::new(0, 0, width as i32, to as i32);
+        out.extend_from_slice(&start_reading_part_in(gpu, texture, first, render.take(), true).pixels()?);
+        y = to;
+    }
     while y < height {
         let to = height.min(y.saturating_add(rows));
         let strip = IRect::new(0, y as i32, width as i32, to as i32);
-        coming.push_back(start_reading_part(gpu, texture, strip));
+        coming.push_back(start_reading_part_in(gpu, texture, strip, None, require_proof));
         if coming.len() > 1
             && let Some(read) = coming.pop_front()
         {
@@ -23301,6 +23357,16 @@ pub fn read_texture(gpu: &Gpu, texture: &wgpu::Texture, width: u32, height: u32)
         out.extend_from_slice(&read.pixels()?);
     }
     Ok(out)
+}
+
+/// The existing row bound, allowing the actual proof's eight bytes even
+/// when the device's maximum buffer size is exactly a row or strip.
+fn rendered_strip_rows(width: u32, height: u32, strip_limit: u64, device_limit: u64) -> Option<u32> {
+    let payload_limit = device_limit.checked_sub(crate::proof::MARK_BYTES)?;
+    if width == 0 || height == 0 || padded_row(width) > payload_limit {
+        return None;
+    }
+    Some(strip_rows(width, strip_limit.min(payload_limit)))
 }
 
 /// The most bytes a strip of a whole texture read back takes (see [`read_texture`]), or the device's
@@ -23480,6 +23546,16 @@ pub fn start_reading(gpu: &Gpu, texture: &wgpu::Texture, width: u32, height: u32
 
 /// [`start_reading`] for the pixels inside `rect` (on the texture, not empty) only.
 fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readback {
+    start_reading_part_in(gpu, texture, rect, None, false)
+}
+
+fn start_reading_part_in(
+    gpu: &Gpu,
+    texture: &wgpu::Texture,
+    rect: IRect,
+    render: Option<wgpu::CommandEncoder>,
+    require_proof: bool,
+) -> Readback {
     let (width, height) = (rect.width(), rect.height());
     let row = width as usize * 4;
     let padded = usize::try_from(padded_row(width)).unwrap_or(usize::MAX);
@@ -23488,7 +23564,9 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
     // a texture there was no memory for (or one its device let go) copies nothing, and the buffer
     // would give back what it held before, another layer's pixels perhaps: the read fails instead
     let invalid = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") });
+    let mut encoder = render.unwrap_or_else(|| {
+        gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("readback") })
+    });
     gpu.copy_texture_to_buffer(
         &mut encoder,
         copy_at(texture, rect.x0, rect.y0),
@@ -23503,6 +23581,10 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
         extent(width, height),
     );
     let mark = gpu.mark(&mut encoder, &buffer, size);
+    if require_proof && mark.is_none() {
+        let _ = pollster::block_on(invalid.pop());
+        return Readback::Failed("no room for a render completion proof".into());
+    }
     gpu.queue.submit([encoder.finish()]);
     if let Some(e) = pollster::block_on(invalid.pop()) {
         return Readback::Failed(e.to_string());
@@ -23512,6 +23594,115 @@ fn start_reading_part(gpu: &Gpu, texture: &wgpu::Texture, rect: IRect) -> Readba
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rendered_readback_strip_admission_keeps_proof_inside_device_limit() {
+        use super::{READ_STRIP_BYTES, padded_row, rendered_strip_rows, strip_rows};
+        use crate::proof::MARK_BYTES;
+        assert_eq!(rendered_strip_rows(64, 10, READ_STRIP_BYTES, 256 + MARK_BYTES - 1), None);
+        assert_eq!(rendered_strip_rows(64, 10, READ_STRIP_BYTES, 256 + MARK_BYTES), Some(1));
+        assert_eq!(rendered_strip_rows(64, 10, READ_STRIP_BYTES, 512), Some(1));
+        assert_eq!(rendered_strip_rows(64, 10, READ_STRIP_BYTES, 512 + MARK_BYTES), Some(2));
+        assert_eq!(rendered_strip_rows(0, 10, READ_STRIP_BYTES, 1 << 20), None);
+        assert_eq!(rendered_strip_rows(64, 0, READ_STRIP_BYTES, 1 << 20), None);
+        for width in 1..=4096 {
+            let padded = padded_row(width);
+            for limit in [
+                0,
+                padded - 1,
+                padded,
+                padded + MARK_BYTES,
+                padded * 2,
+                padded * 2 + MARK_BYTES,
+                READ_STRIP_BYTES,
+                2 * READ_STRIP_BYTES,
+            ] {
+                let rows = rendered_strip_rows(width, 4096, READ_STRIP_BYTES, limit);
+                if limit < padded + MARK_BYTES {
+                    assert_eq!(rows, None);
+                } else {
+                    let rows = rows.unwrap();
+                    let before = strip_rows(width, READ_STRIP_BYTES.min(limit));
+                    assert!(u64::from(rows) * padded + MARK_BYTES <= limit);
+                    assert!(rows <= before && before <= rows + 1);
+                    if u64::from(before) * padded + MARK_BYTES <= limit {
+                        assert_eq!(rows, before);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_proved_render_later_strip_refuses_and_retries_exact_pixels() {
+        use super::{Readback, start_reading_part_in};
+        use crate::Gpu;
+        use menrva_engine::geom::IRect;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROVED LATER STRIP");
+        };
+        const W: u32 = 17;
+        const H: u32 = 9;
+        const ROWS: u32 = 3;
+        let target = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("proved native multi-strip target"),
+            size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut render = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("native first render plus proof") });
+        drop(render.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("native first strip rendered red"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        }));
+        let expected = [255u8, 0, 0, 255].repeat((W * ROWS) as usize);
+        gpu.let_go_of_kept_buffers();
+        let first = start_reading_part_in(&gpu, &target, IRect::new(0, 0, W as i32, ROWS as i32), Some(render), true);
+        let first_buffer = match &first {
+            Readback::Copying { buffer, mark, .. } => {
+                assert!(mark.is_some());
+                buffer.clone()
+            }
+            _ => panic!("actual first native strip was not queued"),
+        };
+        assert_eq!(first.pixels().unwrap(), expected);
+        // The render and first strip were genuinely proved. Their old
+        // readback buffer can be reused for a later strip, which still
+        // requires its own proof rather than inheriting the first one.
+        let later = IRect::new(0, ROWS as i32, W as i32, (2 * ROWS) as i32);
+        gpu.refuse_work(true);
+        let refused = start_reading_part_in(&gpu, &target, later, None, true);
+        gpu.refuse_work(false);
+        if let Readback::Copying { buffer, mark, .. } = &refused {
+            assert_eq!(buffer, &first_buffer);
+            assert!(mark.is_some());
+        } else {
+            panic!("actual later refused copy was not queued");
+        }
+        assert!(refused.pixels().is_err(), "earlier proof must not admit later stale bytes");
+        assert_eq!(start_reading_part_in(&gpu, &target, later, None, true).pixels().unwrap(), expected);
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE PROVED LATER STRIP EXECUTED");
+    }
+
     /// Every function of the shaders that lay a stroke's stamps (drawn, or by their rule in a
     /// compute or a fragment pass) and show and commit the stroke leaves at its end, never part
     /// way: Samsung's Xclipse compiler, given a return part way through a function with more
