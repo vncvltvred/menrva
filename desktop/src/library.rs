@@ -352,10 +352,10 @@ pub struct Library {
     /// The set shown, once one is tapped (else the current brush's).
     shown_set: Option<usize>,
     /// The Recent set is shown instead (the brushes last painted with, and those pinned there);
-    /// its menu (Clear), and a brush found from it, to scroll to in its own set.
+    /// its menu (Clear), and a brush found by Search or Recent to scroll to by its stable number.
     recent: bool,
     recent_menu: Menu,
-    found: Option<(u32, u32)>,
+    found: Option<u64>,
     previews: HashMap<(u32, u32), Option<Preview>>,
     /// The frames shown so far, by which the sample strokes are seen.
     frames: u64,
@@ -442,8 +442,8 @@ pub struct Library {
     former_list_rows: bool,
     #[cfg(test)]
     list_row_snapshot_bytes: usize,
-    /// Where the search's results were last drawn (none while it isn't in use).
-    result_rects: Vec<((u32, u32), Rect)>,
+    /// Where the search's results were last drawn, by brush number (none while it isn't in use).
+    result_rects: Vec<(u64, Rect)>,
     /// The brush shown highlighted last frame: the one in use, where it is listed.
     highlighted: Option<(u32, u32)>,
     /// The library changed: the app keeps it; its sample strokes are drawn again next frame (not
@@ -807,6 +807,18 @@ impl Library {
             self.list_row_snapshot_bytes = 0;
         }
         let library = session.brush_library();
+        // The chosen brush may have moved since Search or Find selected it, or it may be gone.
+        // Resolve its number against this frame's actual library before opening a set.
+        let found = self
+            .found
+            .and_then(|id| library.iter().flat_map(|set| &set.brushes).find(|b| b.id == id).map(|b| (b.set, b.index)));
+        if self.found.is_some() {
+            self.shown_set = found.map(|f| f.0 as usize);
+            if found.is_none() {
+                self.found = None;
+            }
+        }
+        self.result_rects.clear();
         let libraries = session.brush_libraries();
         let place = libraries.iter().position(|l| l.current).unwrap_or(0);
         // every library's card, or the one in use with no sets yet, in place of the lists
@@ -954,11 +966,10 @@ impl Library {
             }
             lists.min.y += down;
             if in_use {
-                if let Some(key) = self.search_results(ui, &library, (current.set, current.index), lists) {
-                    found_tapped = Some(key);
+                if let Some(id) = self.search_results(ui, &library, current.id, lists) {
+                    found_tapped = Some(id);
                 }
             } else {
-                self.result_rects.clear();
                 let sets = Rect::from_min_size(lists.min, vec2(SETS_WIDTH, lists.height()));
                 let brushes = Rect::from_min_max(pos2(lists.left() + SETS_WIDTH, lists.top()), lists.max);
                 if !recent && let (Ok(set), Some(held)) = (u32::try_from(shown), library.get(shown)) {
@@ -1016,7 +1027,7 @@ impl Library {
                                 set_rects.push((i, at));
                                 // a brush found (from a search, or the Recent set) shows its set, as
                                 // the library opening does
-                                if self.found.is_some_and(|f| f.0 as usize == i) || (reveal && !recent && i == shown) {
+                                if found.is_some_and(|f| f.0 as usize == i) || (reveal && !recent && i == shown) {
                                     ui.scroll_to_rect(at, None);
                                 }
                                 if self.set_press.is_none()
@@ -1088,7 +1099,7 @@ impl Library {
                             let (response, cell) = self.brush_row(ui, look, session, b, selected, pinned);
                             // a brush found from the Recent set is scrolled to in its own; the brush in
                             // use, as the library opens
-                            if self.found == Some((b.set, b.index)) {
+                            if self.found == Some(b.id) {
                                 self.found = None;
                                 ui.scroll_to_rect(cell, Some(egui::Align::Center));
                             } else if reveal && selected {
@@ -1223,16 +1234,8 @@ impl Library {
         }
         // picked from the search, a brush ends it and shows in its own set, chosen there and
         // scrolled to (as the original)
-        if let Some(key) = found_tapped {
-            self.query.clear();
-            self.searching = false;
-            self.search_down = false;
-            ctx.memory_mut(|m| m.stop_text_input());
-            self.recent = false;
-            self.shown_set = Some(key.0 as usize);
-            self.found = Some(key);
-            session.select_brush_by_id(number_at(&library, key));
-            self.changed = true;
+        if let Some(id) = found_tapped {
+            self.select_search_result(ctx, session, id);
         }
         if let Some((key, name, chose)) = swipe_chose {
             self.swiped = None;
@@ -1252,11 +1255,7 @@ impl Library {
                 Swiped::Reset => self.ask_delete(Deleting::Reset(id)),
                 // shown in its own set, chosen there
                 Swiped::Find => {
-                    self.recent = false;
-                    self.shown_set = Some(key.0 as usize);
-                    self.found = Some(key);
-                    session.select_brush_by_id(number_at(&library, key));
-                    self.changed = true;
+                    self.select_found(session, id);
                 }
                 Swiped::Pin | Swiped::Unpin => {
                     self.changed |= session.pin_recent_brush_by_id(id, matches!(chose, Swiped::Pin));
@@ -1622,11 +1621,7 @@ impl Library {
             "Delete" => self.ask_delete(Deleting::Brush(id)),
             // shown in its own set, chosen there
             "Find" => {
-                self.recent = false;
-                self.shown_set = Some(key.0 as usize);
-                self.found = Some(key);
-                session.select_brush_by_id(id);
-                self.changed = true;
+                self.select_found(session, id);
             }
             "Pin" | "Unpin" => self.changed |= session.pin_recent_brush_by_id(id, *label == "Pin"),
             _ => self.changed |= session.clear_recent_brush_by_id(id),
@@ -2374,15 +2369,33 @@ impl Library {
         }
     }
 
+    /// Selects a brush by its live number. If it is gone (including a different library now in
+    /// use), there is nothing to reveal. Otherwise the next shown frame finds its actual set.
+    fn select_found(&mut self, session: &CanvasSession, id: u64) -> bool {
+        if !session.select_brush_by_id(id) {
+            return false;
+        }
+        self.recent = false;
+        self.shown_set = None;
+        self.found = Some(id);
+        self.changed = true;
+        true
+    }
+
+    /// A result ends Search only after the core has actually selected its brush.
+    fn select_search_result(&mut self, ctx: &egui::Context, session: &CanvasSession, id: u64) {
+        if self.select_found(session, id) {
+            self.query.clear();
+            self.searching = false;
+            self.search_down = false;
+            ctx.memory_mut(|m| m.stop_text_input());
+            ctx.request_repaint();
+        }
+    }
+
     /// The brushes of every set whose name holds the search, two to a row in `area`; returns the
-    /// one tapped. None found (or nothing typed yet): "No results".
-    fn search_results(
-        &mut self,
-        ui: &mut Ui,
-        library: &[BrushSetInfo],
-        current: (u32, u32),
-        area: Rect,
-    ) -> Option<(u32, u32)> {
+    /// number of the one tapped. None found (or nothing typed yet): "No results".
+    fn search_results(&mut self, ui: &mut Ui, library: &[BrushSetInfo], current: u64, area: Rect) -> Option<u64> {
         let query = self.query.trim().to_lowercase();
         let found: Vec<&BrushInfo> = if query.is_empty() {
             Vec::new()
@@ -2395,7 +2408,6 @@ impl Library {
             return None;
         }
         let mut tapped = None;
-        self.result_rects.clear();
         ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
             ScrollArea::vertical()
                 .id_salt("library results")
@@ -2411,8 +2423,8 @@ impl Library {
                                 vec2(width, RESULT_HEIGHT),
                             );
                             let key = (b.set, b.index);
-                            let selected = key == current;
-                            self.result_rects.push((key, tile));
+                            let selected = b.id != 0 && b.id == current;
+                            self.result_rects.push((b.id, tile));
                             self.want_preview(ui, b, tile);
                             let painter = ui.painter_at(tile);
                             painter.rect_filled(tile, 12, if selected { argb(pc::ACCENT) } else { argb(RESULT_FILL) });
@@ -2425,8 +2437,12 @@ impl Library {
                                 painter.rect_filled(pill, pill.height() / 2.0, argb(NAME_PILL));
                             }
                             crate::look::draw_layout(&painter, name_at, galley, ink);
-                            if ui.interact(tile, ui.scope_id().with(("result", key)), Sense::click()).clicked() {
-                                tapped = Some(key);
+                            // egui holds this widget's ID from press to release. Its row could
+                            // acquire a different brush meanwhile, but not this brush's number.
+                            if b.id != 0
+                                && ui.interact(tile, ui.scope_id().with(("result", b.id)), Sense::click()).clicked()
+                            {
+                                tapped = Some(b.id);
                             }
                         }
                         ui.add_space(6.0);
@@ -4405,8 +4421,8 @@ mod tests {
         f.frame(Vec::new());
         // the results in place of the lists: the one found, first
         assert!(f.library.brush_rects.is_empty());
-        let (key, at) = f.library.result_rects.first().map(|(k, r)| (*k, r.center())).expect("a result");
-        assert_eq!(key, (picked.set, picked.index));
+        let (id, at) = f.library.result_rects.first().map(|(id, r)| (*id, r.center())).expect("a result");
+        assert_eq!(id, picked.id);
         f.down(at);
         f.up(at);
         f.frame(Vec::new());
@@ -4417,6 +4433,196 @@ mod tests {
         assert_eq!(f.library.highlighted, Some((picked.set, picked.index)));
         assert!(f.library.brush_rects.iter().all(|(k, _)| k.0 == picked.set));
         assert!(f.library.studio.is_none());
+    }
+
+    /// Set up and settle the actual Search field and results, including its slide down.
+    fn search_for(f: &mut Finger, query: &str) {
+        f.library.query = query.to_owned();
+        for _ in 0..16 {
+            f.frame(Vec::new());
+        }
+        assert_eq!(f.library.query, query);
+        assert!(f.library.brush_rects.is_empty());
+    }
+
+    fn search_tile(f: &Finger, id: u64) -> Pos2 {
+        f.library.result_rects.iter().find(|(b, _)| *b == id).expect("actual search tile").1.center()
+    }
+
+    #[test]
+    fn native_brush_search_press_and_deferred_reveal_follow_stable_moved_brush() {
+        let mut f = Finger::new();
+        let original = f.session.current_brush().id;
+        let set = f.session.new_brush_set() as usize;
+        let set_id = f.session.brush_library()[set].id;
+        let lower = f.session.new_brush_by_id(set_id).unwrap();
+        assert!(f.session.rename_brush_by_id(lower, "R136 search Lower".into()));
+        let picked = f.session.new_brush_by_id(set_id).unwrap();
+        assert!(f.session.rename_brush_by_id(picked, "R136 search Picked".into()));
+        let other_set = f.session.new_brush_set() as usize;
+        let other_set_id = f.session.brush_library()[other_set].id;
+        let other = f.session.new_brush_by_id(other_set_id).unwrap();
+        assert!(f.session.rename_brush_by_id(other, "R136 search Other".into()));
+        assert!(f.session.select_brush_by_id(original));
+        f.library.library_changed();
+        let edits = f.session.edits();
+        search_for(&mut f, "R136 search");
+        let before = f.session.brush_by_id(picked).unwrap();
+        let at = search_tile(&f, picked);
+        f.down(at);
+        assert_eq!(f.session.current_brush().id, original);
+
+        // A new matching brush now occupies exactly the result's old (set,index). The pressed
+        // widget must remain Picked, not the copy the old positional widget ID would activate.
+        assert!(f.session.duplicate_brush_by_id(picked));
+        let after = f.session.brush_by_id(picked).unwrap();
+        assert_eq!((after.set, after.index), (before.set, before.index + 1));
+        let copy = number_at(&f.session.brush_library(), (before.set, before.index));
+        assert_ne!(copy, picked);
+        f.library.library_changed();
+        f.library.changed = false;
+        f.up(at);
+        assert_eq!(f.session.current_brush().id, picked);
+        assert!(f.library.changed && f.library.query.is_empty());
+        assert!(f.library.studio.is_none());
+        assert_eq!(f.library.found, Some(picked));
+
+        // Search has accepted Picked, but the next frame has not yet shown its set. Move that set
+        // before the deferred scroll gets to run: the reveal must resolve the same number anew.
+        let destination = (after.set + 1) % f.session.brush_library().len() as u32;
+        assert_ne!(destination, after.set);
+        assert!(f.session.move_brush_set_by_id(set_id, destination));
+        f.library.library_changed();
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        let there = f.session.brush_by_id(picked).unwrap();
+        assert_eq!(there.set, destination);
+        assert_eq!(f.session.current_brush().id, picked);
+        assert_eq!(f.library.shown_set, Some(there.set as usize));
+        assert_eq!(f.library.highlighted, Some((there.set, there.index)));
+        assert!(f.library.found.is_none());
+        assert!(f.library.brush_rects.iter().all(|(key, _)| key.0 == there.set));
+
+        // A set swap itself can put a different brush in the old result's set/index before
+        // release, as well as before reveal. A fresh Search press still names Other.
+        assert!(f.session.select_brush_by_id(original));
+        search_for(&mut f, "R136 search");
+        let before = f.session.brush_by_id(other).unwrap();
+        let at = search_tile(&f, other);
+        f.down(at);
+        let destination = (before.set + 1) % f.session.brush_library().len() as u32;
+        assert!(f.session.move_brush_set_by_id(other_set_id, destination));
+        assert_ne!(number_at(&f.session.brush_library(), (before.set, before.index)), other);
+        f.library.library_changed();
+        f.library.changed = false;
+        f.up(at);
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        let there = f.session.brush_by_id(other).unwrap();
+        assert_eq!(f.session.current_brush().id, other);
+        assert_eq!(there.set, destination);
+        assert!(f.library.changed && f.library.query.is_empty());
+        assert_eq!(f.library.shown_set, Some(there.set as usize));
+        assert_eq!(f.library.highlighted, Some((there.set, there.index)));
+        assert_eq!(f.session.edits(), edits);
+    }
+
+    #[test]
+    fn native_brush_search_removed_result_retains_query_and_never_activates_successor() {
+        let mut f = Finger::new();
+        let original = f.session.current_brush().id;
+        let set = f.session.new_brush_set() as usize;
+        let set_id = f.session.brush_library()[set].id;
+        let successor = f.session.new_brush_by_id(set_id).unwrap();
+        assert!(f.session.rename_brush_by_id(successor, "R136 lost Result".into()));
+        let deleted = f.session.new_brush_by_id(set_id).unwrap();
+        assert!(f.session.rename_brush_by_id(deleted, "R136 lost Result".into()));
+        assert!(f.session.select_brush_by_id(original));
+        f.library.library_changed();
+        search_for(&mut f, "R136 lost");
+        let before = f.session.brush_by_id(deleted).unwrap();
+        let at = search_tile(&f, deleted);
+        f.down(at);
+        assert!(f.session.delete_brush_by_id(deleted));
+        assert_eq!(number_at(&f.session.brush_library(), (before.set, before.index)), successor);
+        assert!(f.session.brush_by_id(deleted).is_none());
+        f.library.library_changed();
+        f.library.changed = false;
+        f.up(at);
+        f.frame(Vec::new());
+        assert_eq!(f.session.current_brush().id, original);
+        assert_eq!(f.library.query, "R136 lost");
+        assert!(!f.library.changed && f.library.found.is_none() && f.library.studio.is_none());
+        assert_eq!(f.library.result_rects.len(), 1);
+        assert_eq!(f.library.result_rects[0].0, successor);
+
+        // A completion with the vanished number after it was admitted for delivery (rather
+        // than egui dropping the missing widget) hits the same actual live selection gate.
+        let state = (f.library.searching, f.library.search_down, f.library.recent, f.library.shown_set);
+        f.library.select_search_result(&f.ctx, &f.session, deleted);
+        assert_eq!((f.library.searching, f.library.search_down, f.library.recent, f.library.shown_set), state);
+        assert_eq!(f.library.query, "R136 lost");
+        assert!(!f.library.changed && f.library.found.is_none());
+        assert_eq!(f.session.current_brush().id, original);
+
+        let there = search_tile(&f, successor);
+        f.down(there);
+        f.up(there);
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        assert_eq!(f.session.current_brush().id, successor);
+        assert!(f.library.changed && f.library.query.is_empty());
+    }
+
+    #[test]
+    fn native_brush_search_library_copy_with_identical_rows_refuses_old_number() {
+        let mut f = Finger::new();
+        let dir = std::env::temp_dir().join(format!("menrva-search-library-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        f.session.open_brushes(dir.to_string_lossy().into_owned());
+        let original = f.session.new_brush_library().unwrap();
+        let original_id = f.session.brush_libraries()[original as usize].id;
+        assert!(f.session.open_brush_library_by_id(original_id));
+        let set = f.session.new_brush_set() as usize;
+        let set_id = f.session.brush_library()[set].id;
+        let picked = f.session.new_brush_by_id(set_id).unwrap();
+        assert!(f.session.rename_brush_by_id(picked, "R136 same library Tile".into()));
+        let other = f.session.new_brush_by_id(set_id).unwrap();
+        assert!(f.session.rename_brush_by_id(other, "R136 same library Other".into()));
+        let duplicate = f.session.duplicate_brush_library_by_id(original_id).unwrap();
+        let duplicate_id = f.session.brush_libraries()[duplicate as usize].id;
+        assert_ne!(duplicate_id, original_id);
+        f.library.library_changed();
+        search_for(&mut f, "R136 same library");
+        let old = f.session.brush_by_id(picked).unwrap();
+        let at = search_tile(&f, picked);
+        f.down(at);
+
+        // Same names and exact positions, but a different actual active library, with separate
+        // runtime brush identities. The old Search press cannot select a copy.
+        assert!(f.session.open_brush_library_by_id(duplicate_id));
+        let current = f.session.current_brush();
+        let copy = f.session.brush_library()[old.set as usize].brushes[old.index as usize].clone();
+        assert_eq!((copy.set, copy.index, copy.name.as_str()), (old.set, old.index, old.name.as_str()));
+        assert_ne!(copy.id, picked);
+        assert!(f.session.brush_by_id(picked).is_none());
+        assert_ne!(current.id, copy.id);
+        f.library.library_changed();
+        f.library.changed = false;
+        f.up(at);
+        f.frame(Vec::new());
+        assert_eq!(f.session.current_brush(), current);
+        assert_eq!(f.library.query, "R136 same library");
+        assert!(!f.library.changed && f.library.found.is_none());
+        let there = search_tile(&f, copy.id);
+        f.down(there);
+        f.up(there);
+        f.frame(Vec::new());
+        f.frame(Vec::new());
+        assert_eq!(f.session.current_brush().id, copy.id);
+        assert!(f.library.changed && f.library.query.is_empty());
+        assert_eq!(f.library.highlighted, Some((copy.set, copy.index)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Discord (the library's swipes not animating): a brush slid part of the way shows its buttons
