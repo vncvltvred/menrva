@@ -571,19 +571,77 @@ impl PluginSlider {
         let kept = f64::from(value).max(least).min(most);
         if step > 0.0 { (least + ((kept - least) / step).round() * step).min(most) as f32 } else { kept as f32 }
     }
+
+    /// Where the slider lands at `along` (0..1) of its way.
+    pub fn at(&self, along: f32) -> f32 {
+        self.stepped(self.least + along.clamp(0.0, 1.0) * (self.most - self.least))
+    }
+
+    /// How far along its way (0..1) `value` is.
+    pub fn along(&self, value: f32) -> f32 {
+        let range = self.most - self.least;
+        if range > 0.0 { ((value - self.least) / range).clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// Its existing names as choices, when every step is named; otherwise empty.
+    pub fn choices(&self) -> &[String] {
+        let steps = if self.step > 0.0 { ((self.most - self.least) / self.step).round() } else { -1.0 };
+        let wanted = steps + 1.0;
+        if steps >= 1.0 && wanted <= self.names.len() as f32 {
+            // f32 may round a very large length upwards; the former take() also stopped at len.
+            &self.names[..(wanted as usize).min(self.names.len())]
+        } else {
+            &[]
+        }
+    }
+
+    /// Which of its choices `value` is.
+    pub fn chosen(&self, value: f32) -> u32 {
+        if self.step > 0.0 { ((self.stepped(value) - self.least) / self.step).round().max(0.0) as u32 } else { 0 }
+    }
+
+    /// The value of its choice `index`.
+    pub fn choice(&self, index: u32) -> f32 {
+        self.stepped(self.least + index as f32 * self.step)
+    }
+
+    /// `value` as it reads, to as many places as its step needs.
+    pub fn shown(&self, value: f32) -> String {
+        if let Some(text) = self.at_least.as_ref().filter(|_| value <= self.least) {
+            return text.clone();
+        }
+        let place = ((value - self.least) / self.step).round();
+        if let Some(name) = (place >= 0.0).then_some(place as usize).and_then(|i| self.names.get(i)) {
+            return name.clone();
+        }
+        let step = self.step * self.shown_times;
+        let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+        let places = if whole(step) {
+            0
+        } else if whole(step * 10.0) {
+            1
+        } else {
+            2
+        };
+        // a value that reads as nothing reads without a sign: a step from a range below 0 lands a
+        // hair under 0 (-1 and fifty steps of .02 in f32's doubles), which would read "-0%"
+        let shown = value * self.shown_times;
+        let at = 10f32.powi(places as i32);
+        let shown = if (shown * at).round() == 0.0 { 0.0 } else { shown };
+        format!("{:.*}{}", places, shown, self.unit)
+    }
 }
 
 /// Where `slider` lands at `along` (0..1) of its way.
 #[uniffi::export]
 pub fn plugin_slider_at(slider: PluginSlider, along: f32) -> f32 {
-    slider.stepped(slider.least + along.clamp(0.0, 1.0) * (slider.most - slider.least))
+    slider.at(along)
 }
 
 /// How far along its way (0..1) `value` is on `slider`.
 #[uniffi::export]
 pub fn plugin_slider_along(slider: PluginSlider, value: f32) -> f32 {
-    let range = slider.most - slider.least;
-    if range > 0.0 { ((value - slider.least) / range).clamp(0.0, 1.0) } else { 0.0 }
+    slider.along(value)
 }
 
 /// How far in from its row's sides a slider's track runs, and how far down the row it is.
@@ -605,52 +663,25 @@ pub fn plugin_slider_on_knob(x: f32, y: f32, width: f32, along: f32, reach: f32)
 /// slider, since nothing lies between them. Otherwise none.
 #[uniffi::export]
 pub fn plugin_slider_choices(slider: PluginSlider) -> Vec<String> {
-    let steps = if slider.step > 0.0 { ((slider.most - slider.least) / slider.step).round() } else { -1.0 };
-    let wanted = steps + 1.0;
-    if steps >= 1.0 && wanted <= slider.names.len() as f32 {
-        slider.names.iter().take(wanted as usize).cloned().collect()
-    } else {
-        Vec::new()
-    }
+    slider.choices().to_vec()
 }
 
 /// Which of `slider`'s choices `value` is.
 #[uniffi::export]
 pub fn plugin_slider_chosen(slider: PluginSlider, value: f32) -> u32 {
-    if slider.step > 0.0 { ((slider.stepped(value) - slider.least) / slider.step).round().max(0.0) as u32 } else { 0 }
+    slider.chosen(value)
 }
 
 /// The value of `slider`'s choice `index`.
 #[uniffi::export]
 pub fn plugin_slider_choice(slider: PluginSlider, index: u32) -> f32 {
-    slider.stepped(slider.least + index as f32 * slider.step)
+    slider.choice(index)
 }
 
 /// `value` on `slider` as it reads, to as many places as its step needs.
 #[uniffi::export]
 pub fn plugin_slider_shown(slider: PluginSlider, value: f32) -> String {
-    if let Some(text) = slider.at_least.as_ref().filter(|_| value <= slider.least) {
-        return text.clone();
-    }
-    let place = ((value - slider.least) / slider.step).round();
-    if let Some(name) = (place >= 0.0).then_some(place as usize).and_then(|i| slider.names.get(i)) {
-        return name.clone();
-    }
-    let step = slider.step * slider.shown_times;
-    let whole = |v: f32| (v - v.round()).abs() < 1e-3;
-    let places = if whole(step) {
-        0
-    } else if whole(step * 10.0) {
-        1
-    } else {
-        2
-    };
-    // a value that reads as nothing reads without a sign: a step from a range below 0 lands a
-    // hair under 0 (-1 and fifty steps of .02 in f32's doubles), which would read "-0%"
-    let shown = value * slider.shown_times;
-    let at = 10f32.powi(places as i32);
-    let shown = if (shown * at).round() == 0.0 { 0.0 } else { shown };
-    format!("{:.*}{}", places, shown, slider.unit)
+    slider.shown(value)
 }
 
 /// The app's plugins (each it made, in a test), for an artwork opened without any.
@@ -4167,6 +4198,143 @@ mod tests {
             again.read_kept(key.to_owned(), value.to_owned());
         }
         assert_eq!(again.plugins(), plugins.plugins());
+    }
+
+    #[test]
+    fn native_plugin_slider_borrowed_descriptors_match_former_owned_steps_and_labels() {
+        fn former_at(slider: PluginSlider, along: f32) -> f32 {
+            slider.stepped(slider.least + along.clamp(0.0, 1.0) * (slider.most - slider.least))
+        }
+
+        fn former_along(slider: PluginSlider, value: f32) -> f32 {
+            let range = slider.most - slider.least;
+            if range > 0.0 { ((value - slider.least) / range).clamp(0.0, 1.0) } else { 0.0 }
+        }
+
+        fn former_choices(slider: PluginSlider) -> Vec<String> {
+            let steps = if slider.step > 0.0 { ((slider.most - slider.least) / slider.step).round() } else { -1.0 };
+            let wanted = steps + 1.0;
+            if steps >= 1.0 && wanted <= slider.names.len() as f32 {
+                slider.names.iter().take(wanted as usize).cloned().collect()
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn former_chosen(slider: PluginSlider, value: f32) -> u32 {
+            if slider.step > 0.0 {
+                ((slider.stepped(value) - slider.least) / slider.step).round().max(0.0) as u32
+            } else {
+                0
+            }
+        }
+
+        fn former_choice(slider: PluginSlider, index: u32) -> f32 {
+            slider.stepped(slider.least + index as f32 * slider.step)
+        }
+
+        fn former_shown(slider: PluginSlider, value: f32) -> String {
+            if let Some(text) = slider.at_least.as_ref().filter(|_| value <= slider.least) {
+                return text.clone();
+            }
+            let place = ((value - slider.least) / slider.step).round();
+            if let Some(name) = (place >= 0.0).then_some(place as usize).and_then(|i| slider.names.get(i)) {
+                return name.clone();
+            }
+            let step = slider.step * slider.shown_times;
+            let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+            let places = if whole(step) {
+                0
+            } else if whole(step * 10.0) {
+                1
+            } else {
+                2
+            };
+            // a value that reads as nothing reads without a sign: a step from a range below 0 lands a
+            // hair under 0 (-1 and fifty steps of .02 in f32's doubles), which would read "-0%"
+            let shown = value * slider.shown_times;
+            let at = 10f32.powi(places as i32);
+            let shown = if (shown * at).round() == 0.0 { 0.0 } else { shown };
+            format!("{:.*}{}", places, shown, slider.unit)
+        }
+
+        let same_bits = |old: f32, new: f32| {
+            if old.is_nan() {
+                assert!(new.is_nan());
+            } else {
+                assert_eq!(old.to_bits(), new.to_bits());
+            }
+        };
+        let named = PluginSlider {
+            least: -0.5,
+            most: 1.0,
+            step: 0.5,
+            names: ["Zero", "Half", "One", "Full", "Unused"].map(str::to_owned).to_vec(),
+            ..gap_slider()
+        };
+        // Old take() retained only the existing step prefix, including on malformed imported
+        // descriptors. A Rust read borrows this very storage; the exported API keeps its copies.
+        let choice_names = named.choices();
+        assert_eq!(choice_names, &["Zero", "Half", "One", "Full"].map(str::to_owned));
+        assert_eq!(choice_names.as_ptr(), named.names.as_ptr());
+        assert_eq!(choice_names[1].as_ptr(), named.names[1].as_ptr());
+        let owned = plugin_slider_choices(named.clone());
+        assert_eq!(owned.as_slice(), choice_names);
+        assert_ne!(owned[1].as_ptr(), choice_names[1].as_ptr());
+        let sliders = [
+            named.clone(),
+            PluginSlider { most: 4.0, ..named.clone() },
+            PluginSlider { most: named.least, ..named.clone() },
+            PluginSlider { step: 0.0, ..named.clone() },
+            PluginSlider { step: -1.0, ..named.clone() },
+            PluginSlider { most: f32::INFINITY, ..named.clone() },
+            PluginSlider { least: f32::NAN, ..named },
+            size_slider(),
+            gap_slider(),
+            PluginSlider { least: -1.0, most: 1.0, step: 0.02, ..size_slider() },
+            PluginSlider { least: -1.0, most: 1.0, step: 0.001, ..size_slider() },
+            PluginSlider { least: 1.0, most: -1.0, ..size_slider() },
+            PluginSlider { step: f32::NAN, ..size_slider() },
+        ];
+        let values = [
+            -10.0,
+            -1.0,
+            -0.5,
+            -0.0006,
+            -0.0004,
+            -0.0,
+            0.0,
+            0.01,
+            0.25,
+            0.5,
+            0.51,
+            0.56,
+            0.85,
+            1.0,
+            2.5,
+            10.0,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ];
+        for slider in &sliders {
+            assert_eq!(former_choices(slider.clone()).as_slice(), slider.choices());
+            assert_eq!(plugin_slider_choices(slider.clone()).as_slice(), slider.choices());
+            for v in values {
+                same_bits(former_at(slider.clone(), v), slider.at(v));
+                same_bits(former_along(slider.clone(), v), slider.along(v));
+                assert_eq!(former_chosen(slider.clone(), v), slider.chosen(v));
+                assert_eq!(former_shown(slider.clone(), v), slider.shown(v));
+                same_bits(plugin_slider_at(slider.clone(), v), slider.at(v));
+                same_bits(plugin_slider_along(slider.clone(), v), slider.along(v));
+                assert_eq!(plugin_slider_chosen(slider.clone(), v), slider.chosen(v));
+                assert_eq!(plugin_slider_shown(slider.clone(), v), slider.shown(v));
+            }
+            for index in [0, 1, 2, 4, 60, 16777217, u32::MAX] {
+                same_bits(former_choice(slider.clone(), index), slider.choice(index));
+                same_bits(plugin_slider_choice(slider.clone(), index), slider.choice(index));
+            }
+        }
     }
 
     #[test]

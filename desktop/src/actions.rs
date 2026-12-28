@@ -18,8 +18,7 @@ use egui::{
 use menrva_core::{
     CanvasSession, ColourWheelSide, PanelRow, PluginAction, PluginColour, PluginControl, PluginInfo, PluginPanel,
     PluginSlider, PluginSource, Plugins, SizeDrag, colour_wheel_place, plugin_colour_rgb, plugin_colour_within,
-    plugin_slider_along, plugin_slider_at, plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen,
-    plugin_slider_on_knob, plugin_slider_shown,
+    plugin_slider_on_knob,
 };
 
 use crate::alert::{Alert, Answer};
@@ -369,14 +368,14 @@ pub struct Showing {
 fn plugin_placed_rows(showing: &Showing) -> Vec<Row> {
     let controls = showing.plugin_controls.iter().map(|control| match control {
         PluginControl::Switch { control } => Row::Switch(kept_label(&control.label), control.on, None),
-        PluginControl::Slider { control } if !plugin_slider_choices(control.clone()).is_empty() => {
-            let shown = plugin_slider_shown(control.clone(), control.value);
+        PluginControl::Slider { control } if !control.choices().is_empty() => {
+            let shown = control.shown(control.value);
             Row::Button(kept_label(&control.label), Some(kept_label(&shown)), None)
         }
         PluginControl::Slider { control } => Row::Slide(
             kept_label(&control.label),
-            plugin_slider_shown(control.clone(), control.value),
-            plugin_slider_along(control.clone(), control.value),
+            control.shown(control.value),
+            control.along(control.value),
             SLIDE_HEIGHT,
             Slid::Plugin(0),
         ),
@@ -804,7 +803,6 @@ struct CardPress {
 
 /// A plugin's setting whose every step has a name, as a row that opens a menu of them: the
 /// setting, the row it hangs from, and whether the row was just clicked.
-#[derive(Clone)]
 struct PluginChoice {
     slider: PluginSlider,
     row: Rect,
@@ -1056,9 +1054,7 @@ impl HeldSlide {
 
     /// The value `along` (0..1) the track: one that sizes the interface on no step.
     fn value_at(&self, along: f32) -> f32 {
-        self.size
-            .as_ref()
-            .map_or_else(|| plugin_slider_at(self.slider.clone(), along), |(drag, _)| drag.value_at(along))
+        self.size.as_ref().map_or_else(|| self.slider.at(along), |(drag, _)| drag.value_at(along))
     }
 
     /// From the row as laid out to the window's points while those are `zoom` big.
@@ -1162,8 +1158,7 @@ impl HeldSlide {
             panel::window_look(&painter, grown, ground.fill, ground.picture.as_ref().map(|p| p.id()), out);
         }
         let goal = self.goal();
-        let (told, along) =
-            (plugin_slider_shown(self.slider.clone(), goal), plugin_slider_along(self.slider.clone(), goal));
+        let (told, along) = (self.slider.shown(goal), self.slider.along(goal));
         slide_look(&painter, self.cell, &self.slider.label, &told, along);
     }
 }
@@ -1237,9 +1232,9 @@ impl Actions {
         let changed = match control {
             PluginControl::Switch { control } => prefs.plugins.set_switch(control.key.clone(), !control.on),
             PluginControl::Slider { control } => {
-                let count = plugin_slider_choices(control.clone()).len().max(1) as u32;
-                let next = (plugin_slider_chosen(control.clone(), control.value) + 1) % count;
-                let to = plugin_slider_choice(control.clone(), next);
+                let count = control.choices().len().max(1) as u32;
+                let next = (control.chosen(control.value) + 1) % count;
+                let to = control.choice(next);
                 prefs.plugins.set_slider(control.key.clone(), to).is_some()
             }
             PluginControl::File { .. }
@@ -1542,10 +1537,10 @@ impl Actions {
             Some(Tapped::Act(a)) => Some(a),
             Some(Tapped::Slid(Slid::Plugin(i), at)) => {
                 let slider = match showing.plugin_controls.get(usize::from(i)) {
-                    Some(PluginControl::Slider { control }) => Some(control.clone()),
+                    Some(PluginControl::Slider { control }) => Some(control),
                     _ => None,
                 };
-                let to = slider.map(|s| (s.key.clone(), plugin_slider_at(s, at.clamp(0.0, 1.0))));
+                let to = slider.map(|s| (s.key.clone(), s.at(at.clamp(0.0, 1.0))));
                 to.and_then(|(key, to)| prefs.plugins.set_slider(key, to)).map(|_| Act::Prefs)
             }
             Some(Tapped::Slid(which, at)) => {
@@ -1856,17 +1851,22 @@ impl Actions {
         if std::mem::take(&mut choice.clicked) {
             self.plugin_menu.open();
         }
-        let PluginChoice { slider, row, .. } = choice.clone();
-        let names = plugin_slider_choices(slider.clone());
-        let labels: Vec<&str> = names.iter().map(String::as_str).collect();
-        let chosen = plugin_slider_chosen(slider.clone(), slider.value) as usize;
-        let Some(picked) =
-            choice_menu(&mut self.plugin_menu, ctx, look, backdrops, "plugin choice", row, &labels, chosen)
-        else {
+        let slider = &choice.slider;
+        let chosen = slider.chosen(slider.value) as usize;
+        let Some(picked) = choice_menu(
+            &mut self.plugin_menu,
+            ctx,
+            look,
+            backdrops,
+            "plugin choice",
+            choice.row,
+            slider.choices(),
+            chosen,
+        ) else {
             return false;
         };
         self.plugin_menu.close();
-        prefs.plugins.set_slider(slider.key.clone(), plugin_slider_choice(slider, picked as u32)).is_some()
+        prefs.plugins.set_slider(slider.key.clone(), slider.choice(picked as u32)).is_some()
     }
 
     /// The question Remove on a plugin's card asks, while it is up: answered Remove, the plugin
@@ -2461,7 +2461,7 @@ fn control_height(control: &PluginControl) -> f32 {
         | PluginControl::Texture { .. }
         | PluginControl::Folder { .. }
         | PluginControl::Colour { .. } => 1.0 + ROW_HEIGHT,
-        PluginControl::Slider { control } if !plugin_slider_choices(control.clone()).is_empty() => 1.0 + ROW_HEIGHT,
+        PluginControl::Slider { control } if !control.choices().is_empty() => 1.0 + ROW_HEIGHT,
         PluginControl::Slider { .. } => 1.0 + SLIDE_HEIGHT,
     }
 }
@@ -2811,13 +2811,13 @@ fn card_control(
             }
             *y += ROW_HEIGHT;
         }
-        PluginControl::Slider { control } if !plugin_slider_choices(control.clone()).is_empty() => {
+        PluginControl::Slider { control } if !control.choices().is_empty() => {
             // its label, the one chosen in blue; a click opens a menu of them
             let cell = Rect::from_min_size(pos2(area.left(), *y), vec2(width, ROW_HEIGHT));
             let at = pos2(cell.left() + 16.0, cell.center().y);
             text(painter, at, Align2::LEFT_CENTER, &control.label, 17.0, Weight::Regular, argb(ACTIONS_ROW));
             let right = pos2(cell.right() - 16.0, cell.center().y);
-            let shown = plugin_slider_shown(control.clone(), control.value);
+            let shown = control.shown(control.value);
             text(painter, right, Align2::RIGHT_CENTER, &shown, 17.0, Weight::Regular, argb(pc::ACCENT));
             let clicked = ui.interact(cell, ui.scope_id().with(("plugin choice", g, i)), Sense::click()).clicked();
             if clicked || choice.as_ref().is_some_and(|c| c.slider.key == control.key) {
@@ -2835,7 +2835,7 @@ fn card_control(
             let goal = asked.hold.as_ref().filter(|h| h.slider.key == control.key).map(HeldSlide::goal);
             let gone = moved.as_ref().filter(|(key, _)| *key == control.key).map(|(_, value)| *value);
             let mut value = goal.or(gone).unwrap_or(control.value);
-            let press = asked.pressed(ui, cell, (g, i), control, plugin_slider_along(control.clone(), value));
+            let press = asked.pressed(ui, cell, (g, i), control, control.along(value));
             let held = asked.hold.as_mut().filter(|h| h.slider.key == control.key);
             let busy = held.as_ref().is_some_and(|h| !h.over);
             let hold = held.map(|h| h.home = panel::to_window(ui.ctx()).mul_rect(cell)).is_some();
@@ -2858,7 +2858,7 @@ fn card_control(
                     }
                 }
                 (Some(Pressed::To(at)), _) => {
-                    *moved = Some((control.key.clone(), plugin_slider_at(control.clone(), at)));
+                    *moved = Some((control.key.clone(), control.at(at)));
                 }
                 // at once, its window gone if it was still on its way back
                 (Some(Pressed::Reset), Some(start)) => {
@@ -2873,8 +2873,8 @@ fn card_control(
             }
             // one that lifts is shown in its window while it is held, not here
             if !asked.hold.as_ref().is_some_and(|h| h.floats() && h.slider.key == control.key) {
-                let shown = plugin_slider_shown(control.clone(), value);
-                slide_look(painter, cell, &control.label, &shown, plugin_slider_along(control.clone(), value));
+                let shown = control.shown(value);
+                slide_look(painter, cell, &control.label, &shown, control.along(value));
             }
             *y += SLIDE_HEIGHT;
         }
@@ -3471,7 +3471,7 @@ fn choice_menu(
     backdrops: &mut Vec<f32>,
     id: &str,
     row: Rect,
-    labels: &[&str],
+    labels: &[impl AsRef<str>],
     chosen: usize,
 ) -> Option<usize> {
     let height = 8.0 + 40.0 * labels.len() as f32 + 8.0;
@@ -3484,7 +3484,7 @@ fn choice_menu(
             let line =
                 Rect::from_min_size(pos2(rect.left(), rect.top() + 8.0 + 40.0 * i as f32), vec2(rect.width(), 40.0));
             let at = pos2(line.left() + 20.0, line.center().y);
-            text(ui.painter(), at, Align2::LEFT_CENTER, label, 14.5, Weight::Regular, argb(pc::TEXT));
+            text(ui.painter(), at, Align2::LEFT_CENTER, label.as_ref(), 14.5, Weight::Regular, argb(pc::TEXT));
             radio(ui, look, pos2(line.right() - 19.0 - 9.0, line.center().y), i == chosen);
             if ui.interact(line, ui.scope_id().with((id, i)), Sense::click()).clicked() {
                 picked = Some(i);
@@ -4835,6 +4835,102 @@ mod tests {
             }
         });
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn native_plugin_slider_rows_menu_and_canvas_actions_keep_exact_choices_and_callback_owner() {
+        use menrva_core::{
+            plugin_slider_along, plugin_slider_at, plugin_slider_choice, plugin_slider_choices, plugin_slider_chosen,
+            plugin_slider_shown,
+        };
+
+        let (mut page, dir) = with_store("borrowed-slider-choices");
+        let controls = r#"[{"key":"cut","type":"slider","label":"Cut","least":-1,"most":1,"step":1,"starts":-1,
+            "names":["Matte","Glaze","Ridge"]}]"#;
+        assert_eq!(page.prefs.plugins.install(code_file_with(controls)), None);
+        assert!(page.prefs.plugins.set_on("org.example.plugin".to_owned(), true));
+        page.actions.folds.unfold("org.example.plugin");
+        page.frame(Vec::new());
+        page.frame(Vec::new());
+
+        let control = page.list()[0].controls[0].clone();
+        let PluginControl::Slider { control: slider } = &control else { panic!() };
+        // The actual native row classification and Canvas tab use one descriptor, not a
+        // materialized choices Vec. Both labels are the same as the exported API's labels.
+        let names = slider.choices();
+        assert_eq!(names.as_ptr(), slider.names.as_ptr());
+        assert_eq!(names[2].as_ptr(), slider.names[2].as_ptr());
+        assert_eq!(names, plugin_slider_choices(slider.clone()).as_slice());
+        assert_eq!(control_height(&control).to_bits(), (1.0 + ROW_HEIGHT).to_bits());
+        let unmodified = slider.value;
+        let showing = Showing { plugin_controls: vec![control.clone()], ..Default::default() };
+        let rows = plugin_placed_rows(&showing);
+        let [Row::Button(label, Some(shown), Some(Act::PluginPlaced(0)))] = rows.as_slice() else { panic!() };
+        assert_eq!(*label, slider.label.as_str());
+        assert_eq!(*shown, plugin_slider_shown(slider.clone(), unmodified).as_str());
+        let shapes = page.run(Vec::new()).1;
+        assert!(drawn(&shapes, "Matte").is_some());
+        assert_eq!(page.slider_value().to_bits(), unmodified.to_bits());
+
+        // The actual Canvas tab callback cycles exactly, including last-to-first. Refresh the
+        // descriptor as the native caller does after each change; opening the menu never sets it.
+        for _ in 0..4 {
+            let showing = Showing { plugin_controls: page.list()[0].controls.clone(), ..Default::default() };
+            let PluginControl::Slider { control } = &showing.plugin_controls[0] else { panic!() };
+            let next = (plugin_slider_chosen(control.clone(), control.value) + 1) % names.len() as u32;
+            let former = plugin_slider_choice(control.clone(), next);
+            assert_eq!(page.actions.plugin_placed(&showing, &mut page.prefs, 0), Some(Act::Prefs));
+            assert_eq!(page.slider_value().to_bits(), former.to_bits());
+        }
+        assert_eq!(page.slider_value(), 0.0);
+        let row = page.on_row(0, 0.0);
+        assert!(!page.tap(row));
+        assert!(page.actions.plugin_menu.is_open());
+        assert_eq!(page.slider_value(), 0.0);
+        // As in the existing native menu test, let its ordinary lift animation settle.
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        page.frame(Vec::new());
+        let menu_shapes = page.run(Vec::new()).1;
+        assert!(drawn(&menu_shapes, "Matte").is_some());
+        assert!(drawn(&menu_shapes, "Glaze").is_some());
+        assert!(drawn(&menu_shapes, "Ridge").is_some());
+        let top = row.y - ROW_HEIGHT / 2.0 - 8.0;
+        let third = pos2(body().right() - 12.0 - 54.0 + 127.0, top + 8.0 + 40.0 * 2.5);
+        assert!(page.tap(third));
+        assert_eq!(page.slider_value().to_bits(), plugin_slider_choice(slider.clone(), 2).to_bits());
+        assert!(!page.actions.plugin_menu.is_open());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A real ordinary numeric slider is still a slider, not a menu, and uses the same
+        // displayed text and exact stepped value. Its callback remains release-only.
+        let (mut page, dir) = with_slider("borrowed-slider-numeric");
+        let control = page.list()[0].controls[0].clone();
+        let PluginControl::Slider { control: slider } = &control else { panic!() };
+        assert!(slider.choices().is_empty());
+        assert_eq!(control_height(&control).to_bits(), (1.0 + SLIDE_HEIGHT).to_bits());
+        let showing = Showing { plugin_controls: vec![control.clone()], ..Default::default() };
+        let rows = plugin_placed_rows(&showing);
+        let [Row::Slide(label, shown, along, tall, Slid::Plugin(0))] = rows.as_slice() else { panic!() };
+        assert_eq!(*label, slider.label.as_str());
+        assert_eq!(shown, &plugin_slider_shown(slider.clone(), slider.value));
+        assert_eq!(along.to_bits(), plugin_slider_along(slider.clone(), slider.value).to_bits());
+        assert_eq!(tall.to_bits(), SLIDE_HEIGHT.to_bits());
+        let (end, target) = (page.on_slider(1.0), page.on_slider(0.25));
+        page.frame(vec![Event::PointerMoved(end)]);
+        page.frame(vec![press(end, true)]);
+        page.frame(Vec::new());
+        page.frame(vec![Event::PointerMoved(target)]);
+        page.frame(Vec::new());
+        let former = plugin_slider_at(slider.clone(), 0.25);
+        assert_eq!(page.actions.plugin_moved.as_ref().map(|m| m.1.to_bits()), Some(former.to_bits()));
+        assert_eq!(page.slider_value().to_bits(), slider.value.to_bits());
+        let lifted = page.frame(vec![press(target, false)]);
+        let after = page.frame(Vec::new());
+        assert!(lifted || after);
+        assert_eq!(page.slider_value().to_bits(), former.to_bits());
+        assert!(page.actions.plugin_moved.is_none());
+        assert!(!page.actions.plugin_menu.is_open());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

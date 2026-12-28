@@ -98,7 +98,7 @@ impl SizeDrag {
     }
 
     fn size_at(&self, value: f32) -> f32 {
-        size_among(&self.sizes, super::plugin_slider_along(self.slider.clone(), value))
+        size_among(&self.sizes, self.slider.along(value))
     }
 }
 
@@ -181,7 +181,7 @@ impl Plugins {
         if sizes.iter().any(|size| !size.is_finite() || *size <= 0.0) {
             return None;
         }
-        let shown = size_among(&sizes, super::plugin_slider_along(slider.clone(), value));
+        let shown = size_among(&sizes, slider.along(value));
         Some(Arc::new(SizeDrag { part, slider, sizes, going: Mutex::new(Going { shown, speed: 0.0, goal: shown }) }))
     }
 
