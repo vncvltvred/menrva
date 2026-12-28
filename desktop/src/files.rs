@@ -2002,7 +2002,7 @@ pub(crate) fn is_native_backup_file(path: &Path) -> bool {
 /// on a GPU device of its own, never shown. `card` shows them made, an artwork at a time;
 /// cancelled, none is left where it was going.
 pub fn share_artworks(
-    list: &[menrva_core::GalleryArtwork],
+    reviewed: crate::gallery::ReviewedShare,
     format: Format,
     pdf_quality: u8,
     card: &mut crate::export_card::ExportCard,
@@ -2010,6 +2010,11 @@ pub fn share_artworks(
     if card.busy() {
         return;
     }
+    if !reviewed.still_current() {
+        tell(tr("Can't share"), changed_gallery_share());
+        return;
+    }
+    let list = reviewed.artworks();
     if gallery_package_needs_material_notice(list, format) && !confirm_compatible_material_copy() {
         return;
     }
@@ -2018,7 +2023,7 @@ pub fn share_artworks(
     }
     let extension = format.extension();
     let file_name = |name: &str| export_file_name(name.to_owned(), false);
-    let targets: Vec<(menrva_core::GalleryArtwork, ExportTarget)> = if let [one] = list {
+    let destinations: Vec<ExportTarget> = if let [one] = list {
         let Some(path) = dialog()
             .set_title(menrva_core::trf("Share {0}", &[("0", &format.name())]))
             .add_filter(format.name(), &[extension])
@@ -2027,7 +2032,7 @@ pub fn share_artworks(
         else {
             return;
         };
-        vec![(one.clone(), ExportTarget::picked(path, extension))]
+        vec![ExportTarget::picked(path, extension)]
     } else {
         let Some(dir) = dialog().set_title(menrva_core::trf("Share as {0}", &[("0", &format.name())])).pick_folder()
         else {
@@ -2035,6 +2040,13 @@ pub fn share_artworks(
         };
         gallery_share_targets(list, &dir, extension)
     };
+    // A long compatibility warning or destination picker is not a new source selection.
+    if !reviewed.still_current() {
+        tell(tr("Can't share"), changed_gallery_share());
+        return;
+    }
+    let targets: Vec<_> = reviewed.into_artworks().zip(destinations).collect();
+    let locks = crate::held_artwork::locks();
     // written on a thread of their own (each opened on a device of its own takes seconds), the
     // window drawing on meanwhile; each beside where it goes until all are made
     let done = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2052,6 +2064,7 @@ pub fn share_artworks(
             format,
             pdf_quality,
             &open,
+            &locks,
             || exporting.cancelled(),
             |completed| done.store((completed as f32 / count as f32).to_bits(), std::sync::atomic::Ordering::Relaxed),
         );
@@ -2067,36 +2080,62 @@ pub fn share_artworks(
     });
 }
 
-fn gallery_share_targets(
-    list: &[menrva_core::GalleryArtwork],
-    dir: &Path,
-    extension: &str,
-) -> Vec<(menrva_core::GalleryArtwork, ExportTarget)> {
+fn gallery_share_targets(list: &[menrva_core::GalleryArtwork], dir: &Path, extension: &str) -> Vec<ExportTarget> {
     let names = list.iter().map(|a| export_file_name(a.name.clone(), false)).collect();
-    list.iter()
-        .cloned()
-        .zip(free_names(dir, names, extension))
-        .map(|(a, path)| (a, ExportTarget { path, replace: None }))
-        .collect()
+    free_names(dir, names, extension).into_iter().map(|path| ExportTarget { path, replace: None }).collect()
+}
+
+fn changed_gallery_share() -> &'static str {
+    tr("The selected artwork changed or couldn't be checked. Select it again to share.")
+}
+
+/// Hold the same strict saved-artwork lock that excludes other desktop windows. Check the
+/// admitted source just before opening and after the actual encoder has finished reading it,
+/// not just before the possibly long destination picker. A failed read never publishes.
+fn read_reviewed_gallery_artwork<T>(
+    source: &crate::gallery::ReviewedArtwork,
+    locks: &Path,
+    read: impl FnOnce(&menrva_core::GalleryArtwork) -> Result<T, String>,
+) -> Result<T, String> {
+    let artwork = source.artwork();
+    let _lease =
+        crate::held_artwork::hold_for_delete(std::iter::once(artwork.dir.as_str()), locks).map_err(
+            |why| match why {
+                crate::held_artwork::DeleteLockFailure::Busy => {
+                    tr("It is open in another Menrva window. Close it there first.").to_owned()
+                }
+                crate::held_artwork::DeleteLockFailure::Unavailable => changed_gallery_share().to_owned(),
+            },
+        )?;
+    if !source.still_current() {
+        return Err(changed_gallery_share().to_owned());
+    }
+    let result = read(artwork)?;
+    if !source.still_current() {
+        return Err(changed_gallery_share().to_owned());
+    }
+    Ok(result)
 }
 
 /// The same saved-artwork worker is used by the Gallery share UI and native
 /// regression fixture. Keep earlier successes on a non-cancelled write error,
 /// as before; never publish any of them when Cancel stops the batch.
 fn write_gallery_artworks(
-    targets: Vec<(menrva_core::GalleryArtwork, ExportTarget)>,
+    targets: Vec<(crate::gallery::ReviewedArtwork, ExportTarget)>,
     format: Format,
     pdf_quality: u8,
     open: &OpenToExport,
+    locks: &Path,
     cancelled: impl Fn() -> bool,
     mut completed: impl FnMut(usize),
 ) -> Result<bool, String> {
     let mut written = Vec::new();
-    for (i, (a, target)) in targets.into_iter().enumerate() {
+    for (i, (source, target)) in targets.into_iter().enumerate() {
         if cancelled() {
             break;
         }
-        let made = (|| -> Result<StagedExport, String> {
+        let a = source.artwork();
+        let made = read_reviewed_gallery_artwork(&source, locks, |a| -> Result<StagedExport, String> {
             let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
             write_artwork_open(
                 &a,
@@ -2106,7 +2145,7 @@ fn write_gallery_artworks(
                 open,
             )?;
             Ok(staged)
-        })();
+        });
         match made {
             Ok(staged) => written.push(staged),
             Err(e) => {
@@ -2130,16 +2169,20 @@ fn write_gallery_artworks(
 /// is shared as [`share_artworks`] shares it. `card` shows the pages made, an artwork at a time;
 /// cancelled, nothing is left where it was going.
 pub fn share_pdf(
-    list: &[menrva_core::GalleryArtwork],
+    reviewed: crate::gallery::ReviewedShare,
     quality: u8,
     group: &str,
     card: &mut crate::export_card::ExportCard,
 ) {
-    if list.len() < 2 {
-        share_artworks(list, Format::Pdf, quality, card);
+    if reviewed.artworks().len() < 2 {
+        share_artworks(reviewed, Format::Pdf, quality, card);
         return;
     }
     if card.busy() {
+        return;
+    }
+    if !reviewed.still_current() {
+        tell(tr("Can't share"), changed_gallery_share());
         return;
     }
     let Some(path) = dialog()
@@ -2151,7 +2194,11 @@ pub fn share_pdf(
         return;
     };
     let target = ExportTarget::picked(path, "pdf");
-    let list = list.to_vec();
+    if !reviewed.still_current() {
+        tell(tr("Can't share"), changed_gallery_share());
+        return;
+    }
+    let locks = crate::held_artwork::locks();
     // written on a thread of its own (each artwork opened on a device of its own takes seconds),
     // a page at a time beside where it goes until all are in
     let done = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -2163,37 +2210,18 @@ pub fn share_pdf(
         move || stopping.cancel(),
     );
     write_meanwhile(false, move || {
-        let count = list.len() as f32;
-        let written = (|| -> Result<bool, String> {
-            let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
-            let book = menrva_core::PdfBook::create(
-                staged.single_path().map_err(|e| e.to_string())?.to_string_lossy().into_owned(),
-                quality,
-            )
-            .map_err(|e| e.to_string())?;
-            for (i, a) in list.iter().enumerate() {
-                // left unfinished, the book leaves nothing
-                if exporting.cancelled() {
-                    return Ok(false);
-                }
-                let s = CanvasSession::open(a.dir.clone()).map_err(|e| format!("{}: {e}", a.name))?;
-                open.opened(Some(&s));
-                let added = if s.prepare_offscreen() {
-                    book.add(Arc::clone(&s)).map_err(|e| format!("{}: {e}", a.name))
-                } else {
-                    Err(menrva_core::trf("{0}: There's no GPU device to draw it with.", &[("0", &a.name)]))
-                };
-                open.opened(None);
-                added?;
-                let progress = (i + 1) as f32 / count;
-                done.store(progress.to_bits(), std::sync::atomic::Ordering::Relaxed);
-            }
-            if exporting.cancelled() {
-                return Ok(false);
-            }
-            book.finish().map_err(|e| e.to_string())?;
-            place_written(vec![staged], exporting.cancelled())
-        })();
+        let count = reviewed.artworks().len() as f32;
+        let written = write_gallery_pdf(
+            reviewed,
+            target,
+            quality,
+            &open,
+            &locks,
+            || exporting.cancelled(),
+            |completed| {
+                done.store((completed as f32 / count).to_bits(), std::sync::atomic::Ordering::Relaxed);
+            },
+        );
         match written {
             Ok(made) => exporting.ended(made),
             Err(e) => {
@@ -2204,6 +2232,48 @@ pub fn share_pdf(
             }
         }
     });
+}
+
+/// The actual multi-page Gallery PDF worker. A refused later source must not replace an old PDF
+/// with a partial book, and Cancel retains its established no-publication behavior.
+fn write_gallery_pdf(
+    reviewed: crate::gallery::ReviewedShare,
+    target: ExportTarget,
+    quality: u8,
+    open: &OpenToExport,
+    locks: &Path,
+    cancelled: impl Fn() -> bool,
+    mut completed: impl FnMut(usize),
+) -> Result<bool, String> {
+    let staged = StagedExport::single(target).map_err(|e| e.to_string())?;
+    let book = menrva_core::PdfBook::create(
+        staged.single_path().map_err(|e| e.to_string())?.to_string_lossy().into_owned(),
+        quality,
+    )
+    .map_err(|e| e.to_string())?;
+    for (i, source) in reviewed.into_artworks().enumerate() {
+        if cancelled() {
+            return Ok(false);
+        }
+        read_reviewed_gallery_artwork(&source, locks, |a| {
+            let s = CanvasSession::open(a.dir.clone()).map_err(|e| e.to_string())?;
+            open.opened(Some(&s));
+            let added = if s.prepare_offscreen() {
+                book.add(Arc::clone(&s)).map_err(|e| e.to_string())
+            } else {
+                Err(tr("There's no GPU device to draw it with.").to_owned())
+            };
+            open.opened(None);
+            added
+        })
+        .map_err(|e| format!("{}: {e}", source.artwork().name))?;
+        completed(i + 1);
+    }
+    if cancelled() {
+        return Ok(false);
+    }
+    book.finish().map_err(|e| e.to_string())?;
+    place_written(vec![staged], cancelled())
 }
 
 /// The gallery's artwork being written for a share, opened just for it, so the card's Cancel
@@ -3476,6 +3546,182 @@ the run before's line
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn native_gallery_still_and_pdf_share_keep_original_receipts_across_dialog_and_later_artwork() {
+        use crate::gallery::ReviewedShare;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = folder("gallery-reviewed-export");
+        let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let locks = root.join("fixture-locks");
+        let dest = root.join("destination");
+        std::fs::create_dir(&dest).unwrap();
+        let colors = [("Cat", [255u8, 0, 0, 255]), ("Dog", [0u8, 0, 255, 255])];
+        let mut dirs = Vec::new();
+        for (name, rgba) in colors {
+            let source = root.join(format!("{name}.png"));
+            image::RgbaImage::from_pixel(32, 32, image::Rgba(rgba)).save(&source).unwrap();
+            let (session, _) = open_artwork_files(vec![source]).expect("actual Gallery PNG import");
+            assert!(session.prepare_offscreen(), "actual offscreen renderer required");
+            let dir = store.new_folder(None);
+            session.save(dir.clone()).unwrap();
+            drop(session);
+            dirs.push(dir);
+        }
+        let current = |index: usize| store.published_artwork_at(&dirs[index]).expect("actual saved artwork");
+        let edit = |index: usize, title: &str| {
+            let session = CanvasSession::open(dirs[index].clone()).unwrap();
+            assert!(session.prepare_offscreen());
+            assert!(session.set_name(title.to_owned()));
+            session.save(dirs[index].clone()).unwrap();
+            drop(session);
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut open = OpenToExport::default();
+        let opened = Arc::clone(&count);
+        open.1 = Some(Arc::new(move |_| {
+            opened.fetch_add(1, Ordering::SeqCst);
+        }));
+        let picked = dest.join("Chosen.png");
+        std::fs::write(&picked, b"existing picker destination").unwrap();
+
+        // The format popup already admitted this row. A normal save by another editor
+        // while the destination picker waits is not authorized by that old receipt.
+        let review = ReviewedShare::capture(vec![current(0)]).unwrap();
+        edit(0, "Cat revised while choosing"); // i18n: literal — fixture title
+        assert!(!review.still_current());
+        let targets = review.into_artworks().zip([ExportTarget::chosen(picked.clone())]).collect();
+        let result = write_gallery_artworks(targets, Format::Png, 100, &open, &locks, || false, |_| {});
+        assert!(result.unwrap_err().contains(changed_gallery_share()));
+        assert_eq!(count.load(Ordering::SeqCst), 0, "stale source must not open");
+        assert_eq!(std::fs::read(&picked).unwrap(), b"existing picker destination");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+
+        // Even a still-current closed source may be held by another desktop window.
+        let review = ReviewedShare::capture(vec![current(0)]).unwrap();
+        let mut held = crate::held_artwork::Held::default();
+        assert!(held.take(&dirs[0], &locks));
+        let targets = review.into_artworks().zip([ExportTarget::chosen(picked.clone())]).collect();
+        assert!(write_gallery_artworks(targets, Format::Png, 100, &open, &locks, || false, |_| {}).is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&picked).unwrap(), b"existing picker destination");
+        drop(held);
+
+        // The same source receipts move to the batch worker. A second artwork can change
+        // while the first real encoder runs. Keep only the already-completed admitted first.
+        let list = vec![current(0), current(1)];
+        let review = ReviewedShare::capture(list.clone()).unwrap();
+        let destinations = gallery_share_targets(&list, &dest, "png");
+        let first = destinations[0].path.clone();
+        let second = destinations[1].path.clone();
+        let mut done = 0;
+        let result = write_gallery_artworks(
+            review.into_artworks().zip(destinations).collect(),
+            Format::Png,
+            100,
+            &open,
+            &locks,
+            || false,
+            |n| {
+                done = n;
+                if n == 1 {
+                    edit(1, "Dog revised during earlier export"); // i18n: literal — fixture title
+                }
+            },
+        );
+        assert!(result.unwrap_err().contains(changed_gallery_share()));
+        assert_eq!(done, 1);
+        assert_eq!(count.load(Ordering::SeqCst), 1, "changed second source never opened");
+        assert!(!second.exists());
+        assert!(image::open(&first).unwrap().to_rgba8().pixels().all(|p| p.0 == colors[0].1));
+        assert_eq!(std::fs::read(&picked).unwrap(), b"existing picker destination");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+
+        // The same exact saved-revision rule applies to each page, but a book is all-or-none.
+        let pdf = dest.join("Reviewed.pdf");
+        std::fs::write(&pdf, b"previous complete PDF").unwrap();
+        let review = ReviewedShare::capture(vec![current(0), current(1)]).unwrap();
+        let result = write_gallery_pdf(
+            review,
+            ExportTarget::chosen(pdf.clone()),
+            100,
+            &open,
+            &locks,
+            || false,
+            |n| {
+                if n == 1 {
+                    edit(1, "Dog revised during first PDF page"); // i18n: literal — fixture title
+                }
+            },
+        );
+        assert!(result.unwrap_err().contains(changed_gallery_share()));
+        assert_eq!(count.load(Ordering::SeqCst), 2, "only first reviewed PDF page opened");
+        assert_eq!(std::fs::read(&pdf).unwrap(), b"previous complete PDF");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 3);
+
+        // A freshly reviewed operation succeeds at the same destination with both real pages.
+        let review = ReviewedShare::capture(vec![current(0), current(1)]).unwrap();
+        assert_eq!(
+            write_gallery_pdf(review, ExportTarget::chosen(pdf.clone()), 100, &open, &locks, || false, |_| {}),
+            Ok(true)
+        );
+        let two_pages = std::fs::read(&pdf).unwrap();
+        assert!(two_pages.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&two_pages).contains("/Count 2"));
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 3);
+        assert_eq!(std::fs::read(&picked).unwrap(), b"existing picker destination");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_gallery_share_rechecks_reviewed_metadata_after_real_encoder_read() {
+        use crate::gallery::ReviewedShare;
+        let root = folder("gallery-reviewed-late-read");
+        let store = menrva_core::ArtworkStore::open(root.join("gallery").to_string_lossy().into_owned());
+        let input = root.join("Drawing.png");
+        image::RgbaImage::from_pixel(32, 32, image::Rgba([22, 71, 98, 255])).save(&input).unwrap();
+        let (session, _) = open_artwork_files(vec![input]).expect("actual Gallery PNG import");
+        assert!(session.prepare_offscreen(), "actual offscreen renderer required");
+        let dir = store.new_folder(None);
+        session.save(dir.clone()).unwrap();
+        drop(session);
+        let artwork = store.published_artwork_at(&dir).unwrap();
+        let review = ReviewedShare::capture(vec![artwork]).unwrap();
+        let output = root.join("Chosen.png");
+        std::fs::write(&output, b"old destination").unwrap();
+
+        // The test deliberately models a separate writer that bypasses the desktop lease:
+        // a valid new saved metadata title arrives during the real opened encoder, not a
+        // fabricated file-open error. Our encoder's staged output must still be discarded.
+        let marker = PathBuf::from(&dir).join("artwork.json");
+        let mut different: serde_json::Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        different["name"] = "New saved metadata".into(); // i18n: literal — fixture title
+        let bytes = serde_json::to_vec(&different).unwrap();
+        let written = bytes.clone();
+        let changed = marker.clone();
+        let mut open = OpenToExport::default();
+        open.1 = Some(Arc::new(move |_| std::fs::write(&changed, &written).unwrap()));
+        let result = write_gallery_artworks(
+            review.into_artworks().zip([ExportTarget::chosen(output.clone())]).collect(),
+            Format::Png,
+            100,
+            &open,
+            &root.join("fixture-locks"),
+            || false,
+            |_| {},
+        );
+        assert!(result.unwrap_err().contains(changed_gallery_share()));
+        assert_eq!(std::fs::read(&output).unwrap(), b"old destination");
+        assert_eq!(std::fs::read(&marker).unwrap(), bytes);
+        assert!(
+            !std::fs::read_dir(&root)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".procraft-export-"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Actual Gallery PNG import/saved owner and offscreen native encoder, exercising the
     /// very same worker that the Share dialog dispatches. No fake exporter or timed sleeps.
     #[test]
@@ -3533,11 +3779,14 @@ the run before's line
                 }
             }));
             let mut completed = 0;
+            let reviewed = crate::gallery::ReviewedShare::capture(list.clone()).unwrap();
+            let targets = reviewed.into_artworks().zip(gallery_share_targets(&list, &dir, "png")).collect();
             let result = write_gallery_artworks(
-                gallery_share_targets(&list, &dir, "png"),
+                targets,
                 Format::Png,
                 100,
                 &open,
+                &root.join("fixture-locks"),
                 || stopped.load(Ordering::SeqCst),
                 |n| completed = n,
             );

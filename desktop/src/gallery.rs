@@ -197,10 +197,10 @@ pub enum Asked {
     Import(Option<String>),
     Photo(Option<String>),
     /// These artworks written as this format, where the user picks.
-    Share(Vec<GalleryArtwork>, crate::files::Format),
+    Share(ReviewedShare, crate::files::Format),
     /// These artworks written as a PDF keeping their pictures at this JPEG quality: one alone as
     /// its own, several as one with a page each, first named as given.
-    SharePdf(Vec<GalleryArtwork>, u8, String),
+    SharePdf(ReviewedShare, u8, String),
     /// The artwork opened to be shared as this animation, the gallery back after.
     ShareAnimated(GalleryArtwork, Animated),
     /// A separate exact saved-project archive, from one closed artwork.
@@ -262,22 +262,65 @@ struct Sharing {
 
 impl Sharing {
     fn capture(artworks: Vec<GalleryArtwork>, from: Option<Rect>, group: String, checked_refresh: u64) -> Option<Self> {
-        if artworks.is_empty() {
-            return None;
-        }
-        let sources = artworks.iter().map(ShareSourceReceipt::observe).collect::<Option<Vec<_>>>()?;
+        let ReviewedShare { artworks, sources } = ReviewedShare::capture(artworks)?;
         let models = sources.iter().any(|source| source.model);
         Some(Self { artworks, from, group, sources, models, checked_refresh })
     }
 
     fn still_current(&self) -> bool {
-        self.artworks.len() == self.sources.len()
-            && self
-                .artworks
-                .iter()
-                .zip(&self.sources)
-                .all(|(artwork, source)| ShareSourceReceipt::observe(artwork).as_ref() == Some(source))
+        share_sources_current(&self.artworks, &self.sources)
     }
+}
+
+/// The still-image/PDF share operation, together with the actual source observations.
+/// Move this through file dialogs and workers. A destination choice grants no authority to
+/// reread a newer artwork from a reusable source path.
+pub struct ReviewedShare {
+    artworks: Vec<GalleryArtwork>,
+    sources: Vec<ShareSourceReceipt>,
+}
+
+impl ReviewedShare {
+    pub(crate) fn capture(artworks: Vec<GalleryArtwork>) -> Option<Self> {
+        if artworks.is_empty() {
+            return None;
+        }
+        let sources = artworks.iter().map(ShareSourceReceipt::observe).collect::<Option<Vec<_>>>()?;
+        Some(Self { artworks, sources })
+    }
+
+    pub(crate) fn artworks(&self) -> &[GalleryArtwork] {
+        &self.artworks
+    }
+
+    pub(crate) fn still_current(&self) -> bool {
+        share_sources_current(&self.artworks, &self.sources)
+    }
+
+    pub(crate) fn into_artworks(self) -> impl Iterator<Item = ReviewedArtwork> {
+        self.artworks.into_iter().zip(self.sources).map(|(artwork, source)| ReviewedArtwork { artwork, source })
+    }
+}
+
+/// A single immutable association between one visible Gallery row and its reviewed source.
+pub(crate) struct ReviewedArtwork {
+    artwork: GalleryArtwork,
+    source: ShareSourceReceipt,
+}
+
+impl ReviewedArtwork {
+    pub(crate) fn artwork(&self) -> &GalleryArtwork {
+        &self.artwork
+    }
+
+    pub(crate) fn still_current(&self) -> bool {
+        self.source.still_current(&self.artwork)
+    }
+}
+
+fn share_sources_current(artworks: &[GalleryArtwork], sources: &[ShareSourceReceipt]) -> bool {
+    artworks.len() == sources.len()
+        && artworks.iter().zip(sources).all(|(artwork, source)| source.still_current(artwork))
 }
 
 /// Share's formats, as their list shows them, the animated ones last.
@@ -3068,7 +3111,8 @@ impl Gallery {
             self.share_notice_pending = true;
             return None;
         }
-        Some(Asked::SharePdf(share.artworks, quality, share.group))
+        let Sharing { artworks, sources, group, .. } = share;
+        Some(Asked::SharePdf(ReviewedShare { artworks, sources }, quality, group))
     }
 
     /// Share's formats: beside a swiped artwork's Share, pointing at it, on the side with more
@@ -3193,7 +3237,10 @@ impl Gallery {
                 self.pdf_alert.ask(crate::alert::pdf_quality());
                 None
             }
-            ShareRow::Still(format) => Some(Asked::Share(share.artworks, format)),
+            ShareRow::Still(format) => {
+                let Sharing { artworks, sources, .. } = share;
+                Some(Asked::Share(ReviewedShare { artworks, sources }, format))
+            }
             // an animation is made from the first of them
             ShareRow::Animated(format) => {
                 let first = share.artworks.into_iter().next()?;
@@ -4687,6 +4734,10 @@ impl ShareSourceReceipt {
         let model = menrva_core::gallery_share_model_kind(std::path::Path::new(&artwork.dir)).ok()?;
         let after = ShareSourceStamp::observe(artwork)?;
         (before == after).then_some(Self { stamp: before, model })
+    }
+
+    fn still_current(&self, artwork: &GalleryArtwork) -> bool {
+        Self::observe(artwork).as_ref() == Some(self)
     }
 }
 
@@ -8286,7 +8337,7 @@ mod tests {
         assert!(!shown.gallery.sharing.as_ref().unwrap().models);
         let _ = shown.frame(vec![Shown::button(at, true)]);
         assert!(matches!(shown.frame(vec![Shown::button(at,false)]),
-            Some(Asked::Share(a,crate::files::Format::Ora)) if a.len()==1&&a.first().is_some_and(|x|x.dir==one.dir)));
+            Some(Asked::Share(a,crate::files::Format::Ora)) if a.artworks().len()==1&&a.artworks().first().is_some_and(|x|x.dir==one.dir)));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -8382,8 +8433,14 @@ mod tests {
         let Some(Asked::Share(artworks, crate::files::Format::Ora)) = choose(&mut shown, ora) else {
             panic!("current ordinary artwork did not dispatch")
         };
-        assert_eq!(artworks.as_ptr(), allocation);
-        assert_eq!(artworks, vec![original.clone()]);
+        assert_eq!(artworks.artworks().as_ptr(), allocation);
+        assert_eq!(artworks.artworks(), &[original.clone()]);
+        assert!(artworks.still_current());
+        // Once the native formats popup dispatches, a later Save dialog or worker must
+        // still hold the original model classification and source revision.
+        std::fs::write(&marker, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        assert!(!artworks.still_current());
+        std::fs::remove_file(&marker).unwrap();
 
         // Preserve both normal quality result and cancellation on the same
         // operation, with its list moved exactly rather than rebuilt.
@@ -8397,8 +8454,13 @@ mod tests {
             panic!("current PDF source refused")
         };
         assert_eq!((quality, group.as_str()), (60, "PDF good"));
-        assert_eq!(artworks.as_ptr(), allocation);
-        assert_eq!(artworks, vec![original.clone()]);
+        assert_eq!(artworks.artworks().as_ptr(), allocation);
+        assert_eq!(artworks.artworks(), &[original.clone()]);
+        assert!(artworks.still_current());
+        // The retained quality decision survives dispatch, but does not bless a later model.
+        std::fs::write(&marker, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        assert!(!artworks.still_current());
+        std::fs::remove_file(&marker).unwrap();
         shown.gallery.begin_share(vec![original.clone()], None, "PDF cancel".into());
         assert!(choose(&mut shown, at(crate::files::Format::Pdf)).is_none());
         let checks = SHARE_SOURCE_CHECKS.with(|work| work.get());
