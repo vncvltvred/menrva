@@ -1351,6 +1351,23 @@ impl Scene {
         }
     }
 
+    /// Gives the retained view the currently authored normal and occlusion maps
+    /// before a frame or an independent picture of it. An already-current view
+    /// needs no map allocation or upload. A missing view must leave the work pending.
+    fn tell_view_surface_maps(&mut self, gpu: &Gpu) {
+        if self.surface_shown {
+            return;
+        }
+        let Some(view) = self.view.as_mut() else { return };
+        let side = self.texture_size;
+        for (part, maps) in self.surface_maps.iter().enumerate() {
+            for (map, kind) in maps.iter().zip([menrva_gpu::SurfaceMap::Normal, menrva_gpu::SurfaceMap::Occlusion]) {
+                view.set_surface_map(gpu, part, kind, map.as_deref().map(|m| (side, m.as_slice())));
+            }
+        }
+        self.surface_shown = true;
+    }
+
     /// Gives the view the meshes strokes reach.
     fn tell_view_what_takes_paint(&mut self) {
         let painted: Vec<bool> = (0..self.mesh.submeshes.len()).map(|i| self.mesh_painted(i)).collect();
@@ -3303,14 +3320,17 @@ impl State {
             fov_y: o.fov,
         });
         // The model at its last camera, square as the gallery shows a texture set, on the
-        // surround. The scene's visibility may have changed since the last window frame
-        // (including undo/redo). Capture the same visibility as the metadata below, without
-        // requiring another window frame, recompositing material maps, or changing the document.
+        // surround. Its visibility and raw surface maps may have changed since the last
+        // window frame. Capture the same look and map owners as saved below, without
+        // requiring another window frame, recompositing paint, or changing the document.
         let side = THUMBNAIL_SIDE;
         let s = crate::SURROUND;
         let clear = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0];
-        if gpu.is_some() && scene.view.is_some() {
+        if let Some(gpu) = gpu
+            && scene.view.is_some()
+        {
             scene.tell_view_what_shows();
+            scene.tell_view_surface_maps(gpu);
         }
         let picture = match (scene.view.as_mut(), gpu) {
             (Some(view), Some(gpu)) => view.picture(gpu, side, side, clear).ok().map(|px| (side, side, px)),
@@ -3855,10 +3875,12 @@ impl State {
         let stale = scene.seen.as_ref().is_none_or(|f| f.size != size || f.orbit != orbit || f.revision != revision);
         if stale {
             scene.view.as_ref()?;
-            // The CPU hit above already uses the current look. A visibility edit or undo may
-            // have requested a frame that has not drawn yet. Give the retained view the same
-            // visibility before certifying its picture with this revision, not on cache hits.
+            // The CPU hit above already uses the current look. A visibility edit, undo
+            // or surface-map replacement may have requested a frame that has not drawn
+            // yet. Synchronize these owners before certifying the picture at this revision,
+            // not on cache hits.
             scene.tell_view_what_shows();
+            scene.tell_view_surface_maps(gpu);
             let view = scene.view.as_mut()?;
             let pixels = view.picture(gpu, size.0, size.1, clear).ok()?;
             scene.seen = Some(SeenFrame { size, orbit, revision, pixels });
@@ -4670,6 +4692,7 @@ impl State {
             }
         }
         scene.tell_view_what_shows();
+        scene.tell_view_surface_maps(gpu);
         let Some(view) = scene.view.as_mut() else { return };
         view.set_convert(convert);
         view.set_grid(Some(grid));
@@ -4717,17 +4740,6 @@ impl State {
                     *shown = key;
                 }
             }
-        }
-        // the model's own normal and occlusion maps, given again when they change
-        if !scene.surface_shown {
-            let side = scene.texture_size;
-            for (part, maps) in scene.surface_maps.iter().enumerate() {
-                for (map, kind) in maps.iter().zip([menrva_gpu::SurfaceMap::Normal, menrva_gpu::SurfaceMap::Occlusion])
-                {
-                    view.set_surface_map(gpu, part, kind, map.as_deref().map(|m| (side, m.as_slice())));
-                }
-            }
-            scene.surface_shown = true;
         }
         view.lights = scene.lights.iter().map(|l| l.to_gpu()).collect();
         view.light_turn = scene.light_turn.unwrap_or([0.0, 0.0, 0.0, 1.0]);
@@ -8402,6 +8414,213 @@ f 1/1 2/2",
         reopened.choose_texture_set(1);
         assert_eq!(reopened.model_normal_map_study().unwrap().report, back.report);
         eprintln!("ACTUAL NORMAL MAP STUDY NATIVE EXECUTED: imported bytes, owner identity, selected set, saved maps");
+    }
+
+    const SURFACE_PICTURE_FLAT: [u8; 4] = [128, 128, 255, 255];
+    const SURFACE_PICTURE_LEAN: [u8; 4] = [253, 128, 150, 255];
+    const SURFACE_PICTURE_OPEN: [u8; 4] = [255; 4];
+    const SURFACE_PICTURE_SHADE: [u8; 4] = [0, 0, 0, 255];
+
+    /// An actually painted Roughness owner, with a front-facing UV plane,
+    /// a neutral environment and a frontal direct light. Neither map is paint.
+    fn surface_picture_session() -> Option<std::sync::Arc<CanvasSession>> {
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+                    vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvn 0 0 1\nusemtl Panel\nf 1/1/1 2/2/1 3/3/1 4/4/1\n";
+        let s = CanvasSession::open_model(obj.to_vec(), "plane.obj".into(), Vec::new(), "Surface".into(), 64).unwrap();
+        assert!(s.set_model_texture(0, 0, [182u8, 120, 65, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 1, [95u8, 95, 95, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 2, [0u8, 0, 0, 255].repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 3, SURFACE_PICTURE_FLAT.repeat(64 * 64)));
+        assert!(s.set_model_texture(0, 4, SURFACE_PICTURE_OPEN.repeat(64 * 64)));
+        if !shown(&s) {
+            return None;
+        }
+        s.set_model_lights(vec![super::ModelLight {
+            x: 0.0,
+            y: 0.0,
+            z: 4.0,
+            hue: 0.0,
+            saturation: 0.0,
+            intensity: 0.6,
+        }]);
+        frame(&s, 200);
+        s.choose_channel_tile(1);
+        frame(&s, 200);
+        s.set_color(1.0, 1.0, 1.0);
+        dab(&s);
+        assert_eq!((s.texture_set(), s.model_channel()), (0, 1));
+        assert!(s.info().can_undo);
+        assert_eq!(s.submesh_at(100.0, 100.0), Some(0));
+        Some(s)
+    }
+
+    // An independent renderer read after an ordinary scene frame. Do not use the
+    // picture under test as the oracle (including a previously cached loupe).
+    fn drawn_surface_picture(s: &CanvasSession, side: u32) -> Vec<u8> {
+        frame(s, 200);
+        let mut guard = s.shared.lock();
+        let st = &mut *guard;
+        let gpu = st.gpu.as_ref().unwrap();
+        let [r, g, b] = crate::SURROUND;
+        st.scene
+            .as_mut()
+            .unwrap()
+            .view
+            .as_mut()
+            .unwrap()
+            .picture(gpu, side, side, [f64::from(r), f64::from(g), f64::from(b), 1.0])
+            .unwrap()
+    }
+
+    #[test]
+    fn actual_model_loupe_surface_maps_are_current_before_frame_and_cache_reuses_exact_picture() {
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE SURFACE MAP LOUPE GPU");
+        };
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        let owner = || {
+            let st = s.shared.lock();
+            assert!(st.frame_thread.is_none() && st.lapse_wanted.is_none());
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.orbit().unwrap(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        let before = owner();
+        let side = 13;
+        let pick = || {
+            let p = s.pick(100.0, 100.0, side).unwrap();
+            assert!(p.rgb.is_some() && !p.from_layer);
+            assert_eq!(owner(), before);
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let seen = scene.seen.as_ref().unwrap();
+            assert!(scene.surface_shown, "the exact current surface owners must reach the picture");
+            assert_eq!((seen.revision, seen.size, seen.orbit), (st.revision, (200, 200), scene.orbit().unwrap()));
+            (p, seen.pixels.as_ptr() as usize, seen.revision)
+        };
+        let initial = pick();
+        let mut previous = initial.clone();
+        for (channel, value) in [(3, SURFACE_PICTURE_LEAN), (4, SURFACE_PICTURE_SHADE)] {
+            let raw = value.repeat(64 * 64);
+            assert!(s.set_model_texture(0, channel, raw.clone()));
+            {
+                let st = s.shared.lock();
+                let scene = st.scene.as_ref().unwrap();
+                assert!(!scene.surface_shown, "replacement awaits the first picture, without a window frame");
+                assert_eq!(scene.surface_maps[0][channel as usize - 3].as_deref(), Some(&raw));
+            }
+            let current = pick(); // first actual loupe capture, before any normal draw
+            assert_eq!(current.0.rgb, initial.0.rgb, "the selected paint channel, not shaded RGB, is picked");
+            assert_ne!(current.0.pixels, previous.0.pixels, "each authored map changes the shown shading");
+            assert_ne!(current.1, previous.1);
+            assert_ne!(current.2, previous.2);
+
+            let direct = drawn_surface_picture(&s, 200);
+            {
+                let st = s.shared.lock();
+                let scene = st.scene.as_ref().unwrap();
+                assert_eq!(scene.seen.as_ref().unwrap().pixels, direct);
+                assert_eq!(current.0.pixels, super::window_round(&direct, (200, 200), (100.0, 100.0), side));
+            }
+            assert!(s.set_model_texture(0, channel, raw)); // exact redundant map assignment
+            let repeated = pick();
+            assert_eq!((repeated.1, repeated.2), (current.1, current.2), "no new picture for a matching owner");
+            assert_eq!(repeated.0.pixels, current.0.pixels);
+            previous = current;
+        }
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        eprintln!(
+            "ACTUAL MODEL LOUPE SURFACES NATIVE EXECUTED: normal and occlusion before frame, cache, paint custody"
+        );
+    }
+
+    #[test]
+    fn actual_model_save_surface_maps_and_thumbnail_agree_before_frame() {
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE SURFACE MAP SAVE GPU");
+        };
+        let paint = s.model_pixels().unwrap().pixels;
+        frame(&s, 200);
+        let owner = || {
+            let st = s.shared.lock();
+            assert!(st.frame_thread.is_none() && st.lapse_wanted.is_none());
+            let scene = st.scene.as_ref().unwrap();
+            let canvas = st.canvas.as_ref().unwrap();
+            (
+                scene.current,
+                scene.channel,
+                scene.tile_chosen,
+                scene.look.clone(),
+                scene.orbit().unwrap(),
+                st.doc.clone(),
+                st.color,
+                canvas.id(),
+                (canvas.steps_made(), canvas.undo_step(), canvas.redo_step()),
+            )
+        };
+        let before = owner();
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-surface-save-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let side = super::THUMBNAIL_SIDE;
+        let capture = || {
+            s.save(path.clone()).unwrap();
+            assert_eq!(owner(), before);
+            assert!(s.shared.lock().scene.as_ref().unwrap().surface_shown);
+            crate::project::read_png(&dir.join("thumbnail.png"), side, side).unwrap()
+        };
+        let drawn = || {
+            let picture = drawn_surface_picture(&s, side);
+            crate::project::thumbnail(&picture, side, side, side).2
+        };
+        let map_path = |kind: usize| dir.join("maps").join(format!("0-{}.png", super::MAP_FILES[kind]));
+        let mut previous = capture();
+        assert_eq!(previous, drawn());
+
+        for (kind, value) in [(0usize, SURFACE_PICTURE_LEAN), (1, SURFACE_PICTURE_SHADE)] {
+            let raw = value.repeat(64 * 64);
+            let untouched = std::fs::read(map_path(1 - kind)).unwrap();
+            assert!(s.set_model_texture(0, (kind + 3) as u32, raw.clone()));
+            assert!(!s.shared.lock().scene.as_ref().unwrap().surface_shown);
+            let current = capture(); // no intervening frame or loupe
+            assert_eq!(crate::project::read_png(&map_path(kind), 64, 64).unwrap(), raw);
+            assert_eq!(std::fs::read(map_path(1 - kind)).unwrap(), untouched, "untouched map file remains exact");
+            assert_ne!(current, previous, "the written picture must reflect the newly saved surface map");
+            assert_eq!(current, drawn(), "saved thumbnail must match the actual renderer after the ordinary frame");
+            previous = current;
+        }
+        assert_eq!(s.model_pixels().unwrap().pixels, paint);
+        assert_eq!(owner(), before);
+        let opened = CanvasSession::open(path).unwrap();
+        let st = opened.shared.lock();
+        let maps = &st.scene.as_ref().unwrap().surface_maps;
+        assert_eq!(maps[0][0].as_deref(), Some(&SURFACE_PICTURE_LEAN.repeat(64 * 64)));
+        assert_eq!(maps[0][1].as_deref(), Some(&SURFACE_PICTURE_SHADE.repeat(64 * 64)));
+        eprintln!(
+            "ACTUAL MODEL SAVED SURFACES NATIVE EXECUTED: both raw maps, thumbnail, unchanged paint and other file"
+        );
     }
 
     #[test]
