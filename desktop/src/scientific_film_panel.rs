@@ -11,6 +11,8 @@ mod cyanotype_curve;
 use cyanotype_curve::CyanotypeCurvePanel;
 mod directional_gloss;
 use directional_gloss::DirectionalGlossPanel;
+mod flocculation;
+use flocculation::FlocculationPanel;
 mod fresnel_polarization;
 use fresnel_polarization::AngularInterfacePanel;
 mod drying_skin;
@@ -60,9 +62,10 @@ enum Page {
     CyanotypeCurve,
     LateralPaper,
     PaperStrain,
+    Flocculation,
 }
 impl Page {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Hiding,
         Self::Interface,
         Self::Order,
@@ -82,6 +85,7 @@ impl Page {
         Self::CyanotypeCurve,
         Self::LateralPaper,
         Self::PaperStrain,
+        Self::Flocculation,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -104,6 +108,7 @@ impl Page {
             Self::CyanotypeCurve => tr("Cyanotype tonal response"),
             Self::LateralPaper => tr("Watercolor paper transport"),
             Self::PaperStrain => tr("Paper dimensional strain"),
+            Self::Flocculation => tr("Pigment clusters"),
         }
     }
 }
@@ -135,6 +140,7 @@ pub(crate) struct FilmPanel {
     cyanotype_curve: CyanotypeCurvePanel,
     lateral_paper: LateralPaperPanel,
     paper_strain: PaperStrainPanel,
+    flocculation: FlocculationPanel,
     #[cfg(test)]
     targets: Vec<(Page, Rect)>,
     #[cfg(test)]
@@ -170,6 +176,7 @@ impl Default for FilmPanel {
             cyanotype_curve: CyanotypeCurvePanel::default(),
             lateral_paper: LateralPaperPanel::default(),
             paper_strain: PaperStrainPanel::default(),
+            flocculation: FlocculationPanel::default(),
             #[cfg(test)]
             targets: Vec::new(),
             #[cfg(test)]
@@ -240,6 +247,7 @@ impl FilmPanel {
             Page::CyanotypeCurve => self.cyanotype_curve.show(ui),
             Page::LateralPaper => self.lateral_paper.show(ui),
             Page::PaperStrain => self.paper_strain.show(ui),
+            Page::Flocculation => self.flocculation.show(ui),
         }
     }
     fn hiding(&mut self, ui: &mut Ui) {
@@ -486,6 +494,7 @@ mod tests {
         let before = panel.film;
         let uptake_before = panel.uptake.evidence();
         let rheology_before = panel.thixotropy.evidence();
+        let population_before = panel.flocculation.evidence().clone();
         let curvature_before = panel.curvature.evidence();
         let marangoni_before = panel.marangoni.evidence();
         let shrinkage_before = panel.shrinkage.evidence();
@@ -508,6 +517,7 @@ mod tests {
             Page::Shrinkage,
             Page::SpecimenBending,
             Page::DirectionalGloss,
+            Page::Flocculation,
             Page::Hiding,
         ] {
             let p = panel.targets.iter().find(|(page, _)| *page == target).unwrap().1.center();
@@ -523,6 +533,7 @@ mod tests {
             assert!(!output.shapes.is_empty());
             assert_eq!(panel.page, target);
             assert_eq!(panel.film, before, "navigation does not rewrite virtual sample");
+            assert_eq!(panel.flocculation.evidence(), &population_before, "navigation does not advance cluster events");
             assert_eq!(
                 panel.uptake.evidence(),
                 uptake_before,

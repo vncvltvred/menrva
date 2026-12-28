@@ -113,6 +113,10 @@ The [Thixotropy study](thixotropy-study.md) isolates reversible shear-driven
 structure breakdown and rest recovery from irreversible curing. An explicit
 manual hold or separate matched up/down staircase produces bounded virtual
 viscosity and stress-history receipts. No brush or chemical state changes.
+The separate [Pigment cluster population worksheet](pigment-population-study.md)
+compares prescribed equal-size mergers and binary splits while conserving
+exact primary-particle stock. It does not infer real paint kinetics,
+particle diameters, viscosity or optical response.
 
 **Paper / Tooth** uses independent bounded height, absorption and axial fiber
 fields. It can import explicitly declared numeric maps, or read the actual

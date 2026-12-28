@@ -12,6 +12,8 @@ pub mod cyanotype_curve;
 pub mod directional_gloss;
 /// Detached evaporation-induced concentration and local mobility study.
 pub mod drying_skin;
+/// Detached exact reversible pigment cluster population study.
+pub mod flocculation;
 /// Detached angular smooth dielectric reflection and ideal analyzer study.
 pub mod fresnel_polarization;
 /// Detached dimensional thin flexible-strip energy balance.
