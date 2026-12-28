@@ -187,6 +187,319 @@ fn locked_routes(p: Option<Arc<crate::spectral_palette::Palette>>) {
         "NATIVE LOCKED DESCENDANT CUSTODY EXECUTED bound={bound}: nested group, attached mask, no-op refusal, ungroup and exact owner undo"
     );
 }
+#[derive(Debug, PartialEq)]
+struct AncestorPicture {
+    material: Snapshot,
+    composite: Vec<u8>,
+    outside: Vec<u8>,
+    active: Vec<u64>,
+    history: (usize, usize, u64),
+    revision: u64,
+}
+
+fn ancestor_picture(s: &CanvasSession, child: u64, outside: u64) -> AncestorPicture {
+    let material = snapshot(s, child);
+    let st = s.shared.lock();
+    let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+    AncestorPicture {
+        material,
+        composite: c.read_composite(g).unwrap(),
+        outside: c.read_layer(g, LayerId(outside)).unwrap(),
+        active: c.stores().into_iter().filter(|(_, s)| menrva_gpu::is_oil_kind(s.kind)).map(|(id, _)| id.0).collect(),
+        history: c.history_at(),
+        revision: st.revision,
+    }
+}
+
+fn ancestor_flags(s: &CanvasSession, outer: u64, inner: u64, child: u64, shown: bool, locked: bool) {
+    {
+        let st = s.shared.lock();
+        let d = &st.doc;
+        assert_eq!(d.current(), LayerId(child));
+        assert_eq!(d.group_of(LayerId(child)), Some(LayerId(inner)));
+        assert_eq!(d.group_of(LayerId(inner)), Some(LayerId(outer)));
+        let upper = d.layer(LayerId(outer)).unwrap();
+        let middle = d.layer(LayerId(inner)).unwrap();
+        let native = d.layer(LayerId(child)).unwrap();
+        assert_eq!((upper.visible, upper.locked), (shown, locked));
+        assert!(middle.visible && !middle.locked);
+        assert!(native.visible && !native.locked, "inherited flags must never overwrite the native owner's own bits");
+        assert_eq!(d.shows(LayerId(child)), shown);
+        assert_eq!(d.is_locked(LayerId(child)), locked);
+        assert_eq!(d.unseen(LayerId(child)), (!shown).then_some(Unseen::Group));
+    }
+    let own = s.layers().into_iter().find(|l| l.id == child).unwrap();
+    assert!(own.visible && own.current);
+    assert_eq!(own.locked, locked);
+    assert_eq!(s.hidden_by(), (!shown).then_some(HiddenBy::Group));
+    assert_eq!(
+        s.why_blocked(),
+        if locked {
+            Some(Blocked::Locked)
+        } else if !shown {
+            Some(Blocked::Hidden)
+        } else {
+            None
+        }
+    );
+}
+
+fn same_ancestor_picture(
+    got: &AncestorPicture,
+    reference: &AncestorPicture,
+    doc: &Document,
+    shown: bool,
+    outside_composite: &[u8],
+) {
+    // Exact active store identity and planes, not a visual equivalent.
+    equal_material(&got.material, &reference.material);
+    assert_eq!(&got.material.document, doc);
+    assert_eq!(got.active, reference.active);
+    assert!(got.outside == reference.outside);
+    let expected = if shown { reference.composite.as_slice() } else { outside_composite };
+    assert!(got.composite.as_slice() == expected);
+}
+
+fn ancestor_samples(y: f32, from: f64) -> [PenSample; 4] {
+    let pen = |x, pressure, dt| PenSample { x, y, pressure, tilt: 0.4, orientation: 0.6, roll: 0., time_ms: from + dt };
+    [pen(18., 0.44, 0.), pen(26., 0.8, 10.), pen(34., 0.55, 20.), pen(43., 0.85, 30.)]
+}
+
+fn ancestor_draw(s: &CanvasSession, p: &[PenSample; 4]) {
+    s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+    s.stroke_add(p[1..3].to_vec());
+    s.stroke_end(vec![p[3]]);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE D65/1931 files"] // i18n: literal
+fn actual_aged_child_inherited_visibility_lock_and_history_preserve_material_and_open_input() {
+    use crate::{oil_curing::Environment, oil_curing_cohorts::Layer as Book, oil_transport_planes as planes};
+    use std::sync::atomic::Ordering;
+    let gpu = Gpu::headless().expect("native aged ancestor history requires GPU"); // i18n: literal
+    let [palette, _] = spectral_fixture_pair();
+    let s = new_canvas(&gpu, 64, 64);
+    // An opaque independent outside row is our exact hidden-group
+    // composite witness, not an approximate screenshot comparison.
+    let outside = s.shared.lock().doc.current().0;
+    s.set_color(0.1, 0.3, 0.8);
+    assert!(s.fill_layer(outside));
+    let outside_composite = {
+        let mut st = s.shared.lock();
+        st.flush();
+        st.canvas.as_ref().unwrap().read_composite(st.gpu.as_ref().unwrap()).unwrap()
+    };
+    let _ = s.add_layer();
+    let child = s.add_layer();
+    let inner = s.combine_down(child).unwrap();
+    assert!(s.select_layer(inner));
+    let outer = s.group_picked();
+    assert_ne!(outer, 0);
+    assert_ne!(outer, inner);
+    assert!(s.select_layer(child));
+    ancestor_flags(&s, outer, inner, child, true, false);
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 90_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        ..WetSettings::default()
+    };
+    let cure = CureSettings::default();
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    let activate = || assert!(s.set_bound_wet_material_settings(recipe, Some(palette.clone()), Some(cure)));
+    activate();
+    ancestor_draw(&s, &ancestor_samples(23., 100.));
+    assert!(s.wet_material_receipt().is_some_and(|r| r.deposited > 0));
+    assert!(s.advance_bound_wet_material(Environment::default(), 8 * 24));
+    let aged = ancestor_picture(&s, child, outside);
+    let book = |snap: &Snapshot| {
+        let b = snap.store.material.as_ref().unwrap();
+        let owner =
+            planes::Owner::new(child, b.revision(), planes::Extent::new(64, 64).unwrap(), planes::PALETTE_LAYOUT)
+                .unwrap();
+        Book::decode_checked(owner, b.cohorts().unwrap().bytes().unwrap(), &snap.raw).unwrap()
+    };
+    assert_eq!(book(&aged.material).clock(), 8 * 24);
+    assert_eq!(aged.active, [child]);
+    assert!(aged.composite != outside_composite);
+
+    // Independent uninterrupted second pen over the actual nested owner.
+    // Undo it to a real redo, then replay the same actual pressure/input
+    // with no-op layer commands between Begin and its queued lift.
+    let next = ancestor_samples(42., 1000.);
+    ancestor_draw(&s, &next);
+    let reference = ancestor_picture(&s, child, outside);
+    assert_ne!(reference.material.raw, aged.material.raw);
+    let receipt = s.wet_material_receipt().unwrap();
+    let chronology = s.wet_cohort_receipt().unwrap();
+    assert!(receipt.deposited > 0);
+    assert!(s.undo().is_some());
+    activate();
+    let before = ancestor_picture(&s, child, outside);
+    equal_material(&before.material, &aged.material);
+    assert_eq!(before.history.1, 1);
+    let prior_receipt = s.wet_material_receipt();
+    let prior_age = s.wet_cohort_receipt();
+    s.stroke_begin(PointerKind::Stylus, vec![next[0]]);
+    s.shared.set_frames_take_pen(true);
+    s.stroke_add(next[1..3].to_vec());
+    s.stroke_predict(vec![PenSample { x: 60., y: 60., pressure: 1., ..next[2] }]);
+    assert!(s.shared.input_waiting());
+    let queued = || {
+        let bits = |p: &PenSample| {
+            [
+                u64::from(p.x.to_bits()),
+                u64::from(p.y.to_bits()),
+                u64::from(p.pressure.to_bits()),
+                u64::from(p.tilt.to_bits()),
+                u64::from(p.orientation.to_bits()),
+                u64::from(p.roll.to_bits()),
+                p.time_ms.to_bits(),
+            ]
+        };
+        let q = s.shared.queued.lock();
+        (
+            q.samples.iter().map(bits).collect::<Vec<_>>(),
+            q.predicted.as_ref().map(|p| p.iter().map(bits).collect::<Vec<_>>()),
+            q.steps.len(),
+        )
+    };
+    let waiting = queued();
+    assert_eq!(waiting.0.len(), 2);
+    assert!(waiting.1.is_some());
+    let notice = s.shared.lock().wet_notice.clone();
+    let check_noop = |changed: bool| {
+        assert!(!changed);
+        assert!(ancestor_picture(&s, child, outside) == before);
+        assert!(s.shared.input_waiting() && s.shared.stroke_open.load(Ordering::Acquire));
+        assert_eq!(queued(), waiting);
+        let st = s.shared.lock();
+        assert!(st.wet_pending.is_some());
+        assert_eq!(st.wet_notice, notice);
+        assert_eq!(st.wet_settings, Some(recipe));
+        assert_eq!(st.wet_receipt, prior_receipt);
+        assert_eq!(st.wet_cohort_receipt, prior_age);
+    };
+    for id in [outer, inner, child] {
+        check_noop(s.set_layer_visible(id, true));
+        check_noop(s.set_layer_locked(id, false));
+    }
+    assert!(!s.stroke_lift(vec![next[3]]));
+    let committed = ancestor_picture(&s, child, outside);
+    s.shared.set_frames_take_pen(false);
+    let _ = s.shared.take_lift_ended();
+    assert!(!s.shared.lift_waits() && !s.shared.input_waiting());
+    assert!(!s.shared.stroke_open.load(Ordering::Acquire));
+    // The independently replayed paint may retain a higher allocation
+    // watermark; compare actual pigment bytes and exact binding, then
+    // pin this committed owner's own plane IDs for all following edits.
+    assert!(committed.material.visible == reference.material.visible);
+    assert!(committed.material.raw == reference.material.raw);
+    assert_eq!(committed.material.store.kind, reference.material.store.kind);
+    assert_eq!(committed.material.store.material, reference.material.store.material);
+    assert_eq!(committed.history.0, before.history.0 + 1);
+    assert_eq!(committed.history.1, 0);
+    assert_eq!(s.wet_material_receipt(), Some(receipt));
+    assert_eq!(s.wet_cohort_receipt(), Some(chronology.clone()));
+    let retained = book(&committed.material);
+    assert_eq!(retained.cohorts().iter().map(|c| c.born()).collect::<Vec<_>>(), [0, 8 * 24]);
+
+    let check = |doc: &Document, shown, locked, expected_history| {
+        ancestor_flags(&s, outer, inner, child, shown, locked);
+        let now = ancestor_picture(&s, child, outside);
+        same_ancestor_picture(&now, &committed, doc, shown, &outside_composite);
+        assert_eq!(now.history, expected_history);
+        assert!(book(&now.material) == retained);
+        assert_eq!(s.wet_material_settings(), Some(recipe));
+        assert_eq!(s.wet_material_receipt(), Some(receipt));
+        assert_eq!(s.wet_cohort_receipt(), Some(chronology.clone()));
+        now
+    };
+    let original_doc = committed.material.document.clone();
+    let mut hidden_doc = original_doc.clone();
+    assert!(hidden_doc.set_visible(LayerId(outer), false));
+    let mut locked_doc = original_doc.clone();
+    assert!(locked_doc.set_locked(LayerId(outer), true));
+
+    // Each genuinely different ancestor edit cancels an incompatible
+    // actual unlifted pen, records ONE document step, preserves the
+    // material's visibility flag, own lock, owner ID and all planes.
+    let begin = |p: &[PenSample; 4]| {
+        s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+        s.stroke_add(vec![p[1]]);
+        assert!(s.shared.lock().wet_pending.is_some());
+    };
+    let cancel_then_lift = |p: &[PenSample; 4]| {
+        assert!(s.shared.lock().wet_pending.is_none());
+        let (why, error) = s.take_wet_material_notice().unwrap();
+        assert!(error && why.contains("cancelled"));
+        s.stroke_end(vec![p[3]]);
+    };
+    let refused = |p: &[PenSample; 4]| {
+        s.stroke_begin(PointerKind::Stylus, vec![p[0]]);
+        assert!(s.shared.lock().wet_pending.is_none());
+        s.stroke_add(vec![p[1]]);
+        s.stroke_end(vec![p[3]]);
+        let (why, error) = s.take_wet_material_notice().unwrap();
+        assert!(error);
+        assert_eq!(why, "Choose an unlocked visible ordinary paint layer without alpha lock.");
+    };
+
+    let hidden_pen = ancestor_samples(15., 2000.);
+    begin(&hidden_pen);
+    assert!(s.set_layer_visible(outer, false));
+    cancel_then_lift(&hidden_pen);
+    let hide_history = (committed.history.0 + 1, 0, committed.history.2 + 1);
+    let hidden = check(&hidden_doc, false, false, hide_history);
+    // The child's own checked visibility is not a request to expose
+    // its ancestor. A repeated hidden ancestor also changes nothing.
+    assert!(!s.set_layer_visible(child, true));
+    assert!(!s.set_layer_visible(inner, true));
+    assert!(!s.set_layer_visible(outer, false));
+    refused(&ancestor_samples(15., 3000.));
+    assert!(ancestor_picture(&s, child, outside) == hidden);
+    assert_eq!(s.undo().as_deref(), Some("Toggle visibility"));
+    let hide_undo = (committed.history.0, 1, hide_history.2);
+    check(&original_doc, true, false, hide_undo);
+    assert_eq!(s.redo().as_deref(), Some("Toggle visibility"));
+    check(&hidden_doc, false, false, hide_history);
+    assert_eq!(s.undo().as_deref(), Some("Toggle visibility"));
+    check(&original_doc, true, false, hide_undo);
+
+    let locked_pen = ancestor_samples(15., 4000.);
+    begin(&locked_pen);
+    assert!(s.set_layer_locked(outer, true));
+    cancel_then_lift(&locked_pen);
+    let lock_history = (committed.history.0 + 1, 0, hide_history.2 + 1);
+    let locked = check(&locked_doc, true, true, lock_history);
+    assert!(!s.set_layer_locked(outer, true));
+    assert!(!s.set_layer_visible(child, true));
+    refused(&ancestor_samples(15., 5000.));
+    assert!(ancestor_picture(&s, child, outside) == locked);
+    assert_eq!(s.undo().as_deref(), Some("lock Layer Group"));
+    let lock_undo = (committed.history.0, 1, lock_history.2);
+    check(&original_doc, true, false, lock_undo);
+    assert_eq!(s.redo().as_deref(), Some("lock Layer Group"));
+    check(&locked_doc, true, true, lock_history);
+
+    // An explicit unlock on the CHILD is different: its own lock is
+    // false but the inherited outer lock is a real edit to remove.
+    assert!(s.set_layer_locked(child, false));
+    let unlock_history = (lock_history.0 + 1, 0, lock_history.2 + 1);
+    check(&original_doc, true, false, unlock_history);
+    assert_eq!(s.undo().as_deref(), Some("unlock Layer Group"));
+    check(&locked_doc, true, true, (lock_history.0, 1, unlock_history.2));
+    assert_eq!(s.redo().as_deref(), Some("unlock Layer Group"));
+    check(&original_doc, true, false, unlock_history);
+    assert_eq!(gpu.errors(), 0);
+}
+
 #[test]
 fn actual_locked_descendant_legacy_material_group_delete_and_flatten() {
     locked_routes(None);
