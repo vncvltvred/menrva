@@ -291,3 +291,154 @@ fn actual_ordinary_crop_and_resize_unchanged_undo_reopen() {
     std::fs::remove_dir_all(dir).unwrap();
     eprintln!("NATIVE ORDINARY CROP CONTROL EXECUTED: actual crop/resize and recovered inverse");
 }
+
+#[test]
+#[ignore = "requires real native GPU and original local CIE D65/1931 source files"] // i18n: literal
+fn actual_aged_hidden_noncurrent_store_refuses_resize_with_ordinary_redo_retained() {
+    use crate::{oil_curing::Environment, oil_curing_cohorts::Layer as Book, wet_material::WetPigment};
+    use std::sync::atomic::Ordering;
+    let gpu = Gpu::headless().expect("actual native GPU"); // i18n: literal
+    let [palette, _] = spectral_fixture_pair();
+    let s = new_canvas(&gpu, 64, 64);
+    let other = current(&s);
+    s.set_color(0., 0., 1.);
+    assert!(s.fill_layer(other.0));
+    let original_other = s.copy_layer_contents(other.0).unwrap();
+    assert!(original_other.rgba.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+    let owner = LayerId(s.add_layer());
+    assert!(s.select_layer(owner.0));
+    let recipe = WetSettings {
+        material: WetPigment::WarmEarth,
+        continuous_contact: true,
+        stroke_load: 120_000,
+        binder_share: 512,
+        mobility: 0,
+        viscosity: 0,
+        drag: 0,
+        leveling: 0,
+        pickup: 0,
+        deposit: 400,
+        ..WetSettings::default()
+    };
+    let cure = CureSettings { depth: 0.5, ..CureSettings::default() };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    assert!(s.set_bound_wet_material_settings(recipe, Some(palette.clone()), Some(cure)));
+    paint(&s);
+    assert!(s.advance_bound_wet_material(Environment::default(), 8 * 72));
+    assert!(s.set_bound_wet_material_settings(
+        WetSettings { material: WetPigment::DeepBlue, ..recipe },
+        Some(palette),
+        Some(cure)
+    ));
+    paint(&s);
+    let material = snapshot(&s, owner).actual;
+    assert!(material.visible.chunks_exact(4).any(|q| q[3] > 0));
+    let book = |a: &Actual| {
+        let b = a.store.material.as_ref().unwrap();
+        let extent = planes::Extent::new(64, 64).unwrap();
+        let id = planes::Owner::new(owner.0, b.revision(), extent, planes::PALETTE_LAYOUT).unwrap();
+        Book::decode_checked(id, b.cohorts().unwrap().bytes().unwrap(), &a.raw).unwrap()
+    };
+    let aged = book(&material);
+    assert_eq!(aged.clock(), 8 * 72);
+    assert_eq!(aged.cohorts().iter().map(|b| b.born()).collect::<Vec<_>>(), [0, 8 * 72]);
+    let c = aged.custody();
+    assert!(c.total()[0] > 0 && c.total()[1] > 0 && c.total()[4] > 0);
+    assert!(c.fixed[4] > 0);
+
+    // An actual retained carrier need not be current, visible, unlocked,
+    // or in the opt-in painting mode. The ordinary selected raster must
+    // not be mistaken for the only authority when resizing the artwork.
+    assert!(s.set_wet_material_settings(None));
+    assert!(s.set_layer_visible(owner.0, false));
+    assert!(s.set_layer_locked(owner.0, true));
+    assert!(s.select_layer(other.0));
+    assert_eq!(current(&s), other);
+    assert!(s.bound_wet_material_info().is_none());
+    assert!(s.layers().iter().any(|l| l.id == owner.0 && !l.visible && l.locked && !l.current));
+    assert!(s.layers().iter().any(|l| l.id == other.0 && l.current && l.visible && !l.locked));
+    assert_eq!(snapshot(&s, owner).actual, material);
+    assert!(s.has_private_oil_material_for_export());
+
+    // A separate ordinary pixel step creates genuine redo on the
+    // selected raster. The refused geometry must not replace that redo.
+    s.set_color(0., 1., 0.);
+    assert!(s.fill_layer(other.0));
+    let green = s.copy_layer_contents(other.0).unwrap();
+    assert!(green.rgba.chunks_exact(4).all(|p| p == [0, 255, 0, 255]));
+    assert!(s.undo().is_some());
+    assert_eq!(s.copy_layer_contents(other.0).unwrap(), original_other);
+    let before = snapshot(&s, owner);
+    assert_eq!(before.counts.1, 1);
+    assert_eq!(before.actual, material);
+    assert!(book(&before.actual) == aged);
+    let receipt = s.wet_material_receipt();
+    let chronology = s.wet_cohort_receipt();
+    let view = s.shared.lock().view;
+    let previous = s.shared.previous_due.load(Ordering::Relaxed);
+
+    for (x, y, w, h, angle, tw, th) in [(0., 0., 64., 64., 0., 80, 48), (0.25, 4.75, 40.5, 45.25, 0.37, 32, 96)] {
+        assert!(!s.crop_canvas(x, y, w, h, angle, true, tw, th));
+        blocked(&s);
+        assert_eq!(snapshot(&s, owner), before);
+        assert_eq!(s.copy_layer_contents(other.0).unwrap(), original_other);
+        assert_eq!(s.shared.lock().view, view);
+        assert_eq!(s.shared.previous_due.load(Ordering::Relaxed), previous);
+        assert_eq!(s.wet_material_receipt(), receipt);
+        assert_eq!(s.wet_cohort_receipt(), chronology);
+        assert!(s.wet_material_settings().is_none());
+    }
+    // The actual editor's proposed pixel resize and DPI must both stay
+    // uncommitted; its UI-only draft geometry may legitimately be closed.
+    s.crop_begin();
+    s.crop_set_resample(true);
+    s.crop_set_size(Some(81), Some(43));
+    s.crop_set_dpi(287.);
+    assert!(!s.crop_end(true));
+    blocked(&s);
+    assert_eq!(snapshot(&s, owner), before);
+    assert_eq!(s.copy_layer_contents(other.0).unwrap(), original_other);
+    assert_eq!(s.shared.previous_due.load(Ordering::Relaxed), previous);
+    assert_eq!(s.wet_material_receipt(), receipt);
+    assert_eq!(s.wet_cohort_receipt(), chronology);
+
+    // Save with the untouched ordinary redo and noncurrent hidden
+    // age store. Reopen must still refuse: neither opening nor being
+    // visually absent can reduce this carrier to an ordinary raster.
+    let dir = folder("aged-hidden-noncurrent-resize-redo");
+    assert!(s.save_if_idle(text(&dir)).unwrap());
+    drop(s);
+    let s = opened(&dir, &gpu);
+    assert_eq!(current(&s), other);
+    assert!(s.wet_material_settings().is_none());
+    assert!(s.bound_wet_material_info().is_none());
+    let reopened = snapshot(&s, owner);
+    assert_eq!(reopened.actual, before.actual);
+    assert_eq!(reopened.counts, before.counts);
+    assert_eq!(reopened.doc, before.doc);
+    assert!(book(&reopened.actual) == aged);
+    assert_eq!(s.copy_layer_contents(other.0).unwrap(), original_other);
+    assert!(!s.crop_canvas(0., 0., 64., 64., 0., true, 33, 85));
+    blocked(&s);
+    assert_eq!(snapshot(&s, owner), reopened);
+    assert_eq!(s.copy_layer_contents(other.0).unwrap(), original_other);
+
+    // Real redo changes only the ordinary selected layer. Old guarded
+    // A's exact raw material, palette, age owner and visible bytes remain.
+    assert!(s.redo().is_some());
+    assert_eq!(s.copy_layer_contents(other.0).unwrap(), green);
+    let redone = snapshot(&s, owner);
+    assert_eq!(redone.counts.1, 0);
+    assert_eq!(redone.actual, material);
+    assert!(book(&redone.actual) == aged);
+    assert!(s.undo().is_some());
+    assert_eq!(s.copy_layer_contents(other.0).unwrap(), original_other);
+    let undone = snapshot(&s, owner);
+    assert_eq!(undone.actual, material);
+    assert_eq!(undone.counts.1, 1);
+    assert!(book(&undone.actual) == aged);
+    assert_eq!(gpu.errors(), 0);
+    drop(s);
+    std::fs::remove_dir_all(dir).unwrap();
+}
