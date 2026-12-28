@@ -47,6 +47,15 @@ case "$cmd" in
     printf 'lipo:%s\n' "$1" >>"$TRACE"
     if [ "$1" = -create ]; then
       [ "$2" = -output ]; cp "$CHECK_PROGRAM" "$3"; chmod +x "$3"
+    elif [ "$1" = -info ]; then
+      [ "$#" = 2 ] && [ -x "$2" ] || exit 57
+    else
+      # Apple's -verify_arch consumes every following argument as an architecture.
+      # The input file must precede it; reject the previously accepted wrong order.
+      [ "$#" = 4 ] && [ -x "$1" ] && [ "$2" = -verify_arch ] &&
+        [ "$3" = arm64 ] && [ "$4" = x86_64 ] || exit 57
+      printf 'lipo:verified both slices\n' >>"$TRACE"
+      [ "${MOCK_FAIL:-}" != verify-arch ] || exit 58
     fi ;;
   strip|plutil|sleep) : ;;
   codesign)
@@ -112,6 +121,7 @@ completed() {
   [ -s "$work/dist/menrva-1.2.3-test-macos-universal.dmg" ]
   [ "$(readlink "$work/target/macos-package/Menrva.app/Contents/MacOS/procraft")" = menrva ]
   [ -x "$work/target/macos-package/Menrva.app/Contents/MacOS/menrva" ]
+  grep -Fqx "lipo:verified both slices" "$work/trace"
 }
 reset; package; completed app-ad-hoc 'ad hoc app signature; DMG unsigned, not notarized.'
 if grep -q '^dmg-\|^notarytool-\|^stapler-\|^spctl$' "$work/trace"; then echo 'ad hoc path signed/notarized DMG' >&2; exit 1; fi
@@ -123,7 +133,7 @@ last_checks=$(tail -n 5 "$work/trace")
 [ "$last_checks" = $'notarytool-submit\nstapler-staple\nstapler-validate\nspctl\ndmg-verify' ]
 # Each mocked failure is reached on the real shell route; no fallback success
 # or signing claim is emitted, regardless of whether an image was created.
-for fail in app-sign app-verify release-check hdiutil empty-dmg dmg-sign dmg-verify notarytool-submit stapler-staple stapler-validate spctl; do
+for fail in verify-arch app-sign app-verify release-check hdiutil empty-dmg dmg-sign dmg-verify notarytool-submit stapler-staple stapler-validate spctl; do
   reset
   if package "${notary_package[@]}" "MOCK_FAIL=$fail"; then echo "unexpected package success $fail" >&2; exit 1; fi
   no_receipt
@@ -150,4 +160,4 @@ report 123 developer-id-notarized; grep -Fq 'notarization ticket stapled and val
 report 123 ''; grep -Fq 'No recognized completed package signing receipt' "$work/summary"
 report '' developer-id-notarized; grep -Fq 'No universal DMG upload receipt.' "$work/summary"
 if grep -q 'Gatekeeper assessment passed' "$work/summary"; then echo 'claim without upload receipt' >&2; exit 1; fi
-printf 'macOS receipt tests passed: configuration, 3 simulated success modes, 12 package and 4 setup failures, 5 upload-summary cases\n'
+printf 'macOS receipt tests passed: configuration, 3 simulated success modes, 13 package and 4 setup failures, 5 upload-summary cases\n'

@@ -63,7 +63,7 @@ for target in $TARGETS; do slices+=("$TARGET_DIR/$target/release/menrva"); done
 lipo -create -output "$APP/Contents/MacOS/menrva" "${slices[@]}"
 strip -x "$APP/Contents/MacOS/menrva"
 lipo -info "$APP/Contents/MacOS/menrva"
-lipo -verify_arch arm64 x86_64 "$APP/Contents/MacOS/menrva"
+lipo "$APP/Contents/MacOS/menrva" -verify_arch arm64 x86_64
 # Internal historical launch name only, contained in the signed bundle.
 ln -s menrva "$APP/Contents/MacOS/procraft"
 sed -e "s|@VERSION@|$SHORT|g" -e "s|@BUILD@|$BUILD|g" "$HERE/Info.plist" >"$APP/Contents/Info.plist"
