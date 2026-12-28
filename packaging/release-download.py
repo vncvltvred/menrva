@@ -81,7 +81,9 @@ def select_artifacts(pages, expected, required, run_id, sha, repository_id, rece
                     f"artifact does not match exact producer output {name}")
         run = item.get("workflow_run")
         require(isinstance(run, dict) and run.get("id") == run_id
-                and run.get("head_sha") == sha and run.get("repository_id") == repository_id,
+                and type(run.get("id")) is int
+                and run.get("head_sha") == sha and run.get("repository_id") == repository_id
+                and type(run.get("repository_id")) is int,
                 f"wrong workflow run, source or repository for {name}")
         digest = item.get("digest")
         require(isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest),
@@ -96,12 +98,22 @@ def select_artifacts(pages, expected, required, run_id, sha, repository_id, rece
     return selected
 
 
+def gh_environment():
+    # https://cli.github.com/manual/gh_help_environment
+    # HTTP diagnostics can disclose signed archive redirect URLs.
+    return {key: value for key, value in os.environ.items() if key not in ("GH_DEBUG", "DEBUG")}
+
+
 def gh_download(repository, item, target):
     # Construct the authenticated API endpoint from the trusted run and numeric
     # artifact ID, not an arbitrary URL returned in metadata. GH follows the
     # documented archive redirect; do not log the signed temporary URL.
     endpoint = f"repos/{repository}/actions/artifacts/{item['id']}/zip"
-    with subprocess.Popen(["gh", "api", "--method", "GET", endpoint], stdout=subprocess.PIPE) as child:
+    # Do not echo the download client's stderr: a failed redirect may include
+    # the signed URL even with debug disabled. The qualification error below
+    # identifies the failed archive without exposing the redirect.
+    with subprocess.Popen(["gh", "api", "--method", "GET", endpoint], stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=gh_environment()) as child:
         try:
             remaining = item["size_in_bytes"]
             with target.open("xb") as handle:
@@ -136,7 +148,11 @@ def verify_extract(archive, item, expected_files, directory):
         # managed runner free space before extraction rather than truncating.
         for member in members:
             require("/" not in member.filename and "\\" not in member.filename
-                    and not member.is_dir() and member.file_size > 0
+                    and member.orig_filename == member.filename
+                    and not member.is_dir() and not member.external_attr & 0x10
+                    # GitHub release assets must each be under 2 GiB.
+                    # https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases
+                    and 0 < member.file_size < 2**31
                     and stat.S_IFMT(member.external_attr >> 16) in (0, stat.S_IFREG),
                     "archive contains an invalid or nonregular release asset")
         require(sum(member.file_size for member in members) <= shutil.disk_usage(directory.parent).free,
@@ -226,16 +242,34 @@ def self_test():
         for key, value in (("expired", True), ("digest", None), ("size_in_bytes", 0)):
             bad = copy.deepcopy(records); bad[0][key] = value
             attempt(key, bad, good)
-        for key, value in (("id", run_id+1), ("head_sha", "2"*40), ("repository_id", repository_id+1)):
+        for key, value in (("id", run_id+1), ("head_sha", "2"*40), ("repository_id", repository_id+1),
+                           ("id", float(run_id)), ("repository_id", float(repository_id))):
             bad = copy.deepcopy(records); bad[0]["workflow_run"][key] = value
-            attempt("wrong-"+key, bad, good)
+            attempt("wrong-"+key+"-"+type(value).__name__, bad, good)
         substituted = dict(good)
         substituted["release-apk"] = archive([("a.apk", b"fake length")])
         assert len(substituted["release-apk"]) == len(good["release-apk"])
         attempt("same-size-substitution", records, substituted)
         link = zipfile.ZipInfo("a.apk")
         link.external_attr = (stat.S_IFLNK | 0o777) << 16
-        for name, data in (("wrong-member", archive([("a.zip", b"x")])),
+        dos_dir = zipfile.ZipInfo("a.apk")
+        dos_dir.create_system = 0
+        dos_dir.external_attr = 0x10
+        null_member = archive([("a.apk_suffix", b"x")]).replace(b"a.apk_suffix", b"a.apk\x00suffix")
+        with zipfile.ZipFile(io.BytesIO(null_member)) as z:
+            assert z.infolist()[0].filename == "a.apk"
+            assert z.infolist()[0].orig_filename != "a.apk"
+        # Change only the central directory's declared size, without allocating
+        # a large payload. Admission must refuse before trying to read it.
+        oversized = bytearray(archive([("a.apk", b"x")]))
+        central = oversized.index(b"PK\x01\x02")
+        oversized[central + 24:central + 28] = (2**31).to_bytes(4, "little")
+        with zipfile.ZipFile(io.BytesIO(oversized)) as z:
+            assert z.infolist()[0].file_size == 2**31
+        for name, data in (("dos-directory", archive([(dos_dir, b"x")])),
+                           ("null-truncated", null_member),
+                           ("release-asset-too-large", bytes(oversized)),
+                           ("wrong-member", archive([("a.zip", b"x")])),
                            ("extra-member", archive([("a.apk", b"x"), ("extra", b"y")])),
                            ("nested-member", archive([("../a.apk", b"x")])),
                            ("symlink-member", archive([(link, b"target")])),
@@ -243,7 +277,7 @@ def self_test():
             altered = dict(good); altered["release-apk"] = data
             changed = [metadata("release-apk", data, 1)] + records[1:]
             attempt(name, changed, altered)
-    print("Release archive custody: three valid and seventeen refusal fixtures passed (synthetic archives).")
+    print("Release archive custody: three valid and twenty-two refusal fixtures passed (synthetic archives).")
 
     # Execute the real CLI and binary subprocess path, not the injected fetch
     # adapter above. The gh mock admits only the exact expected endpoints.
@@ -254,6 +288,7 @@ def self_test():
 import json, os, sys
 from pathlib import Path
 mode = os.environ["MOCK_MODE"]
+if "GH_DEBUG" in os.environ or "DEBUG" in os.environ: sys.exit(95)
 fixture = Path(os.environ["MOCK_ROOT"])
 args = sys.argv[1:]
 if args == ["api", "--method", "GET", "--paginate", "--slurp", "repos/fixture/repo/actions/runs/123/artifacts?per_page=100"]:
@@ -271,6 +306,8 @@ if len(args) == 4 and args[:3] == ["api", "--method", "GET"]:
         if mode == "short": data = data[:-1]
         if mode == "same-size": data = data[:-1] + bytes([data[-1] ^ 1])
     sys.stdout.buffer.write(data)
+    if mode == "download-failed":
+        sys.stderr.write("fixture signed redirect SECRET-URL\\n")
     sys.exit(93 if ident == "1" and mode == "download-failed" else 0)
 sys.exit(94)
 """)
@@ -289,7 +326,7 @@ sys.exit(94)
                    GITHUB_REPOSITORY_ID=str(repository_id), VERSION=v, MINI_VERSION=mini,
                    RELEASE_ALLOW_LINUX_ARM="false", RELEASE_ALLOW_MACOS="false",
                    RELEASE_ALLOW_IPADOS="false", RELEASE_ALLOW_IPHONE_MINI="false",
-                   PROCRAFT_APPIMAGE_PUBLIC_RELEASE="false", MOCK_ROOT=str(root))
+                   PROCRAFT_APPIMAGE_PUBLIC_RELEASE="false", MOCK_ROOT=str(root), GH_DEBUG="api", DEBUG="1")
         for item in rows:
             key = RECEIPT_KEYS[item["name"]]
             env[f"MENRVA_{key}_ID"] = str(item["id"])
@@ -301,6 +338,7 @@ sys.exit(94)
             target = root / mode
             result = subprocess.run([sys.executable, "-I", __file__, str(target)],
                                     env=dict(env, MOCK_MODE=mode), capture_output=True, text=True)
+            assert "SECRET-URL" not in result.stderr, mode
             assert (result.returncode == 0) == (mode == "exact"), (mode, result.stderr)
             if mode == "exact":
                 assert {str(x.relative_to(target)): x.read_bytes() for x in target.rglob("*") if x.is_file()} == {
@@ -361,7 +399,7 @@ def main():
     allowed, zsync = inventory["policy"](environment, version, appimage["locator"])
     expected = inventory["inventory"](version, mini, allowed, zsync)
     pages = json.loads(subprocess.check_output(["gh", "api", "--method", "GET", "--paginate", "--slurp",
-        f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100"]))
+        f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100"], env=gh_environment()))
     receipts = producer_receipts(environment, expected, inventory["REQUIRED"])
     retrieve(pages, expected, inventory["REQUIRED"], run_id, sha, repository_id, repository,
              Path(sys.argv[1]), receipts=receipts)
