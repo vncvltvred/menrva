@@ -349,6 +349,10 @@ pub struct Layers {
     closed_contents_work: ClosedContentsWork,
     #[cfg(test)]
     miniature_trace: Vec<(u64, u32, Rect, bool, bool, bool)>,
+    #[cfg(test)]
+    former_model_items: bool,
+    #[cfg(test)]
+    model_items_work: ModelItemsWork,
     last_rows: HashMap<u64, Rect>,
     list: Option<Rect>,
     list_can_scroll: bool,
@@ -413,9 +417,38 @@ pub struct Layers {
 /// What the list shows: a layer's row (its corners, how far in it sits, whether its texture set's
 /// meshes share it), or on a model a texture set's name or a mesh's row.
 enum Item<'a> {
-    Set { name: String, first: bool },
-    Mesh { index: usize, name: String, open: bool, corners: (f32, f32) },
+    Set { name: ItemLabel<'a>, first: bool },
+    Mesh { index: usize, name: ItemLabel<'a>, open: bool, corners: (f32, f32) },
     Layer { l: &'a LayerInfo, corners: (f32, f32), indent: f32, shared: bool },
+}
+
+/// Both model labels belong to the immutable ModelInfo already held by
+/// the show pass. Only the native comparison owns the former copies.
+enum ItemLabel<'a> {
+    Borrowed(&'a str),
+    #[cfg(test)]
+    Former(String),
+}
+
+impl ItemLabel<'_> {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(name) => name,
+            #[cfg(test)]
+            Self::Former(name) => name.as_str(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ModelItemsWork {
+    mesh_visits: usize,
+    filtered_vectors: usize,
+    filtered_entries: usize,
+    filtered_capacity: usize,
+    cloned_names: usize,
+    cloned_name_bytes: usize,
 }
 
 /// Whether the layers shown are a texture set's that several meshes share.
@@ -428,9 +461,10 @@ fn shared_by_meshes(session: &CanvasSession) -> bool {
 /// meshes, the open mesh's layers under it when its set is the one `painted` on.
 fn items<'a>(
     shown: &[&'a LayerInfo],
-    model: Option<&ModelInfo>,
+    model: Option<&'a ModelInfo>,
     open_mesh: Option<usize>,
     painted: u32,
+    #[cfg(test)] work: &mut ModelItemsWork,
 ) -> Vec<Item<'a>> {
     let Some(model) = model else {
         let last = shown.len().saturating_sub(1);
@@ -448,18 +482,84 @@ fn items<'a>(
     };
     let mut out = Vec::new();
     for (set, name) in model.texture_sets.iter().enumerate() {
-        let meshes: Vec<(usize, &menrva_core::SubmeshInfo)> =
-            model.submeshes.iter().enumerate().filter(|(_, m)| m.texture_set as usize == set).collect();
+        let mut meshes = model
+            .submeshes
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                #[cfg(test)]
+                {
+                    work.mesh_visits += 1;
+                }
+                m.texture_set as usize == set
+            })
+            .peekable();
+        if meshes.peek().is_none() {
+            continue;
+        }
+        out.push(Item::Set { name: ItemLabel::Borrowed(name), first: set == 0 });
+        let mut first = true;
+        while let Some((index, m)) = meshes.next() {
+            let last_mesh = meshes.peek().is_none();
+            let under = open_mesh == Some(index) && set as u32 == painted && !shown.is_empty();
+            let corners = (if first { LIST_CORNER } else { 0.0 }, if last_mesh && !under { LIST_CORNER } else { 0.0 });
+            out.push(Item::Mesh { index, name: ItemLabel::Borrowed(&m.name), open: under, corners });
+            if under {
+                // The filtered set has several meshes exactly when this
+                // mesh has a predecessor or a successor in that set.
+                let shared = !first || !last_mesh;
+                let n = shown.len();
+                for (i, l) in shown.iter().enumerate() {
+                    let end = last_mesh && i + 1 == n;
+                    let corners = (0.0, if end { LIST_CORNER } else { 0.0 });
+                    out.push(Item::Layer { l, corners, indent: GROUP_INDENT, shared });
+                }
+            }
+            first = false;
+        }
+    }
+    out
+}
+
+/// The former complete filtered vectors and owned strings, retained only
+/// for same-artifact measurements through the ordinary item row painter.
+#[cfg(test)]
+fn former_items<'a>(
+    shown: &[&'a LayerInfo],
+    model: Option<&'a ModelInfo>,
+    open_mesh: Option<usize>,
+    painted: u32,
+    work: &mut ModelItemsWork,
+) -> Vec<Item<'a>> {
+    let Some(model) = model else { return items(shown, None, open_mesh, painted, work) };
+    let mut out = Vec::new();
+    for (set, name) in model.texture_sets.iter().enumerate() {
+        let meshes: Vec<(usize, &menrva_core::SubmeshInfo)> = model
+            .submeshes
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                work.mesh_visits += 1;
+                m.texture_set as usize == set
+            })
+            .collect();
+        work.filtered_vectors += usize::from(meshes.capacity() > 0);
+        work.filtered_entries += meshes.len();
+        work.filtered_capacity += meshes.capacity();
         if meshes.is_empty() {
             continue;
         }
-        out.push(Item::Set { name: name.clone(), first: set == 0 });
+        work.cloned_names += 1;
+        work.cloned_name_bytes += name.len();
+        out.push(Item::Set { name: ItemLabel::Former(name.clone()), first: set == 0 });
         let count = meshes.len();
         for (k, (index, m)) in meshes.into_iter().enumerate() {
             let last_mesh = k + 1 == count;
             let under = open_mesh == Some(index) && set as u32 == painted && !shown.is_empty();
             let corners = (if k == 0 { LIST_CORNER } else { 0.0 }, if last_mesh && !under { LIST_CORNER } else { 0.0 });
-            out.push(Item::Mesh { index, name: m.name.clone(), open: under, corners });
+            work.cloned_names += 1;
+            work.cloned_name_bytes += m.name.len();
+            out.push(Item::Mesh { index, name: ItemLabel::Former(m.name.clone()), open: under, corners });
             if under {
                 let n = shown.len();
                 for (i, l) in shown.iter().enumerate() {
@@ -768,7 +868,19 @@ impl Layers {
         let editors: f32 = blend_shown.values().map(|k| k * BLEND_EDITOR_HEIGHT).sum();
         self.settle_slides(ctx, &shown);
         let part = session.texture_set();
+        #[cfg(not(test))]
         let items = items(&shown, model.as_ref(), self.open_mesh, part);
+        #[cfg(test)]
+        let items = {
+            let mut work = ModelItemsWork::default();
+            let rows = if self.former_model_items {
+                former_items(&shown, model.as_ref(), self.open_mesh, part, &mut work)
+            } else {
+                items(&shown, model.as_ref(), self.open_mesh, part, &mut work)
+            };
+            self.model_items_work = work;
+            rows
+        };
         let tray_for = self.tray_for.and_then(|(owner, id)| (model.is_some() && owner == part).then_some(id));
         let item_height = |item: &Item| match item {
             Item::Set { first, .. } => SET_HEADER + if *first { 0.0 } else { SET_GAP },
@@ -866,11 +978,20 @@ impl Layers {
                         for item in &items {
                             let (l, (t, b), indent, shared) = match item {
                                 Item::Set { name, first } => {
-                                    set_header(ui, name, *first);
+                                    set_header(ui, name.as_str(), *first);
                                     continue;
                                 }
                                 Item::Mesh { index, name, open, corners } => {
-                                    self.submesh_row(ui, look, session, colours, *index, name, *open, *corners);
+                                    self.submesh_row(
+                                        ui,
+                                        look,
+                                        session,
+                                        colours,
+                                        *index,
+                                        name.as_str(),
+                                        *open,
+                                        *corners,
+                                    );
                                     ui.add_space(ROW_GAP);
                                     continue;
                                 }
@@ -3827,6 +3948,252 @@ mod tests {
         fn place(&self) -> Option<RowDrop> {
             self.layers.drag_now.as_ref().map(|n| n.place)
         }
+    }
+
+    #[test]
+    fn native_model_item_rows_borrow_exact_labels_and_stream_each_set_without_filtered_vectors() {
+        use std::fmt::Write;
+        // Actual imported sets with distinct identity and duplicate human
+        // mesh labels across the sets. Multiple real meshes share each
+        // owner; the names deliberately make the former copies substantial.
+        let (sets, per_set) = (4, 4);
+        let mesh_count = (sets - 1) * per_set + 1;
+        let mut obj = String::new();
+        for i in 0..mesh_count {
+            let x = i * 2;
+            writeln!(obj, "v {x} 0 0\nv {} 0 0\nv {x} 1 0", x + 1).unwrap();
+        }
+        obj.push_str("vt 0 0\nvt 1 0\nvt 0 1\n");
+        for i in 0..mesh_count {
+            let n = i * 3 + 1;
+            writeln!(
+                obj,
+                "o Shared object name for atlas portion {}\nusemtl Material owner number {}\nf {n}/1 {}/2 {}/3",
+                i % per_set,
+                i / per_set,
+                n + 1,
+                n + 2
+            )
+            .unwrap();
+        }
+        let session = CanvasSession::open_model(
+            obj.into_bytes(),
+            "multiple-items.obj".into(),
+            Vec::new(),
+            "Multiple material owners".into(),
+            64,
+        )
+        .unwrap();
+        let model = session.model_info().unwrap();
+        assert_eq!(model.texture_sets.len(), sets);
+        assert_eq!(model.submeshes.len(), mesh_count);
+        for set in 0..sets {
+            let expected = if set + 1 == sets { 1 } else { per_set };
+            assert_eq!(model.submeshes.iter().filter(|mesh| mesh.texture_set as usize == set).count(), expected);
+        }
+        assert_eq!(model.submeshes[0].name, model.submeshes[per_set].name);
+        session.pick_submesh(0);
+        assert_ne!(session.add_layer(), 0);
+        let layers = session.layers();
+        let shown = layers.iter().collect::<Vec<_>>();
+
+        #[derive(Debug, PartialEq)]
+        enum Trace<'a> {
+            Set(&'a str, bool),
+            Mesh(usize, &'a str, bool, (f32, f32)),
+            Layer(u64, (f32, f32), f32, bool),
+        }
+        fn trace<'a>(items: &'a [Item<'_>]) -> Vec<Trace<'a>> {
+            items
+                .iter()
+                .map(|item| match item {
+                    Item::Set { name, first } => Trace::Set(name.as_str(), *first),
+                    Item::Mesh { index, name, open, corners } => Trace::Mesh(*index, name.as_str(), *open, *corners),
+                    Item::Layer { l, corners, indent, shared } => Trace::Layer(l.id, *corners, *indent, *shared),
+                })
+                .collect()
+        }
+        let check_work = |old: ModelItemsWork, new: ModelItemsWork, model: &ModelInfo| {
+            let mesh_count = model.submeshes.len();
+            let represented = (0..model.texture_sets.len())
+                .filter(|&set| model.submeshes.iter().any(|m| m.texture_set as usize == set))
+                .count();
+            assert_eq!(old.mesh_visits, model.texture_sets.len() * mesh_count);
+            assert_eq!(new.mesh_visits, old.mesh_visits);
+            assert_eq!(old.filtered_vectors, represented);
+            assert_eq!(old.filtered_entries, mesh_count);
+            assert!(old.filtered_capacity >= old.filtered_entries);
+            assert_eq!(old.cloned_names, represented + mesh_count);
+            assert!(old.cloned_name_bytes > old.cloned_names);
+            assert_eq!(
+                (
+                    new.filtered_vectors,
+                    new.filtered_entries,
+                    new.filtered_capacity,
+                    new.cloned_names,
+                    new.cloned_name_bytes
+                ),
+                (0, 0, 0, 0, 0)
+            );
+        };
+        // Empty leading/trailing sets are a metadata-only control; the
+        // real imported model remains untouched. Keep the original header
+        // "first" flag by actual set position, even if set zero is empty.
+        let mut with_empty = model.clone();
+        with_empty.texture_sets.insert(0, "Empty first".into());
+        with_empty.texture_sets.push("Empty last".into());
+        for mesh in &mut with_empty.submeshes {
+            mesh.texture_set += 1;
+        }
+        for info in [&model, &with_empty] {
+            for open in std::iter::once(None).chain((0..=info.submeshes.len()).map(Some)) {
+                for painted in 0..=info.texture_sets.len() as u32 {
+                    for shown in [&shown[..], &shown[..0]] {
+                        let mut old_work = ModelItemsWork::default();
+                        let mut new_work = ModelItemsWork::default();
+                        let old = former_items(shown, Some(info), open, painted, &mut old_work);
+                        let new = items(shown, Some(info), open, painted, &mut new_work);
+                        assert_eq!(trace(&old), trace(&new));
+                        check_work(old_work, new_work, info);
+                        for item in &new {
+                            match item {
+                                Item::Set { name: ItemLabel::Borrowed(name), .. } => {
+                                    assert!(info.texture_sets.iter().any(|source| std::ptr::eq(source.as_str(), *name)))
+                                }
+                                Item::Mesh { index, name: ItemLabel::Borrowed(name), .. } => {
+                                    assert!(std::ptr::eq(info.submeshes[*index].name.as_str(), *name))
+                                }
+                                Item::Layer { l, .. } => assert!(shown.iter().any(|source| std::ptr::eq(*source, *l))),
+                                _ => panic!("new painter copied a model label"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Ordinary 2-D rows use the unchanged nonmodel order/shape.
+        let mut a = ModelItemsWork::default();
+        let mut b = ModelItemsWork::default();
+        let former_2d = former_items(&shown, None, Some(0), 0, &mut a);
+        let current_2d = items(&shown, None, Some(0), 0, &mut b);
+        assert_eq!(trace(&former_2d), trace(&current_2d));
+        assert_eq!(a, b);
+        assert_eq!(b, ModelItemsWork::default());
+
+        // Compare both exact item builders inside the same native row
+        // painter with real current model/part changes, not screenshots
+        // synthesized from metadata. Names and rectangles come from actual
+        // painted shapes; mesh geometry is compared independently of its
+        // context-local texture ID.
+        #[derive(Debug, PartialEq)]
+        enum Paint {
+            Text(Rect, Pos2, String, Vec<String>, Vec2, Color32, Option<Color32>, f32, f32, egui::Stroke),
+            Mesh(Rect, Vec<([u32; 2], [u32; 2], [u8; 4])>, Vec<u32>),
+            Other(Rect, egui::Shape),
+        }
+        fn paint(out: &egui::FullOutput) -> Vec<Paint> {
+            fn visit(clip: Rect, shape: &egui::Shape, out: &mut Vec<Paint>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            visit(clip, shape, out);
+                        }
+                    }
+                    egui::Shape::Text(text) => out.push(Paint::Text(
+                        clip,
+                        text.pos,
+                        text.galley.text().to_owned(),
+                        text.galley.rows.iter().map(|row| row.row.text()).collect(),
+                        text.galley.size(),
+                        text.fallback_color,
+                        text.override_text_color,
+                        text.opacity_factor,
+                        text.angle,
+                        text.underline,
+                    )),
+                    egui::Shape::Mesh(mesh) => out.push(Paint::Mesh(
+                        clip,
+                        mesh.vertices
+                            .iter()
+                            .map(|v| {
+                                (
+                                    [v.pos.x.to_bits(), v.pos.y.to_bits()],
+                                    [v.uv.x.to_bits(), v.uv.y.to_bits()],
+                                    v.color.to_array(),
+                                )
+                            })
+                            .collect(),
+                        mesh.indices.clone(),
+                    )),
+                    shape => out.push(Paint::Other(clip, shape.clone())),
+                }
+            }
+            let mut shapes = Vec::new();
+            for item in &out.shapes {
+                visit(item.clip_rect, &item.shape, &mut shapes);
+            }
+            shapes
+        }
+        let mut former = PanelRun::unshown(std::sync::Arc::clone(&session));
+        former.layers.former_model_items = true;
+        let mut borrowed = PanelRun::unshown(std::sync::Arc::clone(&session));
+        for index in [0, per_set - 1, per_set, 2 * per_set, model.submeshes.len() - 1] {
+            session.pick_submesh(index as u32);
+            assert_eq!(session.texture_set(), model.submeshes[index].texture_set);
+            former.layers.follow_picked_mesh(&session, &mut former.colours);
+            borrowed.layers.follow_picked_mesh(&session, &mut borrowed.colours);
+            assert_eq!(former.layers.open_mesh, Some(index));
+            assert_eq!(borrowed.layers.open_mesh, Some(index));
+            let originals = session.layers();
+            let edits = session.edits();
+            for _ in 0..12 {
+                former.frame(Vec::new());
+                borrowed.frame(Vec::new());
+            }
+            for _ in 0..2 {
+                let mut old = former.frame_output(Vec::new());
+                let mut new = borrowed.frame_output(Vec::new());
+                check_work(former.layers.model_items_work, borrowed.layers.model_items_work, &model);
+                assert_eq!(former.layers.last_rows, borrowed.layers.last_rows);
+                assert_eq!(paint(&old), paint(&new));
+                assert!(originals.iter().any(|l| borrowed.row(l.id).is_positive()));
+                old.textures_delta.clear();
+                new.textures_delta.clear();
+            }
+            assert_eq!(session.layers(), originals);
+            assert_eq!(session.edits(), edits);
+            assert_eq!(session.model_info().unwrap(), model);
+        }
+        // Back to the first visible owner; click an actual second mesh's
+        // painted name, not a synthetic row ID or a duplicate name in
+        // another texture set.
+        session.pick_submesh(0);
+        borrowed.layers.follow_picked_mesh(&session, &mut borrowed.colours);
+        for _ in 0..8 {
+            borrowed.frame(Vec::new());
+        }
+        let mut out = borrowed.frame_output(Vec::new());
+        let name = &model.submeshes[1].name;
+        fn visible_name(shape: &egui::Shape, clip: Rect, name: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| visible_name(s, clip, name)),
+                egui::Shape::Text(text) if text.galley.text() == name => {
+                    let at = text.pos + vec2(2.0, text.galley.size().y / 2.0);
+                    clip.contains(at).then_some(at)
+                }
+                _ => None,
+            }
+        }
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|s| visible_name(&s.shape, s.clip_rect, name))
+            .expect("actual first-set mesh name");
+        out.textures_delta.clear();
+        borrowed.tap(at);
+        assert_eq!(session.active_submeshes(), [1]);
+        assert_eq!(session.texture_set(), 0);
+        assert_eq!(borrowed.layers.open_mesh, Some(1));
     }
 
     #[test]
