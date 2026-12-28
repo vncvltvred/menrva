@@ -78,50 +78,86 @@ struct PrefilterUniform {
     texels: f32,
 }
 
+/// As in Equirect::halved, both dimensions are halved down to at least one.
+fn panorama_level_count(width: u32, height: u32) -> u32 {
+    width.max(height).max(1).ilog2() + 1
+}
+
+/// Give each exact source level to its consumer in the original order. Only
+/// the current RGB level and one local half-word scratch survive the upload;
+/// the previous RGB level is released as soon as the next is made.
+fn panorama_levels(mut e: Equirect, mut visit: impl FnMut(u32, u32, u32, &[u16])) {
+    let mut halves = Vec::with_capacity(e.pixels.len() * 4);
+    let mut level = 0;
+    loop {
+        halves.clear();
+        halves.extend(e.pixels.iter().flat_map(|p| [to_half(p[0]), to_half(p[1]), to_half(p[2]), to_half(1.0)]));
+        visit(level, e.width, e.height, &halves);
+        if e.width <= 1 && e.height <= 1 {
+            break;
+        }
+        e = e.halved();
+        level += 1;
+    }
+}
+
+fn panorama_texture(gpu: &Gpu, width: u32, height: u32, levels: u32) -> wgpu::Texture {
+    gpu.texture(&wgpu::TextureDescriptor {
+        label: Some("environment panorama"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: levels,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn write_panorama_level(gpu: &Gpu, source: &wgpu::Texture, level: u32, width: u32, height: u32, halves: &[u16]) {
+    gpu.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: source,
+            mip_level: level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(halves),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 8), rows_per_image: Some(height) },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+}
+
+fn upload_panorama(gpu: &Gpu, panorama: Equirect) -> wgpu::Texture {
+    let source =
+        panorama_texture(gpu, panorama.width, panorama.height, panorama_level_count(panorama.width, panorama.height));
+    panorama_levels(panorama, |level, width, height, halves| {
+        // Queue::write_texture copies these words to staging memory before
+        // returning, so the next level may reuse the local CPU allocation.
+        write_panorama_level(gpu, &source, level, width, height, halves);
+    });
+    source
+}
+
 impl Lighting {
     /// The light of `panorama` (linear RGB).
     pub fn new(gpu: &Gpu, panorama: &Equirect) -> Lighting {
+        Self::with_panorama_upload(gpu, panorama, upload_panorama)
+    }
+
+    fn with_panorama_upload(
+        gpu: &Gpu,
+        panorama: &Equirect,
+        upload: impl FnOnce(&Gpu, Equirect) -> wgpu::Texture,
+    ) -> Lighting {
         let device = &gpu.device;
         let panorama = panorama.at_most(PANORAMA_WIDTH);
         let sh = panorama.irradiance_sh().map(|c| [c[0], c[1], c[2], 0.0]);
+        let texels = (panorama.width * panorama.height) as f32;
 
         // the panorama with its own smaller levels, for the prefilter to read coarser where a
         // sample stands for more of the sphere
-        let mut levels = vec![panorama.clone()];
-        while let Some(last) = levels.last()
-            && (last.width > 1 || last.height > 1)
-        {
-            levels.push(last.halved());
-        }
-        let source = gpu.texture(&wgpu::TextureDescriptor {
-            label: Some("environment panorama"),
-            size: wgpu::Extent3d { width: panorama.width, height: panorama.height, depth_or_array_layers: 1 },
-            mip_level_count: levels.len() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        for (level, e) in levels.iter().enumerate() {
-            let halves: Vec<u16> =
-                e.pixels.iter().flat_map(|p| [to_half(p[0]), to_half(p[1]), to_half(p[2]), to_half(1.0)]).collect();
-            gpu.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &source,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice(&halves),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(e.width * 8),
-                    rows_per_image: Some(e.height),
-                },
-                wgpu::Extent3d { width: e.width, height: e.height, depth_or_array_layers: 1 },
-            );
-        }
+        let source = upload(gpu, panorama);
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("environment panorama"),
@@ -213,7 +249,6 @@ impl Lighting {
             multiview_mask: None,
             cache: None,
         });
-        let texels = (panorama.width * panorama.height) as f32;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("prefilter") });
         for level in 0..CUBE_LEVELS {
             let side = (CUBE_SIDE >> level).max(1);
@@ -281,6 +316,174 @@ impl Lighting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Former exact full-stack producer. Keep its traversal and half-word
+    // conversion independently of the streaming callback.
+    fn former_panorama_levels(panorama: &Equirect) -> Vec<Equirect> {
+        let mut levels = vec![panorama.clone()];
+        while let Some(last) = levels.last()
+            && (last.width > 1 || last.height > 1)
+        {
+            levels.push(last.halved());
+        }
+        levels
+    }
+
+    fn former_level_words(e: &Equirect) -> Vec<u16> {
+        e.pixels.iter().flat_map(|p| [to_half(p[0]), to_half(p[1]), to_half(p[2]), to_half(1.0)]).collect()
+    }
+
+    fn former_panorama_upload(gpu: &Gpu, panorama: Equirect) -> wgpu::Texture {
+        let levels = former_panorama_levels(&panorama);
+        let source = panorama_texture(gpu, panorama.width, panorama.height, levels.len() as u32);
+        for (level, e) in levels.iter().enumerate() {
+            let halves = former_level_words(e);
+            write_panorama_level(gpu, &source, level as u32, e.width, e.height, &halves);
+        }
+        source
+    }
+
+    fn patterned_panorama(width: u32, height: u32, phase: u32) -> Equirect {
+        Equirect {
+            width,
+            height,
+            pixels: (0..width * height)
+                .map(|i| {
+                    let (x, y) = (i % width, i / width);
+                    [
+                        ((x * 17 + y * 31 + phase * 7) % 47) as f32 / 13.0,
+                        ((x * 29 + y * 11 + phase * 23) % 53) as f32 / 31.0,
+                        ((x * 7 + y * 19 + phase * 13) % 59) as f32 / 27.0,
+                    ]
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn streamed_panorama_levels_match_every_former_half_word_and_keep_one_scratch() {
+        // Count and shape, including dimensions not divisible by powers of
+        // two, axes collapsing at different levels, and the full width cap.
+        for width in 1u32..=129 {
+            for height in 1u32..=129 {
+                let (mut w, mut h, mut former) = (width, height, 1);
+                while w > 1 || h > 1 {
+                    w = (w / 2).max(1);
+                    h = (h / 2).max(1);
+                    former += 1;
+                }
+                assert_eq!(panorama_level_count(width, height), former);
+            }
+        }
+        for (width, height) in
+            [(1, 1), (1, 17), (17, 1), (3, 5), (8, 4), (37, 19), (9, 65), (9, 2051), (1024, 512), (2051, 9)]
+        {
+            // New same-sized owner on the second pass and return to the first. No
+            // cross-panorama cache or stale scratch tail is admissible.
+            let mut first_words = None;
+            for phase in [1, 2, 1] {
+                let input = patterned_panorama(width, height, phase);
+                let panorama = input.at_most(PANORAMA_WIDTH);
+                let expected = former_panorama_levels(&panorama);
+                assert_eq!(panorama_level_count(panorama.width, panorama.height) as usize, expected.len());
+                let mut count = 0;
+                let mut allocation = None;
+                panorama_levels(panorama, |level, w, h, words| {
+                    assert_eq!(level as usize, count);
+                    let e = &expected[count];
+                    assert_eq!((w, h), (e.width, e.height));
+                    assert_eq!(words.len(), (w * h * 4) as usize);
+                    assert_eq!(
+                        words,
+                        former_level_words(e).as_slice(),
+                        "{width}×{height}, phase {phase}, level {level}"
+                    );
+                    let address = words.as_ptr();
+                    assert_eq!(*allocation.get_or_insert(address), address, "one local full-size scratch allocation");
+                    if level == 0 {
+                        if let Some(first) = first_words {
+                            assert_ne!(words[..4], first, "same-sized different source must be encoded afresh");
+                        }
+                        first_words = Some(<[u16; 4]>::try_from(&words[..4]).unwrap());
+                    }
+                    count += 1;
+                });
+                assert_eq!(count, expected.len());
+            }
+        }
+        // Explicit signed zero, subnormal, half-boundary, over-range and
+        // non-finite CPU conversions are still the original to_half path.
+        // These are not submitted as a physical environment to the GPU.
+        let specials = Equirect {
+            width: 3,
+            height: 2,
+            pixels: vec![
+                [-0.0, f32::from_bits(1), 2.0f32.powi(-24)],
+                [1.0 + 2.0f32.powi(-11), 65504.0, 70000.0],
+                [f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+                [0.25, 0.5, 1.0],
+                [-1.0, -2.0, -3.0],
+                [16.0, 32.0, 64.0],
+            ],
+        };
+        let expected = former_panorama_levels(&specials);
+        panorama_levels(specials, |level, _, _, words| {
+            assert_eq!(words, former_level_words(&expected[level as usize]).as_slice());
+        });
+    }
+
+    #[test]
+    fn streamed_panorama_preserves_actual_prefiltered_model_pixels() {
+        use crate::MeshView;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE STREAMED PANORAMA GPU");
+        };
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n",
+            None,
+        )
+        .unwrap();
+        let mut view = MeshView::with_samples(&gpu, &mesh, 32, wgpu::TextureFormat::Rgba8Unorm, 1);
+        view.set_base(&gpu, 0, [0.75, 0.49, 0.31]);
+        view.lights.clear();
+        let panorama = patterned_panorama(37, 19, 1);
+        let former = Lighting::with_panorama_upload(&gpu, &panorama, former_panorama_upload);
+        let streamed = Lighting::new(&gpu, &panorama);
+        assert_eq!(former.sh.map(|c| c.map(f32::to_bits)), streamed.sh.map(|c| c.map(f32::to_bits)));
+        let copy = |light: &Lighting| Lighting {
+            cube_view: light.cube_view.clone(),
+            _cube: light._cube.clone(),
+            table_view: light.table_view.clone(),
+            _table: light._table.clone(),
+            sh: light.sh,
+        };
+        let clear = [0.12, 0.18, 0.22, 0.0];
+        view.show_environment(&gpu, false);
+        view.set_material(&gpu, 0, 0.35, 1.0);
+        view.orbit = view.upright_orbit(0.0, 0.0, 6.0);
+        let default = view.picture(&gpu, 81, 65, clear).unwrap();
+        view.set_lighting(&gpu, copy(&streamed));
+        let lit = view.picture(&gpu, 81, 65, clear).unwrap();
+        assert_ne!(default, lit, "the new environment actually contributes to rendered material");
+        for roughness in [0.045, 0.35, 1.0] {
+            for metallic in [0.0, 1.0] {
+                view.set_material(&gpu, 0, roughness, metallic);
+                for (yaw, pitch, w, h) in [(0.0, 0.0, 81, 65), (0.63, 0.29, 97, 71)] {
+                    view.orbit = view.upright_orbit(yaw, pitch, 6.0);
+                    for backdrop in [false, true] {
+                        view.show_environment(&gpu, backdrop);
+                        view.set_lighting(&gpu, copy(&former));
+                        let a = view.picture(&gpu, w, h, clear).unwrap();
+                        view.set_lighting(&gpu, copy(&streamed));
+                        let b = view.picture(&gpu, w, h, clear).unwrap();
+                        assert_eq!(a, b, "full RGBA {roughness}/{metallic}/{yaw}/{backdrop}");
+                        assert!(b.chunks_exact(4).any(|p| p[3] == 255));
+                    }
+                }
+            }
+        }
+        assert_eq!(gpu.errors(), 0);
+    }
 
     #[test]
     fn fixed_brdf_half_table_matches_every_former_word_and_reuses_immutable_owner() {
