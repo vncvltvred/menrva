@@ -35,7 +35,8 @@ if rpm -q menrva-webview; then echo 'optional webview installed without request'
 verify_installed_release /usr/bin/menrva "$version"
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
 test -f /usr/share/mime/packages/hex.vncvltvred.menrva.xml
-test ! -e /usr/bin/procraft && test ! -L /usr/bin/procraft
+test ! -e /usr/bin/procraft
+test ! -L /usr/bin/procraft
 install_native "$web"
 test "$(rpm -q --qf "$identity" menrva-webview)" = "$web_id"
 library="$(rpm -ql menrva-webview | grep -E '/lib(64)?/menrva/libprocraft_web_view[.]so$')"
@@ -60,7 +61,8 @@ rpm -V menrva menrva-webview
 
 rpm -e menrva-webview
 if rpm -q menrva-webview; then echo 'optional webview still installed' >&2; exit 1; fi
-test ! -e "$library" && test ! -L "$library"
+test ! -e "$library"
+test ! -L "$library"
 test "$(rpm -q --qf "$identity" menrva)" = "$main_id"
 rpm -V menrva
 /usr/bin/menrva --verify-release "$version"
@@ -68,8 +70,12 @@ desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
 
 rpm -e menrva
 if rpm -q menrva; then echo 'main package still installed' >&2; exit 1; fi
-test ! -e /usr/bin/menrva && test ! -L /usr/bin/menrva
-test ! -e /usr/bin/procraft && test ! -L /usr/bin/procraft
-test ! -e /usr/share/applications/hex.vncvltvred.menrva.desktop && test ! -L /usr/share/applications/hex.vncvltvred.menrva.desktop
-test ! -e /usr/share/mime/packages/hex.vncvltvred.menrva.xml && test ! -L /usr/share/mime/packages/hex.vncvltvred.menrva.xml
+test ! -e /usr/bin/menrva
+test ! -L /usr/bin/menrva
+test ! -e /usr/bin/procraft
+test ! -L /usr/bin/procraft
+test ! -e /usr/share/applications/hex.vncvltvred.menrva.desktop
+test ! -L /usr/share/applications/hex.vncvltvred.menrva.desktop
+test ! -e /usr/share/mime/packages/hex.vncvltvred.menrva.xml
+test ! -L /usr/share/mime/packages/hex.vncvltvred.menrva.xml
 printf 'Native RPM install, exact identity, optional dependency closure/erase refusal, optional-only then main removal and release-version checks passed. GUI and hardware not tested.\n' > "$out/qualification.txt"
