@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Publish deterministic, verified Menrva portable tarballs from one staged tree."""
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -34,27 +35,63 @@ def inventory(root: Path):
             raise ValueError(f"unsupported payload entry: {rel}")
     return entries
 
+class TarReader:
+    """Track the last logical tar block while gzip verifies its own framing."""
+    def __init__(self, source):
+        self.source = source
+        self.last_zero_block = False
+
+    def read(self, size=-1):
+        data = self.source.read(size)
+        self.last_zero_block = len(data) == tarfile.BLOCKSIZE and not any(data)
+        return data
+
+    def tell(self):
+        return self.source.tell()
+
+    def seek(self, *args):
+        self.last_zero_block = False
+        return self.source.seek(*args)
+
+
 def verify(archive, expected, epoch):
     seen = set()
-    with tarfile.open(archive, "r|gz") as tar:
-        for member in tar:
-            name = member.name
-            if name in seen or name not in expected:
-                raise ValueError(f"unexpected/duplicate archive member: {name}")
-            seen.add(name)
-            kind, size, digest, mode = expected[name]
-            if (member.uid, member.gid, member.mtime, member.mode & 0o7777) != (0,0,epoch,mode):
-                raise ValueError(f"non-normalized archive metadata: {name}")
-            if kind == "d":
-                if not member.isdir(): raise ValueError(f"not a directory: {name}")
-            else:
-                if not member.isfile() or member.size != size:
-                    raise ValueError(f"invalid regular file: {name}")
-                f = tar.extractfile(member)
-                if f is None or hash_stream(f) != digest:
-                    raise ValueError(f"payload differs: {name}")
-    if seen != expected.keys():
-        raise ValueError("incomplete payload archive")
+    # tarfile's r|gz stream can stop at the tar end marker without validating
+    # the gzip trailer. Use GzipFile explicitly and drain through its EOF, which
+    # validates the CRC and uncompressed length of every compressed member.
+    # https://docs.python.org/3/library/gzip.html
+    with gzip.open(archive, "rb") as source:
+        reader = TarReader(source)
+        with tarfile.open(fileobj=reader, mode="r:") as tar:
+            for member in tar:
+                name = member.name
+                if name in seen or name not in expected:
+                    raise ValueError(f"unexpected/duplicate archive member: {name}")
+                seen.add(name)
+                kind, size, digest, mode = expected[name]
+                if (member.uid, member.gid, member.mtime, member.mode & 0o7777) != (0,0,epoch,mode):
+                    raise ValueError(f"non-normalized archive metadata: {name}")
+                if kind == "d":
+                    if not member.isdir(): raise ValueError(f"not a directory: {name}")
+                else:
+                    if not member.isfile() or member.size != size:
+                        raise ValueError(f"invalid regular file: {name}")
+                    f = tar.extractfile(member)
+                    if f is None or hash_stream(f) != digest:
+                        raise ValueError(f"payload differs: {name}")
+            if seen != expected.keys():
+                raise ValueError("incomplete payload archive")
+            # The parser has consumed the first logical all-zero end block,
+            # not merely encountered an unreadable or invalid next header.
+            if not reader.last_zero_block or reader.tell() != tar.offset + tarfile.BLOCKSIZE:
+                raise ValueError("missing portable tar end block")
+        padding = 0
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            if chunk.strip(b"\0"):
+                raise ValueError("nonzero portable tar end padding")
+            padding += len(chunk)
+        if padding < tarfile.BLOCKSIZE or padding % tarfile.BLOCKSIZE:
+            raise ValueError("incomplete portable tar end padding")
 
 def create(root: Path, output: Path, epoch: int):
     if root.is_symlink() or not root.is_dir():

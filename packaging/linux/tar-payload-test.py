@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 import importlib.util
+import gzip
+import io
+import subprocess
+import tarfile
 import os
 from pathlib import Path
 import tempfile
@@ -24,6 +28,54 @@ with tempfile.TemporaryDirectory() as t:
         os.utime(f,(9999,9999))
         f.chmod(0o777 if f.is_dir() or f.parent.name=="bin" else 0o666)
     m.create(root,output,1000); assert output.read_bytes()==first
+    # Matching tar members are insufficient if the compressed frame or final
+    # tar records are damaged. Exercise both verify and the actual publication
+    # path with a mocked gzip producer returning the exact malformed bytes.
+    raw = gzip.decompress(first)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        list(archive)
+        end = archive.offset
+    assert raw[end:end+1024] == b"\0"*1024
+    bad_crc = first[:-8] + bytes([first[-8] ^ 1]) + first[-7:]
+    mutations = {
+        "missing-trailer": first[:-8],
+        "missing-final-byte": first[:-1],
+        "wrong-crc": bad_crc,
+        "trailing-garbage": first+b"not-a-gzip-member",
+        "missing-tar-end": gzip.compress(raw[:end], mtime=0),
+        "one-tar-end-block": gzip.compress(raw[:end+512], mtime=0),
+        "nonzero-first-end": gzip.compress(raw[:end]+b"X"+raw[end+1:], mtime=0),
+        "nonzero-tail": gzip.compress(raw[:end+1024]+b"X"+raw[end+1025:], mtime=0),
+    }
+    expected = m.inventory(root)
+    m.verify(output, expected, 1000)
+    for label, content in mutations.items():
+        artifact = base / (label + ".gz")
+        artifact.write_bytes(content)
+        try:
+            m.verify(artifact, expected, 1000)
+        except (ValueError, OSError, EOFError, tarfile.TarError):
+            pass
+        else:
+            raise AssertionError("accepted invalid archive " + label)
+        original_run = m.subprocess.run
+        def producer(cmd, *, stdin, stdout):
+            assert cmd == ["gzip","-n","-6"]
+            stdin.read()  # drain the real producer so its successful exit is independent
+            stdout.write(content)
+            return subprocess.CompletedProcess(cmd, 0)
+        try:
+            m.subprocess.run = producer
+            try:
+                m.create(root, output, 1000)
+            except (ValueError, OSError, EOFError, tarfile.TarError):
+                pass
+            else:
+                raise AssertionError("published invalid archive " + label)
+        finally:
+            m.subprocess.run = original_run
+        assert output.read_bytes()==first and not list(base.glob(".portable-*")), label
+    print("Eight corrupt compressed/tar framing cases refused in verify and publication.")
     bad=root/"foreign"
     bad.symlink_to("/etc/passwd")
     try:m.create(root,output,1000)
