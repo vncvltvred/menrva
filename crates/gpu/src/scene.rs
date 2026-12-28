@@ -412,10 +412,17 @@ struct PartGpu {
     mips: Option<Levels>,
 }
 
+/// One immutable destination subresource in an albedo chain, and at most
+/// one binding of the exact source view that copies/filters into it.
+struct MipLevel {
+    target: wgpu::TextureView,
+    from: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+}
+
 /// An albedo's copy with its smaller levels: each level's view, all of them, and the albedo they
 /// were last made from.
 struct Levels {
-    each: Vec<wgpu::TextureView>,
+    each: Vec<MipLevel>,
     all: wgpu::TextureView,
     of: Option<wgpu::TextureView>,
     // Only native tests need direct subresource readback of the real chain.
@@ -1384,6 +1391,12 @@ impl MeshView {
         // (its levels no longer kept as the albedo changes)
         if let Some(levels) = p.mips.as_mut() {
             levels.of = None;
+            // No longer showing a filtered copy of that external source.
+            // Release its binding too; the internal mip views remain owned
+            // by this same chain for its eventual reuse.
+            if let Some(first) = levels.each.first_mut() {
+                first.from = None;
+            }
         }
         p.bind = part_bind(&gpu.device, &self.part_layout, &self.sampler, &p.views, &p.uniform);
     }
@@ -1465,12 +1478,13 @@ impl MeshView {
                 view_formats: &[],
             });
             let each = (0..count)
-                .map(|level| {
-                    texture.create_view(&wgpu::TextureViewDescriptor {
+                .map(|level| MipLevel {
+                    target: texture.create_view(&wgpu::TextureViewDescriptor {
                         base_mip_level: level,
                         mip_level_count: Some(1),
                         ..Default::default()
-                    })
+                    }),
+                    from: None,
                 })
                 .collect();
             Levels {
@@ -1490,7 +1504,7 @@ impl MeshView {
         // texel can overlap two target texels when either extent is odd.
         let mut source = albedo;
         let mut previous_size = side;
-        for (level, target) in levels.each.iter().enumerate() {
+        for (level, MipLevel { target, from }) in levels.each.iter_mut().enumerate() {
             let size = side.checked_shr(level as u32).unwrap_or(0).max(1);
             let full = IRect::from_size(size, size);
             for r in &mut rects {
@@ -1507,7 +1521,7 @@ impl MeshView {
             self.texels_drawn += rects.iter().map(|r| r.area()).sum::<u64>();
             let load =
                 if rects.contains(&full) { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
-            let bind = mipper.bind(gpu, source);
+            let bind = mipper.keep_bind(gpu, from, source);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("albedo level"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1522,7 +1536,7 @@ impl MeshView {
                 multiview_mask: None,
             });
             pass.set_pipeline(if level == 0 { &mipper.copy } else { &mipper.halve });
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, bind, &[]);
             draw_within(&mut pass, &rects);
             drop(pass);
             source = target;
@@ -3722,6 +3736,8 @@ struct Mipper {
     copy: wgpu::RenderPipeline,
     halve: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    #[cfg(test)]
+    bind_creations: usize,
 }
 
 impl Mipper {
@@ -3776,15 +3792,45 @@ impl Mipper {
                 cache: None,
             })
         };
-        Mipper { copy: pipeline("fs_copy"), halve: pipeline("fs_halve"), layout }
+        Mipper {
+            copy: pipeline("fs_copy"),
+            halve: pipeline("fs_halve"),
+            layout,
+            #[cfg(test)]
+            bind_creations: 0,
+        }
     }
 
-    fn bind(&self, gpu: &Gpu, source: &wgpu::TextureView) -> wgpu::BindGroup {
-        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("albedo level"),
-            layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) }],
-        })
+    /// The same Mipper layout and source view have exactly the same
+    /// binding, even as ordered writes change the source's pixels. Only
+    /// the first level may have an external source; the following levels
+    /// always read their same preceding subresource in this chain.
+    fn keep_bind<'a>(
+        &mut self,
+        gpu: &Gpu,
+        slot: &'a mut Option<(wgpu::TextureView, wgpu::BindGroup)>,
+        source: &wgpu::TextureView,
+    ) -> &'a wgpu::BindGroup {
+        if slot.as_ref().is_some_and(|(held, _)| held != source) {
+            *slot = None;
+        }
+        &slot
+            .get_or_insert_with(|| {
+                let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("albedo level"),
+                    layout: &self.layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(source),
+                    }],
+                });
+                #[cfg(test)]
+                {
+                    self.bind_creations += 1;
+                }
+                (source.clone(), bind)
+            })
+            .1
     }
 }
 
@@ -6007,6 +6053,7 @@ mod tests {
             });
             let v = input.create_view(&Default::default());
             let mut m = MeshView::with_samples(&gpu, &mesh, side, ALBEDO, 1);
+            m.show_environment(&gpu, false);
             let mut pixels = vec![0u8; (side * side * 4) as usize];
             for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
                 // Nontrivial encoded premult bytes; no sRGB conversion in this fix.
@@ -6025,17 +6072,35 @@ mod tests {
                     size,
                 )
             };
-            let update = |m: &mut MeshView, changed: Option<&[IRect]>| {
+            let update = |m: &mut MeshView, source: &wgpu::TextureView, changed: Option<&[IRect]>| {
                 let mut e = gpu
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("actual mip update") });
-                m.set_albedo_filtered(&gpu, &mut e, 0, &v, changed);
+                m.set_albedo_filtered(&gpu, &mut e, 0, source, changed);
                 gpu.queue.submit([e.finish()]);
             };
+            let bind_count = |m: &MeshView| m.mipper.as_ref().unwrap().bind_creations;
+            let binds = |m: &MeshView| -> Vec<wgpu::BindGroup> {
+                let levels = m.parts[0].mips.as_ref().unwrap();
+                levels.each.iter().map(|l| l.from.as_ref().unwrap().1.clone()).collect()
+            };
+            let source_keys = |m: &MeshView| -> Vec<wgpu::TextureView> {
+                let levels = m.parts[0].mips.as_ref().unwrap();
+                levels.each.iter().map(|l| l.from.as_ref().unwrap().0.clone()).collect()
+            };
+            let n = side.ilog2() as usize + 1;
             upload(&pixels);
-            update(&mut m, None);
+            update(&mut m, &v, None);
             let initial = read_levels(&gpu, &m, side);
             compare(&initial, &pixels, side);
+            assert_eq!(bind_count(&m), n);
+            let initial_binds = binds(&m);
+            let initial_keys = source_keys(&m);
+            assert_eq!(initial_keys[0], v);
+            let levels = m.parts[0].mips.as_ref().unwrap();
+            for (key, prior) in initial_keys[1..].iter().zip(&levels.each) {
+                assert_eq!(key, &prior.target);
+            }
             // Change only the last original column and row. Their descendants
             // must still be included in the actual dirty chain at odd sizes.
             for y in 0..side {
@@ -6054,22 +6119,128 @@ mod tests {
             let end = side as i32;
             let dirty = [IRect::new(edge, 0, end, end), IRect::new(0, edge, end, end)];
             let mark = m.texels_drawn();
-            update(&mut m, Some(&dirty));
+            update(&mut m, &v, Some(&dirty));
             let dirty_work = m.texels_drawn() - mark;
             let incremental = read_levels(&gpu, &m, side);
             compare(&incremental, &pixels, side);
+            assert_eq!(bind_count(&m), n, "same actual source view with new pixels needs no new mip bindings");
+            assert_eq!(binds(&m), initial_binds);
+            assert_eq!(source_keys(&m), initial_keys);
+            let incremental_picture = m.picture(&gpu, 81, 65, [0.0; 4]).unwrap();
+            assert!(incremental_picture.chunks_exact(4).any(|p| p[3] == 255));
             // Last mip is one texel: both edge channels must survive.
             let last = incremental.last().unwrap();
             assert_eq!(last.len(), 4);
             assert!(last[0] > 0 && last[1] > 0);
             assert_ne!(incremental[1], initial[1]);
+            // The former eager operation made one fresh binding per visited
+            // destination. Release the retained bindings for that exact
+            // comparator on the same texture owner and same dirty pass.
+            for level in &mut m.parts[0].mips.as_mut().unwrap().each {
+                level.from = None;
+            }
             let mark = m.texels_drawn();
-            update(&mut m, None);
+            update(&mut m, &v, Some(&dirty));
+            assert_eq!(m.texels_drawn() - mark, dirty_work);
+            assert_eq!(bind_count(&m), 2 * n);
+            assert_eq!(read_levels(&gpu, &m, side), incremental);
+            assert_eq!(m.picture(&gpu, 81, 65, [0.0; 4]).unwrap(), incremental_picture);
+            let eager_binds = binds(&m);
+            assert!(eager_binds.iter().zip(&initial_binds).all(|(a, b)| a != b));
+            assert_eq!(source_keys(&m), initial_keys);
+
+            let mark = m.texels_drawn();
+            update(&mut m, &v, None);
             let full_work = m.texels_drawn() - mark;
             let full = read_levels(&gpu, &m, side);
             assert_eq!(full, incremental, "actual odd dirty/full chain parity");
             assert!(dirty_work < full_work, "fix must not disable incremental mips");
-            eprintln!("MODEL MIP {side}: actual dirty {dirty_work} vs full {full_work} texels");
+            assert_eq!(bind_count(&m), 2 * n);
+            assert_eq!(binds(&m), eager_binds);
+            let mark = m.texels_drawn();
+            update(&mut m, &v, Some(&[]));
+            assert_eq!(m.texels_drawn(), mark);
+            assert_eq!(bind_count(&m), 2 * n);
+
+            // An equal-byte, separately created view cannot inherit the
+            // external binding or the same-source dirty admission. All
+            // previous internal mip subresources are still the same.
+            let equal_view = input.create_view(&Default::default());
+            assert_ne!(equal_view, v);
+            let mark = m.texels_drawn();
+            update(&mut m, &equal_view, Some(&[]));
+            assert_eq!(m.texels_drawn() - mark, full_work);
+            assert_eq!(bind_count(&m), 2 * n + 1);
+            let equal_binds = binds(&m);
+            assert_ne!(equal_binds[0], eager_binds[0]);
+            assert_eq!(equal_binds[1..], eager_binds[1..]);
+            assert_eq!(source_keys(&m)[0], equal_view);
+            assert_eq!(read_levels(&gpu, &m, side), full);
+
+            // A genuinely different external texture with different bytes
+            // must likewise get a new first binding and a whole correct
+            // chain, despite the caller offering the empty dirty list.
+            let replacement_pixels = [207u8, 89, 11, 255].repeat((side * side) as usize);
+            let replacement = gpu.texture_with_data(
+                &wgpu::TextureDescriptor {
+                    label: Some("replacement external mip owner"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: ALBEDO,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                &replacement_pixels,
+            );
+            let next = replacement.create_view(&Default::default());
+            let mark = m.texels_drawn();
+            update(&mut m, &next, Some(&[]));
+            assert_eq!(m.texels_drawn() - mark, full_work);
+            assert_eq!(bind_count(&m), 2 * n + 2);
+            let next_binds = binds(&m);
+            assert_ne!(next_binds[0], equal_binds[0]);
+            assert_eq!(next_binds[1..], equal_binds[1..]);
+            assert_eq!(source_keys(&m)[0], next);
+            let replaced = read_levels(&gpu, &m, side);
+            compare(&replaced, &replacement_pixels, side);
+            assert_ne!(replaced, full);
+            let replacement_picture = m.picture(&gpu, 81, 65, [0.0; 4]).unwrap();
+            assert_ne!(replacement_picture, incremental_picture);
+
+            // A direct view revokes the filtered external receipt and its
+            // binding, but keeps the already-owned internal chain views.
+            m.set_albedo_view(&gpu, 0, &next);
+            let levels = m.parts[0].mips.as_ref().unwrap();
+            assert!(levels.of.is_none());
+            assert!(levels.each[0].from.is_none());
+            assert_eq!(
+                levels.each[1..].iter().map(|l| l.from.as_ref().unwrap().1.clone()).collect::<Vec<_>>(),
+                next_binds[1..]
+            );
+            let mark = m.texels_drawn();
+            update(&mut m, &next, Some(&[]));
+            assert_eq!(m.texels_drawn() - mark, full_work);
+            assert_eq!(bind_count(&m), 2 * n + 3);
+            let restored_binds = binds(&m);
+            assert_ne!(restored_binds[0], next_binds[0]);
+            assert_eq!(restored_binds[1..], next_binds[1..]);
+            assert_eq!(read_levels(&gpu, &m, side), replaced);
+            assert_eq!(m.picture(&gpu, 81, 65, [0.0; 4]).unwrap(), replacement_picture);
+
+            // Replacing the owned raw albedo really destroys that mip owner.
+            // The next filtered chain needs fresh internal bindings too.
+            assert!(m.set_albedo(&gpu, 0, &replacement_pixels));
+            assert!(m.parts[0].mips.is_none());
+            update(&mut m, &next, Some(&[]));
+            assert_eq!(bind_count(&m), 3 * n + 3);
+            assert!(binds(&m).iter().zip(&restored_binds).all(|(a, b)| a != b));
+            assert_eq!(read_levels(&gpu, &m, side), replaced);
+            assert_eq!(m.picture(&gpu, 81, 65, [0.0; 4]).unwrap(), replacement_picture);
+            eprintln!(
+                "MODEL MIP {side}: actual dirty {dirty_work} vs full {full_work} texels, {n} retained mip bindings"
+            );
         }
         assert_eq!(gpu.errors(), 0);
         eprintln!("MODEL ODD MIP NATIVE EXECUTED: actual even/odd area oracle, edge custody, exact dirty/full");
