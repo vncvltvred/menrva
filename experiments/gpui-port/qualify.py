@@ -286,6 +286,8 @@ LAYER_DEVICE_CASES = (
     "layer_controller::worker_tests::actual_native_worker_group_visibility_changes_each_own_one_history_step",
     "layer_controller::worker_tests::actual_native_worker_add_mask_and_reselect_paint_own_two_exact_history_steps",
 )
+# This panel test requires an editable GPU canvas during the ordinary native run.
+SIBLING_HISTORY = "layers_panel::actual_sibling_move_has_one_native_history_step"
 # All other integration targets, the library and the binary are always required.
 CORE_ONLY = {
     "colour_pipeline_contract", "core_adapter_contract", "document_io_contract",
@@ -317,9 +319,11 @@ def suite_plan(mode, unix, linux=False):
     plan["src/lib.rs"] = Suite(
         True,
         required_passes=FOCUS_MODEL_CASES + STUDIO_SHELL_CASES
-        + (STUDIO_SHELL_UNIX_CASES if unix else ()) + (LAYER_WORKER_CASES if core else ()),
+        + (STUDIO_SHELL_UNIX_CASES if unix else ()) + (LAYER_WORKER_CASES if core else ())
+        + ((SIBLING_HISTORY,) if native else ()),
         required_ignored=LAYER_DEVICE_CASES if native else (),
-        closed_cases=(() if core else LAYER_WORKER_CASES) + (() if native else LAYER_DEVICE_CASES),
+        closed_cases=(() if core else LAYER_WORKER_CASES)
+        + (() if native else (*LAYER_DEVICE_CASES, SIBLING_HISTORY)),
     )
     plan["src/main.rs"] = Suite(True, required_passes=(
         "launch_options_tests::dedicated_settings_and_new_fixture_keep_distinct_launch_ownership",

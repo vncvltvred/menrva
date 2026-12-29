@@ -85,6 +85,25 @@ class ReportTests(TestCase):
                         with self.subTest(mode=mode, case=name, result=result), self.assertRaises(ValueError):
                             self.check(plan, suite(target, *changed))
 
+    def test_sibling_history_requires_an_ordinary_native_viewport_pass(self):
+        name = "layers_panel::actual_sibling_move_has_one_native_history_step"
+        target = "src/lib.rs"
+        for mode, native in [
+            ("default", False), ("core-adapter", False), ("native-viewport", True),
+            ("native-viewport,gpui-input,wayland-tablet,x11-tablet", True),
+        ]:
+            rule = qualify.suite_plan(mode, unix=True, linux=True)[target]
+            plan = {target: rule}
+            rows = [n + " ... ok" for n in rule.required_passes if n != name]
+            rows.extend(n + " ... ignored" for n in rule.required_ignored)
+            passed = [name + " ... ok"]
+            wrong_path = ["layers_panel::tests::actual_sibling_move_has_one_native_history_step ... ok"]
+            self.check(plan, suite(target, *(rows + passed if native else rows)))
+            invalid = [[], wrong_path] if native else [passed]
+            for extra in [*invalid, [name + " ... ignored"]]:
+                with self.subTest(mode=mode, extra=extra), self.assertRaises(ValueError):
+                    self.check(plan, suite(target, *rows, *extra))
+
     def test_binary_native_worker_gate_matches_linux(self):
         for linux in (False, True):
             rule = qualify.suite_plan("native-viewport", unix=True, linux=linux)["src/main.rs"]
