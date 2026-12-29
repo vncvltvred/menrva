@@ -135,3 +135,6 @@ pub mod mounted_panel_focus;
 
 #[cfg(all(feature = "core-adapter", target_os = "linux"))]
 pub mod gallery_owner;
+
+#[cfg(feature = "core-adapter")]
+pub mod view_study_reference;
