@@ -304,10 +304,11 @@ impl Grants {
             .folders
             .iter()
             .map(|(h, g)| {
-                let mut value = json!({ "location": g.location, "label": g.label });
-                if let Some(generation) = self.generations.get(h) {
-                    value["generation"] = json!(generation);
-                }
+                let value = if let Some(generation) = self.generations.get(h) {
+                    json!({ "location": g.location, "label": g.label, "generation": generation })
+                } else {
+                    json!({ "location": g.location, "label": g.label })
+                };
                 (h.clone(), value)
             })
             .collect();
