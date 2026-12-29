@@ -32592,21 +32592,32 @@ fn autosave_while_painting(side: u32, layers: usize, seconds: u64, app_budget: b
     let ids: Vec<u64> = s.layers().iter().map(|l| l.id).collect();
     // (window pixels: the canvas is fitted to the 1600 px window)
     let f = 1600.0 / 4096.0;
-    let stroke = |s: &CanvasSession, k: usize, paced: bool| {
+    let dir = std::env::temp_dir().join(format!("procraft-save-hold-{side}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.to_string_lossy().into_owned();
+    // Use the revision actually written to this folder. The second round of strokes is still dirty.
+    // Start with the first paced stroke down so even the first snapshot must include live painting.
+    let mut start_saver = Some(|| {
+        let kept = s.edits_saved().expect("the initial whole save");
+        assert_ne!(s.edits(), kept, "the second round of strokes must still be unsaved");
+        assert!(!s.shared.lock().idle(), "start the saver during the first paced stroke");
+        Arc::clone(&s).keep_saved_since(path.clone(), Duration::from_millis(3000), Duration::from_millis(250), kept);
+    });
+    let mut stroke = |s: &CanvasSession, k: usize, paced: bool| {
         let y = (200.0 + (k as f32 * 157.0) % 3600.0) * f;
         s.stroke_begin(PointerKind::Stylus, vec![sample(100.0 * f, y, 0.0)]);
         for i in 1..40 {
             let at = sample((100.0 + i as f32 * 90.0) * f, y + (i as f32 * 0.4).sin() * 200.0 * f, i as f64 * 8.0);
             s.stroke_add(vec![PenSample { pressure: 0.6, ..at }]);
             if paced {
+                if let Some(start) = start_saver.take() {
+                    start();
+                }
                 std::thread::sleep(Duration::from_millis(8));
             }
         }
         s.stroke_end(vec![]);
     };
-    let dir = std::env::temp_dir().join(format!("procraft-save-hold-{side}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let path = dir.to_string_lossy().into_owned();
     let stop = Arc::new(AtomicBool::new(false));
     let frames = draw_frames(&s, &stop);
     // every layer painted and saved, then painted again: each changed since the save
@@ -32623,7 +32634,6 @@ fn autosave_while_painting(side: u32, layers: usize, seconds: u64, app_budget: b
     std::thread::sleep(Duration::from_millis(500));
     let probing = Arc::new(AtomicBool::new(false));
     let prober = probe_holders(&s, &probing);
-    Arc::clone(&s).keep_saved(path.clone(), Duration::from_millis(3000), Duration::from_millis(250));
     // strokes on one layer one after another, as the autosave goes on
     assert!(s.select_layer(ids[0]));
     let started = Instant::now();
@@ -32632,9 +32642,10 @@ fn autosave_while_painting(side: u32, layers: usize, seconds: u64, app_budget: b
         stroke(&s, k, true);
         k += 1;
         std::thread::sleep(Duration::from_millis(60));
-        if s.edits_saved() != last {
+        let saved = s.edits_saved();
+        if saved.is_some() && saved != last {
             saves += 1;
-            last = s.edits_saved();
+            last = saved;
         }
     }
     let strokes = k - 200;
@@ -32654,6 +32665,14 @@ fn autosave_while_painting(side: u32, layers: usize, seconds: u64, app_budget: b
     let waits = prober.join().unwrap();
     let frames = frames.join().unwrap();
     let looks = s.shared.counts.autosave_looks.load(Ordering::Relaxed);
+    if saves == 0 {
+        for (what, from, to) in s.shared.counts.saver_steps() {
+            if from < started {
+                continue;
+            }
+            println!("  autosave at {:?} for {:?} during or after painting: {what}", from - started, to - from);
+        }
+    }
     // what was saved opens whole: every layer
     let opened = CanvasSession::open(path.clone()).unwrap();
     assert_eq!(opened.layers().len(), layers);
