@@ -143,9 +143,19 @@ def test_statuses(output, selected, ignored, total):
     headers = re.findall(r"^running (\d+) tests?$", body, re.M)
     require(headers == [str(len(selected))], f"wrong libtest count: {headers}")
     statuses = re.findall(r"^test (.+?) \.\.\. (ok|FAILED|ignored(?:, .*)?)$", body, re.M)
-    require(len(statuses) == len(selected) and len(dict(statuses)) == len(selected)
-            and set(dict(statuses)) == set(selected), "missing, duplicate or foreign test result")
-    normalized = {name: status.split(",", 1)[0] for name, status in statuses}
+    # Rust libtest lists and selects bare names. Pretty mode decorates executed
+    # #[should_panic] tests (including failures), but leaves ignored names bare.
+    suffix = " - should panic"
+    names = set(selected)
+    require(not any(name + suffix in names for name in names), "ambiguous libtest panic label")
+    normalized = {}
+    for name, status in statuses:
+        if name not in names and name.endswith(suffix):
+            name = name.removesuffix(suffix)
+            require(suffix not in name and status in ("ok", "FAILED"), "invalid libtest panic label")
+        require(name in names and name not in normalized, "duplicate or foreign test result")
+        normalized[name] = status.split(",", 1)[0]
+    require(len(normalized) == len(selected), "missing test result")
     require({name for name, status in normalized.items() if status == "ignored"} == ignored,
             "ignored inventory changed")
     n_ignored = len(ignored)
