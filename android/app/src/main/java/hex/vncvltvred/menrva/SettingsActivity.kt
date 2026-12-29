@@ -25,8 +25,13 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Switch as MaterialSwitch
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -49,6 +54,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
@@ -186,7 +195,13 @@ private fun SettingsScreen(prefs: android.content.SharedPreferences, onDone: () 
         Column(Modifier.widthIn(max = 640.dp).fillMaxWidth().kineticVerticalScroll(rememberScrollState()).padding(24.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(APP_BRAND, color = appearance.ink, fontSize = 30.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                Text(tr("Done"), color = appearance.accent, fontSize = 17.sp, modifier = Modifier.clickable(onClick = onDone).padding(8.dp))
+                if (appearance.scheme != null) {
+                    TextButton(onClick = onDone) {
+                        Text(tr("Done"), color = appearance.accent, fontSize = 17.sp)
+                    }
+                } else {
+                    Text(tr("Done"), color = appearance.accent, fontSize = 17.sp, modifier = Modifier.clickable(onClick = onDone).padding(8.dp))
+                }
             }
             for ((heading, rows) in Groups) {
                 Text(heading.uppercase(), color = appearance.dim, fontSize = 13.sp, modifier = Modifier.padding(start = 16.dp, top = 24.dp, bottom = 6.dp))
@@ -262,32 +277,66 @@ private fun AmountRow(prefs: android.content.SharedPreferences, s: Amount) {
     val appearance = LocalSettingsAppearance.current
     var value by remember { mutableFloatStateOf(prefs.getFloat(s.key, s.default)) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-        // a thin track and a round knob; dragged anywhere along it
-        val thumb = 14.dp
-        Canvas(
-            Modifier.fillMaxWidth().height(44.dp).pointerInput(s) {
-                val r = thumb.toPx()
-                fun at(x: Float) = s.min + ((x - r) / (size.width - 2 * r)).coerceIn(0f, 1f) * (s.max - s.min)
-                awaitEachGesture {
-                    val down = awaitFirstDown()
-                    value = at(down.position.x)
-                    drag(down.id) {
-                        value = at(it.position.x)
-                        it.consume()
+        if (appearance.scheme != null) {
+            MaterialSettingsSlider(
+                value = value,
+                range = s.min..s.max,
+                description = s.detail,
+                onValueChange = { value = it },
+                onValueChangeFinished = { prefs.edit().putFloat(s.key, value).apply() },
+            )
+        } else {
+            // a thin track and a round knob; dragged anywhere along it
+            val thumb = 14.dp
+            Canvas(
+                Modifier.fillMaxWidth().height(44.dp).pointerInput(s) {
+                    val r = thumb.toPx()
+                    fun at(x: Float) = s.min + ((x - r) / (size.width - 2 * r)).coerceIn(0f, 1f) * (s.max - s.min)
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        value = at(down.position.x)
+                        drag(down.id) {
+                            value = at(it.position.x)
+                            it.consume()
+                        }
+                        prefs.edit().putFloat(s.key, value).apply()
                     }
-                    prefs.edit().putFloat(s.key, value).apply()
-                }
-            },
-        ) {
-            val r = thumb.toPx()
-            val y = size.height / 2
-            val x = r + (size.width - 2 * r) * (value - s.min) / (s.max - s.min)
-            drawLine(appearance.controlTrack, Offset(r, y), Offset(size.width - r, y), 4.dp.toPx(), StrokeCap.Round)
-            drawLine(appearance.accent, Offset(r, y), Offset(x, y), 4.dp.toPx(), StrokeCap.Round)
-            drawCircle(appearance.ink, r, Offset(x, y))
+                },
+            ) {
+                val r = thumb.toPx()
+                val y = size.height / 2
+                val x = r + (size.width - 2 * r) * (value - s.min) / (s.max - s.min)
+                drawLine(appearance.controlTrack, Offset(r, y), Offset(size.width - r, y), 4.dp.toPx(), StrokeCap.Round)
+                drawLine(appearance.accent, Offset(r, y), Offset(x, y), 4.dp.toPx(), StrokeCap.Round)
+                drawCircle(appearance.ink, r, Offset(x, y))
+            }
         }
         Text(s.detail, color = appearance.dim, fontSize = 13.sp, modifier = Modifier.padding(bottom = 4.dp))
     }
+}
+
+/** Native continuous slider: Material owns touch, keys and accessibility progress actions. */
+@Composable
+internal fun MaterialSettingsSlider(
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    description: String,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: () -> Unit,
+) {
+    val appearance = LocalSettingsAppearance.current
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier.fillMaxWidth().semantics { contentDescription = description },
+        valueRange = range,
+        onValueChangeFinished = onValueChangeFinished,
+        colors = SliderDefaults.colors(
+            thumbColor = appearance.accent,
+            activeTrackColor = appearance.accent,
+            inactiveTrackColor = appearance.controlTrack,
+        ),
+    )
 }
 
 @Composable
@@ -318,15 +367,25 @@ private fun LanguageRow() {
 
 /** A row naming a choice, its option [chosen] of [options] beside it, which opens a menu of them under it. */
 @Composable
-private fun PickRow(label: String, options: List<String>, chosen: Int, onPick: (Int) -> Unit) {
+internal fun PickRow(label: String, options: List<String>, chosen: Int, onPick: (Int) -> Unit) {
     val appearance = LocalSettingsAppearance.current
     var open by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().clickable { open = true }.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+    val interaction = if (appearance.scheme == null) {
+        Modifier.clickable { open = true }
+    } else {
+        Modifier.clickable(role = Role.Button) { open = true }
+    }
+    Row(Modifier.fillMaxWidth().then(interaction).padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, color = appearance.ink, fontSize = 17.sp, modifier = Modifier.weight(1f))
         // the menu opens under the value
         Box {
             Text(options.getOrElse(chosen) { "" }, color = appearance.dim, fontSize = 17.sp)
-            if (open) {
+            if (open && appearance.scheme != null) {
+                MaterialSettingsChoiceMenu(options, chosen, onDismiss = { open = false }) { i ->
+                    open = false
+                    onPick(i)
+                }
+            } else if (open) {
                 val position = remember { MenuPlace { anchor, size -> IntOffset(anchor.right - size.width, anchor.bottom) } }
                 // a long menu (the languages) opens scrolled to the chosen option, two rows above it in sight
                 val scrolled = with(LocalDensity.current) { (48.dp * (chosen - 2).coerceAtLeast(0)).roundToPx() }
@@ -347,6 +406,35 @@ private fun PickRow(label: String, options: List<String>, chosen: Int, onPick: (
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Material's popup owns positioning, focus and dismissal. A selected radio indicator describes
+ * the current choice; the menu item, rather than its indicator, owns the only selection action.
+ */
+@Composable
+internal fun MaterialSettingsChoiceMenu(options: List<String>, chosen: Int, onDismiss: () -> Unit, onPick: (Int) -> Unit) {
+    val appearance = LocalSettingsAppearance.current
+    val scrolled = with(LocalDensity.current) { (48.dp * (chosen - 2).coerceAtLeast(0)).roundToPx() }
+    DropdownMenu(
+        expanded = true,
+        onDismissRequest = onDismiss,
+        modifier = Modifier.widthIn(min = 112.dp, max = 280.dp).heightIn(max = 320.dp),
+        scrollState = rememberScrollState(scrolled),
+        containerColor = appearance.group,
+    ) {
+        options.forEachIndexed { i, name ->
+            DropdownMenuItem(
+                text = { Text(name, color = if (i == chosen) appearance.accent else appearance.ink, fontSize = 17.sp) },
+                onClick = { onPick(i) },
+                leadingIcon = { RadioButton(selected = i == chosen, onClick = null) },
+                modifier = Modifier.semantics {
+                    role = Role.RadioButton
+                    selected = i == chosen
+                },
+            )
         }
     }
 }
