@@ -446,22 +446,32 @@ Apple: [Changing the bundle identifier](https://developer.apple.com/documentatio
 
 If Menrva exits before the gallery appears, open **Menrva Graphics Recovery**
 (or **Menrva Mini Graphics Recovery**) from the Android launcher. It is a separate,
-software-rendered settings screen and does not load a painting model.
+software-rendered settings screen and does not load a painting model. When the
+normal app is working, Graphics Recovery is also available in Advanced settings.
 
 1. Choose **OpenGL ES only** to avoid Vulkan entirely, or choose another backend
    for diagnosis.
 2. Turn on **Defer GPU warm-up** if the app fails before an artwork is opened.
-3. Save recovery settings. Save and close any open artwork first if the normal
+3. If the driver still crashes, try the opt-in **GPU compatibility profile
+   (conservative rendering)**. It avoids some compute-heavy GPU paths using
+   simpler rendering paths where available; some features may be unavailable and
+   drawing or display may be slower. This is not a CPU-only renderer, nor a
+   guarantee that every graphics driver will work. The recovery screen may
+   suggest trying the profile after repeated recorded driver crashes on the
+   current system; only you can enable it.
+4. Save recovery settings. Save and close any open artwork first if the normal
    app is still running. From App info, force stop the app and reopen its usual
    launcher icon. **Do not clear storage.**
 
 The choices are applied once at process start. Deferment skips the gallery's
 eager GPU pipeline warm-up, not the GPU needed by an actual artwork or other
 graphics operation. Selecting one backend excludes the other from adapter
-enumeration and fallback. Each explicit choice has its own graphics history and
-pipeline cache directory, so automatic selection's recorded driver failures are
-not overwritten with differently numbered backends. Automatic selection and
-eager warm-up remain the defaults.
+enumeration and fallback. The compatibility profile does not change your
+selected backend or warm-up setting. Each backend and compatibility combination
+has its own graphics history and pipeline cache directory, so automatic
+selection's recorded driver failures are not overwritten with differently
+numbered backends or a different rendering profile. Automatic selection,
+eager warm-up and ordinary rendering remain the defaults.
 
 Recovery does not delete artwork, existing graphics records, app preferences,
 or application data. Selecting Automatic again reuses the existing automatic
