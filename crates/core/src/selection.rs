@@ -75,7 +75,8 @@ pub(crate) struct SavedSelectionStep {
     saved: RetainedSelection,
 }
 
-/// How many deleted kept selections can come back by undo (the oldest go first).
+/// How many deleted kept selections can come back by undo. When the
+/// oldest payload goes, its exact native history boundary goes too.
 const MOST_SAVED_SELECTION_STEPS: usize = 64;
 
 /// While a colour selection's threshold is dragged: the layer it goes by (the current one, or
@@ -89,6 +90,56 @@ pub(crate) struct ColourSource {
 }
 
 impl State {
+    /// A native history owner, including the actual retained crop and
+    /// model texture canvases. A disposed or recreated canvas cannot
+    /// advertise an old owner's numbered step.
+    fn saved_selection_history_canvas(&self, owner: u64) -> Option<&menrva_gpu::Canvas> {
+        self.canvas
+            .as_deref()
+            .into_iter()
+            .chain(self.crop_undo.as_ref().map(|(c, _)| c.as_ref()))
+            .chain(self.crop_redo.as_ref().map(|(c, _, _)| c.as_ref()))
+            .find(|c| c.id() == owner)
+            .or_else(|| self.scene.as_ref()?.saved_selection_canvas(owner))
+    }
+
+    fn saved_selection_history_canvas_mut(&mut self, owner: u64) -> Option<&mut menrva_gpu::Canvas> {
+        if self.canvas.as_deref().is_some_and(|c| c.id() == owner) {
+            return self.canvas.as_deref_mut();
+        }
+        if let Some((c, _)) = self.crop_undo.as_mut().filter(|(c, _)| c.id() == owner) {
+            return Some(c.as_mut());
+        }
+        if let Some((c, _, _)) = self.crop_redo.as_mut().filter(|(c, _, _)| c.id() == owner) {
+            return Some(c.as_mut());
+        }
+        self.scene.as_mut()?.saved_selection_canvas_mut(owner)
+    }
+
+    fn prune_saved_selection_history(&mut self) {
+        let mut receipts = std::mem::take(&mut self.saved_selection_steps);
+        receipts.retain(|s| self.saved_selection_history_canvas(s.canvas).is_some_and(|c| c.keeps_step(s.step)));
+        self.saved_selection_steps = receipts;
+    }
+
+    /// Make room for an already committed exact deletion. Never leave a
+    /// native step advertising an Undo/Redo whose payload was dropped.
+    /// A new branch has already dropped its redo, so prune first.
+    fn make_saved_selection_history_room(&mut self) {
+        self.prune_saved_selection_history();
+        while self.saved_selection_steps.len() >= MOST_SAVED_SELECTION_STEPS {
+            let oldest = &self.saved_selection_steps[0];
+            let (owner, step) = (oldest.canvas, oldest.step);
+            if let Some(canvas) = self.saved_selection_history_canvas_mut(owner) {
+                canvas.forget_history_through(step);
+            }
+            // Under the same State lock the exact step no longer exists.
+            // Other receipts may have shared its dependent boundary.
+            self.saved_selection_steps.remove(0);
+            self.prune_saved_selection_history();
+        }
+    }
+
     /// Undo or redo moved the canvas from `before` (the steps undo and redo would take then): a
     /// kept selection that step deleted comes back where it was, or goes again.
     pub(crate) fn follow_saved_selection_step(&mut self, before: (Option<u64>, Option<u64>)) {
@@ -693,14 +744,10 @@ impl CanvasSession {
         else {
             return;
         };
-        // Publish deletion only once its exact native history step
-        // exists. Keep receipts belonging to other retained canvases.
+        // Publish only once the exact native step exists, and retire
+        // old payloads together with their actual history boundaries.
+        st.make_saved_selection_history_room();
         st.saved_selections.remove(index);
-        let canvas = st.canvas.as_deref();
-        st.saved_selection_steps.retain(|s| s.canvas != owner || canvas.is_some_and(|c| c.keeps_step(s.step)));
-        if st.saved_selection_steps.len() >= MOST_SAVED_SELECTION_STEPS {
-            st.saved_selection_steps.remove(0);
-        }
         st.saved_selection_steps.push(SavedSelectionStep { canvas: owner, step, index, saved });
         st.revision += 1;
         self.shared.frame(st);

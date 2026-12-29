@@ -4882,6 +4882,27 @@ impl Scene {
         }
     }
 
+    /// A dormant texture canvas still owns its own native history.
+    /// Saved-selection deletion receipts must not be evicted leaving
+    /// undoable placeholders in a different retained texture.
+    pub(crate) fn saved_selection_canvas(&self, id: u64) -> Option<&Canvas> {
+        self.sets
+            .iter()
+            .chain(self.channels.iter().flatten())
+            .filter_map(Option::as_ref)
+            .filter_map(|set| set.canvas.as_deref())
+            .find(|canvas| canvas.id() == id)
+    }
+
+    pub(crate) fn saved_selection_canvas_mut(&mut self, id: u64) -> Option<&mut Canvas> {
+        self.sets
+            .iter_mut()
+            .chain(self.channels.iter_mut().flatten())
+            .filter_map(Option::as_mut)
+            .filter_map(|set| set.canvas.as_deref_mut())
+            .find(|canvas| canvas.id() == id)
+    }
+
     /// Where part `part`'s `channel` document waits (0 colour, 1 roughness, 2 metalness).
     fn slot(&mut self, part: usize, channel: usize) -> Option<&mut Option<TextureSet>> {
         if channel == 0 {

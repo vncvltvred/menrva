@@ -26982,6 +26982,107 @@ fn actual_saved_selection_crop_coordinate_owner_and_equal_area_refuse_before_cha
 }
 
 #[test]
+fn actual_saved_selection_payload_bound_retires_exact_history_and_preserves_redo_branch() {
+    use crate::history_size_tests::{gpu, new_canvas};
+    use menrva_engine::{geom::Vec2, selection::Mask};
+    use std::sync::Arc;
+    let g = gpu().expect("native saved selection payload history bound GPU"); // i18n: literal
+    let s = new_canvas(&g, 16, 16);
+    let kept = || s.shared.lock().saved_selections.iter().map(|m| Arc::clone(&m.mask)).collect::<Vec<_>>();
+    for i in 0..65 {
+        let (x, y) = ((i % 13) as f32, (i / 13) as f32);
+        s.plugin_set_selection(Some(Mask::rect(16, 16, Vec2::new(x, y), Vec2::new(x + 1., y + 1.))));
+        assert_eq!(s.save_selection(), i + 1);
+    }
+    let original = kept();
+    assert_eq!(original.len(), 65);
+    for _ in 0..65 {
+        s.delete_saved_selection(0);
+    }
+    assert!(kept().is_empty());
+    {
+        let st = s.shared.lock();
+        assert_eq!(st.saved_selection_steps.len(), 64);
+        assert_eq!(st.canvas.as_ref().unwrap().undo_steps(), 64);
+    }
+    for first in (1..65).rev() {
+        assert!(s.undo().is_some());
+        let now = kept();
+        assert_eq!(now.len(), 65 - first);
+        assert!(now.iter().zip(&original[first..]).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
+    // The oldest payload and its dependent undo boundary were retired
+    // together, so there is no successful action with no restored mask.
+    assert!(s.undo().is_none());
+    for first in 2..=65 {
+        assert!(s.redo().is_some());
+        let now = kept();
+        assert_eq!(now.len(), 65 - first);
+        assert!(now.iter().zip(&original[first..]).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
+    assert!(s.redo().is_none());
+    assert!(s.undo().is_some() && s.undo().is_some());
+    assert!(Arc::ptr_eq(&kept()[0], &original[63]) && Arc::ptr_eq(&kept()[1], &original[64]));
+    // A real new deletion after Undo discards old redo receipts instead
+    // of consuming a different owner to make room.
+    s.delete_saved_selection(1);
+    assert_eq!(kept().len(), 1);
+    assert!(Arc::ptr_eq(&kept()[0], &original[63]));
+    assert!(s.redo().is_none());
+    assert_eq!(s.shared.lock().saved_selection_steps.len(), 63);
+    assert!(s.undo().is_some());
+    assert!(Arc::ptr_eq(&kept()[1], &original[64]));
+    assert!(s.redo().is_some());
+    assert_eq!(kept().len(), 1);
+    assert!(Arc::ptr_eq(&kept()[0], &original[63]));
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_saved_selection_payload_bound_retires_old_crop_owner_without_phantom_undo() {
+    use crate::history_size_tests::{gpu, new_canvas};
+    use menrva_engine::{geom::Vec2, selection::Mask};
+    use std::sync::Arc;
+    let g = gpu().expect("native dormant crop selection payload history bound GPU"); // i18n: literal
+    let s = new_canvas(&g, 16, 16);
+    let kept = || s.shared.lock().saved_selections.iter().map(|m| Arc::clone(&m.mask)).collect::<Vec<_>>();
+    for i in 0..64 {
+        let (x, y) = ((i % 13) as f32, (i / 13) as f32);
+        s.plugin_set_selection(Some(Mask::rect(16, 16, Vec2::new(x, y), Vec2::new(x + 1., y + 1.))));
+        assert_eq!(s.save_selection(), i + 1);
+    }
+    let original = kept();
+    for _ in 0..64 {
+        s.delete_saved_selection(0);
+    }
+    assert!(kept().is_empty());
+    let old = s.shared.lock().canvas.as_ref().unwrap().id();
+    assert!(s.crop_canvas(0., 0., 12., 12., 0., false, 0, 0));
+    s.plugin_set_selection(Some(Mask::rect(12, 12, Vec2::new(2., 2.), Vec2::new(4., 4.))));
+    assert_eq!(s.save_selection(), 1);
+    let newest = kept()[0].clone();
+    s.delete_saved_selection(0);
+    assert!(kept().is_empty());
+    assert_eq!(s.shared.lock().saved_selection_steps.len(), 64);
+    assert!(s.undo().is_some());
+    assert!(Arc::ptr_eq(&kept()[0], &newest));
+    assert!(s.undo().is_some());
+    assert!(!s.shared.lock().canvas.as_ref().unwrap().can_undo());
+    assert!(s.undo().is_some());
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().id(), old);
+    assert_eq!(s.shared.lock().canvas.as_ref().unwrap().undo_steps(), 63);
+    for first in (1..64).rev() {
+        assert!(s.undo().is_some());
+        let now = kept();
+        assert_eq!(now.len(), 65 - first);
+        assert!(now[..now.len() - 1].iter().zip(&original[first..]).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(Arc::ptr_eq(now.last().unwrap(), &newest));
+    }
+    assert!(s.undo().is_none());
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
 fn actual_saved_selection_delete_history_receipt_cannot_alias_a_crop_canvas_step() {
     use crate::SelectionJoin;
     use crate::history_size_tests::{gpu, new_canvas};

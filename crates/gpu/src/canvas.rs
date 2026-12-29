@@ -7158,6 +7158,29 @@ impl Canvas {
         self.undo.iter().chain(&self.redo).any(|s| s.made == made)
     }
 
+    /// For a session-owned outside-history payload that must be let
+    /// go, remove its exact step and the older undo steps depending on
+    /// it, or that step and the farther redo steps depending on it.
+    /// This is one boundary retirement, not a smaller history limit
+    /// for future painting. No document or raster is changed.
+    pub fn forget_history_through(&mut self, made: u64) {
+        let (undo, dropped): (bool, Vec<_>) = if let Some(at) = self.undo.iter().position(|s| s.made == made) {
+            (true, self.undo.drain(..=at).collect())
+        } else if let Some(at) = self.redo.iter().position(|s| s.made == made) {
+            (false, self.redo.drain(..=at).collect())
+        } else {
+            return;
+        };
+        // A freed texture may be reused by a newer history step. An
+        // older asynchronous packing receipt must not replace that
+        // new snapshot with bytes from the former owner.
+        self.history_generation = self.history_generation.wrapping_add(1);
+        for step in dropped {
+            self.held_back.remove(&(step.made, undo));
+            self.keep_spare_snapshot(step);
+        }
+    }
+
     /// Marks where the history is once the queued work is done, for [`Canvas::collapse_steps`].
     pub fn mark_steps(&mut self) {
         self.end_stroke();
@@ -23911,6 +23934,52 @@ fn start_reading_part_in(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_history_boundary_retires_only_dependent_undo_or_redo_and_invalidates_packing() {
+        use super::Canvas;
+        use crate::Gpu;
+        use menrva_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut doc = Document::new(8, 8);
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        for _ in 0..4 {
+            canvas.record_outside_change("fixture"); // i18n: literal
+            canvas.render(&gpu, &mut doc, None);
+        }
+        assert_eq!(canvas.steps_made(), 4);
+        canvas.undo();
+        canvas.render(&gpu, &mut doc, None);
+        canvas.undo();
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.undo_step(), Some(2));
+        assert_eq!(canvas.redo_step(), Some(3));
+        let before = canvas.read_composite(&gpu).unwrap();
+        let generation = canvas.history_generation;
+        canvas.hold_steps([(4, false)]);
+        canvas.forget_history_through(4);
+        assert_eq!(canvas.history_generation, generation.wrapping_add(1));
+        assert_eq!(canvas.undo_step(), Some(2));
+        assert_eq!(canvas.redo_step(), Some(3));
+        assert!(!canvas.keeps_step(4) && !canvas.held_back.contains(&(4, false)));
+        canvas.redo();
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.undo_step(), Some(3));
+        assert!(!canvas.can_redo());
+        canvas.hold_steps([(1, true)]);
+        canvas.forget_history_through(2);
+        assert_eq!(canvas.undo_step(), Some(3));
+        assert!(!canvas.keeps_step(1) && !canvas.keeps_step(2));
+        assert!(!canvas.held_back.contains(&(1, true)));
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), before);
+        // Retiring a boundary does not lower the future 100-step policy.
+        for _ in 0..65 {
+            canvas.record_outside_change("fixture"); // i18n: literal
+            canvas.render(&gpu, &mut doc, None);
+        }
+        assert_eq!(canvas.undo_steps(), 66);
+        assert_eq!(gpu.errors(), 0);
+    }
+
     #[test]
     fn external_clip_base_and_visible_mask_are_queued_read_dependencies_not_writes() {
         use super::Canvas;
