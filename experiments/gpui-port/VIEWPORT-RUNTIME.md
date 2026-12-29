@@ -53,10 +53,16 @@ Run serially after module registration and native dependency qualification.
 ```sh
 export CARGO_BUILD_JOBS=1
 manifest=experiments/gpui-port/Cargo.toml
-cargo test --locked --manifest-path "$manifest" --lib viewport_runtime::tests -- --test-threads=1
+cargo test --locked --manifest-path "$manifest" --features native-viewport --lib viewport_runtime::tests -- --test-threads=1
 cargo test --locked --manifest-path "$manifest" --features native-viewport --lib viewport_runtime::worker_tests::owner_to_native_viewport -- --exact --ignored --nocapture --test-threads=1
 cargo run --locked --manifest-path "$manifest" --features native-viewport
 ```
+
+The first test command must report exactly three passes, zero failures and zero ignored tests. Zero matches fail qualification. Check all three names.
+
+- `viewport_runtime::tests::coalesced_wake_retains_front_and_rejects_late_or_failed_replacements`
+- `viewport_runtime::tests::only_the_latest_deadline_or_a_single_progress_retry_can_fire`
+- `viewport_runtime::tests::retirement_waits_for_the_exact_reply_and_does_not_republish_without_credit`
 
 Require exactly one pass from the explicit device test. It opens a disposable artwork on a real document worker and requests a real Menrva adapter. It checks a full queue, stale resize, resume, old-token refusal, front permit release, review and shutdown. It never asserts that a window was painted. CPU tests use explicit padded source rows, exact BGRA bytes and address retention. They exercise scheduling and transport only.
 
