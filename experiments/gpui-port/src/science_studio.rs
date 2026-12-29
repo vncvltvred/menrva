@@ -780,6 +780,17 @@ fn column() -> Div {
 fn row() -> Div {
     div().flex().flex_wrap().flex_shrink_0().gap_1()
 }
+// The regional stamp describes a rendered RGB readback. Its legacy
+// press admission is insufficient evidence of a verified ICC proof.
+fn regional_route(route: menrva_core::ScientificRoute) -> &'static str {
+    match route {
+        menrva_core::ScientificRoute::PressProofP3ToSrgb => {
+            "Rendered RGB · Display P3 → sRGB · press capability unverified"
+        }
+        other => other.label(),
+    }
+}
+
 fn source_name(source: ScientificSource) -> String {
     match source {
         ScientificSource::Canvas => "Canvas".into(),
@@ -920,7 +931,7 @@ impl ScienceStudio {
             pane = match &input.stamp {
                 Ok(stamp) => {
                     let study = Study::Regions { source: input.source, areas: self.areas, ground: self.ground };
-                    pane.child(self.note(stamp.route.label())).child(self.button(
+                    pane.child(self.note(regional_route(stamp.route))).child(self.button(
                         name.clone(),
                         format!("Study {name}"),
                         Action::Read(study),
@@ -945,7 +956,7 @@ impl ScienceStudio {
                 "{} · {}\n{}\n{label} {sw} × {sh}\nSample {w} × {h} · {encoding}\n{} · {}",
                 source_name(stamp.source),
                 stamp.profile,
-                stamp.route.label(),
+                regional_route(stamp.route),
                 sample.areas.label(),
                 sample.ground.label()
             )));
@@ -1207,6 +1218,18 @@ impl ScienceStudio {
 mod session_tests {
     use super::*;
     use crate::canvas_adapter::CanvasInputOwner;
+
+    #[test]
+    fn regional_press_readback_does_not_claim_a_verified_proof() {
+        use menrva_core::ScientificRoute::*;
+        assert_eq!(
+            regional_route(PressProofP3ToSrgb),
+            "Rendered RGB · Display P3 → sRGB · press capability unverified"
+        );
+        for route in [BuiltinSrgb, ModelAlbedoSrgb, P3ToSrgb, ReferenceProxySrgb] {
+            assert_eq!(regional_route(route), route.label());
+        }
+    }
 
     #[test]
     fn only_the_matching_host_can_acknowledge_a_request() -> Result<(), String> {

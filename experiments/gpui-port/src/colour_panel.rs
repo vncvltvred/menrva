@@ -39,7 +39,13 @@ pub struct ColourView {
     pub closest_display: Option<(usize, f64)>,
     pub palette: Option<PalettePage>,
     pub staged: Option<Selection>,
+    /// Atlas source chip (possibly clipped), or managed paint preview for
+    /// channel and swatch drafts. staged_cam always describes this code.
     pub preview_srgb: Option<u32>,
+    /// Atlas only. Appearance of the same numerical RGB in the exact
+    /// destination encoding. None when the target cannot supply a study.
+    pub atlas_destination: Option<NativeAtlasStudyReference>,
+    pub atlas_destination_cam: Option<Appearance>,
     pub conditions: ViewingConditions,
     pub current_cam: Option<Appearance>,
     pub staged_cam: Option<Appearance>,
@@ -86,6 +92,16 @@ fn page(owner: &Palettes, index: u32, target: &NativeAtlasTarget) -> Option<Pale
     Some(PalettePage { index, count: owner.palette_count(), row, display })
 }
 
+/// Recompute both views before publishing either. An unavailable
+/// destination must never inherit the source's appearance.
+fn draft_appearance(
+    source: Option<u32>,
+    destination: Option<u32>,
+    conditions: ViewingConditions,
+) -> Result<(Option<Appearance>, Option<Appearance>), ColourError> {
+    Ok((study::study(source, conditions)?, study::study(destination, conditions)?))
+}
+
 impl ColourPanel {
     pub fn read(session: &CanvasSession, palettes: Option<&Arc<Palettes>>) -> Result<Self, ColourError> {
         let layer = paint_layer(session)?;
@@ -102,6 +118,8 @@ impl ColourPanel {
             palette: palettes.and_then(|p| page(p, p.default_palette(), &target)),
             staged: None,
             preview_srgb: None,
+            atlas_destination: None,
+            atlas_destination_cam: None,
             conditions,
             current_cam: study::study(display, conditions)?,
             staged_cam: None,
@@ -143,12 +161,15 @@ impl ColourPanel {
     }
 
     fn stage(&mut self, selection: Option<Selection>) -> Result<(), ColourError> {
-        let preview = match selection.as_ref() {
-            Some(Selection::Atlas(a)) => Some(a.chip.rgb),
-            Some(s) => self.target.study_reference(s.paint(false)?.code()).map(|r| r.srgb),
-            None => None,
+        let (preview, destination) = match selection.as_ref() {
+            Some(Selection::Atlas(a)) => (Some(a.chip.rgb), self.target.study_reference(a.chip.rgb)),
+            Some(s) => (self.target.study_reference(s.paint(false)?.code()).map(|r| r.srgb), None),
+            None => (None, None),
         };
-        let cam = study::study(preview, self.view.conditions)?;
+        let (cam, destination_cam) =
+            draft_appearance(preview, destination.as_ref().map(|r| r.srgb), self.view.conditions)?;
+        self.view.atlas_destination = destination;
+        self.view.atlas_destination_cam = destination_cam;
         self.view.preview_srgb = preview;
         self.view.staged_cam = cam;
         self.view.staged = selection;
@@ -182,7 +203,12 @@ impl ColourPanel {
             ColourIntent::Notation(text) => self.stage(Some(Selection::Atlas(AtlasChoice::lookup(&text)?))),
             ColourIntent::Conditions(conditions) => {
                 let current = study::study(self.view.current.as_ref().map(|s| s.srgb), conditions)?;
-                let staged = study::study(self.view.preview_srgb, conditions)?;
+                let (staged, destination) = draft_appearance(
+                    self.view.preview_srgb,
+                    self.view.atlas_destination.as_ref().map(|r| r.srgb),
+                    conditions,
+                )?;
+                self.view.atlas_destination_cam = destination;
                 self.view.conditions = conditions;
                 self.view.current_cam = current;
                 self.view.staged_cam = staged;
@@ -251,6 +277,57 @@ mod tests {
         assert!(panel.view().staged.is_none());
         assert_eq!(panel.staged_atlas(&session), None);
         assert_eq!(session.color(), original);
+        Ok(())
+    }
+
+    #[test]
+    fn atlas_source_and_destination_survive_view_changes_without_painting() -> Result<(), ColourError> {
+        let session = CanvasSession::new(8, 8);
+        assert!(session.set_new_profile("Display P3".to_owned()));
+        let target = session.native_atlas_target();
+        let before = (session.color(), session.edits(), session.current_brush());
+        let mut panel = ColourPanel::read(&session, None)?;
+        let (i, chip) = munsell::chips()
+            .iter()
+            .enumerate()
+            .find(|(_, chip)| chip.in_gamut && target.study_reference(chip.rgb).is_some_and(|r| r.srgb != chip.rgb))
+            .ok_or(ColourError::InvalidReference)?;
+        let destination = target.study_reference(chip.rgb).ok_or(ColourError::InvalidReference)?;
+        panel.apply(&session, ColourIntent::Atlas(i))?;
+        let conditions = ViewingConditions { adapting_luminance: 12., ..ViewingConditions::default() };
+        panel.apply(&session, ColourIntent::Conditions(conditions))?;
+        assert_eq!(
+            panel.apply(
+                &session,
+                ColourIntent::Conditions(ViewingConditions { background_luminance: f64::NAN, ..conditions })
+            ),
+            Err(ColourError::InvalidConditions)
+        );
+        let view = panel.view();
+        assert_eq!(view.conditions, conditions);
+        assert_eq!(view.preview_srgb, Some(chip.rgb));
+        assert_eq!(
+            view.atlas_destination.as_ref().map(|r| (r.encoded_rgb, r.srgb)),
+            Some((chip.rgb, destination.srgb))
+        );
+        assert_eq!(view.staged_cam, study::study(Some(chip.rgb), conditions)?);
+        assert_eq!(view.atlas_destination_cam, study::study(Some(destination.srgb), conditions)?);
+        assert_ne!(view.staged_cam, view.atlas_destination_cam);
+        assert_eq!(panel.staged_atlas(&session), Some(i));
+        panel.apply(&session, ColourIntent::Channel(Channel::Blue, 10))?;
+        assert!(panel.view().atlas_destination.is_none() && panel.view().atlas_destination_cam.is_none());
+        panel.apply(&session, ColourIntent::Atlas(i))?;
+        panel.apply(&session, ColourIntent::Discard)?;
+        assert!(panel.view().atlas_destination.is_none() && panel.view().atlas_destination_cam.is_none());
+        assert_eq!(before, (session.color(), session.edits(), session.current_brush()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_target_cannot_borrow_the_source_correlates() -> Result<(), ColourError> {
+        let (source, target) = draft_appearance(Some(0x803020), None, ViewingConditions::default())?;
+        assert!(source.is_some());
+        assert_eq!(target, None);
         Ok(())
     }
 

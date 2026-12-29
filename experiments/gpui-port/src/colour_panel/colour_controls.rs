@@ -1,7 +1,7 @@
 use super::*;
 use crate::colour_panel::{Channel, Selection};
 use menrva_core::{
-    NativeAtlasStudyRoute,
+    NativeAtlasStudyReference, NativeAtlasStudyRoute,
     viewing_conditions::{Appearance, Surround, ViewingConditions, compact_correlate},
 };
 
@@ -12,24 +12,38 @@ fn correlates(a: Option<Appearance>) -> String {
     format!("J {j}   C {c}   h {h}\nQ {q}   M {m}   s {s}")
 }
 
+fn paint_space(route: NativeAtlasStudyRoute, profile: &str) -> String {
+    match route {
+        NativeAtlasStudyRoute::PressIcc => format!("Paint RGB · Display P3\nPress ICC · {profile}"),
+        _ => format!("Paint RGB · {profile}"),
+    }
+}
+
+fn atlas_source(clipped: bool) -> &'static str {
+    if clipped { "Atlas source · clipped sRGB" } else { "Atlas source · sRGB" }
+}
+
+fn paint_preview(title: &str, reference: &NativeAtlasStudyReference) -> Div {
+    let route = match reference.route {
+        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false } => "built-in RGB",
+        NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: true } => "clipped to sRGB",
+        NativeAtlasStudyRoute::OwnedRgbIcc => "owned RGB ICC · gamut unknown",
+        NativeAtlasStudyRoute::PressIcc => "press ICC · gamut unknown",
+    };
+    let white = if reference.uses_white_override() { "\nNominal display white override" } else { "" };
+    row().child(chip(reference.srgb)).child(note(format!("{title} · sRGB #{:06X}\n{route}{white}", reference.srgb)))
+}
+
 impl Inspector {
     pub(super) fn colour(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> (Div, Div) {
-        let mut body = stack()
-            .child(row().children(v.current.as_ref().map(|s| chip(s.srgb))).child(format!("#{:06X}", v.paint.code())))
-            .child(note(format!("Canvas RGB · {}", v.profile)));
+        let mut body = stack().child(format!("Paint code #{:06X}", v.paint.code()));
         if let Some(current) = &v.current {
-            let route = match current.route {
-                NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: false } => "built-in RGB",
-                NativeAtlasStudyRoute::BuiltinRgb { outside_srgb: true } => "clipped to sRGB",
-                NativeAtlasStudyRoute::OwnedRgbIcc => "owned RGB ICC · gamut unknown",
-                NativeAtlasStudyRoute::PressIcc => "press ICC · gamut unknown",
-            };
-            body = body.child(note(format!("Study sRGB #{:06X} · {route}", current.srgb)));
-            if current.uses_white_override() {
-                body = body.child(note("Nominal display white override"));
-            }
+            body =
+                body.child(note(paint_space(current.route, &current.profile))).child(paint_preview("Study", current));
         } else {
-            body = body.child(note("Managed preview unavailable for this profile."));
+            body = body
+                .child(note(format!("Document profile · {}", v.profile)))
+                .child(note("Managed preview unavailable for this profile."));
         }
         body = body.child(self.palette(v, cx));
         for group in [Group::Channels, Group::Atlas, Group::Appearance] {
@@ -49,19 +63,34 @@ impl Inspector {
             } else {
                 ("Use code", ColourIntent::Apply)
             };
-            let detail = match choice {
-                Selection::Channels(p) => format!("RGB edit · #{:06X}", p.code()),
-                Selection::Swatch { slot, paint } => format!("Swatch {} · #{:06X}", slot + 1, paint.code()),
-                Selection::Atlas(a) => format!("{} · #{:06X}", a.notation, a.chip.rgb),
+            footer = match choice {
+                Selection::Atlas(a) => {
+                    let title = atlas_source(choice.is_clipped());
+                    let source = row()
+                        .child(chip(a.chip.rgb))
+                        .child(note(format!("{} · {title} #{:06X}", a.notation, a.chip.rgb)));
+                    footer.child(source).child(match &v.atlas_destination {
+                        Some(reference) => paint_preview("Same code as paint", reference),
+                        None => note("Same code as paint · preview unsupported for this profile."),
+                    })
+                }
+                Selection::Channels(paint) | Selection::Swatch { paint, .. } => {
+                    let detail = match choice {
+                        Selection::Swatch { slot, .. } => format!("Swatch {}", slot + 1),
+                        _ => "RGB edit".into(),
+                    };
+                    let code = paint.code();
+                    footer.child(note(format!("{detail} · paint code #{code:06X}"))).child(match v.preview_srgb {
+                        Some(srgb) => row().child(chip(srgb)).child(note(format!("Study sRGB #{srgb:06X}"))),
+                        None => note("Managed preview unavailable for this profile."),
+                    })
+                }
             };
-            footer = footer
-                .child(row().children(v.preview_srgb.map(chip)).child(note(detail)))
-                .child(note("The code uses the canvas profile."))
-                .child(
-                    row()
-                        .child(self.button("discard", "Discard", ColourIntent::Discard, cx))
-                        .child(self.button(label, label, apply, cx).bg(rgb(CRIMSON))),
-                );
+            footer = footer.child(
+                row()
+                    .child(self.button("discard", "Discard", ColourIntent::Discard, cx))
+                    .child(self.button(label, label, apply, cx).bg(rgb(CRIMSON))),
+            );
         } else {
             footer = footer.child(note("Select a swatch or edit RGB to stage a colour."));
         }
@@ -164,7 +193,7 @@ impl Inspector {
             panel = panel.child(note("Chromaticity undefined"));
         }
         if !a.chip.in_gamut {
-            panel = panel.child(note("Outside sRGB. Preview and apply use a clipped approximation."));
+            panel = panel.child(note("Outside sRGB. The source chip shows a clipped approximation."));
             if let Some(i) = a.lower_chroma {
                 panel = panel.child(self.button("less-chroma", "Lower chroma · same H/V", ColourIntent::Atlas(i), cx));
             }
@@ -182,8 +211,18 @@ impl Inspector {
         let mut panel = stack()
             .child(note("Hypothetical sRGB D65 study. No display calibration."))
             .child(note(format!("Current preview\n{}", correlates(v.current_cam))));
-        if v.staged.is_some() {
-            panel = panel.child(note(format!("Staged preview\n{}", correlates(v.staged_cam))));
+        if let Some(draft) = &v.staged {
+            if matches!(draft, Selection::Atlas(_)) {
+                let source = atlas_source(draft.is_clipped());
+                panel = panel.child(note(format!("{source}\n{}", correlates(v.staged_cam))));
+                panel = panel.child(if v.atlas_destination.is_some() {
+                    note(format!("Same code as paint\n{}", correlates(v.atlas_destination_cam)))
+                } else {
+                    note("Same code as paint · CAM16 unavailable for this profile.")
+                });
+            } else {
+                panel = panel.child(note(format!("Staged paint\n{}", correlates(v.staged_cam))));
+            }
         }
         let mut surround = row();
         for (mode, name) in [(Surround::Average, "Average"), (Surround::Dim, "Dim"), (Surround::Dark, "Dark")] {
@@ -231,5 +270,19 @@ impl Inspector {
                 ColourIntent::Conditions(ViewingConditions::default()),
                 cx,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn press_name_is_separate_from_rgb_encoding() {
+        assert_eq!(
+            paint_space(NativeAtlasStudyRoute::PressIcc, "Generic CMYK"),
+            "Paint RGB · Display P3\nPress ICC · Generic CMYK"
+        );
+        assert_eq!(paint_space(NativeAtlasStudyRoute::OwnedRgbIcc, "Artist RGB"), "Paint RGB · Artist RGB");
+        assert_ne!(atlas_source(true), atlas_source(false));
     }
 }
