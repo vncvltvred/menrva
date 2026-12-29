@@ -219,7 +219,7 @@ if has appimage; then
   TOOL="$(realpath -e -- "$(command -v -- "$TOOL")")"
   [[ -x "$TOOL" ]] || { echo "error: appimagetool is not executable" >&2; exit 1; }
   python3 "$HERE/appimage-update.py" fresh "$VERSION" "$ARCH" "$DIST"
-  (cd "$APPDIR" && sha256sum AppRun usr/bin/menrva usr/bin/procraft procraft.desktop menrva.png) >"$WORK/appimage-payload.sha256"
+  (cd "$APPDIR" && sha256sum AppRun usr/bin/menrva usr/bin/procraft procraft.desktop menrva.png usr/lib/procraft/libprocraft_web_view.so) >"$WORK/appimage-payload.sha256"
   args=(--no-appstream)
   if [[ -n "$UPDATE_INFO" ]]; then args+=(-u "$UPDATE_INFO"); fi
   # Extracted and run, so it needs no FUSE (containers, CI).

@@ -47,15 +47,18 @@ with tempfile.TemporaryDirectory() as temporary:
         for name in ('usr/bin/menrva','usr/bin/procraft'):
             p=appdir/name; p.parent.mkdir(parents=True,exist_ok=True)
             p.write_text(launcher);p.chmod(0o755)
+        adapter=appdir/'usr/lib/procraft/libprocraft_web_view.so'
+        adapter.parent.mkdir(parents=True)
+        adapter.write_bytes(b'fixture adapter');adapter.chmod(0o644)
         receipt=base/f'receipt-{umask:o}'
         with receipt.open('wb') as f:
-            subprocess.run(['sha256sum','AppRun','usr/bin/menrva','usr/bin/procraft','procraft.desktop','menrva.png'],cwd=appdir,stdout=f,check=True)
+            subprocess.run(['sha256sum','AppRun','usr/bin/menrva','usr/bin/procraft','procraft.desktop','menrva.png','usr/lib/procraft/libprocraft_web_view.so'],cwd=appdir,stdout=f,check=True)
         # A tiny executable stands in for the AppImage extraction command;
         # no AppImage tool, app binary or package installation is involved.
         extractor=base/'image'
         extractor.write_text('#!/bin/sh\n[ "$1" = --appimage-extract ] || exit 2\ncp -a -- "$FIXTURE_APPDIR" squashfs-root\n')
         extractor.chmod(0o755)
-        for mutation in ('exact','private-icon','changed-desktop','symlink-icon','wrong-diricon','absent-diricon'):
+        for mutation in ('exact','private-icon','changed-desktop','symlink-icon','wrong-diricon','absent-diricon','absent-adapter','empty-adapter','changed-adapter','symlink-adapter','linked-adapter-parent'):
             trial=base/f'trial-{umask:o}-{mutation}'
             shutil.copytree(appdir,trial,symlinks=True)
             if mutation=='private-icon': (trial/'menrva.png').chmod(0o600)
@@ -65,6 +68,15 @@ with tempfile.TemporaryDirectory() as temporary:
             elif mutation=='wrong-diricon':
                 (trial/'.DirIcon').unlink();(trial/'.DirIcon').symlink_to('procraft.desktop')
             elif mutation=='absent-diricon': (trial/'.DirIcon').unlink()
+            elif mutation=='absent-adapter': (trial/'usr/lib/procraft/libprocraft_web_view.so').unlink()
+            elif mutation=='empty-adapter': (trial/'usr/lib/procraft/libprocraft_web_view.so').write_bytes(b'')
+            elif mutation=='changed-adapter': (trial/'usr/lib/procraft/libprocraft_web_view.so').write_bytes(b'changed')
+            elif mutation=='symlink-adapter':
+                leaf=trial/'usr/lib/procraft/libprocraft_web_view.so'
+                leaf.unlink();leaf.symlink_to(adapter)
+            elif mutation=='linked-adapter-parent':
+                parent=trial/'usr/lib/procraft'
+                shutil.rmtree(parent);parent.symlink_to(adapter.parent,target_is_directory=True)
             result=subprocess.run(['bash',str(here/'verify-appimage-payload.sh'),str(extractor),str(receipt),version,str(base)],env=dict(env,FIXTURE_APPDIR=str(trial)),capture_output=True,text=True)
             assert (result.returncode==0)==(mutation=='exact'),(umask,mutation,result.stdout,result.stderr)
-    print('Three actual AppDir umask cases and eighteen mock-extraction verifier cases passed.')
+    print('Three actual AppDir umask cases and thirty-three mock-extraction verifier cases passed.')
