@@ -14,7 +14,7 @@ import org.junit.Test
 class FullImportOwnerTest {
     @Test
     fun filenameLookupOwnsAdmissionAndOldCardCannotCancelOrFinishFreshImport() {
-        val owner = FullImportOwner()
+        val owner = FullImportOwner<File>()
         val a = owner.claim()!!
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -58,7 +58,7 @@ class FullImportOwnerTest {
 
     @Test
     fun consecutiveCardsInOneBatchCannotShareAnOldCancelOrProgress() {
-        val owner = FullImportOwner()
+        val owner = FullImportOwner<File>()
         val batch = owner.claim()!!
         val first = batch.startCard()
         batch.progress = 1f
@@ -94,5 +94,31 @@ class FullImportOwnerTest {
         assertTrue(alert.contains("shown?.let(onCancel)"))
         assertFalse(vm.contains("private var importCancelled"))
         assertFalse(vm.contains("private val importMade"))
+    }
+
+    @Test
+    fun fullImportCleanupAndOpeningUseTheOriginalNativeReservation() {
+        val base = "src/main/java/hex/vncvltvred/menrva"
+        val vm = File("$base/canvas/CanvasViewModel.kt").readText()
+        val store = File("$base/gallery/ArtworkStore.kt").readText()
+        val launch = vm.substringAfter("private fun launchImport(").substringBefore("private fun finishImport")
+        assertTrue(launch.indexOf("importOwner.claim()") < launch.indexOf("store.captureImportDestination(galleryDir)"))
+        assertTrue(launch.indexOf("store.captureImportDestination(galleryDir)") < launch.indexOf("viewModelScope.launch"))
+        val card = vm.substringAfter("private suspend fun withImportCard(").substringBefore("private suspend fun openImported(")
+        assertTrue(card.contains("withContext(NonCancellable + Dispatchers.IO)"))
+        assertTrue(card.contains("it.releaseReservation()"))
+        assertTrue(card.contains("it.takePublication()"))
+        assertFalse(card.contains("store.discard"))
+        val codecs = vm.substringAfter("private suspend fun importOne(").substringBefore("private fun noRoom(fullBefore:")
+        assertFalse(codecs.contains("store.discard(dir)"))
+        assertFalse(codecs.contains("ArtworkFile.read("))
+        assertTrue(vm.contains("reservation.unpackLegacy(zipFile)"))
+        assertTrue(vm.contains("reservation.currentPath() != null"))
+        assertTrue(store.contains("core.discardNewArtworkReservation(owner)"))
+        assertTrue(store.contains("core.captureReservedImportOpen(owner)"))
+        val open = vm.substringAfter("private suspend fun openImported(").substringBefore("\n    }")
+        assertTrue(open.contains("store.reviewedArtwork(review)"))
+        assertTrue(open.contains("openArtwork(a, reviewed = review)"))
+        assertFalse(open.contains("absolutePath"))
     }
 }

@@ -5,6 +5,8 @@ import hex.vncvltvred.menrva.tr
 import hex.vncvltvred.menrva.core.GalleryArtwork
 import hex.vncvltvred.menrva.core.GalleryMobileEarlierCopy
 import hex.vncvltvred.menrva.core.GalleryMobileOpen
+import hex.vncvltvred.menrva.core.GalleryCreationDestination
+import hex.vncvltvred.menrva.core.GalleryArtworkReservation
 import java.io.File
 import hex.vncvltvred.menrva.core.ArtworkStore as CoreArtworkStore
 import hex.vncvltvred.menrva.core.GalleryEntry as CoreGalleryEntry
@@ -24,6 +26,54 @@ internal class GalleryEarlierCopyQuestion(
     val review: GalleryMobileEarlierCopy,
 ) {
     val keptMs = review.offer().keptMs
+}
+
+/** One exact native import reservation. A confirmed publication or live
+ * newly opened canvas is kept; only the still-uncommitted marker-only child
+ * may be discarded. No caller may reconstruct this authority from a path. */
+internal class ReservedGalleryImport(private val core: CoreArtworkStore, private val owner: GalleryArtworkReservation) : AutoCloseable {
+    private var retained = false
+    private var released = false
+    private var publication: GalleryMobileOpen? = null
+
+    fun currentPath(): File? = core.reservedNewArtworkPath(owner)?.let(::File)
+    fun unpackModel(source: File): Boolean = core.unpackReservedModelArtwork(owner, source.path)
+    fun unpackLegacy(source: File): Boolean = core.unpackReservedLegacyArtwork(owner, source.path)
+
+    fun reviewPublished(): GalleryMobileOpen? = core.captureReservedImportOpen(owner)
+
+    fun recordPublished(): Boolean {
+        val review = reviewPublished() ?: return false
+        publication?.destroy()
+        publication = review
+        retained = true
+        return true
+    }
+
+    fun keepLiveCanvas() {
+        retained = true
+    }
+
+    fun takePublication(): GalleryMobileOpen? = publication.also { publication = null }
+
+    fun releaseReservation() {
+        if (released) return
+        released = true
+        try {
+            if (!retained) core.discardNewArtworkReservation(owner)
+        } finally {
+            owner.destroy()
+        }
+    }
+
+    override fun close() {
+        try {
+            publication?.destroy()
+            publication = null
+        } finally {
+            releaseReservation()
+        }
+    }
 }
 
 /** Something the gallery shows: an artwork, or a stack of them. */
@@ -106,6 +156,11 @@ class ArtworkStore private constructor(val root: File, private val core: CoreArt
     fun reviewedOpenCurrent(review: GalleryMobileOpen) = core.mobileOpenCurrent(review)
 
     fun newFolder(at: File = root): File = File(core.newFolder(folder(at)))
+
+    internal fun captureImportDestination(at: File): GalleryCreationDestination? = core.captureNewArtworkDestination(folder(at))
+
+    internal fun reserveImport(destination: GalleryCreationDestination): ReservedGalleryImport =
+        ReservedGalleryImport(core, core.reserveNewArtworkForImport(destination))
 
     /** What the [plugins] bring in from a folder of theirs as the gallery opens (a long call, not for the main thread). */
     fun bringIn(plugins: hex.vncvltvred.menrva.core.Plugins): hex.vncvltvred.menrva.core.FolderBroughtIn = plugins.galleryOpened(core)

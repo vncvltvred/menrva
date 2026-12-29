@@ -3154,9 +3154,9 @@ impl GalleryArtworkReservation {
         self.current_marker(store)
     }
 
-    // The reviewed model reader already wrote its document last. Publish
+    // The reviewed archive reader already wrote its document last. Publish
     // that exact child by removing only the marker it really reserved.
-    fn publish_model(&self, store: &ArtworkStore) -> std::io::Result<()> {
+    fn publish_archive(&self, store: &ArtworkStore) -> std::io::Result<()> {
         self.current_marker(store)?;
         let child = &self.child.member;
         let mut marker = self.child.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -7062,13 +7062,76 @@ impl ArtworkStore {
             return false;
         }
         let _keeping = keeping();
-        match reservation.publish_model(self) {
+        match reservation.publish_archive(self) {
             Ok(()) => true,
             Err(err) => {
                 log::warn!("leaving unconfirmed model import alone: {err}");
                 false
             }
         }
+    }
+
+    /// Legacy native artwork archive, decoded only after its literal document
+    /// entry is known to exist. No failed-format recursive cleanup or
+    /// fallback over a partially written reservation.
+    pub fn unpack_reserved_legacy_artwork(&self, reservation: Arc<GalleryArtworkReservation>, source: String) -> bool {
+        let _work = reservation.work.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if reservation.current(self).is_err() {
+            return false;
+        }
+        let Some(zip) = menrva_engine::zip::ZipReader::open(Path::new(&source)) else { return false };
+        if !zip.names().any(|n| n == ARTWORK_FILE) {
+            return false;
+        }
+        let (doc, rest): (Vec<_>, Vec<_>) =
+            zip.names().filter(|n| artwork_file_entry(n)).partition(|n| *n == ARTWORK_FILE);
+        let mut seen = std::collections::HashSet::new();
+        if doc.len() != 1 || rest.iter().any(|name| !seen.insert(*name)) {
+            return false;
+        }
+        let wrote = rest.into_iter().chain(doc).try_for_each(|name| -> Result<(), ()> {
+            reservation.current_marker(self).map_err(|_| ())?;
+            let bytes = zip.read(name).ok_or(())?;
+            let to = reservation.child.member.path.join(name);
+            to.parent().map_or(Ok(()), fs::create_dir_all).map_err(|_| ())?;
+            reservation.current_marker(self).map_err(|_| ())?;
+            crate::storage::write_new_export_bytes(&to, &bytes).map_err(|_| ())?;
+            crate::project::cut_short::step();
+            Ok(())
+        });
+        if wrote.is_err() {
+            return false;
+        }
+        let _keeping = keeping();
+        reservation.publish_archive(self).is_ok()
+    }
+
+    /// The decoder succeeded and removed its own first-save marker. Return
+    /// the exact published member for a later explicit opening, not an
+    /// artwork which subsequently appeared at that pathname.
+    pub fn capture_reserved_import_open(
+        &self,
+        reservation: Arc<GalleryArtworkReservation>,
+    ) -> Option<Arc<GalleryMobileOpen>> {
+        let _work = reservation.work.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _keeping = keeping();
+        reservation.verify_directory(self).ok()?;
+        let member = &reservation.child.member;
+        if !matches!(fs::symlink_metadata(member.path.join(UNSAVED)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        let review = self.capture_mobile_open_at(member.path.to_string_lossy().into_owned())?;
+        if !member.same_owner(&review.source.member)
+            || !reservation.parent().same_owner(&review.source.parent)
+            || !reservation.destination.root.same_owner(&review.source.root)
+            || reservation.verify_directory(self).is_err()
+            || !matches!(fs::symlink_metadata(member.path.join(UNSAVED)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            || !review.current(self)
+        {
+            return None;
+        }
+        Some(review)
     }
 
     pub fn discard_new_artwork_reservation(&self, reservation: Arc<GalleryArtworkReservation>) -> bool {
@@ -9130,6 +9193,69 @@ mod tests {
         assert_eq!(fs::read(path.join(ARTWORK_FILE)).unwrap(), original_document);
         assert_eq!(fs::read(path.join("preserve.bin")).unwrap(), b"replacement artwork bytes");
         assert_eq!(fs::read_to_string(moved.join(UNSAVED)).unwrap(), std::process::id().to_string());
+    }
+
+    #[test]
+    fn reviewed_legacy_archive_fallback_and_open_remain_on_original_reservation() {
+        let root = std::env::temp_dir().join(format!("menrva-legacy-import-{}", fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let store = ArtworkStore::open_keeping_empty_stacks(root.to_string_lossy().into_owned());
+        let destination = store.capture_new_artwork_destination(None).unwrap();
+        let reserve = || {
+            let receipt = store.reserve_new_artwork_for_import(destination.clone()).unwrap();
+            let path = PathBuf::from(store.reserved_new_artwork_path(receipt.clone()).unwrap());
+            (receipt, path)
+        };
+        let path = root.join("package.zip");
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        zip.add("Document.archive", b"not a legacy artwork");
+        fs::write(&path, zip.finish()).unwrap();
+        let (other, other_path) = reserve();
+        assert!(!store.unpack_reserved_legacy_artwork(other.clone(), path.to_string_lossy().into_owned()));
+        assert_eq!(store.reserved_new_artwork_path(other.clone()).as_deref(), other_path.to_str());
+        assert!(store.discard_new_artwork_reservation(other));
+
+        let legacy = root.join("legacy.zip");
+        let mut zip = menrva_engine::zip::ZipWriter::new();
+        let document = br#"{"name":"Legacy retained","document":{"width":64,"height":32}}"#;
+        zip.add(ARTWORK_FILE, document);
+        zip.add("layers/1.png", b"x");
+        fs::write(&legacy, zip.finish()).unwrap();
+        let legacy = legacy.to_string_lossy().into_owned();
+        let (partial, partial_path) = reserve();
+        let full = crate::storage::simulated::FullDisk::at(&partial_path, 1);
+        assert!(!store.unpack_reserved_legacy_artwork(partial.clone(), legacy.clone()));
+        assert!(full.refused() > 0);
+        drop(full);
+        assert_eq!(fs::read(partial_path.join("layers/1.png")).unwrap(), b"x");
+        assert!(!partial_path.join(ARTWORK_FILE).exists());
+        assert!(store.reserved_new_artwork_path(partial.clone()).is_none());
+        assert!(store.capture_reserved_import_open(partial.clone()).is_none());
+        assert!(!store.discard_new_artwork_reservation(partial));
+        assert_eq!(fs::read(partial_path.join("layers/1.png")).unwrap(), b"x");
+
+        let (fresh, fresh_path) = reserve();
+        assert!(store.unpack_reserved_legacy_artwork(fresh.clone(), legacy));
+        let review = store.capture_reserved_import_open(fresh.clone()).unwrap();
+        assert_eq!(review.artwork().name, "Legacy retained");
+        assert!(store.mobile_open_current(review.clone()));
+        let retired = root.join("saved-legacy-original");
+        fs::rename(&fresh_path, &retired).unwrap();
+        let replacement = PathBuf::from(artwork(&store, "Replacement", None));
+        artwork_made(&replacement);
+        fs::write(replacement.join("sentinel"), b"leave this").unwrap();
+        fs::rename(&replacement, &fresh_path).unwrap();
+        assert!(!store.mobile_open_current(review));
+        assert!(store.capture_reserved_import_open(fresh.clone()).is_none());
+        assert!(!store.discard_new_artwork_reservation(fresh));
+        assert_eq!(fs::read(fresh_path.join("sentinel")).unwrap(), b"leave this");
+        assert_eq!(fs::read(retired.join(ARTWORK_FILE)).unwrap(), document);
     }
 
     #[test]
