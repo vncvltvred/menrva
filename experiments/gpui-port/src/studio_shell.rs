@@ -1,13 +1,13 @@
 //! Shell navigation and presentation custody. No document model or paint simulation.
 
-use menrva_gpui_experiment::{
+use crate::{
     focus_accessibility::{Control, FocusId, OwnerEpoch, Role, Scope},
     input_bridge::Focus,
     native_focus::{workspace_choices, workspace_triggers},
     studio_toolbar::{ToolbarAction, ToolbarRow},
     viewport::{FrameTicket, Geometry, GeometryError},
 };
-use menrva_gpui_experiment::{
+use crate::{
     layout::{Inspector, Layout, LayoutPlan, Panel, ShellLayout},
     workspace_controls::{Availability, Choice, ControlGeometry, ControlIntent, WorkspaceChooser},
 };
@@ -296,9 +296,8 @@ impl Admission {
     /// changed field can have contacts, so there is at most one cancellation.
     pub fn install(
         self,
-        input: &mut menrva_gpui_experiment::native_input::NativeInput,
-    ) -> Result<Option<menrva_gpui_experiment::input_bridge::Command>, menrva_gpui_experiment::input_bridge::Exhausted>
-    {
+        input: &mut crate::native_input::NativeInput,
+    ) -> Result<Option<crate::input_bridge::Command>, crate::input_bridge::Exhausted> {
         let geometry = input.set_geometry(self.geometry)?;
         let focus = input.set_focus(self.focus)?;
         Ok(geometry.or(focus))
@@ -444,7 +443,7 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use menrva_gpui_experiment::{
+    use crate::{
         frame_publisher::{FramePublisher, PublishError},
         input_bridge::{
             CaptureRouter, Command, ContactEvent, ContactKey, EventResult, Hit, Kind, Lean, NativeSample, Pressure,
@@ -459,7 +458,7 @@ mod tests {
 
     #[test]
     fn exact_modal_ids_and_availability_survive_rerender() {
-        use menrva_gpui_experiment::native_focus::{workspace_choice_id, workspace_intent, workspace_trigger_id};
+        use crate::native_focus::{workspace_choice_id, workspace_intent, workspace_trigger_id};
         use std::num::NonZeroU64;
         let mut nav = Navigation::default();
         let workspace = OwnerEpoch(NonZeroU64::MIN);
@@ -486,7 +485,7 @@ mod tests {
 
     #[test]
     fn narrow_status_prioritizes_stop_wait_and_settings_without_dropping_details() {
-        use menrva_gpui_experiment::workspace_controls::PreferenceFeedback;
+        use crate::workspace_controls::PreferenceFeedback;
         for feedback in [
             PreferenceFeedback::Blocked,
             PreferenceFeedback::NotSaved,
@@ -517,7 +516,7 @@ mod tests {
 
     #[test]
     fn a_wider_sibling_reveals_the_same_header_command_once() {
-        use crate::registry::DirectRevealState;
+        use crate::native_focus::test_registry::DirectRevealState;
         let owner = OwnerEpoch(std::num::NonZeroU64::MIN);
         let focused = tool_id(owner, ToolbarAction::Redo);
         let render = |undo: &str| {
@@ -714,8 +713,8 @@ mod tests {
 
     #[test]
     fn resize_keeps_the_canvas_handle_without_preserving_input_or_stealing_focus() -> Check {
-        use crate::registry::{Registry, Route};
-        use menrva_gpui_experiment::focus_accessibility::Origin;
+        use crate::focus_accessibility::Origin;
+        use crate::native_focus::test_registry::{Registry, Route};
         let owner = OwnerEpoch(std::num::NonZeroU64::MIN);
         let id = canvas(owner);
         let mut nav = Navigation::default();
@@ -768,8 +767,8 @@ mod tests {
 
     #[test]
     fn panel_device_loss_replaces_the_canvas_binding_and_status_together() -> Check {
-        use crate::registry::{Registry, Route};
-        use menrva_gpui_experiment::focus_accessibility::Origin;
+        use crate::focus_accessibility::Origin;
+        use crate::native_focus::test_registry::{Registry, Route};
         let owner = OwnerEpoch(std::num::NonZeroU64::MIN);
         let nav = Navigation::default();
         let plan = nav.plan(1400., 800.).0;
@@ -889,9 +888,7 @@ mod tests {
     }
     #[test]
     fn native_owner_retires_exactly_one_contact_across_cancelled_close() -> Check {
-        use menrva_gpui_experiment::native_input::{
-            Device, NativeInput, Point, Reject, Route, Tool, platform_pen::Pen,
-        };
+        use crate::native_input::{Device, NativeInput, Point, Reject, Route, Tool, platform_pen::Pen};
         use std::time::Duration;
         let mut gate = Gate::default();
         let mut input = NativeInput::new(Route::NativeOnly).map_err(|_| "input")?;
@@ -1256,7 +1253,7 @@ pub mod developer {
 /// switching layouts, changing a theme and resizing a dock never write.
 pub mod settings {
     use super::*;
-    use menrva_gpui_experiment::{
+    use crate::{
         dock_panel_host::{DockPlan, Slot},
         studio_theme::Theme,
         workspace_controls::PreferenceFeedback,
@@ -1482,7 +1479,7 @@ pub mod settings {
 #[cfg(test)]
 mod settings_tests {
     use super::{settings::*, *};
-    use menrva_gpui_experiment::{
+    use crate::{
         dock_panel_host::Slot,
         studio_theme::Theme,
         workspace_controls::PreferenceFeedback,
@@ -1517,7 +1514,7 @@ mod settings_tests {
     #[cfg(unix)]
     #[test]
     fn unknown_selection_is_adopted_only_by_explicit_save() -> Result<(), Box<dyn std::error::Error>> {
-        use menrva_gpui_experiment::workspace_prefs::RestoreStatus;
+        use crate::workspace_prefs::RestoreStatus;
         use std::{fs, os::unix::fs::DirBuilderExt};
         let folder = std::env::temp_dir().canonicalize()?.join(format!(
             "gpui-adopt-{}-{}",
@@ -1560,7 +1557,7 @@ mod settings_tests {
     #[test]
     fn save_theme_follows_its_identity_when_the_previous_index_changes_meaning()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::registry::DirectRevealState;
+        use crate::native_focus::test_registry::DirectRevealState;
         use std::{fs, os::unix::fs::DirBuilderExt};
         let folder = std::env::temp_dir().canonicalize()?.join(format!(
             "gpui-reveal-{}-{}",
@@ -1747,8 +1744,8 @@ mod panel_tests {
     use std::num::NonZeroU64;
     #[test]
     fn mounted_panels_cannot_alias_the_workspace_or_activate_stale_handles() -> Result<(), &'static str> {
-        use crate::registry::{Registry, Route};
-        use menrva_gpui_experiment::focus_accessibility::Origin;
+        use crate::focus_accessibility::Origin;
+        use crate::native_focus::test_registry::{Registry, Route};
         let owner = OwnerEpoch(NonZeroU64::MIN);
         let other = OwnerEpoch(NonZeroU64::MAX);
         let row = button(back(owner), Scope::Workspace, "Layer", 10);
@@ -1778,7 +1775,7 @@ mod panel_tests {
 
 pub mod commands {
     use super::*;
-    use menrva_gpui_experiment::command_palette_model::{Context, Host, MenuIntent, Receipt, Target};
+    use crate::command_palette_model::{Context, Host, MenuIntent, Receipt, Target};
 
     pub fn trigger(owner: OwnerEpoch, search: bool) -> Control {
         let (control, label) = if search { (91, "Commands") } else { (90, "Menu") };
@@ -1814,7 +1811,7 @@ pub mod commands {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use menrva_gpui_experiment::{command_palette_model as p, studio_menu as menu};
+        use crate::{command_palette_model as p, studio_menu as menu};
         use std::num::NonZeroU64;
         #[test]
         fn single_typed_menu_route_opens_the_real_workspace_chooser_once() -> Result<(), &'static str> {
@@ -1844,7 +1841,7 @@ pub mod commands {
 
         #[test]
         fn committed_query_keeps_disabled_targets_inert_and_checks_row_revision() -> Result<(), &'static str> {
-            use menrva_gpui_experiment::command_palette_view as view;
+            use crate::command_palette_view as view;
             let mut nav = Navigation::default();
             let mut routes = Routes { owner: 7, context: Context::default(), nav: &mut nav };
             let ready = p::Readiness {
@@ -1963,7 +1960,7 @@ impl StudyDock {
     /// The chooser replaces the canvas. Only describe how to reach the
     /// corresponding dock, never grant a drawer access to a study ticket.
     pub fn drawer_reason(shell: ShellLayout, plan: LayoutPlan, panel: Panel) -> &'static str {
-        use menrva_gpui_experiment::layout::Placement;
+        use crate::layout::Placement;
         if matches!(plan.placement(panel), Placement::Left | Placement::Right) {
             return "This study uses the dock beside the canvas";
         }
@@ -1987,12 +1984,8 @@ impl StudyDock {
         if page != Page::Work || plan.canvas_width == 0 || plan.canvas_height == 0 {
             return None;
         }
-        let shown = |panel| {
-            matches!(
-                plan.placement(panel),
-                menrva_gpui_experiment::layout::Placement::Left | menrva_gpui_experiment::layout::Placement::Right
-            )
-        };
+        let shown =
+            |panel| matches!(plan.placement(panel), crate::layout::Placement::Left | crate::layout::Placement::Right);
         let inspector = match (shown(Panel::Colour), shown(Panel::Brush)) {
             (true, true) => return None,
             (true, false) => Some(Panel::Colour),
@@ -2199,11 +2192,8 @@ mod layer_key_tests {
 
 /// Only an admitted observation from the same projection can distinguish
 /// an inactive tool from a tool whose current state is unknown.
-pub fn mode_toggle(
-    admission: Option<menrva_gpui_experiment::studio_toolbar::Admission>,
-    row: &ToolbarRow,
-) -> Option<bool> {
-    use menrva_gpui_experiment::studio_status::Tool;
+pub fn mode_toggle(admission: Option<crate::studio_toolbar::Admission>, row: &ToolbarRow) -> Option<bool> {
+    use crate::studio_status::Tool;
     let admission = admission?;
     let current = admission.observed?;
     let intent = row.availability.ok()?;
@@ -2223,7 +2213,7 @@ pub fn mode_toggle(
 #[cfg(test)]
 mod toolbar_observations {
     use super::{ToolbarAction, mode_toggle};
-    use menrva_gpui_experiment::{
+    use crate::{
         command_palette_model as palette,
         studio_status::{StatusStamp, Tool},
         studio_toolbar::{Admission, ToolbarHost, ToolbarObservation},
@@ -2292,7 +2282,7 @@ mod toolbar_observations {
 /// is the retained failure, never a successful document drain.
 pub mod failure {
     use super::{Abandonment, OwnerEpoch};
-    use menrva_gpui_experiment::decision_dialog::{
+    use crate::decision_dialog::{
         ActionText, Availability, CallerActions, Choice, Dialog, Presentation, Request, Review, Specification, Text,
     };
     use std::rc::Rc;
@@ -2382,8 +2372,8 @@ pub mod failure {
 #[cfg(test)]
 mod failure_dialog_tests {
     use super::{Abandonment, OwnerEpoch, failure::Decision};
-    use crate::registry::{Registry, Route};
-    use menrva_gpui_experiment::{
+    use crate::native_focus::test_registry::{Registry, Route};
+    use crate::{
         decision_dialog::{Choice, Input, Request},
         focus_accessibility::{Key, KeyDown, Modifiers, Scope},
     };
@@ -2469,11 +2459,7 @@ mod failure_dialog_tests {
             focus.open_modal(focus.stamp(), owner, view.initial_focus());
             focus.replace_frame(1, view.controls(), |c| c.id).map_err(|_| "frame")?;
             let stamp = focus.stamp();
-            let action = focus.pointer_or_assistive(
-                stamp,
-                button.id,
-                menrva_gpui_experiment::focus_accessibility::Origin::Assistive,
-            );
+            let action = focus.pointer_or_assistive(stamp, button.id, crate::focus_accessibility::Origin::Assistive);
             let Route::Activate(ticket) = action else { return Err("assistive activation") };
             let id = focus.redeem_observed(ticket, Some(&button.id)).ok_or("missing focus")?;
             assert!(focus.redeem_observed(ticket, Some(&button.id)).is_none());
@@ -2529,7 +2515,7 @@ mod failure_dialog_tests {
 #[cfg(all(feature = "native-viewport", unix))]
 pub mod browse {
     use super::{Control, FocusId, OwnerEpoch, Role, Scope};
-    use menrva_gpui_experiment::gallery_view::browse::{BrowseKey, BrowseRoster};
+    use crate::gallery_view::browse::{BrowseKey, BrowseRoster};
 
     pub struct Item {
         pub key: BrowseKey,

@@ -1,12 +1,6 @@
 //! Experimental native GPUI shell. Artwork, input and GPU work stay with their actual owners.
 
-pub mod studio_shell;
-
-#[cfg(test)]
-use menrva_gpui_experiment::focus_accessibility;
-#[cfg(test)]
-#[path = "native_focus/state.rs"]
-pub mod registry;
+use menrva_gpui_experiment::studio_shell;
 
 use gpui::{
     AnyElement, App, Bounds, Context, KeyDownEvent, QuitMode, Role, ScrollHandle, Subscription, Window, WindowBounds,
@@ -5617,4 +5611,32 @@ fn main() -> std::process::ExitCode {
         .detach();
     });
     if failed.get() { std::process::ExitCode::FAILURE } else { std::process::ExitCode::SUCCESS }
+}
+
+#[cfg(test)]
+mod launch_options_tests {
+    use super::{settings, studio_shell::developer};
+    use std::ffi::OsString;
+
+    #[test]
+    fn dedicated_settings_and_new_fixture_keep_distinct_launch_ownership() -> Result<(), &'static str> {
+        let root = std::env::current_dir().map_err(|_| "Cannot read current directory")?;
+        let settings_path = root.join("menrva-options-settings");
+        let fixture_path = root.join("menrva-options-artwork");
+        let (chosen, args) = settings::parse([
+            OsString::from("--gpui-settings-dir"),
+            settings_path.clone().into_os_string(),
+            developer::FLAG.into(),
+            fixture_path.clone().into_os_string(),
+        ])?;
+        assert_eq!(chosen, Some(settings_path.clone()));
+        assert_eq!(developer::target(args)?, Some(fixture_path));
+        let (chosen, args) = settings::parse(["--gpui-settings-dir".into(), settings_path.into_os_string()])?;
+        assert!(chosen.is_some());
+        assert_eq!(developer::target(args)?, None);
+        assert!(settings::parse(["--gpui-settings-dir".into(), "relative".into()]).is_err());
+        let (_, args) = settings::parse([developer::FLAG.into(), "relative".into()])?;
+        assert!(developer::target(args).is_err());
+        Ok(())
+    }
 }

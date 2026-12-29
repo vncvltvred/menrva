@@ -4,14 +4,11 @@
 //! handle identities, a synthetic pen report and an observing SessionPort are
 //! the only fixtures; no substitute native widget or command owner.
 
-#[path = "../src/studio_shell.rs"]
-pub mod shell;
-pub use menrva_gpui_experiment::focus_accessibility;
-#[path = "../src/native_focus/state.rs"]
-pub mod registry;
+use super::state as registry;
+use crate::focus_accessibility;
+use crate::studio_shell as shell;
 
-use focus_accessibility::{FocusId, Key, KeyDown, Modifiers, Origin, OwnerEpoch, Scope};
-use menrva_gpui_experiment::{
+use crate::{
     dispatch::{
         self, AfterCancel, CoreMove, CoreSample, Dispatcher, Progress, Reject, SessionPort, SessionToken, Transition,
     },
@@ -29,6 +26,7 @@ use menrva_gpui_experiment::{
     },
     workspace_controls::{Availability, Choice, ControlIntent},
 };
+use focus_accessibility::{FocusId, Key, KeyDown, Modifiers, Origin, OwnerEpoch, Scope};
 use registry::{Registry, Route};
 use shell::{Gate, Navigation, Page, Status};
 use std::{

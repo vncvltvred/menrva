@@ -682,3 +682,16 @@ pub fn step_workspace_focus(
     }
     false
 }
+
+#[cfg(test)]
+mod connected_focus_contract;
+#[cfg(test)]
+mod focus_editor_integration;
+#[cfg(test)]
+mod panel_focus_integration;
+
+// Same exact private registry for shell tests; no production export.
+#[cfg(test)]
+pub(crate) mod test_registry {
+    pub(crate) use super::state::{DirectRevealState, Registry, Route};
+}

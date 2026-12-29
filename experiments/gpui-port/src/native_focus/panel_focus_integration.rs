@@ -2,16 +2,11 @@
 //! exposes FocusIds; the legacy layer/property/paint/science renderers do not.
 //! Do not invent a focus bridge to call those unmounted widgets "integrated".
 
-pub use menrva_gpui_experiment::focus_accessibility;
-#[path = "../src/native_focus/state.rs"]
-pub mod registry;
-#[path = "../src/studio_shell.rs"]
-pub mod shell;
+use super::state as registry;
+use crate::focus_accessibility;
+use crate::studio_shell as shell;
 
-use focus_accessibility::{
-    Control, FocusId, Key, KeyDown, Modifiers, Origin, OwnerEpoch, Role, Scope, Shortcut, ShortcutScope,
-};
-use menrva_gpui_experiment::{
+use crate::{
     command_palette_model as palette,
     input_bridge::{ContactKey, Focus, Hit, Rejection},
     layer_inspector_view as layers_view, layer_property_editor as property, layer_reorder_view as reorder,
@@ -26,6 +21,9 @@ use menrva_gpui_experiment::{
     studio_toolbar::{self as toolbar, ToolbarAction, ToolbarDisabled, ToolbarHost, ToolbarObservation, ToolbarTarget},
     viewport::{Geometry, LogicalRect, TargetLimits},
     workspace_controls::Availability,
+};
+use focus_accessibility::{
+    Control, FocusId, Key, KeyDown, Modifiers, Origin, OwnerEpoch, Role, Scope, Shortcut, ShortcutScope,
 };
 use palette::Host as _;
 use registry::{Registry, Route};

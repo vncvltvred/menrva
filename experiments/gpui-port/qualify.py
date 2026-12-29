@@ -191,10 +191,84 @@ class Suite:
     require_pass: bool
     deferred: str | None = None
     named_pass: str | None = None
+    required_passes: tuple[str, ...] = ()
 
 
 REQUIRED = Suite(True)
 GATED = Suite(False)
+# Exact same-crate witnesses and the formerly duplicated shell tests.
+FOCUS_MODEL_CASES = (
+    "native_focus::focus_editor_integration::ime_preview_does_not_publish_query_and_committed_edit_invalidates_old_rows",
+    "native_focus::focus_editor_integration::keyboard_release_and_pointer_assistive_echo_invoke_at_most_one_palette_target",
+    "native_focus::focus_editor_integration::disabled_row_and_unmounted_editor_do_not_admit_focus_activation_or_query",
+    "native_focus::focus_editor_integration::menu_palette_same_catalog_id_has_distinct_modal_owner_and_consumes_one_route",
+    "native_focus::focus_editor_integration::stale_editor_event_after_close_or_owner_replacement_cannot_publish_query",
+    "native_focus::focus_editor_integration::composing_search_admits_no_hardware_undo_and_old_typing_release_never_reaches_canvas_owner",
+    "native_focus::focus_editor_integration::alternative_shortcut_gate_native_click_claim_is_once_and_revoked_across_owners",
+    "native_focus::focus_editor_integration::real_native_input_and_dispatcher_drain_old_pen_hold_before_editor_and_decision",
+    "native_focus::focus_editor_integration::reviewed_discard_receipt_cannot_be_remapped_to_a_new_document_or_menu_command",
+    "native_focus::connected_focus_contract::connected_owner_reset_retires_old_chooser_keyboard_and_preserves_workspace",
+    "native_focus::connected_focus_contract::workspace_switch_revokes_pen_and_requires_fresh_worker_and_scene_witnesses",
+    "native_focus::connected_focus_contract::fixture_features_refuse_unmounted_owners_and_settings_traps_only_real_focus",
+    "native_focus::connected_focus_contract::close_during_resize_cannot_overtake_frame_release_or_accept_foreign_review",
+    "native_focus::panel_focus_integration::real_toolbar_and_plugin_controls_have_disjoint_owner_epochs_and_one_activation",
+    "native_focus::panel_focus_integration::plugin_registration_replacement_cancels_held_key_and_old_one_shot_ticket",
+    "native_focus::panel_focus_integration::query_editor_owns_ime_and_blocks_pen_while_panel_qualification_is_absent",
+    "native_focus::panel_focus_integration::detached_layer_property_and_reorder_never_gain_authority_from_panel_focus",
+    "native_focus::panel_focus_integration::material_channel_replacement_rejects_old_property_despite_same_row_number_and_label",
+)
+STUDIO_SHELL_CASES = (
+    "studio_shell::tests::exact_modal_ids_and_availability_survive_rerender",
+    "studio_shell::tests::narrow_status_prioritizes_stop_wait_and_settings_without_dropping_details",
+    "studio_shell::tests::a_wider_sibling_reveals_the_same_header_command_once",
+    "studio_shell::tests::collapsed_inspector_and_disconnected_canvas_are_not_focus_targets",
+    "studio_shell::tests::connecting_from_gallery_retires_old_feature_intents_without_resetting_workspace",
+    "studio_shell::tests::explicit_layout_commit_retains_the_shared_inspector",
+    "studio_shell::tests::canvas_directory_rechecks_every_feature_and_refuses_stale_activation",
+    "studio_shell::tests::use_logical_size_once_at_dock_thresholds",
+    "studio_shell::tests::real_publisher_rejects_cancelled_old_job_without_constructing_an_image",
+    "studio_shell::tests::closing_withdraws_the_layout_but_keeps_the_exact_outstanding_ticket",
+    "studio_shell::tests::a_fatal_view_can_finish_close_review_but_cannot_restore_pixels",
+    "studio_shell::tests::resize_keeps_the_canvas_handle_without_preserving_input_or_stealing_focus",
+    "studio_shell::tests::panel_device_loss_replaces_the_canvas_binding_and_status_together",
+    "studio_shell::tests::blocked_or_fatal_actions_never_enable_admission",
+    "studio_shell::tests::repeated_resizes_and_close_do_not_overtake_resumption",
+    "studio_shell::tests::resume_requires_fresh_bounds_and_scene_receipt",
+    "studio_shell::tests::focus_gates_contacts_and_preserves_eraser_axes_without_promoted_mouse",
+    "studio_shell::tests::native_owner_retires_exactly_one_contact_across_cancelled_close",
+    "studio_shell::tests::all_disabled_features_leave_close_focusable",
+    "studio_shell::developer::tests::normal_start_and_unrelated_args_do_not_request_new_artwork",
+    "studio_shell::settings_tests::default_chrome_has_no_file_owner_and_no_hidden_resize_controls",
+    "studio_shell::terminal_tests::abandoning_an_unreviewed_session_requires_fresh_explicit_consent",
+    "studio_shell::panel_tests::mounted_panels_cannot_alias_the_workspace_or_activate_stale_handles",
+    "studio_shell::commands::tests::single_typed_menu_route_opens_the_real_workspace_chooser_once",
+    "studio_shell::commands::tests::committed_query_keeps_disabled_targets_inert_and_checks_row_revision",
+    "studio_shell::failed_bind_tests::review_must_still_be_current_and_abandonment_needs_its_own_answer",
+    "studio_shell::waiting_tests::only_elapsed_changes_are_reported_until_the_actual_receipt",
+    "studio_shell::study_dock_tests::only_the_actual_visible_study_docks_are_mounted",
+    "studio_shell::study_dock_tests::chooser_explains_collapsed_primary_and_secondary_studies",
+    "studio_shell::study_dock_tests::modal_and_full_screen_drawer_cannot_authorize_reads",
+    "studio_shell::property_reveal_tests::late_missing_and_duplicate_readings_cannot_move_a_later_frame",
+    "studio_shell::property_reveal_tests::inner_choice_already_shifted_by_the_child_needs_only_outer_overflow",
+    "studio_shell::property_reveal_tests::clipped_viewport_oversized_row_and_both_limits",
+    "studio_shell::property_reveal_tests::invalid_measurements_and_stale_scroll_ranges_are_rejected",
+    "studio_shell::layer_key_tests::only_unmodified_single_navigation_presses_address_opacity",
+    "studio_shell::toolbar_observations::only_matching_ready_observations_distinguish_on_off_and_unknown",
+    "studio_shell::failure_dialog_tests::refusal_requires_its_own_current_failure_and_a_single_fresh_answer",
+    "studio_shell::failure_dialog_tests::cancel_is_initial_tab_is_trapped_and_escape_keeps_the_session",
+    "studio_shell::failure_dialog_tests::fresh_explicit_failure_action_is_the_only_exit_and_is_spent_before_return",
+    "studio_shell::failure_dialog_tests::a_held_enter_cannot_cross_into_the_modal_and_fresh_enter_keeps_the_window",
+)
+STUDIO_SHELL_UNIX_CASES = (
+    "studio_shell::launch::tests::import_and_gallery_have_distinct_accessible_labels",
+    "studio_shell::launch::tests::launch_requires_the_current_workspace_and_no_session",
+    "studio_shell::launch::tests::unclaimed_and_replaced_folders_never_receive_a_session",
+    "studio_shell::launch::tests::explicit_paths_are_read_only_until_private_session_reservation",
+    "studio_shell::developer::tests::private_fixture_never_adopts_an_existing_store",
+    "studio_shell::settings_tests::unknown_selection_is_adopted_only_by_explicit_save",
+    "studio_shell::settings_tests::save_theme_follows_its_identity_when_the_previous_index_changes_meaning",
+    "studio_shell::settings_tests::explicit_fields_survive_reload_and_malformed_files_are_not_repaired",
+)
 # All other integration targets, the library and the binary are always required.
 CORE_ONLY = {
     "colour_pipeline_contract", "core_adapter_contract", "document_io_contract",
@@ -215,7 +289,7 @@ NATIVE_FIXTURES = {
 }
 
 
-def suite_plan(mode, unix):
+def suite_plan(mode, unix, linux=False):
     features = set() if mode == "default" else set(mode.split(","))
     require(features <= FEATURE_EDGES.keys(), f"unknown features in {mode}")
     native = "native-viewport" in features
@@ -223,6 +297,12 @@ def suite_plan(mode, unix):
     targets = {p.relative_to(PORT).as_posix() for p in integration_sources()}
     require(targets, "no integration test sources")
     plan = dict.fromkeys(targets | {"src/lib.rs", "src/main.rs"}, REQUIRED)
+    plan["src/lib.rs"] = Suite(True, required_passes=FOCUS_MODEL_CASES + STUDIO_SHELL_CASES
+                               + (STUDIO_SHELL_UNIX_CASES if unix else ()))
+    plan["src/main.rs"] = Suite(True, required_passes=(
+        "launch_options_tests::dedicated_settings_and_new_fixture_keep_distinct_launch_ownership",
+    ) + (("native::session::gallery_handoff::opened_worker_transfers_with_or_without_an_unread_retirement",)
+         if native and unix and linux else ()))
     for name in CORE_ONLY:
         path = f"tests/{name}.rs"
         require(path in targets, f"missing adapter target {path}")
@@ -273,6 +353,8 @@ def verify_report(text, plan):
                 require(passed, f"{current}: no ordinary tests passed")
                 if expected.named_pass:
                     require(expected.named_pass in passed, f"{current}: missing pass {expected.named_pass}")
+                missing = set(expected.required_passes) - passed
+                require(not missing, f"{current}: missing required passes {sorted(missing)}")
             else:
                 require(not passed, f"{current}: unexpected ordinary cases")
             if expected.deferred:
@@ -335,7 +417,7 @@ def main():
             parser.error("report requires MODE and a combined Cargo log")
         mode, log = args.report
         cfg = run(["rustc", "--print", "cfg"]).splitlines()
-        verify_report(Path(log).read_text(encoding="utf-8"), suite_plan(mode, "unix" in cfg))
+        verify_report(Path(log).read_text(encoding="utf-8"), suite_plan(mode, "unix" in cfg, 'target_os="linux"' in cfg))
         return
     if args.report:
         parser.error("unexpected arguments")

@@ -2,18 +2,14 @@
 //! The only doubles are opaque native-handle identities and recorded engine
 //! or command-owner invocations. No synthetic OS event or CanvasSession proof.
 
-pub use menrva_gpui_experiment::focus_accessibility;
+use crate::focus_accessibility;
 
 // The private, generic registry used verbatim by NativeFocus. This lets the
 // test inspect actual one-shot activation admission without creating an OS
 // window or inventing a surrogate GPUI framework.
-#[path = "../src/native_focus/state.rs"]
-mod registry;
+use super::state as registry;
 
-use focus_accessibility::{
-    Control, FocusId, Key, KeyDown, Modifiers, Origin, OwnerEpoch, Role, Scope, Shortcut, ShortcutScope,
-};
-use menrva_gpui_experiment::{
+use crate::{
     command_palette_model as palette, command_palette_view as view, decision_dialog as dialog,
     dispatch::{self, AfterCancel, CoreMove, CoreSample, Dispatcher, SessionPort, SessionToken, Transition},
     input_bridge::{self, Command, ContactKey, Kind, Pressure, Rejection},
@@ -21,6 +17,9 @@ use menrva_gpui_experiment::{
     search_editor::{EditorPermit, Effect, QueryBuffer, QueryEdit},
     shortcut_binding as shortcut, studio_menu as menu,
     viewport::{Geometry, LogicalRect, TargetLimits},
+};
+use focus_accessibility::{
+    Control, FocusId, Key, KeyDown, Modifiers, Origin, OwnerEpoch, Role, Scope, Shortcut, ShortcutScope,
 };
 use palette::Host as _;
 use registry::{Registry, Route};

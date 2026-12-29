@@ -78,16 +78,16 @@ impl<H> Binding<H> {
 /// not a numeric row index captured by a prior input handler. This state
 /// carries no native handles and performs no focus or action admission.
 #[derive(Debug, Default)]
-pub(super) struct DirectRevealState {
+pub(crate) struct DirectRevealState {
     children: Option<Vec<Option<FocusId>>>,
     focused: Option<FocusId>,
     layout_geometry: [u64; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DirectRevealPlan {
-    pub(super) replace_handle: bool,
-    pub(super) item: Option<usize>,
+pub(crate) struct DirectRevealPlan {
+    pub(crate) replace_handle: bool,
+    pub(crate) item: Option<usize>,
 }
 
 impl DirectRevealState {
@@ -95,7 +95,7 @@ impl DirectRevealState {
         self.children.is_some()
     }
 
-    pub(super) fn update(
+    pub(crate) fn update(
         &mut self,
         children: &[Option<FocusId>],
         focused: Option<FocusId>,
@@ -122,7 +122,7 @@ impl DirectRevealState {
         DirectRevealPlan { replace_handle, item: if changed { item } else { None } }
     }
 
-    pub(super) fn unmount(&mut self) -> bool {
+    pub(crate) fn unmount(&mut self) -> bool {
         if !self.mounted() {
             return false;
         }

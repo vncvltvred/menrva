@@ -4,7 +4,7 @@ The executable's Unix development fixture now has a real, opt-in document/render
 
 ## Ownership exercised here
 
-`tests/connected_focus_contract.rs` imports the executable's actual `studio_shell.rs`, the same generic registry used by NativeFocus, and the experiment's actual dispatcher, NativeInput and platform-service receipt gate. Tests cover:
+`src/native_focus/connected_focus_contract.rs` imports the executable's actual `studio_shell.rs`, the same generic registry used by NativeFocus, and the experiment's actual dispatcher, NativeInput and platform-service receipt gate. Tests cover:
 
 - Reset on connection from the disconnected workspace. The old modal and pending keyboard press are invalidated, the selected layout survives, and no canvas focus target exists until a new `Gate::painted` receipt.
 - Workspace navigation during an admitted pen capture. A focus loss returns a FIFO `CancelAll`; a later geometry transition keeps the mandatory worker retirement barrier distinct. Repeating the input-admission update does not cancel the capture twice. The worker cannot resume until its independent quiescence witness, and the old capture and dispatch token cannot reach the freshly admitted canvas. This is a synthetic report/recording SessionPort test for the future real input owner, not a physical-pen claim for the fixture.
@@ -18,7 +18,7 @@ The focus tests exercise opaque handle identities and exact model paths, not a s
 Run after the exact native-feature dependency graph is available. Use a trusted private canonical directory; never point the fixture at an existing artwork store. No user data or preexisting preferences are needed.
 
 ```sh
-cargo test --manifest-path experiments/gpui-port/Cargo.toml --locked --test connected_focus_contract -- --test-threads=1
+cargo test --manifest-path experiments/gpui-port/Cargo.toml --locked --lib native_focus::connected_focus_contract -- --test-threads=1
 cargo check --manifest-path experiments/gpui-port/Cargo.toml --locked --all-targets --features native-viewport
 private=$(mktemp -d)
 cargo run --manifest-path experiments/gpui-port/Cargo.toml --locked --features native-viewport -- --gpui-new-fixture "$private/development"

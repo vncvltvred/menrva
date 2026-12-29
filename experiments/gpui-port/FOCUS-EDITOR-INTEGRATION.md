@@ -13,16 +13,16 @@ From the assembled repository, after the native dependency graph resolves:
 
 ```sh
 cargo test --manifest-path experiments/gpui-port/Cargo.toml \
-    --test focus_editor_integration -- --test-threads=1
+    --lib native_focus::focus_editor_integration -- --test-threads=1
 cargo clippy --manifest-path experiments/gpui-port/Cargo.toml \
-    --test focus_editor_integration -- -D warnings
+    --all-targets -- -D warnings
 ```
 
-The integration target deliberately includes the exact
-`src/native_focus/state.rs` source as a test-only module to exercise the same
-one-shot native-handle admission without making a private production registry
-public. Its existing 12 unit tests are therefore retained in this test binary:
-9 distinct new cross-module tests + 12 retained registry tests = 21 total.
+The nine cross-module test bodies now compile inside the same library as the
+private registry (src/native_focus/focus_editor_integration.rs). The existing
+registry and renderer-free shell tests are collected in that library once,
+not recompiled in separate test crates against a public activation boundary.
+The report requires each moved test by name.
 The source-only qualification compiled the actual toolkit-independent modules
 with actual locked unicode-segmentation 1.13.3, excluding **only** native
 presentation submodules in command_palette_view, studio_menu, search_editor

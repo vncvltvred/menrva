@@ -4,7 +4,7 @@ The experimental executable has a single root `NativeFocus` owner. Its developme
 
 ## Exact model and receipt coverage
 
-`tests/panel_focus_integration.rs` imports the actual shell navigation/toolbar, the private generic registry used by `NativeFocus`, the plugin view and admission gate, `QueryBuffer`, `NativeInput`, and the scoped layer/property/reorder models. The only stand-ins are opaque focus and plugin owner identities, explicit host qualification/recording ports, and synthetic input/metadata/geometry. No plugin callback, artwork operation, native view or physical device is invoked.
+`src/native_focus/panel_focus_integration.rs` imports the actual shell navigation/toolbar, the private generic registry used by `NativeFocus`, the plugin view and admission gate, `QueryBuffer`, `NativeInput`, and the scoped layer/property/reorder models. The only stand-ins are opaque focus and plugin owner identities, explicit host qualification/recording ports, and synthetic input/metadata/geometry. No plugin callback, artwork operation, native view or physical device is invoked.
 
 - The toolbar's native semantic controls and the plugin inspector's real `Control` list may reuse a numeric control key only because they have different `OwnerEpoch`s. One registry activation redeems once. A stale toolbar observation or newly blocked owner refuses the exact catalog intent. Removing the plugin panel invalidates its focus handles and callbacks. An unknown native handle is consumed, never silently routed to a canvas or command.
 - Plugin actions with contextual placement, cached/no live registration or unqualified worker ownership remain readable but do not have activation handles. Re-registration changes the actual action FocusId even when the text matches; an old held Enter and publication cannot execute the replacement callback. One qualified test admission yields a registered identity, not execution or plugin idleness.
@@ -25,7 +25,7 @@ A future mounted panel must expose its actual typed focus registration alongside
 Run the model contract with the pinned native build dependencies available:
 
 ```sh
-cargo test --manifest-path experiments/gpui-port/Cargo.toml --locked --test panel_focus_integration -- --test-threads=1
+cargo test --manifest-path experiments/gpui-port/Cargo.toml --locked --lib native_focus::panel_focus_integration -- --test-threads=1
 ```
 
 At native acceptance, after the real panel host bridge is integrated, test a mounted row, property track, paint control and native search editor with keyboard-only traversal, held Enter/release across owner change, native assistive action, IME cancellation/readback, drawer close/open and an actual pen-owner transition. Record both the current focus owner and worker receipt. A panel must never receive duplicate activation or mutation from the old owner; the old async editor/worker reply must be refused. Do not call the plugin fixture qualified until its real worker lifecycle is independently established. None of these live native tests was run for the five new model contracts.

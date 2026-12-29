@@ -39,11 +39,34 @@ class ReportTests(TestCase):
                 for path, rule in plan.items():
                     cases = []
                     if rule.require_pass:
-                        cases.append((rule.named_pass or "case") + " ... ok")
+                        names = rule.required_passes or (rule.named_pass or "case",)
+                        cases.extend(name + " ... ok" for name in names)
                     if rule.deferred:
                         cases.append(f"{rule.deferred} ... ignored, needs device")
                     log += suite(path, *cases)
                 self.check(plan, log)
+
+    def test_moved_library_witnesses_are_individually_required(self):
+        rule = qualify.suite_plan("default", unix=True)["src/lib.rs"]
+        plan = {"src/lib.rs": rule}
+        cases = [name + " ... ok" for name in rule.required_passes]
+        self.check(plan, suite("src/lib.rs", *cases))
+        for index in range(len(cases)):
+            changed = cases[:]
+            changed[index] = "unrelated ... ok"
+            with self.subTest(missing=cases[index]), self.assertRaises(ValueError):
+                self.check(plan, suite("src/lib.rs", *changed))
+
+    def test_binary_native_worker_gate_matches_linux(self):
+        for linux in (False, True):
+            rule = qualify.suite_plan("native-viewport", unix=True, linux=linux)["src/main.rs"]
+            plan = {"src/main.rs": rule}
+            cases = [name + " ... ok" for name in rule.required_passes]
+            self.assertEqual(len(cases), 2 if linux else 1)
+            self.check(plan, suite("src/main.rs", *cases))
+            if linux:
+                with self.assertRaises(ValueError):
+                    self.check(plan, suite("src/main.rs", cases[0]))
 
     def test_skipped_required_suite_and_count_preserving_substitutions(self):
         active, gated = "tests/active.rs", "tests/adapter.rs"

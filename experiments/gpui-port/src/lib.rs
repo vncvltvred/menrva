@@ -138,3 +138,6 @@ pub mod gallery_owner;
 
 #[cfg(feature = "core-adapter")]
 pub mod view_study_reference;
+
+/// Renderer-free navigation and launch model shared by the application and contracts.
+pub mod studio_shell;
