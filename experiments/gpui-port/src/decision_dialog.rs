@@ -1159,7 +1159,8 @@ pub mod native {
         if geometry.stacked_actions {
             content = content.children(rendered_buttons);
         } else {
-            content = content.child(div().w_full().flex().flex_row().flex_shrink_0().gap_2().children(rendered_buttons));
+            content =
+                content.child(div().w_full().flex().flex_row().flex_shrink_0().gap_2().children(rendered_buttons));
         }
         if geometry.usable() {
             scroll.reveal(view, focus, geometry);
