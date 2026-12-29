@@ -58,7 +58,7 @@ pub struct PsdPixels {
 /// A layered PSD: `layers` top first (groups as a start, their layers, then an end; their pixels
 /// given, none [`PsdKind::Read`]), and the flattened picture; `icc` is the colour profile it
 /// carries (none if empty). With a `press` table it is a CMYK PSD (inks kept inverted, as PSDs
-/// keep them; the picture flattened on white).
+/// keep them; the picture flattened on white). Returns no bytes if writing fails.
 pub fn psd(
     width: u32,
     height: u32,
@@ -69,9 +69,10 @@ pub fn psd(
     press: Option<&Lut>,
 ) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
-    // into memory, every layer's pixels at hand: nothing to fail
     let mut none = |_: usize| Err(std::io::Error::other("no pixels to read"));
-    let _ = write_psd(&mut out, width, height, dpi, icc, layers, &mut none, composite, press);
+    if write_psd(&mut out, width, height, dpi, icc, layers, &mut none, composite, press).is_err() {
+        return Vec::new();
+    }
     out.into_inner()
 }
 
@@ -91,6 +92,20 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
     press: Option<&Lut>,
 ) -> std::io::Result<()> {
     use std::io::SeekFrom;
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "PSD pixels must match the canvas");
+    let count = (width as usize).checked_mul(height as usize).ok_or_else(invalid)?;
+    let bytes = count.checked_mul(4).ok_or_else(invalid)?;
+    let fits = |rgba: &[u8], mask: Option<&[u8]>| rgba.len() == bytes && mask.is_none_or(|m| m.len() == count);
+    if count == 0 || composite.len() != bytes {
+        return Err(invalid());
+    }
+    for layer in layers {
+        if let PsdKind::Pixels { rgba, mask } = layer.kind
+            && !fits(rgba, mask)
+        {
+            return Err(invalid());
+        }
+    }
     let fixed = (dpi.clamp(1.0, 9999.0) * 65536.0).round() as u32;
     let mut head = Vec::new();
     head.extend_from_slice(b"8BPS");
@@ -153,8 +168,8 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
         let (rect, data) = match layer.kind {
             PsdKind::Read { masked } => {
                 let px = read(*i)?;
-                if px.mask.is_some() != masked || px.rgba.len() != width as usize * height as usize * 4 {
-                    return Err(std::io::Error::other("a layer's pixels aren't the canvas's"));
+                if px.mask.is_some() != masked || !fits(&px.rgba, px.mask.as_deref()) {
+                    return Err(invalid());
                 }
                 let read = PsdLayer {
                     name: layer.name,
@@ -1220,6 +1235,36 @@ mod tests {
 
     fn be32(b: &[u8], at: usize) -> u32 {
         u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    }
+
+    #[test]
+    fn psd_requires_canvas_sized_layers_masks_and_composite() {
+        let rgba = [20, 40, 60, 255].repeat(6);
+        let mask = [0, 1, 127, 128, 254, 255];
+        let write = |stream: bool, pixels: &[u8], grey: &[u8], picture: &[u8]| {
+            let kind = if stream {
+                PsdKind::Read { masked: true }
+            } else {
+                PsdKind::Pixels { rgba: pixels, mask: Some(grey) }
+            };
+            let layer =
+                PsdLayer { name: "Ink", kind, opacity: 1.0, visible: true, blend: BlendMode::Normal, clipped: false };
+            let mut read = |_| Ok(PsdPixels { rgba: pixels.to_vec(), mask: Some(grey.to_vec()) });
+            let mut out = std::io::Cursor::new(Vec::new());
+            write_psd(&mut out, 3, 2, 72.0, &[], &[layer], &mut read, picture, None)?;
+            Ok::<_, std::io::Error>(out.into_inner())
+        };
+        assert!(psd(3, 2, 72.0, &[], &[], &rgba[..23], None).is_empty());
+        for stream in [true, false] {
+            let good = write(stream, &rgba, &mask, &rgba).unwrap();
+            let art = crate::psd::open(good.as_slice()).unwrap();
+            assert!(!art.salvaged);
+            assert_eq!(art.document.layers().len(), 2);
+            assert!(write(stream, &rgba, &mask[..5], &rgba).is_err());
+            assert!(write(stream, &rgba, &[0; 7], &rgba).is_err());
+            assert!(write(stream, &rgba[..23], &mask, &rgba).is_err());
+            assert!(write(stream, &rgba, &mask, &rgba[..23]).is_err());
+        }
     }
 
     #[test]
