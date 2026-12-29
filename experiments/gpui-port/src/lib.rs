@@ -128,3 +128,5 @@ pub mod paint_study_worker;
 
 #[cfg(feature = "core-adapter")]
 pub mod layer_controller;
+
+pub mod workspace_pointer_bridge;
