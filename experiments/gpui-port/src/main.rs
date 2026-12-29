@@ -47,7 +47,8 @@ pub struct Studio {
     epoch: NonZeroU64,
     scroll: ScrollHandle,
     tools: Vec<ToolbarRow>,
-    tool_scroll: ScrollHandle,
+    header_scroll: focus::DirectListReveal,
+    inspector_scroll: focus::DirectListReveal,
     message: Option<&'static str>,
     services: Services,
     feedback: PreferenceFeedback,
@@ -113,7 +114,8 @@ impl Studio {
             epoch: NonZeroU64::MIN,
             scroll: ScrollHandle::new(),
             tools: Vec::new(),
-            tool_scroll: ScrollHandle::new(),
+            header_scroll: focus::DirectListReveal::default(),
+            inspector_scroll: focus::DirectListReveal::default(),
             message: None,
             services: Services::new(window),
             feedback,
@@ -196,8 +198,14 @@ impl Studio {
         &mut view.focus
     }
 
-    fn deactivate(&mut self) {
+    fn unmount_lists(&mut self) {
         self.settings_scroll.unmount();
+        self.header_scroll.unmount();
+        self.inspector_scroll.unmount();
+    }
+
+    fn deactivate(&mut self) {
+        self.unmount_lists();
         #[cfg(feature = "native-viewport")]
         self.search.interrupt();
         #[cfg(feature = "native-viewport")]
@@ -289,14 +297,12 @@ impl Studio {
         };
         let intent = match event {
             HostIntent::Shortcut(_) => return, // A scope is not a command identity.
-            HostIntent::FocusChanged(id) => {
+            HostIntent::FocusChanged(_target) => {
                 if let Some(owner) = modal {
                     focus::reveal_workspace_focus(&self.focus, owner, &mut self.nav.chooser, &self.scroll);
-                } else if let Some(index) = self.tools.iter().position(|t| Some(tool_id(self.owner, t.action)) == id) {
-                    self.tool_scroll.scroll_to_item(index);
                 }
                 #[cfg(feature = "native-viewport")]
-                if let Some(id) = id
+                if let Some(id) = _target
                     && modal.is_none()
                     && id.owner != self.owner
                 {
@@ -513,7 +519,7 @@ impl Studio {
         None
     }
 
-    fn destination(&self, panel: Panel, cx: &Context<Self>) -> AnyElement {
+    fn destination(&mut self, panel: Panel, cx: &Context<Self>) -> AnyElement {
         let mut content = div()
             .size_full()
             .min_h_0()
@@ -525,7 +531,21 @@ impl Studio {
             .flex_col()
             .gap_2();
         if self.nav.page() == Page::Work && self.nav.layout.layout == Layout::Studio {
-            let mut tabs = div().flex().gap_1();
+            let roster = Inspector::ALL.map(|inspector| Some(inspector_id(self.owner, inspector)));
+            let handle =
+                self.inspector_scroll.mounted(&self.focus, &roster, [self.layout_generation, self.geometry_generation]);
+            let mut tabs = div()
+                .id("studio-inspector-tabs")
+                .role(Role::Group)
+                .aria_label("Studio inspector")
+                .flex()
+                .flex_shrink_0()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .whitespace_nowrap()
+                .overflow_x_scroll()
+                .track_scroll(&handle);
             for inspector in Inspector::ALL {
                 tabs = tabs.child(self.button(
                     inspector_id(self.owner, inspector),
@@ -713,6 +733,79 @@ impl Studio {
         cx.notify();
     }
 
+    fn header(&mut self, width: f32, geometry: ControlGeometry, cx: &Context<Self>) -> AnyElement {
+        // One horizontal list keeps every button reachable when the title
+        // alone fills the window. Decorations and disabled tools still occupy
+        // direct child slots in GPUI's prepaint bounds.
+        let mut items: Vec<(Option<FocusId>, AnyElement)> = Vec::new();
+        if width >= 660. {
+            items.push((None, div().flex_shrink_0().text_xl().child("Menrva").into_any_element()));
+            items.push((
+                None,
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(self.settings.theme.tokens().edge(EdgeRole::Focus).hex()))
+                    .child("GPUI")
+                    .into_any_element(),
+            ));
+        }
+        let label = if geometry.compact {
+            "Workspace".to_owned()
+        } else {
+            format!("Workspace · {}", self.nav.layout.layout.label())
+        };
+        for (id, text) in [
+            (focus::workspace_trigger_id(self.owner, true), label),
+            (focus::workspace_trigger_id(self.owner, false), "Features".to_owned()),
+        ] {
+            items.push((Some(id), self.button(id, text, None, None, cx)));
+        }
+        #[cfg(feature = "native-viewport")]
+        for search in [false, true] {
+            let row = studio_shell::commands::trigger(self.owner, search);
+            if self.focus.binding(row.id).is_some() {
+                items.push((Some(row.id), self.button(row.id, row.label, None, None, cx)));
+            }
+        }
+        if self.nav.feature.is_some() {
+            let id = back(self.owner);
+            items.push((Some(id), self.button(id, "Back", None, None, cx)));
+        } else {
+            for tool in &self.tools {
+                let id = tool_id(self.owner, tool.action);
+                let reason = tool.availability.err().map(|e| e.label());
+                let mut text = tool.action.label().to_owned();
+                if reason.is_some() {
+                    text.push_str(" · Unavailable");
+                }
+                items.push((Some(id), self.button(id, text, Some(tool.selected), reason, cx)));
+            }
+        }
+        let (roster, elements): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        let handle =
+            self.header_scroll.mounted(&self.focus, &roster, [self.layout_generation, self.geometry_generation]);
+        div()
+            .id("studio-tools")
+            .role(Role::Group)
+            .aria_label("Workspace and canvas actions")
+            .w_full()
+            .min_w_0()
+            .h(px(HEADER))
+            .flex_shrink_0()
+            .px_2()
+            .flex()
+            .gap_1()
+            .items_center()
+            .whitespace_nowrap()
+            .overflow_x_scroll()
+            .track_scroll(&handle)
+            .border_b_1()
+            .border_color(rgb(self.settings.theme.tokens().edge(EdgeRole::Decorative).hex()))
+            .children(elements)
+            .into_any_element()
+    }
+
     fn settings_view(&mut self, rows: Vec<settings::Row>, cx: &Context<Self>) -> AnyElement {
         // Direct GPUI children include disabled rows. Resolve focus against
         // this render's exact list, never an index queued by the key event.
@@ -764,7 +857,7 @@ impl Studio {
             .into_any_element()
     }
 
-    fn work(&self, dock: &DockPlan, cx: &Context<Self>) -> AnyElement {
+    fn work(&mut self, dock: &DockPlan, cx: &Context<Self>) -> AnyElement {
         let bound = dock.bind(|request| {
             Some(match request.slot {
                 Slot::Canvas => SlotContent::Available(self.viewport(cx)),
@@ -786,7 +879,7 @@ impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(all(feature = "native-viewport", unix))]
         if self.selecting.is_some() {
-            self.settings_scroll.unmount();
+            self.unmount_lists();
             return div()
                 .id("studio-picker")
                 .size_full()
@@ -835,8 +928,15 @@ impl Render for Studio {
             self.deactivate();
             return div().id("focus-error").role(Role::Alert).child("Studio focus unavailable").into_any_element();
         }
-        if self.focus.scope() != Scope::Workspace || self.nav.feature != Some(Panel::Settings) {
-            self.settings_scroll.unmount();
+        if self.focus.scope() != Scope::Workspace {
+            self.unmount_lists();
+        } else {
+            if self.nav.feature != Some(Panel::Settings) {
+                self.settings_scroll.unmount();
+            }
+            if self.nav.page() != Page::Work || self.nav.layout.layout != Layout::Studio || plan.right.is_none() {
+                self.inspector_scroll.unmount();
+            }
         }
         self.focus.sync_after_render(Self::access, window, cx);
         if before != self.focus.focused()
@@ -860,65 +960,7 @@ impl Render for Studio {
                     .child(self.chooser(owner, plan, full, cx))
             }
             Scope::Workspace => {
-                let mut title = div()
-                    .w_full()
-                    .h(px(HEADER))
-                    .flex_shrink_0()
-                    .px_2()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(rgb(self.settings.theme.tokens().edge(EdgeRole::Decorative).hex()));
-                if width >= 660. {
-                    title = title.child(div().text_xl().child("Menrva")).child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(self.settings.theme.tokens().edge(EdgeRole::Focus).hex()))
-                            .child("GPUI"),
-                    );
-                }
-                let label = if geometry.compact {
-                    "Workspace".to_owned()
-                } else {
-                    format!("Workspace · {}", self.nav.layout.layout.label())
-                };
-                title = title
-                    .child(self.button(focus::workspace_trigger_id(self.owner, true), label, None, None, cx))
-                    .child(self.button(focus::workspace_trigger_id(self.owner, false), "Features", None, None, cx));
-                #[cfg(feature = "native-viewport")]
-                {
-                    title = self.command_buttons(title, cx);
-                }
-                if self.nav.feature.is_some() {
-                    title = title.child(self.button(back(self.owner), "Back", None, None, cx));
-                } else if !self.tools.is_empty() {
-                    let mut bar = div()
-                        .id("studio-tools")
-                        .role(Role::Group)
-                        .aria_label("Canvas actions")
-                        .flex()
-                        .min_w_0()
-                        .flex_1()
-                        .overflow_x_scroll()
-                        .track_scroll(&self.tool_scroll)
-                        .gap_1();
-                    for tool in &self.tools {
-                        let reason = tool.availability.err().map(|e| e.label());
-                        let mut text = tool.action.label().to_owned();
-                        if reason.is_some() {
-                            text.push_str(" · Unavailable");
-                        }
-                        bar = bar.child(self.button(
-                            tool_id(self.owner, tool.action),
-                            text,
-                            Some(tool.selected),
-                            reason,
-                            cx,
-                        ));
-                    }
-                    title = title.child(bar);
-                }
+                let title = self.header(width, geometry, cx);
                 let mut footer = div()
                     .id("studio-status")
                     .role(if matches!(status, Status::Fatal(_)) { Role::Alert } else { Role::Status })
@@ -1649,16 +1691,6 @@ pub mod native {
                 self.focus.close_modal(self.focus.stamp(), modal);
                 self.menu.clear();
             }
-        }
-
-        pub(super) fn command_buttons(&self, mut title: gpui::Div, cx: &Context<Self>) -> gpui::Div {
-            for search in [false, true] {
-                let row = trigger(self.owner, search);
-                if self.focus.binding(row.id).is_some() {
-                    title = title.child(self.button(row.id, row.label, None, None, cx));
-                }
-            }
-            title
         }
 
         pub(super) fn command_event(&mut self, event: HostIntent, window: &mut Window, cx: &mut Context<Self>) -> bool {
