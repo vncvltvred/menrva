@@ -94,3 +94,6 @@ pub mod decision_dialog;
 pub mod layer_reorder_view;
 
 pub mod plugin_inspector_view;
+
+#[cfg(feature = "native-viewport")]
+pub mod viewport_runtime;
