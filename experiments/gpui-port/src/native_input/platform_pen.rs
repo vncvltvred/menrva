@@ -36,17 +36,29 @@ pub struct Axis {
 }
 
 impl Axis {
-    fn normalized(self) -> Result<f32, InvalidAxis> {
+    fn checked_span(self) -> Result<f64, InvalidAxis> {
         let span = self.max - self.min;
         if !span.is_finite() || span <= 0. {
             return Err(InvalidAxis);
         }
-        Ok(((checked(self.value, self.min, self.max)? - self.min) / span) as f32)
+        checked(self.value, self.min, self.max)?;
+        Ok(span)
+    }
+
+    fn normalized(self) -> Result<f32, InvalidAxis> {
+        let span = self.checked_span()?;
+        Ok(((self.value - self.min) / span) as f32)
     }
 
     fn degrees(self) -> Result<f64, InvalidAxis> {
-        let unit = self.normalized()?;
-        Ok(if self.min >= -90. && self.max <= 90. { self.value } else { f64::from(unit) * 120. - 60. })
+        let span = self.checked_span()?;
+        if self.min >= -90. && self.max <= 90. {
+            return Ok(self.value);
+        }
+        // Center the XI2 32.32 reading before narrowing to f32. Rounding
+        // to a unit fraction first can erase the sign of a small lean.
+        let mid = self.min.midpoint(self.max);
+        Ok((self.value - mid) / (span / 2.) * 60.)
     }
 }
 
@@ -378,5 +390,30 @@ impl WaylandTool {
             _ => return Ok(Delivery::Empty),
         };
         self.change(input, hit, change)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Axis, InvalidAxis, Pen};
+
+    #[test]
+    fn xi2_raw_tilt_keeps_direction_on_both_sides_of_upright() {
+        let center = Axis { min: 0., max: 1000., value: 500. };
+        let raw = |value| Axis { value, ..center };
+        // One unit in the fractional part of an XI2 32.32 valuator.
+        let step = 1. / 4_294_967_296.;
+        let above = raw(center.value - step);
+        let below = raw(center.value + step);
+        let pose = |y| Pen::xinput(true, None, Some((center, y))).unwrap().lean.unwrap();
+        let up = pose(above);
+        assert_eq!(up.orientation, 0.);
+        assert!(up.tilt > 0.);
+        assert_eq!(pose(below).orientation, std::f32::consts::PI);
+        assert_eq!(pose(below).tilt, up.tilt);
+        assert_eq!(pose(center).tilt, 0.);
+        assert_eq!(raw(0.).degrees(), Ok(-60.));
+        assert_eq!(raw(1000.).degrees(), Ok(60.));
+        assert_eq!(raw(1001.).degrees(), Err(InvalidAxis));
     }
 }
