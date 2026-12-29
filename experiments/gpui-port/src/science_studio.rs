@@ -194,16 +194,18 @@ mod evidence {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum SourceBasis {
-        Csv { bytes: usize },
+        Csv { bytes: usize, sha256: String },
         VirtualSnapshotV1 { profile: u8 },
     }
     impl std::fmt::Display for SourceBasis {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::Csv { bytes } => write!(f, "K and S CSV · {bytes} bytes"),
-                Self::VirtualSnapshotV1 { profile } => write!(f, "Virtual snapshot v1 · profile {profile}"),
+                Self::Csv { bytes, sha256 } => write!(f, "Retained K and S CSV · {bytes} bytes\nSHA-256\n{sha256}"),
+                Self::VirtualSnapshotV1 { profile } => {
+                    write!(f, "Retained virtual snapshot V1 · authored profile index {profile}")
+                }
             }
         }
     }
@@ -255,7 +257,13 @@ mod evidence {
             .map(|((s, mobile), fixed)| {
                 let c = s.coefficients();
                 let origin = match s.source() {
-                    SlotSource::Csv(bytes) => SourceBasis::Csv { bytes: bytes.len() },
+                    // Read the exact retained bytes once on the study worker.
+                    // Equal coefficients can have distinct admitted sources.
+                    SlotSource::Csv(bytes) => SourceBasis::Csv {
+                        bytes: bytes.len(),
+                        sha256: menrva_core::pigment_mixture::backing_layers::csv_source_sha256(s)
+                            .ok_or("Retained coefficient CSV identity unavailable.")?,
+                    },
                     SlotSource::VirtualSnapshotV1 { profile } => SourceBasis::VirtualSnapshotV1 { profile: *profile },
                 };
                 Ok(Slot {
@@ -415,8 +423,31 @@ mod evidence {
             let ramp = rows.get(1).ok_or("No ramp")?;
             assert_eq!((ramp.k_550, ramp.s_550), (550., 250.));
             assert_eq!(ramp.name, "Model ramp");
-            assert_eq!(ramp.origin, SourceBasis::Csv { bytes: csv.len() });
-            assert!(rows.first().is_some_and(|s| s.origin == SourceBasis::VirtualSnapshotV1 { profile: 2 }));
+            let hash = "dd513b7af8fa12bf9825240ee240beeeb7d0be00652a33da352bf0a0eaf9ff09";
+            assert_eq!(ramp.origin, SourceBasis::Csv { bytes: csv.len(), sha256: hash.into() });
+            assert!(ramp.origin.to_string().ends_with(hash));
+            let first = rows.first().ok_or("Missing virtual slot")?;
+            assert_eq!(first.origin, SourceBasis::VirtualSnapshotV1 { profile: 2 });
+            assert_eq!(first.origin.to_string(), "Retained virtual snapshot V1 · authored profile index 2");
+
+            // Change the byte sequence without changing the size or any
+            // coefficient. The two hashes were checked independently.
+            let shifted = csv.trim_end().replacen("\n380,", "\n 380,", 1);
+            assert_eq!(shifted.len(), csv.len());
+            let [virtual_slot, original, one, zero] = slots;
+            assert!(menrva_core::pigment_mixture::backing_layers::csv_source_sha256(&virtual_slot).is_none());
+            let other = SpectralSlot::csv("Shifted", p, shifted.as_bytes()).map_err(|e| e.to_string())?;
+            assert_eq!(other.coefficients(), original.coefficients());
+            let second = slot_details(&[other, original, one, zero], [0; 5], [0; 5])?;
+            assert_eq!(second.len(), 4);
+            assert_eq!(
+                second.first().ok_or("Missing shifted source")?.origin,
+                SourceBasis::Csv {
+                    bytes: shifted.len(),
+                    sha256: "5681c0bba32c3ec0bb0c19c24ac4a7730265e576b15fd988d7486bc03aabd8fb".into(),
+                }
+            );
+            assert_eq!(second.get(1).ok_or("Missing original source")?.origin, ramp.origin);
             Ok(())
         }
 
@@ -2028,9 +2059,10 @@ impl ScienceStudio {
         pane = pane.child(self.note(format!(
             "Stock in model units · mobile / fixed\nBinder {mobile} / {fixed}\nK and S sampled at 550 nm"
         )));
+        pane = pane.child(self.note("All four retained slots are shown, including zero stock. Source records do not verify pigment identity or measurements."));
         for (i, s) in m.slots.iter().enumerate() {
-            pane = pane.child(self.note(format!(
-                "{} · {} · {} / {}\n{}\nK {:.5e} · S {:.5e}",
+            let label = format!(
+                "Slot {} · {} · {} / {}\n{}\nK {:.5e} · S {:.5e}",
                 i + 1,
                 s.name,
                 s.mobile,
@@ -2038,7 +2070,10 @@ impl ScienceStudio {
                 s.origin,
                 s.k_550,
                 s.s_550
-            )));
+            );
+            pane = pane.child(
+                self.identifier(&label).id(format!("study-material-slot-{i}")).role(Role::Label).aria_label(label),
+            );
         }
         pane.child(self.identifier(&format!("Palette ID\n{}", m.palette_id.hex())))
             .child(self.identifier(&m.light.description()))
