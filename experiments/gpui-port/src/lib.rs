@@ -130,3 +130,5 @@ pub mod paint_study_worker;
 pub mod layer_controller;
 
 pub mod workspace_pointer_bridge;
+
+pub mod mounted_panel_focus;
