@@ -11896,6 +11896,21 @@ fn a_layer_s_options_follow_what_it_is() {
     assert!(s.set_layer_locked(mask, true));
     assert!(options(mask).is_empty());
     assert!(s.set_layer_locked(mask, false));
+    // An unshown new artwork holds the actual white mask source. A merge
+    // must wait until that source has been uploaded, rather than discard it.
+    assert!(!s.merge_mask(bottom));
+    assert_eq!(options(bottom), with_mask);
+    {
+        let st = s.shared.lock();
+        assert!(st.pixels_waiting());
+        assert!(st.pending_pixels.iter().any(|(id, _)| id.0 == mask));
+    }
+    let gpu = Gpu::headless().expect("merge-mask qualification requires an actual GPU backend"); // i18n: literal
+    crate::history_size_tests::show(&s, &gpu);
+    {
+        let st = s.shared.lock();
+        assert!(st.canvas.is_some() && st.pending_pixels.is_empty());
+    }
     // chosen, the mask goes into its layer; with none left, Mask is back
     assert!(s.merge_mask(bottom));
     assert!(s.layers().iter().all(|l| l.kind != LayerType::Mask));
