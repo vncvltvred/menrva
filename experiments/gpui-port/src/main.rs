@@ -197,7 +197,19 @@ impl Studio {
     /// A real gallery can be mounted before any document is attached.
     pub fn set_gallery(&mut self, view: Option<AnyView>, cx: &mut Context<Self>) {
         self.gallery = view;
+        #[cfg(all(feature = "native-viewport", unix))]
+        self.gallery_theme(cx);
         cx.notify();
+    }
+
+    #[cfg(all(feature = "native-viewport", unix))]
+    fn gallery_theme(&self, cx: &mut Context<Self>) {
+        use menrva_gpui_experiment::gallery_view::native::GalleryPane;
+        if let Some(view) = self.gallery.clone()
+            && let Ok(pane) = view.downcast::<GalleryPane>()
+        {
+            pane.update(cx, |gallery, c| gallery.set_theme(self.settings.theme, c));
+        }
     }
 
     fn access(view: &mut Self) -> &mut NativeFocus {
@@ -755,6 +767,10 @@ impl Studio {
             }
             edit => {
                 if self.settings.apply(edit, &plan) {
+                    #[cfg(all(feature = "native-viewport", unix))]
+                    if matches!(edit, Edit::Theme(_)) {
+                        self.gallery_theme(cx);
+                    }
                     self.layout_generation = self.layout_generation.saturating_add(1);
                 }
             }
