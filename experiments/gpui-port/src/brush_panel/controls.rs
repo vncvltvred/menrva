@@ -34,6 +34,10 @@ fn studio_brush_name(sets: &[BrushSetInfo], id: u64) -> Option<&str> {
     (matches.next().is_none() && !name.trim().is_empty()).then_some(name)
 }
 
+fn owner_heading(id: &'static str, text: String) -> Stateful<Div> {
+    div().id(id).role(Role::Label).aria_label(text.clone()).min_w_0().flex_shrink_0().child(text)
+}
+
 impl Inspector {
     fn brush_choice(
         &self,
@@ -60,7 +64,7 @@ impl Inspector {
     pub(super) fn brush(&self, v: &BrushReadout, cx: &Buttons<'_, '_, Self>) -> (Div, Div) {
         let p = &v.panel;
         let mut body = stack()
-            .child(format!("Selected tool brush · {}", p.current.name))
+            .child(owner_heading("brush-selected-tool", format!("Selected tool brush · {}", p.current.name)))
             .child(self.note(format!("{:?} · nominal diameter {:.1} canvas px", p.tool, p.diameter)))
             .child(self.note("Size uses a nonlinear scale. Actual stroke width can vary."));
         if p.oil.is_some() || p.wet.is_some() {
@@ -71,7 +75,7 @@ impl Inspector {
             let name = v.studio_name.as_deref().unwrap_or("Name unavailable");
             let part = if studio.second { "Secondary" } else { "Primary" };
             body = body
-                .child(format!("Studio brush · {name} · ID {}", studio.brush_id))
+                .child(owner_heading("brush-studio-owner", format!("Studio brush · {name} · ID {}", studio.brush_id)))
                 .child(self.note(format!("{part} · working masks · white paints")));
             for (role, group, texture, choices) in [
                 (TextureRole::Shape, Group::Shape, &studio.shape, &v.shape),
@@ -97,17 +101,24 @@ impl Inspector {
         }
 
         body = body
-            .child(self.slider("Size control", p.size, BrushIntent::Size, cx))
-            .child(self.slider("Opacity control", p.opacity, BrushIntent::Opacity, cx))
+            .child(self.slider("brush-size", "Size control", p.size, BrushIntent::Size, cx))
+            .child(self.slider("brush-opacity", "Opacity control", p.opacity, BrushIntent::Opacity, cx))
             .child(self.fold(Group::Library, cx));
         if self.group == Some(Group::Library) {
             body = body.child(self.library(v, cx));
         }
         body = body.child(self.fold(Group::Dynamics, cx));
         if self.group == Some(Group::Dynamics) {
-            body = body
-                .child(self.note("Finger setting only. Live finger pressure is unavailable here."))
-                .child(self.slider("Stored finger pressure", p.pressure, BrushIntent::FingerPressure, cx));
+            let usage = "The stored setting applies only when finger pressure is enabled. Live finger pressure is unavailable here.";
+            body = body.child(self.note(usage).id("brush-finger-usage").role(Role::Label).aria_label(usage)).child(
+                self.slider(
+                    "brush-finger-pressure",
+                    "Stored finger pressure",
+                    p.pressure,
+                    BrushIntent::FingerPressure,
+                    cx,
+                ),
+            );
         }
         if p.current.id != 0 {
             body = body.child(self.button("open-studio", "Edit shape and grain", BrushIntent::BeginStudio, cx));
@@ -159,13 +170,20 @@ impl Inspector {
         (body, footer)
     }
 
-    fn slider(&self, title: &str, value: f32, make: fn(f32) -> BrushIntent, cx: &Buttons<'_, '_, Self>) -> Div {
+    fn slider(
+        &self,
+        key: &'static str,
+        title: &str,
+        value: f32,
+        make: fn(f32) -> BrushIntent,
+        cx: &Buttons<'_, '_, Self>,
+    ) -> Div {
         let mut actions = row();
         for amount in [-10_i16, -1, 1, 10] {
             let next = (value + f32::from(amount) / 100.).clamp(0., 1.);
             if value != next {
                 actions = actions.child(self.named_button(
-                    format!("{title}-{amount}"),
+                    format!("{key}-{amount}"),
                     format!("{amount:+}"),
                     format!("{title} to {:.1} percent", next * 100.),
                     make(next),
@@ -173,7 +191,8 @@ impl Inspector {
                 ));
             }
         }
-        stack().child(self.note(format!("{title}  {:.1}%", value * 100.))).child(actions)
+        let current = format!("{title}  {:.1}%", value * 100.);
+        stack().child(self.note(current.clone()).id(key).role(Role::Label).aria_label(current)).child(actions)
     }
 
     fn library(&self, v: &BrushReadout, cx: &Buttons<'_, '_, Self>) -> Div {
@@ -345,5 +364,26 @@ mod brush_identity_tests {
         assert_eq!(studio_brush_name(&[library(27, "C")], 17), None);
         assert_eq!(studio_brush_name(&[library(17, "  ")], 17), None);
         assert_eq!(studio_brush_name(&[library(17, "A"), library(17, "B")], 17), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn owner_headings_are_named_inert_labels_across_renames() {
+    use gpui::accesskit::{Action as AccessibleAction, Node};
+    for (id, name) in [
+        ("brush-selected-tool", "Selected tool brush · C"),
+        ("brush-studio-owner", "Studio brush · A · ID 17"),
+        ("brush-studio-owner", "Studio brush · Renamed A · ID 17"),
+        ("brush-studio-owner", "Studio brush · Name unavailable · ID 17"),
+    ] {
+        let heading = owner_heading(id, name.into());
+        assert_eq!(gpui::Element::id(&heading), Some(id.into()));
+        assert_eq!(gpui::Element::a11y_role(&heading), Some(Role::Label));
+        let mut node = Node::new(Role::Label);
+        gpui::Element::write_a11y_info(&heading, &mut node);
+        assert_eq!(node.label(), Some(name));
+        assert!(!node.supports_action(AccessibleAction::Click));
+        assert!(!node.supports_action(AccessibleAction::Focus));
     }
 }
