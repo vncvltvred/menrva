@@ -204,7 +204,10 @@ impl RegionRead {
     }
 }
 struct AnalysisSet {
-    full: Result<Report, String>,
+    full: Result<Arc<Report>, String>,
+    full_alpha: AlphaPolicy,
+    #[cfg(test)]
+    full_analyses: usize,
     regions: [RegionBox; 2],
     a: Result<RegionRead, String>,
     b: Result<RegionRead, String>,
@@ -220,13 +223,31 @@ fn compute(source: &ScientificSnapshot, config: &Config) -> AnalysisSet {
 /// The false specialization keeps the former two-summary route for native
 /// comparison. Reuse belongs only to this immutable source and configuration.
 fn compute_with_region_reuse<const REUSE: bool>(source: &ScientificSnapshot, config: &Config) -> AnalysisSet {
+    compute_with_full::<REUSE>(source, config, None)
+}
+/// Only the current immutable admitted full report may be supplied here.
+/// Region summaries themselves always use the requested current bounds.
+fn compute_with_full<const REUSE: bool>(
+    source: &ScientificSnapshot,
+    config: &Config,
+    reusable: Option<Arc<Report>>,
+) -> AnalysisSet {
     let (w, h) = (source.pixels.width, source.pixels.height);
     let regs = config.regions.unwrap_or_else(|| RegionBox::defaults(w, h)).map(|r| r.kept(w, h));
-    let run = |r| {
-        analysis::analyze(w, h, &source.pixels.rgba, source.encoding, &options(r, config)).map_err(|e| e.to_string())
-    };
     let whole = RegionBox { x: 0, y: 0, w, h };
-    let full = run(whole);
+    #[cfg(test)]
+    let mut full_analyses = 0;
+    let full = if let Some(report) = reusable {
+        Ok(report)
+    } else {
+        #[cfg(test)]
+        {
+            full_analyses += 1;
+        }
+        analysis::analyze(w, h, &source.pixels.rgba, source.encoding, &options(whole, config))
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    };
     let [ra, rb] = regs;
     // Compare one same explicit source and alpha policy. A successful full
     // report already owns the exact base summary for this same rectangle.
@@ -256,6 +277,9 @@ fn compute_with_region_reuse<const REUSE: bool>(source: &ScientificSnapshot, con
     };
     AnalysisSet {
         full,
+        full_alpha: config.neutral.map_or(AlphaPolicy::ExcludeTransparent, AlphaPolicy::CompositeOnNeutral),
+        #[cfg(test)]
+        full_analyses,
         regions: regs,
         a: a.as_ref().map(RegionRead::of).map_err(Clone::clone),
         b: b.as_ref().map(RegionRead::of).map_err(Clone::clone),
@@ -265,6 +289,29 @@ fn compute_with_region_reuse<const REUSE: bool>(source: &ScientificSnapshot, con
 struct Work {
     snapshot: Arc<ScientificSnapshot>,
     data: AnalysisSet,
+}
+impl Work {
+    fn matching_full(&self, snapshot: &Arc<ScientificSnapshot>, config: &Config) -> Option<&Arc<Report>> {
+        // Pointer ownership proves the exact immutable snapshot, including
+        // its encoding and bytes, not just comparable dimensions or metadata.
+        if !Arc::ptr_eq(&self.snapshot, snapshot)
+            || self.data.full_alpha
+                != config.neutral.map_or(AlphaPolicy::ExcludeTransparent, AlphaPolicy::CompositeOnNeutral)
+        {
+            return None;
+        }
+        let report = self.data.full.as_ref().ok()?;
+        // The admitted report retains each original unrounded cut as its
+        // band upper endpoint; compare the exact f32 bits rather than render
+        // codes or an inferred preset name. The last band ends at one.
+        if report.roi != (Region { x: 0, y: 0, width: snapshot.pixels.width, height: snapshot.pixels.height })
+            || config.cuts.len().checked_add(1) != Some(report.bands.len())
+            || report.bands.iter().zip(&config.cuts).any(|(band, cut)| band.upper.to_bits() != cut.to_bits())
+        {
+            return None;
+        }
+        Some(report)
+    }
 }
 struct Reading {
     generation: u64,
@@ -353,8 +400,14 @@ struct Textures {
     chroma: Option<TextureHandle>,
     max_chroma: f32,
 }
+#[cfg(test)]
+std::thread_local! {
+    static ATELIER_TEXTURE_SET_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 impl Textures {
     fn of(ctx: &Context, w: &Work) -> Self {
+        #[cfg(test)]
+        ATELIER_TEXTURE_SET_BUILDS.with(|n| n.set(n.get() + 1));
         Self::of_with_band(ctx, w, band_texture)
     }
     fn of_with_band(ctx: &Context, w: &Work, bands: impl FnOnce(&Context, &Level, &Report) -> TextureHandle) -> Self {
@@ -386,6 +439,12 @@ struct Ready {
     work: Work,
     textures: Textures,
 }
+/// One hidden full report and its exact texture handles during a
+/// region-only generation. Never a visible earlier regional answer.
+struct RegionReuse {
+    generation: u64,
+    ready: Ready,
+}
 #[derive(Clone, Copy)]
 enum PickRegion {
     A,
@@ -407,6 +466,7 @@ pub(crate) struct Atelier {
     read: Option<Reading>,
     snapshot: Option<Arc<ScientificSnapshot>>,
     ready: Option<Ready>,
+    region_reuse: Option<RegionReuse>,
     error: Option<String>,
     retry: bool,
     next_try: Instant,
@@ -441,6 +501,7 @@ impl Default for Atelier {
             read: None,
             snapshot: None,
             ready: None,
+            region_reuse: None,
             error: None,
             retry: false,
             next_try: now,
@@ -480,8 +541,37 @@ impl Atelier {
             self.snapshot = None;
         }
         self.ready = None;
+        self.region_reuse = None;
         self.region_palette = None;
         self.region_palette_status.clear();
+    }
+    fn queue_regions(&mut self, session: &CanvasSession) {
+        let live = self.ready.as_ref().is_some_and(|ready| {
+            session.scientific_stamp(self.source).ok().as_ref() == Some(&ready.work.snapshot.stamp)
+        });
+        let previous = self.ready.take().filter(|ready| {
+            live && !self.fresh
+                && self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| ready.work.matching_full(snapshot, &self.config).is_some())
+        });
+        self.queue(!live);
+        if let Some(ready) = previous {
+            self.region_reuse = Some(RegionReuse { generation: self.generation, ready });
+        }
+    }
+    fn take_region_textures(&mut self, work: &Work) -> Option<Textures> {
+        let retained = self.region_reuse.take()?;
+        if retained.generation != self.generation
+            || !Arc::ptr_eq(&retained.ready.work.snapshot, &work.snapshot)
+            || retained.ready.work.data.full_alpha != work.data.full_alpha
+        {
+            return None;
+        }
+        let old = retained.ready.work.data.full.as_ref().ok()?;
+        let new = work.data.full.as_ref().ok()?;
+        Arc::ptr_eq(old, new).then_some(retained.ready.textures)
     }
     fn source(&mut self, s: ScientificSource) {
         if s != self.source {
@@ -510,6 +600,7 @@ impl Atelier {
                                     work.snapshot.encoding,
                                     Encoding::SrgbStraightRgba8 | Encoding::SrgbPremultipliedRgba8
                                 ) {
+                                    self.region_reuse = None;
                                     self.error = Some(tr("Unsupported study encoding; no report was shown.").into());
                                 } else if session.scientific_stamp(self.source).ok().as_ref()
                                     != Some(&work.snapshot.stamp)
@@ -518,19 +609,24 @@ impl Atelier {
                                 } else {
                                     self.config.regions = Some(work.data.regions);
                                     self.snapshot = Some(work.snapshot.clone());
-                                    let textures = Textures::of(ctx, &work);
+                                    let textures =
+                                        self.take_region_textures(&work).unwrap_or_else(|| Textures::of(ctx, &work));
                                     self.ready = Some(Ready { work, textures });
                                     self.error = None;
                                     self.retry = false;
                                 }
                             }
                             Err(ScientificSnapshotError::Changed) if !self.retry => {
+                                self.region_reuse = None;
                                 self.retry = true;
                                 self.fresh = true;
                                 self.queued = true;
                                 self.next_try = Instant::now() + Duration::from_millis(250);
                             }
-                            Err(e) => self.error = Some(e.to_string()),
+                            Err(e) => {
+                                self.region_reuse = None;
+                                self.error = Some(e.to_string());
+                            }
                         }
                     }
                 }
@@ -539,8 +635,12 @@ impl Atelier {
                     return;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    let current = r.generation == self.generation;
                     self.read = None;
-                    self.error = Some(tr("The study read stopped. Refresh to try again.").into());
+                    if current {
+                        self.region_reuse = None;
+                        self.error = Some(tr("The study read stopped. Refresh to try again.").into());
+                    }
                 }
             }
         }
@@ -557,6 +657,16 @@ impl Atelier {
         if self.queued && Instant::now() >= self.next_try && self.tab.uses_snapshot() {
             let (generation, source, settings) = (self.generation, self.source, self.config.clone());
             let retained = if self.fresh { None } else { self.snapshot.clone() };
+            let reusable = retained.as_ref().and_then(|snapshot| {
+                self.region_reuse
+                    .as_ref()
+                    .filter(|reuse| reuse.generation == generation)
+                    .and_then(|reuse| reuse.ready.work.matching_full(snapshot, &settings))
+                    .cloned()
+            });
+            if reusable.is_none() {
+                self.region_reuse = None;
+            }
             let cancel = self.cancel.clone();
             let session = session.clone();
             let (done, receiver) = mpsc::channel();
@@ -579,7 +689,13 @@ impl Atelier {
                     return;
                 }
                 let answer = captured.map(|snapshot| {
-                    let data = compute(&snapshot, &settings);
+                    let data = if reusable.is_some() {
+                        // Retention is admitted only on this same captured Arc,
+                        // exact alpha and original band-cut bits at dispatch.
+                        compute_with_full::<true>(&snapshot, &settings, reusable)
+                    } else {
+                        compute(&snapshot, &settings)
+                    };
                     Work { snapshot, data }
                 });
                 if !cancel.load(Ordering::Acquire) {
@@ -591,6 +707,7 @@ impl Atelier {
             if handle.is_ok() {
                 self.read = Some(Reading { generation, receiver });
             } else {
+                self.region_reuse = None;
                 self.error = Some(tr("The study worker could not start.").into());
             }
         }
@@ -1131,7 +1248,7 @@ impl Atelier {
         if pending {
             ui.label(tr("Pending region bounds; apply to recompute."));
             if ui.button(tr("Apply regions")).clicked() || immediate {
-                self.queue(false);
+                self.queue_regions(session);
             }
         }
     }
@@ -1400,6 +1517,282 @@ mod tests {
         let result = compare_roi_reuse(&source, &config, (2, 524288), (0, 0));
         assert!(result.full.is_ok() && result.a.is_ok() && result.b.is_ok());
         eprintln!("NATIVE SCIENTIFIC MAX ROI EXACT TWO-TO-ZERO SUMMARY ADMISSIONS; FORMER 524288 REQUESTED CELLS");
+    }
+
+    fn atelier_texture_ids(r: &Ready) -> Vec<egui::TextureId> {
+        let t = &r.textures;
+        std::iter::once(&t.original)
+            .chain(&t.scales)
+            .chain(t.bands.iter())
+            .chain(t.luma.iter())
+            .chain(t.chroma.iter())
+            .map(TextureHandle::id)
+            .collect()
+    }
+    fn atelier_read_frame(
+        ctx: &Context,
+        a: &mut Atelier,
+        session: &Arc<CanvasSession>,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 1. / 60.;
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400., 1800.))),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                assert!(!a.show(ui.ctx(), session, None));
+            },
+        )
+    }
+    fn atelier_wait(
+        ctx: &Context,
+        a: &mut Atelier,
+        session: &Arc<CanvasSession>,
+        time: &mut f64,
+        mut seen: impl FnMut(&egui::TexturesDelta),
+    ) {
+        let start = Instant::now();
+        loop {
+            let out = atelier_read_frame(ctx, a, session, vec![], time);
+            seen(&out.textures_delta);
+            if a.read.is_none() && !a.queued && (a.ready.is_some() || a.error.is_some()) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "native analysis worker never settled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn atelier_find_label(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() / 2.),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| atelier_find_label(s, label)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn native_scientific_region_only_refresh_keeps_full_report_and_all_eight_texture_owners() {
+        let session = CanvasSession::new(16, 16);
+        let _ = roi_summary_snapshot(&session, 512, 512, |i| [0, 1, 127, 128, 254, 255][(i % 6) as usize]);
+        let before = (session.edits(), session.color(), session.layers(), session.reference_picture());
+        let mut a = Atelier::default();
+        a.tab = Tab::Regions;
+        a.source(ScientificSource::Reference(0));
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        ATELIER_TEXTURE_SET_BUILDS.with(|n| n.set(0));
+        let mut time = 0.;
+        let mut uploaded = std::collections::HashMap::new();
+        atelier_wait(&ctx, &mut a, &session, &mut time, |delta| {
+            for (id, images) in &delta.set {
+                if images.len() == 1 && images[0].is_whole() {
+                    uploaded.insert(*id, images[0].clone());
+                }
+            }
+        });
+        let ready = a.ready.as_ref().expect("current admitted full reference");
+        assert_eq!(ready.work.data.full_analyses, 1);
+        let report = Arc::clone(ready.work.data.full.as_ref().unwrap());
+        let snapshot = Arc::clone(&ready.work.snapshot);
+        let ids = atelier_texture_ids(ready);
+        assert_eq!(ids.len(), 8);
+        assert!(ids.iter().all(|id| uploaded.contains_key(id)));
+        let images = ids.iter().map(|id| uploaded.remove(id).unwrap()).collect::<Vec<_>>();
+        assert_eq!(ATELIER_TEXTURE_SET_BUILDS.with(std::cell::Cell::get), 1);
+        let original_generation = a.generation;
+        // The existing region inputs author bounds before Apply. Activate
+        // that actual native button rather than bypass its queue owner.
+        let target = [RegionBox { x: 11, y: 13, w: 17, h: 19 }, RegionBox { x: 300, y: 201, w: 23, h: 31 }];
+        a.config.regions = Some(target);
+        let out = atelier_read_frame(&ctx, &mut a, &session, vec![], &mut time);
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|s| atelier_find_label(&s.shape, tr("Apply regions")).filter(|p| s.clip_rect.contains(*p)))
+            .expect("native Apply regions button");
+        let pointer = |pressed| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        atelier_read_frame(&ctx, &mut a, &session, pointer(true), &mut time);
+        let release = atelier_read_frame(&ctx, &mut a, &session, pointer(false), &mut time);
+        assert_eq!(a.generation, original_generation + 1);
+        assert!(a.ready.is_none() && a.queued);
+        assert_eq!(atelier_texture_ids(&a.region_reuse.as_ref().unwrap().ready), ids);
+        assert!(ids.iter().all(|id| !release.textures_delta.free.contains(id)));
+        atelier_wait(&ctx, &mut a, &session, &mut time, |delta| {
+            for id in &ids {
+                assert!(!delta.set.contains_key(id), "region-only refresh uploaded a full display texture again");
+                assert!(!delta.free.contains(id), "region-only refresh retired a retained full display texture");
+            }
+        });
+        let now = a.ready.as_ref().unwrap();
+        assert!(a.region_reuse.is_none() && !a.fresh);
+        assert_eq!(now.work.data.regions, target);
+        assert_eq!(now.work.data.full_analyses, 0);
+        assert!(Arc::ptr_eq(&report, now.work.data.full.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&snapshot, &now.work.snapshot));
+        assert_eq!(atelier_texture_ids(now), ids);
+        assert_eq!(ATELIER_TEXTURE_SET_BUILDS.with(std::cell::Cell::get), 1);
+        // An ordinary fresh full computation over these same immutable
+        // values is the numerical/image oracle. It must be indistinguishable.
+        let former = Work { snapshot: Arc::clone(&snapshot), data: compute(&snapshot, &a.config) };
+        assert_eq!(former.data.full_analyses, 1);
+        assert_roi_report_bits(former.data.full.as_ref().unwrap(), now.work.data.full.as_ref().unwrap());
+        assert_roi_summary_bits(&former.data.a, &now.work.data.a);
+        assert_roi_summary_bits(&former.data.b, &now.work.data.b);
+        let bits = |c: RegionContrast| [c.delta_luminance, c.michelson_mean, c.mean_oklab_distance].map(f32::to_bits);
+        assert_eq!(former.data.compare.map(bits), now.work.data.compare.map(bits));
+        let fresh_ctx = Context::default();
+        let mut fresh = None;
+        let delta = fresh_ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                fresh = Some(Textures::of(ui.ctx(), &former));
+            })
+            .textures_delta;
+        let fresh = fresh.unwrap();
+        let fresh = Ready { work: former, textures: fresh };
+        for (id, initial) in atelier_texture_ids(&fresh).iter().zip(&images) {
+            let rebuilt = &delta.set[id][0];
+            assert!(
+                initial == rebuilt,
+                "rebuilding any of the eight native images must preserve exact bytes and filters"
+            );
+        }
+        assert_eq!((session.edits(), session.color(), session.layers(), session.reference_picture()), before);
+        eprintln!("NATIVE SCIENTIFIC 512x512 REGION ONLY: ZERO FULL ANALYSES AND ZERO EIGHT-TEXTURE REPLACEMENTS");
+    }
+
+    #[test]
+    fn native_scientific_full_reuse_refuses_changed_basis_replacement_and_failed_admission() {
+        let session = CanvasSession::new(16, 16);
+        let _ = roi_summary_snapshot(&session, 13, 11, |i| [0, 1, 127, 128, 254, 255][(i % 6) as usize]);
+        let mut a = Atelier::default();
+        a.tab = Tab::Regions;
+        a.source(ScientificSource::Reference(0));
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let mut time = 0.;
+        atelier_wait(&ctx, &mut a, &session, &mut time, |_| {});
+        let ready = a.ready.as_ref().unwrap();
+        let original = Arc::clone(ready.work.data.full.as_ref().unwrap());
+        let snapshot = Arc::clone(&ready.work.snapshot);
+        assert!(ready.work.matching_full(&snapshot, &a.config).is_some());
+        let another_arc = Arc::new((*snapshot).clone());
+        assert!(
+            ready.work.matching_full(&another_arc, &a.config).is_none(),
+            "equal bytes are not equal immutable owner"
+        );
+        let mut changed_encoding = (*snapshot).clone();
+        changed_encoding.encoding = Encoding::DisplayP3Rgba8;
+        let changed_encoding = Arc::new(changed_encoding);
+        assert!(ready.work.matching_full(&changed_encoding, &a.config).is_none());
+        let mut changed = a.config.clone();
+        changed.cuts[0] = f32::from_bits(changed.cuts[0].to_bits() + 1);
+        assert!(ready.work.matching_full(&snapshot, &changed).is_none());
+        let changed_alpha = Config { neutral: Some(117), ..a.config.clone() };
+        assert!(ready.work.matching_full(&snapshot, &changed_alpha).is_none());
+        let mut old_ids = atelier_texture_ids(ready);
+        let whole = RegionBox { x: 0, y: 0, w: 13, h: 11 };
+        let partial = RegionBox { x: 3, y: 2, w: 5, h: 7 };
+        a.config.regions = Some([partial, whole]);
+        a.queue_regions(&session);
+        assert!(a.region_reuse.is_some() && a.ready.is_none());
+        // Any actual full-input change invalidates even a waiting retained
+        // generation before another analysis result can publish.
+        a.config = changed_alpha;
+        a.config.regions = Some([partial, whole]);
+        a.queue(false);
+        assert!(a.region_reuse.is_none());
+        let mut freed = Vec::new();
+        atelier_wait(&ctx, &mut a, &session, &mut time, |delta| freed.extend(delta.free.iter().copied()));
+        assert!(old_ids.iter().all(|id| freed.contains(id)));
+        let ready = a.ready.as_ref().unwrap();
+        assert_eq!(ready.work.data.full_analyses, 1);
+        assert!(!Arc::ptr_eq(&original, ready.work.data.full.as_ref().unwrap()));
+        old_ids = atelier_texture_ids(ready);
+        a.config.cuts[0] = f32::from_bits(a.config.cuts[0].to_bits() + 1);
+        a.queue(false);
+        freed.clear();
+        atelier_wait(&ctx, &mut a, &session, &mut time, |delta| freed.extend(delta.free.iter().copied()));
+        assert!(old_ids.iter().all(|id| freed.contains(id)));
+        assert_eq!(a.ready.as_ref().unwrap().work.data.full_analyses, 1);
+
+        // Deterministic delayed worker receipt on the replaced source.
+        let old = a.ready.as_ref().unwrap();
+        old_ids = atelier_texture_ids(old);
+        let old_snapshot = Arc::clone(&old.work.snapshot);
+        let old_report = Arc::clone(old.work.data.full.as_ref().unwrap());
+        a.config.regions = Some([whole, partial]);
+        a.queue_regions(&session);
+        assert!(a.region_reuse.is_some());
+        let data = compute_with_full::<true>(&old_snapshot, &a.config, Some(old_report));
+        let (send, receiver) = mpsc::channel();
+        let generation = a.generation;
+        a.read = Some(Reading { generation, receiver });
+        a.queued = false;
+        a.fresh = false;
+        session.set_reference_picture(b"invalid reference replacement".to_vec());
+        assert!(send.send(Ok(Work { snapshot: old_snapshot, data })).is_ok());
+        freed.clear();
+        atelier_wait(&ctx, &mut a, &session, &mut time, |delta| {
+            freed.extend(delta.free.iter().copied());
+        });
+        assert!(a.ready.is_none() && a.region_reuse.is_none() && a.error.is_some());
+        assert!(old_ids.iter().all(|id| freed.contains(id)));
+
+        // Restore a real new source; no old texture owner can resurrect.
+        let _ = roi_summary_snapshot(&session, 13, 11, |i| [0, 1, 127, 128, 254, 255][(i % 6) as usize]);
+        a.queue(true);
+        atelier_wait(&ctx, &mut a, &session, &mut time, |_| {});
+        let ready = a.ready.as_ref().unwrap();
+        assert_eq!(ready.work.data.full_analyses, 1);
+        let fresh_ids = atelier_texture_ids(ready);
+        assert!(fresh_ids.iter().all(|id| !old_ids.contains(id)));
+
+        // A stopped current worker must also retire its hidden handles.
+        a.config.regions = Some([partial, partial]);
+        a.queue_regions(&session);
+        let (send, receiver) = mpsc::channel();
+        a.read = Some(Reading { generation: a.generation, receiver });
+        a.queued = false;
+        drop(send);
+        let frame = atelier_read_frame(&ctx, &mut a, &session, vec![], &mut time);
+        assert!(a.region_reuse.is_none() && a.ready.is_none() && a.error.is_some());
+        assert!(fresh_ids.iter().all(|id| frame.textures_delta.free.contains(id)));
+
+        // Failed full analysis is not an immutable basis, even when the
+        // source is available and both requested summary rectangles match.
+        let _ = roi_summary_snapshot(&session, 13, 11, |_| 0);
+        a.config.neutral = None;
+        a.queue(true);
+        atelier_wait(&ctx, &mut a, &session, &mut time, |_| {});
+        let ready = a.ready.as_ref().unwrap();
+        assert!(ready.work.data.full.is_err());
+        assert_eq!(ready.work.data.full_analyses, 1);
+        assert_eq!(atelier_texture_ids(ready).len(), 1);
+        a.config.regions = Some([whole, whole]);
+        a.queue_regions(&session);
+        assert!(a.region_reuse.is_none());
+        atelier_wait(&ctx, &mut a, &session, &mut time, |_| {});
+        let ready = a.ready.as_ref().unwrap();
+        assert!(ready.work.data.full.is_err());
+        assert_eq!(ready.work.data.full_analyses, 1);
+        eprintln!("NATIVE SCIENTIFIC ROI CACHE EXACT SOURCE/BASIS REFUSAL AND FAILED OWNER RETIREMENT");
     }
 
     #[test]
