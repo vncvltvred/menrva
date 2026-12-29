@@ -1120,6 +1120,7 @@ pub mod native {
         }
 
         let mut content = div()
+            .id(format!("decision-scroll-{}", view.owner().0))
             .w(px(geometry.width as f32))
             .max_h(px(geometry.height as f32))
             .overflow_y_scroll()
