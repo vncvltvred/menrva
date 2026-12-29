@@ -134,6 +134,30 @@ impl Default for Config {
 fn equal_cuts(n: u32) -> Vec<f32> {
     (1..n).map(|i| i as f32 / n as f32).collect()
 }
+/// Fixed interval presets use exactly the previous per-cut f32 division,
+/// not multiplication by a rounded reciprocal.
+const fn equal_cuts_array<const N: usize>() -> [f32; N] {
+    let mut cuts = [0.; N];
+    let mut i = 0;
+    while i < N {
+        cuts[i] = (i + 1) as f32 / (N + 1) as f32;
+        i += 1;
+    }
+    cuts
+}
+const INTERVAL_PRESETS: [(u32, &[f32]); 3] =
+    [(3, &equal_cuts_array::<2>()), (5, &equal_cuts_array::<4>()), (11, &equal_cuts_array::<10>())];
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct PresetWork {
+    vectors: usize,
+    controls: [Option<(Id, Rect)>; 3],
+}
+#[cfg(test)]
+std::thread_local! {
+    static PRESET_WORK: std::cell::Cell<Option<PresetWork>> = const { std::cell::Cell::new(None) };
+}
 fn custom_cuts(s: &str) -> Option<Vec<f32>> {
     if s.len() > 160 {
         return None;
@@ -746,6 +770,10 @@ impl Atelier {
         });
     }
     fn settings(&mut self, ui: &mut Ui) {
+        self.settings_with_interval_presets::<true>(ui);
+    }
+    /// The owned route is used only by the same-artifact native comparison.
+    fn settings_with_interval_presets<const BORROWED: bool>(&mut self, ui: &mut Ui) {
         let mut neutral = self.config.neutral.is_some();
         let mut value = self.config.neutral.unwrap_or(128);
         let mut changed = false;
@@ -768,10 +796,32 @@ impl Atelier {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Linear-Y intervals (not Munsell value)"));
-            for n in [3, 5, 11] {
-                let cuts = equal_cuts(n);
-                if ui.selectable_label(self.config.cuts == cuts, n.to_string()).clicked() {
-                    self.config.cuts = cuts;
+            for (_slot, (n, fixed)) in INTERVAL_PRESETS.into_iter().enumerate() {
+                let cuts = if BORROWED {
+                    std::borrow::Cow::Borrowed(fixed)
+                } else {
+                    #[cfg(test)]
+                    PRESET_WORK.with(|probe| {
+                        if let Some(mut work) = probe.get() {
+                            work.vectors += 1;
+                            probe.set(Some(work));
+                        }
+                    });
+                    std::borrow::Cow::Owned(equal_cuts(n))
+                };
+                let response = ui.selectable_label(self.config.cuts.as_slice() == cuts.as_ref(), n.to_string());
+                #[cfg(test)]
+                PRESET_WORK.with(|probe| {
+                    if let Some(mut work) = probe.get() {
+                        work.controls[_slot] = Some((response.id, response.rect));
+                        if BORROWED && response.clicked() {
+                            work.vectors += 1;
+                        }
+                        probe.set(Some(work));
+                    }
+                });
+                if response.clicked() {
+                    self.config.cuts = cuts.into_owned();
                     self.queue(false);
                 }
             }
@@ -1488,6 +1538,139 @@ mod tests {
             before
         );
         eprintln!("NATIVE ATELIER REGION PALETTE SOURCE AND COMPOSITE ACTION PROVENANCE EXECUTED");
+    }
+
+    #[test]
+    fn native_scientific_fixed_interval_presets_keep_exact_division_wrapping_focus_and_refresh() {
+        use egui::{Event, Key, Modifiers, PointerButton, RawInput};
+        for (n, fixed) in INTERVAL_PRESETS {
+            let prior = equal_cuts(n);
+            assert_eq!(prior.len(), fixed.len());
+            assert!(prior.iter().zip(fixed).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+        // The final 11-band preset must use division, not pre-rounded
+        // reciprocal multiplication, which differs by one f32 code here.
+        assert_eq!(INTERVAL_PRESETS[2].1[8].to_bits(), 0x3f51_745d);
+        assert_eq!((9_f32 * (1_f32 / 11.)).to_bits(), 0x3f51_745e);
+
+        let (old_ctx, new_ctx) = (Context::default(), Context::default());
+        for ctx in [&old_ctx, &new_ctx] {
+            crate::look::install_fonts_now(ctx);
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+            ctx.all_styles_mut(|s| s.animation_time = 0.);
+        }
+        let (mut old, mut new) = (Atelier::default(), Atelier::default());
+        for a in [&mut old, &mut new] {
+            a.queued = false;
+            a.fresh = false;
+            a.custom = ".17, .33, .81".into();
+        }
+        let draw = |ctx: &Context, a: &mut Atelier, owned: bool, time, width, events| {
+            PRESET_WORK.with(|probe| probe.set(Some(PresetWork::default())));
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 400.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if owned {
+                        a.settings_with_interval_presets::<false>(ui);
+                    } else {
+                        a.settings(ui);
+                    }
+                },
+            );
+            let count = PRESET_WORK.with(|probe| probe.replace(None)).unwrap();
+            (output, count)
+        };
+        let mut time = 0.;
+        let mut pair = |old: &mut Atelier, new: &mut Atelier, width: f32, events: Vec<Event>| {
+            time += 1. / 60.;
+            let (a, wa) = draw(&old_ctx, old, true, time, width, events.clone());
+            let (b, wb) = draw(&new_ctx, new, false, time, width, events);
+            assert_eq!(wa.controls, wb.controls);
+            assert_eq!(
+                a.shapes, b.shapes,
+                "actual interval preset wrapping, focus, selection and custom settings paint"
+            );
+            assert_eq!(
+                old.config.cuts.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                new.config.cuts.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                (old.generation, old.queued, old.fresh, old.config.neutral, &old.custom),
+                (new.generation, new.queued, new.fresh, new.config.neutral, &new.custom)
+            );
+            assert_eq!(wa.vectors, 3);
+            (wa, wb)
+        };
+        for width in [560., 180., 74., 560.] {
+            for _ in 0..2 {
+                let (_, work) = pair(&mut old, &mut new, width, vec![]);
+                assert_eq!(work.vectors, 0);
+                assert!(work.controls.iter().all(Option::is_some));
+            }
+        }
+        let baseline = new.generation;
+        let (mut former_vectors, mut current_vectors) = (0, 0);
+        for _ in 0..120 {
+            let (a, b) = pair(&mut old, &mut new, 560., vec![]);
+            former_vectors += a.vectors;
+            current_vectors += b.vectors;
+        }
+        assert_eq!((former_vectors, current_vectors), (360, 0));
+        assert_eq!(new.generation, baseline);
+        assert!(!new.queued && !new.fresh);
+        let (_, work) = pair(&mut old, &mut new, 560., vec![]);
+        let controls = work.controls.map(Option::unwrap);
+        let focus = |slot: usize| {
+            old_ctx.memory_mut(|m| m.request_focus(controls[slot].0));
+            new_ctx.memory_mut(|m| m.request_focus(controls[slot].0));
+        };
+        let key = |key, pressed| {
+            vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
+        };
+        // Re-select the initial (already active) five-band row. It still
+        // queues the same configuration-only generation, not a fresh read.
+        focus(1);
+        pair(&mut old, &mut new, 560., vec![]);
+        let (_, work) = pair(&mut old, &mut new, 560., key(Key::Space, true));
+        assert_eq!(work.vectors, 1);
+        assert_eq!(new.generation, baseline + 1);
+        assert!(new.queued && !new.fresh);
+        assert_eq!(new.config.cuts.as_slice(), INTERVAL_PRESETS[1].1);
+        pair(&mut old, &mut new, 560., key(Key::Space, false));
+        assert_eq!(new.generation, baseline + 1);
+        assert_eq!(new_ctx.memory(|m| m.focused()), Some(controls[1].0));
+        focus(2);
+        pair(&mut old, &mut new, 560., vec![]);
+        let (_, work) = pair(&mut old, &mut new, 560., key(Key::Enter, true));
+        assert_eq!(work.vectors, 1);
+        assert_eq!(new.generation, baseline + 2);
+        assert_eq!(new.config.cuts.as_slice(), INTERVAL_PRESETS[2].1);
+        pair(&mut old, &mut new, 560., key(Key::Enter, false));
+        assert_eq!(new.generation, baseline + 2);
+        assert_eq!(new_ctx.memory(|m| m.focused()), Some(controls[2].0));
+
+        // Ordinary pointer activation follows the same stable native widget.
+        let at = controls[0].1.center();
+        let pointer = |pressed| {
+            vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ]
+        };
+        pair(&mut old, &mut new, 560., pointer(true));
+        let (_, work) = pair(&mut old, &mut new, 560., pointer(false));
+        assert_eq!(work.vectors, 1);
+        assert_eq!(new.generation, baseline + 3);
+        assert_eq!(new.config.cuts.as_slice(), INTERVAL_PRESETS[0].1);
+        assert_eq!(new.custom, ".17, .33, .81");
+        assert_eq!(custom_cuts(&new.custom).unwrap(), vec![0.17, 0.33, 0.81]);
+        assert!(!new.fresh && new.queued);
+        eprintln!("NATIVE SCIENTIFIC INTERVAL PRESET EXACT DIVISION FOCUS/ACTIVATION AND 360-TO-ZERO WARM VECTORS");
     }
 
     #[test]
