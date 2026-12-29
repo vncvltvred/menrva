@@ -1058,6 +1058,54 @@ impl ModelCompositeBinding {
 
 type ModelCompositeBindings = [Option<ModelCompositeBinding>; 3];
 
+/// The changed Color chains submitted together behind one exact marker.
+/// Neither the frame submission index nor an earlier preview is proof.
+struct PendingAlbedoFrame {
+    updates: Vec<AlbedoUpdate>,
+    proof: menrva_gpu::PendingProduction,
+}
+
+#[derive(Clone, Copy)]
+struct AlbedoUpdate {
+    part: usize,
+    binding: ModelCompositeBinding,
+    retains_prefix: bool,
+}
+
+impl PendingAlbedoFrame {
+    fn update(&self, part: usize) -> Option<AlbedoUpdate> {
+        let i = self.updates.binary_search_by_key(&part, |u| u.part).ok()?;
+        Some(self.updates[i])
+    }
+
+    fn binding(&self, part: usize) -> Option<ModelCompositeBinding> {
+        self.update(part).map(|u| u.binding)
+    }
+}
+
+fn same_albedo_owner(a: ModelCompositeBinding, b: ModelCompositeBinding) -> bool {
+    a.source.canvas == b.source.canvas && a.session_own == b.session_own
+}
+
+/// If a later command replaces a pending one, cover every unproved change
+/// since the last proved source. A pending different owner may have
+/// overwritten the whole chain, even though its marker was not read.
+fn can_reuse_albedo_prefix(
+    proved: ModelCompositeBinding,
+    target: ModelCompositeBinding,
+    uncertain: bool,
+    earlier: Option<AlbedoUpdate>,
+) -> bool {
+    same_albedo_owner(proved, target)
+        && (!uncertain
+            || earlier.is_some_and(|queued| {
+                queued.retains_prefix
+                    && same_albedo_owner(queued.binding, target)
+                    && proved.source.redraws <= queued.binding.source.redraws
+                    && queued.binding.source.redraws <= target.source.redraws
+            }))
+}
+
 /// A native mesh row's exact authored Normal/AO and already rendered
 /// Color/Roughness/Metallic receipt. Role-only changes are not image changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1105,6 +1153,18 @@ pub(crate) struct Scene {
     /// Color/Roughness/Metallic. Desktop copies this immutable receipt without
     /// scanning or retaining any of the GPU textures themselves.
     composites_shown: Arc<Vec<ModelCompositeBindings>>,
+    /// A Color chain may have been encoded but not proved. Keep its
+    /// last confirmed source separate from this physical uncertainty.
+    pending_albedo: Option<PendingAlbedoFrame>,
+    albedo_uncertain: Vec<bool>,
+    // At most two additional proof-driven frames during a sustained refusal.
+    albedo_failures: u8,
+    #[cfg(test)]
+    refuse_albedo_frame: bool,
+    #[cfg(test)]
+    defer_albedo_poll: bool,
+    #[cfg(test)]
+    albedo_frame_work: (usize, usize, usize),
     /// Strokes reach every surface under them, not only the nearest.
     paint_through: bool,
     /// The current texture set is shown flat, as a canvas, in place of the model.
@@ -1990,7 +2050,8 @@ impl Scene {
     ) -> Scene {
         let current = current.min(mesh.parts.len().saturating_sub(1));
         let surface_revisions = Arc::new(vec![0; mesh.parts.len()]);
-        let composites_shown = Arc::new(vec![[None; 3]; mesh.parts.len()]);
+        let mesh_parts = mesh.parts.len();
+        let composites_shown = Arc::new(vec![[None; 3]; mesh_parts]);
         let sets = (0..mesh.parts.len())
             .map(|i| {
                 (i != current).then(|| {
@@ -2020,6 +2081,15 @@ impl Scene {
             #[cfg(test)]
             former_unproved_color_carry: false,
             composites_shown,
+            pending_albedo: None,
+            albedo_uncertain: vec![false; mesh_parts],
+            albedo_failures: 0,
+            #[cfg(test)]
+            refuse_albedo_frame: false,
+            #[cfg(test)]
+            defer_albedo_poll: false,
+            #[cfg(test)]
+            albedo_frame_work: (0, 0, 0),
             paint_through: false,
             flat: false,
             environment: None,
@@ -2097,6 +2167,85 @@ impl Scene {
         }
     }
 
+    /// Publish only the exact changed chains whose own commands ran.
+    /// On refusal these textures may be partly updated: force a full
+    /// reconstruction of just those parts on a later scene frame.
+    fn finish_albedo_frame(&mut self, updates: Vec<AlbedoUpdate>, result: Result<(), menrva_gpu::GpuError>) {
+        let proved = result.is_ok();
+        self.albedo_failures = if proved { 0 } else { self.albedo_failures.saturating_add(1) };
+        if let Err(e) = result {
+            log::warn!("model albedo levels were not proved: {e}");
+        }
+        for AlbedoUpdate { part, binding, .. } in updates {
+            Arc::make_mut(&mut self.composites_shown)[part][0] = proved.then_some(binding);
+            self.albedo_uncertain[part] = !proved;
+        }
+    }
+
+    /// An interactive frame can ask without waiting for the unfinished
+    /// producer. An explicit picture already reads GPU pixels and may
+    /// finish this exact receipt, but not substitute a later submission.
+    fn resolve_albedo_frame(&mut self, gpu: &Gpu, wait: bool) {
+        #[cfg(test)]
+        if !wait && self.defer_albedo_poll {
+            return;
+        }
+        let Some(PendingAlbedoFrame { updates, proof }) = self.pending_albedo.take() else { return };
+        let result =
+            if wait { proof.finish(gpu).map(|()| menrva_gpu::ProductionPoll::Proven) } else { proof.poll(gpu) };
+        match result {
+            Ok(menrva_gpu::ProductionPoll::Proven) => self.finish_albedo_frame(updates, Ok(())),
+            Ok(menrva_gpu::ProductionPoll::Pending(proof)) => {
+                self.pending_albedo = Some(PendingAlbedoFrame { updates, proof });
+            }
+            Err(e) => self.finish_albedo_frame(updates, Err(e)),
+        }
+    }
+
+    fn albedo_part_proved(&self, part: usize) -> bool {
+        self.albedo_uncertain.get(part) == Some(&false)
+    }
+
+    fn albedo_proved(&self) -> bool {
+        self.albedo_uncertain.iter().all(|uncertain| !uncertain)
+    }
+
+    /// No extra marker or submission for an unchanged chain. The ordinary
+    /// visible frame itself carries the proof behind its mip draws.
+    fn submit_albedo_frame(
+        &mut self,
+        gpu: &Gpu,
+        encoder: wgpu::CommandEncoder,
+        updates: Vec<AlbedoUpdate>,
+        wait: bool,
+    ) {
+        if updates.is_empty() {
+            gpu.queue.submit([encoder.finish()]);
+            return;
+        }
+        self.seen = None;
+        #[cfg(test)]
+        {
+            self.albedo_frame_work.0 += 1;
+            if self.refuse_albedo_frame {
+                gpu.refuse_work(true);
+            }
+        }
+        if wait {
+            let result = gpu.submit_proved(encoder);
+            self.finish_albedo_frame(updates, result);
+        } else {
+            match gpu.submit_pending_proof(encoder) {
+                Ok(proof) => self.pending_albedo = Some(PendingAlbedoFrame { updates, proof }),
+                Err(e) => self.finish_albedo_frame(updates, Err(e)),
+            }
+        }
+        #[cfg(test)]
+        if self.refuse_albedo_frame {
+            gpu.refuse_work(false);
+        }
+    }
+
     /// The stroke texture the canvases of the texture sets' colours (`material` false), or of
     /// their roughness and metalness (true), draw in by turns.
     fn stroke(&mut self, gpu: &Gpu, material: bool) -> SharedStroke {
@@ -2119,6 +2268,10 @@ impl Scene {
     fn picture_through(&mut self, gpu: &Gpu, orbit: Orbit, side: u32) -> Option<crate::layers::ThumbnailImage> {
         let s = crate::SURROUND;
         let clear = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0];
+        self.resolve_albedo_frame(gpu, true);
+        if !self.albedo_proved() {
+            return None;
+        }
         let environment = self.lit && self.environment_shown;
         let rgba = self.view.as_mut()?.picture_from(gpu, orbit, side, side, clear, environment);
         match rgba {
@@ -2447,7 +2600,11 @@ impl CanvasSession {
         &self,
         kept: &mut Option<ModelSubmeshThumbnailPose>,
     ) -> (Option<ModelInfo>, bool) {
-        let st = self.shared.lock();
+        let mut guard = self.shared.lock();
+        let st = &mut *guard;
+        if let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) {
+            scene.resolve_albedo_frame(gpu, false);
+        }
         let Some(scene) = st.scene.as_deref() else { return (None, kept.take().is_some()) };
         // The same model snapshot already needed for the panel supplies owner
         // and pose under one lock, not an additional per-frame session read.
@@ -2497,6 +2654,15 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let side = side.clamp(8, 1024);
+        if let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut())
+            && let Some(part) = scene.set_of(index as usize)
+            && !scene.albedo_part_proved(part)
+        {
+            scene.resolve_albedo_frame(gpu, true);
+            if !scene.albedo_part_proved(part) {
+                return None;
+            }
+        }
         if let Some(pose) = pose {
             let scene = st.scene.as_deref()?;
             if pose.owner.as_ptr() != Arc::as_ptr(&scene.source) || !st.model_thumbnail_idle() {
@@ -3793,6 +3959,10 @@ impl CanvasSession {
         let (w, h) = st.window_size;
         let not_shown = || file_error(crate::message!("rendering the model"), crate::tr("the model is not shown yet"));
         let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return Err(not_shown()) };
+        scene.resolve_albedo_frame(gpu, true);
+        if !scene.albedo_proved() {
+            return Err(not_shown());
+        }
         scene.tell_view_surface_maps(gpu);
         let view = scene.view.as_mut().ok_or_else(not_shown)?;
         let s = crate::SURROUND;
@@ -3856,6 +4026,10 @@ impl CanvasSession {
         let st = &mut *guard;
         let (w, h) = (width.max(1), height.max(1));
         let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return None };
+        scene.resolve_albedo_frame(gpu, true);
+        if !scene.albedo_proved() {
+            return None;
+        }
         scene.tell_view_surface_maps(gpu);
         let view = scene.view.as_mut()?;
         let orbit = turntable.orbit(view, index as f32 / count.max(1) as f32);
@@ -4140,6 +4314,9 @@ impl State {
     fn model_bound_composites_current(&self, part: usize) -> bool {
         let Some(scene) = self.scene.as_deref() else { return false };
         let Some(bindings) = scene.composites_shown.get(part) else { return false };
+        if !scene.albedo_part_proved(part) {
+            return false;
+        }
         (0..3).all(|channel| {
             let canvas = if part == scene.current && channel == scene.channel {
                 self.canvas.as_deref()
@@ -4646,8 +4823,10 @@ impl State {
         {
             scene.tell_view_what_shows();
             scene.tell_view_surface_maps(gpu);
+            scene.resolve_albedo_frame(gpu, true);
         }
-        let picture = match (scene.view.as_mut(), gpu) {
+        let albedo_proved = scene.albedo_proved();
+        let picture = match (scene.view.as_mut().filter(|_| albedo_proved), gpu) {
             (Some(view), Some(gpu)) => view.picture(gpu, side, side, clear).ok().map(|px| (side, side, px)),
             _ => None,
         };
@@ -5224,6 +5403,10 @@ impl State {
         let stale = scene.seen.as_ref().is_none_or(|f| f.size != size || f.orbit != orbit || f.revision != revision);
         if stale {
             scene.view.as_ref()?;
+            scene.resolve_albedo_frame(gpu, true);
+            if !scene.albedo_proved() {
+                return None;
+            }
             // The CPU hit above already uses the current look. A visibility edit, undo
             // or surface-map replacement may have requested a frame that has not drawn
             // yet. Synchronize these owners before certifying the picture at this revision,
@@ -6206,9 +6389,18 @@ impl State {
                 scene.tell_view_point_lights();
                 // A new view has no resident Color or scalar map bindings.
                 Arc::make_mut(&mut scene.composites_shown).fill([None; 3]);
+                scene.pending_albedo = None;
+                scene.albedo_uncertain.fill(false);
+                scene.albedo_failures = 0;
                 scene.surface_uploaded.clear();
                 scene.surface_shown = false;
             }
+            // Only a new ordinary call after the prior retry sequence
+            // stopped can reopen its small retry allowance.
+            if scene.pending_albedo.is_none() {
+                scene.albedo_failures = 0;
+            }
+            scene.resolve_albedo_frame(gpu, target.is_none());
             // the waiting texture sets' canvases (and channels), with the pixels they opened with,
             // drawing in the stroke textures of their kind
             let unmade = |s: &Option<TextureSet>| s.as_ref().is_some_and(|s| s.canvas.is_none());
@@ -6296,25 +6488,55 @@ impl State {
         // each set's texture, its smaller levels made again when its picture has changed (the
         // current part's colour is the session's own unless a channel is painted on)
         let painting_colour = scene.channel == 0;
-        for (i, set) in scene.sets.iter().enumerate() {
-            let canvas = if i == scene.current && painting_colour {
-                self.canvas.as_ref()
-            } else {
-                set.as_ref().and_then(|s| s.canvas.as_ref())
-            };
-            if let Some(c) = canvas {
+        // A newly changed source may supersede unfinished work without a
+        // pen-thread wait. Re-encode every still unproved current source
+        // from the last confirmed prefix, not just the new delta. Keep
+        // unchanged pending batches intact, with one retained marker receipt.
+        let new_albedo = scene.pending_albedo.as_ref().is_none_or(|pending| {
+            scene.sets.iter().enumerate().any(|(i, set)| {
+                let canvas = if i == scene.current && painting_colour {
+                    self.canvas.as_ref()
+                } else {
+                    set.as_ref().and_then(|s| s.canvas.as_ref())
+                };
+                canvas.is_some_and(|c| {
+                    let key = ModelCompositeBinding::of(c, i == scene.current);
+                    match pending.binding(i) {
+                        Some(queued) => queued != key,
+                        None => scene.albedo_uncertain[i] || scene.composites_shown[i][0] != Some(key),
+                    }
+                })
+            })
+        });
+        let mut albedo_updates = Vec::new();
+        if new_albedo {
+            let earlier = scene.pending_albedo.take();
+            for (i, set) in scene.sets.iter().enumerate() {
+                let canvas = if i == scene.current && painting_colour {
+                    self.canvas.as_ref()
+                } else {
+                    set.as_ref().and_then(|s| s.canvas.as_ref())
+                };
+                let Some(c) = canvas else { continue };
                 let key = ModelCompositeBinding::of(c, i == scene.current);
                 let filtered = scene.composites_shown[i][0];
-                if filtered != Some(key) {
-                    // Dirty rectangles belong to this exact Canvas and the existing
-                    // same-role policy. An equal count on a replacement owner is not
-                    // evidence that its previous mip chain contains the new paint.
-                    let changed = filtered
-                        .filter(|old| old.source.canvas == key.source.canvas && old.session_own == key.session_own)
-                        .and_then(|old| c.composited_since(old.source.redraws));
-                    view.set_albedo_filtered(gpu, &mut encoder, i, c.composite_view(), changed.as_deref());
-                    Arc::make_mut(&mut scene.composites_shown)[i][0] = Some(key);
+                let uncertain = scene.albedo_uncertain[i];
+                if filtered == Some(key) && !uncertain {
+                    continue;
                 }
+                let queued = earlier.as_ref().and_then(|p| p.update(i));
+                let changed = filtered
+                    .filter(|old| can_reuse_albedo_prefix(*old, key, uncertain, queued))
+                    .and_then(|old| c.composited_since(old.source.redraws));
+                #[cfg(test)]
+                if changed.is_some() {
+                    scene.albedo_frame_work.1 += 1;
+                } else {
+                    scene.albedo_frame_work.2 += 1;
+                }
+                view.set_albedo_filtered(gpu, &mut encoder, i, c.composite_view(), changed.as_deref());
+                scene.albedo_uncertain[i] = true;
+                albedo_updates.push(AlbedoUpdate { part: i, binding: key, retains_prefix: changed.is_some() });
             }
         }
         // each set's roughness and metalness, as painted
@@ -6358,14 +6580,18 @@ impl State {
             })
         });
         let Some(target) = target else {
-            gpu.queue.submit([encoder.finish()]);
+            scene.submit_albedo_frame(gpu, encoder, albedo_updates, true);
             return;
         };
         match studio {
             Some(orbit) => view.render_studio(gpu, &mut encoder, target, size.0, size.1, clear, orbit),
             None => view.render(gpu, &mut encoder, target, size.0, size.1, clear),
         }
-        gpu.queue.submit([encoder.finish()]);
+        scene.submit_albedo_frame(gpu, encoder, albedo_updates, false);
+        // One unresolved batch requests another nonblocking frame. A
+        // sustained refusal cannot keep an otherwise idle window spinning.
+        self.needs_frame |= scene.pending_albedo.is_some() && scene.albedo_failures < 2;
+        let view = scene.view.as_mut().unwrap();
         // frosted panels over the model: it drawn again, small, and blurred under each
         let glass = !self.backdrops.is_empty() || !self.backdrop_windows.is_empty();
         if let Some(canvas) = self.canvas.as_mut().filter(|_| glass) {
@@ -7184,7 +7410,11 @@ mod tests {
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         st.render_scene(&view, format, (side, side), None);
-        assert_eq!(st.gpu.as_ref().unwrap().errors(), 0, "GPU validation errors");
+        let gpu = st.gpu.as_ref().unwrap();
+        if let Some(scene) = st.scene.as_mut() {
+            scene.resolve_albedo_frame(gpu, true);
+        }
+        assert_eq!(gpu.errors(), 0, "GPU validation errors");
     }
 
     /// A frame of `s`'s model, `side` square, read back (RGBA8).
@@ -16312,6 +16542,292 @@ f 1/1 2/2",
             s.shared.lock().scene.as_ref().unwrap().surface_maps[1][0].as_ref().unwrap(),
             &old
         ));
+    }
+
+    #[test]
+    fn native_albedo_prefix_uses_only_exact_owner_and_monotonic_confirmed_range() {
+        use super::{
+            AlbedoUpdate, ModelCompositeBinding as B, ModelRenderedComposite as C, can_reuse_albedo_prefix as reuse,
+        };
+        let key = |canvas, redraws, session_own| B { source: C { canvas, redraws }, session_own };
+        let update = |binding, retains_prefix| Some(AlbedoUpdate { part: 0, binding, retains_prefix });
+        let old = key(2, 4, true);
+        assert!(reuse(old, key(2, 7, true), false, None));
+        assert!(reuse(old, key(2, 7, true), true, update(key(2, 5, true), true)));
+        assert!(!reuse(old, key(2, 7, true), true, None));
+        // A full attempt returning from a different owner does not
+        // re-establish the old prefix unless that attempt itself proves.
+        assert!(!reuse(old, key(2, 7, true), true, update(key(2, 5, true), false)));
+        for earlier in [key(3, 5, true), key(2, 5, false), key(2, 3, true), key(2, 8, true)] {
+            assert!(!reuse(old, key(2, 7, true), true, update(earlier, true)));
+        }
+        assert!(!reuse(old, key(3, 7, true), false, None));
+        assert!(!reuse(old, key(2, 7, false), false, None));
+    }
+
+    #[test]
+    fn native_albedo_frame_refusal_and_supersession_require_exact_mip_proof() {
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE ALBEDO PRODUCTION GPU");
+        };
+        s.choose_channel_tile(0);
+        frame(&s, 200);
+        let [r, g, b] = crate::SURROUND;
+        let clear = [f64::from(r), f64::from(g), f64::from(b), 1.0];
+        // Independent low-level capture; deliberately bypass the public
+        // picture refusal to demonstrate actual stale mip bytes.
+        let raw_view = |side| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            st.scene
+                .as_mut()
+                .unwrap()
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(st.gpu.as_ref().unwrap(), side, side, clear)
+                .unwrap()
+        };
+        let direct = |refuse| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            st.scene.as_mut().unwrap().refuse_albedo_frame = refuse;
+            st.scene_frame(None, wgpu::TextureFormat::Rgba8Unorm, (200, 200), None);
+            assert_eq!(st.gpu.as_ref().unwrap().errors(), 0);
+        };
+        let configure_async = |refuse, defer| {
+            let mut st = s.shared.lock();
+            let scene = st.scene.as_mut().unwrap();
+            scene.refuse_albedo_frame = refuse;
+            scene.defer_albedo_poll = defer;
+        };
+        let interactive = || {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let target = st.gpu.as_ref().unwrap().device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("test frame"),
+                size: wgpu::Extent3d { width: 200, height: 200, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            st.scene_frame(
+                Some(&target.create_view(&wgpu::TextureViewDescriptor::default())),
+                format,
+                (200, 200),
+                None,
+            );
+            assert_eq!(st.gpu.as_ref().unwrap().errors(), 0);
+        };
+        let source = || {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let c = st.canvas.as_mut().unwrap();
+            let gpu = st.gpu.as_ref().unwrap();
+            c.render_finished(gpu, &mut st.doc);
+            (super::ModelCompositeBinding::of(c, true), c.read_composite(gpu).unwrap(), c.undo_step(), c.redo_step())
+        };
+        let region = |x, y, colour: [u8; 4]| {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let id = st.doc.layers()[0].id;
+            let c = st.canvas.as_mut().unwrap();
+            c.put_layer_region(id, x, y, 12, 12, colour.repeat(144));
+            c.render_finished(st.gpu.as_ref().unwrap(), &mut st.doc);
+        };
+        let work = || s.shared.lock().scene.as_ref().unwrap().albedo_frame_work;
+        let base = source();
+        let old = raw_view(200);
+        let mut pose = None;
+        assert!(s.desktop_model_info_with_submesh_pose(&mut pose).1);
+        let old_pose = pose.as_ref().unwrap().appearance_version(0).unwrap();
+        assert!(s.desktop_submesh_thumbnail(0, 96, pose.as_ref().unwrap()).is_some());
+        assert!(s.set_model_texture(0, 0, [10u8, 70, 220, 255].repeat(64 * 64)));
+        let next = source();
+        assert_ne!(base.1, next.1);
+        assert_ne!(base.0, next.0);
+        let before = work();
+        // Only the mip command is refused, after the actual composite is
+        // already complete. All subsequent readback commands may succeed.
+        direct(true);
+        assert_eq!(source(), next);
+        assert_eq!(raw_view(200), old, "a later successful picture is not the missing mip producer");
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(scene.pending_albedo.is_none());
+            assert!(!scene.albedo_part_proved(0));
+            assert_eq!(scene.composites_shown[0][0], None);
+            assert!(!st.model_bound_composites_current(0));
+        }
+        assert_eq!(work().0, before.0 + 1);
+        assert!(s.desktop_submesh_thumbnail(0, 96, pose.as_ref().unwrap()).is_none());
+        assert!(s.submesh_thumbnail(0, 96).is_none());
+        assert!(s.model_picture(false).is_err());
+        let after_failure = work();
+        direct(false);
+        assert_eq!(work().0, after_failure.0 + 1);
+        assert_eq!(work().2, after_failure.2 + 1, "reconstruct the whole unproved chain");
+        assert_eq!(source(), next);
+        let recovered = raw_view(200);
+        assert_ne!(recovered, old);
+        assert_eq!(s.model_picture(false).unwrap().2, recovered);
+        assert!(!s.desktop_model_info_with_submesh_pose(&mut pose).1);
+        assert_ne!(pose.as_ref().unwrap().appearance_version(0).unwrap(), old_pose);
+        assert!(s.desktop_submesh_thumbnail(0, 96, pose.as_ref().unwrap()).is_some());
+        let idle = work();
+        direct(false);
+        assert_eq!(work(), idle, "an unchanged chain has no new proof or mip work");
+
+        // Actual disjoint regional edits: the first encoded command is
+        // silently refused, but keep its own marker unresolved. The
+        // subsequent command must cover both regions from the last
+        // confirmed prefix, not merely the newest delta.
+        region(16, 16, [230, 12, 30, 255]);
+        let first = source();
+        configure_async(true, true);
+        interactive();
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert_eq!(scene.pending_albedo.as_ref().unwrap().binding(0), Some(first.0));
+            assert_eq!(scene.composites_shown[0][0], Some(next.0));
+            assert!(!scene.albedo_part_proved(0));
+        }
+        region(36, 36, [40, 225, 30, 255]);
+        let latest = source();
+        {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            let first_rect = menrva_engine::geom::IRect::new(16, 16, 28, 28);
+            let last_rect = menrva_engine::geom::IRect::new(36, 36, 48, 48);
+            let total = c.composited_since(next.0.source.redraws).unwrap();
+            let newest = c.composited_since(first.0.source.redraws).unwrap();
+            assert!(total.iter().any(|r| r.intersect(first_rect).area() == first_rect.area()));
+            assert!(total.iter().any(|r| r.intersect(last_rect).area() == last_rect.area()));
+            assert!(newest.iter().all(|r| r.intersect(first_rect).is_empty()));
+        }
+        configure_async(false, true);
+        interactive();
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let pending = scene.pending_albedo.as_ref().unwrap();
+            assert_eq!(pending.binding(0), Some(latest.0));
+            assert!(pending.update(0).unwrap().retains_prefix);
+            assert_eq!(scene.composites_shown[0][0], Some(next.0));
+            assert!(!scene.albedo_part_proved(0));
+        }
+        let pending_work = work();
+        interactive();
+        assert_eq!(work(), pending_work, "unchanged pending source does not re-encode the levels");
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            scene.resolve_albedo_frame(gpu, true);
+            assert_eq!(scene.composites_shown[0][0], Some(latest.0));
+            assert!(scene.albedo_part_proved(0));
+        }
+        configure_async(false, false);
+        let partial = raw_view(200);
+        let reduced = [16, 37].map(raw_view);
+        assert_ne!(partial, recovered);
+        // Independent whole-chain regeneration on the same texture and
+        // camera is the byte-for-byte comparison, including lower levels.
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            st.scene.as_mut().unwrap().view.as_mut().unwrap().set_albedo_filtered(
+                gpu,
+                &mut e,
+                0,
+                st.canvas.as_ref().unwrap().composite_view(),
+                None,
+            );
+            gpu.submit_proved(e).unwrap();
+        }
+        assert_eq!(raw_view(200), partial);
+        assert_eq!([16, 37].map(raw_view), reduced);
+        assert_eq!(source(), latest);
+        assert_eq!((latest.2, latest.3), (base.2, base.3));
+
+        // Same part, different actual Canvas owner. Let B replace the
+        // physical chain, then drop its receipt; returning to A needs
+        // a full producer. Refuse that full producer and advance A
+        // again: its optimistic key alone cannot restore the prefix.
+        let original = {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let mut replacement = Box::new(menrva_gpu::Canvas::new(gpu, &st.doc).unwrap());
+            replacement.upload_layer(gpu, st.doc.layers()[0].id, &[10u8, 240, 245, 255].repeat(64 * 64)).unwrap();
+            replacement.render_finished(gpu, &mut st.doc);
+            st.canvas.replace(replacement).unwrap()
+        };
+        let another = source();
+        assert_ne!(another.0.source.canvas, latest.0.source.canvas);
+        configure_async(false, true);
+        interactive();
+        assert_ne!(raw_view(200), partial);
+        {
+            let mut st = s.shared.lock();
+            st.canvas = Some(original);
+        }
+        assert_eq!(source(), latest);
+        configure_async(true, true);
+        interactive();
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            let update = scene.pending_albedo.as_ref().unwrap().update(0).unwrap();
+            assert_eq!(update.binding, latest.0);
+            assert!(!update.retains_prefix);
+        }
+        region(20, 38, [170, 210, 5, 255]);
+        let final_source = source();
+        let prior = work();
+        configure_async(false, true);
+        interactive();
+        assert_eq!(work().2, prior.2 + 1, "a refused whole-owner restore cannot permit a partial producer");
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let scene = st.scene.as_mut().unwrap();
+            scene.resolve_albedo_frame(gpu, true);
+            assert_eq!(scene.composites_shown[0][0], Some(final_source.0));
+            assert!(scene.albedo_proved());
+        }
+        configure_async(false, false);
+        let repaired = [16, 37, 200].map(raw_view);
+        {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap();
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            st.scene.as_mut().unwrap().view.as_mut().unwrap().set_albedo_filtered(
+                gpu,
+                &mut e,
+                0,
+                st.canvas.as_ref().unwrap().composite_view(),
+                None,
+            );
+            gpu.submit_proved(e).unwrap();
+        }
+        assert_eq!([16, 37, 200].map(raw_view), repaired);
+        assert_eq!(source(), final_source);
+        assert_eq!((final_source.2, final_source.3), (latest.2, latest.3));
+        eprintln!(
+            "NATIVE ALBEDO MIP RECEIPT EXECUTED: exact retry, cumulative supersession, raw/history, unchanged frame"
+        );
     }
 
     #[test]
