@@ -2,7 +2,7 @@
 // one private NativeInput. The Studio owner retains all scheduling rights.
 use crate::{
     dispatch::{Refused, Reject, Request, SessionToken},
-    input_bridge::{Command, Epoch, Focus},
+    input_bridge::{Command, Epoch, Focus, Hit},
     native_input::backend_contract::Unavailable,
     viewport::Geometry,
 };
@@ -154,6 +154,13 @@ impl Transfer {
             accepted: 0,
             stopping: None,
         }
+    }
+
+    // The core has one pen stroke. A second tablet would replace its
+    // pen pointer and could supply the first stroke's final sample. Only
+    // uncaptured landings ask for a hit. Existing moves and lifts bypass it.
+    fn canvas_hit(&self) -> Hit {
+        if self.accepted == 0 { Hit::Canvas } else { Hit::Interface }
     }
 
     fn check(&self, key: Attachment) -> Result<(), Reject> {
@@ -1030,6 +1037,7 @@ mod window {
                 Ok(true) => {}
             }
             let t = self.transfer.as_mut().ok_or(Reject::Detached)?;
+            let canvas = t.canvas_hit();
             let result = drain(t, || {
                 let event = self
                     .seat
@@ -1037,7 +1045,7 @@ mod window {
                         if binding.geometry.hit(at.x, at.y).is_some()
                             && current.canvas.hitbox.is_hovered_at(point(px(at.x as f32), px(at.y as f32)), window)
                         {
-                            Hit::Canvas
+                            canvas
                         } else {
                             Hit::Interface
                         }
@@ -1419,6 +1427,47 @@ mod tests {
         let initial = event(&mut t, down);
         assert!(matches!(drain(&mut t, || panic!("read ahead")), Poll::Idle));
         assert_eq!(initial.request, Request::Contact(down));
+    }
+
+    #[test]
+    fn overlapping_tablet_cannot_supply_the_active_erasers_lift() {
+        use crate::native_input::backend_contract::ingress::Session;
+
+        let (mut t, mut d, trace, _) = setup();
+        let token = t.binding.token;
+        let mut s = Session::new().unwrap();
+        t.binding.epoch = s.arm(t.binding.geometry).unwrap();
+        let at = Point { x: 6., y: 3., time: Duration::from_millis(19) };
+        let tilt = |value| Axis { value, min: -64., max: 63. };
+        let force = |value| Some(Axis { value, min: 0., max: 2048. });
+        let tip = |v| Pen::xinput(false, force(v), None).unwrap();
+        let eraser = Pen::xinput(true, force(1024.), Some((tilt(19.), tilt(-9.)))).unwrap();
+        let land = |s: &mut Session, t: &Transfer, id, press: bool, pen| {
+            s.land(id, press, !press, || Ok((pen, at)), |_| t.canvas_hit()).unwrap()
+        };
+        let first = land(&mut s, &t, 20, true, eraser).unwrap();
+        let down = event(&mut t, first);
+        t.settle(down.receipt, d.submit(token, down.request)).unwrap();
+        d.advance(token).unwrap();
+
+        // A second pressed tip and a separate pressureless button must
+        // neither acquire a contact nor leave a pending drag after lift.
+        assert_eq!(land(&mut s, &t, 21, true, tip(512.)), None);
+        assert_eq!(land(&mut s, &t, 22, true, tip(0.)), None);
+        assert_eq!(s.input.count(), 1);
+        let cap = s.capture(20).unwrap();
+        let dev = Device { slot: Session::slot(20), tool: Tool::Pen(eraser) };
+        let motion = s.input.moved(cap, dev, Point { x: 8., ..at }).unwrap();
+        let released = Device { tool: Tool::Pen(Pen::xinput(true, None, None).unwrap()), ..dev };
+        let lift = s.input.up(cap, released, Some(at)).unwrap();
+        for cmd in [motion, lift] {
+            let item = event(&mut t, cmd);
+            t.settle(item.receipt, d.submit(token, item.request)).unwrap();
+            d.advance(token).unwrap();
+        }
+        assert_eq!(*trace.0.lock().unwrap(), ["down", "move", "up"]);
+        assert_eq!(land(&mut s, &t, 22, false, tip(512.)), None);
+        assert!(matches!(land(&mut s, &t, 21, true, tip(512.)), Some(Command::Down { kind: Kind::Stylus, .. })));
     }
 
     #[test]
