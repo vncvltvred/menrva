@@ -20,37 +20,12 @@ env:
   NDK_VERSION: "29.0.14206865"
 
 jobs:
-  i18n:
-    name: Localizable app and plugin text
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 2
-      - run: python3 tools/check_i18n.py --base "$BASE" --check-existing
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-
-  rust:
-    name: Rust (format, clippy, tests)
+  portable:
+    name: Portable packaging and desktop integration
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
-    env:
-      WGPU_BACKEND: vulkan
-      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
-      # Keep software GPU timing models process-local and avoid collisions
-      # between independently created native devices during the test run.
-      # Every test still runs; tests with their own concurrency remain intact.
-      RUST_TEST_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
       - name: Verify reviewed plugin source provenance
         run: python3 -B tools/test_menrva_vendor_fork.py
       # the release workflow's tag check and a nightly's notes
@@ -80,10 +55,248 @@ jobs:
       - name: Linux desktop integration (isolated XDG, real GLib)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils appstream python3-yaml mesa-vulkan-drivers libvulkan1
+          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils appstream python3-yaml
           python3 packaging/linux/desktop-integration-test.py
           python3 -B packaging/linux/appstream-test.py --native
           /usr/bin/python3 -B packaging/linux/snap/output-test.py
+
+  i18n:
+    name: Localizable app and plugin text
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: python3 tools/check_i18n.py --base "$BASE" --check-existing
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+
+  # Keep the former required check name as an aggregate. A missing, skipped or failed
+  # constituent is not a passing public/explicit-manual Rust gate.
+  rust:
+    name: Rust (format, clippy, tests)
+    needs: [portable, rust-lint, rust-tests, rust-serial]
+    if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every constituent
+        env:
+          PORTABLE_RESULT: ${{ needs.portable.result }}
+          LINT_RESULT: ${{ needs.rust-lint.result }}
+          TEST_RESULT: ${{ needs.rust-tests.result }}
+          SERIAL_RESULT: ${{ needs.rust-serial.result }}
+          PRIVATE: ${{ github.event.repository.private }}
+          CORE_0_SHA: ${{ needs.rust-tests.outputs.core-0 }}
+          CORE_1_SHA: ${{ needs.rust-tests.outputs.core-1 }}
+          CORE_2_SHA: ${{ needs.rust-tests.outputs.core-2 }}
+          CORE_3_SHA: ${{ needs.rust-tests.outputs.core-3 }}
+          OTHER_SHA: ${{ needs.rust-tests.outputs.other }}
+          INTEGRATION_SHA: ${{ needs.rust-tests.outputs.integration }}
+        run: |
+          set -euo pipefail
+          test "$PORTABLE_RESULT" = success
+          if [ "$PRIVATE" = true ]; then
+            test "$SERIAL_RESULT" = success
+            test "$LINT_RESULT" = skipped
+            test "$TEST_RESULT" = skipped
+          else
+            test "$PRIVATE" = false
+            test "$LINT_RESULT" = success
+            test "$TEST_RESULT" = success
+            test "$SERIAL_RESULT" = skipped
+            test -n "$GITHUB_SHA"
+            test "$CORE_0_SHA" = "$GITHUB_SHA"
+            test "$CORE_1_SHA" = "$GITHUB_SHA"
+            test "$CORE_2_SHA" = "$GITHUB_SHA"
+            test "$CORE_3_SHA" = "$GITHUB_SHA"
+            test "$OTHER_SHA" = "$GITHUB_SHA"
+            test "$INTEGRATION_SHA" = "$GITHUB_SHA"
+          fi
+      - uses: actions/checkout@v4
+        if: ${{ !github.event.repository.private }}
+      - uses: actions/download-artifact@v4
+        if: ${{ !github.event.repository.private }}
+        with:
+          pattern: menrva-rust-receipt-*
+          path: ${{ runner.temp }}/menrva-core-receipts
+          merge-multiple: true
+      - name: Require exact core coverage and all other test lanes
+        if: ${{ !github.event.repository.private }}
+        run: python3 -B tools/ci_rust_shards.py verify "${{ runner.temp }}/menrva-core-receipts"
+
+  rust-lint:
+    name: Rust (format and Clippy)
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: python3 -B tools/test_ci_rust_shards.py
+      - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
+
+  rust-tests:
+    name: Rust tests (${{ matrix.shard }})
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core-0, core-1, core-2, core-3, other, integration]
+    # Only the matching matrix child emits each output, and only if both the
+    # actual work and receipt upload succeeded and the final job is successful.
+    # Empty outputs from nonmatching children do not overwrite these values.
+    outputs:
+      core-0: ${{ matrix.shard == 'core-0' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
+      core-1: ${{ matrix.shard == 'core-1' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
+      core-2: ${{ matrix.shard == 'core-2' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
+      core-3: ${{ matrix.shard == 'core-3' && job.status == 'success' && steps.core_cases.outcome == 'success' && steps.core_receipt.outcome == 'success' && github.sha || '' }}
+      other: ${{ matrix.shard == 'other' && job.status == 'success' && steps.complete_noncore.outcome == 'success' && steps.noncore_receipt.outcome == 'success' && github.sha || '' }}
+      integration: ${{ matrix.shard == 'integration' && job.status == 'success' && steps.complete_noncore.outcome == 'success' && steps.noncore_receipt.outcome == 'success' && github.sha || '' }}
+    env:
+      WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
+      # Each shard occupies its own runner; keep its native GPU tests serial.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # All core jobs build the same Cargo targets. Do not write competing
+          # equivalent caches from every shard.
+          shared-key: rust-tests
+          cache-workspace-crates: false
+          save-if: ${{ matrix.shard == 'other' }}
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Prepare isolated headless graphics runtime
+        run: |
+          set -euo pipefail
+          runtime="$(mktemp -d "${RUNNER_TEMP}/menrva-xdg.XXXXXX")"
+          chmod 0700 "$runtime"
+          printf 'XDG_RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
+      # Each independent GPU runner must demonstrate its own real adapter. This
+      # explicitly ignored diagnostic is separate from ordinary test coverage.
+      - name: Report headless graphics adapter
+        run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+      - name: Verify default graphics backend order
+        if: matrix.shard == 'other'
+        run: env -u WGPU_BACKEND cargo test --locked -p menrva-gpu --lib tests::opengl_is_the_last_backend_tried -- --exact
+      # Keep PR9's existing repair witnesses. The ordinary suites are not
+      # contingent on this diagnostic passing.
+      - name: Check repaired core cases in the workspace build
+        id: focused_core
+        if: matrix.shard == 'other' && github.event_name == 'pull_request' && github.event.pull_request.number == 9
+        run: python3 -B tools/ci_core_repairs.py
+        env:
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness-focused
+      - name: Core library test shard
+        id: core_cases
+        if: startsWith(matrix.shard, 'core-')
+        env:
+          SHARD: ${{ matrix.shard }}
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
+        run: python3 -B tools/ci_rust_shards.py core "${SHARD#core-}" "${{ runner.temp }}/menrva-core-receipts/$SHARD.json"
+      - name: Publish core shard coverage
+        id: core_receipt
+        if: ${{ always() && startsWith(matrix.shard, 'core-') && steps.core_cases.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-rust-receipt-${{ matrix.shard }}
+          path: ${{ runner.temp }}/menrva-core-receipts/${{ matrix.shard }}.json
+          # On failed-job reruns replace only this same-run shard artifact. Successful
+          # shards from an earlier attempt may retain their same-commit receipts.
+          overwrite: true
+          if-no-files-found: ${{ steps.core_cases.outcome == 'success' && 'error' || 'warn' }}
+          retention-days: 3
+      - name: Other library and binary unit tests
+        id: other_units
+        if: ${{ matrix.shard == 'other' && (success() || (failure() && steps.focused_core.outcome == 'failure')) }}
+        run: python3 -B tools/ci_rust_shards.py other-units
+      - name: Workspace documentation tests
+        id: doc_tests
+        if: ${{ matrix.shard == 'other' && (success() || (failure() && (steps.focused_core.outcome == 'failure' || steps.other_units.outcome == 'failure'))) }}
+        run: cargo test --workspace --exclude menrva-web-view --locked --doc --no-fail-fast
+      # Ordinary cargo test builds examples without running their main functions.
+      - name: Compile workspace examples
+        id: workspace_examples
+        if: ${{ matrix.shard == 'other' && (success() || (failure() && (steps.focused_core.outcome == 'failure' || steps.other_units.outcome == 'failure' || steps.doc_tests.outcome == 'failure'))) }}
+        run: cargo build --workspace --exclude menrva-web-view --locked --profile test --examples
+      - name: Workspace integration tests
+        id: integration_tests
+        if: matrix.shard == 'integration'
+        run: cargo test --workspace --exclude menrva-web-view --locked --no-fail-fast --test '*'
+      - name: Record completed non-core lane
+        id: complete_noncore
+        if: ${{ (matrix.shard == 'other' && steps.other_units.outcome == 'success' && steps.doc_tests.outcome == 'success' && steps.workspace_examples.outcome == 'success') || (matrix.shard == 'integration' && steps.integration_tests.outcome == 'success') }}
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 -B tools/ci_rust_shards.py complete-lane "$SHARD" "${{ runner.temp }}/menrva-core-receipts/lane-$SHARD.json"
+      - name: Publish non-core lane receipt
+        id: noncore_receipt
+        if: matrix.shard == 'other' || matrix.shard == 'integration'
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-rust-receipt-${{ matrix.shard }}
+          path: ${{ runner.temp }}/menrva-core-receipts/lane-${{ matrix.shard }}.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 3
+      - name: Built-in plugin migration comparison witnesses
+        if: ${{ failure() && startsWith(matrix.shard, 'core-') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-built-in-migration-witness-${{ matrix.shard }}
+          overwrite: true
+          path: ${{ runner.temp }}/menrva-migration-witness
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Focused plugin migration comparison witnesses
+        if: ${{ failure() && steps.focused_core.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-built-in-migration-witness-focused
+          overwrite: true
+          path: ${{ runner.temp }}/menrva-migration-witness-focused
+          retention-days: 3
+          if-no-files-found: ignore
+
+  # Private manual runs retain one heavy native runner, instead of multiplying
+  # paid compilation/setup across the public matrix. Portable gate stays mandatory.
+  rust-serial:
+    name: Rust tests (private manual, serial)
+    if: ${{ github.event.repository.private && github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    env:
+      WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
+      # Keep software GPU timing models process-local and avoid collisions
+      # between independently created native devices during the test run.
+      # Every test still runs; tests with their own concurrency remain intact.
+      RUST_TEST_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: python3 -B tools/test_ci_rust_shards.py
+      - name: Install software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       # Mesa's CPU Vulkan driver is required by actual native canvas tests; keep
       # the runtime directory private and never treat a missing device as success.
       - name: Prepare isolated headless graphics runtime
@@ -99,16 +312,7 @@ jobs:
       # Exercise the default backend order without the explicit Vulkan override.
       - name: Verify default graphics backend order
         run: env -u WGPU_BACKEND cargo test --locked -p menrva-gpu --lib tests::opengl_is_the_last_backend_tried -- --exact
-      # Temporary diagnostics for the PR 9 repair. The full gate below remains mandatory.
-      - name: Check repaired core cases in the workspace build
-        id: focused_core
-        if: github.event_name == 'pull_request' && github.event.pull_request.number == 9
-        run: python3 -B tools/ci_core_repairs.py
-        env:
-          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness-focused
-      # A failed repair probe stays red. Still run the whole suite after that failure.
-      - run: cargo test --workspace --exclude menrva-web-view
-        if: ${{ success() || (failure() && steps.focused_core.outcome == 'failure') }}
+      - run: cargo test --workspace --exclude menrva-web-view --locked --no-fail-fast
         env:
           MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
       - name: Built-in plugin migration comparison witnesses
@@ -116,15 +320,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: menrva-built-in-migration-witness
+          overwrite: true
           path: ${{ runner.temp }}/menrva-migration-witness
-          retention-days: 3
-          if-no-files-found: ignore
-      - name: Focused plugin migration comparison witnesses
-        if: ${{ failure() && steps.focused_core.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: menrva-built-in-migration-witness-focused
-          path: ${{ runner.temp }}/menrva-migration-witness-focused
           retention-days: 3
           if-no-files-found: ignore
 
@@ -146,8 +343,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev xvfb xauth
       - run: cargo clippy -p menrva-web-view --all-targets -- -D warnings
-      - name: Report headless graphics adapter
-        run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
       - run: cargo test -p menrva-web-view
       # the web view library on a virtual display: a page opened, served, loaded and posting back
       - name: Web view on a virtual display
