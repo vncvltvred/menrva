@@ -1854,10 +1854,22 @@ pub mod native {
             }
         }
 
-        pub(super) fn invalidate(&mut self) {
+        // Release the CPU front, paint acknowledgement and wake now, even
+        // if a close prompt or the final input barrier takes a long time.
+        // The one outstanding frame still returns through finish().
+        fn withdraw_layout(&mut self) -> Result<(), ViewError> {
             self.bounds = None;
             self.dirty = false;
+            self.view.retire_layout()
+        }
+
+        pub(super) fn invalidate(&mut self) {
+            let retired = self.withdraw_layout();
             let cancel = self.gate.invalidate();
+            if let Err(error) = retired {
+                eprintln!("Menrva GPUI layout retirement failed: {error:?}");
+                self.fault("Cannot retire canvas layout");
+            }
             self.publish(false, false);
             self.host.wake(self.token, None);
             if cancel {
@@ -2193,6 +2205,10 @@ pub mod native {
         pub(super) fn close(&mut self, cx: &mut Context<Self>) {
             let Some(link) = &mut self.canvas else { return };
             let cancel = link.gate.start_close();
+            if let Err(error) = link.withdraw_layout() {
+                eprintln!("Menrva GPUI closing layout retirement failed: {error:?}");
+                link.fault("Cannot retire canvas layout");
+            }
             link.publish(false, false);
             link.host.wake(link.token, None);
             if cancel {

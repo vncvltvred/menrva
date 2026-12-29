@@ -531,6 +531,30 @@ mod tests {
     }
 
     #[test]
+    fn closing_withdraws_the_layout_but_keeps_the_exact_outstanding_ticket() -> Check {
+        let mut publisher = FramePublisher::<(), ()>::new().map_err(|_| "publisher")?;
+        publisher.attach(Some(Arc::new(()))).map_err(|_| "attachment")?;
+        publisher.set_geometry(Some(bounds()?)).map_err(|_| "geometry")?;
+        let pending = publisher.begin().map_err(|_| "begin")?.ok_or("frame")?;
+        let mut gate = Gate::default();
+        gate.measured(Ok(Some(bounds()?)));
+        gate.submitted(pending.ticket());
+        assert!(gate.start_close());
+        publisher.set_geometry(None).map_err(|_| "retire")?;
+        assert!(!gate.can_paint() && !gate.can_detach() && !gate.start_close());
+        assert!(publisher.acknowledged().is_none() && publisher.wake().is_none());
+        assert!(gate.returned(pending.ticket()) && !gate.returned(pending.ticket()));
+        assert_eq!(publisher.publish(pending.cancel("withdrawn"), |_, _| Err("no conversion")), Ok(Completion::Stale));
+        assert!(gate.can_detach());
+        assert!(publisher.begin().map_err(|_| "closed")?.is_none());
+        gate.resume_editing();
+        assert!(!gate.can_paint());
+        publisher.set_geometry(Some(bounds()?)).map_err(|_| "fresh")?;
+        assert!(publisher.begin().map_err(|_| "resume")?.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn blocked_or_fatal_actions_never_enable_admission() -> Check {
         let mut gate = Gate::default();
         gate.measured(Err(GeometryError::TooLarge));
