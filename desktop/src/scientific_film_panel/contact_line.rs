@@ -5,7 +5,6 @@ use menrva_core::{
     paint_film_lab::contact_line::{self as lab, Cap, Comparison, Error, Input, Phase},
     tr,
 };
-use std::fmt::Write;
 
 const CAP_FILL: Color32 = Color32::from_rgb(69, 139, 153);
 const CAP_EDGE: Color32 = Color32::from_rgb(191, 218, 221);
@@ -17,28 +16,53 @@ struct Hits {
     copy: Option<Rect>,
     plots: [Option<Rect>; 3],
 }
-pub(super) struct ContactLinePanel {
+/// The built-in example is admitted by the same checked core constructor as user drafts.
+pub(super) struct ContactLinePanel(Result<LoadedContactLinePanel, Error>);
+
+impl Default for ContactLinePanel {
+    fn default() -> Self {
+        Self(LoadedContactLinePanel::try_new())
+    }
+}
+
+impl ContactLinePanel {
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        match &mut self.0 {
+            Ok(panel) => panel.show(ui),
+            Err(error) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn evidence(&self) -> Comparison {
+        self.0.as_ref().unwrap().evidence()
+    }
+}
+
+struct LoadedContactLinePanel {
     draft: Input,
     evaluated: Comparison,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
 }
-impl Default for ContactLinePanel {
-    fn default() -> Self {
+impl LoadedContactLinePanel {
+    fn try_new() -> Result<Self, Error> {
         let draft = Input::default();
-        Self {
+        Ok(Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded spherical-cap example"), // i18n: literal — invariant.
+            evaluated: lab::compare(draft)?,
             notice: None,
             #[cfg(test)]
             hits: Hits::default(),
-        }
+        })
     }
 }
-impl ContactLinePanel {
+impl LoadedContactLinePanel {
     #[cfg(test)]
-    pub(super) fn evidence(&self) -> Comparison {
+    fn evidence(&self) -> Comparison {
         self.evaluated
     }
     fn evaluate(&mut self) {
@@ -54,15 +78,14 @@ impl ContactLinePanel {
         let c = self.evaluated;
         let i = c.input;
         let mut out = String::new();
-        writeln!(&mut out, "menrva_virtual_contact_line_geometry_v1").unwrap();
-        writeln!(&mut out, "scope\tequal_prescribed_volume_not_elapsed_time").unwrap();
-        writeln!(&mut out, "initial_angle_tenths_deg\t{}", i.initial_angle).unwrap();
-        writeln!(&mut out, "receding_angle_tenths_deg\t{}", i.receding_angle).unwrap();
-        writeln!(&mut out, "remaining_volume_per_million\t{}", i.remaining).unwrap();
-        writeln!(&mut out, "transition_remaining_volume_fraction\t{}", c.transition_fraction).unwrap();
-        writeln!(&mut out, "mode\tphase\tcontact_radius_over_initial\theight_over_initial_radius\tcontact_angle_deg\tcontact_area_fraction\tfree_surface_area_fraction\treconstructed_volume_fraction").unwrap();
-        for (j, row) in c.rows.into_iter().enumerate() {
-            let mode = ["pinned_radius", "constant_initial_angle", "prescribed_switch"][j];
+        out.push_str("menrva_virtual_contact_line_geometry_v1\n");
+        out.push_str("scope\tequal_prescribed_volume_not_elapsed_time\n");
+        out.push_str(&format!("initial_angle_tenths_deg\t{}\n", i.initial_angle));
+        out.push_str(&format!("receding_angle_tenths_deg\t{}\n", i.receding_angle));
+        out.push_str(&format!("remaining_volume_per_million\t{}\n", i.remaining));
+        out.push_str(&format!("transition_remaining_volume_fraction\t{}\n", c.transition_fraction));
+        out.push_str("mode\tphase\tcontact_radius_over_initial\theight_over_initial_radius\tcontact_angle_deg\tcontact_area_fraction\tfree_surface_area_fraction\treconstructed_volume_fraction\n");
+        for (mode, row) in ["pinned_radius", "constant_initial_angle", "prescribed_switch"].into_iter().zip(c.rows) {
             let phase = match row.phase {
                 Phase::Pinned => "pinned",
                 Phase::Sliding => "sliding",
@@ -73,24 +96,22 @@ impl ContactLinePanel {
                 // Shortest round-trip dependent f64s, exact raw authored
                 // controls above. No visually rounded zero or invented
                 // dry-state angle in the copied receipt.
-                writeln!(
-                    &mut out,
-                    "{mode}\t{phase}\t{}\t{}\t{}\t{}\t{}\t{}",
+                out.push_str(&format!(
+                    "{mode}\t{phase}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     g.radius(),
                     g.height(),
                     g.angle_degrees(),
                     g.contact_area_fraction(),
                     g.free_surface_area_fraction(c.initial),
                     g.volume_fraction(c.initial)
-                )
-                .unwrap();
+                ));
             } else {
-                writeln!(&mut out, "{mode}\t{phase}\tnone\tnone\tnone\tnone\tnone\tnone").unwrap();
+                out.push_str(&format!("{mode}\t{phase}\tnone\tnone\tnone\tnone\tnone\tnone\n"));
             }
         }
         out
     }
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Contact-line mobility · equal-volume cap geometry"));
         ui.small(tr("Compare three idealized spherical-cap paths at the exact same prescribed remaining volume. The initial contact radius is one arbitrary reference length. A cap is assumed small enough that gravity does not determine its shape; this assumption is declared, not assessed against an actual liquid."));
         ui.separator();
@@ -166,17 +187,16 @@ impl ContactLinePanel {
         }
         ui.small(tr("Fixed-radius path: the contact angle decreases. Fixed-initial-angle path: the footprint radius decreases. Prescribed switch: initially fixed radius, then fixed receding angle after reaching the declared threshold."));
         ui.small(tr("All diagrams use one common equal horizontal and vertical length scale set by the initial cap. Dashes mark its original contact radius, not an actual stain. Above 90 degrees a cap can overhang beyond that radius. Very small wet caps are not artificially enlarged."));
-        for (j, name) in [
-            tr("A · Constant contact radius"),
-            tr("B · Constant initial contact angle"),
-            tr("C · Prescribed pinned-to-receding path"),
+        for ((_j, name), row) in [
+            (0, tr("A · Constant contact radius")),
+            (1, tr("B · Constant initial contact angle")),
+            (2, tr("C · Prescribed pinned-to-receding path")),
         ]
         .into_iter()
-        .enumerate()
+        .zip(c.rows)
         {
             ui.separator();
             ui.strong(name);
-            let row = c.rows[j];
             ui.label(match row.phase {
                 Phase::Pinned => tr("Pinned radius"),
                 Phase::Sliding => tr("Receding radius"),
@@ -186,7 +206,7 @@ impl ContactLinePanel {
             let _rect = diagram(ui, c.initial, row.cap);
             #[cfg(test)]
             {
-                self.hits.plots[j] = Some(_rect);
+                self.hits.plots[_j] = Some(_rect);
             }
             if let Some(g) = row.cap {
                 ui.monospace(format!(
@@ -280,9 +300,9 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 1800.));
-        let mut p = ContactLinePanel::default();
+        let mut p = LoadedContactLinePanel::try_new().unwrap();
         let mut time = 0.;
-        let mut frame = |p: &mut ContactLinePanel, events| {
+        let mut frame = |p: &mut LoadedContactLinePanel, events| {
             time += 1. / 60.;
             let mut o = ctx
                 .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
@@ -291,9 +311,9 @@ mod tests {
             o.textures_delta.clear();
             o
         };
-        let click = |p: &mut ContactLinePanel,
+        let click = |p: &mut LoadedContactLinePanel,
                      at: Pos2,
-                     frame: &mut dyn FnMut(&mut ContactLinePanel, Vec<Event>) -> FullOutput| {
+                     frame: &mut dyn FnMut(&mut LoadedContactLinePanel, Vec<Event>) -> FullOutput| {
             assert!(screen.contains(at));
             let pointer = |pressed| {
                 vec![
@@ -311,10 +331,10 @@ mod tests {
             let _ = frame(p, vec![]);
             out
         };
-        let set = |p: &mut ContactLinePanel,
+        let set = |p: &mut LoadedContactLinePanel,
                    field: usize,
                    value: u32,
-                   frame: &mut dyn FnMut(&mut ContactLinePanel, Vec<Event>) -> FullOutput| {
+                   frame: &mut dyn FnMut(&mut LoadedContactLinePanel, Vec<Event>) -> FullOutput| {
             let id = p.hits.fields[field].unwrap();
             let _ = frame(
                 p,
@@ -327,13 +347,14 @@ mod tests {
             );
             let _ = frame(p, vec![]);
         };
-        let evaluate = |p: &mut ContactLinePanel,
-                        frame: &mut dyn FnMut(&mut ContactLinePanel, Vec<Event>) -> FullOutput| {
-            let at = p.hits.evaluate.unwrap().center();
-            click(p, at, frame)
-        };
-        let copy = |p: &mut ContactLinePanel,
-                    frame: &mut dyn FnMut(&mut ContactLinePanel, Vec<Event>) -> FullOutput| {
+        let evaluate =
+            |p: &mut LoadedContactLinePanel,
+             frame: &mut dyn FnMut(&mut LoadedContactLinePanel, Vec<Event>) -> FullOutput| {
+                let at = p.hits.evaluate.unwrap().center();
+                click(p, at, frame)
+            };
+        let copy = |p: &mut LoadedContactLinePanel,
+                    frame: &mut dyn FnMut(&mut LoadedContactLinePanel, Vec<Event>) -> FullOutput| {
             let at = p.hits.copy.unwrap().center();
             click(p, at, frame)
                 .platform_output

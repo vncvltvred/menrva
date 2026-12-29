@@ -1,10 +1,11 @@
 //! Detached matched-half-average preferred-strain bending comparison.
-use egui::{Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Shape, Stroke, Ui, pos2, vec2};
 use menrva_core::{
     paint_film_lab::moisture_curl::{self as lab, Comparison, Error, Input, Ratio, Row},
     tr,
 };
-use std::fmt::Write;
 
 const PROFILE_CURVE: Color32 = Color32::from_rgb(127, 192, 197);
 #[cfg(test)]
@@ -16,7 +17,7 @@ struct Hits {
 }
 pub(super) struct MoistureCurlPanel {
     draft: Input,
-    evaluated: Comparison,
+    evaluated: Option<Comparison>,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
@@ -24,10 +25,14 @@ pub(super) struct MoistureCurlPanel {
 impl Default for MoistureCurlPanel {
     fn default() -> Self {
         let draft = Input::default();
+        let (evaluated, notice) = match lab::compare(draft) {
+            Ok(c) => (Some(c), None),
+            Err(e) => (None, Some(e)),
+        };
         Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded through-thickness curl example"), // i18n: literal — invariant.
-            notice: None,
+            evaluated,
+            notice,
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -36,59 +41,59 @@ impl Default for MoistureCurlPanel {
 impl MoistureCurlPanel {
     #[cfg(test)]
     pub(super) fn evidence(&self) -> Comparison {
-        self.evaluated
+        self.evaluated.expect("admitted initial comparison") // i18n: literal
     }
     fn evaluate(&mut self) {
         match lab::compare(self.draft) {
             Ok(c) => {
-                self.evaluated = c;
+                self.evaluated = Some(c);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn receipt(&self) -> String {
-        let c = self.evaluated;
+    fn receipt(c: &Comparison) -> String {
         let i = c.input;
         let mut s = String::new();
-        writeln!(&mut s, "menrva_virtual_matched_half_curl_geometry_v1").unwrap();
-        writeln!(&mut s, "scope\thomogeneous_normal_small_slope_beam_not_actual_paper").unwrap();
-        writeln!(
-            &mut s,
-            "bottom_top_preferred_strain_half_average_micro\t{}\t{}",
+        s.push_str("menrva_virtual_matched_half_curl_geometry_v1\n");
+        s.push_str("scope\thomogeneous_normal_small_slope_beam_not_actual_paper\n");
+        s.push_str(&format!(
+            "bottom_top_preferred_strain_half_average_micro\t{}\t{}\n",
             i.half_preferred[0], i.half_preferred[1]
-        )
-        .unwrap();
-        writeln!(&mut s, "axial_modulus_q1024\t{}", i.modulus).unwrap();
-        writeln!(&mut s, "span_over_full_thickness\t{}", i.span).unwrap();
-        writeln!(&mut s, "preferred_mean\t{}\npreferred_top_minus_bottom\t{}", c.mean, c.difference).unwrap();
-        writeln!(&mut s,"profile\tcondition\tmid_strain\tkappa_h\tnormalized_axial_resultant\tnormalized_internal_bending_moment\tnormalized_holding_moment\tnormalized_elastic_energy\tend_deflection_over_thickness").unwrap();
-        for (j, p) in c.profiles.into_iter().enumerate() {
-            let name = ["uniform_mean", "linear_matched_halves", "piecewise_matched_halves"][j];
+        ));
+        s.push_str(&format!("axial_modulus_q1024\t{}\n", i.modulus));
+        s.push_str(&format!("span_over_full_thickness\t{}\n", i.span));
+        s.push_str(&format!("preferred_mean\t{}\npreferred_top_minus_bottom\t{}\n", c.mean, c.difference));
+        s.push_str("profile\tcondition\tmid_strain\tkappa_h\tnormalized_axial_resultant\tnormalized_internal_bending_moment\tnormalized_holding_moment\tnormalized_elastic_energy\tend_deflection_over_thickness\n");
+        for (name, p) in
+            ["uniform_mean", "linear_matched_halves", "piecewise_matched_halves"].into_iter().zip(c.profiles)
+        {
             for (mode, r) in [("free", p.free), ("held_flat_axially_free", p.flat)] {
-                writeln!(
-                    &mut s,
-                    "{name}\t{mode}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                s.push_str(&format!(
+                    "{name}\t{mode}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     r.mid_strain, r.curvature, r.resultant, r.moment, r.holding_moment, r.energy, r.end_deflection
-                )
-                .unwrap();
+                ));
             }
         }
-        writeln!(
-            &mut s,
-            "profile\tcondition\tdepth_side\tpreferred_strain\ttotal_strain\telastic_strain\tnormalized_stress"
-        )
-        .unwrap();
-        for (j, p) in c.profiles.into_iter().enumerate() {
-            let name = ["uniform_mean", "linear_matched_halves", "piecewise_matched_halves"][j];
+        s.push_str(
+            "profile\tcondition\tdepth_side\tpreferred_strain\ttotal_strain\telastic_strain\tnormalized_stress\n",
+        );
+        for (name, p) in
+            ["uniform_mean", "linear_matched_halves", "piecewise_matched_halves"].into_iter().zip(c.profiles)
+        {
             for (mode, r) in [("free", p.free), ("held_flat_axially_free", p.flat)] {
-                for (n, depth) in ["bottom", "interface_minus", "interface_plus", "top"].into_iter().enumerate() {
-                    writeln!(
-                        &mut s,
-                        "{name}\t{mode}\t{depth}\t{}\t{}\t{}\t{}",
-                        r.preferred[n], r.total[n], r.elastic[n], r.stress[n]
-                    )
-                    .unwrap();
+                for ((((depth, preferred), total), elastic), stress) in
+                    ["bottom", "interface_minus", "interface_plus", "top"]
+                        .into_iter()
+                        .zip(r.preferred)
+                        .zip(r.total)
+                        .zip(r.elastic)
+                        .zip(r.stress)
+                {
+                    s.push_str(&format!(
+                        "{name}\t{mode}\t{depth}\t{}\t{}\t{}\t{}\n",
+                        preferred, total, elastic, stress
+                    ));
                 }
             }
         }
@@ -100,21 +105,18 @@ impl MoistureCurlPanel {
         ui.separator();
         ui.strong(tr("Declared virtual conditions (draft)"));
         ui.horizontal_wrapped(|ui| {
-            for (j, label) in [
-                tr("Bottom-half average preferred strain (microstrain)"),
-                tr("Top-half average preferred strain (microstrain)"),
+            for ((_j, label), preference) in [
+                (0, tr("Bottom-half average preferred strain (microstrain)")),
+                (1, tr("Top-half average preferred strain (microstrain)")),
             ]
             .into_iter()
-            .enumerate()
+            .zip(&mut self.draft.half_preferred)
             {
                 ui.label(label);
-                let _v = ui.add(
-                    egui::DragValue::new(&mut self.draft.half_preferred[j])
-                        .range(-lab::MAX_PREFERRED..=lab::MAX_PREFERRED),
-                );
+                let _v = ui.add(egui::DragValue::new(preference).range(-lab::MAX_PREFERRED..=lab::MAX_PREFERRED));
                 #[cfg(test)]
                 {
-                    self.hits.fields[j] = Some(_v.id);
+                    self.hits.fields[_j] = Some(_v.id);
                 }
             }
         });
@@ -158,7 +160,8 @@ impl MoistureCurlPanel {
                 format!("{}: {why}", tr("Evaluated curl comparison unchanged")),
             );
         }
-        if self.draft != self.evaluated.input {
+        let Some(c) = self.evaluated.as_ref() else { return };
+        if self.draft != c.input {
             ui.small(tr(
                 "Draft changed; the diagrams and Copy retain the last admitted profiles until Evaluate succeeds.",
             ));
@@ -166,7 +169,6 @@ impl MoistureCurlPanel {
         ui.small(tr("Modulus 1/16–64 reference units, span 16–64 thicknesses, all profile preferred/total/elastic strain extrema limited to five percent. The largest free-curve end slope is limited to 1/8 over the declared span. These are numerical restrictions, not real paper's validity bounds."));
         ui.separator();
         ui.strong(tr("Evaluated source conditions (frozen)"));
-        let c = self.evaluated;
         let i = c.input;
         ui.monospace(format!(
             "{} {} / {} · {} {}/1024 · {} {}",
@@ -183,17 +185,16 @@ impl MoistureCurlPanel {
         ui.small(tr("Uniform control matches only the overall mean. The linear and two-band profiles match both half means exactly. Free trials allow overall extension and curvature, held-flat trials keep curvature zero while allowing axial extension; no net axial force is prescribed."));
         ui.small(tr("Centerline sketches use a common span and scale; vertical deflection alone is magnified ×4 for inspection. Positive curvature means the top extends relative to the bottom; axial extension is reported separately. The horizontal line is the flat reference, not the through-thickness stress field."));
         let max_end = c.profiles[1].free.end_deflection.value().abs();
-        for (j, name) in [
+        for (name, p) in [
             tr("Uniform preferred strain · mean control"),
             tr("Linear through-thickness preference"),
             tr("Two-band through-thickness preference"),
         ]
         .into_iter()
-        .enumerate()
+        .zip(c.profiles)
         {
             ui.separator();
             ui.strong(name);
-            let p = c.profiles[j];
             diagram(ui, i.span, p.free, max_end);
             for (mode, r) in [(tr("Free to curl"), p.free), (tr("Held flat, axially free"), p.flat)] {
                 ui.label(mode);
@@ -224,7 +225,7 @@ impl MoistureCurlPanel {
             self.hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+            ui.ctx().copy_text(Self::receipt(c));
         }
         ui.small(tr("This comparison does not infer actual paper swelling, moisture distribution, bending stiffness from a specimen, two-axis curl, cockling, creep, strength, plasticity, damage, external work history, uptake or a safe treatment. Energy is modeled elastic energy only. No canvas or other scientific study changes."));
         ui.hyperlink_to(
@@ -347,7 +348,7 @@ mod tests {
                 .expect("actual curl ledger clipboard")
         };
         let _ = frame(&mut p, vec![]);
-        let initial = p.evaluated;
+        let initial = p.evidence();
         let receipt = copy(&mut p, &mut frame);
         assert!(receipt.contains("linear_matched_halves\tfree\t1/500\t1/250\t0/1\t0/1\t0/1\t0/1\t-64/125\n"));
         assert!(receipt.contains("piecewise_matched_halves\tfree\t1/500\t3/1000\t0/1\t0/1\t0/1\t1/1000000\t-48/125\n"));
@@ -361,7 +362,7 @@ mod tests {
         assert_eq!(copy(&mut p, &mut frame), receipt);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Slope));
-        assert_eq!(p.evaluated, initial);
+        assert_eq!(p.evidence(), initial);
         assert_eq!(copy(&mut p, &mut frame), receipt);
         set(&mut p, 1, 5000, &mut frame);
         evaluate(&mut p, &mut frame);
@@ -369,13 +370,13 @@ mod tests {
         let exact = copy(&mut p, &mut frame);
         assert!(exact.contains("linear_matched_halves\tfree\t1/400\t1/100\t"));
         assert!(exact.contains("piecewise_matched_halves\tfree\t1/400\t3/400\t"));
-        let boundary = p.evaluated;
+        let boundary = p.evidence();
         for (j, v) in [(0, 48500), (1, 49501), (3, 32)] {
             set(&mut p, j, v, &mut frame);
         }
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Strain));
-        assert_eq!(p.evaluated, boundary);
+        assert_eq!(p.evidence(), boundary);
         assert_eq!(copy(&mut p, &mut frame), exact);
         set(&mut p, 1, 49500, &mut frame);
         evaluate(&mut p, &mut frame);
@@ -387,7 +388,7 @@ mod tests {
         evaluate(&mut p, &mut frame);
         let reversed = copy(&mut p, &mut frame);
         assert!(reversed.contains("linear_matched_halves\tfree\t1/500\t-1/250\t"));
-        assert_eq!(p.evaluated.profiles[2].free.energy, initial.profiles[2].free.energy);
+        assert_eq!(p.evidence().profiles[2].free.energy, initial.profiles[2].free.energy);
         set(&mut p, 0, 1000, &mut frame);
         evaluate(&mut p, &mut frame);
         assert!(
