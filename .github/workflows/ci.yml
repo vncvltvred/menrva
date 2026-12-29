@@ -1,10 +1,11 @@
 name: CI
 
-# Run for pull requests and by hand (Actions > CI > Run workflow), not on every push to main. A
-# private copy pays for each minute, so there even a pull request's run skips every job.
-# contributors' pull requests, and by hand (Actions > CI > Run workflow); not every push to main
+# Run the broad qualification on ready pull requests and by hand (Actions > CI > Run workflow),
+# not on every push to main. Draft PRs keep the inexpensive localization check. A private copy
+# still runs only that check for PRs and retains the existing manual qualification limits.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   workflow_dispatch:
 
 permissions:
@@ -20,9 +21,11 @@ env:
   NDK_VERSION: "29.0.14206865"
 
 jobs:
+  # Require a real Boolean false from PR readiness rather than accepting a missing
+  # or malformed field via Actions' loose equality. Manual dispatch is explicit.
   portable:
     name: Portable packaging and desktop integration
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -73,13 +76,20 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
 
   # Keep the former required check name as an aggregate. A missing, skipped or failed
-  # constituent is not a passing public/explicit-manual Rust gate.
+  # constituent is not a passing public/explicit-manual Rust gate. Skipped GitHub jobs can
+  # count as successful required checks, so a public draft explicitly defers/fails here
+  # instead of reporting qualification, while its expensive children do not run.
   rust:
     name: Rust (format, clippy, tests)
     needs: [portable, rust-lint, rust-tests, rust-serial]
     if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     steps:
+      - name: Draft qualification deferred
+        if: ${{ github.event_name == 'pull_request' && (github.event.action == 'converted_to_draft' || toJSON(github.event.pull_request.draft) != 'false') }}
+        run: |
+          echo "::error title=Draft CI deferred::The broad qualification was deferred because this PR is a draft or its readiness is unconfirmed. Mark Ready for review to run the PR checks, or dispatch CI manually."
+          exit 1
       - name: Require every constituent
         env:
           PORTABLE_RESULT: ${{ needs.portable.result }}
@@ -127,7 +137,7 @@ jobs:
 
   rust-lint:
     name: Rust (format and Clippy)
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -142,7 +152,7 @@ jobs:
 
   rust-tests:
     name: Rust tests (${{ matrix.shard }})
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -327,7 +337,7 @@ jobs:
 
   web-view:
     name: Linux WebKit view
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false') }}
     runs-on: ubuntu-24.04
     env:
       PROCRAFT_WEB_VIEW_REQUIRED: "1"
@@ -352,7 +362,7 @@ jobs:
 
   plugin-undo:
     name: Linux plugin undo (software Vulkan)
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false') }}
     runs-on: ubuntu-24.04
     env:
       WGPU_BACKEND: vulkan
@@ -384,7 +394,7 @@ jobs:
   # copy, where a Mac's minutes cost ten times a Linux runner's.
   apple:
     name: Clippy for macOS and iPadOS
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false')) }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -399,7 +409,7 @@ jobs:
 
   android_variants:
     name: Android checks (${{ matrix.lane }})
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.repository.private && github.event_name == 'pull_request' && github.event.action != 'converted_to_draft' && toJSON(github.event.pull_request.draft) == 'false') }}
     runs-on: ubuntu-24.04
     strategy:
       # Keep private dispatches serial to avoid duplicate billed work.
@@ -494,11 +504,17 @@ jobs:
   android:
     # Preserve the existing required-check name. A skipped/failed dependency
     # cannot turn this gate green, and each expected lane must attest success.
+    # Like Rust, this cheap aggregate explicitly defers on a public draft.
     name: Android (clippy, Full/Mini lint, app and Mini library unit tests)
     if: ${{ always() && (!github.event.repository.private || github.event_name == 'workflow_dispatch') }}
     needs: android_variants
     runs-on: ubuntu-24.04
     steps:
+      - name: Draft qualification deferred
+        if: ${{ github.event_name == 'pull_request' && (github.event.action == 'converted_to_draft' || toJSON(github.event.pull_request.draft) != 'false') }}
+        run: |
+          echo "::error title=Draft CI deferred::The broad qualification was deferred because this PR is a draft or its readiness is unconfirmed. Mark Ready for review to run the PR checks, or dispatch CI manually."
+          exit 1
       - name: Verify Android lane outcomes
         env:
           RESULT: ${{ needs.android_variants.result }}
