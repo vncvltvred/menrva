@@ -17,6 +17,10 @@ pub enum Error {
     Path(PathError),
     Unsupported,
     OtherWindows,
+    Core(String),
+    Storage(String),
+    NoImage,
+    InsertionFailed,
     Stale,
 }
 
@@ -138,6 +142,17 @@ impl<K: Eq, T> Held<K, T> {
         Ok(Held { revision: self.revision, cancelled: self.cancelled, value })
     }
 
+    /// Commit a serialized worker mutation after validation. Report its actual
+    /// outcome even when cancellation races an already-started side effect.
+    pub fn commit<R, E: From<Stale>>(
+        self,
+        current: &Revision<K>,
+        apply: impl FnOnce(T) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.check(current)?;
+        apply(self.value)
+    }
+
     /// The receipt stays live through the callback to block synchronous
     /// re-entry. Return any actual side-effect result, including failure.
     pub fn finish<R>(self, owner: &Gate<K>, current: &Revision<K>, apply: impl FnOnce(T) -> R) -> Result<R, Stale> {
@@ -214,5 +229,29 @@ mod tests {
         assert_eq!(pick(Ok(Err("missing portal"))), Err(Error::Platform("missing portal".to_owned())));
         assert_eq!(pick(Err(())), Err(Error::Disconnected));
         assert_eq!(pick(Ok(Ok(Some(7)))), Ok(7));
+    }
+
+    #[test]
+    fn cancellation_before_mutation_blocks_but_inflight_success_is_reported() -> Result<(), Error> {
+        let mut gate = Gate::default();
+        let doc = canvas(1, 1);
+        let request = gate.begin(doc).ok_or(Error::Busy)?;
+        let mut inserted = 0;
+        gate.cancel();
+        assert_eq!(
+            request.commit(&doc, |()| {
+                inserted += 1;
+                Ok::<_, Error>(())
+            }),
+            Err(Error::Stale)
+        );
+        let next = gate.begin(doc).ok_or(Error::Busy)?;
+        next.commit(&doc, |()| {
+            gate.cancel();
+            inserted += 1;
+            Ok::<_, Error>(())
+        })?;
+        assert_eq!(inserted, 1);
+        Ok(())
     }
 }

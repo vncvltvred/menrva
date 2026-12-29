@@ -1,9 +1,13 @@
 //! Window-scoped GPUI services for the experiment. See platform_services/README.md.
 pub mod admission;
+#[cfg(feature = "core-adapter")]
+pub mod artwork;
 pub mod exit;
 pub mod lifecycle;
 pub mod paths;
 pub mod png;
+#[cfg(feature = "core-adapter")]
+pub mod storage;
 pub mod transfer;
 
 use crate::dispatch::SessionToken;

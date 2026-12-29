@@ -16,7 +16,14 @@ pub enum CopySource {
 
 /// GPUI's clipboard write has no success return. No destructive cut is offered.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Submitted;
+pub struct Submitted {
+    pub notice: Option<String>,
+}
+
+pub struct PreparedCopy {
+    pub(super) image: Image,
+    pub(super) notice: Option<String>,
+}
 
 fn unpack(held: Pending<()>, current: Document, item: ClipboardItem) -> Result<Incoming, Error> {
     let mut entries = item.entries.into_iter();
@@ -86,15 +93,14 @@ impl Services {
         window: &mut Window,
         app: &App,
         current: Document,
-        encoded: Pending<Png>,
+        encoded: Pending<PreparedCopy>,
     ) -> Result<Submitted, Error> {
         if !cfg!(any(target_os = "macos", target_os = "windows")) {
             return Err(Error::Unsupported);
         }
-        self.deliver(window, current, encoded, |png, _| {
-            let image = Image::from_bytes(ImageFormat::Png, png.into_bytes());
+        self.deliver(window, current, encoded, |PreparedCopy { image, notice }, _| {
             app.write_to_clipboard(ClipboardItem { entries: vec![ClipboardEntry::Image(image)] });
-            Submitted
+            Submitted { notice }
         })
     }
 }
