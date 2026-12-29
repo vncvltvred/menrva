@@ -1113,10 +1113,43 @@ mod worker_tests {
     fn assert_swapped(before: &[flat::LayerRow], after: &[flat::LayerRow]) {
         assert_eq!(before.len(), 2);
         assert_eq!(after.len(), 2);
-        for (expected, got) in before.iter().rev().zip(after) {
+        // This witness has exactly two ordinary root paint rows, with no
+        // group, mask or filter. Core can_clip requires paint immediately
+        // below in the same group: the top row can clip, the bottom cannot.
+        // Derive the value from this actual stack topology, not the reply.
+        assert!(before.iter().all(|row| row.kind == flat::Kind::Paint
+            && row.parent.is_none()
+            && row.depth == 0
+            && !row.locked
+            && !row.clipped
+            && row.filter.is_none()
+            && row.plugin_kind.is_none()
+            && !row.text));
+        assert_eq!([before[0].can_clip, before[1].can_clip], [true, false]);
+        for (position, (expected, got)) in before.iter().rev().zip(after).enumerate() {
             let mut expected = expected.clone();
-            expected.can_clip = got.can_clip;
+            expected.can_clip = position == 0;
             assert_eq!(&expected, got);
+        }
+    }
+
+    fn assert_swapped_rejects_wrong_clip_flags(before: &[flat::LayerRow], after: &[flat::LayerRow]) {
+        // A genuine worker reply passed above; change ONLY one derived bit
+        // in each of its retained pre/post views. The old copy-from-reply
+        // comparison would accept these corrupted postimage flags.
+        for position in 0..2 {
+            let mut wrong_before = before.to_vec();
+            wrong_before[position].can_clip = !wrong_before[position].can_clip;
+            assert!(
+                std::panic::catch_unwind(|| assert_swapped(&wrong_before, after)).is_err(),
+                "wrong original can_clip at {position}"
+            );
+            let mut wrong_after = after.to_vec();
+            wrong_after[position].can_clip = !wrong_after[position].can_clip;
+            assert!(
+                std::panic::catch_unwind(|| assert_swapped(before, &wrong_after)).is_err(),
+                "wrong reordered can_clip at {position}"
+            );
         }
     }
 
@@ -1222,6 +1255,7 @@ mod worker_tests {
         controller.show(owner(70)).unwrap();
         let (stamp, before, after) = move_current_down(&mut worker, &mut controller, token);
         assert_swapped(&before, &after);
+        assert_swapped_rejects_wrong_clip_flags(&before, &after);
         let Event::Snapshot(snapshot) = raw(&mut worker, token, Command::Snapshot) else {
             panic!("no document snapshot after reorder")
         };
