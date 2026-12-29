@@ -18,25 +18,10 @@ impl AttributionError {
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
-struct Sum {
-    value: f64,
-    correction: f64,
-}
-impl Sum {
-    fn push(&mut self, x: f64) {
-        let next = self.value + x;
-        self.correction += if self.value.abs() >= x.abs() { (self.value - next) + x } else { (x - next) + self.value };
-        self.value = next;
-    }
-    fn total(self) -> f64 {
-        self.value + self.correction
-    }
-}
-#[derive(Clone, Copy, Debug, Default)]
 struct Account {
-    signed: Sum,
-    positive: Sum,
-    negative: Sum,
+    signed: CompensatedSum,
+    positive: CompensatedSum,
+    negative: CompensatedSum,
 }
 impl Account {
     fn push(&mut self, x: f64) {
@@ -96,6 +81,7 @@ pub struct Attribution {
     pub reweight_balance: [Balance; 3],
     /// Alternate within-condition B−A minus reference B−A, in the same
     /// observer basis but independently normalized to each diffuser white.
+    /// Direct compensated reweighting, not subtraction of rounded deltas.
     pub delta_change: Triple,
     /// Difference of relative-SPD shapes after scaling each peak to one.
     pub spd_shape_max: f64,
@@ -125,12 +111,12 @@ pub fn analyze(
     let mut ref_acc = [Account::default(); 3];
     let mut alt_acc = [Account::default(); 3];
     let mut shift_acc = [Account::default(); 3];
-    let mut weights_l1 = [Sum::default(); 3];
+    let mut weights_l1 = [CompensatedSum::default(); 3];
     for ((((nm, &a), &b), r), s) in wavelengths().into_iter().zip(a.values()).zip(b.values()).zip(&wr.raw).zip(&wa.raw)
     {
         let d = b - a;
-        let reference_weight = r.map(|x| x * wr.k);
-        let alternate_weight = s.map(|x| x * wa.k);
+        let reference_weight = wr.normalized_row(r);
+        let alternate_weight = wa.normalized_row(s);
         let [r0, r1, r2] = reference_weight;
         let [a0, a1, a2] = alternate_weight;
         let dw = [a0 - r0, a1 - r1, a2 - r2];
@@ -166,20 +152,22 @@ pub fn analyze(
         .zip(alternate.values())
         .map(|(&r, &a)| (a / wa.lmax - r / wr.lmax).abs())
         .fold(0.0_f64, f64::max);
-    let weight_change_l1 = weights_l1.map(Sum::total);
+    let weight_change_l1 = weights_l1.map(CompensatedSum::total);
     let reference_balance = ref_acc.map(Account::finish);
     let alternate_balance = alt_acc.map(Account::finish);
     let reweight_balance = shift_acc.map(Account::finish);
-    let [r0, r1, r2] = p.delta;
-    let [a0, a1, a2] = q.delta;
-    let delta_change = [a0 - r0, a1 - r1, a2 - r2];
+    // Directly integrate the linear reweighting. Subtracting two
+    // independently rounded, even compensated residuals would again
+    // erase a small real change in their sampled weights.
+    let delta_change = reweight_balance.map(|b| b.net);
     let mut max_closure_error = 0.0_f64;
     let mut closure_bound = [0.; 3];
 
     // Nonnegative normalized weights sum to the sampled diffuser white.
     // With at most 81 terms, the tolerance is deliberately wider than
-    // the ordinary f64 summation bound (including pair subtraction and
-    // normalization roundoff). It scales with arithmetic domain, NOT
+    // the ordinary f64 summation bound (including the independent check
+    // against rounded pair subtraction and normalization roundoff).
+    // It scales with arithmetic domain, NOT
     // perception, instrument error or a metameric classification threshold.
     for (((((r, a), c), ((&rd, &ad), &shift)), (&rw, &aw)), bound) in reference_balance
         .iter()
@@ -194,7 +182,7 @@ pub fn analyze(
         *bound = rt + at;
         let re = (r.net - rd).abs().max(r.partition_error());
         let ae = (a.net - ad).abs().max(a.partition_error());
-        let ce = (c.net - shift).abs().max((c.net - (a.net - r.net)).abs()).max(c.partition_error());
+        let ce = (shift - (ad - rd)).abs().max((c.net - (a.net - r.net)).abs()).max(c.partition_error());
         if ![re, ae, ce].into_iter().all(f64::is_finite) || re > rt || ae > at || ce > *bound {
             return Err(AttributionError::Balance);
         }
@@ -262,6 +250,55 @@ mod tests {
         for (x, y) in a.into_iter().zip(b) {
             near(x, y);
         }
+    }
+    #[test]
+    fn spectral_mismatch_attribution_pair_and_reweight_keep_direct_small_signed_differences() {
+        let o = Observer::from_csv("Original authored uniform functions", &{
+            let mut s = String::from("wavelength_nm,x_bar,y_bar,z_bar\n");
+            for nm in wavelengths() {
+                s.push_str(&format!("{nm},1,1,1\n"));
+            }
+            s.into_bytes()
+        })
+        .unwrap();
+        let a = rho([0.5; N]);
+        let b = rho(std::array::from_fn(|i| if i >= 41 { 0.5 + 2_f64.powi(-50) } else { 0.5 }));
+        let ref_l = lamp([1.; N]);
+        let alt_l = lamp([7.; N]);
+        let p = analyze(&a, &b, &ref_l, &alt_l, &o).unwrap();
+        assert_eq!(p.reference.a, p.reference.b);
+        assert!(p.reference.delta[0] > 0.);
+        assert_eq!(p.reference.delta, p.reference_balance.map(|b| b.net));
+        assert_eq!(p.alternate.delta, p.alternate_balance.map(|b| b.net));
+        assert_eq!(p.reference.delta, p.alternate.delta);
+        assert_eq!(p.delta_change.map(f64::to_bits), [0; 3]);
+        assert_eq!(p.max_closure_error, 0.);
+        let epsilon = 2_f64.powi(-60);
+        let a = rho([0.; N]);
+        let mut b = [0.; N];
+        b[..3].copy_from_slice(&[0.25, 0.125, 0.25]);
+        let b = rho(b);
+        let mut reference = [0.; N];
+        reference[..3].copy_from_slice(&[1., epsilon, 2. * epsilon]);
+        let mut alternate = reference;
+        alternate.swap(1, 2);
+        let r = lamp(reference);
+        let t = lamp(alternate);
+        let p = analyze(&a, &b, &r, &t, &o).unwrap();
+        assert_eq!(p.reference.delta, [25.; 3]);
+        assert_eq!(p.alternate.delta, p.reference.delta);
+        assert_eq!(p.delta_change, [-12.5 * epsilon; 3]);
+        assert_eq!(p.delta_change, p.reweight_balance.map(|b| b.net));
+        assert_eq!(p.reference.delta, p.reference_balance.map(|b| b.net));
+        assert_eq!(p.alternate.delta, p.alternate_balance.map(|b| b.net));
+        assert!(p.max_closure_error <= p.closure_bound.into_iter().fold(0., f64::max));
+        let swapped = analyze(&a, &b, &t, &r, &o).unwrap();
+        assert_eq!(swapped.delta_change, p.delta_change.map(|x| -x));
+        let reverse = analyze(&b, &a, &r, &t, &o).unwrap();
+        assert_eq!(reverse.delta_change, p.delta_change.map(|x| -x));
+        let equal = analyze(&a, &a, &r, &t, &o).unwrap();
+        assert_eq!(equal.delta_change.map(f64::to_bits), [0; 3]);
+        eprintln!("SPECTRAL DIRECT PAIR AND REWEIGHT COMPENSATION EXECUTED same rounded residual and exact tiny shift");
     }
     #[test]
     fn spectral_mismatch_attribution_reference_cancellation_and_signed_reweight() {

@@ -1662,6 +1662,129 @@ mod tests {
     }
 
     #[test]
+    fn munsell_native_spectral_signed_direct_small_pair_and_attribution_receipt() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("menrva-signed-small-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let b = std::array::from_fn(|i| if i >= 41 { 0.5 + 2_f64.powi(-50) } else { 0.5 });
+        let alt = std::array::from_fn(|i| if i >= 41 { 2. } else { 1. });
+        let inputs = [
+            (Slot::A, csv_scalar("wavelength_nm,reflectance_fraction", [0.5; N])),
+            (Slot::B, csv_scalar("wavelength_nm,reflectance_fraction", b)),
+            (Slot::ReferenceLight, csv_scalar("wavelength_nm,relative_spd", [1.; N])),
+            (Slot::AlternateLight, csv_scalar("wavelength_nm,relative_spd", alt)),
+            (Slot::ReferenceObserver, csv_obs([[1.; 3]; N])),
+        ];
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut s = SpectralState::default();
+        for _ in 0..3 {
+            resolution_frame(&ctx, &mut s, vec![]);
+        }
+        for (slot, bytes) in inputs {
+            let i = slot.index();
+            let path = dir.0.join(format!("source{i}.csv"));
+            std::fs::write(&path, bytes).unwrap();
+            let at = s.hits.slots[i].unwrap().center();
+            resolution_click(&ctx, &mut s, at);
+            s.drafts[i] = Draft {
+                path: path.to_string_lossy().into_owned(),
+                name: format!("Original signed numerical source {i}"),
+                geometry: Geometry::FortyFive0,
+                backing: Backing::Opaque,
+                uv: Uv::Controlled,
+                setup: "Shared authored numerical setup".into(),
+                origin: Origin::Synthetic,
+                ..Default::default()
+            };
+            resolution_frame(&ctx, &mut s, vec![]);
+            if slot.reflectance() {
+                let at = s.hits.confirm.unwrap().center();
+                resolution_click(&ctx, &mut s, at);
+                assert!(s.drafts[i].confirmation.is_some());
+            }
+            let at = s.hits.import.unwrap().center();
+            resolution_click(&ctx, &mut s, at);
+            assert!(s.present(slot), "{:?}", s.notice[i]);
+        }
+        let original = (s.samples.clone(), s.lights.clone(), s.observers.clone());
+        let at = s.hits.calculate.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let pair = s.report.unwrap();
+        let reference = pair.reference.unwrap();
+        assert_eq!(reference.a, reference.b);
+        assert_eq!(reference.a, [50.; 3]);
+        let wanted = 4.386066270124075e-14_f64;
+        assert!(reference.delta.into_iter().all(|v| (v - wanted).abs() <= 8e-30));
+        assert!(reference.response_l2 > 0. && reference.cie.is_none());
+        let at = s.hits.copy.unwrap().center();
+        let pair_copy = resolution_click(&ctx, &mut s, at)
+            .into_iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert!(pair_copy.contains("B−A: 4.386066270e-14, 4.386066270e-14, 4.386066270e-14"));
+        assert!(pair_copy.contains("Response L2 7.596889625e-14"));
+        let at = s.hits.mismatch_header.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        for _ in 0..12 {
+            resolution_frame(&ctx, &mut s, vec![]);
+        }
+        let at = s.mismatch.evaluate_rect.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let attribution = s.mismatch.fixture_result().unwrap().clone();
+        assert_eq!(attribution.reference, reference);
+        assert_eq!(attribution.alternate, pair.light.unwrap().unwrap());
+        assert_eq!(attribution.reference_balance.map(|b| b.net), reference.delta);
+        assert_eq!(attribution.delta_change, attribution.reweight_balance.map(|b| b.net));
+        // Same real model output is shown in the attribution row without
+        // rounding away the direct small positive sampled difference.
+        fn visible(s: &egui::Shape, needle: &str, clip: Rect) -> bool {
+            match s {
+                egui::Shape::Text(t) => {
+                    t.galley.text().contains(needle) && clip.intersects(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                egui::Shape::Vec(v) => v.iter().any(|s| visible(s, needle, clip)),
+                _ => false,
+            }
+        }
+        let mut out = ctx.run_ui(
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 3600.))), ..Default::default() },
+            |ui| s.show(ui),
+        );
+        assert!(out.shapes.iter().any(|r| visible(&r.shape, "net +4.3860663e-14", r.clip_rect)));
+        out.textures_delta.clear();
+        let at = s.mismatch.copy_rect.unwrap().center();
+        let attribution_copy = resolution_click(&ctx, &mut s, at)
+            .into_iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(attribution_copy, s.mismatch.fixture_text().unwrap());
+        let mut count = 0;
+        for line in attribution_copy.lines().filter(|line| line.starts_with("reference\t")) {
+            let f = line.split('\t').collect::<Vec<_>>();
+            let i = f[1].parse::<usize>().unwrap() - 1;
+            assert_eq!(f[4].parse::<f64>().unwrap().to_bits(), reference.delta[i].to_bits());
+            count += 1;
+        }
+        assert_eq!(count, 3);
+        assert_eq!((s.samples.clone(), s.lights.clone(), s.observers.clone()), original);
+        assert_eq!(s.report, Some(pair));
+        eprintln!("NATIVE SPECTRAL DIRECT SMALL SIGNED PAIR AND ATTRIBUTION VISIBLE EXACT RECEIPT EXECUTED");
+    }
+
+    #[test]
     fn munsell_native_spectral_mismatch_attribution_actual_sources_copy_and_independent_controls() {
         struct Scratch(PathBuf);
         impl Drop for Scratch {

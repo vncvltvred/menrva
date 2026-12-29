@@ -465,6 +465,8 @@ pub struct PairResult {
     pub white: Triple,
     pub a: Triple,
     pub b: Triple,
+    /// Compensated sum of the signed sampled B−A band contributions.
+    /// Not a subtraction of independently rounded absolute responses.
     pub delta: Triple,
     pub response_l2: f64,
     pub max_reflectance_delta: f64,
@@ -496,7 +498,7 @@ impl PairResult {
         } else {
             out.push_str("\nNo standardized CIE Lab or ΔE00: observer not hash-verified CIE, or white unsuitable. Relative responses alone do not imply perceptual distance.");
         }
-        out.push_str("\nNumerical readouts rounded for display; nonzero values that would disappear use scientific notation. Tiny residuals may reflect arithmetic roundoff, not instrument precision."); // i18n: literal — canonical scientific receipt.
+        out.push_str("\nB−A is integrated from signed band differences, not subtraction of rounded absolute A and B. Absolute responses and any CIE Lab/ΔE retain their separate numerical evaluation. Numerical readouts rounded for display; nonzero values that would disappear use scientific notation. Tiny residuals may reflect arithmetic roundoff, not instrument precision."); // i18n: literal — canonical scientific receipt.
         out
     }
 }
@@ -518,6 +520,23 @@ pub fn compare_pair(
     compare_values(a.values(), b.values(), light, observer)
 }
 
+// The same Neumaier compensated accumulator for ordinary signed pair
+// integration and wavelength attribution (doi:10.1002/zamm.19740540106).
+#[derive(Clone, Copy, Debug, Default)]
+struct CompensatedSum {
+    value: f64,
+    correction: f64,
+}
+impl CompensatedSum {
+    fn push(&mut self, x: f64) {
+        let next = self.value + x;
+        self.correction += if self.value.abs() >= x.abs() { (self.value - next) + x } else { (x - next) + self.value };
+        self.value = next;
+    }
+    fn total(self) -> f64 {
+        self.value + self.correction
+    }
+}
 // The identical source-weight producer serves both ordinary pair integration
 // and signed mismatch attribution. Raw weights and positive diffuser sums
 // retain the original arithmetic and wavelength/component ordering.
@@ -526,6 +545,11 @@ struct Weighting {
     sums: Triple,
     k: f64,
     lmax: f64,
+}
+impl Weighting {
+    fn normalized_row(&self, raw: &Triple) -> Triple {
+        raw.map(|x| x * self.k)
+    }
 }
 fn weighting(light: &Illuminant, observer: &Observer) -> Result<Weighting, Error> {
     // Renormalize positive relative SPD and all observer channels by common
@@ -560,14 +584,21 @@ fn compare_values(a: &[f64; N], b: &[f64; N], light: &Illuminant, observer: &Obs
     let table = weighting(light, observer)?;
     let mut ra = [0.0; 3];
     let mut rb = [0.0; 3];
+    let mut signed = [CompensatedSum::default(); 3];
     let mut max_delta = 0.0_f64;
     let mut sum_sq = 0.0;
     for ((row, &a), &b) in table.raw.iter().zip(a).zip(b) {
-        for ((ra, rb), &weight) in ra.iter_mut().zip(&mut rb).zip(row) {
+        let d = b - a;
+        let normalized = table.normalized_row(row);
+        for (((ra, rb), signed), (&weight, normalized)) in
+            ra.iter_mut().zip(&mut rb).zip(&mut signed).zip(row.iter().zip(normalized))
+        {
+            // Leave absolute white and object responses in their existing
+            // order. Only their independently computed difference changes.
             *ra += weight * a;
             *rb += weight * b;
+            signed.push(d * normalized);
         }
-        let d = a - b;
         max_delta = max_delta.max(d.abs());
         sum_sq += d * d;
     }
@@ -591,7 +622,10 @@ fn compare_values(a: &[f64; N], b: &[f64; N], light: &Illuminant, observer: &Obs
     if !white.into_iter().chain(a).chain(b).all(|n| n.is_finite() && (0.0..=1e9).contains(&n)) {
         return Err(Error::Normalization);
     }
-    let delta = std::array::from_fn(|i| b[i] - a[i]);
+    let delta = signed.map(CompensatedSum::total);
+    if !delta.into_iter().all(f64::is_finite) {
+        return Err(Error::Normalization);
+    }
     let l2 = delta[0].hypot(delta[1].hypot(delta[2]));
     let cie = if observer.verified_cie().is_some() && white.iter().all(|v| *v > 1e-9) {
         let (a_lab, b_lab) = (xyz_lab(a, white), xyz_lab(b, white));
@@ -1156,6 +1190,39 @@ mod tests {
         eprintln!("NATIVE SPECTRAL HOLDOUT SMALL RMS ACTUAL PHASE RANK EXECUTED");
     }
 
+    #[test]
+    fn spectral_pair_signed_direct_response_survives_equal_rounded_absolute_integrals() {
+        let a = rho([0.5; N]);
+        let bump = 2_f64.powi(-50);
+        let b = rho(std::array::from_fn(|i| if i >= 41 { 0.5 + bump } else { 0.5 }));
+        let o = Observer::from_csv("Authored uniform weights", &functions([[1.; 3]; N])).unwrap();
+        let l = lamp([1.; N]);
+        let p = compare_pair(&a, &b, &l, &o).unwrap();
+        assert_eq!(p.white, [100.; 3]);
+        assert_eq!(p.a, [50.; 3]);
+        assert_eq!(p.a, p.b, "absolute integration and its incumbent rounding are unchanged");
+        assert_eq!(p.b[0] - p.a[0], 0.);
+        let expected = 4.386066270124075e-14_f64;
+        assert!(p.delta.iter().all(|v| (*v - expected).abs() <= 8e-30));
+        assert!((p.response_l2 - 7.596889625219017e-14_f64).abs() <= 2e-29);
+        assert!(p.cie.is_none());
+        assert!(p.description().contains("B−A: 4.386066270e-14, 4.386066270e-14, 4.386066270e-14"));
+        let reverse = compare_pair(&b, &a, &l, &o).unwrap();
+        assert_eq!(reverse.delta, p.delta.map(|v| -v));
+        assert_eq!(reverse.response_l2, p.response_l2);
+        let equal = compare_pair(&a, &a, &l, &o).unwrap();
+        assert_eq!(equal.delta.map(f64::to_bits), [0; 3]);
+        assert_eq!(equal.response_l2.to_bits(), 0);
+        // Differ only outside an actual admitted nonzero support.
+        let dark_tail = lamp(std::array::from_fn(|i| if i < 41 { 1. } else { 0. }));
+        let unseen = compare_pair(&a, &b, &dark_tail, &o).unwrap();
+        assert_eq!(unseen.delta.map(f64::to_bits), [0; 3]);
+        assert_eq!(unseen.response_l2.to_bits(), 0);
+        assert!(unseen.rms_reflectance_delta > 0.);
+        eprintln!(
+            "SPECTRAL DIRECT SIGNED PAIR RESPONSE EXECUTED equal rounded absolutes tiny positive reverse and zero controls"
+        );
+    }
     #[test]
     fn spectral_pair_original_nullspace_pair_real_alternate_weights_diff_and_scale() {
         let mut rb = [0.5; N];

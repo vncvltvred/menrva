@@ -1,7 +1,10 @@
 //! Signed wavelength attribution within Spectral Pair Lab. No new source
 //! import, pigment/color generation, metameric correction or artwork action.
 use super::*;
-use menrva_core::munsell::spectral::mismatch_attribution::{self as math, Attribution, Balance, BandAttribution};
+use menrva_core::munsell::spectral::{
+    mismatch_attribution::{self as math, Attribution, Balance, BandAttribution},
+    sampled_metric_text,
+};
 use std::fmt::Write as _;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +59,7 @@ impl Report {
     fn text(&self) -> String {
         let p = &self.result;
         let mut s = format!(
-            "Paired-illuminant signed spectral mismatch attribution (not a standard metamerism index)\nReflectance A (B−A is signed):\n{}\nReflectance B:\n{}\nReference SPD:\n{}\nAlternate SPD:\n{}\nOne unchanged observer:\n{}\nReference within its own white:\n{}\nAlternate within its own white:\n{}\nAlternate-minus-reference signed pair-response vector: {:?}\nRaw peak-normalized SPD shape max difference {:.17e}\nNormalized weight L1 changes {:?}\nMaximum arithmetic closure residual {:.17e}; per-component combined closure bounds {:?}\n",
+            "Paired-illuminant signed spectral mismatch attribution (not a standard metamerism index)\nReflectance A (B−A is signed):\n{}\nReflectance B:\n{}\nReference SPD:\n{}\nAlternate SPD:\n{}\nOne unchanged observer:\n{}\nReference within its own white:\n{}\nAlternate within its own white:\n{}\nAlternate-minus-reference signed pair-response vector: {:?}\nDirect compensated reweight contributions, not subtraction of rounded pair responses.\nRaw peak-normalized SPD shape max difference {:.17e}\nNormalized weight L1 changes {:?}\nMaximum arithmetic closure residual {:.17e}; per-component combined closure bounds {:?}\n", // i18n: literal — canonical scientific clipboard receipt.
             self.a.description(),
             self.b.description(),
             self.reference.receipt().description(),
@@ -235,8 +238,11 @@ impl MismatchPanel {
             let [wx, wy, wz] = result.white;
             let [dx, dy, dz] = result.delta;
             ui.small(format!(
-                "{label} · {} · white [{wx:.6}, {wy:.6}, {wz:.6}] · B−A [{dx:+.7}, {dy:+.7}, {dz:+.7}]",
-                source.receipt().name()
+                "{label} · {} · white [{wx:.6}, {wy:.6}, {wz:.6}] · B−A [{}, {}, {}]",
+                source.receipt().name(),
+                signed_number(dx, 7),
+                signed_number(dy, 7),
+                signed_number(dz, 7)
             ));
             if let Some(c) = result.cie {
                 ui.small(format!("Within this actual white: ΔE00 {:.7}; ΔE76 {:.7}", c.de00, c.de76));
@@ -245,6 +251,9 @@ impl MismatchPanel {
             }
         }
         ui.small(format!("Signed alternate minus reference pair response: {:?}", p.delta_change));
+        ui.small(tr(
+            "Direct compensated reweight contributions can retain a small change when rounded pair responses coincide.",
+        ));
         if report.reference.receipt().sha256() == report.alternate.receipt().sha256() {
             ui.small("Both SPD records have identical original byte digests.");
         }
@@ -287,9 +296,22 @@ impl MismatchPanel {
                 b.alternate.get(self.channel),
                 b.reweight.get(self.channel),
             ) {
-                ui.strong(format!("{} nm · B−A reflectance {:+.8}", b.nm, b.reflectance_delta));
-                ui.small(format!("Normalized reference/alternate weights {r:.8} / {t:.8}"));
-                ui.small(format!("Reference contribution {cr:+.8} · alternate {ct:+.8} · reweighting {cs:+.8}"));
+                ui.strong(format!("{} nm · {} {}", b.nm, tr("B−A reflectance"), signed_number(b.reflectance_delta, 8))); // i18n: literal — numeric nm and translated label.
+                ui.small(format!(
+                    "{} {} / {}",
+                    tr("Normalized reference/alternate weights"),
+                    sampled_metric_text(*r, 8),
+                    sampled_metric_text(*t, 8)
+                ));
+                ui.small(format!(
+                    "{} {} · {} {} · {} {}",
+                    tr("Reference contribution"),
+                    signed_number(*cr, 8),
+                    tr("alternate"),
+                    signed_number(*ct, 8),
+                    tr("reweighting"),
+                    signed_number(*cs, 8)
+                ));
             }
         }
         ui.small(format!("Maximum arithmetic closure residual {:.3e}. Signed reweighting sums to the change in the within-condition pair-response vectors; it is not a cross-white Lab distance.",p.max_closure_error));
@@ -305,12 +327,20 @@ impl MismatchPanel {
     }
 }
 
+fn signed_number(value: f64, decimals: u8) -> String {
+    let text = sampled_metric_text(value, decimals);
+    if value >= 0. { format!("+{text}") } else { text }
+}
 fn balance_ui(ui: &mut Ui, name: &str, b: Balance) {
     let cancellation =
         b.cancellation.map(|x| format!("{:.2}%", 100. * x)).unwrap_or_else(|| "undefined (no activity)".into());
     ui.small(format!(
-        "{name}: +{:.7}, −{:.7}, net {:+.7}; algebraic cancellation {cancellation}",
-        b.positive, b.negative_magnitude, b.net
+        "{name}: +{}, −{}, {} {}; {} {cancellation}",
+        sampled_metric_text(b.positive, 7),
+        sampled_metric_text(b.negative_magnitude, 7),
+        tr("net"),
+        signed_number(b.net, 7),
+        tr("algebraic cancellation")
     ));
 }
 fn plot_contributions(ui: &mut Ui, p: &Attribution, view: View, channel: usize, band: usize) {
