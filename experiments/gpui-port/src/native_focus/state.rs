@@ -63,6 +63,15 @@ impl<H> Binding<H> {
     pub(super) fn native_element_id(&self) -> String {
         self.stamp.native_element_id(&self.stable_id())
     }
+
+    /// A mounted activation's exact action bank can be replaced while the
+    /// semantic FocusId, author ID and physical FocusHandle remain stable.
+    /// Only activation controls follow that publication; local composites
+    /// and text editors retain their own state/geometry ownership.
+    pub(crate) fn published_element_id(&self, publication: std::num::NonZeroU64) -> String {
+        let id = self.native_element_id();
+        if self.control.role.activates() { format!("{id}-publication-{publication}") } else { id }
+    }
 }
 
 /// A reveal request belongs to the direct child roster of one actual render,
@@ -670,6 +679,31 @@ mod tests {
         assert_ne!(reactivated.native_element_id(), returned.native_element_id());
         assert_ne!(reactivated.native_element_id(), first);
         assert_eq!(registry.pointer_or_assistive(before_blur, FIRST, Origin::Assistive), Route::Consume);
+        Ok(())
+    }
+
+    #[test]
+    fn published_identity_changes_only_activation_controls_not_local_geometry_owner() -> Result<(), &'static str> {
+        let mut registry = registry();
+        let first = registry.binding(FIRST).ok_or("button binding")?;
+        let one = std::num::NonZeroU64::MIN;
+        let two = one.saturating_add(1);
+        assert_ne!(first.published_element_id(one), first.published_element_id(two));
+        assert_eq!(first.stable_id(), "focus-1-1");
+        let mut controls = nodes();
+        for c in &mut controls {
+            if c.id == FIRST {
+                c.role = Role::Composite;
+            }
+        }
+        assert_eq!(registry.replace_frame(2, controls, |c| handle(c) + 1000), Ok(Route::Focus(Some(FIRST))));
+        let local = registry.binding(FIRST).ok_or("composite binding")?;
+        assert_eq!(local.published_element_id(one), local.native_element_id());
+        assert_eq!(local.published_element_id(two), local.native_element_id());
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(SEARCH)), Route::Focus(Some(SEARCH)));
+        let text = registry.binding(SEARCH).ok_or("text binding")?;
+        assert_eq!(text.published_element_id(one), text.published_element_id(two));
+        assert_eq!(text.published_element_id(two), text.native_element_id());
         Ok(())
     }
 

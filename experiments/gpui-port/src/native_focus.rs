@@ -20,7 +20,7 @@ use gpui::{
     ScrollHandle, Stateful, Subscription, Window, div, prelude::*, rgb,
 };
 use state::{DirectRevealState, Registry};
-use std::rc::Rc;
+use std::{num::NonZeroU64, rc::Rc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FocusSync {
@@ -445,9 +445,43 @@ pub fn control<T: 'static>(
     dispatch: Dispatch<T>,
     cx: &Context<T>,
 ) -> Stateful<Div> {
+    control_with_element_id(base, binding, binding.native_element_id(), presentation, access, dispatch, cx)
+}
+
+/// The existing mounted-panel bridge supplies its exact action publication.
+/// No change to author identity, native focus or activation redemption.
+pub(crate) fn published_control<T: 'static>(
+    base: Div,
+    binding: &Binding<FocusHandle>,
+    publication: NonZeroU64,
+    presentation: Presentation<'_>,
+    access: Access<T>,
+    dispatch: Dispatch<T>,
+    cx: &Context<T>,
+) -> Stateful<Div> {
+    control_with_element_id(
+        base,
+        binding,
+        binding.published_element_id(publication),
+        presentation,
+        access,
+        dispatch,
+        cx,
+    )
+}
+
+fn control_with_element_id<T: 'static>(
+    base: Div,
+    binding: &Binding<FocusHandle>,
+    element_id: String,
+    presentation: Presentation<'_>,
+    access: Access<T>,
+    dispatch: Dispatch<T>,
+    cx: &Context<T>,
+) -> Stateful<Div> {
     let Presentation { role, selected, disabled_description, colours } = presentation;
     let mut element = base
-        .id(binding.native_element_id())
+        .id(element_id)
         .role(role)
         .accessibility_id(binding.stable_id())
         .aria_label(binding.control.label.clone())

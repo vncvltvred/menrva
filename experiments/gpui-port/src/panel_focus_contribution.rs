@@ -623,7 +623,7 @@ pub mod native {
         cx: &Context<T>,
     ) -> Result<Stateful<Div>, Error> {
         let binding = bound.binding(id).ok_or(Error::UnknownControl(id))?;
-        Ok(native_focus::control(base, binding, presentation, access, dispatch, cx))
+        Ok(native_focus::published_control(base, binding, bound.stamp.publication, presentation, access, dispatch, cx))
     }
     /// Shell consumes its existing root intent; no GPUI synthetic click is
     /// forwarded separately, and no second Registry redemption occurs here.
@@ -931,6 +931,12 @@ mod tests {
         let a = host.install(&mut frame)?;
         let panel = some(a.panel(Panel::Actions), "bound plugin")?;
         let handle = *some(panel.handle(id), "actual handle")?;
+        let old_binding = some(panel.binding(id), "original binding")?;
+        let old_node = old_binding.published_element_id(panel.stamp().publication);
+        let author = old_binding.stable_id();
+        let search = old.search_id();
+        let old_search_node =
+            some(panel.binding(search), "original search binding")?.published_element_id(panel.stamp().publication);
         assert_eq!(panel.stamp().publication, ONE);
         host.focus(id)?;
         assert!(host.enter(false).consumed());
@@ -945,7 +951,17 @@ mod tests {
             Err(Error::CancellationRequired)
         ));
         let b = host.install(&mut frame)?;
-        assert_eq!(some(some(b.panel(Panel::Actions), "new binding")?.handle(id), "stable handle")?, &handle);
+        let new_panel = some(b.panel(Panel::Actions), "new binding")?;
+        assert_eq!(some(new_panel.handle(id), "stable handle")?, &handle);
+        let new_binding = some(new_panel.binding(id), "new action binding")?;
+        assert_eq!(new_binding.stable_id(), author);
+        let new_node = new_binding.published_element_id(new_panel.stamp().publication);
+        assert_ne!(new_node, old_node);
+        assert_eq!(new_panel.stamp().publication, TWO);
+        assert_eq!(
+            some(new_panel.binding(search), "new search binding")?.published_element_id(new_panel.stamp().publication),
+            old_search_node
+        );
         assert_eq!(host.enter(true), Route::Consume);
         assert_eq!(panel.focused_id(host.reg.stamp(), Scope::Workspace, host.reg.focused()), Err(Error::StaleFrame));
         host.focus(id)?;
@@ -953,7 +969,12 @@ mod tests {
         // Retain-only render is not a new action publication or key owner.
         ok(frame.refresh_shell(Scope::Workspace, shell()))?;
         assert!(!frame.cancel_required);
-        let _ = host.install(&mut frame)?;
+        let retained = host.install(&mut frame)?;
+        let retained_panel = some(retained.panel(Panel::Actions), "retained binding")?;
+        let retained_binding = some(retained_panel.binding(id), "retained action binding")?;
+        assert_eq!(retained_binding.published_element_id(retained_panel.stamp().publication), new_node);
+        assert_eq!(retained_binding.stable_id(), author);
+        assert_eq!(retained_binding.handle.as_ref(), Some(&handle));
         let route = host.enter(true);
         let captured = host.take(&mut frame, route)?;
         assert_eq!(captured.control, id);
