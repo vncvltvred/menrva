@@ -95,7 +95,13 @@ impl From<BrushIntent> for Action {
     }
 }
 
+#[cfg(feature = "native-viewport")]
+#[path = "../paint_study_view.rs"]
+pub mod study_view;
+
 pub struct Inspector {
+    #[cfg(feature = "native-viewport")]
+    preview_only: bool,
     pane: Pane,
     token: SessionToken,
     revision: u64,
@@ -112,6 +118,8 @@ impl Inspector {
     /// One entity and bounded queue per inspector and session. Drop on detach.
     pub fn new(token: SessionToken, revision: u64, pane: Pane, submit: SyncSender<Request>) -> Self {
         Self {
+            #[cfg(feature = "native-viewport")]
+            preview_only: false,
             pane,
             token,
             revision,
@@ -197,6 +205,10 @@ impl Inspector {
         let action = action.into();
         let revision = self.revision;
         let id: String = id.into();
+        #[cfg(feature = "native-viewport")]
+        if self.preview_only && study_view::inactive(&action) {
+            return div().id(id).opacity(0.52).aria_label(format!("{label} · unavailable in study")).child(label);
+        }
         div()
             .id(id)
             .tab_index(0)

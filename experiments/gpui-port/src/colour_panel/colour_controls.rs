@@ -56,7 +56,7 @@ impl Inspector {
             };
             footer = footer
                 .child(row().children(v.preview_srgb.map(chip)).child(note(detail)))
-                .child(note("Apply the code in the canvas profile."))
+                .child(note("The code uses the canvas profile."))
                 .child(
                     row()
                         .child(self.button("discard", "Discard", ColourIntent::Discard, cx))
