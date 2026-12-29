@@ -115,6 +115,16 @@ done
 # claiming ownership of files in the system's third-party Papirus themes.
 mkdir -p "$STAGE/usr/share/doc/procraft/papirus"
 cp -R "$ROOT/assets/app-icon/papirus/." "$STAGE/usr/share/doc/procraft/papirus/"
+# Every newly produced format must obey the release consumer's complete
+# icon and documentation inventory. A wildcard alone can miss a size.
+for edge in 16 24 32 48 64 128 256 512; do
+  icon_dir="$STAGE/usr/share/icons/hicolor/${edge}x${edge}/apps"
+  for name in menrva.png procraft.png; do
+    test -s "$icon_dir/$name" && test ! -L "$icon_dir/$name" || { echo "missing required icon: $edge/$name" >&2; exit 1; }
+  done
+  cmp -- "$icon_dir/menrva.png" "$icon_dir/procraft.png"
+done
+test -s "$STAGE/usr/share/doc/procraft/papirus/README.md" && test ! -L "$STAGE/usr/share/doc/procraft/papirus/README.md" || { echo "missing required Papirus documentation" >&2; exit 1; }
 # The privately staged public data belongs to the package, not to the build
 # user's umask. Apply ordinary read/traverse permissions to all formats.
 # Binaries and the native library already have explicit install modes.

@@ -174,6 +174,9 @@ def deb_invocation_fixtures(base):
             (checkout/file).write_text("fixture " + file)
         icon = checkout/"assets/app-icon/hicolor/32x32/apps/menrva.png"
         icon.parent.mkdir(parents=True); icon.write_bytes(b"synthetic icon")
+        for edge in (16,24,48,64,128,256,512):
+            asset=checkout/f"assets/app-icon/hicolor/{edge}x{edge}/apps/menrva.png"
+            asset.parent.mkdir(parents=True);asset.write_bytes(b"synthetic icon")
         papirus = checkout/"assets/app-icon/papirus/README.md"
         papirus.parent.mkdir(parents=True); papirus.write_text("synthetic docs")
 
@@ -332,6 +335,8 @@ def cargo_artifact_fixtures(base):
                      "assets/app-icon/hicolor/32x32/apps/menrva.png",
                      "assets/app-icon/papirus/README.md"):
             put(checkout / name, b"fixture")
+        for edge in (16,24,48,64,128,256,512):
+            put(checkout/f"assets/app-icon/hicolor/{edge}x{edge}/apps/menrva.png", b"fixture")
         target = checkout / ("target" if default_target else "build & 彩墨") if relative or default_target else case / "target"
         triple = f"{arch}-unknown-linux-gnu"
         current = target / (triple + "/release" if not native_directory else "release")
@@ -592,7 +597,7 @@ def deb_output_fixtures(base):
     script = (P / "postinst.sh").read_bytes()
 
     def attempt(label, arch, version="1.2.3-beta.2", deb_version="1.2.3~beta.2-1",
-                allowed=False, mutation="", existing="regular"):
+                allowed=False, mutation="", existing="regular", source_mutation=""):
         case = base / f"{arch}-{label}"
         checkout = case / "source"
         source = checkout / "packaging/linux/postinst.sh"
@@ -608,15 +613,28 @@ def deb_output_fixtures(base):
             "usr/share/doc/procraft/LICENSE-APACHE": 0o644,
             "usr/share/doc/procraft/NOTICE": 0o644,
             "usr/share/doc/procraft/ATTRIBUTION.md": 0o644,
-            "usr/share/icons/hicolor/32x32/apps/menrva.png": 0o644,
+            "usr/share/doc/procraft/papirus/README.md": 0o644,
             "usr/share/extra words/fixture": 0o644,
         }
+        paths.update({f"usr/share/icons/hicolor/{edge}x{edge}/apps/{name}.png": 0o644
+                      for edge in (16,24,32,48,64,128,256,512) for name in ("menrva","procraft")})
         for name, mode in paths.items():
             p = stage / name
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(("synthetic staged file: " + name).encode())
+            p.write_bytes(("synthetic staged file: " + (name.rsplit("/",1)[0] if name.endswith(".png") else name)).encode())
             p.chmod(mode)
         (stage / "usr/share/empty").mkdir()
+        if source_mutation:
+            path, replacement = {
+                "missing-primary": ("usr/share/icons/hicolor/32x32/apps/menrva.png", None),
+                "missing-compat": ("usr/share/icons/hicolor/256x256/apps/procraft.png", None),
+                "mismatched-compat": ("usr/share/icons/hicolor/16x16/apps/procraft.png", b"different"),
+                "empty-primary": ("usr/share/icons/hicolor/64x64/apps/menrva.png", b""),
+                "missing-papirus": ("usr/share/doc/procraft/papirus/README.md", None),
+            }[source_mutation]
+            asset=stage/path
+            if replacement is None: asset.unlink()
+            else: asset.write_bytes(replacement)
         config_path = case / "nfpm.yaml"
         config_path.write_text(config.render(template, str(stage)))
         dist = case / "dist"
@@ -647,6 +665,9 @@ def deb_output_fixtures(base):
         assert (result.returncode == 0) == allowed, (label, result.stdout, result.stderr)
         assert not list(dist.glob(".deb-*")), label
         assert foreign.read_bytes() == previous
+        if source_mutation:
+            assert not marker.exists() and output.read_bytes()==previous_bytes, source_mutation
+            return
         if existing in ("symlink", "directory"):
             assert not marker.exists()
             assert output.is_symlink() if existing == "symlink" else output.is_dir()
@@ -696,6 +717,10 @@ def deb_output_fixtures(base):
             "symlink-output", "producer-fail", "producer-invalid-status",
         ):
             attempt(mutation, arch, mutation=mutation)
+            cases += 1
+        for source_mutation in ("missing-primary", "missing-compat", "mismatched-compat",
+                                "empty-primary", "missing-papirus"):
+            attempt(source_mutation, arch, source_mutation=source_mutation)
             cases += 1
         attempt("foreign-destination", arch, existing="symlink")
         attempt("directory-destination", arch, existing="directory")

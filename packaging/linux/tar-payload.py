@@ -108,9 +108,18 @@ def create(root: Path, output: Path, epoch: int):
     required=("bin/menrva", "bin/procraft", "lib/procraft/libprocraft_web_view.so",
               "share/applications/procraft.desktop","share/mime/packages/procraft.xml",
               "share/doc/procraft/LICENSE-MIT","share/doc/procraft/LICENSE-APACHE",
-              "share/doc/procraft/NOTICE","share/doc/procraft/ATTRIBUTION.md")
-    if any(expected.get(root.name+"/"+x,("",0,None,0))[0] != "f" for x in required):
-        raise ValueError("required portable payload file missing")
+              "share/doc/procraft/NOTICE","share/doc/procraft/ATTRIBUTION.md",
+              "share/doc/procraft/papirus/README.md")
+    edges = (16, 24, 32, 48, 64, 128, 256, 512)
+    required += tuple(f"share/icons/hicolor/{edge}x{edge}/apps/{name}.png"
+                      for edge in edges for name in ("menrva", "procraft"))
+    if any(expected.get(root.name+"/"+x,("",0,None,0))[0] != "f"
+           or expected.get(root.name+"/"+x,("",0,None,0))[1] == 0 for x in required):
+        raise ValueError("required portable payload file missing or empty")
+    for edge in edges:
+        icon = root.name + f"/share/icons/hicolor/{edge}x{edge}/apps/"
+        if expected[icon+"menrva.png"] != expected[icon+"procraft.png"]:
+            raise ValueError("portable compatibility icon differs")
     with tempfile.NamedTemporaryFile(prefix=".portable-",suffix=".tar.gz",dir=output.parent,delete=False) as temp:
         temporary=Path(temp.name)
         try:

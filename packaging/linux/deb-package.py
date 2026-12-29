@@ -26,7 +26,11 @@ REQUIRED = set(RECIPE_MODES) | {
     "usr/share/doc/procraft/LICENSE-APACHE",
     "usr/share/doc/procraft/NOTICE",
     "usr/share/doc/procraft/ATTRIBUTION.md",
+    "usr/share/doc/procraft/papirus/README.md",
 }
+ICON_EDGES = (16, 24, 32, 48, 64, 128, 256, 512)
+REQUIRED.update(f"usr/share/icons/hicolor/{edge}x{edge}/apps/{name}.png"
+                for edge in ICON_EDGES for name in ("menrva", "procraft"))
 SEMVER = re.compile(
     r"v?([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
@@ -93,7 +97,12 @@ def inventory(stage):
         else:
             mode = RECIPE_MODES.get(name, stat.S_IMODE(info.st_mode) & ~0o002)
         files[name] = (size, sha.hexdigest(), md5.hexdigest(), mode)
-    check(REQUIRED <= files.keys(), "missing required staged Debian payload")
+    check(REQUIRED <= files.keys() and all(files[name][0] for name in REQUIRED),
+          "missing or empty required staged Debian payload")
+    for edge in ICON_EDGES:
+        icon = f"usr/share/icons/hicolor/{edge}x{edge}/apps/"
+        check(files[icon+"menrva.png"] == files[icon+"procraft.png"],
+              "staged Debian compatibility icon differs")
     return directories, files
 
 

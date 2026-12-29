@@ -18,9 +18,11 @@ with tempfile.TemporaryDirectory() as t:
            "share/applications/procraft.desktop","share/mime/packages/procraft.xml",
            "share/doc/procraft/LICENSE-MIT","share/doc/procraft/LICENSE-APACHE",
            "share/doc/procraft/NOTICE","share/doc/procraft/ATTRIBUTION.md",
-           "share/彩墨 🎨.txt")
+           "share/彩墨 🎨.txt", "share/doc/procraft/papirus/README.md")
+    files += tuple(f"share/icons/hicolor/{edge}x{edge}/apps/{name}.png"
+                   for edge in (16,24,32,48,64,128,256,512) for name in ("menrva","procraft"))
     for name in files:
-        f=root/name; f.parent.mkdir(parents=True,exist_ok=True); f.write_bytes(name.encode())
+        f=root/name; f.parent.mkdir(parents=True,exist_ok=True); f.write_bytes((name.rsplit("/",1)[0] if name.endswith(".png") else name).encode())
         f.chmod(0o700 if name.startswith("bin/") else 0o600)
     output=base/(root.name+".tar.gz")
     m.create(root,output,1000); first=output.read_bytes()
@@ -86,6 +88,22 @@ with tempfile.TemporaryDirectory() as t:
             m.subprocess.run = original_run
         assert output.read_bytes()==first and not list(base.glob(".portable-*")), label
     print("Nine malformed compressed/tar framing cases refused in verify and publication; three valid boundary/split-member controls passed.")
+    for path, replacement in (
+        ("share/icons/hicolor/32x32/apps/menrva.png", None),
+        ("share/icons/hicolor/256x256/apps/procraft.png", None),
+        ("share/icons/hicolor/16x16/apps/procraft.png", b"mismatch"),
+        ("share/icons/hicolor/64x64/apps/menrva.png", b""),
+        ("share/doc/procraft/papirus/README.md", None),
+    ):
+        item=root/path; old=item.read_bytes()
+        if replacement is None: item.unlink()
+        else: item.write_bytes(replacement)
+        try:m.create(root, output, 1000)
+        except ValueError:pass
+        else:raise AssertionError("incomplete icon/document publication " + path)
+        assert output.read_bytes()==first
+        item.write_bytes(old);item.chmod(0o666)
+    print("Five exact required icon/document refusals preserve prior archive.")
     bad=root/"foreign"
     bad.symlink_to("/etc/passwd")
     try:m.create(root,output,1000)
