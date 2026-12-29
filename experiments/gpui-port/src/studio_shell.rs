@@ -1195,7 +1195,7 @@ pub mod settings {
         dock_panel_host::{DockPlan, Slot},
         studio_theme::Theme,
         workspace_controls::PreferenceFeedback,
-        workspace_prefs::{PrefsError, WorkspacePrefs},
+        workspace_prefs::{PrefsError, RestoreStatus, WorkspacePrefs},
         workspace_splitter::{DockSide, DockTarget, ResizeContext, ResizeStamp, SizePreferences, Step},
     };
     use std::{
@@ -1292,6 +1292,10 @@ pub mod settings {
         }
     }
 
+    fn selection_needs_save(owner: &WorkspacePrefs, selection: ShellLayout) -> bool {
+        owner.status() == RestoreStatus::Fallback || owner.state() != selection
+    }
+
     impl Workspace {
         pub fn restore(
             restored: Option<Result<WorkspacePrefs, PrefsError>>,
@@ -1328,7 +1332,7 @@ pub mod settings {
             let owner = self.owner.as_ref()?;
             let sizes = self.sizes(selection.layout);
             let changed = match field {
-                Field::Selection => owner.state() != selection,
+                Field::Selection => selection_needs_save(owner, selection),
                 Field::Theme => owner.theme().unwrap_or(Theme::NeutralDark) != self.theme,
                 Field::Sizes => owner.sizes(selection.layout) != sizes,
             };
@@ -1396,7 +1400,7 @@ pub mod settings {
             }
             if let Some(p) = self.owner.as_ref() {
                 for (id, field, key, changed) in [
-                    (71, Field::Selection, "Save current workspace", p.state() != context.shell),
+                    (71, Field::Selection, "Save current workspace", selection_needs_save(p, context.shell)),
                     (72, Field::Theme, "Save theme", p.theme().unwrap_or(Theme::NeutralDark) != self.theme),
                     (73, Field::Sizes, "Save this layout’s sizes", p.sizes(context.shell.layout) != sizes),
                 ] {
@@ -1442,6 +1446,48 @@ mod settings_tests {
             }
         }
         assert!(model.plan(layout, STAMP, f32::NAN, 600.).is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unknown_selection_is_adopted_only_by_explicit_save() -> Result<(), Box<dyn std::error::Error>> {
+        use menrva_gpui_experiment::workspace_prefs::RestoreStatus;
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let folder = std::env::temp_dir().canonicalize()?.join(format!(
+            "gpui-adopt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&folder)?;
+        let file = folder.join("gpui-workspace.prefs");
+        let original = b"menrva-gpui-workspace:1\nlayout=future-layout\ninspector=brush\n";
+        fs::write(&file, original)?;
+        let (mut model, shell, feedback) = Workspace::restore(Some(load(&folder)));
+        assert_eq!(feedback, PreferenceFeedback::RestoredFallback);
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let plan = model.plan(shell, STAMP, 1540., 800.).ok_or("wide")?;
+        let offered = |model: &Workspace| {
+            model.rows(owner, &plan).iter().any(|row| matches!(row.edit, Edit::Save(Field::Selection)))
+        };
+        assert!(offered(&model));
+        assert_eq!(fs::read(&file)?, original);
+        assert!(model.apply(Edit::Theme(Theme::NeutralLight), &plan));
+        let (prefs, _) = model.publish(Field::Theme, shell).ok_or("theme")?.execute();
+        assert_eq!(prefs.status(), RestoreStatus::Fallback);
+        model.returned(prefs);
+        assert!(offered(&model));
+        let (prefs, _) = model.publish(Field::Selection, shell).ok_or("adopt")?.execute();
+        assert_eq!(prefs.status(), RestoreStatus::Exact);
+        model.returned(prefs);
+        assert!(!offered(&model));
+        assert!(model.publish(Field::Selection, shell).is_none());
+        let saved = load(&folder)?;
+        assert_eq!(saved.state(), shell);
+        assert_eq!(saved.theme(), Some(Theme::NeutralLight));
+        assert_eq!(saved.status(), RestoreStatus::Exact);
+        fs::remove_file(file)?;
+        fs::remove_dir(folder)?;
         Ok(())
     }
 
