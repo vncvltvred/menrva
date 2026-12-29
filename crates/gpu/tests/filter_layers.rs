@@ -288,7 +288,7 @@ fn pass_through_group_merge_uses_receiving_stack_and_checks_actual_opaque_pixels
             _ => {}
         }
         assert_eq!(doc.merge_pass_through_backdrop_proof(receiver, &[group]), Some(matches!(case, 0 | 3 | 4)));
-        assert_eq!(canvas.proves_opaque_merge_backdrop(&gpu, receiver), matches!(case, 0 | 1 | 2));
+        assert_eq!(canvas.proves_opaque_merge_backdrop(&gpu, receiver), matches!(case, 0..=2));
         if matches!(case, 3 | 4) {
             // Exact source/final-output negative controls: neither the
             // opaque background behind a transparent receiver nor an
@@ -350,7 +350,7 @@ fn merging_a_clipping_group_applies_live_filter_on_its_inner_stack_and_restores_
         } else {
             None
         };
-        let mask = if matches!(case, 2 | 3 | 4) {
+        let mask = if matches!(case, 2..=4) {
             let owner = if case == 4 { base } else { filter.unwrap() };
             let mask = doc.add_mask(owner).unwrap();
             if case == 3 {

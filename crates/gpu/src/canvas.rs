@@ -26361,8 +26361,8 @@ mod tests {
                 let expected = prior(old);
                 let got = wet_group_plan(rest, full, fits).unwrap();
                 assert_eq!((got.count, got.reach), (old, expected));
-                for i in 0..old {
-                    assert_eq!(got.boxes[i], wet_stamp_box(&rest[i].0, full));
+                for (i, stamp) in rest[..old].iter().enumerate() {
+                    assert_eq!(got.boxes[i], wet_stamp_box(&stamp.0, full));
                 }
                 assert!(got.evaluated <= old_calls.get());
                 old_total += old_calls.get();
@@ -27377,7 +27377,7 @@ mod tests {
                 canvas.use_full_shape(&gpu, &mut style, 1000 + k as u64, 64, &shape);
                 canvas.use_full_grain(&gpu, &mut style, 2000 + k as u64, 64, &grain);
                 // Exercise both per-stamp and layer-commit grain lookups.
-                style.grain_mode = if k % 2 == 0 { GrainMode::Moving } else { GrainMode::Texturized };
+                style.grain_mode = if k.is_multiple_of(2) { GrainMode::Moving } else { GrainMode::Texturized };
                 style.grain_scale = 36.0;
                 style.grain_depth = 1.0;
                 style

@@ -604,7 +604,7 @@ mod tests {
                 for bytes_per_texel in [4, 8] {
                     let (row, stride, total) = encoded_rows(width, height, bytes_per_texel).unwrap();
                     assert_eq!(row, width * bytes_per_texel);
-                    assert_eq!(stride, ((row as u64 + 255) / 256 * 256) as u32);
+                    assert_eq!(stride, ((row as u64).div_ceil(256) * 256) as u32);
                     assert_eq!(total, u64::from(stride) * u64::from(height));
                 }
             }

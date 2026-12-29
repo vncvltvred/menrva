@@ -7083,7 +7083,7 @@ mod tests {
         const A: (u32, u32) = (128, 92);
         const B: (u32, u32) = (72, 72);
         const C: (u32, u32) = (96, 96);
-        const REQUESTS: [u8; 9] = [b'A', b'B', b'A', b'C', b'A', b'B', b'A', b'C', b'A'];
+        const REQUESTS: [u8; 9] = *b"ABACABACA";
         let expected_old = ["A", "AB", "AB", "BC", "CA", "AB", "AB", "BC", "CA"];
         let expected_new = ["A", "AB", "BA", "AC", "CA", "AB", "BA", "AC", "CA"];
         let old_counts = [1, 2, 2, 3, 4, 5, 5, 6, 7];
@@ -10912,17 +10912,22 @@ mod tests {
                 parts.to_vec()
             }
         };
-        let separate = DrawnParts::choose(&parts, &[0..75_000], false);
+        let separate = DrawnParts::choose(&parts, &[std::ops::Range { start: 0, end: 75_000 }], false);
         assert!(matches!(separate, DrawnParts::Borrowed(_)));
         assert_eq!(separate.as_ptr(), parts.as_ptr());
         assert_eq!(&*separate, parts.as_slice());
-        let collapsed = DrawnParts::choose(&parts, &[0..75_003], false);
+        let collapsed = DrawnParts::choose(&parts, &[std::ops::Range { start: 0, end: 75_003 }], false);
         assert!(matches!(collapsed, DrawnParts::Union(_)));
         assert_eq!(collapsed.len(), 1);
-        assert_eq!(&*collapsed, old(&parts, &[0..75_003]).as_slice());
+        assert_eq!(&*collapsed, old(&parts, &[std::ops::Range { start: 0, end: 75_003 }]).as_slice());
         let full = IRect::from_size(40, 21);
         for n in 0..=parts.len() {
-            for runs in [vec![], vec![0..75_000], vec![0..75_003], vec![2..500, 600..200_000]] {
+            for runs in [
+                vec![],
+                vec![std::ops::Range { start: 0, end: 75_000 }],
+                vec![std::ops::Range { start: 0, end: 75_003 }],
+                vec![2..500, 600..200_000],
+            ] {
                 let selected = DrawnParts::choose(&parts[..n], &runs, false);
                 let expected = old(&parts[..n], &runs);
                 assert_eq!(&*selected, expected.as_slice());
@@ -10943,8 +10948,14 @@ mod tests {
                 );
             }
         }
-        assert!(matches!(DrawnParts::choose(&[], &[0..75_003], false), DrawnParts::Borrowed(_)));
-        assert!(matches!(DrawnParts::choose(&parts[..1], &[0..1_200_003], false), DrawnParts::Borrowed(_)));
+        assert!(matches!(
+            DrawnParts::choose(&[], &[std::ops::Range { start: 0, end: 75_003 }], false),
+            DrawnParts::Borrowed(_)
+        ));
+        assert!(matches!(
+            DrawnParts::choose(&parts[..1], &[std::ops::Range { start: 0, end: 1_200_003 }], false),
+            DrawnParts::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -10987,17 +10998,17 @@ mod tests {
         }
         assert_eq!(cases, 19_683);
         let exceptional = [
-            (vec![6..12, 0..6], vec![0..3]),
-            (vec![0..12], vec![6..9, 0..3]),
-            (vec![0..9, 6..12], vec![0..3]),
-            (vec![0..12], vec![0..9, 6..12]),
-            (vec![0..6, 6..12], vec![3..9]),
-            (vec![0..3, 6..9], vec![3..6]),
-            (vec![0..0, 3..9], vec![3..6]),
-            (vec![0..12], vec![6..6]),
-            (vec![0..12], vec![9..3]),
-            (vec![0..3], vec![6..9]),
-            (vec![], vec![6..9]),
+            (vec![6..12, 0..6], vec![std::ops::Range { start: 0, end: 3 }]),
+            (vec![std::ops::Range { start: 0, end: 12 }], vec![6..9, 0..3]),
+            (vec![0..9, 6..12], vec![std::ops::Range { start: 0, end: 3 }]),
+            (vec![std::ops::Range { start: 0, end: 12 }], vec![0..9, 6..12]),
+            (vec![0..6, 6..12], vec![std::ops::Range { start: 3, end: 9 }]),
+            (vec![0..3, 6..9], vec![std::ops::Range { start: 3, end: 6 }]),
+            (vec![0..0, 3..9], vec![std::ops::Range { start: 3, end: 6 }]),
+            (vec![std::ops::Range { start: 0, end: 12 }], vec![std::ops::Range { start: 6, end: 6 }]),
+            (vec![std::ops::Range { start: 0, end: 12 }], vec![std::ops::Range { start: 9, end: 3 }]),
+            (vec![std::ops::Range { start: 0, end: 3 }], vec![std::ops::Range { start: 6, end: 9 }]),
+            (vec![], vec![std::ops::Range { start: 6, end: 9 }]),
         ];
         for (shown, painted) in exceptional {
             assert!(subtract_contained_runs(&shown, &painted).is_none());
@@ -11005,7 +11016,10 @@ mod tests {
         }
         let high = u32::MAX;
         assert_eq!(
-            subtract_contained_runs(&[high - 12..high], &[high - 9..high - 3]),
+            subtract_contained_runs(
+                &[std::ops::Range { start: high - 12, end: high }],
+                &[std::ops::Range { start: high - 9, end: high - 3 }]
+            ),
             Some(vec![high - 12..high - 9, high - 3..high])
         );
         // 8,388,608 overlap predicates in the former actual nested

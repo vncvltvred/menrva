@@ -844,7 +844,7 @@ mod tests {
         c.render(&gpu, &mut doc, None);
         let rect = IRect::new(2, 1, 5, 3);
         let n = rect.area() as usize;
-        let vis = vec![20, 15, 10, 40].repeat(n);
+        let vis = [20, 15, 10, 40].repeat(n);
         let p = planes(n, 300);
         let blank = snapshot(&c, &gpu, id);
         let steps = c.steps_made();
@@ -1008,8 +1008,7 @@ mod tests {
         let mut c = Canvas::new(&gpu, &doc).unwrap();
         let ids = (1..=7).map(|n| LayerId(PLANE_IDS + n)).collect::<Vec<_>>();
         let data = planes(12, 1000);
-        let mut h = HistoryKept::default();
-        h.next_plane = 7;
+        let mut h = HistoryKept { next_plane: 7, ..Default::default() };
         h.stores.push((id, Store { kind: STORE_OIL_MATERIAL, planes: ids.clone(), material: None }));
         h.layers.extend(ids.iter().zip(&data).enumerate().map(|(i, (id, p))| (*id, i as u64 + 1, Pixels::pack(p))));
         let mut bad = h.clone();
