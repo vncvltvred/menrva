@@ -92,3 +92,5 @@ pub mod dock_panel_host;
 pub mod decision_dialog;
 
 pub mod layer_reorder_view;
+
+pub mod plugin_inspector_view;
