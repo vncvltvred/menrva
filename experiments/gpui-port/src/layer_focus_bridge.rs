@@ -444,6 +444,13 @@ impl LayerMount {
     pub fn opacity_id(&self) -> Option<FocusId> {
         self.track
     }
+    /// Whether this interactive publication is still mounted. A redeemed
+    /// action spends its bank but does not retire the publication until
+    /// the controller accepts the original ticket. N5 unmount/fail_closed
+    /// retires the publication itself, even with other Rc references alive.
+    pub fn publication_live(&self) -> bool {
+        self.interactive && self.gate.current.get() == Some(self.stamp.publication)
+    }
     pub fn retire(&self) {
         if self.gate.current.get() == Some(self.stamp.publication) {
             self.gate.current.set(None);
@@ -866,12 +873,18 @@ mod tests {
             LayerActivation { action: Action::Ticket(Ticket::Artwork(original)), gate: Rc::clone(&prep.mount.gate) };
         let duplicate =
             LayerActivation { action: Action::Ticket(Ticket::Artwork(extra)), gate: Rc::clone(&prep.mount.gate) };
+        assert!(prep.mount.publication_live());
         let Ticket::Artwork(request) = activation.activate().unwrap() else { panic!("wrong domain") };
+        // A spent-but-not-retired publication may still hand its original
+        // ticket to the actual controller. Only externally retired is stale.
+        assert!(prep.mount.publication_live());
         assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
         assert!(matches!(duplicate.activate(), Err(Error::Spent)));
         assert_eq!(*source.1.lock().unwrap(), vec![flat::CoreCall::Opacity(1, 0.37)]);
         assert!(matches!(prep.mount.track_handle(prep.mount.opacity_id().unwrap()), Err(Error::Spent)));
         assert!(matches!(ids.artwork(stamp(owner, 1), surface(300.0, true, true), &snapshot, None), Err(Error::Stale)));
+        prep.mount.retire();
+        assert!(!prep.mount.publication_live());
     }
 
     #[test]

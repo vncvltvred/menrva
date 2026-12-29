@@ -418,7 +418,14 @@ impl LayerController {
         if self.pending() {
             return Err(Block::Pending);
         }
-        if !self.mounted.as_ref().is_some_and(|live| live.stamp() == mount) {
+        let Some(live) = self.mounted.as_ref().filter(|live| live.stamp() == mount) else {
+            return Err(Block::Stale);
+        };
+        if !live.publication_live() {
+            // The central frame may have unmounted/retired this visual
+            // before its delayed callback reached the controller. The
+            // retired focus owner cannot be re-published under that epoch.
+            self.hide();
             return Err(Block::Stale);
         }
         let State::Ready(presented) = &self.state else {
@@ -532,13 +539,19 @@ impl LayerController {
         let owner = self.owner.ok_or(Block::Hidden)?;
         let panel = PanelStamp { owner, publication: presented.publication };
         if let Some(current) = self.mounted.as_ref() {
+            if !current.publication_live() {
+                // N5 removed the mount or failed closed. Its owner epoch
+                // may never be published again. Require show(fresh_owner).
+                self.hide();
+                return Err(Block::Stale);
+            }
             if current.stamp() == panel {
                 return Ok(Mounted::Retain(Rc::clone(current)));
             }
             return Err(Block::Stale);
         }
         let detached = if include_properties {
-            Some(property::artwork_detached(surface.namespace, &presented.snapshot).map_err(Block::Property)?)
+            property::artwork_visible_detached(surface.namespace, &presented.snapshot).map_err(Block::Property)?
         } else {
             None
         };
@@ -778,6 +791,85 @@ mod worker_tests {
         controller.show(owner(11)).unwrap();
         refresh(&mut worker, &mut controller);
         assert_eq!(view(&controller).snapshot.rows().count(), initial.rows().count() + 1);
+        mount(&mut controller);
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[test]
+    fn actual_worker_collapsed_current_keeps_group_controls_to_expand() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(18)).unwrap();
+        refresh(&mut worker, &mut controller);
+        // Use only actual layer operations; keep the original selection as
+        // a child of the group, just as the shipping document does.
+        for action in [flat::PanelAction::AddPaint, flat::PanelAction::PickAll, flat::PanelAction::GroupPicked] {
+            let panel = mount(&mut controller);
+            let ticket = Ticket::Artwork(view(&controller).snapshot.panel_request(action).unwrap());
+            let job = controller.edit(panel.stamp(), ticket, flat::Context::Ready).unwrap();
+            assert!(matches!(
+                drive(&mut worker, &mut controller, job),
+                Receipt::Action { outcome: flat::Outcome::Applied, .. }
+            ));
+            refresh(&mut worker, &mut controller);
+        }
+        let snapshot = &view(&controller).snapshot;
+        let child = snapshot.rows().find(|row| row.data.current).unwrap().key.layer();
+        let group = snapshot.rows().find(|row| row.data.kind == flat::Kind::Group).unwrap().key;
+        let fold = Ticket::Artwork(snapshot.row_request(group, flat::RowAction::Fold(true)).unwrap());
+        let panel = mount(&mut controller);
+        let job = controller.edit(panel.stamp(), fold, flat::Context::Ready).unwrap();
+        assert!(matches!(
+            drive(&mut worker, &mut controller, job),
+            Receipt::Action { outcome: flat::Outcome::Applied, .. }
+        ));
+        refresh(&mut worker, &mut controller);
+        assert!(!view(&controller).snapshot.rows().any(|row| row.data.current));
+        let panel = mount(&mut controller);
+        assert!(panel.opacity_id().is_none());
+        let snapshot = &view(&controller).snapshot;
+        let group = snapshot.rows().find(|row| row.data.kind == flat::Kind::Group).unwrap().key;
+        let unfold = Ticket::Artwork(snapshot.row_request(group, flat::RowAction::Fold(false)).unwrap());
+        let job = controller.edit(panel.stamp(), unfold, flat::Context::Ready).unwrap();
+        assert!(matches!(
+            drive(&mut worker, &mut controller, job),
+            Receipt::Action { outcome: flat::Outcome::Applied, .. }
+        ));
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).snapshot.rows().find(|row| row.data.current).unwrap().key.layer(), child);
+        assert!(mount(&mut controller).opacity_id().is_some());
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[test]
+    fn externally_retired_mount_cannot_retain_or_submit_delayed_ticket() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(20)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let original = mount(&mut controller);
+        let count = view(&controller).snapshot.rows().count();
+        // The composition's fail_closed/unmount retires the shared mount.
+        original.retire();
+        assert!(matches!(controller.mount(surface(), true), Err(Block::Stale)));
+        assert!(!controller.has_view());
+        assert!(matches!(controller.show(owner(20)), Err(Block::Stale)));
+
+        controller.show(owner(21)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let replacement = mount(&mut controller);
+        let delayed = Ticket::Artwork(view(&controller).snapshot.panel_request(flat::PanelAction::AddPaint).unwrap());
+        replacement.retire();
+        assert!(matches!(controller.edit(replacement.stamp(), delayed, flat::Context::Ready), Err(Block::Stale)));
+        assert!(!controller.pending());
+        assert!(controller.next(flat::Context::Ready).unwrap().is_none());
+        assert!(matches!(controller.show(owner(21)), Err(Block::Stale)));
+
+        controller.show(owner(22)).unwrap();
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).snapshot.rows().count(), count);
         mount(&mut controller);
         controller.retire();
         close(&mut worker, token);

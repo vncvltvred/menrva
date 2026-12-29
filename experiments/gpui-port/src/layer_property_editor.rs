@@ -500,6 +500,21 @@ pub fn artwork_detached(namespace: &str, snap: &flat::Snapshot) -> Result<Detach
     }))
 }
 
+/// The current artwork layer may be inside a collapsed group. Leave the
+/// properties absent in that case, but keep the group/row controls available
+/// so the artist can reveal or select a layer. Never retarget the property
+/// bank to a different visible row.
+pub(crate) fn artwork_visible_detached(
+    namespace: &str,
+    snap: &flat::Snapshot,
+) -> Result<Option<DetachedPropertyPlan>, Refusal> {
+    match artwork_detached(namespace, snap) {
+        Ok(plan) => Ok(Some(plan)),
+        Err(Refusal::NoCurrentRow) => Ok(None),
+        Err(reason) => Err(reason),
+    }
+}
+
 /// Build on the serialized document owner; sealed role/part stamps
 /// remain in the original bank during cross-thread transport.
 pub fn material_detached(namespace: &str, snap: &model::Snapshot) -> Result<DetachedPropertyPlan, Refusal> {
@@ -1136,6 +1151,37 @@ mod tests {
     }
     fn bounds() -> TrackBounds {
         TrackBounds { left: 10.0, top: 20.0, width: 200.0, height: 44.0 }
+    }
+
+    #[test]
+    fn collapsed_current_omits_properties_without_retargeting_or_hiding_rows() {
+        let source = Artwork::new();
+        {
+            let mut state = source.state.borrow_mut();
+            let mut group = layer(3, flat::Kind::Group, false);
+            group.collapsed = true;
+            let mut current = layer(1, flat::Kind::Paint, true);
+            current.parent = Some(3);
+            current.depth = 1;
+            state.rows = vec![layer(2, flat::Kind::Paint, false), group, current];
+        }
+        let mut owner = flat::Inspector::new(&source).unwrap();
+        let snapshot = owner.refresh(flat::Context::Ready).unwrap();
+        // Shipping Document::set_collapsed changes the group flag, not current.
+        assert!(!snapshot.rows().any(|row| row.data.current));
+        assert!(matches!(artwork_detached("dock", snapshot), Err(Refusal::NoCurrentRow)));
+        assert!(artwork_visible_detached("dock", snapshot).unwrap().is_none());
+        let group = snapshot.rows().find(|row| row.key.layer() == 3).unwrap().key;
+        assert!(snapshot.row_request(group, flat::RowAction::Fold(false)).is_ok());
+        assert!(source.calls.borrow().is_empty());
+
+        // The newly visible current row receives its own original property bank.
+        source.state.borrow_mut().rows[1].collapsed = false;
+        let snapshot = owner.refresh(flat::Context::Ready).unwrap();
+        let plan = artwork_visible_detached("dock", snapshot).unwrap().unwrap();
+        let Target::Artwork { key, generation } = plan.target() else { panic!("wrong owner") };
+        assert_eq!(key.layer(), 1);
+        assert_eq!(generation, snapshot.key());
     }
 
     #[test]
