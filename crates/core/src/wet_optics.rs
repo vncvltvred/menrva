@@ -244,8 +244,9 @@ pub(crate) struct Flux {
 
 /// Unit incident diffuse flux, one or two layers top to bottom, a declared
 /// opaque ground. B[i] is the upward return from the remaining stack.
-/// Stable denominator (1-r_back)+r_back*(1-B) avoids cancellation near
-/// mirrors. A closed perfect-return cavity with zero T admits no incident
+/// Retain its independently solved nonreturn N[i] as well. The denominator
+/// (1-r_back)+r_back*N avoids cancellation near mirrors, even when B rounds
+/// to one. A closed perfect-return cavity with zero T admits no incident
 /// flux from above. Reciprocal passivity makes t/denominator at most one.
 fn trace(layers: &[Port], rho: f64) -> Result<Flux, Error> {
     trace_opaque(layers, rho, 1. - rho)
@@ -267,13 +268,15 @@ fn trace_opaque(layers: &[Port], rho: f64, terminal_loss: f64) -> Result<Flux, E
     }
     let n = layers.len();
     let mut returned = [0.; 3];
+    let mut nonreturned = [0.; 3];
     let mut reach = [0.; 2];
     returned[n] = rho;
+    nonreturned[n] = terminal_loss;
     for i in (0..n).rev() {
         let p = layers[i];
         let b = returned[i + 1];
-        let nonreturn = if i + 1 == n { terminal_loss } else { 1. - b };
-        let denom = (1. - p.back) + p.back * nonreturn;
+        let below = nonreturned[i + 1];
+        let denom = (1. - p.back) + p.back * below;
         let x = if denom == 0. {
             if p.t != 0. {
                 return Err(Error::Passive);
@@ -283,7 +286,18 @@ fn trace_opaque(layers: &[Port], rho: f64, terminal_loss: f64) -> Result<Flux, E
             unit(p.t / denom)?
         };
         reach[i] = x;
-        returned[i] = unit(p.front + p.t * x * b)?;
+        let direct_return = unit(p.front + p.t * x * b)?;
+        // For unit incidence on this slab: front loss, plus the
+        // downward flux times back-side loss of its returned portion
+        // and the lower stack's full nonreturn. No subtraction of B.
+        let direct_nonreturn = unit(p.front_loss + x * (p.back_loss * b + below))?;
+        // Check the independently calculated pair before selecting the
+        // more stable boundary form. Never normalize invalid energy.
+        if (direct_return + direct_nonreturn - 1.).abs() > EPS {
+            return Err(Error::Balance);
+        }
+        nonreturned[i] = direct_nonreturn;
+        returned[i] = mix::near_unit_return(direct_return, direct_nonreturn);
     }
     let mut d = 1.;
     let mut loss = [0.; 2];
@@ -746,6 +760,65 @@ mod tests {
             near(f.reflected + f.loss.iter().sum::<f64>() + f.ground, 1.);
         }
         eprintln!("WET STRATA DIRECT ABSORPTION EXECUTED exact zero and tiny nonzero losses");
+    }
+
+    #[test]
+    fn wet_strata_near_unit_recursive_nonreturn_preserves_single_split_and_escape() {
+        let k = 2_f64.powi(-55);
+        let coeff = mix::Coefficients::new([k; mix::N], [0.; mix::N]).unwrap();
+        let half = mix::film(&coeff, 1., &[0.; mix::N]).unwrap().bands[0];
+        let joined = mix::film(&coeff, 2., &[0.; mix::N]).unwrap().bands[0];
+        assert_eq!((half.transmittance, joined.transmittance), (1., 1.));
+        assert_eq!(trace_symmetric(half, None, 1.).unwrap().reflected, 1.);
+        // Independent two passes through total thickness 2 on the
+        // perfect mirror. Neither half is changed or normalized.
+        let expected_r = (-4. * k).exp();
+        let expected_a = -(-4. * k).exp_m1();
+        assert_eq!(expected_r, 1_f64.next_down());
+        let full = trace_symmetric(joined, None, 1.).unwrap();
+        let split = trace_symmetric(half, Some(half), 1.).unwrap();
+        assert_eq!(full.reflected.to_bits(), expected_r.to_bits());
+        assert_eq!(split.reflected.to_bits(), full.reflected.to_bits());
+        assert_eq!(split.loss, [2_f64.powi(-54); 2]);
+        assert_eq!(split.loss.iter().sum::<f64>(), expected_a);
+        assert_eq!(full.loss[0], expected_a);
+        assert_eq!((full.ground, split.ground), (0., 0.));
+        assert!(split.residual <= EPS && full.residual <= EPS);
+        // Exact same shared path when the terminal explicitly opens its
+        // rear; no source stock or partition changes for opacity.
+        let terminal = TransmissiveBacking::new(1., 0.).unwrap();
+        let f = trace_transmission(&[Port::from_band(half).unwrap(); 2], terminal).unwrap();
+        assert_eq!((f.reflected, f.loss, f.backing_loss, f.rear_exit), (split.reflected, split.loss, 0., 0.));
+
+        let strong = mix::slab(0., 1e6, 64.).unwrap();
+        let recurred = trace_symmetric(strong, Some(half), 1.).unwrap();
+        // The lower return itself still rounds to one. Its direct loss
+        // nevertheless changes the high-reflection upper denominator.
+        // Independent pure scatter/absorb network, Decimal 130 digits:
+        assert_eq!((recurred.reflected, recurred.loss[0], recurred.ground), (1., 0., 0.));
+        assert!((recurred.loss[1] - 5.55111510340426e-17).abs() < 2e-31);
+        assert!(recurred.loss[1] < 2_f64.powi(-54));
+
+        let clear = Port::new(0., 0., 1.).unwrap();
+        let scatter = Port::from_band(mix::slab(0., 0.1, 7.).unwrap()).unwrap();
+        let mirror = Port::new(1., 1., 0.).unwrap();
+        for rho in [0., f64::from_bits(1), 0.37, 0.75, 1_f64.next_down(), 1.] {
+            let f = trace(&[clear, clear], rho).unwrap();
+            assert_eq!((f.reflected, f.loss, f.ground), (rho, [0.; 2], 1. - rho));
+        }
+        for layers in [[scatter, scatter], [mirror, scatter]] {
+            let f = trace(&layers, 1.).unwrap();
+            assert_eq!((f.reflected, f.loss, f.ground), (1., [0.; 2], 0.));
+        }
+        // A real terminal with a positive reflected min-subnormal
+        // must not be rounded to zero by its rounded nonreturn.
+        let f = trace_transmission(&[clear, clear], TransmissiveBacking::new(f64::from_bits(1), 0.).unwrap()).unwrap();
+        assert_eq!(f.reflected.to_bits(), 1);
+        assert_eq!(f.rear_exit, 0.);
+        assert!(trace_opaque(&[clear], 1., 0.25).is_err());
+        eprintln!(
+            "WET STRATA RECURSIVE DIRECT NONRETURN EXECUTED single/split exact mirror, escape and low-return controls"
+        );
     }
 
     #[test]

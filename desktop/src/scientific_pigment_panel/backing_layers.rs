@@ -448,9 +448,15 @@ impl LayerPanel {
 
 fn share_number(value: f64) -> String {
     let normal = format!("{value:.7}");
-    // Do not display a genuine nonzero optical share as false zero.
-    // Retain existing ordinary seven-place readout and literal zero.
-    if value > 0. && normal == "0.0000000" { format!("{value:.6e}") } else { normal }
+    // Keep distinct represented zero and unit return boundaries.
+    // Ordinary values retain the seven-place readout.
+    if value > 0. && normal == "0.0000000" {
+        format!("{value:.6e}")
+    } else if value < 1. && normal == "1.0000000" {
+        value.to_string()
+    } else {
+        normal
+    }
 }
 fn shares_ui(ui: &mut Ui, label: &str, v: Shares) {
     ui.label(label);
@@ -1000,6 +1006,100 @@ mod tests {
         assert_eq!(slots, original);
         assert_eq!(p.report.as_ref().unwrap().ground, g);
         eprintln!("NATIVE SEMI-INFINITE LOWER DIRECT LOSS VISIBLE AND EXACT CLIPBOARD EXECUTED");
+    }
+
+    #[test]
+    fn native_finite_backing_recursive_near_unit_return_visible_and_exact_copy() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let protocol = Protocol::new(
+            Units::VirtualInverseLength,
+            Origin::Model,
+            "Original synthetic absorber",
+            "Exact mirror split",
+        )
+        .unwrap();
+        let k = 2_f64.powi(-55);
+        let mut csv = format!("{}\n", Units::VirtualInverseLength.csv_header());
+        for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+            let (k, s) = if i % 2 == 0 { (k, 0.) } else { (0., 0.1) };
+            let _ = writeln!(csv, "{nm},{k:.17e},{s:.17e}");
+        }
+        let slot = Slot::csv("Two identical finite films", protocol, csv.as_bytes()).unwrap();
+        let slots = [Some(slot.clone()), Some(slot), None, None];
+        let saved = slots.clone();
+        let g = Ground::Ideal(1.);
+        let mut p = LayerPanel { top_d: 1., lower_d: 1., ..LayerPanel::default() };
+        for _ in 0..3 {
+            frame(&ctx, &mut p, &slots, g.clone(), vec![]);
+        }
+        let at = p.evaluate_rect.unwrap();
+        click(&ctx, &mut p, &slots, g.clone(), at);
+        let report = p.report.as_ref().unwrap();
+        let expected_r = 1_f64.next_down();
+        for (i, row) in report.result.bands.iter().enumerate() {
+            assert_eq!(row.lower_on_white, 1.);
+            assert_eq!(row.upper_only.reflected, 1.);
+            assert_eq!(row.finite, row.white);
+            assert_eq!(row.finite.support_loss, 0.);
+            if i % 2 == 0 {
+                assert_eq!(row.upper.transmittance, 1.);
+                assert_eq!(row.lower.transmittance, 1.);
+                assert_eq!(row.finite.reflected, expected_r);
+                assert_eq!(row.finite.upper_loss, 2_f64.powi(-54));
+                assert_eq!(row.finite.lower_loss, 2_f64.powi(-54));
+            } else {
+                assert_eq!((row.finite.reflected, row.finite.upper_loss, row.finite.lower_loss), (1., 0., 0.));
+            }
+            assert!(row.finite.balance_error <= 2e-12);
+        }
+        // Exact distinction in real drawn numerical text, rather than
+        // showing the positive deficit as the same formatted unit return.
+        fn contains(shape: &egui::Shape, wanted: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text() == wanted,
+                egui::Shape::Vec(v) => v.iter().any(|s| contains(s, wanted)),
+                _ => false,
+            }
+        }
+        let shown = share_number(expected_r);
+        assert_eq!(shown, "0.9999999999999999");
+        assert_eq!(share_number(1.), "1.0000000");
+        assert_eq!(share_number(0.75), "0.7500000");
+        let mut output = ctx.run_ui(
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 1800.))), ..Default::default() },
+            |ui| p.show(ui, true, &slots, Some(g.borrowed())),
+        );
+        assert!(output.shapes.iter().any(|s| contains(&s.shape, &shown)));
+        output.textures_delta.clear();
+        let at = p.copy_rect.unwrap();
+        let copy = click(&ctx, &mut p, &slots, g.clone(), at)
+            .into_iter()
+            .find_map(|c| match c {
+                OutputCommand::CopyText(s) => Some(s),
+                _ => None,
+            })
+            .expect("actual finite recursive backing clipboard");
+        let mut rows = copy.lines().skip_while(|line| !line.starts_with("nm\t"));
+        let header = rows.next().unwrap().split('\t').collect::<Vec<_>>();
+        let cols = ["finite returned", "finite upper loss", "finite lower loss", "finite support loss"]
+            .map(|name| header.iter().position(|c| *c == name).unwrap());
+        let copied = rows
+            .map(|line| {
+                let fields = line.split('\t').collect::<Vec<_>>();
+                cols.map(|column| fields[column].parse::<f64>().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(copied.len(), mix::N);
+        for (i, row) in copied.into_iter().enumerate() {
+            assert_eq!(
+                row,
+                if i % 2 == 0 { [expected_r, 2_f64.powi(-54), 2_f64.powi(-54), 0.] } else { [1., 0., 0., 0.] }
+            );
+        }
+        assert_eq!(slots, saved);
+        assert_eq!(p.report.as_ref().unwrap().ground, g);
+        eprintln!("NATIVE FINITE BACKING RECURSIVE NEAR UNIT RETURN VISIBLE AND EXACT CLIPBOARD EXECUTED");
     }
 
     #[test]

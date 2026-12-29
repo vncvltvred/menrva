@@ -514,6 +514,17 @@ pub(crate) fn slab(k: f64, s: f64, d: f64) -> Result<Band, Error> {
     }
     Ok(Band { reflectance: r, transmittance: t, absorption })
 }
+// Reflection near unit return can lose a physically representable deficit
+// when each transmission or reflection contribution rounded independently.
+// Use the separately solved loss when return's deficit loses at least half
+// of a binary64 significand (2^-26 from unity), after
+// the caller checked both independently solved directions close energy.
+// Ordinary return retains its existing arithmetic, particularly tiny R.
+pub(crate) fn near_unit_return(reflected: f64, nonreturn: f64) -> f64 {
+    const BOUNDARY: f64 = 1. / (1_u64 << 26) as f64;
+    if reflected >= 1. - BOUNDARY || nonreturn <= BOUNDARY { 1. - nonreturn } else { reflected }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Backed {
     reflected: f64,
@@ -536,6 +547,7 @@ fn backed(b: Band, rho: f64) -> Result<Backed, Error> {
     if (reflected + film_loss + ground_loss - 1.).abs() > 8. * EPS {
         return Err(Error::NonPhysical);
     }
+    let reflected = near_unit_return(reflected, film_loss + ground_loss);
     Ok(Backed { reflected, film_loss, ground_loss })
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -1090,6 +1102,39 @@ mod tests {
         let min_absorber = film(&coeff(min, 0.), 1., &[0.; N]).unwrap();
         assert_eq!(min_absorber.bands[0].absorption, min);
         eprintln!("PIGMENT DIRECT ABSORPTION EXECUTED zero, subnormal, exact prior R/T and backed reflection");
+    }
+
+    #[test]
+    fn pigment_spectral_near_unit_backed_return_retains_combined_direct_loss() {
+        let k = 2_f64.powi(-55);
+        let half = film(&coeff(k, 0.), 1., &[1.; N]).unwrap();
+        let full = film(&coeff(k, 0.), 2., &[1.; N]).unwrap();
+        // Each transmission rounds to one. Reconstructing the backed
+        // return from its rounded product used to report one for both.
+        assert_eq!(half.bands[0].transmittance, 1.);
+        assert_eq!(full.bands[0].transmittance, 1.);
+        assert_eq!(half.reflectance, [1.; N]);
+        assert_eq!(half.film_absorption, [2_f64.powi(-54); N]);
+        // Independent pure absorption over a mirror: exp(-2 K d);
+        // total nonreturn is -expm1(-2 K d), not 1 - rounded R.
+        let exact_return = (-4. * k).exp();
+        let exact_nonreturn = -(-4. * k).exp_m1();
+        assert_eq!(exact_return, 1_f64.next_down());
+        assert_eq!(full.reflectance, [exact_return; N]);
+        assert_eq!(full.film_absorption, [exact_nonreturn; N]);
+        assert_eq!(full.backing_absorption, [0.; N]);
+
+        let clear = slab(0., 0., 0.).unwrap();
+        for rho in [0., f64::from_bits(1), 0.37, 0.75, 1_f64.next_down(), 1.] {
+            let f = backed(clear, rho).unwrap();
+            assert_eq!(f.reflected.to_bits(), rho.to_bits());
+            assert_eq!(f.film_loss, 0.);
+            assert_eq!(f.ground_loss, 1. - rho);
+        }
+        for (r, loss) in [(0.37, 0.63), (0.75, 0.25), (0., 1.)] {
+            assert_eq!(near_unit_return(r, loss).to_bits(), r.to_bits());
+        }
+        eprintln!("PIGMENT NEAR UNIT BACKED RETURN EXECUTED exact direct-loss boundary and ordinary controls");
     }
 
     fn drawdown(c: &Coefficients, thickness: f64, dark: Spectrum, light: Spectrum) -> Drawdown {
