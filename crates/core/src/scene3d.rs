@@ -1100,6 +1100,14 @@ pub(crate) struct Scene {
     /// The redraws of the screen's canvas there had been when the stroke was last carried onto the
     /// model; none before its first time.
     carried_at: Option<u64>,
+    /// The producer whose tentative reached tiles and screen checkpoint
+    /// have not yet been proved. Neither is a consumption receipt.
+    pending_color: Option<PendingColorCarry>,
+    color_recovering: bool,
+    #[cfg(test)]
+    refuse_color_projection: bool,
+    #[cfg(test)]
+    former_unproved_color_carry: bool,
     /// Exact bindings most recently published to this view, by immutable part and
     /// Color/Roughness/Metallic. Desktop copies this immutable receipt without
     /// scanning or retaining any of the GPU textures themselves.
@@ -1388,6 +1396,21 @@ impl PictureOwner {
     }
 }
 
+/// An exact tentative Color producer. The screen checkpoint is
+/// advanced only when its own external commands are proved.
+struct PendingColorCarry {
+    owner: (u64, u64, usize, usize),
+    at: u64,
+    parts: Vec<IRect>,
+    proof: menrva_gpu::PendingProduction,
+}
+
+enum ColorCarryStatus {
+    Ready { parts: Vec<IRect>, again: bool },
+    Waiting,
+    Refused { retry: bool, terminal: bool },
+}
+
 /// A picture being placed on a model, shown as it lands, a stroke on its own new layer until it
 /// is kept.
 struct PlacedPicture {
@@ -1609,6 +1632,12 @@ impl Scene {
             screen: None,
             bounds: IRect::EMPTY,
             carried_at: None,
+            pending_color: None,
+            color_recovering: false,
+            #[cfg(test)]
+            refuse_color_projection: false,
+            #[cfg(test)]
+            former_unproved_color_carry: false,
             composites_shown,
             paint_through: false,
             flat: false,
@@ -5165,6 +5194,12 @@ impl State {
     /// A stroke begins on the model: built in window pixels, drawn on the screen's canvas and
     /// carried onto the current texture set's layer.
     pub(crate) fn scene_stroke_begin(&mut self, pointer: PointerKind, samples: &[PenSample]) {
+        if self.scene.as_ref().is_some_and(|s| s.stroking && s.ending) {
+            self.carry_stroke();
+            if self.scene.as_ref().is_some_and(|s| s.stroking && s.ending) {
+                return;
+            }
+        }
         let current = self.doc.current();
         if self.doc.unseen(current).is_some()
             || self
@@ -5308,6 +5343,11 @@ impl State {
         screen.add_stamps(&stamps);
         scene.bounds = bounds_of(&stamps);
         scene.carried_at = None;
+        scene.pending_color = None;
+        scene.color_recovering = false;
+        if let Some(view) = scene.view.as_mut() {
+            view.invalidate_carried_stroke();
+        }
         scene.stroking = true;
         scene.ending = false;
         if let Some(canvas) = self.canvas.as_mut() {
@@ -5434,6 +5474,12 @@ impl State {
         scene.stroking = false;
         scene.ending = false;
         scene.laying = None;
+        scene.pending_color = None;
+        scene.carried_at = None;
+        scene.color_recovering = false;
+        if let Some(view) = scene.view.as_mut() {
+            view.invalidate_carried_stroke();
+        }
         if let Some((_, screen)) = scene.screen.as_mut() {
             // Screen stamps themselves are queued; their next render
             // orders the cancel before any new stamps are projected.
@@ -5515,37 +5561,36 @@ impl State {
         if !scene.stroking {
             return;
         }
-        scene.tell_view_what_takes_paint();
-        let (Some((screen_doc, screen)), Some(view), Some(canvas)) =
-            (scene.screen.as_mut(), scene.view.as_mut(), self.canvas.as_mut())
-        else {
-            return;
+        let Some(canvas) = self.canvas.as_mut() else { return };
+        let parts = match prepare_color_carry(gpu, scene, canvas, size) {
+            ColorCarryStatus::Ready { parts, again } => {
+                self.needs_frame |= again;
+                parts
+            }
+            ColorCarryStatus::Waiting => {
+                self.needs_frame = true;
+                return;
+            }
+            ColorCarryStatus::Refused { retry, terminal } => {
+                if scene.ending || terminal {
+                    // Never leave a refused final projection available
+                    // for a later generic layer command to commit.
+                    self.scene_stroke_cancel();
+                    self.crop_edit.failure.get_or_insert_with(|| {
+                        crate::tr("The model stroke could not be kept because its projection did not complete.")
+                            .to_owned()
+                    });
+                } else {
+                    self.needs_frame |= retry;
+                }
+                return;
+            }
         };
-        screen.render(gpu, screen_doc, None);
-        view.paint_through = scene.paint_through;
-        view.within = canvas.selection_view().cloned();
-        let mut encoder =
-            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D stroke") });
-        let seen = screen.layer_view(screen_doc.current());
-        let (stroke, was) = match (scene.laying.as_ref(), seen) {
-            (Some(was), Some(now)) => (now, Some(was)),
-            _ => (screen.stroke_view(), None),
-        };
-        // only what the screen's stroke has changed since the last frame is carried on again (what it
-        // hasn't shown yet too)
-        let together = |parts: Vec<IRect>| parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part));
-        let waiting = screen.waiting_to_composite();
-        let fresh = scene
-            .carried_at
-            .map(|at| screen.composited_since(at).map_or(scene.bounds, |parts| together(parts).union(waiting)));
-        scene.carried_at = Some(screen.composites());
-        let carry = StrokeCarry { part: scene.current, stroke, was, size, bounds: scene.bounds, fresh };
-        let parts = view.carry_stroke(gpu, &mut encoder, &carry, canvas.stroke_target());
-        gpu.queue.submit([encoder.finish()]);
-        canvas.stroke_drawn_in(&parts);
         if parts.is_empty() && !scene.ending {
             return;
         }
+        let (Some((screen_doc, screen)), Some(view)) = (scene.screen.as_mut(), scene.view.as_mut()) else { return };
+        let together = |parts: Vec<IRect>| parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part));
         // as the pen lifts, where the stroke really reached in the texture (the colour, roughness
         // and metalness the same): each canvas's undo step keeps only that, not all the texels
         // whose triangles lie under it on the screen (every one of them, where faces share a
@@ -5617,6 +5662,9 @@ impl State {
             scene.stroking = false;
             scene.ending = false;
             scene.laying = None;
+            scene.pending_color = None;
+            scene.carried_at = None;
+            scene.color_recovering = false;
             // The real canvases have committed/trimmed their steps. Do not evict a different
             // part or a step retained only in a material channel (including redo).
             scene.prune_joint_steps(part, Some(canvas));
@@ -5867,6 +5915,170 @@ impl State {
             });
         }
     }
+}
+
+/// Carries actual Color into the shared stroke target. Its incremental
+/// screen and geometry checkpoints become usable only after the producer
+/// proves its own commands. The linked material and final footprint may
+/// consume only a Ready result, never a speculative preview.
+fn prepare_color_carry(gpu: &Gpu, scene: &mut Scene, canvas: &mut Canvas, size: (u32, u32)) -> ColorCarryStatus {
+    scene.tell_view_what_takes_paint();
+    let (Some((screen_doc, screen)), Some(view)) = (scene.screen.as_mut(), scene.view.as_mut()) else {
+        return ColorCarryStatus::Waiting;
+    };
+    screen.render(gpu, screen_doc, None);
+    view.paint_through = scene.paint_through;
+    view.within = canvas.selection_view().cloned();
+    let seen = screen.layer_view(screen_doc.current());
+    let (stroke, was) = match (scene.laying.as_ref(), seen) {
+        (Some(was), Some(now)) => (now, Some(was)),
+        _ => (screen.stroke_view(), None),
+    };
+    let owner = (canvas.id(), screen.id(), scene.current, scene.channel);
+    let at = screen.composites();
+    let waiting = screen.waiting_to_composite();
+    let bounds = scene.bounds;
+    let fresh = |before: Option<u64>| {
+        before.map(|at| {
+            screen.composited_since(at).map_or(bounds, |parts| parts.iter().fold(waiting, |all, part| all.union(*part)))
+        })
+    };
+    let encoder = || gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D stroke") });
+
+    #[cfg(test)]
+    if scene.former_unproved_color_carry {
+        // Native witness: the former actual external submission and
+        // both eagerly published checkpoints, not a simulated lost dab.
+        let carry = StrokeCarry { part: scene.current, stroke, was, size, bounds, fresh: fresh(scene.carried_at) };
+        scene.carried_at = Some(at);
+        let mut e = encoder();
+        let parts = view.carry_stroke(gpu, &mut e, &carry, canvas.stroke_target());
+        gpu.refuse_work(scene.refuse_color_projection);
+        gpu.queue.submit([e.finish()]);
+        gpu.refuse_work(false);
+        canvas.stroke_drawn_in(&parts);
+        return ColorCarryStatus::Ready { parts, again: false };
+    }
+
+    let mut unshown = IRect::EMPTY;
+    if let Some(pending) = scene.pending_color.take() {
+        if pending.owner != owner {
+            scene.carried_at = None;
+            view.invalidate_carried_stroke();
+            return ColorCarryStatus::Refused { retry: false, terminal: true };
+        }
+        let result = if scene.ending {
+            pending.proof.finish(gpu).map(|()| menrva_gpu::ProductionPoll::Proven)
+        } else {
+            pending.proof.poll(gpu)
+        };
+        match result {
+            Ok(menrva_gpu::ProductionPoll::Proven) => {
+                scene.carried_at = Some(pending.at);
+                scene.color_recovering = false;
+                if !scene.ending && view.carried_matches_landing(scene.current, size) {
+                    // Consume this now-proved coverage before the next
+                    // external projection can overwrite the target. If
+                    // screen stamps accumulated while it was pending,
+                    // their exact changes start at this checkpoint.
+                    return ColorCarryStatus::Ready { parts: pending.parts, again: true };
+                }
+                // The final screen or a changed landing still needs
+                // its current projection; checked carry detects both.
+                // A recovered full dirty receipt also covers material
+                // pixels from earlier failed landings; do not lose it
+                // when the pose changes again before material consumes it.
+                unshown = pending.parts.iter().fold(IRect::EMPTY, |all, r| all.union(*r));
+            }
+            Ok(menrva_gpu::ProductionPoll::Pending(proof)) => {
+                scene.pending_color = Some(PendingColorCarry { owner, at: pending.at, parts: pending.parts, proof });
+                return ColorCarryStatus::Waiting;
+            }
+            Err(e) => {
+                log::warn!("projected Color was not proved: {e}");
+                let retry = scene.ending || !scene.color_recovering;
+                scene.carried_at = None;
+                view.invalidate_carried_stroke();
+                scene.color_recovering = true;
+                if !retry {
+                    return ColorCarryStatus::Refused { retry: false, terminal: false };
+                }
+            }
+        }
+    }
+
+    // Final publication may try the whole accumulated screen once more
+    // after a refused producer. Ordinary preview never blocks waiting
+    // and may retry when the next normal frame or pen sample arrives.
+    let attempts = if scene.ending { 2 } else { 1 };
+    for _ in 0..attempts {
+        let carry = StrokeCarry { part: scene.current, stroke, was, size, bounds, fresh: fresh(scene.carried_at) };
+        let mut e = encoder();
+        let Some(projection) = view.carry_stroke_checked(gpu, &mut e, &carry, canvas.stroke_target()) else {
+            let retry = !scene.color_recovering;
+            scene.carried_at = None;
+            view.invalidate_carried_stroke();
+            scene.color_recovering = true;
+            return ColorCarryStatus::Refused { retry, terminal: false };
+        };
+        if !projection.drew {
+            // The already proved identical landing needs no new GPU
+            // work; advancing its unchanged/outside screen is safe.
+            scene.carried_at = Some(at);
+            let parts = if unshown.is_empty() { projection.parts } else { vec![unshown] };
+            return ColorCarryStatus::Ready { parts, again: false };
+        }
+        // A refused previous attempt may have left a speculative
+        // composite elsewhere. Full recovery clears and redraws the
+        // current accumulated screen, and dirties the old preview too.
+        let parts = if scene.color_recovering {
+            vec![IRect::from_size(view.texture_size(), view.texture_size())]
+        } else if !unshown.is_empty() {
+            vec![projection.parts.iter().fold(unshown, |all, r| all.union(*r))]
+        } else {
+            projection.parts
+        };
+        #[cfg(test)]
+        if scene.refuse_color_projection {
+            gpu.refuse_work(true);
+        }
+        let result = if scene.ending {
+            gpu.submit_proved(e).map(|()| menrva_gpu::ProductionPoll::Proven)
+        } else {
+            gpu.submit_pending_proof(e).and_then(|p| p.poll(gpu))
+        };
+        #[cfg(test)]
+        if scene.refuse_color_projection {
+            gpu.refuse_work(false);
+        }
+        match result {
+            Ok(menrva_gpu::ProductionPoll::Proven) => {
+                scene.carried_at = Some(at);
+                scene.color_recovering = false;
+                canvas.stroke_drawn_in(&parts);
+                return ColorCarryStatus::Ready { parts, again: false };
+            }
+            Ok(menrva_gpu::ProductionPoll::Pending(proof)) => {
+                // A speculative Color preview may appear in the normal
+                // queued composite, but no linked output or history can
+                // consume it until this receipt is verified.
+                canvas.stroke_drawn_in(&parts);
+                scene.pending_color = Some(PendingColorCarry { owner, at, parts, proof });
+                return ColorCarryStatus::Waiting;
+            }
+            Err(e) => {
+                log::warn!("could not start or prove projected Color: {e}");
+                let retry = !scene.color_recovering;
+                scene.carried_at = None;
+                view.invalidate_carried_stroke();
+                scene.color_recovering = true;
+                if !scene.ending {
+                    return ColorCarryStatus::Refused { retry, terminal: false };
+                }
+            }
+        }
+    }
+    ColorCarryStatus::Refused { retry: false, terminal: true }
 }
 
 /// A stroke's grain fixed to the canvas read along the model's three axes into the current
@@ -10199,6 +10411,203 @@ mod tests {
     }
 
     #[test]
+    fn native_refused_color_checkpoint_retries_unchanged_and_disjoint_accumulated_paint() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE MODEL COLOR PROJECTION PROOF");
+        };
+        let setup = |whole: bool, former: bool| {
+            let s =
+                CanvasSession::open_model(TWO_MESHES.into(), "two.obj".into(), Vec::new(), "Two".into(), 128).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            s.set_model_channel(1);
+            s.set_model_channel(2);
+            s.set_model_channel(0);
+            frame(&s, 200);
+            {
+                let mut st = s.shared.lock();
+                st.color = [0.15, 0.25, 0.9];
+                st.strokes = 20;
+                let (set, index) = st.brush_ref(st.tool);
+                let b = &mut st.library[set].brushes[index];
+                b.set_setting("roughness_amount", 0.2);
+                b.set_setting("metallic_amount", 0.8);
+                let sc = st.scene.as_mut().unwrap();
+                sc.former_unproved_color_carry = former;
+                sc.view.as_mut().unwrap().carry_whole_each_time(whole);
+            }
+            s
+        };
+        let paint = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let mut pixels =
+                [st.canvas.as_ref().unwrap().read_layer(&gpu, st.doc.current()).unwrap(), Vec::new(), Vec::new()];
+            for (k, set) in sc.channels[sc.current].iter().enumerate() {
+                let set = set.as_ref().unwrap();
+                pixels[k + 1] = set.canvas.as_ref().unwrap().read_layer(&gpu, set.doc.current()).unwrap();
+            }
+            pixels
+        };
+        let steps = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let pair = &sc.channels[sc.current];
+            [
+                st.canvas.as_ref().unwrap().steps_made(),
+                pair[0].as_ref().unwrap().canvas.as_ref().unwrap().steps_made(),
+                pair[1].as_ref().unwrap().canvas.as_ref().unwrap().steps_made(),
+            ]
+        };
+        let projection = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let c = st.canvas.as_ref().unwrap();
+            if c.stroke_format() == wgpu::TextureFormat::Rgba8Unorm {
+                let (w, h) = c.size();
+                menrva_gpu::read_texture(&gpu, c.stroke_view().texture(), w, h).unwrap()
+            } else {
+                c.stroke_floats(&gpu).unwrap().into_iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect()
+            }
+        };
+        let settle_preview = |s: &CanvasSession| {
+            // Real production commands, deterministic completion for the
+            // fixture only. Production preview never waits in this loop.
+            for _ in 0..6 {
+                gpu.wait().unwrap();
+                let mut st = s.shared.lock();
+                st.carry_stroke();
+                let sc = st.scene.as_ref().unwrap();
+                if sc.carried_at.is_some() && sc.pending_color.is_none() {
+                    return;
+                }
+            }
+            panic!("native Color retry did not produce its current receipt");
+        };
+        let run = |whole: bool, former: bool, refuse_first: bool, second: bool| {
+            let s = setup(whole, former);
+            let initial = paint(&s);
+            let before = steps(&s);
+            let at = {
+                let mut st = s.shared.lock();
+                st.scene_stroke_begin(PointerKind::Stylus, &[sample(55.0, 82.0, 0.0)]);
+                st.scene_stroke_add(&[sample(64.0, 82.0, 50.0)], false);
+                st.scene.as_mut().unwrap().refuse_color_projection = refuse_first;
+                st.carry_stroke();
+                st.scene.as_mut().unwrap().refuse_color_projection = false;
+                st.scene.as_ref().unwrap().screen.as_ref().unwrap().1.composites()
+            };
+            if refuse_first {
+                assert_eq!(paint(&s), initial);
+                assert_eq!(steps(&s), before);
+            }
+            // No new dab at all. The former checkpoint treats this
+            // unchanged screen as empty fresh work; the corrected one
+            // must recover from the entire already rendered screen.
+            {
+                let st = s.shared.lock();
+                let screen = &st.scene.as_ref().unwrap().screen.as_ref().unwrap().1;
+                assert_eq!(screen.composited_since(at), Some(Vec::new()));
+                assert!(screen.waiting_to_composite().is_empty());
+            }
+            settle_preview(&s);
+            {
+                let st = s.shared.lock();
+                let sc = st.scene.as_ref().unwrap();
+                assert_eq!(sc.screen.as_ref().unwrap().1.composites(), at);
+                assert_eq!(sc.carried_at, Some(at));
+            }
+            let first = projection(&s);
+            let first_right = s
+                .shared
+                .lock()
+                .scene
+                .as_ref()
+                .unwrap()
+                .view
+                .as_ref()
+                .unwrap()
+                .carried_parts()
+                .iter()
+                .map(|r| r.x1)
+                .max()
+                .unwrap_or(0);
+            if second {
+                {
+                    let mut st = s.shared.lock();
+                    st.scene_stroke_add(&[sample(136.0, 116.0, 100.0), sample(150.0, 116.0, 150.0)], false);
+                    st.carry_stroke();
+                }
+                settle_preview(&s);
+                let st = s.shared.lock();
+                assert!(
+                    st.scene
+                        .as_ref()
+                        .unwrap()
+                        .view
+                        .as_ref()
+                        .unwrap()
+                        .carried_parts()
+                        .iter()
+                        .any(|r| r.x1 > first_right),
+                    "the second screen dab adds actual disjoint UV reach"
+                );
+            }
+            let accumulated = projection(&s);
+            {
+                let mut st = s.shared.lock();
+                st.scene_stroke_add(&[], true);
+                assert!(!st.scene.as_ref().unwrap().stroking && st.stroke.is_none());
+            }
+            let after = paint(&s);
+            if !former {
+                for k in 0..3 {
+                    assert_ne!(after[k], initial[k], "actual channel {k} changed");
+                    assert_eq!(steps(&s)[k], before[k] + 1);
+                }
+                assert!(s.undo().is_some());
+                assert_eq!(paint(&s), initial);
+                assert!(s.redo().is_some());
+                assert_eq!(paint(&s), after);
+            }
+            (initial, first, accumulated, after)
+        };
+        for second in [false, true] {
+            let clean = run(true, false, false, second);
+            let old = run(false, true, true, second);
+            assert_eq!(old.0, clean.0);
+            assert_ne!(old.1, clean.1, "actual old unchanged-screen retry lost the first Color projection");
+            let current = run(false, false, true, second);
+            assert_eq!(
+                current, clean,
+                "recovered projection, accumulated Color and all raw linked maps equal whole carry"
+            );
+        }
+
+        // A sustained refusal at the actual lift cannot leave a partial
+        // linked step, or an open unproved stroke for unrelated commands.
+        let final_refusal = setup(false, false);
+        let initial = paint(&final_refusal);
+        let before = steps(&final_refusal);
+        {
+            let mut st = final_refusal.shared.lock();
+            st.scene_stroke_begin(PointerKind::Stylus, &[sample(55.0, 82.0, 0.0)]);
+            st.scene.as_mut().unwrap().refuse_color_projection = true;
+            st.scene_stroke_add(&[sample(70.0, 82.0, 50.0)], true);
+            st.scene.as_mut().unwrap().refuse_color_projection = false;
+            assert!(!st.scene.as_ref().unwrap().stroking && st.stroke.is_none());
+            assert!(!st.canvas.as_ref().unwrap().has_stroke());
+        }
+        assert_eq!(paint(&final_refusal), initial);
+        assert_eq!(steps(&final_refusal), before);
+        assert!(final_refusal.take_failure().is_some());
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn native_cancelled_model_projection_cannot_clear_next_linked_stroke() {
         let Ok(gpu) = Gpu::headless() else {
             return eprintln!("SKIPPED NATIVE CANCELLED SHARED MODEL STROKE");
@@ -10286,7 +10695,12 @@ mod tests {
                     // Actual nonempty A hits the externally shared Color
                     // and material stroke textures before it is canceled.
                     st.carry_stroke();
+                    gpu.wait().unwrap();
+                    if st.scene.as_ref().unwrap().pending_color.is_some() {
+                        st.carry_stroke();
+                    }
                     let scene = st.scene.as_ref().unwrap();
+                    assert!(scene.pending_color.is_none() && scene.carried_at.is_some());
                     assert!(scene.stroking && scene.material_paint.is_some());
                     assert!(has_projection(st.canvas.as_ref().unwrap()));
                     let pair = &scene.channels[scene.current];

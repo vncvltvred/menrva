@@ -205,6 +205,14 @@ pub struct StrokeCarry<'a> {
     pub fresh: Option<IRect>,
 }
 
+/// What an admitted incremental stroke encoded. An unchanged empty
+/// fresh region can legitimately encode nothing, whereas a failed
+/// projection returns no receipt.
+pub struct ProjectedCarry {
+    pub parts: Vec<IRect>,
+    pub drew: bool,
+}
+
 /// Where a stroke is carried on, not to all of the texture: `parts` of it (none meeting another),
 /// the rest left as it is, or cleared if it is carried `afresh`.
 #[derive(Clone, Copy)]
@@ -2724,20 +2732,33 @@ impl MeshView {
         carry: &StrokeCarry<'_>,
         target: &wgpu::TextureView,
     ) -> Vec<IRect> {
+        self.carry_stroke_checked(gpu, encoder, carry, target).map_or_else(Vec::new, |p| p.parts)
+    }
+
+    /// Same actual projection, with encoding admission and the
+    /// distinction between a true no-op and a failed production.
+    /// The caller must still prove the external submission before
+    /// consuming the tentative carried tiles.
+    pub fn carry_stroke_checked(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        carry: &StrokeCarry<'_>,
+        target: &wgpu::TextureView,
+    ) -> Option<ProjectedCarry> {
         let size = (carry.size.0.max(1), carry.size.1.max(1));
         let carried = carry.was.map_or(Carried::Stroke, Carried::Laid);
         let part = carry.part;
-        let view_proj = self.orbit.view_proj(size.0 as f32 / size.1 as f32);
-        let (painted, shown) = self.projection_ranges(part);
-        let landing =
-            Landing { view_proj, size, part, painted, shown, through: self.paint_through, within: self.within.clone() };
+        let landing = self.stroke_landing(part, size);
         let before = self.carried.take().filter(|_| carry.fresh.is_some());
         if self.carries_whole {
-            let reach = self.carry_whole(gpu, encoder, part, carry.stroke, carry.bounds, size, target, carried);
+            let reach =
+                self.carry_whole_checked(gpu, encoder, part, carry.stroke, carry.bounds, size, target, carried)?;
             let mut squares = self.no_squares();
             self.mark_squares(&mut squares, reach);
             self.carried = Some((landing, squares));
-            return if reach.is_empty() { Vec::new() } else { vec![reach] };
+            let parts = if reach.is_empty() { Vec::new() } else { vec![reach] };
+            return Some(ProjectedCarry { parts, drew: true });
         }
         let (again, all, afresh) = match (carry.fresh, before) {
             (Some(fresh), Some((was, reached))) if was == landing => {
@@ -2756,12 +2777,36 @@ impl MeshView {
             }
         };
         let parts = self.square_parts(&again);
-        self.carried = Some((landing, all));
-        if afresh || !parts.is_empty() {
+        let drew = afresh || !parts.is_empty();
+        if drew {
             let only = Only { parts: &parts, afresh };
-            self.project_into(gpu, encoder, part, carry.stroke, size, target, carried, Some(only));
+            if !self.project_into(gpu, encoder, part, carry.stroke, size, target, carried, Some(only)) {
+                return None;
+            }
         }
-        parts
+        self.carried = Some((landing, all));
+        Some(ProjectedCarry { parts, drew })
+    }
+
+    fn stroke_landing(&mut self, part: usize, size: (u32, u32)) -> Landing {
+        let size = (size.0.max(1), size.1.max(1));
+        let view_proj = self.orbit.view_proj(size.0 as f32 / size.1 as f32);
+        let (painted, shown) = self.projection_ranges(part);
+        Landing { view_proj, size, part, painted, shown, through: self.paint_through, within: self.within.clone() }
+    }
+
+    /// Whether the completed projection still belongs to this exact
+    /// current landing. A changed landing must be carried again before
+    /// any linked material consumes its Color coverage.
+    pub fn carried_matches_landing(&mut self, part: usize, size: (u32, u32)) -> bool {
+        let landing = self.stroke_landing(part, size);
+        self.carried.as_ref().is_some_and(|(was, _)| *was == landing)
+    }
+
+    /// A failed external producer must retire the tentative reached
+    /// tiles. Its next carry starts from all current screen paint.
+    pub fn invalidate_carried_stroke(&mut self) {
+        self.carried = None;
     }
 
     /// The parts of its texture the stroke being carried on has reached so far, none meeting
