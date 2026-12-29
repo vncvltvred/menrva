@@ -731,12 +731,73 @@ impl Port {
 // BEGIN GPUI
 use crate::paint_controls::Buttons;
 use crate::panel_chrome::PanelTokens;
+use crate::view_study_reference::REFERENCE_PAIR_BASIS;
 use gpui::{Div, Role, ScrollHandle, Stateful, Window, div, prelude::*, rgb};
+use menrva_core::ViewStudy;
 use menrva_core::scientific_analysis::{Encoding, Region, RegionSummary};
+use reference::ReferenceStudy;
+
+/// The desktop study's independent starting pair. Mounted paint controls
+/// have button receipts only. Keep the source read-only, with no text or
+/// clipboard route, and never read an artwork or brush as an implicit input.
+mod reference {
+    use crate::view_study_reference::{ReferencePair, ReferencePairError};
+    use menrva_core::ViewStudy;
+
+    const INPUT: [&str; 2] = ["A84636", "506F3E"];
+
+    pub(super) struct ReferenceStudy {
+        pub mode: ViewStudy,
+        pub result: Result<ReferencePair, ReferencePairError>,
+    }
+    impl ReferenceStudy {
+        pub fn new(mode: ViewStudy) -> Self {
+            let [first, second] = INPUT;
+            Self { mode, result: ReferencePair::parse(mode, first, second) }
+        }
+        pub fn select(&mut self, mode: ViewStudy) {
+            if self.mode != mode {
+                *self = Self::new(mode);
+            }
+        }
+    }
+
+    pub(super) fn comparison(pair: ReferencePair) -> [String; 2] {
+        [
+            format!("Before · Display ΔE00 {}", pair.before_delta_e00),
+            format!("After · Display ΔE00 {}", pair.after_delta_e00),
+        ]
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn mode_changes_always_start_from_the_original_desktop_codes() -> Result<(), ReferencePairError> {
+            let mut study = ReferenceStudy::new(ViewStudy::Off);
+            for mode in ViewStudy::ALL.into_iter().chain(ViewStudy::ALL.into_iter().rev()) {
+                study.select(mode);
+                let pair = study.result?;
+                assert_eq!(study.mode, mode);
+                assert_eq!(pair, ReferencePair::parse(mode, "A84636", "506F3E")?);
+                assert_eq!(pair.original_srgb, [0xa84636, 0x506f3e]);
+                let [before, after] = comparison(pair);
+                assert_eq!(before, format!("Before · Display ΔE00 {}", pair.before_delta_e00));
+                assert_eq!(after, format!("After · Display ΔE00 {}", pair.after_delta_e00));
+            }
+            let normal = study.result?;
+            assert_eq!(normal.mode, ViewStudy::Off);
+            assert_eq!(normal.model_srgb, normal.original_srgb);
+            assert_eq!(normal.after_delta_e00, normal.before_delta_e00);
+            Ok(())
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     Value,
+    Reference,
     Atlas,
     Material,
 }
@@ -744,6 +805,7 @@ impl Section {
     fn title(self) -> &'static str {
         match self {
             Self::Value => "Value and contrast",
+            Self::Reference => "View study · sRGB pair",
             Self::Atlas => "Munsell source",
             Self::Material => "Spectral cell",
         }
@@ -752,6 +814,7 @@ impl Section {
 #[derive(Clone, Copy)]
 pub(crate) enum Action {
     Fold(Section),
+    ReferenceMode(ViewStudy),
     Areas(Areas),
     Ground(Ground),
     Read(Study),
@@ -767,6 +830,7 @@ impl gpui::EventEmitter<StudyRequested> for ScienceStudio {}
 pub struct ScienceStudio {
     port: Port,
     section: Option<Section>,
+    reference: ReferenceStudy,
     areas: Areas,
     ground: Ground,
     notice: Option<&'static str>,
@@ -824,6 +888,7 @@ impl ScienceStudio {
         Self {
             port,
             section: Some(Section::Value),
+            reference: ReferenceStudy::new(ViewStudy::Off),
             areas: Areas::Full,
             ground: Ground::Coverage,
             notice: None,
@@ -850,6 +915,7 @@ impl ScienceStudio {
     pub(crate) fn act(&mut self, a: Action, cx: &mut Context<Self>) {
         match a {
             Action::Fold(section) => self.section = (self.section != Some(section)).then_some(section),
+            Action::ReferenceMode(mode) => self.reference.select(mode),
             Action::Areas(areas) => self.areas = areas,
             Action::Ground(ground) => self.ground = ground,
             Action::Read(study) => {
@@ -911,6 +977,55 @@ impl ScienceStudio {
         }
         .aria_selected(selected)
         .child(if selected { format!("✓ {label}") } else { label })
+    }
+
+    fn reference_pair(&self, cx: &Buttons<'_, '_, Self>) -> Div {
+        let mut modes = row();
+        for mode in ViewStudy::ALL {
+            modes = modes.child(self.button(
+                format!("reference-mode-{}", mode as u8),
+                mode.label(),
+                Action::ReferenceMode(mode),
+                self.reference.mode == mode,
+                cx,
+            ));
+        }
+        let mut pane =
+            column().child(self.note("Read-only desktop example. The mode affects this pair only.")).child(modes);
+        let pair = match self.reference.result {
+            Ok(pair) => pair,
+            Err(reason) => return pane.child(self.note(reason.to_string()).text_color(rgb(self.colors.error))),
+        };
+        let swatches = |[a, b]: [u32; 2]| {
+            let mut line = row();
+            for (label, code) in [("A", a), ("B", b)] {
+                line = line.child(
+                    row()
+                        .child(
+                            div()
+                                .w(gpui::px(20.))
+                                .h(gpui::px(20.))
+                                .border_1()
+                                .border_color(rgb(self.colors.divider))
+                                .bg(rgb(code)),
+                        )
+                        .child(format!("{label} #{code:06X}")),
+                );
+            }
+            line
+        };
+        let [before, after] = reference::comparison(pair);
+        pane = pane
+            .child("Original · sRGB")
+            .child(swatches(pair.original_srgb))
+            .child(self.note(before))
+            .child(format!("Model · {} · sRGB", pair.mode.label()))
+            .child(swatches(pair.model_srgb))
+            .child(self.note(after));
+        if matches!(pair.mode, ViewStudy::Tritan50 | ViewStudy::Tritan100) {
+            pane = pane.child(self.note("Tritan anomaly is approximate at both severities."));
+        }
+        pane.child(self.note(REFERENCE_PAIR_BASIS))
     }
 
     fn regions(&self, v: &Available, cx: &Buttons<'_, '_, Self>) -> Div {
@@ -1171,7 +1286,7 @@ impl ScienceStudio {
                 doc.title, doc.profile, doc.material.layer, doc.edits, doc.revision
             )))
             .child(self.note("Read-only · no calibration or physical measurement."));
-        for section in [Section::Value, Section::Atlas, Section::Material] {
+        for section in [Section::Value, Section::Reference, Section::Atlas, Section::Material] {
             let open = self.section == Some(section);
             let title = section.title();
             body = body.child(
@@ -1188,6 +1303,7 @@ impl ScienceStudio {
             if open {
                 body = body.child(match section {
                     Section::Value => self.regions(v, cx),
+                    Section::Reference => self.reference_pair(cx),
                     Section::Atlas => self.atlas(v),
                     Section::Material => self.material(v, cx),
                 });
@@ -1218,6 +1334,34 @@ impl ScienceStudio {
 mod session_tests {
     use super::*;
     use crate::canvas_adapter::CanvasInputOwner;
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    fn reference_widgets_are_shared_buttons_without_worker_requests() -> Result<(), String> {
+        let s = CanvasSession::new(8, 8);
+        let (_owner, token) = CanvasInputOwner::new(s.clone(), 8, 16).map_err(|e| format!("{e:?}"))?;
+        let input = Inputs { session: &s, token, colour: None, reference_index: 0, chosen_pixel: None };
+        let before = (s.color(), s.edits(), s.current_brush());
+        let (mut host, port) = Host::open(input);
+        let mut studio = ScienceStudio::new(port, PanelTokens::DARK);
+        studio.section = Some(Section::Reference);
+        let labels = std::cell::RefCell::new(Vec::new());
+        let _ = studio.content(
+            div().id("science-studio"),
+            &Buttons::Shared(&|base, key, label, _| {
+                labels.borrow_mut().push(label);
+                base.id(key)
+            }),
+        );
+        let labels = labels.into_inner();
+        for mode in ViewStudy::ALL {
+            assert_eq!(labels.iter().filter(|label| label.as_str() == mode.label()).count(), 1);
+        }
+        assert!(!studio.pending());
+        assert!(host.poll(input, true).map_err(|e| format!("{e:?}"))?.is_none());
+        assert_eq!(before, (s.color(), s.edits(), s.current_brush()));
+        Ok(())
+    }
 
     #[test]
     fn regional_press_readback_does_not_claim_a_verified_proof() {

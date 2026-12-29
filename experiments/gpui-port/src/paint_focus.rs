@@ -63,6 +63,7 @@ impl Choice {
             Payload::Science(StudyAction::Fold(_)) => "study.group",
             Payload::Science(StudyAction::Areas(_)) => "study.area",
             Payload::Science(StudyAction::Ground(_)) => "study.ground",
+            Payload::Science(StudyAction::ReferenceMode(_)) => "study.reference_mode",
             Payload::Science(StudyAction::Read(_)) => "study.sample",
         };
         // For focus continuity only. A duplicate key/hash rejects the
@@ -485,6 +486,41 @@ mod tests {
                     Payload::Inspect(Action::Send(crate::paint_controls::Intent::Colour(ColourIntent::Swatch(2))))
                 )),
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn all_reference_modes_have_distinct_receipts_and_reject_replaced_views() -> Result<(), FocusError> {
+        use menrva_core::ViewStudy;
+        let bank = Publications::default();
+        let make = || {
+            let entries = ViewStudy::ALL
+                .into_iter()
+                .map(|mode| {
+                    (
+                        format!("reference-mode-{}", mode as u8),
+                        mode.label().to_owned(),
+                        Choice::study(StudyAction::ReferenceMode(mode)),
+                    )
+                })
+                .collect();
+            View::build(Panel::ScientificStudy, stamp(), 10, &bank, entries)
+        };
+        let Mounted { view, contribution } = make()?;
+        let ids: Vec<_> = contribution.controls().map(|c| c.id).collect();
+        assert_eq!(ids.len(), ViewStudy::ALL.len());
+        let mut receipts = Vec::new();
+        let _wrapped = contribution.map_activation(|action| receipts.push(action));
+        let mut pairs = ids.into_iter().zip(receipts).zip(ViewStudy::ALL);
+        let ((id, action), mode) = pairs.next().ok_or(FocusError::Stale)?;
+        let event = |control, action| Activated { panel: Panel::ScientificStudy, stamp: stamp(), control, action };
+        assert!(
+            matches!(view.take(&bank,event(id,action))?,Payload::Science(StudyAction::ReferenceMode(m)) if m==mode)
+        );
+        let _replacement = make()?;
+        for ((id, action), _) in pairs {
+            assert!(view.take(&bank, event(id, action)).is_err());
         }
         Ok(())
     }
