@@ -71,6 +71,15 @@ pub struct EventStamp {
     boundary: u64,
 }
 
+impl EventStamp {
+    /// GPUI's internal accessibility node follows the element ID path.
+    /// Retire that node on modal/window boundaries, not ordinary repaint.
+    /// This is identity only; it neither grants nor checks input admission.
+    pub(crate) fn native_element_id(self, author_id: &str) -> String {
+        format!("{author_id}-boundary-{}", self.boundary)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Origin {
     Pointer,

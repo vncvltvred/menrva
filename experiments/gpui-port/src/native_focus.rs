@@ -446,11 +446,10 @@ pub fn control<T: 'static>(
     cx: &Context<T>,
 ) -> Stateful<Div> {
     let Presentation { role, selected, disabled_description, colours } = presentation;
-    let identity = binding.stable_id();
     let mut element = base
-        .id(identity.clone())
+        .id(binding.native_element_id())
         .role(role)
-        .accessibility_id(identity)
+        .accessibility_id(binding.stable_id())
         .aria_label(binding.control.label.clone())
         .border_1()
         .border_color(rgb(if binding.focus_visible { colours.focused_edge } else { colours.normal_edge }));
@@ -570,7 +569,7 @@ impl DirectListReveal {
 pub fn modal_surface(owner: OwnerEpoch, label: String, focus: &NativeFocus) -> Stateful<Div> {
     let identity = format!("focus-modal-{}", owner.0);
     div()
-        .id(identity.clone())
+        .id(focus.stamp().native_element_id(&identity))
         .accessibility_id(identity)
         .role(NativeRole::Dialog)
         .aria_label(label)

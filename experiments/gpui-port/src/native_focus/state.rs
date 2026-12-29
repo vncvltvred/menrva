@@ -56,6 +56,13 @@ impl<H> Binding<H> {
     pub fn stable_id(&self) -> String {
         format!("focus-{}-{}", self.control.id.owner.0, self.control.id.control)
     }
+
+    /// Keep author identity stable; only the internal GPUI node is scoped
+    /// to the current routing boundary. A delayed platform action naming a
+    /// covered/replaced node must not name a newly exposed listener.
+    pub(super) fn native_element_id(&self) -> String {
+        self.stamp.native_element_id(&self.stable_id())
+    }
 }
 
 /// A reveal request belongs to the direct child roster of one actual render,
@@ -616,6 +623,71 @@ mod tests {
         assert_eq!(registry.replace_frame(2, controls, |_| 999), Ok(Route::Focus(Some(FIRST))));
         assert!(registry.binding(FIRST).is_some_and(|b| b.handle == Some(101) && b.control.label == "開く"));
         assert_eq!(registry.pointer_or_assistive(old_stamp, FIRST, Origin::Pointer), Route::Consume);
+    }
+
+    #[test]
+    fn internal_native_node_retires_at_modal_and_window_boundaries_but_not_repaint() -> Result<(), &'static str> {
+        let mut registry = registry();
+        let before = registry.binding(FIRST).ok_or("original binding")?;
+        let first = before.native_element_id();
+        let author = before.stable_id();
+        let focus_handle = before.handle;
+        let stamp = before.stamp;
+        // Preserve native identity, author ID and external focus handle on a
+        // normal render (including localized label changes).
+        let mut updated = nodes();
+        for c in &mut updated {
+            if c.id == FIRST {
+                c.label = "Open artwork".into();
+            }
+        }
+        assert_eq!(registry.replace_frame(2, updated, handle), Ok(Route::Focus(Some(FIRST))));
+        assert!(registry.binding(FIRST).is_some_and(|b| {
+            b.native_element_id() == first && b.stable_id() == author && b.handle == focus_handle
+        }));
+
+        let open = registry.stamp();
+        let lease = registry.pointer_or_assistive(open, FIRST, Origin::Assistive);
+        assert!(matches!(lease, Route::Activate(_)));
+        assert_eq!(registry.open_modal(open, MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        assert!(registry.binding(FIRST).is_none());
+        assert_eq!(registry.close_modal(registry.stamp(), MODAL), Route::Focus(Some(FIRST)));
+        let returned = registry.binding(FIRST).ok_or("returned binding")?;
+        assert_eq!(returned.stable_id(), author);
+        assert_eq!(returned.handle, focus_handle);
+        assert_ne!(returned.native_element_id(), first);
+        assert_eq!(registry.pointer_or_assistive(stamp, FIRST, Origin::Assistive), Route::Consume);
+        if let Route::Activate(lease) = lease {
+            assert_eq!(registry.redeem(lease), None);
+        }
+
+        let before_blur = returned.stamp;
+        registry.set_active(false);
+        registry.set_active(true);
+        let reactivated = registry.binding(FIRST).ok_or("reactivated binding")?;
+        assert_eq!(reactivated.stable_id(), author);
+        assert_eq!(reactivated.handle, focus_handle);
+        assert_ne!(reactivated.native_element_id(), returned.native_element_id());
+        assert_ne!(reactivated.native_element_id(), first);
+        assert_eq!(registry.pointer_or_assistive(before_blur, FIRST, Origin::Assistive), Route::Consume);
+        Ok(())
+    }
+
+    #[test]
+    fn common_modal_container_node_uses_same_boundary_identity_without_changing_author_id() {
+        let mut registry = registry();
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        let author = "focus-modal-2";
+        let old = registry.stamp().native_element_id(author);
+        assert_eq!(registry.replace_frame(2, nodes(), handle), Ok(Route::Focus(Some(APPLY))));
+        assert_eq!(registry.stamp().native_element_id(author), old);
+        let before_blur = registry.stamp();
+        registry.set_active(false);
+        registry.set_active(true);
+        assert_ne!(registry.stamp().native_element_id(author), old);
+        assert_eq!(registry.focused_handle(), Some(&202));
+        assert_eq!(registry.key_from_fallback(before_blur, down(Key::Tab)), Route::Consume);
+        assert_eq!(registry.pointer_or_assistive(before_blur, APPLY, Origin::Assistive), Route::Consume);
     }
 
     #[test]
