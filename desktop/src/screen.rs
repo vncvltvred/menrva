@@ -581,6 +581,15 @@ pub fn on_interface(ctx: &egui::Context, p: (f32, f32), canvas: egui::Rect) -> b
     !canvas.contains(at) || ctx.layer_id_at(at).is_some_and(|l| l.order != egui::Order::Background) || claimed(ctx, at)
 }
 
+/// A navigation-only event can pass through the text editing surface, but never
+/// through a higher inspector/popup, a claimed control, or outside the canvas.
+pub(crate) fn on_text_canvas(ctx: &egui::Context, p: (f32, f32), canvas: egui::Rect) -> bool {
+    let at = egui::pos2(p.0, p.1) / ctx.pixels_per_point();
+    canvas.contains(at)
+        && ctx.layer_id_at(at) == Some(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("text editor")))
+        && !claimed(ctx, at)
+}
+
 /// What the interface took of the window as the frames were drawn (the window's points): the
 /// frame's, and the one's before.
 #[derive(Clone, Default)]

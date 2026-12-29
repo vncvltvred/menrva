@@ -4762,6 +4762,18 @@ impl Interface {
         }
     }
 
+    /// A text edit owns primary pointer input, but explicit view-only events
+    /// may navigate its canvas while no other panel or modal owns the input.
+    pub(crate) fn text_view_navigation(&self) -> bool {
+        self.text.editing()
+            && self.open.is_none()
+            && !self.settings
+            && !self.editing_layout()
+            && self.command_palette.is_none()
+            && self.scientific_atelier.is_none()
+            && !self.workspaces.open
+    }
+
     /// A hex keypad, or text being edited, takes the keys (a text field's are egui's own).
     fn keys_taken(&self) -> bool {
         self.command_palette.is_some()
@@ -5816,8 +5828,20 @@ mod tests {
             let canvas = self.ui.canvas_rect;
             let blocked = (self.ui.popover_open && !self.ui.panel_lets_through) || self.ui.editing_layout;
             let ctx = &self.ctx;
-            self.input
-                .on_event(&self.session, event, false, |p| blocked || crate::screen::on_interface(ctx, p, canvas));
+            let text_view_only = self.ui.text_view_navigation()
+                && matches!(
+                    event,
+                    WindowEvent::MouseWheel { .. }
+                        | WindowEvent::PinchGesture { .. }
+                        | WindowEvent::RotationGesture { .. }
+                );
+            self.input.on_event(&self.session, event, false, |p| {
+                if text_view_only {
+                    !crate::screen::on_text_canvas(ctx, p, canvas)
+                } else {
+                    blocked || crate::screen::on_interface(ctx, p, canvas)
+                }
+            });
         }
 
         /// The pen touching at `at`, as the system's pointer messages bring it.
@@ -8755,6 +8779,43 @@ mod tests {
 
     /// A phone's tester: a finger on a handle of the letters chosen moved the text instead. By a
     /// finger (an own touch the interface takes as the pointer) and by the mouse.
+    #[test]
+    fn background_navigation_during_text_edit_preserves_text_and_click_commits() {
+        let Some(mut w) = Window::open(vec2(1180.0, 820.0), true) else {
+            return;
+        };
+        let ctx = w.ctx.clone();
+        assert!(w.ui.text.add(&ctx, &w.session, [0.0; 3]));
+        w.frame();
+        w.events.push(Event::Text("one two three".to_owned()));
+        w.frame();
+        w.frame();
+        let id = w.session.editing_text().unwrap();
+        let before = w.session.layer_text(id).unwrap();
+        let at = pos2(600.0, 620.0);
+        assert_eq!(w.session.text_press_at(at.x, at.y, 0.0, 0.0, 0.0), menrva_core::TextPress::Outside);
+        let view = w.session.view_matrix();
+        w.mouse_slide(at, vec2(65.0, 20.0), 5);
+        assert_ne!(w.session.view_matrix(), view);
+        assert_eq!(w.session.editing_text(), Some(id));
+        assert_eq!(w.session.layer_text(id).unwrap(), before);
+        let view = w.session.view_matrix();
+        w.hover(at);
+        w.canvas_hears(&WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: winit::event::MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: TouchPhase::Moved,
+        });
+        w.frame();
+        assert_ne!(w.session.view_matrix(), view);
+        assert_eq!(w.session.editing_text(), Some(id));
+        assert_eq!(w.session.layer_text(id).unwrap(), before);
+        assert_eq!(w.session.text_press_at(at.x, at.y, 0.0, 0.0, 0.0), menrva_core::TextPress::Outside);
+        w.click(at);
+        assert!(w.session.editing_text().is_none());
+        assert_eq!(w.session.layer_text(id).unwrap(), before);
+    }
+
     #[test]
     fn a_handle_of_the_letters_chosen_is_dragged_and_the_box_from_elsewhere() {
         for finger in [true, false] {

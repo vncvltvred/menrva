@@ -1160,8 +1160,25 @@ impl ApplicationHandler for App {
                         || files::exporting_since().is_some()
                         || session.pour_finishing()
                 };
-                let over = |p: (f32, f32)| blocked() || screen.over_interface(p, canvas);
-                if self.input.on_event(&session, &event, response.consumed, over) {
+                let text_view_only = self.ui.text_view_navigation()
+                    && matches!(
+                        event,
+                        WindowEvent::MouseWheel { .. }
+                            | WindowEvent::PinchGesture { .. }
+                            | WindowEvent::RotationGesture { .. }
+                    )
+                    && files::exporting_since().is_none()
+                    && !session.pour_finishing();
+                let over = |p: (f32, f32)| {
+                    if text_view_only {
+                        !crate::screen::on_text_canvas(screen.egui.egui_ctx(), p, canvas)
+                    } else {
+                        blocked() || screen.over_interface(p, canvas)
+                    }
+                };
+                // The text editor's overlay intentionally consumes the pointer; only these
+                // explicit view events can bypass that consumption. Paint and touch stay blocked.
+                if self.input.on_event(&session, &event, response.consumed && !text_view_only, over) {
                     redraw_paced(&screen.window, self.last_frame, self.gap, &mut self.input_frame);
                 }
                 // the brush sized, the mouse goes back where it shows (where the system lets it be

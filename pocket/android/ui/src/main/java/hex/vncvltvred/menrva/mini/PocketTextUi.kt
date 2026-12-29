@@ -82,6 +82,7 @@ import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.TextAlignment
 import hex.vncvltvred.menrva.core.TextHandle
 import hex.vncvltvred.menrva.core.TextInfo
+import hex.vncvltvred.menrva.core.TextPress
 import hex.vncvltvred.menrva.core.TextSide
 import hex.vncvltvred.menrva.core.TextStyleChange
 import hex.vncvltvred.menrva.core.textBox
@@ -141,7 +142,6 @@ fun TextEditLayer(vm: PocketViewModel) {
     val m = remember(info, vm.viewTick, t.matrix) { t.onWindow(s.viewMatrix()) }
     val matrix by rememberUpdatedState(m)
     val box = remember(info, m) { windowBox(textBox(info), m) }
-    val boxNow by rememberUpdatedState(box)
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     fun touchedText() {
@@ -162,7 +162,8 @@ fun TextEditLayer(vm: PocketViewModel) {
             override fun beginSide(side: TextSide, from: Offset) = t.beginSide(side, from)
             override fun dragSide(to: Offset) = t.dragSide(to)
             override fun endSide() = t.endSide()
-            override fun holds(at: Offset) = boxNow?.contains(at) == true
+            override fun holds(at: Offset) =
+                vm.session?.textPressAt(at.x, at.y, 0f, 0f, 0f) == TextPress.Text
             override fun move(from: Offset, to: Offset) = t.move(from, to, matrix)
             override fun touched() = showKeyboard()
             override fun tap(at: Offset, taps: Int) = t.tap(at, taps, matrix)

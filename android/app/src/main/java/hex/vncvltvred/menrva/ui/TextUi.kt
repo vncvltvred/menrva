@@ -84,6 +84,7 @@ import hex.vncvltvred.menrva.canvas.TextRenderer
 import hex.vncvltvred.menrva.core.TextAlignment
 import hex.vncvltvred.menrva.core.TextHandle
 import hex.vncvltvred.menrva.core.TextInfo
+import hex.vncvltvred.menrva.core.TextPress
 import hex.vncvltvred.menrva.core.TextSide
 import hex.vncvltvred.menrva.core.TextRunInfo
 import hex.vncvltvred.menrva.core.TextStyleChange
@@ -122,7 +123,6 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
     val info = vm.textInfo ?: return
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    val box by rememberUpdatedState(windowBox(vm, info))
     // a touch on the text brings the keyboard back if it was put away; not while the style sheet
     // has its place: the sheet stays (its keyboard button swaps them back), never under the keyboard
     fun touchedText() {
@@ -142,7 +142,8 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
             override fun beginSide(side: TextSide, from: Offset) = vm.beginTextSide(side, from)
             override fun dragSide(to: Offset) = vm.dragTextSide(to)
             override fun endSide() = vm.endTextSide()
-            override fun holds(at: Offset) = box.contains(at)
+            override fun holds(at: Offset) =
+                vm.session?.textPressAt(at.x, at.y, 0f, 0f, 0f) == TextPress.Text
             override fun move(from: Offset, to: Offset) = vm.moveText(from, to)
             override fun touched() = showKeyboard()
             override fun tap(at: Offset, taps: Int) = vm.tapText(at, taps)
@@ -294,13 +295,6 @@ fun RasterizePrompt(vm: CanvasViewModel) {
             vm.layers.firstOrNull { it.current }?.let(vm::editText)
         },
     )
-}
-
-/** The text's box in the window, as the smallest upright rectangle around it. */
-private fun windowBox(vm: CanvasViewModel, info: TextInfo): androidx.compose.ui.geometry.Rect {
-    val b = TextRenderer.bounds(info)
-    val corners = listOf(Offset(b.left, b.top), Offset(b.right, b.top), Offset(b.right, b.bottom), Offset(b.left, b.bottom)).map(vm::textToWindow)
-    return androidx.compose.ui.geometry.Rect(corners.minOf { it.x }, corners.minOf { it.y }, corners.maxOf { it.x }, corners.maxOf { it.y })
 }
 
 /** The text's box: a thin blue line around where it is drawn, a dot at the middle of each side (dragged, its width). */

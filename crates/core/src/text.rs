@@ -667,8 +667,8 @@ impl CanvasSession {
 
     /// What a press at window pixel (`x`, `y`) takes of the text being edited: a handle or the caret
     /// (see [`CanvasSession::text_handle_at`], whose `reach`, `side_reach` and `dot` these are), else
-    /// a side's dot (see [`CanvasSession::text_side_at`]), else the text, anywhere in the smallest
-    /// upright rectangle round its box on the window. Outside when no text is being edited.
+    /// a side's dot (see [`CanvasSession::text_side_at`]), else the text, inside its actual
+    /// transformed box. Outside when no text is being edited or the transform cannot be inverted.
     pub fn text_press_at(&self, x: f32, y: f32, reach: f32, side_reach: f32, dot: f32) -> TextPress {
         if let Some(handle) = self.text_handle_at(x, y, reach, side_reach, dot) {
             return TextPress::Handle { handle };
@@ -677,16 +677,20 @@ impl CanvasSession {
             return TextPress::Side { side };
         }
         let st = self.shared.lock();
-        let Some((layer, info)) = edited(&st) else { return TextPress::Outside };
-        let m = text_on_window(&st, layer);
+        let Some((_, info)) = edited(&st) else {
+            return TextPress::Outside;
+        };
+        let Some(at) = on_text(&st, x, y) else {
+            return TextPress::Outside;
+        };
         let Ok([left, top, w, h]) = <[f32; 4]>::try_from(crate::text_draw::text_box(info)) else {
             return TextPress::Outside;
         };
-        let corners =
-            [(left, top), (left + w, top), (left, top + h), (left + w, top + h)].map(|(x, y)| m.apply(Vec2::new(x, y)));
-        let within =
-            |at: f32, of: fn(&Vec2) -> f32| corners.iter().any(|c| of(c) <= at) && corners.iter().any(|c| of(c) >= at);
-        if within(x, |c| c.x) && within(y, |c| c.y) { TextPress::Text } else { TextPress::Outside }
+        if at.x >= left && at.x <= left + w && at.y >= top && at.y <= top + h {
+            TextPress::Text
+        } else {
+            TextPress::Outside
+        }
     }
 
     /// Starts dragging `handle` of the letters chosen from window pixel (`x`, `y`): it moves as
@@ -1295,6 +1299,25 @@ pub(crate) mod tests {
         assert_eq!(press(on(x + 60.0, y + h - 4.0)), TextPress::Text);
         assert_eq!(press(on(x + 60.0, y + h + 60.0)), TextPress::Outside);
         s.text_end(true);
+    }
+
+    #[test]
+    fn an_empty_corner_of_a_rotated_text_bounding_rectangle_is_background() {
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        let s = CanvasSession::new(400, 400);
+        let view = Affine { a: k, b: k, c: -k, d: k, e: 200.0, f: 0.0 };
+        s.shared.lock().view = Some(View::from_affine(view));
+        let id = s.text_begin(None, text("Rotated text")).unwrap();
+        let [left, top, width, height] = crate::text_box(s.layer_text(id).unwrap())[..] else { panic!() };
+        let press = |a: Vec2| s.text_press_at(a.x, a.y, 0.0, 0.0, 0.0);
+        let on = |x, y| view.apply(Vec2::new(x, y));
+        assert_eq!(press(on(left + width * 0.5, top + height * 0.5)), TextPress::Text);
+        let outside = on(left - height * 0.25, top + height * 0.5);
+        let corners = [on(left, top), on(left + width, top), on(left, top + height), on(left + width, top + height)];
+        assert!(corners.iter().any(|p| p.x < outside.x) && corners.iter().any(|p| p.x > outside.x));
+        assert!(corners.iter().any(|p| p.y < outside.y) && corners.iter().any(|p| p.y > outside.y));
+        assert_eq!(press(outside), TextPress::Outside);
+        assert_eq!(s.text_press_at(f32::NAN, 0.0, 0.0, 0.0, 0.0), TextPress::Outside);
     }
 
     /// A handle's drag, and what an app draws after each move (the box, a caret at each end), lay

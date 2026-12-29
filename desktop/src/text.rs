@@ -236,6 +236,8 @@ pub struct TextEditor {
     ring: Option<(Chosen, Option<Picture>)>,
     /// A press on the text, perhaps dragging it.
     dragging: Option<TextPress>,
+    /// A press in the background, committed only by a click; motion pans the view.
+    background: Option<TextPress>,
     /// Letters chosen by clicks on the text, for the field to take next (first and last).
     clicked: Option<(usize, usize)>,
     /// A press on a side's dot or a handle, dragged: the box's width, or the letters chosen.
@@ -320,6 +322,7 @@ impl TextEditor {
         self.geometry = None;
         self.ring = None;
         self.dragging = None;
+        self.background = None;
         self.clicked = None;
         self.grip = None;
     }
@@ -383,6 +386,7 @@ impl TextEditor {
         self.style_open = false;
         self.before_style = None;
         self.dragging = None;
+        self.background = None;
         self.clicked = None;
         self.grip = None;
         self.drawer.forget();
@@ -473,6 +477,7 @@ impl TextEditor {
         self.geometry = None;
         self.ring = None;
         self.dragging = None;
+        self.background = None;
         self.clicked = None;
         if self.grip.take().is_some_and(|g| g.dragging) {
             session.text_side_end();
@@ -562,7 +567,7 @@ impl TextEditor {
     }
 
     /// Over the canvas: the box, the caret or the letters chosen, the field typed into, and the
-    /// touches (a press outside the box ends the edit, keeping it; a drag inside moves the text,
+    /// touches (a click outside the box ends the edit; a drag there pans the view; a drag inside moves the text,
     /// a click there puts the caret at it, two choose the word and three all of it; a side's dot
     /// dragged moves that side, the box's width, and a handle of the letters chosen, or the caret,
     /// dragged that).
@@ -607,7 +612,6 @@ impl TextEditor {
         let screen = ctx.content_rect();
         let blue = argb(BOX_LINE);
         let outline = argb(BOX_OUTLINE);
-        let mut ended = false;
         egui::Area::new(Id::unique("text editor")).fixed_pos(screen.min).order(Order::Middle).fade_in(false).show(
             ctx,
             |ui| {
@@ -627,10 +631,10 @@ impl TextEditor {
                         .or_else(|| session.text_side_at(x, y, side_reach).map(Grip::Side));
                     if let Some(grip) = grip {
                         self.grip = Some(GripPress { grip, from: p, dragging: false });
-                    } else if upright.contains(p) {
+                    } else if session.text_press_at(x, y, 0.0, 0.0, 0.0) == menrva_core::TextPress::Text {
                         self.dragging = Some(TextPress { from: p, last: p, moving: false });
                     } else {
-                        ended = true;
+                        self.background = Some(TextPress { from: p, last: p, moving: false });
                     }
                 }
                 let painter = ui.painter();
@@ -666,11 +670,35 @@ impl TextEditor {
                 self.field(ui, upright.min);
             },
         );
-        if ended {
-            self.end(session, true);
-            return None;
-        }
         let (down, at) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.interact_pos()));
+        if let Some(mut press) = self.background.take() {
+            let release = ctx.input(|i| {
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: false, ..
+                    } => Some(*pos),
+                    _ => None,
+                })
+            });
+            if let Some(now) = release.or(at).filter(|p| p.x.is_finite() && p.y.is_finite()) {
+                press.moving |= now.distance(press.from) > SLOP;
+                if press.moving && now != press.last {
+                    let by = (now - press.last) * ppp;
+                    session.view_gesture(press.last.x * ppp, press.last.y * ppp, by.x, by.y, 1.0, 0.0);
+                    press.last = now;
+                    ctx.request_repaint();
+                }
+            }
+            if down && at.is_some() {
+                self.background = Some(press);
+            } else if release.is_some()
+                && !press.moving
+                && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Primary))
+            {
+                self.end(session, true);
+                return None;
+            }
+        }
         // a side's dot dragged past the slop: that side follows, the other staying put; a handle
         // dragged: that end of the letters chosen follows, or the caret; the text stays where it is
         if let Some(mut press) = self.grip {
