@@ -61,14 +61,21 @@ impl Stop {
     }
 }
 
+/// Capture this opaque key when open succeeds. A focus change can
+/// replace the input epoch without changing the document token.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Binding {
+#[must_use]
+pub struct Attachment {
     token: SessionToken,
     epoch: Epoch,
     geometry: Geometry,
 }
 
-impl Binding {
+impl Attachment {
+    pub fn token(self) -> SessionToken {
+        self.token
+    }
+
     fn validate(self, token: SessionToken, geometry: Option<Geometry>, focus: Focus, epoch: Epoch) -> Result<(), Stop> {
         if self.token != token {
             return Err(Stop::Replaced);
@@ -119,7 +126,7 @@ pub enum Poll {
 }
 
 struct Transfer {
-    binding: Binding,
+    binding: Attachment,
     next_attempt: u64,
     command: Option<Command>,
     sent: Option<Receipt>,
@@ -128,8 +135,12 @@ struct Transfer {
 }
 
 impl Transfer {
-    fn new(binding: Binding) -> Self {
+    fn new(binding: Attachment) -> Self {
         Self { binding, next_attempt: 0, command: None, sent: None, accepted: 0, stopping: None }
+    }
+
+    fn check(&self, key: Attachment) -> Result<(), Reject> {
+        (self.binding == key).then_some(()).ok_or(Reject::Stale)
     }
 
     fn stop(&mut self, reason: Stop) {
@@ -276,8 +287,8 @@ pub use window::{Canvas, Current, Host};
 #[cfg(feature = "gpui-input")]
 mod window {
     use super::{
-        Binding, Focus, Geometry, Poll, Read, Receipt, Refused, Reject, SessionToken, Stop, Tablet, Transfer, approved,
-        drain, same_canvas, valid_list,
+        Attachment, Focus, Geometry, Poll, Read, Receipt, Refused, Reject, SessionToken, Stop, Tablet, Transfer,
+        approved, drain, same_canvas, valid_list,
     };
     use crate::{
         input_bridge::Hit,
@@ -289,7 +300,9 @@ mod window {
             },
         },
     };
-    use gpui::{AnyWindowHandle, App, Bounds, FocusHandle, Hitbox, HitboxBehavior, Pixels, Window, point, px};
+    use gpui::{
+        AnyWindowHandle, App, Bounds, FocusHandle, Hitbox, HitboxBehavior, HitboxId, Pixels, Window, point, px,
+    };
     use std::{
         ffi::OsString,
         sync::mpsc::{self, Receiver},
@@ -327,6 +340,7 @@ mod window {
         display: OsString,
         seat: Seat,
         focus: Option<FocusHandle>,
+        canvas: Option<HitboxId>,
         worker: Option<JoinHandle<()>>,
         opening: Option<Opening>,
         transfer: Option<Transfer>,
@@ -347,6 +361,7 @@ mod window {
                 display,
                 seat: Seat::new().map_err(Stop::Backend)?,
                 focus: None,
+                canvas: None,
                 worker: None,
                 opening: None,
                 transfer: None,
@@ -360,7 +375,7 @@ mod window {
         }
 
         pub fn prepaint(
-            &self,
+            &mut self,
             window: &mut Window,
             token: SessionToken,
             bounds: Bounds<Pixels>,
@@ -368,7 +383,12 @@ mod window {
             if window.window_handle() != self.window {
                 return Err(Stop::WrongWindow);
             }
-            Ok(Canvas { window: self.window, token, hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal) })
+            if self.transfer.as_ref().is_some_and(|t| t.binding.token != token || t.stopping.is_some()) {
+                return Err(Stop::Replaced);
+            }
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            self.canvas = Some(hitbox.id);
+            Ok(Canvas { window: self.window, token, hitbox })
         }
 
         fn check(&self, window: &Window, cx: &App, current: &Current<'_>) -> Result<Geometry, Stop> {
@@ -379,7 +399,7 @@ mod window {
             {
                 return Err(Stop::WrongWindow);
             }
-            if current.canvas.token != current.token {
+            if current.canvas.token != current.token || self.canvas != Some(current.canvas.hitbox.id) {
                 return Err(Stop::Replaced);
             }
             if !window.is_visible()
@@ -411,7 +431,7 @@ mod window {
             cx: &App,
             current: Current<'_>,
             expected: &[Tablet],
-        ) -> Result<(), Stop> {
+        ) -> Result<Attachment, Stop> {
             if self.retired == Some(current.token) {
                 return Err(Stop::Replaced);
             }
@@ -435,8 +455,9 @@ mod window {
             self.worker = Some(worker);
             self.focus = Some(current.handle.clone());
             self.opening = Some(Opening { receiver, expected: expected.to_vec() });
-            self.transfer = Some(Transfer::new(Binding { token: current.token, epoch, geometry }));
-            Ok(())
+            let key = Attachment { token: current.token, epoch, geometry };
+            self.transfer = Some(Transfer::new(key));
+            Ok(key)
         }
 
         fn ready(&mut self, window: &Window) -> Result<bool, Stop> {
@@ -456,11 +477,13 @@ mod window {
 
         /// Call synchronously on blur, invalidation, loss or close, even
         /// when the next frame will never arrive. No join or blocking receive.
-        pub fn retire(&mut self, token: SessionToken, reason: Stop) -> Result<(), Reject> {
-            let transfer = self.transfer.as_mut().filter(|t| t.binding.token == token).ok_or(Reject::Stale)?;
+        pub fn retire(&mut self, key: Attachment, reason: Stop) -> Result<(), Reject> {
+            let transfer = self.transfer.as_mut().ok_or(Reject::Stale)?;
+            transfer.check(key)?;
             transfer.stop(reason);
             self.opening = None;
             self.focus = None;
+            self.canvas = None;
             // The same router may already have been invalidated by Studio.
             // Transfer accounts for cancellation using dispatch receipts.
             self.seat.detach().map_err(|_| Reject::Exhausted)?;
@@ -469,19 +492,25 @@ mod window {
 
         /// Call until Stopped, including after close. No window is needed
         /// once retirement has started.
-        pub fn retiring(&mut self) -> Result<Poll, Reject> {
-            let t = self.transfer.as_mut().filter(|t| t.stopping.is_some()).ok_or(Reject::Transition)?;
+        pub fn retiring(&mut self, key: Attachment) -> Result<Poll, Reject> {
+            let t = self.transfer.as_mut().ok_or(Reject::Stale)?;
+            t.check(key)?;
+            if t.stopping.is_none() {
+                return Err(Reject::Transition);
+            }
             t.offer().ok_or(Reject::Faulted)
         }
 
         pub fn pump(
             &mut self,
+            key: Attachment,
             window: &Window,
             cx: &App,
             current: Current<'_>,
             elapsed: Duration,
         ) -> Result<Poll, Reject> {
             let transfer = self.transfer.as_ref().ok_or(Reject::Detached)?;
+            transfer.check(key)?;
             // A delayed callback cannot tear down a replacement attachment.
             if current.token != transfer.binding.token
                 || current.canvas.token != current.token
@@ -491,7 +520,10 @@ mod window {
                 return Err(Reject::Stale);
             }
             if transfer.stopping.is_some() {
-                return self.retiring();
+                return self.retiring(key);
+            }
+            if self.canvas != Some(current.canvas.hitbox.id) {
+                return Err(Reject::Stale);
             }
             let binding = transfer.binding;
             let ready = binding
@@ -501,8 +533,8 @@ mod window {
             match ready {
                 Ok(false) => return Ok(Poll::Idle),
                 Err(reason) => {
-                    self.retire(binding.token, reason)?;
-                    return self.retiring();
+                    self.retire(key, reason)?;
+                    return self.retiring(key);
                 }
                 Ok(true) => {}
             }
@@ -528,7 +560,7 @@ mod window {
                 }
             });
             if let Some(reason) = t.stopping {
-                self.retire(binding.token, reason)?;
+                self.retire(key, reason)?;
             }
             Ok(result)
         }
@@ -536,23 +568,30 @@ mod window {
         /// Pass the inner dispatcher result, never a successful worker enqueue.
         pub fn settle(&mut self, receipt: Receipt, result: Result<(), Refused>) -> Result<(), Reject> {
             let t = self.transfer.as_mut().ok_or(Reject::Detached)?;
+            if t.sent != Some(receipt) {
+                return Err(Reject::Stale);
+            }
+            let key = t.binding;
             let outcome = t.settle(receipt, result);
             if t.stopping == Some(Stop::DeliveryLost) {
-                self.retire(receipt.token, Stop::DeliveryLost)?;
+                self.retire(key, Stop::DeliveryLost)?;
             }
             outcome
         }
 
         /// An uncertain worker outcome must never be retried.
         pub fn lost(&mut self, receipt: Receipt) -> Result<(), Reject> {
-            self.transfer.as_mut().ok_or(Reject::Detached)?.lost(receipt)?;
-            self.retire(receipt.token, Stop::DeliveryLost)
+            let t = self.transfer.as_mut().ok_or(Reject::Detached)?;
+            t.lost(receipt)?;
+            let key = t.binding;
+            self.retire(key, Stop::DeliveryLost)
         }
 
         /// Release only after Stopped. For a barrier reason, Studio must
         /// first finish the real old-token retirement and quiescence checks.
-        pub fn finish(&mut self, token: SessionToken) -> Result<(), Reject> {
-            let t = self.transfer.as_ref().filter(|t| t.binding.token == token).ok_or(Reject::Stale)?;
+        pub fn finish(&mut self, key: Attachment) -> Result<(), Reject> {
+            let t = self.transfer.as_ref().ok_or(Reject::Stale)?;
+            t.check(key)?;
             if let Some(token) = t.finished()? {
                 self.retired = Some(token);
             }
@@ -652,7 +691,7 @@ mod tests {
         assert!(input.mouse(epoch, promoted, Hit::Canvas).is_err());
         let Command::Down { sample, .. } = down else { panic!() };
         assert_eq!((sample.x, sample.y, sample.pressure), (4., 2., Pressure::Measured(0.5)));
-        (Transfer::new(Binding { token, epoch, geometry }), d, trace, [down, moved, up])
+        (Transfer::new(Attachment { token, epoch, geometry }), d, trace, [down, moved, up])
     }
 
     fn submit(poll: Poll) -> Delivery {
@@ -677,6 +716,34 @@ mod tests {
         let (old, retired) = sync_channel(1);
         drop(retired);
         assert_eq!(old.try_send(6), Err(TrySendError::Disconnected(6)));
+    }
+
+    #[test]
+    fn late_close_and_resize_cannot_retire_a_refocused_canvas_on_the_same_document() {
+        let (t, _, _, [down, ..]) = setup();
+        let mut input = NativeInput::new(Route::NativeOnly).unwrap();
+        input.set_geometry(Some(t.binding.geometry)).unwrap();
+        input.set_focus(Focus::Canvas).unwrap();
+        let old = Attachment { epoch: input.epoch(), ..t.binding };
+        input.set_focus(Focus::Interface).unwrap();
+        input.set_focus(Focus::Canvas).unwrap();
+        let new = Attachment { epoch: input.epoch(), ..old };
+        assert_eq!(old.token(), new.token());
+        assert_ne!(old, new);
+        let mut live = Transfer::new(new);
+        let first = event(&mut live, down);
+        for cause in [Stop::Close, Stop::Resize, Stop::Blur] {
+            assert_eq!(live.check(old).map(|()| live.stop(cause)), Err(Reject::Stale));
+            assert_eq!(live.sent, Some(first.receipt));
+            assert_eq!(live.stopping, None);
+        }
+        assert_eq!(live.check(new), Ok(()));
+        live.settle(first.receipt, Ok(())).unwrap();
+        live.stop(Stop::Blur);
+        let cancel = submit(live.offer().unwrap());
+        assert_eq!(cancel.request, Request::Contact(Command::CancelAll));
+        assert_eq!(live.check(old), Err(Reject::Stale));
+        assert_eq!(live.finished(), Err(Reject::Busy));
     }
 
     #[test]
