@@ -756,7 +756,9 @@ fn transformed_normal(inv: &Matrix, n: [f32; 3], z_up: bool) -> Option<[f32; 3]>
         return None;
     }
     let n = n.map(f64::from);
-    let mut q: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| inv[c][r] * n[c]).sum());
+    let [[xx, xy, xz, _], [yx, yy, yz, _], [zx, zy, zz, _], _] = *inv;
+    let columns = [[xx, yx, zx], [xy, yy, zy], [xz, yz, zz]];
+    let mut q = columns.map(|column| column.into_iter().zip(n).map(|(a, b)| a * b).sum::<f64>());
     if z_up {
         q = [q[0], q[2], -q[1]];
     }
@@ -1648,13 +1650,12 @@ impl TextReader {
         }
         let path = format!("{prim}.{name}");
         self.put(&path, "typeName", Value::Token(type_name.clone()));
-        if let Some(Raw::Text(i)) = meta.get("interpolation") {
-            self.put(&path, "interpolation", Value::Token(i.clone()));
-        }
-        if let Some(raw) = meta.get("interpolation") {
-            if !matches!(raw, Raw::Text(_)) && matches!(name.as_str(), "normals" | "primvars:normals") {
+        match meta.get("interpolation") {
+            Some(Raw::Text(i)) => self.put(&path, "interpolation", Value::Token(i.clone())),
+            Some(_) if matches!(name.as_str(), "normals" | "primvars:normals") => {
                 self.put(&path, "interpolation", Value::Token(String::new()));
             }
+            _ => {}
         }
         // Normal primvars must be able to refuse grouped/unauthored indexed
         // elements instead of treating them as ordinary vectors.
@@ -1819,6 +1820,9 @@ impl NormalCoordinates {
     }
 }
 
+/// A position index and the corner's optional UV and authored normal.
+type FaceCorner = (usize, Option<[f32; 2]>, Option<[f32; 3]>);
+
 /// Faces gathered from the stage's meshes.
 #[derive(Default)]
 struct Gather {
@@ -1841,7 +1845,7 @@ struct Gather {
 
 impl Gather {
     /// A polygon of (position, texture coordinate, authored normal) corners, fanned into triangles.
-    fn face(&mut self, poly: &[(usize, Option<[f32; 2]>, Option<[f32; 3]>)], material: &str) {
+    fn face(&mut self, poly: &[FaceCorner], material: &str) {
         if poly.len() < 3 {
             return;
         }
