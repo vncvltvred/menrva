@@ -75,6 +75,7 @@ impl Inspector {
         let wet = match (&p.wet_label, p.wet) {
             (Some(label), _) => label.as_str(),
             (None, None) => "Off",
+            (None, Some(_)) if p.spectral => "Wet material · slot unavailable",
             (None, Some(_)) => "Unknown material",
         };
         body = body.child(self.fold(Group::Oil, cx)).child(note(oil));
@@ -91,7 +92,8 @@ impl Inspector {
                 }
                 body = body.child(note("Virtual relief. Enabling replaces active Wet Material.")).child(bank);
             } else {
-                body = body.child(note("Requires an attached canvas without a prepared or bound spectral owner."));
+                body = body
+                    .child(note("Live Oil requires a ready canvas without prepared, bound or unresolved material."));
             }
             if p.oil.is_some() {
                 body = body.child(self.button("oil-off", "Exit live oil", BrushIntent::LiveOil(None), cx));
@@ -180,8 +182,7 @@ impl Inspector {
     fn wet(&self, p: &BrushPanel, cx: &Context<Self>) -> Div {
         let mut panel = stack().child(note("Finite virtual stock per stroke. Amounts are model units."));
         if p.spectral {
-            panel =
-                panel.child(note("Prepared or bound spectral owner. Slot and aging edits require the material study."));
+            panel = panel.child(note("Science Studio is read-only. Slot and aging edits are unavailable here."));
         } else if !p.canvas_ready {
             panel = panel.child(note("Wet contact requires an attached canvas."));
         } else if let Some(s) = p.wet {

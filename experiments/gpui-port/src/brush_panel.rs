@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 pub use menrva_core::live_oil::OilReliefPreset;
+use menrva_core::material_status::MaterialOwnerKind;
 pub use menrva_core::wet_material::{WetBristle, WetPigment, WetReceipt, WetSettings};
 use menrva_core::{BrushInfo, BrushSetInfo, CanvasSession, SourceKind, ToolKind, studio_source_library};
 
@@ -135,7 +136,7 @@ impl fmt::Display for BrushError {
             Self::StudioBusy => "Finish the open Brush Studio first.",
             Self::StudioNotOwned => "This panel does not own the active Brush Studio.",
             Self::SourceRefused => "The texture is unavailable or already selected.",
-            Self::SpectralOwner => "This material requires its original spectral palette and study controls.",
+            Self::SpectralOwner => "Basic wet and Live Oil controls cannot replace this material.",
             Self::OilRefused => "Live Oil declined the change. Check the canvas notice.",
             Self::WetRefused => "Wet Material declined the change. Check the canvas notice.",
         })
@@ -171,7 +172,18 @@ pub struct BrushPanel {
     pub studio: Option<StudioView>,
 }
 
+// A failed spectral readback is not permission to replace a layer's material.
+fn protected_material(kind: MaterialOwnerKind) -> bool {
+    matches!(kind, MaterialOwnerKind::BoundSpectral | MaterialOwnerKind::BoundAged | MaterialOwnerKind::InvalidBinding)
+}
+
 impl BrushPanel {
+    fn material_locked(&self, session: &CanvasSession) -> bool {
+        self.spectral
+            || session.wet_prepared_palette().is_some()
+            || protected_material(session.material_custody_status().kind)
+    }
+
     /// Resolve separately when the library opens or changes, never per slider tick.
     pub fn library(session: &CanvasSession) -> Vec<BrushSetInfo> {
         session.brush_library()
@@ -181,14 +193,18 @@ impl BrushPanel {
         let info = session.info();
         let wet = session.wet_material_settings();
         let prepared = session.wet_prepared_palette();
-        let spectral = prepared.is_some() || session.bound_wet_material_info().is_some();
+        let kind = session.material_custody_status().kind;
+        let spectral = prepared.is_some() || protected_material(kind);
         let wet_label = wet.and_then(|settings| {
+            if kind == MaterialOwnerKind::InvalidBinding {
+                return None;
+            }
             if let Some(palette) = prepared.as_ref() {
                 let index = WetPigment::ALL.iter().position(|&p| p == settings.material)?;
                 let slot = palette.slots().get(index)?;
                 Some(format!("{} · {}", index + 1, slot.name()))
             } else {
-                Some(settings.material.label().to_owned())
+                (!spectral).then(|| settings.material.label().to_owned())
             }
         });
         let studio = session.studio_brush_id().map(|brush_id| StudioView {
@@ -298,11 +314,7 @@ impl BrushPanel {
             BrushIntent::Opacity(v) => session.set_brush_opacity(slider(v)?),
             BrushIntent::FingerPressure(v) => session.set_brush_pressure(slider(v)?),
             BrushIntent::LiveOil(preset) => {
-                if preset.is_some()
-                    && (self.spectral
-                        || session.wet_prepared_palette().is_some()
-                        || session.bound_wet_material_info().is_some())
-                {
+                if preset.is_some() && self.material_locked(session) {
                     return Err(BrushError::SpectralOwner);
                 }
                 if !session.set_live_oil_preset(preset) {
@@ -310,11 +322,7 @@ impl BrushPanel {
                 }
             }
             BrushIntent::Wet(settings) => {
-                if settings.is_some()
-                    && (self.spectral
-                        || session.wet_prepared_palette().is_some()
-                        || session.bound_wet_material_info().is_some())
-                {
+                if settings.is_some() && self.material_locked(session) {
                     return Err(BrushError::SpectralOwner);
                 }
                 if settings.is_none() && self.wet.is_none() {
@@ -596,6 +604,17 @@ mod tests {
 #[cfg(test)]
 mod portable_tests {
     use super::*;
+
+    #[test]
+    fn unresolved_material_never_enables_basic_modes() {
+        use MaterialOwnerKind::*;
+        for kind in [BoundSpectral, BoundAged, InvalidBinding] {
+            assert!(protected_material(kind));
+        }
+        for kind in [Waiting, Ordinary, Relief, VirtualWet] {
+            assert!(!protected_material(kind));
+        }
+    }
 
     #[test]
     fn shape_and_grain_preserve_distinct_source_semantics() {
