@@ -76,6 +76,8 @@ pub struct Studio {
     #[cfg(all(feature = "native-viewport", unix))]
     worker_seconds: Option<u64>,
     #[cfg(all(feature = "native-viewport", unix))]
+    inspector: native::session::InspectorHost,
+    #[cfg(all(feature = "native-viewport", unix))]
     close_when_ready: bool,
 }
 
@@ -139,6 +141,8 @@ impl Studio {
             document_status: None,
             #[cfg(all(feature = "native-viewport", unix))]
             worker_seconds: None,
+            #[cfg(all(feature = "native-viewport", unix))]
+            inspector: Default::default(),
             #[cfg(all(feature = "native-viewport", unix))]
             close_when_ready: false,
         }
@@ -217,6 +221,10 @@ impl Studio {
     }
 
     fn availability(&self, panel: Panel) -> Availability {
+        #[cfg(all(feature = "native-viewport", unix))]
+        if panel == Panel::Layers && self.layer_available() {
+            return Availability::Available;
+        }
         #[cfg(feature = "native-viewport")]
         if self.controller(panel).is_some() {
             return Availability::Available;
@@ -302,6 +310,10 @@ impl Studio {
                 if modal.is_none() {
                     #[cfg(feature = "native-viewport")]
                     if id.owner != self.owner {
+                        #[cfg(unix)]
+                        if self.layer_activation(id, window, cx) {
+                            return;
+                        }
                         self.panel_event(id, native::PanelEvent::Activate, window, cx);
                         return;
                     }
@@ -474,6 +486,12 @@ impl Studio {
         }
         if panel == Panel::Files {
             return self.gallery.clone().map(IntoElement::into_any_element);
+        }
+        #[cfg(all(feature = "native-viewport", unix))]
+        if panel == Panel::Layers
+            && let Some(rows) = self.layer_rows(_cx)
+        {
+            return Some(rows);
         }
         #[cfg(feature = "native-viewport")]
         if let Some(mount) = self.mounts.iter().find(|m| m.frame.panel == panel) {
@@ -796,7 +814,11 @@ impl Render for Studio {
         self.project_menu(window, &mut entries);
         #[cfg(feature = "native-viewport")]
         self.project_search(window, &mut entries);
-        if self.focus.replace_frame(self.frame, entries, cx).is_err() {
+        #[cfg(all(feature = "native-viewport", unix))]
+        let installed = self.install_panels(&dock, entries, window, cx);
+        #[cfg(not(all(feature = "native-viewport", unix)))]
+        let installed = self.focus.replace_frame(self.frame, entries, cx).is_ok();
+        if !installed {
             self.deactivate();
             return div().id("focus-error").role(Role::Alert).child("Studio focus unavailable").into_any_element();
         }
@@ -1044,6 +1066,10 @@ pub mod native {
     impl Studio {
         pub(super) fn controller(&self, panel: Panel) -> Option<Rc<dyn MountedPanel>> {
             if matches!(panel, Panel::Settings | Panel::Files) {
+                return None;
+            }
+            #[cfg(unix)]
+            if panel == Panel::Layers && self.canvas.as_ref()?.host.layer_port().is_some() {
                 return None;
             }
             let link = self.canvas.as_ref().filter(|l| l.gate.status() == Status::Connected)?;
@@ -1736,6 +1762,10 @@ pub mod native {
     }
 
     pub trait Host: ToolbarHost<SessionToken> {
+        #[cfg(unix)]
+        fn layer_port(&self) -> Option<session::LayerPort> {
+            None
+        }
         fn commands_idle(&self, _: SessionToken) -> bool {
             false
         }
@@ -1896,6 +1926,10 @@ pub mod native {
             self.search.reset();
             self.menu.clear();
             self.mounts.clear();
+            #[cfg(unix)]
+            {
+                self.inspector = Default::default();
+            }
             self.tools.clear();
             self.message = None;
         }
@@ -2704,12 +2738,17 @@ pub mod native {
             Commit(Stamp, Leave),
         }
         enum Signal {
+            Layer(layer::Job),
             Frame(Job),
             Control(Control),
             Wake,
         }
         struct Port {
             token: SessionToken,
+            layers: layer::LayerController,
+            pane: Option<Pane>,
+            queued_layer: Option<layer::Job>,
+            layer_block: Option<&'static str>,
             observed: Option<Box<Snapshot>>,
             draw: Option<Job>,
             control: Option<Control>,
@@ -2723,6 +2762,10 @@ pub mod native {
                     token,
                     observed: None,
                     draw: None,
+                    layers: layer::LayerController::new(token),
+                    pane: None,
+                    queued_layer: None,
+                    layer_block: None,
                     control: None,
                     wake: FrameWake::new(token),
                     waiter: None,
@@ -2738,12 +2781,322 @@ pub mod native {
                 if self.token != token || self.control.is_some() {
                     self.fault = Some("Conflicting document transition");
                 } else {
+                    self.layers.retire();
+                    self.pane = None;
                     self.control = Some(command);
                 }
                 self.signal();
             }
             fn available(&self) -> bool {
                 self.fault.is_some() || self.draw.is_some() || self.control.is_some()
+            }
+        }
+
+        use menrva_gpui_experiment::{
+            document_worker::Refusal, layer_controller as layer, layer_focus_bridge as rows,
+            layer_inspector_view as inspector, layers_panel as flat, mounted_panel_focus as panels,
+            native_viewport::BindingWitness, panel_focus_contribution::BoundFrame,
+        };
+
+        // No other consumer or session handle. The opaque return value exposes
+        // the existing UI mailbox only to this serialized driver.
+        pub struct LayerPort(Rc<RefCell<Port>>);
+
+        #[derive(Default)]
+        pub(crate) struct InspectorHost {
+            active: panels::MountedPanels<SessionToken, SessionToken>,
+            bound: Option<BoundFrame<gpui::FocusHandle>>,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Placement {
+            geometry: inspector::Geometry,
+            layout: u64,
+            bounds: u64,
+            drawer: bool,
+        }
+        struct Pane {
+            placement: Placement,
+            binding: BindingWitness,
+        }
+        impl Port {
+            fn hide_layers(&mut self) {
+                self.layers.hide();
+                self.pane = None;
+                self.layer_block = None;
+            }
+            fn queue_layer(&mut self, job: layer::Job) {
+                self.queued_layer = Some(job);
+                self.signal();
+            }
+        }
+        impl Studio {
+            pub(crate) fn layer_available(&self) -> bool {
+                self.canvas.as_ref().is_some_and(|link| {
+                    link.gate.may_measure()
+                        && link.session.is_some()
+                        && link.host.layer_port().is_some()
+                        && !link.retired
+                        && link.host.commands_idle(link.token)
+                })
+            }
+            fn placement(&self, dock: &DockPlan, w: &Window) -> Option<Placement> {
+                if !self.layer_available()
+                    || self.focus.scope() != Scope::Workspace
+                    || self.services.busy()
+                    || w.has_active_prompt()
+                    || !w.is_visible()
+                    || !w.is_window_active()
+                {
+                    return None;
+                }
+                let drawer = self.nav.feature == Some(Panel::Layers);
+                let width = if drawer {
+                    dock.context().width
+                } else if self.nav.feature.is_none() && self.status() == Status::Connected {
+                    dock.slots().iter().find(|r| r.slot.panel() == Some(Panel::Layers))?.bounds.width
+                } else {
+                    return None;
+                };
+                // GPUI p_2 contributes half a rem on each side.
+                let geometry = inspector::Geometry::new(width as f32 - f32::from(w.rem_size()));
+                geometry.interactive.then_some(Placement {
+                    geometry,
+                    layout: self.layout_generation,
+                    bounds: self.geometry_generation,
+                    drawer,
+                })
+            }
+            fn accepts_layers(&mut self, port: &Rc<RefCell<Port>>, placement: Placement) -> bool {
+                let Some(link) = self.canvas.as_mut() else { return false };
+                if !link.host.layer_port().is_some_and(|p| Rc::ptr_eq(port, &p.0)) {
+                    return false;
+                }
+                let p = port.borrow();
+                p.token == link.token
+                    && p.pane.as_ref().is_some_and(|pane| {
+                        pane.placement == placement
+                            && pane.binding.live(link.token)
+                            && matches!(link.view.accepts_publication(link.token, &pane.binding), Ok(true))
+                    })
+            }
+            fn layer_current(&mut self, port: &Rc<RefCell<Port>>, w: &Window) -> bool {
+                self.dock_plan(w)
+                    .and_then(|d| self.placement(&d, w))
+                    .is_some_and(|place| self.accepts_layers(port, place))
+            }
+            fn publish_layers(
+                &mut self,
+                dock: &DockPlan,
+                w: &Window,
+            ) -> Option<panels::Update<SessionToken, SessionToken>> {
+                let LayerPort(port) = self.canvas.as_ref()?.host.layer_port()?;
+                if self.inspector.active.layers().is_some_and(|m| !m.publication_live())
+                    && !port.borrow().layers.pending()
+                {
+                    port.borrow_mut().hide_layers();
+                }
+                let Some(placement) = self.placement(dock, w) else {
+                    port.borrow_mut().hide_layers();
+                    return None;
+                };
+                if !self.accepts_layers(&port, placement) {
+                    port.borrow_mut().hide_layers();
+                    let link = self.canvas.as_mut()?;
+                    let binding = link.view.publication_binding(link.token, link.session.as_ref()?).ok()?;
+                    let next = self.epoch.checked_add(1)?;
+                    self.epoch = next;
+                    let mut p = port.borrow_mut();
+                    p.layers.show(OwnerEpoch(next)).ok()?;
+                    p.pane = Some(Pane { placement, binding });
+                }
+                let mut p = port.borrow_mut();
+                if p.layer_block.is_some() || p.layers.pending() {
+                    return None;
+                }
+                if !p.layers.has_view() {
+                    if let Ok(Some(job)) = p.layers.next(flat::Context::Ready) {
+                        p.queue_layer(job);
+                    }
+                    return None;
+                }
+                let surface = rows::Surface {
+                    namespace: "studio",
+                    geometry: placement.geometry,
+                    scope: Scope::Workspace,
+                    tab_base: 200,
+                    visible: true,
+                    blend_expanded: false,
+                };
+                match p.layers.mount(surface, false) {
+                    Ok(layer::Mounted::Publish { mount, contribution }) => {
+                        Some(panels::Update::Layers { mount, contribution })
+                    }
+                    Ok(layer::Mounted::Retain(_)) => Some(panels::Update::Retain(Panel::Layers)),
+                    Err(layer::Block::Stale) => {
+                        p.hide_layers();
+                        None
+                    }
+                    Err(_) => {
+                        p.layer_block = Some("Layer controls unavailable");
+                        None
+                    }
+                }
+            }
+            pub(crate) fn install_panels(
+                &mut self,
+                dock: &DockPlan,
+                entries: Vec<PanelControl>,
+                w: &Window,
+                cx: &Context<Self>,
+            ) -> bool {
+                let surface =
+                    panels::Surface { plan: dock.layout_plan(), drawer: self.nav.feature, selection_width: None };
+                let updates = self.publish_layers(dock, w).into_iter().collect();
+                self.inspector.bound = None;
+                let panels = &mut self.inspector.active;
+                if panels.reconcile(surface, self.focus.scope(), entries, updates).is_ok() {
+                    self.inspector.bound = panels::native::install(panels, &mut self.focus, self.frame, cx).ok();
+                    if self.inspector.bound.is_some() {
+                        return true;
+                    }
+                }
+                panels.fail_closed();
+                self.focus.cancel();
+                if let Some(LayerPort(port)) = self.canvas.as_ref().and_then(|link| link.host.layer_port()) {
+                    port.borrow_mut().hide_layers();
+                }
+                false
+            }
+            pub(crate) fn layer_rows(&self, cx: &Context<Self>) -> Option<AnyElement> {
+                let LayerPort(port) = self.canvas.as_ref()?.host.layer_port()?;
+                let Some(mount) = self.inspector.active.layers() else {
+                    let p = port.borrow();
+                    let status = p.layer_block.unwrap_or(if p.layers.pending() {
+                        "Waiting for layers"
+                    } else {
+                        "Layers unavailable"
+                    });
+                    return Some(div().id("layers-status").role(Role::Status).child(status).into_any_element());
+                };
+                let bound = self.inspector.bound.as_ref()?.panel(Panel::Layers)?;
+                let theme = self.settings.theme.tokens();
+                let tokens = inspector::Tokens {
+                    surface: theme.surface(SurfaceRole::Panel).hex(),
+                    row: theme.surface(SurfaceRole::Chrome).hex(),
+                    selected: theme.surface(SurfaceRole::Selected).hex(),
+                    picked: theme.surface(SurfaceRole::Recessed).hex(),
+                    ink: theme.text(TextRole::Primary).hex(),
+                    muted: theme.text(TextRole::Secondary).hex(),
+                    edge: theme.edge(EdgeRole::Control).hex(),
+                    focus: theme.edge(EdgeRole::Focus).hex(),
+                    button: theme.surface(SurfaceRole::Panel).hex(),
+                };
+                let dispatch: focus::Dispatch<Self> = Rc::new(Self::dispatch);
+                rows::native::rows(&mount, Some(bound), tokens, Self::access, &dispatch, cx)
+                    .map(IntoElement::into_any_element)
+            }
+            pub(crate) fn layer_activation(&mut self, id: FocusId, w: &Window, cx: &mut Context<Self>) -> bool {
+                let Some(mount) = self.inspector.active.layers().filter(|m| m.stamp().owner == id.owner) else {
+                    return false;
+                };
+                let Some(LayerPort(port)) = self.canvas.as_ref().and_then(|link| link.host.layer_port()) else {
+                    return true;
+                };
+                if !self.layer_current(&port, w) {
+                    port.borrow_mut().hide_layers();
+                    cx.notify();
+                    return true;
+                }
+                if let Ok(Some(panels::Routed::Layer(activated))) =
+                    panels::native::route_activation(&mut self.inspector.active, &self.focus, HostIntent::Activate(id))
+                    && activated.stamp == mount.stamp()
+                    && let Ok(ticket) = activated.action.activate()
+                {
+                    let mut p = port.borrow_mut();
+                    match p.layers.edit(activated.stamp, ticket, flat::Context::Ready) {
+                        Ok(job) => p.queue_layer(job),
+                        Err(_) => {
+                            p.hide_layers();
+                            self.message = Some("Layer control expired");
+                        }
+                    }
+                }
+                cx.notify();
+                true
+            }
+        }
+
+        impl Driver<'_> {
+            async fn drive_layer(
+                &mut self,
+                port: &Rc<RefCell<Port>>,
+                token: SessionToken,
+                job: layer::Job,
+            ) -> ResultOf<()> {
+                let current = self.update(|s, w, _| s.layer_current(port, w))?;
+                let ready = job.token() == token
+                    && current
+                    && port.borrow().layers.dispatch_ready(&job, flat::Context::Ready).is_ok();
+                let (flight, command) = job.into_worker::<Request<Job>>();
+                let editing = matches!(&command, Work::LayerAction(..));
+                let terminal = if !ready {
+                    layer::Terminal::Unstarted(Refusal::Cancelled)
+                } else {
+                    match self.transfer(Some(token), command).await {
+                        Ok(Outcome::Ran(result)) => layer::Terminal::Matched(result),
+                        Ok(Outcome::Returned(reason, _)) => layer::Terminal::Unstarted(reason),
+                        Err(_) => layer::Terminal::Uncertain,
+                    }
+                };
+                // Check the actual mounted renderer again at delivery. Revoking
+                // the view does not undo an edit the worker already completed.
+                let current = self.update(|s, w, _| s.layer_current(port, w))?;
+                let receipt = {
+                    let mut p = port.borrow_mut();
+                    if !current {
+                        p.hide_layers();
+                    }
+                    let result = p.layers.complete(flight, terminal);
+                    // The old contribution disappeared as soon as its bank
+                    // was spent. The next read must show a fresh owner even
+                    // if this particular edit never made it to the worker.
+                    if editing {
+                        p.hide_layers();
+                    }
+                    result
+                };
+                let mut applied = false;
+                match receipt {
+                    layer::Receipt::Action { stamp, outcome, .. } => {
+                        self.observe(port, token).await?;
+                        if !port.borrow().observed.as_ref().is_some_and(|s| s.stamp == stamp) {
+                            return Err(Protocol("Layer readback changed"));
+                        }
+                        applied = outcome == flat::Outcome::Applied;
+                        self.update(|s, _, _| {
+                            s.message = Some(if applied { "Layer updated · unsaved" } else { "Layer change refused" });
+                        })?;
+                    }
+                    layer::Receipt::NeedLayers | layer::Receipt::LayersReady | layer::Receipt::Revoked => {}
+                    layer::Receipt::Unstarted(Refusal::Cancelled) => {}
+                    layer::Receipt::Uncertain => return Err(Protocol("Layer result uncertain")),
+                    layer::Receipt::ModelUnavailable => port.borrow_mut().layer_block = Some("3D layers unavailable"),
+                    layer::Receipt::OwnerRefused(_) | layer::Receipt::Busy | layer::Receipt::Unstarted(_) => {
+                        if editing {
+                            self.observe(port, token).await?;
+                            self.update(|s, _, _| s.message = Some("Layer change refused"))?;
+                        } else if current {
+                            port.borrow_mut().layer_block = Some("Layer request refused");
+                        }
+                    }
+                }
+                self.update(|s, w, c| {
+                    if applied {
+                        s.request_frame(token, w, c);
+                    }
+                    c.notify();
+                })
             }
         }
 
@@ -2771,6 +3124,9 @@ pub mod native {
         }
         impl ToolbarHost<SessionToken> for Bridge {}
         impl Host for Bridge {
+            fn layer_port(&self) -> Option<LayerPort> {
+                Some(LayerPort(self.port.clone()))
+            }
             // No plugin or keyboard capture owner is installed here. No
             // operation can edit the observed document outside this worker.
             fn commands_idle(&self, token: SessionToken) -> bool {
@@ -2939,6 +3295,9 @@ pub mod native {
                         if let Some(reason) = p.fault {
                             return Err(Protocol(reason));
                         }
+                        if let Some(job) = p.queued_layer.take() {
+                            return Ok(Signal::Layer(job));
+                        }
                         if let Some(job) = p.draw.take() {
                             return Ok(Signal::Frame(job));
                         }
@@ -2959,7 +3318,11 @@ pub mod native {
                     });
                     poll_fn(|cx| {
                         let mut p = port.borrow_mut();
-                        if p.available() || due != p.wake.deadline() || timer.as_mut().poll(cx).is_ready() {
+                        if p.available()
+                            || p.queued_layer.is_some()
+                            || due != p.wake.deadline()
+                            || timer.as_mut().poll(cx).is_ready()
+                        {
                             Poll::Ready(())
                         } else {
                             p.waiter = Some(cx.waker().clone());
@@ -3143,6 +3506,7 @@ pub mod native {
                 })??;
                 loop {
                     match self.wait(&port, token).await? {
+                        Signal::Layer(job) => self.drive_layer(&port, token, job).await?,
                         Signal::Wake => self.update(|s, w, c| s.request_frame(token, w, c))?,
                         Signal::Frame(job) => {
                             port.borrow_mut().wake.replace(token, None);
