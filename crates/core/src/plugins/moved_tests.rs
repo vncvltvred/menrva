@@ -175,10 +175,10 @@ fn krita_brushes_on_version_2_makes_and_draws_brushes_as_its_version_1_file_did(
         let registered = if version_two { vec![legacy.clone(), pipe.clone()] } else { vec![legacy.clone()] };
         assert_eq!(engines_for(None), registered);
         for ending in ["kpp", "bundle", "myb"] {
-            assert_eq!(engines_for(Some(ending)), [legacy.clone()]);
+            assert_eq!(engines_for(Some(ending)).as_slice(), std::slice::from_ref(&legacy));
         }
         if version_two {
-            assert_eq!(engines_for(Some("gih")), [pipe.clone()]);
+            assert_eq!(engines_for(Some("gih")).as_slice(), std::slice::from_ref(&pipe));
             assert_eq!(hooks.engine_studio(&pipe.2), Some(format!("{id}.studio")));
         } else {
             assert!(engines_for(Some("gih")).is_empty());
