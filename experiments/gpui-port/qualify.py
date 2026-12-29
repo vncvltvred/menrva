@@ -192,6 +192,8 @@ class Suite:
     deferred: str | None = None
     named_pass: str | None = None
     required_passes: tuple[str, ...] = ()
+    required_ignored: tuple[str, ...] = ()
+    closed_cases: tuple[str, ...] = ()
 
 
 REQUIRED = Suite(True)
@@ -269,6 +271,21 @@ STUDIO_SHELL_UNIX_CASES = (
     "studio_shell::settings_tests::save_theme_follows_its_identity_when_the_previous_index_changes_meaning",
     "studio_shell::settings_tests::explicit_fields_survive_reload_and_malformed_files_are_not_repaired",
 )
+# The worker cases run with the adapter. Their editable GPU counterparts remain opt-in.
+LAYER_WORKER_CASES = (
+    "layer_controller::worker_tests::actual_worker_sibling_move_redeems_original_direction_and_requires_fresh_selection_snapshot",
+    "layer_controller::worker_tests::actual_worker_opacity_step_keeps_selected_row_and_retires_old_owner_even_at_same_stamp",
+    "layer_controller::worker_tests::actual_worker_clip_unclip_locked_paint_refuses_stale_owner_and_base_or_mask",
+    "layer_controller::worker_tests::actual_worker_group_hidden_child_toggle_preserves_own_visibility_and_exact_owner",
+    "layer_controller::worker_tests::actual_worker_add_mask_preserves_original_paint_and_refuses_duplicate_or_stale_owner",
+)
+LAYER_DEVICE_CASES = (
+    "layer_controller::worker_tests::actual_native_worker_sibling_move_is_one_history_step_with_retained_selection",
+    "layer_controller::worker_tests::actual_native_worker_opacity_step_is_one_history_step_on_original_selected_row",
+    "layer_controller::worker_tests::actual_native_worker_clip_and_unclip_each_own_one_history_step",
+    "layer_controller::worker_tests::actual_native_worker_group_visibility_changes_each_own_one_history_step",
+    "layer_controller::worker_tests::actual_native_worker_add_mask_and_reselect_paint_own_two_exact_history_steps",
+)
 # All other integration targets, the library and the binary are always required.
 CORE_ONLY = {
     "colour_pipeline_contract", "core_adapter_contract", "document_io_contract",
@@ -297,8 +314,13 @@ def suite_plan(mode, unix, linux=False):
     targets = {p.relative_to(PORT).as_posix() for p in integration_sources()}
     require(targets, "no integration test sources")
     plan = dict.fromkeys(targets | {"src/lib.rs", "src/main.rs"}, REQUIRED)
-    plan["src/lib.rs"] = Suite(True, required_passes=FOCUS_MODEL_CASES + STUDIO_SHELL_CASES
-                               + (STUDIO_SHELL_UNIX_CASES if unix else ()))
+    plan["src/lib.rs"] = Suite(
+        True,
+        required_passes=FOCUS_MODEL_CASES + STUDIO_SHELL_CASES
+        + (STUDIO_SHELL_UNIX_CASES if unix else ()) + (LAYER_WORKER_CASES if core else ()),
+        required_ignored=LAYER_DEVICE_CASES if native else (),
+        closed_cases=(() if core else LAYER_WORKER_CASES) + (() if native else LAYER_DEVICE_CASES),
+    )
     plan["src/main.rs"] = Suite(True, required_passes=(
         "launch_options_tests::dedicated_settings_and_new_fixture_keep_distinct_launch_ownership",
     ) + (("native::session::gallery_handoff::opened_worker_transfers_with_or_without_an_unread_retirement",)
@@ -349,6 +371,10 @@ def verify_report(text, plan):
                     and (int(counts[1]), int(counts[2])) == (len(passed), len(ignored)),
                     f"{current}: failed, filtered or inconsistent summary: {line}")
             expected = pending.pop(current)
+            unexpected = set(expected.closed_cases) & (passed | ignored)
+            require(not unexpected, f"{current}: cases behind closed gates {sorted(unexpected)}")
+            missing_ignored = set(expected.required_ignored) - ignored
+            require(not missing_ignored, f"{current}: missing pending cases {sorted(missing_ignored)}")
             if expected.require_pass:
                 require(passed, f"{current}: no ordinary tests passed")
                 if expected.named_pass:

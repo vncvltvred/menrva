@@ -41,6 +41,7 @@ class ReportTests(TestCase):
                     if rule.require_pass:
                         names = rule.required_passes or (rule.named_pass or "case",)
                         cases.extend(name + " ... ok" for name in names)
+                    cases.extend(name + " ... ignored" for name in rule.required_ignored)
                     if rule.deferred:
                         cases.append(f"{rule.deferred} ... ignored, needs device")
                     log += suite(path, *cases)
@@ -56,6 +57,33 @@ class ReportTests(TestCase):
             changed[index] = "unrelated ... ok"
             with self.subTest(missing=cases[index]), self.assertRaises(ValueError):
                 self.check(plan, suite("src/lib.rs", *changed))
+
+    def test_layer_workers_and_pending_devices_follow_distinct_gates(self):
+        workers = qualify.LAYER_WORKER_CASES
+        devices = qualify.LAYER_DEVICE_CASES
+        self.assertEqual((len(set(workers)), len(set(devices))), (5, 5))
+        target = "src/lib.rs"
+        for mode, core, native in [
+            ("default", False, False), ("core-adapter", True, False),
+            ("native-viewport,gpui-input,wayland-tablet,x11-tablet", True, True),
+        ]:
+            rule = qualify.suite_plan(mode, unix=True, linux=True)[target]
+            plan = {target: rule}
+            rows = [name + " ... ok" for name in rule.required_passes if name not in workers]
+            rows.append("another_module::device ... ignored, needs device")
+            if core:
+                rows.extend(name + " ... ok" for name in workers)
+            if native:
+                rows.extend(name + " ... ignored, needs device" for name in devices)
+            self.check(plan, suite(target, *rows))
+            for name in workers + devices:
+                rest = [row for row in rows if not row.startswith(name + " ")]
+                expected = ("ok" if core else None) if name in workers else ("ignored" if native else None)
+                for result in ("ok", "ignored", None):
+                    if result != expected:
+                        changed = rest + ([name + " ... " + result] if result else [])
+                        with self.subTest(mode=mode, case=name, result=result), self.assertRaises(ValueError):
+                            self.check(plan, suite(target, *changed))
 
     def test_binary_native_worker_gate_matches_linux(self):
         for linux in (False, True):
