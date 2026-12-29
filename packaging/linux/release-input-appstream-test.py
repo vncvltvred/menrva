@@ -86,7 +86,7 @@ def main():
         scratch = root / "tmp"; scratch.mkdir()
         bin_dir = root / "bin"; bin_dir.mkdir()
         env = {"PATH": str(bin_dir) + os.pathsep + os.defpath,
-               "HOME": str(home), "TMPDIR": str(scratch), "LC_ALL": "C",
+               "HOME": str(home), "TMPDIR": str(scratch), "RUNNER_TEMP": str(scratch), "LC_ALL": "C",
                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
                "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
@@ -101,11 +101,13 @@ import os, shutil, sys
 from pathlib import Path
 args = sys.argv[1:]
 assert args[:2] == ["release", "download"] and args[2] == os.environ["TAG"]
-assert args[3:8] == ["--repo", "fixture/repo", "--dir", "input", "--pattern"]
+assert args[3:6] == ["--repo", "fixture/repo", "--dir"] and args[7] == "--pattern"
 assert args[9:] == ["--pattern", "SHA256SUMS.txt"]
+destination = Path(args[6])
+assert destination == Path("input") or (destination.parent == Path(os.environ["RUNNER_TEMP"]) and destination.name.startswith("menrva-arch-input."))
 fixture = Path(os.environ["FIXTURE_RELEASE"])
 for name in (args[8], args[10]):
-    shutil.copyfile(fixture / name, Path("input") / name)
+    shutil.copyfile(fixture / name, destination / name)
 """)
         gh.chmod(0o755)
         source = root / "selected"

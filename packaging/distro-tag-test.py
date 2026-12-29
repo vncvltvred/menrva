@@ -53,7 +53,7 @@ def main():
             uname.write_text(f'#!/bin/sh\n[ "$1" = -m ] || exit 96\nprintf "%s\\n" "{arch}"\n')
             uname.chmod(0o755)
         env = {
-            "HOME": str(home), "TMPDIR": str(scratch), "PATH": str(bin_dir) + os.pathsep + os.defpath,
+            "HOME": str(home), "TMPDIR": str(scratch), "RUNNER_TEMP": str(scratch), "PATH": str(bin_dir) + os.pathsep + os.defpath,
             "LC_ALL": "C", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
             "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
@@ -121,13 +121,22 @@ def main():
                     # creation, native build or publishing. Verify actual args.
                     assert result.returncode == 97 and marker.is_file(), (name, tag, result.stderr)
                     wanted_arch = "x86_64" if name == "linux-arch" else arch
-                    assert marker.read_text().splitlines() == [
-                        "release", "download", tag, "--repo", "fixture/repo", "--dir", "input",
+                    arguments = marker.read_text().splitlines()
+                    input_dir = arguments[6]
+                    if name == "linux-arch":
+                        actual = Path(input_dir)
+                        assert actual.parent == scratch and actual.name.startswith("menrva-arch-input.")
+                        assert actual.is_dir()
+                    else:
+                        assert input_dir == "input"
+                    assert arguments == [
+                        "release", "download", tag, "--repo", "fixture/repo", "--dir", input_dir,
                         "--pattern", f"menrva-{tag[1:]}-linux-{wanted_arch}.tar.gz",
                         "--pattern", "SHA256SUMS.txt",
                     ]
-                    for folder in ("input", "artifacts"):
-                        shutil.rmtree(repo / folder)
+                    if name != "linux-arch":
+                        for folder in ("input", "artifacts"):
+                            shutil.rmtree(repo / folder)
                 else:
                     assert result.returncode != 0 and not marker.exists(), (name, tag, result.stdout, result.stderr)
                     assert not (repo / "input").exists() and not (repo / "artifacts").exists()

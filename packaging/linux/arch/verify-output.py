@@ -136,6 +136,51 @@ def verify_packages(directory, expected, receipts=False):
     return tuple((packages[name], admitted[name]) if receipts else packages[name] for name in NAMES)
 
 
+def artifact_receipt(directory, version, source):
+    """Check the exact qualified artifact set without installing packages."""
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError("Arch artifact directory must be regular")
+    pkgver = runpy.run_path(str(source / "prepare.py"))["pkgver"](version)
+    pkgrel = assignment((source / "PKGBUILD.in").read_text(), "pkgrel")
+    if not re.fullmatch(PKGVER, pkgver) or not re.fullmatch(PKGREL, pkgrel):
+        raise ValueError("invalid selected Arch artifact version")
+    expected = f"{pkgver}-{pkgrel}"
+    files = set(path.name for path in directory.iterdir())
+    manifest_names = {"SHA256SUMS.txt", "qualification.txt", "container-image.txt", "webview-dependencies.txt"}
+    packages = sorted(files - manifest_names)
+    if len(packages) != 2 or files != manifest_names.union(packages):
+        raise ValueError("unexpected Arch artifact inventory")
+    for role, name in zip(NAMES, packages):
+        base = f"{role}-{expected}-{ARCH}.pkg.tar"
+        if name not in tuple(base + suffix for suffix in SUFFIXES):
+            raise ValueError("unexpected Arch artifact filename")
+    identities = {}
+    for name in sorted(files):
+        owner = package_receipt(directory / name)
+        if (directory / name).stat().st_size == 0:
+            raise ValueError("empty Arch artifact")
+        identities[name] = owner
+    checksums = "".join(f"{identities[name].split(':')[0]}  {name}\n" for name in packages)
+    if (directory / "SHA256SUMS.txt").read_text() != checksums:
+        raise ValueError("Arch artifact checksum manifest mismatch")
+    qualification = (f"Exact Arch package pair: {expected} ({ARCH}).\n"
+                     "Native x86_64 Arch package install, optional library dependency closure and remove passed. GUI/upgrade not tested.\n")
+    if (directory / "qualification.txt").read_text() != qualification:
+        raise ValueError("Arch native qualification receipt mismatch")
+    image = (directory / "container-image.txt").read_text()
+    if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}\n", image):
+        raise ValueError("invalid Arch container image receipt")
+    if "not found" in (directory / "webview-dependencies.txt").read_text():
+        raise ValueError("unresolved Arch webview dependency")
+    if files != {path.name for path in directory.iterdir()} or any(
+            package_receipt(directory / name) != owner for name, owner in identities.items()):
+        raise ValueError("Arch artifact inventory changed during verification")
+    # Compare across the container and host mount using names and byte
+    # digests, not path or namespace-specific inode/ownership values.
+    payload = "".join(f"{name}\t{identities[name].split(':')[0]}\n" for name in sorted(files))
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -151,9 +196,24 @@ def main():
     verify.add_argument("--with-receipts", action="store_true")
     receipt = commands.add_parser("receipt")
     receipt.add_argument("paths", nargs="+", type=Path)
+    artifacts = commands.add_parser("artifacts")
+    artifacts.add_argument("--directory", type=Path, required=True)
+    artifacts.add_argument("--version", required=True)
+    artifacts.add_argument("--source", type=Path, required=True)
+    artifacts.add_argument("--native-log", type=Path)
     args = parser.parse_args()
     if args.command == "expected":
         print(expected_version(args.version, args.source, args.recipe, args.archive, args.checksums))
+    elif args.command == "artifacts":
+        observed = artifact_receipt(args.directory, args.version, args.source)
+        if args.native_log is None:
+            print("MENRVA_ARCH_ARTIFACT_RECEIPT=" + observed)
+        else:
+            lines = args.native_log.read_text().splitlines()
+            marker = [line for line in lines if line.startswith("MENRVA_ARCH_ARTIFACT_RECEIPT=")]
+            if marker != ["MENRVA_ARCH_ARTIFACT_RECEIPT=" + observed]:
+                raise ValueError("Arch artifact receipt differs from native qualification")
+            print("Verified exact native Arch artifact inventory.")
     elif args.command == "receipt":
         for path in args.paths:
             print(package_receipt(path))

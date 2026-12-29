@@ -47,10 +47,13 @@ jobs:
           tagged="$(git rev-parse --verify --end-of-options "$tag_object^{commit}")"
           test "$checked" = "$tagged"
           grep -F '../lib/menrva' desktop/src/web_view/loader.rs >/dev/null
-          mkdir -p input artifacts
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir input --pattern "menrva-$version-linux-x86_64.tar.gz" --pattern SHA256SUMS.txt
-          python3 -B .menrva-workflow-admission/packaging/linux/release_input.py --version "$version" --arch x86_64 --archive "input/menrva-$version-linux-x86_64.tar.gz" --checksums input/SHA256SUMS.txt --selected-source .
-          python3 -B packaging/linux/arch/prepare.py --version "$version" --archive "input/menrva-$version-linux-x86_64.tar.gz" --checksums input/SHA256SUMS.txt --check
+          input="$(mktemp -d "$RUNNER_TEMP/menrva-arch-input.XXXXXXXX")"
+          artifacts="$(mktemp -d "$RUNNER_TEMP/menrva-arch-artifacts.XXXXXXXX")"
+          native_log="$(mktemp "$RUNNER_TEMP/menrva-arch-native.XXXXXXXX")"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$input" --pattern "menrva-$version-linux-x86_64.tar.gz" --pattern SHA256SUMS.txt
+          python3 -B .menrva-workflow-admission/packaging/linux/release_input.py --version "$version" --arch x86_64 --archive "$input/menrva-$version-linux-x86_64.tar.gz" --checksums "$input/SHA256SUMS.txt" --selected-source .
+          python3 -B packaging/linux/arch/prepare.py --version "$version" --archive "$input/menrva-$version-linux-x86_64.tar.gz" --checksums "$input/SHA256SUMS.txt" --check
+          printf 'MENRVA_ARCH_INPUT=%s\nMENRVA_ARCH_ARTIFACTS=%s\nMENRVA_ARCH_NATIVE_LOG=%s\n' "$input" "$artifacts" "$native_log" >> "$GITHUB_ENV"
           printf 'MENRVA_ARCH_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - name: Native makepkg and disposable installation
         shell: bash
@@ -58,11 +61,19 @@ jobs:
           set -euo pipefail
           image=archlinux:base-devel
           docker pull "$image"
-          docker image inspect --format '{{index .RepoDigests 0}}' "$image" > artifacts/container-image.txt
-          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$image" /bin/bash /src/.menrva-workflow-admission/packaging/linux/arch/native-test.sh "$MENRVA_ARCH_VERSION" "/input/menrva-$MENRVA_ARCH_VERSION-linux-x86_64.tar.gz" /input/SHA256SUMS.txt /out
+          docker image inspect --format '{{index .RepoDigests 0}}' "$image" > "$MENRVA_ARCH_ARTIFACTS/container-image.txt"
+          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$MENRVA_ARCH_INPUT,dst=/input,readonly" --mount "type=bind,src=$MENRVA_ARCH_ARTIFACTS,dst=/out" "$image" /bin/bash -euo pipefail -c '
+            /bin/bash /src/.menrva-workflow-admission/packaging/linux/arch/native-test.sh "$@"
+            python3 -B /src/.menrva-workflow-admission/packaging/linux/arch/verify-output.py artifacts --directory /out --version "$1" --source /src/packaging/linux/arch
+          ' bash "$MENRVA_ARCH_VERSION" "/input/menrva-$MENRVA_ARCH_VERSION-linux-x86_64.tar.gz" /input/SHA256SUMS.txt /out | tee "$MENRVA_ARCH_NATIVE_LOG"
+      - name: Verify exact qualified artifacts before upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B .menrva-workflow-admission/packaging/linux/arch/verify-output.py artifacts --directory "$MENRVA_ARCH_ARTIFACTS" --version "$MENRVA_ARCH_VERSION" --source packaging/linux/arch --native-log "$MENRVA_ARCH_NATIVE_LOG"
       - uses: actions/upload-artifact@v4
         with:
           name: arch-linux-x86_64
-          path: artifacts/
+          path: ${{ env.MENRVA_ARCH_ARTIFACTS }}/
           retention-days: 7
           if-no-files-found: error

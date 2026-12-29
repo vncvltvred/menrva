@@ -375,3 +375,37 @@ review_pair() {
             assert (out/web.name).read_bytes()==web.read_bytes()
         if mode=="occupied-output": assert (out/main.name).read_bytes()==b"foreign"
 print("Arch pre-install package receipt and post-removal publication: nine actual gate controls passed.")
+
+# Recheck the complete native artifact receipt in the host before upload.
+# Real regular files and digest checks, not a hosted workflow or install.
+with tempfile.TemporaryDirectory(prefix="menrva-arch-upload-") as td:
+    base=Path(td)
+    for mode in ("good","extra","missing","symlink","changed-package","rewritten-manifest",
+                 "changed-pair-and-sums","bad-qualification","empty-dependencies","duplicate-marker","changed-image"):
+        case=base/mode;case.mkdir()
+        out=case/"artifacts";out.mkdir()
+        names=["menrva-bin-1.2.3-1-x86_64.pkg.tar.zst","menrva-webview-bin-1.2.3-1-x86_64.pkg.tar.zst"]
+        for name in names:(out/name).write_bytes(name.encode())
+        def sums():
+            (out/"SHA256SUMS.txt").write_text("".join(hashlib.sha256((out/name).read_bytes()).hexdigest()+"  "+name+"\n" for name in names))
+        sums()
+        (out/"qualification.txt").write_text("Exact Arch package pair: 1.2.3-1 (x86_64).\nNative x86_64 Arch package install, optional library dependency closure and remove passed. GUI/upgrade not tested.\n")
+        (out/"container-image.txt").write_text("archlinux@sha256:"+"a"*64+"\n")
+        (out/"webview-dependencies.txt").write_text("libc.so => /lib/libc.so\n")
+        command=["python3","-B",str(p.with_name("verify-output.py")),"artifacts","--directory",str(out),"--version","1.2.3","--source",str(p.parent)]
+        native=subprocess.check_output(command,text=True)
+        log=case/"native.log";log.write_text("native output\n"+native)
+        if mode=="extra":(out/"stale.pkg.tar.zst").write_bytes(b"foreign")
+        elif mode=="missing":(out/names[1]).unlink()
+        elif mode=="symlink":
+            foreign=case/"foreign";foreign.write_bytes((out/names[0]).read_bytes());(out/names[0]).unlink();(out/names[0]).symlink_to(foreign)
+        elif mode=="changed-package":(out/names[0]).write_bytes(b"changed")
+        elif mode=="rewritten-manifest":(out/"SHA256SUMS.txt").write_text("bad\n")
+        elif mode=="changed-pair-and-sums":(out/names[0]).write_bytes(b"changed");sums()
+        elif mode=="bad-qualification":(out/"qualification.txt").write_text("not qualified\n")
+        elif mode=="empty-dependencies":(out/"webview-dependencies.txt").write_text("")
+        elif mode=="duplicate-marker":log.write_text(native+native)
+        elif mode=="changed-image":(out/"container-image.txt").write_text("archlinux@sha256:"+"b"*64+"\n")
+        result=subprocess.run(command+["--native-log",str(log)],capture_output=True,text=True)
+        assert (result.returncode==0)==(mode=="good"),(mode,result.stdout,result.stderr)
+print("Arch final native-to-host artifact inventory: eleven isolated receipt controls passed.")
