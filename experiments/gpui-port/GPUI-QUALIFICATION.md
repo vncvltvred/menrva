@@ -42,6 +42,14 @@ host=$(rustc -Vv | sed -n 's/^host: //p')
 test -n "$host"
 cargo fetch --manifest-path "$manifest" --locked --target "$host"
 python3 experiments/gpui-port/qualify.py graph
+reports=$(mktemp -d)
+printf 'Test reports in %s\n' "$reports"
+shopt -s nullglob
+integration=(experiments/gpui-port/tests/*.rs experiments/gpui-port/tests/*/main.rs)
+core_only=0
+for file in "${integration[@]}"; do
+    if grep -Fxq '#![cfg(feature = "core-adapter")]' "$file"; then core_only=$((core_only + 1)); fi
+done
 for mode in default core-adapter native-viewport gpui-input wayland-tablet \
     native-window-handle x11-tablet native-viewport,gpui-input,wayland-tablet \
     native-viewport,gpui-input,wayland-tablet,x11-tablet
@@ -52,12 +60,48 @@ do
     fi
     cargo check --manifest-path "$manifest" --frozen --jobs 1 --all-targets "${flags[@]}"
     cargo clippy --manifest-path "$manifest" --frozen --jobs 1 --all-targets "${flags[@]}" -- -D warnings
-    cargo test --manifest-path "$manifest" --frozen --jobs 1 --lib --bins "${flags[@]}" -- --test-threads=1
+    cargo test --manifest-path "$manifest" --frozen --jobs 1 --lib --bins --tests "${flags[@]}" \
+        -- --test-threads=1 --format pretty --color never | tee "$reports/$mode.log"
+    empty=$core_only
+    if [[ "$mode" == core-adapter || "$mode" == native-viewport* ]]; then empty=0; fi
+    awk -v expected="$((${#integration[@]} + 2))" -v empty="$empty" '
+        /^test result:/ {
+            suites++
+            if ($3 != "ok." || $6 != 0 || $12 != 0) bad++
+            if ($4 == 0) zero++
+        }
+        END {
+            if (suites != expected || zero + 0 != empty || bad) {
+                print "Unexpected test summaries. Check for missing, empty, filtered or failed suites."
+                exit 1
+            }
+        }
+    ' "$reports/$mode.log"
     cargo test --manifest-path "$manifest" --frozen --jobs 1 --doc "${flags[@]}"
 done
 ```
 
-Verify the library and binary test summaries separately. Record passed, failed, filtered and ignored counts, plus test names. The adapter run must include the canvas adapter and action tests. Investigate any missing suite. Record the first failure and preserve the command, output, exit status and lock hash. A missing dependency, compile error, link error, failed test and missing display are distinct outcomes.
+Check the library and binary summaries, then match each integration target printed by `qualify.py` to its own summary. Keep the names and counts for passed, failed, filtered and ignored tests. Core and native viewport modes require a nonempty, unfiltered run for every target. Without the adapter, only targets gated by `#![cfg(feature = "core-adapter")]` may be empty. Check the adapter and action tests explicitly. Record the first failure, command, output, exit status and lock hash. A missing dependency, compile error, link error, failed test and missing display are distinct outcomes.
+
+### Opt-in fixtures
+
+List the ignored cases for the combined mode. Match each name to its `#[ignore]` reason in `src/` or `tests/`. Account for platform gates separately. Preserve the serial slot and run each case only with its required device, filesystem, exact source checkout or original CIE files available. Mark missing prerequisites as blocked.
+
+```bash
+combined=native-viewport,gpui-input,wayland-tablet,x11-tablet
+tests=(cargo test --manifest-path "$manifest" --frozen --jobs 1 --features "$combined")
+"${tests[@]}" --lib --bins --tests -- --ignored --list
+```
+
+For example, on a qualified GPU, run the exact pen fixture below. For other cases use the fully qualified name from the list and its matching `--test NAME`, `--lib` or `--bin NAME` selector. Require one pass per invocation. A zero-match filter exits successfully in libtest.
+
+```bash
+"${tests[@]}" --test pen_history_contract -- --ignored --exact --test-threads=1 --color never \
+    editable_gpu::editable_pen_pressure_tilt_eraser_and_one_undo_per_press | tee "$reports/pen.log"
+grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$reports/pen.log"
+```
+
+### Launch
 
 Use the [documented launch](README.md) on a graphical host. Close each window before starting the next run. Record the executable path and SHA-256 for each mode before rebuilding. Capture diagnostics and verify clean exit after the last window closes.
 

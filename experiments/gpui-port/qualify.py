@@ -56,6 +56,16 @@ def get_lock():
     return index
 
 
+def inspect_test_targets(targets):
+    sources = {path.resolve() for path in (PORT / "tests").glob("*.rs")}
+    sources.update(path.resolve() for path in (PORT / "tests").glob("*/main.rs"))
+    enabled = {Path(t["src_path"]).resolve() for t in targets if t["kind"] == ["test"] and t["test"]}
+    require(sources, "no integration test sources")
+    missing = sorted(sources - enabled)
+    require(not missing, f"missing or disabled integration tests: {missing}")
+    print("Integration tests:", ", ".join(sorted(str(p.relative_to(PORT)) for p in enabled)))
+
+
 def inspect_port(data, lock):
     require(Path(data["workspace_root"]).resolve() == PORT, "wrong workspace root")
     members = data["workspace_members"]
@@ -88,8 +98,10 @@ def inspect_port(data, lock):
                 f"unexpected dependency declaration for {name}")
         require(any(r["name"] == name and r["version"] == version
                     and r.get("source") == REGISTRY for r in lock), f"missing locked {name}")
-    require(any(t["kind"] == ["bin"] and t["name"] == PACKAGE for t in p["targets"])
-            and any(t["kind"] == ["lib"] for t in p["targets"]), "missing application or library")
+    require(any(t["kind"] == ["bin"] and t["name"] == PACKAGE and t["test"] for t in p["targets"])
+            and any(t["kind"] == ["lib"] and t["test"] for t in p["targets"]),
+            "missing application or library test target")
+    inspect_test_targets(p["targets"])
     require(any(r["name"] == PACKAGE and r["version"] == p["version"] for r in lock),
             "package absent from nested lock")
     return packages
