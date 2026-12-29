@@ -5333,19 +5333,16 @@ impl State {
         view.within = canvas.selection_view().cloned();
         let mut encoder =
             gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("picture on the model") });
-        if view
-            .project_picture_checked(
-                gpu,
-                &mut encoder,
-                part,
-                &placing.view,
-                placing.place.to_picture(placing.size),
-                size.0,
-                size.1,
-                canvas.stroke_target(),
-            )
-            .is_none()
-        {
+        if !view.encode_picture_checked(
+            gpu,
+            &mut encoder,
+            part,
+            &placing.view,
+            placing.place.to_picture(placing.size),
+            size.0,
+            size.1,
+            canvas.stroke_target(),
+        ) {
             return false;
         }
         #[cfg(test)]

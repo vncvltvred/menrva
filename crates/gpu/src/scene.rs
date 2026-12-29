@@ -803,6 +803,8 @@ pub struct MeshView {
     #[cfg(test)]
     former_draw_region_vectors: bool,
     #[cfg(test)]
+    reach_corner_transforms: std::cell::Cell<usize>,
+    #[cfg(test)]
     projection_range_work: ProjectionRangeWork,
     /// Strokes are carried on whole each time, and an albedo's levels all made again: for tests
     /// comparing the two.
@@ -1511,6 +1513,8 @@ impl MeshView {
             former_seen_hiding_ranges: false,
             #[cfg(test)]
             former_draw_region_vectors: false,
+            #[cfg(test)]
+            reach_corner_transforms: std::cell::Cell::new(0),
             #[cfg(test)]
             projection_range_work: ProjectionRangeWork::default(),
             carries_whole: false,
@@ -3031,8 +3035,8 @@ impl MeshView {
     }
 
     /// A genuinely empty projection is different from an unavailable
-    /// producer. Both ordinary callers and the checked picture route
-    /// use exactly the same drawing and reach calculation.
+    /// producer. Only callers that need the reached rectangle do this
+    /// conservative CPU traversal after the common encoding.
     #[allow(clippy::too_many_arguments)]
     fn carry_whole_checked(
         &mut self,
@@ -3192,9 +3196,9 @@ impl MeshView {
             .unwrap_or(IRect::EMPTY)
     }
 
-    /// Encodes the same picture projection, distinguishing an empty
-    /// successful result from an unavailable producer. Its caller still
-    /// owns the submission and proof.
+    /// Encodes a whole picture projection and also returns its
+    /// conservative geometry reach for callers that need that rectangle.
+    /// Its caller still owns the submission and proof.
     #[allow(clippy::too_many_arguments)]
     pub fn project_picture_checked(
         &mut self,
@@ -3218,6 +3222,25 @@ impl MeshView {
             target,
             Carried::Picture(to_picture),
         )
+    }
+
+    /// The same checked whole picture encoding without calculating a
+    /// discarded CPU geometry rectangle. Placement intentionally dirties
+    /// the whole target; an empty/offscreen picture still requires its
+    /// actual encoded clear and the caller's own submission proof.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_picture_checked(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        part: usize,
+        picture: &wgpu::TextureView,
+        to_picture: [[f32; 3]; 2],
+        width: u32,
+        height: u32,
+        target: &wgpu::TextureView,
+    ) -> bool {
+        self.project_into(gpu, encoder, part, picture, (width, height), target, Carried::Picture(to_picture), None)
     }
 
     /// Carries `coverage` (a byte a pixel of a `width` × `height` screen, rows top to bottom) onto
@@ -4010,6 +4033,8 @@ impl MeshView {
             let mut behind = false;
             for &i in t {
                 let Some(q) = self.positions.get(i as usize) else { continue };
+                #[cfg(test)]
+                self.reach_corner_transforms.set(self.reach_corner_transforms.get() + 1);
                 let c = transform(view_proj, *q);
                 if c[3] <= 1e-6 {
                     behind = true;
@@ -7759,6 +7784,153 @@ mod tests {
         assert_eq!(paired(&mut view), revealed);
         assert_eq!(view.projection_range_work.snapshot_refills, 3);
         assert_eq!(view.projection_range_work.former_flatten_calls * 2, view.projection_range_work.calls);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_picture_encode_only_keeps_actual_full_projection_without_corner_reach_work() {
+        use crate::Canvas;
+        use menrva_engine::document::Document;
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PICTURE ENCODE ONLY");
+        };
+        const SIDE: u32 = 64;
+        const W: u32 = 96;
+        const H: u32 = 80;
+        let mut mesh = Mesh::default();
+        for (k, (left, right, u0, u1)) in [(-2.0, 0.0, 0.08, 0.45), (0.0, 2.0, 0.55, 0.92)].into_iter().enumerate() {
+            let base = mesh.vertices.len() as u32;
+            for (position, uv) in [
+                ([left, -1.0, 0.0], [u0, 0.1]),
+                ([right, -1.0, 0.0], [u1, 0.1]),
+                ([right, 1.0, 0.0], [u1, 0.9]),
+                ([left, 1.0, 0.0], [u0, 0.9]),
+            ] {
+                mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+            }
+            mesh.submeshes.push(Submesh {
+                name: format!("picture {k}"),
+                part: 0,
+                first: mesh.triangles.len(),
+                count: 32,
+            });
+            for _ in 0..16 {
+                mesh.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+            }
+        }
+        mesh.parts.push(Part { material: "placed".into(), first: 0, count: mesh.triangles.len() });
+        let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+        let initial_orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+        view.orbit = initial_orbit;
+        let tex = gpu.texture_with_data(
+            &wgpu::TextureDescriptor {
+                label: Some("asymmetric placed picture"),
+                size: wgpu::Extent3d { width: 4, height: 2, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ALBEDO,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            &[
+                255, 0, 0, 255, 0, 0, 128, 128, 0, 0, 0, 0, 20, 180, 0, 255, 15, 35, 45, 64, 0, 220, 220, 255, 120, 0,
+                0, 128, 255, 255, 0, 255,
+            ],
+        );
+        let picture = tex.create_view(&Default::default());
+        let doc = Document::new(SIDE, SIDE);
+        let old = Canvas::new(&gpu, &doc).unwrap();
+        let current = Canvas::new(&gpu, &doc).unwrap();
+        let raw = |canvas: &Canvas| {
+            if canvas.stroke_format() == wgpu::TextureFormat::Rgba8Unorm {
+                read_texture(&gpu, canvas.stroke_view().texture(), SIDE, SIDE).unwrap()
+            } else {
+                canvas
+                    .stroke_floats(&gpu)
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|v| v.to_bits().to_le_bytes())
+                    .collect()
+            }
+        };
+        let empty = raw(&current);
+        let normal = [[0.06, 0.0, -0.88], [0.0, 0.06, -1.4]];
+        let quarter = [[0.0, 0.06, -0.4], [-0.06, 0.0, 3.88]];
+        let off_picture = [[0.06, 0.0, 100.0], [0.0, 0.06, 100.0]];
+        let draw = |view: &mut MeshView, pose, former: bool, refuse: bool| {
+            let before = view.reach_corner_transforms.get();
+            let texels = view.texels_drawn();
+            let canvas = if former { &old } else { &current };
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("native exact picture encoding"),
+            });
+            let reach = if former {
+                Some(
+                    view.project_picture_checked(&gpu, &mut e, 0, &picture, pose, W, H, canvas.stroke_target())
+                        .unwrap(),
+                )
+            } else {
+                assert!(view.encode_picture_checked(&gpu, &mut e, 0, &picture, pose, W, H, canvas.stroke_target()));
+                None
+            };
+            assert_eq!(view.reach_corner_transforms.get() - before, if former { mesh.triangles.len() * 3 } else { 0 });
+            assert_eq!(view.texels_drawn() - texels, u64::from(SIDE * SIDE));
+            gpu.refuse_work(refuse);
+            let proof = gpu.submit_proved(e);
+            gpu.refuse_work(false);
+            assert_eq!(proof.is_err(), refuse);
+            (reach, raw(canvas))
+        };
+        let compare = |view: &mut MeshView, pose| {
+            let (reach, old) = draw(view, pose, true, false);
+            let (_, current) = draw(view, pose, false, false);
+            assert_eq!(old, current, "complete actual destination bytes, not just its geometry rectangle");
+            (reach.unwrap(), current)
+        };
+        let (reach, first) = compare(&mut view, normal);
+        assert!(!reach.is_empty());
+        assert_ne!(first, empty);
+        let (_, rotated) = compare(&mut view, quarter);
+        assert_ne!(rotated, first);
+        view.set_hidden(1, true);
+        let (_, partly) = compare(&mut view, quarter);
+        assert_ne!(partly, rotated);
+        assert_ne!(partly, empty);
+        view.set_hidden(1, false);
+        let (_, off) = compare(&mut view, off_picture);
+        assert_eq!(off, empty, "offscreen placed picture succeeds and actually clears the target");
+        view.orbit.target = [100.0, 0.0, 0.0];
+        let (reach, off_model) = compare(&mut view, normal);
+        assert!(reach.is_empty(), "old rectangle API remains meaningful for a wholly offscreen model");
+        assert_eq!(off_model, empty);
+        view.orbit = initial_orbit;
+        let (_, refused) = draw(&mut view, quarter, false, true);
+        assert_eq!(refused, empty, "encoding success is not a producer completion proof");
+        let (_, retry) = draw(&mut view, quarter, false, false);
+        assert_eq!(retry, rotated, "same pose retry after refused actual submission");
+        let before = view.reach_corner_transforms.get();
+        let mut e = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("missing picture producer") });
+        assert!(
+            view.project_picture_checked(&gpu, &mut e, usize::MAX, &picture, normal, W, H, old.stroke_target())
+                .is_none()
+        );
+        assert!(!view.encode_picture_checked(
+            &gpu,
+            &mut e,
+            usize::MAX,
+            &picture,
+            normal,
+            W,
+            H,
+            current.stroke_target()
+        ));
+        assert_eq!(view.reach_corner_transforms.get(), before);
+        assert_eq!(raw(&current), rotated);
         assert_eq!(gpu.errors(), 0);
     }
 
