@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import importlib.util
+import gzip
 import io
 import json
 from pathlib import Path
@@ -255,3 +256,32 @@ with tempfile.TemporaryDirectory() as td:
             cases += 1
 print(f"Snap strict baseline: both architectures, {cases} actual prepare cases; "
       "only admitted main launcher fields rewritten, source/refusal receipts preserved.")
+
+# Split at non-block and block boundaries within the logical TAR stream,
+# including the second end block. Every member is independently compressed.
+with tempfile.TemporaryDirectory() as td:
+    root = Path(td)
+    for arch in ("x86_64", "aarch64"):
+        path, sums = archive(root / (arch + "-control"), arch, SOURCE)
+        raw = gzip.decompress(path.read_bytes())
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
+            list(tar)
+            end = tar.offset
+        control = path.parent / "out"
+        m.prepare("1.2.3", arch, path, sums, control)
+        def tree(out):
+            return {p.relative_to(out).as_posix(): (p.read_bytes(), p.stat().st_mode & 0o777)
+                    for p in (out / "payload").rglob("*") if p.is_file()}
+        for label, cuts in (("header", [257]), ("payload", [550, 1799]),
+                            ("block", [1024, 4096]), ("end", [end + 512])):
+            candidate, receipt = archive(root / (arch + "-" + label), arch, SOURCE)
+            points = [0, *cuts, len(raw)]
+            candidate.write_bytes(b"".join(gzip.compress(raw[a:b], mtime=0)
+                                             for a, b in zip(points, points[1:])))
+            receipt.write_text(m.digest(candidate) + "  " + candidate.name + "\n")
+            out = candidate.parent / "out"
+            m.prepare("1.2.3", arch, candidate, receipt, out)
+            qualified(out, expected)
+            assert tree(out) == tree(control), (arch, label)
+            assert json.loads((out / "source-receipt.json").read_text())["sha256"] == m.digest(candidate)
+print("Snap extraction preserves exact recipe payload for eight valid split-member controls.")

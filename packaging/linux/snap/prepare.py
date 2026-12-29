@@ -158,7 +158,10 @@ def prepare(version, arch, archive, sums, out):
     wanted=mapping();prefix=f"menrva-{version}-linux-{arch}/"
     out.mkdir(parents=True)
     payload=out/"payload"; seen=set()
-    with tarfile.open(archive,"r|gz") as tar:
+    # The admitted gzip stream may contain several valid members. The
+    # tarfile streaming gzip adapter stops at the first member; GzipFile
+    # (used by r:gz) preserves the same logical TAR stream as admission.
+    with tarfile.open(archive,"r:gz") as tar:
         for member in tar:
             if not member.name.startswith(prefix):continue
             rel=member.name[len(prefix):]
