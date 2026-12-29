@@ -332,12 +332,18 @@ impl<S, F> Viewport<S, F> {
 mod tests {
     use super::*;
 
+    type Check<T = ()> = Result<T, String>;
+
+    fn detail(error: impl std::fmt::Debug) -> String {
+        format!("{error:?}")
+    }
+
     const LIMITS: TargetLimits = TargetLimits { max_edge: 8192, max_bytes: 64 * 1024 * 1024 };
     const PRESENTATION: Presentation =
         Presentation { format: TargetFormat::Rgba8UnormSrgb, route: Route::StagedReadback };
 
-    fn geometry(width: f64, height: f64, scale: f64) -> Geometry {
-        Geometry::new(LogicalRect { left: 21.5, top: 72.125, width, height }, scale, LIMITS).unwrap()
+    fn geometry(width: f64, height: f64, scale: f64) -> Check<Geometry> {
+        Geometry::new(LogicalRect { left: 21.5, top: 72.125, width, height }, scale, LIMITS).map_err(detail)
     }
 
     fn ready(req: &FrameRequest<&'static str>, value: u32) -> ReadyFrame<u32> {
@@ -349,16 +355,20 @@ mod tests {
         }
     }
 
-    fn attached() -> Viewport<&'static str, u32> {
-        let mut viewport = Viewport::new(PRESENTATION).unwrap();
-        viewport.attach(Some(Arc::new("document A"))).unwrap();
-        viewport.set_geometry(Some(geometry(100.0, 60.0, 1.5))).unwrap();
-        viewport
+    fn attached() -> Check<Viewport<&'static str, u32>> {
+        let mut viewport = Viewport::new(PRESENTATION).map_err(detail)?;
+        viewport.attach(Some(Arc::new("document A"))).map_err(detail)?;
+        viewport.set_geometry(Some(geometry(100.0, 60.0, 1.5)?)).map_err(detail)?;
+        Ok(viewport)
+    }
+
+    fn begin(v: &mut Viewport<&'static str, u32>) -> Check<FrameRequest<&'static str>> {
+        v.begin().map_err(detail)?.ok_or_else(|| "expected a frame request".into())
     }
 
     #[test]
-    fn fractional_dpi_and_relative_mapping() {
-        let g = geometry(100.2, 60.3, 1.25);
+    fn fractional_dpi_and_relative_mapping() -> Check {
+        let g = geometry(100.2, 60.3, 1.25)?;
         assert_eq!(g.extent(), Extent { width: 125, height: 75 });
         assert_eq!(g.display_scale(), 1.25);
         assert_eq!(g.hit(21.5, 72.125), Some((0.0, 0.0)));
@@ -366,10 +376,11 @@ mod tests {
         assert!(g.hit(121.71, 72.125).is_none());
         assert!(g.hit(21.49, 72.125).is_none());
         assert!(g.hit(f64::NAN, 72.125).is_none());
-        let last = g.hit((21.5 + 100.2_f64).next_down(), 72.125).unwrap();
+        let last = g.hit((21.5 + 100.2_f64).next_down(), 72.125).ok_or("last interior point missed")?;
         assert!(last.0 < 125.0);
-        assert!(g.captured(20.0, 72.125).unwrap().0 < 0.0);
+        assert!(g.captured(20.0, 72.125).is_some_and(|(x, _)| x < 0.0));
         assert!(g.captured(1e300, 0.0).is_none());
+        Ok(())
     }
 
     #[test]
@@ -385,95 +396,101 @@ mod tests {
     }
 
     #[test]
-    fn resize_invalidates_presentation_and_discards_stale_completion() {
-        let mut v = attached();
-        let first = v.begin().unwrap().unwrap();
+    fn resize_invalidates_presentation_and_discards_stale_completion() -> Check {
+        let mut v = attached()?;
+        let first = begin(&mut v)?;
         assert_eq!(v.complete(ready(&first, 1)), Completion::Accepted);
         v.request_redraw();
-        let old = v.begin().unwrap().unwrap();
-        v.set_geometry(Some(geometry(150.0, 60.0, 1.5))).unwrap();
+        let old = begin(&mut v)?;
+        v.set_geometry(Some(geometry(150.0, 60.0, 1.5)?)).map_err(detail)?;
         assert!(v.presented().is_none());
-        assert!(v.begin().unwrap().is_none());
+        assert!(v.begin().map_err(detail)?.is_none());
         assert_eq!(v.complete(ready(&old, 2)), Completion::Stale);
-        let next = v.begin().unwrap().unwrap();
+        let next = begin(&mut v)?;
         assert_eq!(v.complete(ready(&old, 2)), Completion::Stale);
-        assert!(v.begin().unwrap().is_none());
+        assert!(v.begin().map_err(detail)?.is_none());
         assert_eq!(v.complete(ready(&next, 3)), Completion::Accepted);
-        assert_eq!(v.presented().unwrap().payload, 3);
+        assert_eq!(v.presented().map(|frame| frame.payload), Some(3));
+        Ok(())
     }
 
     #[test]
-    fn replacement_keeps_old_job_session_alive_but_never_shows_its_frame() {
-        let mut v = attached();
-        let old = v.begin().unwrap().unwrap();
-        v.attach(Some(Arc::new("document B"))).unwrap();
+    fn replacement_keeps_old_job_session_alive_but_never_shows_its_frame() -> Check {
+        let mut v = attached()?;
+        let old = begin(&mut v)?;
+        v.attach(Some(Arc::new("document B"))).map_err(detail)?;
         assert_eq!(*old.session, "document A");
-        assert!(v.begin().unwrap().is_none());
+        assert!(v.begin().map_err(detail)?.is_none());
         assert_eq!(v.complete(ready(&old, 1)), Completion::Stale);
-        let current = v.begin().unwrap().unwrap();
+        let current = begin(&mut v)?;
         assert_eq!(*current.session, "document B");
         assert_eq!(v.complete(ready(&current, 2)), Completion::Accepted);
-        v.attach(None).unwrap();
+        v.attach(None).map_err(detail)?;
         assert!(v.presented().is_none());
-        assert!(v.begin().unwrap().is_none());
+        assert!(v.begin().map_err(detail)?.is_none());
+        Ok(())
     }
 
     #[test]
-    fn redraw_coalesces_and_failed_job_needs_explicit_retry() {
-        let mut v = attached();
-        let pending = v.begin().unwrap().unwrap();
+    fn redraw_coalesces_and_failed_job_needs_explicit_retry() -> Check {
+        let mut v = attached()?;
+        let pending = begin(&mut v)?;
         for _ in 0..1000 {
             v.request_redraw();
-            assert!(v.begin().unwrap().is_none());
+            assert!(v.begin().map_err(detail)?.is_none());
         }
         assert_eq!(v.complete(ready(&pending, 1)), Completion::Accepted);
-        let next = v.begin().unwrap().unwrap();
+        let next = begin(&mut v)?;
         assert_eq!(v.fail(next.ticket()), Completion::Failed);
-        assert!(v.begin().unwrap().is_none());
-        assert_eq!(v.presented().unwrap().payload, 1);
+        assert!(v.begin().map_err(detail)?.is_none());
+        assert_eq!(v.presented().map(|frame| frame.payload), Some(1));
         v.request_redraw();
-        assert!(v.begin().unwrap().is_some());
+        assert!(v.begin().map_err(detail)?.is_some());
+        Ok(())
     }
 
     #[test]
-    fn hidden_and_device_reset_reject_old_and_mismatched_targets() {
-        let mut v = attached();
-        let pending = v.begin().unwrap().unwrap();
-        v.set_geometry(None).unwrap();
+    fn hidden_and_device_reset_reject_old_and_mismatched_targets() -> Check {
+        let mut v = attached()?;
+        let pending = begin(&mut v)?;
+        v.set_geometry(None).map_err(detail)?;
         assert_eq!(v.fail(pending.ticket()), Completion::Stale);
-        assert!(v.begin().unwrap().is_none());
-        v.set_geometry(Some(geometry(100.0, 60.0, 1.5))).unwrap();
-        let pending = v.begin().unwrap().unwrap();
+        assert!(v.begin().map_err(detail)?.is_none());
+        v.set_geometry(Some(geometry(100.0, 60.0, 1.5)?)).map_err(detail)?;
+        let pending = begin(&mut v)?;
         v.reset_presentation(Presentation { format: TargetFormat::Bgra8UnormSrgb, route: Route::NativeInterop })
-            .unwrap();
+            .map_err(detail)?;
         assert_eq!(v.complete(ready(&pending, 1)), Completion::Stale);
-        let new = v.begin().unwrap().unwrap();
+        let new = begin(&mut v)?;
         let mut mismatched = ready(&new, 2);
         mismatched.presentation = PRESENTATION;
         assert_eq!(v.complete(mismatched), Completion::Invalid);
         assert!(v.presented().is_none());
+        Ok(())
     }
 
     #[test]
-    fn crossing_windows_cannot_submit_a_matching_generation_and_serial() {
-        let mut a = attached();
-        let mut b = attached();
-        let job_a = a.begin().unwrap().unwrap();
-        let job_b = b.begin().unwrap().unwrap();
+    fn crossing_windows_cannot_submit_a_matching_generation_and_serial() -> Check {
+        let mut a = attached()?;
+        let mut b = attached()?;
+        let job_a = begin(&mut a)?;
+        let job_b = begin(&mut b)?;
         assert_eq!(a.complete(ready(&job_b, 1)), Completion::Stale);
-        assert!(a.begin().unwrap().is_none());
+        assert!(a.begin().map_err(detail)?.is_none());
         assert_eq!(a.complete(ready(&job_a, 2)), Completion::Accepted);
         let mut wrong_extent = ready(&job_b, 3);
         wrong_extent.extent.width -= 1;
         assert_eq!(b.complete(wrong_extent), Completion::Invalid);
         assert!(b.presented().is_none());
+        Ok(())
     }
 
     #[test]
-    fn generation_exhaustion_fails_closed() {
-        let mut v = attached();
+    fn generation_exhaustion_fails_closed() -> Check {
+        let mut v = attached()?;
         v.generation = u64::MAX;
         assert_eq!(v.attach(None), Err(CounterExhausted));
-        assert_eq!(*v.session.unwrap(), "document A");
+        assert_eq!(v.session.as_deref(), Some(&"document A"));
+        Ok(())
     }
 }
