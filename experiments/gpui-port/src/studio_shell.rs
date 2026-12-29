@@ -82,6 +82,17 @@ fn button(id: FocusId, scope: Scope, name: &'static str, tab_order: u32) -> Cont
 }
 
 impl Navigation {
+    /// A resize temporarily withdraws input and the old scene. A visible
+    /// viewport can keep its existing, non-activating focus handle during
+    /// that wait. Never recreate a lost handle or claim input admission.
+    pub fn canvas_target(&self, status: Status, scope: Scope, plan: LayoutPlan, retained: bool) -> bool {
+        self.feature.is_none()
+            && plan.canvas_width > 0
+            && plan.canvas_height > 0
+            && (status == Status::Connected
+                || (status == Status::Waiting && retained && scope == Scope::Workspace && self.page() == Page::Work))
+    }
+
     /// Background registrations retain launcher identity while only the modal
     /// subtree is rendered. Disabled choices remain labelled, without a handle.
     pub fn controls(
@@ -89,7 +100,7 @@ impl Navigation {
         owner: OwnerEpoch,
         scope: Scope,
         plan: LayoutPlan,
-        live: bool,
+        canvas_target: bool,
         tools: &[ToolbarRow],
         availability: impl Fn(Panel) -> Availability,
     ) -> Vec<Control> {
@@ -104,7 +115,7 @@ impl Navigation {
                 row.enabled = tool.availability.is_ok();
                 rows.push(row);
             }
-            if live {
+            if canvas_target {
                 let mut view = button(canvas(owner), Scope::Workspace, "Canvas", 4);
                 view.role = Role::Canvas;
                 rows.push(view);
@@ -698,6 +709,60 @@ mod tests {
         assert_eq!(gate.status(), Status::Fatal("Device lost"));
         assert!(gate.start_close() && !gate.can_restore());
         assert!(!gate.can_paint());
+        Ok(())
+    }
+
+    #[test]
+    fn resize_keeps_the_canvas_handle_without_preserving_input_or_stealing_focus() -> Check {
+        use crate::registry::{Registry, Route};
+        use menrva_gpui_experiment::focus_accessibility::Origin;
+        let owner = OwnerEpoch(std::num::NonZeroU64::MIN);
+        let id = canvas(owner);
+        let mut nav = Navigation::default();
+        let plan = nav.plan(1400., 800.).0;
+        let scope = Scope::Workspace;
+        let mut gate = Gate::default();
+        let mut focus = Registry::default();
+        focus.set_active(true);
+        assert!(!nav.canvas_target(gate.status(), scope, plan, false));
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted());
+        let rows = |status, old| {
+            nav.controls(owner, scope, plan, nav.canvas_target(status, scope, plan, old), &[], |_| {
+                Availability::Available
+            })
+        };
+        focus.replace_frame(1, rows(gate.status(), false), |c| (c.id, 1)).map_err(|_| "shown")?;
+        assert!(matches!(focus.request_focus(focus.stamp(), id, Origin::Pointer), Route::Focus(_)));
+        let retained = focus.binding(id).and_then(|b| b.handle).is_some();
+        assert!(gate.invalidate());
+        assert_eq!(gate.status(), Status::Waiting);
+        focus.replace_frame(2, rows(gate.status(), retained), |c| (c.id, 2)).map_err(|_| "waiting")?;
+        assert_eq!(focus.focused_handle(), Some(&(id, 1)));
+        assert!(!focus.binding(id).ok_or("canvas")?.control.role.activates());
+        assert_eq!(gate.admission(true, true), Admission { geometry: None, focus: Focus::Inactive });
+        assert!(!nav.canvas_target(gate.status(), Scope::Modal(owner), plan, true));
+        assert!(!nav.canvas_target(gate.status(), scope, plan, false));
+        assert!(gate.resumed());
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted());
+        focus.replace_frame(3, rows(gate.status(), true), |c| (c.id, 3)).map_err(|_| "fresh")?;
+        assert_eq!(focus.focused_handle(), Some(&(id, 1)));
+        assert!(gate.invalidate());
+        let other = workspace_triggers(owner, "Workspace".into(), "Features".into(), 0)
+            .into_iter()
+            .next()
+            .ok_or("workspace")?
+            .id;
+        assert!(matches!(focus.request_focus(focus.stamp(), other, Origin::Keyboard), Route::Focus(_)));
+        focus.replace_frame(4, rows(gate.status(), true), |c| (c.id, 4)).map_err(|_| "waiting again")?;
+        assert!(gate.resumed());
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted());
+        focus.replace_frame(5, rows(gate.status(), true), |c| (c.id, 5)).map_err(|_| "returned")?;
+        assert_eq!(focus.focused(), Some(other));
+        nav.feature = Some(Panel::Layers);
+        assert!(!nav.canvas_target(Status::Waiting, scope, plan, true));
         Ok(())
     }
 

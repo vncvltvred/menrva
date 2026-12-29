@@ -1016,12 +1016,14 @@ impl Studio {
         cx: &mut Context<Self>,
     ) -> (bool, Vec<settings::Row>) {
         let plan = dock.layout_plan();
-        let live = matches!(status, Status::Connected);
+        let retained = self.focus.binding(studio_shell::canvas(self.owner)).and_then(|b| b.handle).is_some();
+        let canvas_target = self.nav.canvas_target(status, self.focus.scope(), plan, retained);
         #[cfg(feature = "native-viewport")]
         self.refresh_tools(_window);
-        let mut entries = self
-            .nav
-            .controls(self.owner, self.focus.scope(), plan, live, &self.tools, |panel| self.availability(panel));
+        let mut entries =
+            self.nav.controls(self.owner, self.focus.scope(), plan, canvas_target, &self.tools, |panel| {
+                self.availability(panel)
+            });
         let settings_rows =
             if self.nav.feature == Some(Panel::Settings) { self.settings.rows(self.owner, dock) } else { Vec::new() };
         entries.extend(settings_rows.iter().map(|r| r.control.clone()));
