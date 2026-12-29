@@ -7483,6 +7483,56 @@ pub fn model_warning_name(warning: ModelWarning) -> String {
     .to_owned()
 }
 
+// A fixture may wait for already issued receipts, but must not sample an old
+// complete Color checkpoint while input still waits on the screen canvas.
+#[cfg(test)]
+fn settle_model_preview_for_test(s: &CanvasSession, gpu: &Gpu, advance: Option<(u64, u64)>) {
+    let mut owner = None;
+    for _ in 0..12 {
+        gpu.wait().unwrap();
+        let mut guard = s.shared.lock();
+        assert!(!s.shared.input_waiting());
+        let st = &mut *guard;
+        let scene = st.scene.as_mut().unwrap();
+        assert!(scene.stroking && !scene.ending);
+        let canvas = st.canvas.as_deref().unwrap();
+        let screen = &scene.screen.as_ref().unwrap().1;
+        assert!(canvas.has_stroke() && screen.has_stroke());
+        let source = (st.strokes, canvas.id(), screen.id(), scene.current, scene.channel, st.doc.current());
+        assert_eq!(*owner.get_or_insert(source), source, "fixture stroke owner must not change");
+        let advanced = advance.is_none_or(|(id, before)| {
+            assert_eq!(screen.id(), id);
+            screen.composites() > before
+        });
+        if advanced
+            && !screen.stroke_stamps_queued()
+            && !screen.wants_frame()
+            && !screen.lays_over_frames()
+            && screen.waiting_to_composite().is_empty()
+            && scene.carried_at == Some(screen.composites())
+            && scene.pending_color.is_none()
+            && scene.material_preview.is_none()
+            && !scene.color_recovering
+            && scene.view.as_mut().unwrap().carried_matches_landing(scene.current, st.window_size)
+        {
+            return;
+        }
+        if scene.material_preview.is_some() {
+            // Claim only the outstanding real role(s). A normal extra carry
+            // can immediately enqueue a redundant whole-reference projection.
+            assert!(!matches!(
+                carry_material_preview(gpu, scene, canvas, st.doc.current(), st.window_size, None),
+                MaterialPreviewStatus::LostOwner
+            ));
+        } else {
+            // Includes the screen's actual queued stamps and a pending Color
+            // producer. In particular, completing an old role isn't enough.
+            st.carry_stroke();
+        }
+    }
+    panic!("native model preview did not prove the current completed screen");
+}
+
 #[cfg(test)]
 #[path = "scene3d_smooth_tests.rs"]
 mod smooth_tests;
@@ -11554,9 +11604,13 @@ mod tests {
                 c.stroke_floats(&gpu).unwrap().into_iter().flatten().flat_map(|v| v.to_bits().to_le_bytes()).collect()
             }
         };
-        let settle_preview = |s: &CanvasSession| {
-            // Real production commands, deterministic completion for the
-            // fixture only. Production preview never waits in this loop.
+        let settle_preview = |s: &CanvasSession, former: bool, advance: Option<(u64, u64)>| {
+            if !former {
+                super::settle_model_preview_for_test(s, &gpu, advance);
+                return;
+            }
+            // Retain the former negative control's actual retry, not a
+            // precheck of its eagerly published (and possibly false) receipt.
             for _ in 0..12 {
                 gpu.wait().unwrap();
                 let mut st = s.shared.lock();
@@ -11594,7 +11648,7 @@ mod tests {
                 assert_eq!(screen.composited_since(at), Some(Vec::new()));
                 assert!(screen.waiting_to_composite().is_empty());
             }
-            settle_preview(&s);
+            settle_preview(&s, former, None);
             {
                 let st = s.shared.lock();
                 let sc = st.scene.as_ref().unwrap();
@@ -11617,12 +11671,16 @@ mod tests {
                 .max()
                 .unwrap_or(0);
             if second {
-                {
+                let advance = {
                     let mut st = s.shared.lock();
                     st.scene_stroke_add(&[sample(136.0, 116.0, 100.0), sample(150.0, 116.0, 150.0)], false);
+                    let screen = &st.scene.as_ref().unwrap().screen.as_ref().unwrap().1;
+                    assert!(screen.stroke_stamps_queued());
+                    let before = (screen.id(), screen.composites());
                     st.carry_stroke();
-                }
-                settle_preview(&s);
+                    before
+                };
+                settle_preview(&s, former, Some(advance));
                 let st = s.shared.lock();
                 assert!(
                     st.scene
@@ -12436,6 +12494,73 @@ mod tests {
         assert_eq!(capture(&held).1, warm.1, "even a completed but unclaimed real producer is not a preview receipt");
         finish(&held);
         assert_eq!(capture(&held).0, finished, "final full role proofs supersede a held preview");
+
+        // New actual screen stamps can queue behind an unclaimed role. The
+        // first role's completion isn't a receipt for the next input batch.
+        let queued = setup(false);
+        let before = capture(&queued);
+        {
+            let mut st = queued.shared.lock();
+            st.scene_stroke_begin(PointerKind::Stylus, &[sample(65.0, 80.0, 0.0)]);
+            st.scene_stroke_add(&[sample(75.0, 80.0, 35.0)], false);
+            st.scene.as_mut().unwrap().defer_preview_material_poll = true;
+            st.carry_stroke();
+        }
+        for _ in 0..12 {
+            gpu.wait().unwrap();
+            let mut st = queued.shared.lock();
+            st.carry_stroke();
+            if st.scene.as_ref().unwrap().material_preview.as_ref().is_some_and(|p| p.pending.is_some()) {
+                break;
+            }
+        }
+        let advance = {
+            let mut st = queued.shared.lock();
+            assert!(st.scene.as_ref().unwrap().material_preview.as_ref().unwrap().pending.is_some());
+            st.scene_stroke_add(&[sample(132.0, 114.0, 100.0), sample(145.0, 122.0, 150.0)], false);
+            let sc = st.scene.as_ref().unwrap();
+            let screen = &sc.screen.as_ref().unwrap().1;
+            assert!(screen.stroke_stamps_queued());
+            assert_eq!(sc.carried_at, Some(screen.composites()));
+            (screen.id(), screen.composites())
+        };
+        queued.shared.lock().scene.as_mut().unwrap().defer_preview_material_poll = false;
+        for _ in 0..12 {
+            gpu.wait().unwrap();
+            let mut guard = queued.shared.lock();
+            let st = &mut *guard;
+            let status = super::carry_material_preview(
+                &gpu,
+                st.scene.as_mut().unwrap(),
+                st.canvas.as_deref().unwrap(),
+                st.doc.current(),
+                st.window_size,
+                None,
+            );
+            match status {
+                super::MaterialPreviewStatus::Done => break,
+                super::MaterialPreviewStatus::Waiting(true) => {}
+                _ => panic!("old role must complete at its original landing"),
+            }
+        }
+        {
+            let st = queued.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let screen = &sc.screen.as_ref().unwrap().1;
+            assert_eq!((screen.id(), screen.composites()), advance);
+            assert_eq!(sc.carried_at, Some(advance.1));
+            assert!(sc.pending_color.is_none() && sc.material_preview.is_none());
+            assert!(screen.stroke_stamps_queued(), "old complete receipt has not consumed the next input");
+        }
+        let first = capture(&queued);
+        assert_eq!(first.1, warm.1);
+        assert_eq!((first.0, first.2), (before.0.clone(), before.2));
+        super::settle_model_preview_for_test(&queued, &gpu, Some(advance));
+        let proved = capture(&queued);
+        assert_eq!((proved.0, proved.2), (before.0, before.2));
+        assert_eq!(proved.1, expected.1);
+        finish(&queued);
+        assert_eq!(capture(&queued).0, finished);
 
         // A different real camera landing cannot combine a pending
         // old Roughness producer with a new Metallic orientation.

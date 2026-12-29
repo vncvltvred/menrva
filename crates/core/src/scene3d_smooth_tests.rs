@@ -118,11 +118,18 @@ impl Shown {
         let mut halfway = Vec::new();
         for i in 1..60 {
             self.s.stroke_add(vec![at(i)]);
+            let advance = (i == 30).then(|| {
+                let st = self.s.shared.lock();
+                assert!(!self.s.shared.input_waiting());
+                let screen = &st.scene.as_ref().unwrap().screen.as_ref().unwrap().1;
+                screen.stroke_stamps_queued().then(|| (screen.id(), screen.composites()))
+            });
             if i % 5 == 0 {
                 self.frame();
             }
-            if i == 30 {
+            if let Some(advance) = advance {
                 self.frame();
+                super::settle_model_preview_for_test(&self.s, &self.gpu, advance);
                 halfway = self.textures();
                 if turned {
                     self.turn(0.5);
