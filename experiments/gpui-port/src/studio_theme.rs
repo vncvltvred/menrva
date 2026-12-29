@@ -66,6 +66,8 @@ impl Theme {
                 panel: ChromeRgb(0x222124),
                 recessed: ChromeRgb(0x19181a),
                 selected: ChromeRgb(0x51282f),
+                hover: ChromeRgb(0x2b2a2d),
+                selected_hover: ChromeRgb(0x49232a),
                 text: ChromeRgb(0xece7e2),
                 secondary: ChromeRgb(0xbbb2b5),
                 disabled: ChromeRgb(0xb3a8ac),
@@ -80,6 +82,8 @@ impl Theme {
                 panel: ChromeRgb(0xe8e8e8),
                 recessed: ChromeRgb(0xffffff),
                 selected: ChromeRgb(0xead2d7),
+                hover: ChromeRgb(0xe3e0e1),
+                selected_hover: ChromeRgb(0xf1dce0),
                 text: ChromeRgb(0x262326),
                 secondary: ChromeRgb(0x51494d),
                 disabled: ChromeRgb(0x62585b),
@@ -139,6 +143,8 @@ pub struct ChromeTokens {
     panel: ChromeRgb,
     recessed: ChromeRgb,
     selected: ChromeRgb,
+    hover: ChromeRgb,
+    selected_hover: ChromeRgb,
     text: ChromeRgb,
     secondary: ChromeRgb,
     disabled: ChromeRgb,
@@ -157,6 +163,12 @@ impl ChromeTokens {
             SurfaceRole::Recessed => self.recessed,
             SurfaceRole::Selected => self.selected,
         }
+    }
+
+    /// Opaque button hover surface. Selection keeps its crimson identity.
+    /// Decorative divider colours are not qualified control backgrounds.
+    pub const fn hover_surface(self, selected: bool) -> ChromeRgb {
+        if selected { self.selected_hover } else { self.hover }
     }
 
     pub const fn text(self, role: TextRole) -> ChromeRgb {
@@ -383,6 +395,28 @@ mod tests {
                 assert!(tokens.edge(EdgeRole::Decorative).contrast(bg) < 3.0);
             }
             assert_ne!(tokens.edge(EdgeRole::Focus), tokens.edge(EdgeRole::Selected));
+        }
+    }
+
+    #[test]
+    fn actual_button_hover_surfaces_preserve_selection_and_qualified_edges() {
+        for theme in Theme::ALL {
+            let tokens = theme.tokens();
+            let plain = tokens.hover_surface(false);
+            let selected = tokens.hover_surface(true);
+            assert_ne!(plain, tokens.surface(SurfaceRole::Chrome));
+            assert_ne!(selected, tokens.surface(SurfaceRole::Selected));
+            assert_ne!(selected, plain);
+            let [_, r, g, b] = selected.hex().to_be_bytes();
+            assert!(r > g && r > b, "selected hover retains crimson");
+            for bg in [plain, selected] {
+                for role in TextRole::ALL {
+                    assert!(tokens.text(role).contrast(bg) >= 4.5, "{theme:?} {role:?} hover");
+                }
+                for role in EdgeRole::REQUIRED {
+                    assert!(tokens.edge(role).contrast(bg) >= 3.0, "{theme:?} {role:?} hover");
+                }
+            }
         }
     }
 
