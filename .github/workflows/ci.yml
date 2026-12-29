@@ -205,8 +205,27 @@ jobs:
         run: |
           set -euo pipefail
           bash ../packaging/android-tools.sh check-ci
+          # All four app variants compile the shared Kotlin sources. Budget
+          # their compiler daemon explicitly, rather than inheriting Gradle's
+          # heap. Public Linux runners have 16 GB; private dispatches have 8 GB.
+          read -r total_kib available_kib < <(awk '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {print total, available}' /proc/meminfo)
+          if (( total_kib >= 12 * 1024 * 1024 && available_kib >= 11 * 1024 * 1024 )); then
+            gradle_heap=3072
+            kotlin_heap=6144
+          else
+            gradle_heap=1536
+            kotlin_heap=4096
+          fi
+          printf 'Android CI: MemTotal=%s KiB MemAvailable=%s KiB Gradle heap=%s MiB Kotlin daemon heap=%s MiB\n' \
+            "$total_kib" "$available_kib" "$gradle_heap" "$kotlin_heap"
+          # Keep a single task graph (one shared native/binding producer), but
+          # serialize its workers. Configuration cache can parallelize tasks
+          # within a project regardless of --no-parallel; opt out only here.
           started="$(python3 -c 'import time; print(time.time_ns())')"
-          ./gradlew --no-daemon :app:lintFullRelease :app:lintMiniRelease \
+          ./gradlew --no-daemon --max-workers=1 --no-parallel --no-configuration-cache \
+            "-Dorg.gradle.jvmargs=-Xmx${gradle_heap}m -Dfile.encoding=UTF-8" \
+            "-Pkotlin.daemon.jvmargs=-Xmx${kotlin_heap}m" \
+            :app:lintFullRelease :app:lintMiniRelease \
             :app:testFullDebugUnitTest --rerun :app:testMiniDebugUnitTest --rerun \
             :mini-ui:testDebugUnitTest --rerun -Pprocraft.abis=x86_64 -Pprocraft.mini=true
           python3 -B ../packaging/android-ci-unit-receipts.py --not-before-ns "$started"
