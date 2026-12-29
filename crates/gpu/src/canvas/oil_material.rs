@@ -103,7 +103,7 @@ thread_local! {
 fn write(gpu: &Gpu, t: &wgpu::Texture, r: IRect, b: &[u8]) {
     #[cfg(test)]
     MATERIAL_UPLOAD_BYTES.with(|n| n.set(n.get() + b.len() as u64));
-    gpu.queue.write_texture(
+    gpu.write_texture(
         copy_at(t, r.x0, r.y0),
         b,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(r.width() * 4), rows_per_image: Some(r.height()) },
