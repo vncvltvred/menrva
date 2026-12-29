@@ -245,13 +245,19 @@ impl ViewStudyState {
         target == ViewStudy::Off || self.surface == StudySurface::FlatColour
     }
 
+    /// Normal can clear a suspended preference, but a scene needs a flat colour source.
+    #[cfg(feature = "native-viewport")]
+    pub(crate) fn can_observe_scene(self, target: ViewStudy) -> bool {
+        self.surface == StudySurface::FlatColour && self.confirms(target)
+    }
+
     fn confirms(self, target: ViewStudy) -> bool {
         self.requested == target && !self.grey && self.allows(target)
     }
 }
 
 impl ViewStudyState {
-    fn read(s: &CanvasSession) -> Self {
+    pub(crate) fn read(s: &CanvasSession) -> Self {
         Self::from_core(s.view_study(), s.grey_view(), s.view_study_available(), s.model_channel())
     }
 }
@@ -284,6 +290,8 @@ pub struct ViewStudyReceipt {
     pub after: Stamp,
     pub target: ViewStudy,
     pub outcome: ViewStudyOutcome,
+    #[cfg(feature = "native-viewport")]
+    pub(crate) scene_epoch: Weak<()>,
 }
 
 pub enum Start {
@@ -421,6 +429,9 @@ struct Live {
     owner: CanvasInputOwner,
     layers: Option<(Stamp, flat::Inspector<CanvasSession>)>,
     study: study::Owner,
+    // Only the owner keeps the current sequence alive. A frame cannot pin an old review.
+    #[cfg(feature = "native-viewport")]
+    scene_epoch: Option<Arc<()>>,
     wand: wand::Binding,
     token: SessionToken,
     phase: Phase,
@@ -446,8 +457,16 @@ impl Live {
         stamp.verify(self.stamp())
     }
 
-    fn advance_sequence(&mut self, next: u64) {
+    fn invalidate_study(&mut self) {
         self.study.clear();
+        #[cfg(feature = "native-viewport")]
+        {
+            self.scene_epoch = None;
+        }
+    }
+
+    fn advance_sequence(&mut self, next: u64) {
+        self.invalidate_study();
         self.sequence = next;
     }
 
@@ -517,6 +536,8 @@ impl Gallery {
             owner,
             layers: None,
             study: study::Owner::default(),
+            #[cfg(feature = "native-viewport")]
+            scene_epoch: None,
             token,
             phase: Phase::Active,
             sequence: 0,
@@ -772,6 +793,8 @@ impl DocumentSession {
 
         live.layers = None;
         live.advance_sequence(next);
+        #[cfg(feature = "native-viewport")]
+        let scene_epoch = Arc::downgrade(live.scene_epoch.insert(Arc::new(())));
         let accepted = live.session.set_view_study(target);
         if accepted && target == ViewStudy::Off {
             // Match desktop Act::Study(Normal). Off alone leaves legacy grey enabled.
@@ -792,7 +815,14 @@ impl DocumentSession {
         } else {
             ViewStudyOutcome::Unconfirmed
         };
-        Ok(ViewStudyReceipt { before: stamp, after, target, outcome })
+        Ok(ViewStudyReceipt {
+            before: stamp,
+            after,
+            target,
+            outcome,
+            #[cfg(feature = "native-viewport")]
+            scene_epoch,
+        })
     }
 
     /// Direct desktop Deselect is valid only with selection touches closed.
@@ -1006,7 +1036,7 @@ impl DocumentSession {
         live.owner.submit(token, request)?;
         // A tick or cancelled gesture can leave the edit count unchanged.
         live.layers = None;
-        live.study.clear();
+        live.invalidate_study();
         Ok(())
     }
 
@@ -1142,7 +1172,7 @@ impl DocumentSession {
         let live = self.get_mut(token)?;
         live.owner.begin_cancel(token, AfterCancel::Detach)?;
         live.layers = None;
-        live.study.clear();
+        live.invalidate_study();
         live.phase = Phase::Draining;
         Ok(())
     }
@@ -1177,7 +1207,7 @@ impl DocumentSession {
         }
         let (owner, next) = CanvasInputOwner::new(Arc::clone(&live.session), requests, weight)?;
         live.owner = owner;
-        live.study.clear();
+        live.invalidate_study();
         live.wand = wand::Binding::new(next, &live.session);
         live.token = next;
         live.phase = Phase::Active;

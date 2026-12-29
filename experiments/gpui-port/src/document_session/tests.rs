@@ -280,10 +280,17 @@ fn view_study_keeps_request_suspension_and_colour_eligibility_distinct() {
         assert_eq!(flat.surface, StudySurface::FlatColour);
         assert!(!flat.suspended());
         assert!(flat.confirms(target));
+        #[cfg(feature = "native-viewport")]
+        {
+            assert!(flat.can_observe_scene(target));
+            assert!(!ViewStudyState { grey: true, ..flat }.can_observe_scene(target));
+        }
         assert!(!ViewStudyState { grey: true, ..flat }.confirms(target));
         for channel in [0, 1, 2, u32::MAX] {
             let scene = ViewStudyState::from_core(target, false, false, channel);
             assert_eq!(scene.requested, target);
+            #[cfg(feature = "native-viewport")]
+            assert!(!scene.can_observe_scene(target));
             assert_eq!(scene.surface, StudySurface::SceneOrSphere);
             assert_eq!(scene.suspended(), target != ViewStudy::Off);
             for other in ViewStudy::ALL {
@@ -294,6 +301,8 @@ fn view_study_keeps_request_suspension_and_colour_eligibility_distinct() {
                 let map = ViewStudyState::from_core(target, false, true, channel);
                 assert_eq!(map.surface, StudySurface::NonColour(channel));
                 assert!(!map.suspended());
+                #[cfg(feature = "native-viewport")]
+                assert!(!map.can_observe_scene(target));
                 assert_eq!(map.confirms(target), target == ViewStudy::Off);
             }
         }
@@ -349,12 +358,14 @@ fn view_study_normal_clears_legacy_grey_and_lost_readback_spends_review() -> Res
     let normal = doc.set_view_study(grey.request_view_study(ViewStudy::Off), &source, ready)?;
     assert!(matches!(normal.outcome, ViewStudyOutcome::Requested(state) if state.confirms(ViewStudy::Off)));
     assert!(!s.grey_view());
+    assert_eq!(normal.scene_epoch.strong_count(), 1);
     let previous = doc.snapshot(token)?;
     let request = || previous.request_view_study(ViewStudy::Value5);
     let lost = doc.set_view_study(request(), &source, || {
         if s.view_study() == ViewStudy::Value5 { Err(Reject::Stale) } else { ready() }
     })?;
     assert_eq!(lost.outcome, ViewStudyOutcome::Unconfirmed);
+    assert_eq!(normal.scene_epoch.strong_count(), 0);
     assert_ne!(lost.before, lost.after);
     assert_eq!(lost.after.edits(), original.stamp.edits());
     assert!(matches!(doc.set_view_study(request(), &source, ready), Err(Error::StaleReview)));

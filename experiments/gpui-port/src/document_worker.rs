@@ -587,6 +587,10 @@ pub struct DocumentWorker<J, D> {
     // Exclusive commands cannot overlap. Keep just their weak custody
     // through polling and one synchronous publication on the issuing UI.
     publication: Option<(Ticket, PublicationOrigin)>,
+    #[cfg(feature = "native-viewport")]
+    scene_review: Option<scene::Review>,
+    #[cfg(feature = "native-viewport")]
+    scene_draw: Option<(Ticket, Arc<()>)>,
 }
 
 impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
@@ -607,7 +611,14 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
                 (owner.current(), (result, origin))
             }
         })?;
-        Ok(Self { link, publication: None })
+        Ok(Self {
+            link,
+            publication: None,
+            #[cfg(feature = "native-viewport")]
+            scene_review: None,
+            #[cfg(feature = "native-viewport")]
+            scene_draw: None,
+        })
     }
 
     /// Capture at ingress. Check generation() against the originating
@@ -679,6 +690,15 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
         }
         // Only an accepted command can supersede an unspent receipt.
         self.link.submit(ticket, mode, command)?;
+        #[cfg(feature = "native-viewport")]
+        {
+            self.scene_review = None;
+            // Until the scene is acknowledged, only its immediately following frame
+            // submission may keep the original setter turn alive.
+            if mode != Mode::Frame || !self.scene_draw.as_ref().is_some_and(|(expected, _)| *expected == ticket) {
+                self.scene_draw = None;
+            }
+        }
         self.publication = None;
         Ok(())
     }
@@ -690,8 +710,14 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
     }
 
     pub fn poll(&mut self) -> Result<Option<Reply<J, D>>, Refusal> {
-        let Some(queue::Reply { ticket, current, outcome }) =
-            self.link.poll().inspect_err(|_| self.publication = None)?
+        let Some(queue::Reply { ticket, current, outcome }) = self.link.poll().inspect_err(|_| {
+            self.publication = None;
+            #[cfg(feature = "native-viewport")]
+            {
+                self.scene_review = None;
+                self.scene_draw = None;
+            }
+        })?
         else {
             return Ok(None);
         };
@@ -702,6 +728,10 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
                     // The queue sealed this exclusive turn until poll. Recheck
                     // the generation even if the event sat unread after work.
                     if current.is_some_and(|token| origin.live(token)) {
+                        #[cfg(feature = "native-viewport")]
+                        {
+                            self.scene_review = scene::Review::capture(ticket, event);
+                        }
                         self.publication = Some((ticket, origin));
                     } else {
                         match event {
@@ -725,6 +755,12 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
                 Outcome::Ran(result)
             }
         };
+        #[cfg(feature = "native-viewport")]
+        if self.scene_draw.as_ref().is_some_and(|(expected, _)| *expected == ticket)
+            && !matches!(&outcome, Outcome::Ran(Ok(Event::Frame(_))))
+        {
+            self.scene_draw = None;
+        }
         Ok(Some(Reply { ticket, current, outcome }))
     }
 
@@ -754,6 +790,241 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
 
     pub fn try_join(&mut self) -> Result<bool, Refusal> {
         self.link.try_join()
+    }
+}
+
+#[cfg(feature = "native-viewport")]
+pub use scene::{StudyScene, ViewStudyFrame, ViewStudyReadback};
+
+#[cfg(feature = "native-viewport")]
+mod scene {
+    use super::{
+        DocumentWorker, Event, NativeViewport, PaintStage, PublicationOrigin, Stamp, Ticket, ViewError,
+        ViewStudyOutcome,
+    };
+    use crate::{
+        document_session::ViewStudyState,
+        frame_publisher::{Captured, FrameTask, Reply},
+        native_viewport::{SessionSource, SourceError},
+        viewport::{FrameProducer, FrameRequest, FrameTicket, ReadyFrame},
+    };
+    use menrva_core::CanvasSession;
+    use std::sync::{Arc, Weak};
+
+    /// Captured on the owner reply path, before a consumer can change the receipt.
+    pub(super) struct Review {
+        issued: Ticket,
+        stamp: Stamp,
+        state: ViewStudyState,
+        sequence: Weak<()>,
+    }
+
+    impl Review {
+        pub(super) fn capture<J, D>(issued: Ticket, event: &Event<J, D>) -> Option<Self> {
+            let Event::ViewStudy(receipt) = event else { return None };
+            let ViewStudyOutcome::Requested(state) = receipt.outcome else { return None };
+            if !state.can_observe_scene(receipt.target) || issued.generation() != Some(receipt.after.token()) {
+                return None;
+            }
+            Some(Self { issued, stamp: receipt.after, state, sequence: receipt.scene_epoch.clone() })
+        }
+    }
+
+    struct Claim {
+        review: Review,
+        origin: PublicationOrigin,
+        source: Weak<CanvasSession>,
+        turn: Weak<()>,
+    }
+
+    impl Claim {
+        fn live(&self) -> bool {
+            self.review.sequence.strong_count() != 0
+                && self.turn.strong_count() != 0
+                && self.origin.live(self.review.stamp.token())
+        }
+
+        fn observes(&self, session: &Arc<CanvasSession>) -> bool {
+            let stamp = self.review.stamp;
+            self.live()
+                && self.source.ptr_eq(&Arc::downgrade(session))
+                && session.canvas_made()
+                && session.info().error.is_none()
+                && ViewStudyState::read(session) == self.review.state
+                && session.edits() == stamp.edits()
+                && session.reopened_after_loss() == stamp.recovery()
+                && self.live()
+        }
+    }
+
+    /// The existing one-shot native frame task. Always drain run or cancel through the publisher.
+    #[must_use]
+    pub struct ViewStudyFrame {
+        task: FrameTask<CanvasSession>,
+        claim: Box<Claim>,
+    }
+
+    /// A successful source readback. This does not mean that GPUI accepted a scene.
+    #[must_use]
+    pub struct ViewStudyReadback {
+        ticket: FrameTicket,
+        claim: Box<Claim>,
+    }
+
+    /// Point-in-time GPUI paint acknowledgement only. No compositor or display guarantee.
+    #[derive(Debug)]
+    #[non_exhaustive]
+    pub struct StudyScene {
+        pub ticket: FrameTicket,
+        pub stamp: Stamp,
+        pub state: ViewStudyState,
+    }
+
+    impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
+        /// Redeem the original exclusive setter receipt instead of publish_for_stage.
+        /// The shell must have a free frame slot and submit the result as its next draw.
+        pub fn begin_view_study_frame(
+            &mut self,
+            issued: Ticket,
+            stage: &PaintStage,
+            view: &mut NativeViewport,
+        ) -> Result<Option<ViewStudyFrame>, ViewError> {
+            let Some(review) = self.scene_review.take_if(|review| review.issued == issued) else { return Ok(None) };
+            let Some((_, origin)) = self.publication.as_ref() else { return Ok(None) };
+            let lease = Arc::new(());
+            let claim = Box::new(Claim {
+                review,
+                origin: origin.clone(),
+                source: stage.source.clone(),
+                turn: Arc::downgrade(&lease),
+            });
+            if !claim.live() {
+                return Ok(None);
+            }
+            let Some(task) = self
+                .publish_for_stage(issued, stage, view, |viewport| {
+                    viewport.request_redraw();
+                    viewport.begin()
+                })?
+                .transpose()?
+                .flatten()
+            else {
+                return Ok(None);
+            };
+            self.scene_draw = Some((self.ticket(), lease));
+            Ok(Some(ViewStudyFrame { task, claim }))
+        }
+    }
+
+    impl crate::viewport_runtime::native::Job for ViewStudyFrame {
+        type Delivery = (Reply<SourceError>, Option<ViewStudyReadback>);
+
+        fn run(self, source: &mut SessionSource) -> Self::Delivery {
+            ViewStudyFrame::run(self, source)
+        }
+
+        fn cancel(self, reason: SourceError) -> Self::Delivery {
+            (ViewStudyFrame::cancel(self, reason), None)
+        }
+    }
+
+    impl ViewStudyFrame {
+        pub fn ticket(&self) -> FrameTicket {
+            self.task.ticket()
+        }
+
+        pub fn cancel(self, reason: SourceError) -> Reply<SourceError> {
+            self.task.cancel(reason)
+        }
+
+        /// Keep the native terminal reply even if observation became stale.
+        pub fn run(self, source: &mut SessionSource) -> (Reply<SourceError>, Option<ViewStudyReadback>) {
+            let ticket = self.ticket();
+            let mut observing = Observe { claim: &self.claim, source, matched: false };
+            let reply = self.task.run(&mut observing);
+            let proof = observing.matched.then_some(ViewStudyReadback { ticket, claim: self.claim });
+            (reply, proof)
+        }
+    }
+
+    struct Observe<'a> {
+        claim: &'a Claim,
+        source: &'a mut SessionSource,
+        matched: bool,
+    }
+
+    impl FrameProducer<CanvasSession> for Observe<'_> {
+        type Frame = Captured;
+        type Error = SourceError;
+
+        fn produce(&mut self, request: FrameRequest<CanvasSession>) -> Result<ReadyFrame<Captured>, SourceError> {
+            let ticket = request.ticket();
+            let session = Arc::clone(&request.session);
+            let before = self.claim.observes(&session);
+            // SessionSource itself validates session identity, draw count, device and target copy.
+            let ready = self.source.produce(request)?;
+            self.matched = before && ready.ticket == ticket && self.claim.observes(&session);
+            Ok(ready)
+        }
+    }
+
+    fn matches_paint(expected: FrameTicket, painted: FrameTicket, acknowledged: Option<FrameTicket>) -> bool {
+        painted == expected && acknowledged == Some(expected)
+    }
+
+    #[test]
+    fn study_scene_requires_the_exact_paint_and_acknowledgement() -> Result<(), String> {
+        use crate::viewport::{Geometry, LogicalRect, TargetLimits, Viewport};
+        let geometry = Geometry::new(
+            LogicalRect { left: 0., top: 0., width: 12., height: 8. },
+            1.,
+            TargetLimits { max_edge: 12, max_bytes: 12 * 8 * 4 },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        let mut view = Viewport::<(), ()>::new(crate::frame_publisher::REFERENCE).map_err(|e| format!("{e:?}"))?;
+        view.attach(Some(Arc::new(()))).map_err(|e| format!("{e:?}"))?;
+        view.set_geometry(Some(geometry)).map_err(|e| format!("{e:?}"))?;
+        let mut next = || -> Result<FrameTicket, String> {
+            view.request_redraw();
+            let ticket = view.begin().map_err(|e| format!("{e:?}"))?.ok_or("no frame")?.ticket();
+            assert_eq!(view.fail(ticket), crate::viewport::Completion::Failed);
+            Ok(ticket)
+        };
+        // Only the identity predicate is under test. No paint or GPU work is simulated.
+        let prior = next()?;
+        let current = next()?;
+        assert_ne!(prior, current);
+        assert!(!matches_paint(current, prior, Some(prior)));
+        assert!(!matches_paint(current, prior, Some(current)));
+        assert!(!matches_paint(current, current, None));
+        assert!(!matches_paint(current, current, Some(prior)));
+        assert!(matches_paint(current, current, Some(current)));
+        Ok(())
+    }
+
+    impl ViewStudyReadback {
+        pub fn ticket(&self) -> FrameTicket {
+            self.ticket
+        }
+
+        /// Keep this only for Completion::Accepted. Consume after successful NativeViewport::paint.
+        pub fn acknowledge(
+            self,
+            painted: FrameTicket,
+            stage: &PaintStage,
+            view: &mut NativeViewport,
+        ) -> Result<Option<StudyScene>, ViewError> {
+            let Some(witness) = &self.claim.origin.witness else { return Ok(None) };
+            if !matches_paint(self.ticket, painted, view.acknowledged())
+                || !self.claim.origin.lifetime.ptr_eq(&Arc::downgrade(&stage.lifetime))
+                || !self.claim.live()
+                || !view.accepts_publication(stage.token, witness)?
+                || !self.claim.live()
+            {
+                return Ok(None);
+            }
+            Ok(Some(StudyScene { ticket: self.ticket, stamp: self.claim.review.stamp, state: self.claim.review.state }))
+        }
     }
 }
 
@@ -1320,7 +1591,6 @@ mod document_tests {
     #[ignore = "requires a working GPU and the serial native qualification slot"]
     fn mounted_paint_studies_expire_on_input_and_detach() -> Result<(), String> {
         use crate::{
-            frame_publisher::FrameTask,
             native_viewport::NativeViewport,
             staging::StagingPool,
             studio_action_host::{self, CursorPolicy},
@@ -1329,7 +1599,7 @@ mod document_tests {
         };
         use HostWork::Settled;
         use study::{Client, Delivery, Focus, Panel};
-        type Task = FrameTask<CanvasSession>;
+        type Task = ViewStudyFrame;
         let (_scratch, config) = scratch_config()?;
         let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
         let pool = StagingPool::new(2, 2 * 65 * 37 * 4);
@@ -1390,12 +1660,49 @@ mod document_tests {
         assert_eq!(changed.view_study.requested, target);
         assert_eq!(changed.revision, original.revision);
         assert_eq!((changed.can_undo, changed.can_redo), (original.can_undo, original.can_redo));
-        let normal = Box::new(changed.request_view_study(menrva_core::ViewStudy::Off));
-        assert!(matches!(
-            call(&mut worker, Command::SetViewStudy(normal, stage.permit(Settled)))?,
-            Ok(Event::ViewStudy(ViewStudyReceipt { outcome: ViewStudyOutcome::Requested(state), .. }))
-                if state.requested == menrva_core::ViewStudy::Off && !state.grey
-        ));
+        // Only the actual worker, GPU-backed producer and publisher can supply
+        // the readback. A headless publication still has no GPUI paint acknowledgement.
+        let bounds =
+            gpui::Bounds::new(gpui::point(gpui::px(0.), gpui::px(0.)), gpui::size(gpui::px(37.), gpui::px(23.)));
+        view.resize(bounds, 1.).map_err(|e| format!("{e:?}"))?.ok_or("missing layout")?;
+        let mut reviewed = changed;
+        let mut previous_ticket = None;
+        for mode in [menrva_core::ViewStudy::Value3, menrva_core::ViewStudy::Off] {
+            let issued = worker.ticket();
+            let requested = Box::new(reviewed.request_view_study(mode));
+            assert!(matches!(
+                call(&mut worker, Command::SetViewStudy(requested, stage.permit(Settled)))?,
+                Ok(Event::ViewStudy(ViewStudyReceipt { outcome: ViewStudyOutcome::Requested(state), .. }))
+                    if state.requested == mode && !state.grey
+            ));
+            let wrong = worker.ticket();
+            assert!(worker.begin_view_study_frame(wrong, &stage, &mut view).map_err(|e| format!("{e:?}"))?.is_none());
+            let draw = worker
+                .begin_view_study_frame(issued, &stage, &mut view)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("missing fresh frame")?;
+            let expected = draw.ticket();
+            assert_ne!(previous_ticket, Some(expected));
+            previous_ticket = Some(expected);
+            assert!(worker.begin_view_study_frame(issued, &stage, &mut view).map_err(|e| format!("{e:?}"))?.is_none());
+            let Ok(Event::Frame(Receipt::Finished { token: returned, delivery: (reply, Some(proof)) })) =
+                call(&mut worker, Command::Frame(Frame::draw(token, draw)))?
+            else {
+                return Err("missing study frame readback".into());
+            };
+            assert_eq!(returned, token);
+            assert_eq!(proof.ticket(), expected);
+            assert_eq!(view.publish(reply).map_err(|e| format!("{e:?}"))?, crate::viewport::Completion::Accepted);
+            assert_eq!(view.acknowledged(), None);
+            assert!(proof.acknowledge(expected, &stage, &mut view).map_err(|e| format!("{e:?}"))?.is_none());
+            let Ok(Event::Snapshot(fresh)) = call(&mut worker, Command::Snapshot)? else {
+                return Err("missing post-frame snapshot".into());
+            };
+            assert_eq!(fresh.view_study.requested, mode);
+            assert_eq!(fresh.stamp.edits(), reviewed.stamp.edits());
+            assert_eq!(fresh.revision, reviewed.revision);
+            reviewed = fresh;
+        }
         let Ok(Event::Snapshot(first)) = call(&mut worker, Command::Snapshot)? else {
             return Err("no initial snapshot".into());
         };
