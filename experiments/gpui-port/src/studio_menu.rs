@@ -630,6 +630,26 @@ pub struct Item {
     event: Option<Event>,
 }
 
+impl Item {
+    /// An inert label carries the same two strings as its visible text. Do
+    /// not turn unavailable or unknown state into a checkbox interaction.
+    fn unavailable_text(&self) -> Option<(String, String)> {
+        if self.enabled {
+            return None;
+        }
+        let state = match (self.radio, self.checked) {
+            (true, Check::On) => ", selected",
+            (true, Check::Off) => ", not selected",
+            (false, Check::On) => ", on",
+            (false, Check::Off) => ", off",
+            (_, Check::Unknown | Check::NotApplicable) => "",
+        };
+        let caption = format!("{} (unavailable{state})", self.label);
+        let label = format!("{caption}\n{}", self.description);
+        Some((caption, label))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
     Item(Item),
@@ -1033,21 +1053,25 @@ pub mod native {
         let stable = element_id(id);
         let colours = parts.colours;
         let bar = parts.view.stamp.path == Path::Closed;
+        let unavailable = item.unavailable_text();
         let checked_role = item.checked != Check::NotApplicable;
-        let role = if item.radio {
+        let role = if unavailable.is_some() {
+            // GPUI 0.3.0 cannot mark a native Div disabled. Do not expose
+            // an unavailable row as an enabled interactive menu item.
+            Role::Label
+        } else if item.radio {
             Role::MenuItemRadio
         } else if checked_role {
             Role::MenuItemCheckBox
         } else {
             Role::MenuItem
         };
-        let label = if item.enabled { item.label.clone() } else { format!("{} (unavailable)", item.label) };
+        let label = unavailable.as_ref().map_or_else(|| item.label.clone(), |(_, label)| label.clone());
         let mut base = div()
             .id(stable.clone())
             .accessibility_id(stable)
             .role(role)
             .aria_label(label)
-            .aria_description(item.description.clone())
             .min_w(px(Geometry::TARGET as f32))
             .min_h(px(Geometry::TARGET as f32))
             .flex_shrink_0()
@@ -1062,14 +1086,18 @@ pub mod native {
             .bg(rgb(colours.surface))
             .text_sm()
             .text_color(rgb(if item.enabled { colours.ink } else { colours.muted }));
-        if matches!(item.checked, Check::On | Check::Off) {
-            base = base.aria_toggled(if item.checked == Check::On { Toggled::True } else { Toggled::False });
+        if item.enabled {
+            base = base.aria_description(item.description.clone());
+            if matches!(item.checked, Check::On | Check::Off) {
+                base = base.aria_toggled(if item.checked == Check::On { Toggled::True } else { Toggled::False });
+            }
         }
-        let caption = if item.checked == Check::On { format!("✓ {}", item.label) } else { item.label.clone() };
+        let caption = unavailable.map_or_else(
+            || if item.checked == Check::On { format!("✓ {}", item.label) } else { item.label.clone() },
+            |(caption, _)| caption,
+        );
         base = base.child(div().font_weight(FontWeight::MEDIUM).child(caption));
-        if !bar && (!item.enabled || item.checked == Check::Unknown) {
-            // No disabled ARIA setter in GPUI 0.3.0; the role, explanatory
-            // name and absence of a focus/activation handle are explicit.
+        if !item.enabled || (!bar && item.checked == Check::Unknown) {
             base = base.child(div().text_xs().text_color(rgb(colours.muted)).child(item.description.clone()));
         }
         if !item.enabled {
@@ -1532,6 +1560,41 @@ mod tests {
         assert_eq!(disabled.request_focus(undo.control, Origin::Assistive), Err(Error::Hidden));
         let os = gate.publish(c, NativeCapability::Verified, true, &h)?;
         assert_eq!(Fallback::new(&os, Path::Closed, nn(3)?, owner, Scope::Workspace, geo()), Err(Error::WrongSurface));
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_fallback_rows_keep_their_exact_visible_state_and_reason_without_actions() -> Result<(), Error> {
+        let mut gate = MenuGate::new(nn(7)?);
+        let c = context()?;
+        let owner = OwnerEpoch(nn(9)?);
+        let modal = Scope::Modal(owner);
+        let refused = Recorder::default();
+        let checks = Checks { tool: Some(ObservedTool::Paint), guide: Some(false), ..Checks::default() };
+        for observed in [None, Some(Observation { owner: c.owner, revision: c.revision, checks })] {
+            let snapshot = gate.publish(Context { observed, ..c }, NativeCapability::StoredOnly, false, &refused)?;
+            let tools = Fallback::new(&snapshot, Path::Group(Group::Tools), nn(1)?, owner, modal, geo())?;
+            for (name, state) in [("Paint tool", ", selected"), ("Erase tool", ", not selected")] {
+                let item = find(&tools, name)?;
+                let state = if observed.is_some() { state } else { "" };
+                let caption = format!("{name} (unavailable{state})");
+                assert_eq!(item.unavailable_text(), Some((caption.clone(), format!("{caption}\n{}", item.description))));
+                assert_eq!(item.description.contains("Current state unconfirmed."), observed.is_none());
+                assert!(item.description.contains("Unavailable: Not available in this native host."));
+                assert_eq!(tools.activate(item.control, Origin::Assistive), Err(Error::Hidden));
+                assert_eq!(tools.request_focus(item.control, Origin::Assistive), Err(Error::Hidden));
+            }
+            let guide = Fallback::new(&snapshot, Path::Section(Group::Tools, SectionId(19)), nn(2)?, owner, modal, geo())?;
+            let guide = find(&guide, "Drawing Guide")?;
+            let state = if observed.is_some() { ", off" } else { "" };
+            assert_eq!(guide.unavailable_text().map(|(caption, _)| caption), Some(format!("Drawing Guide (unavailable{state})")));
+        }
+        let ready = gate.publish(c, NativeCapability::StoredOnly, false, &all_host())?;
+        let tools = Fallback::new(&ready, Path::Group(Group::Tools), nn(3)?, owner, modal, geo())?;
+        let paint = find(&tools, "Paint tool")?;
+        assert!(paint.enabled && paint.unavailable_text().is_none());
+        assert_eq!(paint.checked, Check::Unknown);
+        assert!(tools.activate(paint.control, Origin::Assistive).is_ok());
         Ok(())
     }
 
