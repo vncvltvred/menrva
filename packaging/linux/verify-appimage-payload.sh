@@ -22,7 +22,11 @@ for path in usr usr/bin; do test -d "$path" && test ! -L "$path" || exit 1; done
 for path in AppRun usr/bin/menrva usr/bin/procraft; do
   test -f "$path" && test ! -L "$path" && test -x "$path" || exit 1
 done
-sha256sum AppRun usr/bin/menrva usr/bin/procraft >"$scratch/extracted.sha256"
+for path in procraft.desktop menrva.png; do
+  test -f "$path" && test ! -L "$path" && test "$(stat -c '%a' -- "$path")" = 644 || exit 1
+done
+test -L .DirIcon && test "$(readlink -- .DirIcon)" = menrva.png || exit 1
+sha256sum AppRun usr/bin/menrva usr/bin/procraft procraft.desktop menrva.png >"$scratch/extracted.sha256"
 cmp "$receipt" "$scratch/extracted.sha256"
 . "$here/verify-installed-release.sh"
 verify_installed_release "$PWD/AppRun" "$version"

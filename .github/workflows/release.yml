@@ -108,6 +108,7 @@ jobs:
           bash packaging/release-test.sh
           python3 -B packaging/linux/package-custody-test.py
           python3 -B packaging/linux/tar-payload-test.py
+          python3 -B packaging/linux/appimage-root-test.py
           python3 -B packaging/linux/rpm/test.py
           python3 -B packaging/linux/arch/test.py
           bash packaging/macos/signing-test.sh

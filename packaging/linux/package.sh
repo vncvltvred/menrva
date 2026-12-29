@@ -173,11 +173,11 @@ if has appimage; then
     test -s "$APPDIR/usr/share/doc/procraft/$f"
   done
   install -Dm755 "$HERE/AppRun" "$APPDIR/AppRun"
-  cp "$HERE/procraft.desktop" "$APPDIR/procraft.desktop"
+  install -m0644 "$HERE/procraft.desktop" "$APPDIR/procraft.desktop"
   # Only the AppImage entry gets these keys; deb and tar remain unchanged.
   python3 "$HERE/appimage-update.py" desktop "$VERSION" "$ARCH" >>"$APPDIR/procraft.desktop"
   desktop-file-validate "$APPDIR/procraft.desktop"
-  cp "$ROOT/assets/app-icon/hicolor/256x256/apps/menrva.png" "$APPDIR/menrva.png"
+  install -m0644 "$ROOT/assets/app-icon/hicolor/256x256/apps/menrva.png" "$APPDIR/menrva.png"
   ln -s menrva.png "$APPDIR/.DirIcon"
   TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
   if [ -z "$TOOL" ]; then
@@ -193,7 +193,7 @@ if has appimage; then
   TOOL="$(realpath -e -- "$(command -v -- "$TOOL")")"
   [[ -x "$TOOL" ]] || { echo "error: appimagetool is not executable" >&2; exit 1; }
   python3 "$HERE/appimage-update.py" fresh "$VERSION" "$ARCH" "$DIST"
-  (cd "$APPDIR" && sha256sum AppRun usr/bin/menrva usr/bin/procraft) >"$WORK/appimage-payload.sha256"
+  (cd "$APPDIR" && sha256sum AppRun usr/bin/menrva usr/bin/procraft procraft.desktop menrva.png) >"$WORK/appimage-payload.sha256"
   args=(--no-appstream)
   if [[ -n "$UPDATE_INFO" ]]; then args+=(-u "$UPDATE_INFO"); fi
   # Extracted and run, so it needs no FUSE (containers, CI).
