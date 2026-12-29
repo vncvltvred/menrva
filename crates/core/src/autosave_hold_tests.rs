@@ -181,31 +181,41 @@ impl Painted {
             PenSample { x: p.x, y: p.y, pressure: 0.7, tilt: 0.0, orientation: 0.0, time_ms, roll: 0.0 }
         };
         let mut longest = Duration::ZERO;
-        let mut timed = |f: &mut dyn FnMut()| {
+        let trace = std::env::var_os("PROCRAFT_FLIGHT_TRACE").is_some();
+        let mut timed = |event: &str, f: &mut dyn FnMut()| {
+            if trace {
+                let _ = crate::held::take_longest_wait();
+            }
             let t = Instant::now();
             f();
-            longest = longest.max(t.elapsed());
+            let elapsed = t.elapsed();
+            longest = longest.max(elapsed);
+            if trace && elapsed > STUDIO_MOST {
+                let wait = crate::held::take_longest_wait()
+                    .map(|(duration, at)| (duration, crate::held::place(at), crate::held::longest_wait_behind()));
+                eprintln!("slow {event} at stroke {began_ms} ms: {elapsed:?}, longest Shared::lock wait {wait:?}");
+            }
         };
         let began = Instant::now();
-        timed(&mut || drop(s.touch_down(1, PointerKind::Stylus, vec![sample(0)])));
+        timed("touch_down", &mut || drop(s.touch_down(1, PointerKind::Stylus, vec![sample(0)])));
         for k in 1..samples {
             let due = began + Duration::from_secs_f64(k as f64 / 240.0);
             if let Some(wait) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
             }
-            timed(&mut || drop(s.touch_move(1, vec![sample(k)])));
+            timed("touch_move", &mut || drop(s.touch_move(1, vec![sample(k)])));
             if s.kept_input_due().is_some() {
-                timed(&mut || drop(s.touch_tick(sample(k).time_ms + 1.0)));
+                timed("touch_tick", &mut || drop(s.touch_tick(sample(k).time_ms + 1.0)));
             }
         }
-        timed(&mut || drop(s.touch_up(1, vec![sample(samples)])));
+        timed("touch_up", &mut || drop(s.touch_up(1, vec![sample(samples)])));
         let lifted = Instant::now();
         for k in 0..2000 {
             if s.kept_input_due().is_none() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(4));
-            timed(&mut || drop(s.touch_tick(sample(samples).time_ms + 4.0 * f64::from(k + 1))));
+            timed("touch_tick", &mut || drop(s.touch_tick(sample(samples).time_ms + 4.0 * f64::from(k + 1))));
         }
         (longest, lifted.elapsed())
     }
