@@ -96,7 +96,9 @@ impl Navigation {
                 }
             }
         }
-        if let Scope::Modal(modal) = scope {
+        if let Scope::Modal(modal) = scope
+            && self.chooser.cursor.is_some()
+        {
             rows.extend(workspace_choices(modal, self.chooser, str::to_owned, availability));
             rows.push(button(back(modal), scope, "Close", 100));
         }
@@ -1337,5 +1339,73 @@ mod panel_tests {
         assert_eq!(focus.pointer_or_assistive(stale, row.id, Origin::Pointer), Route::Consume);
         assert_eq!(focus.pointer_or_assistive(focus.stamp(), row.id, Origin::Assistive), Route::Consume);
         Ok(())
+    }
+}
+
+pub mod commands {
+    use super::*;
+    use menrva_gpui_experiment::command_palette_model::{Context, Host, MenuIntent, Receipt, Target};
+
+    pub fn trigger(owner: OwnerEpoch, search: bool) -> Control {
+        let (control, label) = if search { (91, "Commands") } else { (90, "Menu") };
+        button(FocusId { owner, control }, Scope::Workspace, label, 3)
+    }
+
+    /// Only a real synchronous window operation can return Applied here.
+    /// Queued worker commands need separate receipts before they qualify.
+    pub struct Routes<'a, K> {
+        pub owner: K,
+        pub context: Context,
+        pub nav: &'a mut Navigation,
+    }
+
+    impl<K: Copy + Eq> Host<K> for Routes<'_, K> {
+        fn context(&self, _: K) -> Context {
+            self.context
+        }
+        fn supports(&self, owner: K, target: Target) -> bool {
+            owner == self.owner && self.nav.page() == Page::Work && target == Target::Menu(MenuIntent::Workspaces)
+        }
+        fn invoke(&mut self, owner: K, target: Target) -> Receipt {
+            if self.supports(owner, target)
+                && self.nav.apply(ControlIntent::OpenPresets, |_| Availability::Unavailable("No panel requested"))
+            {
+                Receipt::Applied
+            } else {
+                Receipt::Refused
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use menrva_gpui_experiment::{command_palette_model as p, studio_menu as menu};
+        use std::num::NonZeroU64;
+        #[test]
+        fn single_typed_menu_route_opens_the_real_workspace_chooser_once() -> Result<(), &'static str> {
+            let mut nav = Navigation::default();
+            let mut routes = Routes { owner: 3, context: Context::default(), nav: &mut nav };
+            let ctx = menu::Context {
+                owner: 3,
+                revision: NonZeroU64::MIN,
+                active_window: true,
+                document_open: true,
+                ready: true,
+                observed: None,
+            };
+            let mut gate = menu::MenuGate::new(NonZeroU64::MIN);
+            let snapshot =
+                gate.publish(ctx, menu::NativeCapability::StoredOnly, false, &routes).map_err(|_| "publish")?;
+            let mut tickets = p::CATALOG.iter().filter_map(|c| snapshot.row(c.id)?.ticket());
+            let ticket = tickets.next().ok_or("missing workspace action")?;
+            assert_eq!(ticket.id().as_str(), "workspace.layouts");
+            assert!(tickets.next().is_none());
+            assert_eq!(routes.invoke(2, Target::Menu(MenuIntent::Workspaces)), Receipt::Refused);
+            assert_eq!(gate.dispatch(ticket, ctx, &mut routes), Ok(Receipt::Applied));
+            assert_eq!(routes.nav.page(), Page::Chooser);
+            assert!(gate.dispatch(ticket, ctx, &mut routes).is_err());
+            Ok(())
+        }
     }
 }

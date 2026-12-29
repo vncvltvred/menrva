@@ -48,6 +48,8 @@ pub struct Studio {
     _subscriptions: Vec<Subscription>,
     gallery: Option<AnyView>,
     #[cfg(feature = "native-viewport")]
+    menu: native::Menu,
+    #[cfg(feature = "native-viewport")]
     mounts: Vec<native::Mount>,
     #[cfg(feature = "native-viewport")]
     canvas: Option<native::Connection>,
@@ -105,6 +107,8 @@ impl Studio {
             feedback,
             _subscriptions: subscriptions,
             gallery: None,
+            #[cfg(feature = "native-viewport")]
+            menu: native::Menu::new(window),
             #[cfg(feature = "native-viewport")]
             mounts: Vec::new(),
             #[cfg(feature = "native-viewport")]
@@ -232,6 +236,10 @@ impl Studio {
     fn dispatch(&mut self, event: HostIntent, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(all(feature = "native-viewport", unix))]
         if self.selecting.is_some() {
+            return;
+        }
+        #[cfg(feature = "native-viewport")]
+        if self.command_event(event, window, cx) {
             return;
         }
         let modal = match self.focus.scope() {
@@ -760,6 +768,8 @@ impl Render for Studio {
         self.register_panels(&dock, &mut entries);
         let before = self.focus.focused();
         self.frame = self.frame.saturating_add(1);
+        #[cfg(feature = "native-viewport")]
+        self.project_menu(window, &mut entries);
         if self.focus.replace_frame(self.frame, entries, cx).is_err() {
             self.deactivate();
             return div().id("focus-error").role(Role::Alert).child("Studio focus unavailable").into_any_element();
@@ -773,6 +783,8 @@ impl Render for Studio {
         #[cfg(feature = "native-viewport")]
         self.track_canvas(window, cx);
         let root = match self.focus.scope() {
+            #[cfg(feature = "native-viewport")]
+            Scope::Modal(_) if self.menu.active.is_some() => self.menu_surface(cx),
             Scope::Modal(owner) => {
                 let (_, full) = self.nav.plan(width, height);
                 focus::modal_surface(owner, "Workspace chooser".into(), &self.focus)
@@ -808,6 +820,10 @@ impl Render for Studio {
                 title = title
                     .child(self.button(focus::workspace_trigger_id(self.owner, true), label, None, None, cx))
                     .child(self.button(focus::workspace_trigger_id(self.owner, false), "Features", None, None, cx));
+                #[cfg(feature = "native-viewport")]
+                {
+                    title = self.command_buttons(title, cx);
+                }
                 if self.nav.feature.is_some() {
                     title = title.child(self.button(back(self.owner), "Back", None, None, cx));
                 } else if !self.tools.is_empty() {
@@ -1056,7 +1072,229 @@ pub mod native {
         }
     }
 
+    use menrva_gpui_experiment::{focus_accessibility::Origin, studio_menu as menu};
+    use studio_shell::commands::{Routes, trigger};
+
+    pub(super) struct Menu {
+        gate: menu::MenuGate<SessionToken>,
+        pub(super) active: Option<(OwnerEpoch, SessionToken, menu::Path)>,
+        view: Option<menu::Fallback>,
+        reveal: menu::Reveal,
+        scroll: ScrollHandle,
+    }
+
+    impl Menu {
+        pub(super) fn new(window: &Window) -> Self {
+            let id = NonZeroU64::new(window.window_handle().window_id().as_u64()).unwrap_or(NonZeroU64::MIN);
+            Self {
+                gate: menu::MenuGate::new(id),
+                active: None,
+                view: None,
+                reveal: Default::default(),
+                scroll: ScrollHandle::new(),
+            }
+        }
+        pub(super) fn clear(&mut self) {
+            self.gate.revoke();
+            self.active = None;
+            self.view = None;
+        }
+    }
+
+    impl Studio {
+        fn commands_ready(&self, window: &Window) -> Option<(SessionToken, palette::Context)> {
+            let link = self.canvas.as_ref()?;
+            if self.nav.page() != Page::Work
+                || self.services.busy()
+                || self.save.is_some()
+                || !window.is_window_active()
+                || !window.is_visible()
+                || window.has_active_prompt()
+                || link.gate.status() != Status::Connected
+                || !link.host.commands_idle(link.token)
+            {
+                return None;
+            }
+            Some((link.token, link.host.context(link.token)))
+        }
+
+        fn menu_context(&self, window: &Window) -> Option<(menu::Context<SessionToken>, palette::Context)> {
+            let (token, context) = self.commands_ready(window)?;
+            let (_, active, _) = self.menu.active?;
+            if token != active {
+                return None;
+            }
+            Some((
+                menu::Context {
+                    owner: token,
+                    revision: NonZeroU64::new(self.frame)?,
+                    active_window: true,
+                    document_open: true,
+                    ready: true,
+                    observed: None,
+                },
+                context,
+            ))
+        }
+
+        pub(super) fn project_menu(&mut self, window: &Window, entries: &mut Vec<PanelControl>) {
+            let size = window.viewport_size();
+            let geometry = menu::Geometry::for_body(f32::from(size.width) as u32, f32::from(size.height) as u32);
+            if self.commands_ready(window).is_some() && geometry.fits() {
+                entries.push(trigger(self.owner, false));
+            }
+            let Some((modal, token, path)) = self.menu.active else { return };
+            self.menu.view = None;
+            self.menu.gate.revoke();
+            if let Some((ctx, context)) = self.menu_context(window)
+                && let Ok(snapshot) = self.menu.gate.publish(
+                    ctx,
+                    menu::native::default_capability(),
+                    false,
+                    &Routes { owner: token, context, nav: &mut self.nav },
+                )
+                && let Ok(view) =
+                    menu::Fallback::new(&snapshot, path, ctx.revision, modal, self.focus.scope(), geometry)
+                && geometry.fits()
+            {
+                entries.extend(view.controls());
+                self.menu.view = Some(view);
+            } else if window.is_window_active() {
+                self.focus.close_modal(self.focus.stamp(), modal);
+                self.menu.clear();
+            }
+        }
+
+        pub(super) fn command_buttons(&self, mut title: gpui::Div, cx: &Context<Self>) -> gpui::Div {
+            let row = trigger(self.owner, false);
+            if self.focus.binding(row.id).is_some() {
+                title = title.child(self.button(row.id, row.label, None, None, cx));
+            }
+            title
+        }
+
+        pub(super) fn command_event(&mut self, event: HostIntent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+            if let Some((modal, _, _)) = self.menu.active {
+                match event {
+                    HostIntent::Dismiss(owner) if owner == modal => self.leave_commands(modal, window, cx),
+                    HostIntent::Activate(id) => {
+                        if let Some(req) = self.menu.view.as_ref().and_then(|v| v.activate(id, Origin::Keyboard).ok()) {
+                            self.take_menu(req, window, cx);
+                        }
+                    }
+                    HostIntent::FocusChanged(_) => self.focus_changed(window, cx),
+                    _ => (),
+                }
+                return true;
+            }
+            let HostIntent::Activate(id) = event else { return false };
+            if id != trigger(self.owner, false).id || self.focus.scope() != Scope::Workspace {
+                return false;
+            }
+            let Some((token, _)) = self.commands_ready(window) else { return true };
+            let Some(next) = self.epoch.checked_add(1) else { return true };
+            self.epoch = next;
+            let modal = OwnerEpoch(next);
+            self.focus.open_modal(self.focus.stamp(), modal, None);
+            if self.focus.scope() == Scope::Modal(modal) {
+                self.menu.active = Some((modal, token, menu::Path::Root));
+                self.menu.scroll = ScrollHandle::new();
+                self.focus.sync_focus(window, cx);
+                self.focus_changed(window, cx);
+            }
+            true
+        }
+
+        fn leave_commands(&mut self, modal: OwnerEpoch, window: &mut Window, cx: &mut Context<Self>) {
+            self.menu.clear();
+            self.focus.close_modal(self.focus.stamp(), modal);
+            if self.nav.chooser.cursor.is_some() {
+                if let Some(epoch) = self.epoch.checked_add(1) {
+                    self.epoch = epoch;
+                    let owner = OwnerEpoch(epoch);
+                    let initial = self.nav.chooser.cursor.map(|c| focus::workspace_choice_id(owner, c));
+                    self.focus.open_modal(self.focus.stamp(), owner, initial);
+                    self.scroll = ScrollHandle::new();
+                }
+                if self.focus.scope() != Scope::Modal(OwnerEpoch(self.epoch)) {
+                    self.nav.chooser.dismiss();
+                }
+            }
+            self.focus.sync_focus(window, cx);
+            self.focus_changed(window, cx);
+        }
+
+        fn take_menu(&mut self, request: menu::Request, window: &mut Window, cx: &mut Context<Self>) {
+            let Some((modal, token, _)) = self.menu.active else { return };
+            if self.focus.scope() != Scope::Modal(modal)
+                || !self.menu.view.as_ref().is_some_and(|v| v.validate(request).is_ok())
+            {
+                return;
+            }
+            let Some((ctx, context)) = self.menu_context(window) else { return };
+            match request.event() {
+                menu::Event::Close | menu::Event::Open(menu::Path::Closed) => self.leave_commands(modal, window, cx),
+                menu::Event::Open(path) => {
+                    self.menu.active = Some((modal, token, path));
+                    self.menu.view = None;
+                    self.menu.gate.revoke();
+                    self.menu.scroll = ScrollHandle::new();
+                }
+                menu::Event::Activate(ticket) => {
+                    let mut host = Routes { owner: token, context, nav: &mut self.nav };
+                    if self.menu.gate.dispatch(ticket, ctx, &mut host) != Ok(palette::Receipt::Applied) {
+                        self.message = Some("Command unavailable");
+                    }
+                    self.leave_commands(modal, window, cx);
+                }
+                menu::Event::Focus(id) => {
+                    self.focus.request_focus(self.focus.stamp(), id, request.origin());
+                    self.focus.sync_focus(window, cx);
+                }
+            }
+            cx.notify();
+        }
+
+        fn command_handles(&self, controls: Vec<PanelControl>) -> Vec<(FocusId, gpui::FocusHandle)> {
+            controls.into_iter().filter_map(|c| Some((c.id, self.focus.binding(c.id)?.handle?))).collect()
+        }
+
+        pub(super) fn menu_surface(&mut self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+            let theme = self.settings.theme.tokens();
+            if let Some(view) = &self.menu.view {
+                let handles = self.command_handles(view.controls());
+                let parts = menu::native::Parts {
+                    view,
+                    focus_handles: &handles,
+                    fallback: Some(self.focus.fallback_handle()),
+                    keyboard_focus: self.focus.focused(),
+                    scroll: &self.menu.scroll,
+                    reveal: &mut self.menu.reveal,
+                    colours: menu::native::Colours {
+                        surface: theme.surface(SurfaceRole::Panel).hex(),
+                        recessed: theme.surface(SurfaceRole::Recessed).hex(),
+                        divider: theme.edge(EdgeRole::Control).hex(),
+                        ink: theme.text(TextRole::Primary).hex(),
+                        muted: theme.text(TextRole::Secondary).hex(),
+                        focus: theme.edge(EdgeRole::Focus).hex(),
+                    },
+                };
+                if let Ok(element) = menu::native::render_fallback(parts, Rc::new(Self::take_menu), cx) {
+                    return element;
+                }
+            }
+            div()
+                .id("menu-unavailable")
+                .track_focus(self.focus.fallback_handle())
+                .role(Role::Status)
+                .child("Menu unavailable · Esc to close")
+        }
+    }
+
     pub trait Host: ToolbarHost<SessionToken> {
+        fn commands_idle(&self, _: SessionToken) -> bool {
+            false
+        }
         /// Exactly one NativeInput per native window. Hardware event readers
         /// use this same epoch and capture owner. No GPUI mouse promotion.
         fn input(&mut self) -> &mut NativeInput;
@@ -1211,6 +1449,7 @@ pub mod native {
             self.epoch = self.epoch.saturating_add(1);
             self.owner = OwnerEpoch(self.epoch);
             self.canvas_observers = None;
+            self.menu.clear();
             self.mounts.clear();
             self.tools.clear();
             self.message = None;
@@ -1303,7 +1542,10 @@ pub mod native {
 
         pub(super) fn publish(&mut self, window: &Window) {
             if let Some(link) = &mut self.canvas {
-                let active = window.is_visible() && window.is_window_active() && self.nav.page() == Page::Work;
+                let active = window.is_visible()
+                    && window.is_window_active()
+                    && self.nav.page() == Page::Work
+                    && self.focus.scope() == Scope::Workspace;
                 let id = studio_shell::canvas(self.owner);
                 let focused = self.focus.focused() == Some(id)
                     && self.focus.binding(id).and_then(|b| b.handle).is_some_and(|h| h.is_focused(window));
@@ -1957,6 +2199,25 @@ pub mod native {
         }
         impl ToolbarHost<SessionToken> for Bridge {}
         impl Host for Bridge {
+            // No plugin or keyboard capture owner is installed here. No
+            // operation can edit the observed document outside this worker.
+            fn commands_idle(&self, token: SessionToken) -> bool {
+                let port = self.port.borrow();
+                let Some(s) = port.observed.as_ref() else { return false };
+                let busy = &s.busy;
+                port.token == token
+                    && s.stamp.token() == token
+                    && s.phase == Phase::Active
+                    && self.input.count() == 0
+                    && port.control.is_none()
+                    && port.fault.is_none()
+                    && busy.queued.0 == 0
+                    && busy.returned_actions == 0
+                    && !busy.input_unsettled
+                    && !busy.editor_open
+                    && busy.export_stage.is_empty()
+                    && busy.canvas_error.is_none()
+            }
             fn input(&mut self) -> &mut NativeInput {
                 &mut self.input
             }
