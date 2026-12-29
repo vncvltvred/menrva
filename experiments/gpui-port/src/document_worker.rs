@@ -23,6 +23,8 @@ use crate::{
     selection_tool_view as selection,
 };
 
+#[cfg(feature = "native-viewport")]
+use crate::native_viewport::{BindingWitness, NativeViewport, ViewError};
 use queue::{Link, Mode};
 pub use queue::{Outcome, Refusal};
 
@@ -84,15 +86,60 @@ pub struct PaintStage {
     token: SessionToken,
     source: Weak<CanvasSession>,
     lifetime: Arc<()>,
+    #[cfg(feature = "native-viewport")]
+    binding: std::sync::OnceLock<BindingWitness>,
 }
 
 /// Captured alongside one client request. A queued study cannot prolong
 /// either the window lease or the underlying session.
 pub struct PaintPermit {
-    token: SessionToken,
     source: Weak<CanvasSession>,
-    lifetime: Weak<()>,
     work: HostWork,
+    origin: PublicationOrigin,
+}
+
+#[derive(Clone)]
+struct PublicationOrigin {
+    token: SessionToken,
+    lifetime: Weak<()>,
+    #[cfg(feature = "native-viewport")]
+    witness: Option<BindingWitness>,
+}
+
+impl PublicationOrigin {
+    fn live(&self, token: SessionToken) -> bool {
+        if token != self.token || self.lifetime.strong_count() == 0 {
+            return false;
+        }
+        #[cfg(feature = "native-viewport")]
+        {
+            self.witness.as_ref().is_some_and(|original| original.live(token))
+        }
+        #[cfg(not(feature = "native-viewport"))]
+        {
+            false
+        }
+    }
+}
+
+#[cfg(feature = "native-viewport")]
+fn take_publication(
+    issued: &mut Option<(Ticket, PublicationOrigin)>,
+    ticket: Ticket,
+    token: SessionToken,
+    stage: &Arc<()>,
+) -> Option<BindingWitness> {
+    let (_, origin) = issued.take_if(|(original, _)| *original == ticket)?;
+    if !origin.live(token) || !origin.lifetime.ptr_eq(&Arc::downgrade(stage)) {
+        return None;
+    }
+    origin.witness
+}
+
+impl PaintPermit {
+    fn check(&self, token: SessionToken, host: Option<HostWork>) -> Result<(), Reject> {
+        paint_gate(self.origin.live(token), &self.origin.lifetime, self.work, host)
+    }
 }
 
 impl PaintStage {
@@ -103,7 +150,12 @@ impl PaintStage {
         let crate::viewport_runtime::native::Receipt::Bound { token, session, .. } = receipt else {
             return None;
         };
-        Some(Self { token: *token, source: session.clone(), lifetime: Arc::new(()) })
+        Some(Self {
+            token: *token,
+            source: session.clone(),
+            lifetime: Arc::new(()),
+            binding: std::sync::OnceLock::new(),
+        })
     }
 
     /// A dismissed close can reuse its original bound viewport. Consume the
@@ -112,11 +164,44 @@ impl PaintStage {
         if self.token != previous || previous == next || !self.source.ptr_eq(source) {
             return None;
         }
-        Some(Self { token: next, source: self.source, lifetime: Arc::new(()) })
+        Some(Self {
+            token: next,
+            source: self.source,
+            lifetime: Arc::new(()),
+            #[cfg(feature = "native-viewport")]
+            binding: std::sync::OnceLock::new(),
+        })
     }
 
+    /// After the viewport and action owner attach, use this in place of
+    /// view.publication_binding. Return the original for the UI and retain
+    /// its weak twin for permits. A rebind cannot revive an old stage.
+    #[cfg(feature = "native-viewport")]
+    pub fn publication_binding(&self, view: &mut NativeViewport) -> Result<BindingWitness, ViewError> {
+        if let Some(original) = self.binding.get() {
+            if !view.accepts_publication(self.token, original)? {
+                return Err(ViewError::Detached);
+            }
+            return Ok(original.clone());
+        }
+        let witness = view.publication_binding(self.token, &self.source)?;
+        self.binding.set(witness.clone()).map_err(|_| ViewError::Detached)?;
+        Ok(witness)
+    }
+
+    /// An unmounted stage issues no usable permit. Establish its original
+    /// publication_binding once before sending any inspector request.
     pub fn permit(&self, work: HostWork) -> PaintPermit {
-        PaintPermit { token: self.token, source: self.source.clone(), lifetime: Arc::downgrade(&self.lifetime), work }
+        PaintPermit {
+            source: self.source.clone(),
+            work,
+            origin: PublicationOrigin {
+                token: self.token,
+                lifetime: Arc::downgrade(&self.lifetime),
+                #[cfg(feature = "native-viewport")]
+                witness: self.binding.get().cloned(),
+            },
+        }
     }
 }
 
@@ -175,16 +260,14 @@ fn an_open_selection_is_insufficient_to_enable_automatic_options() {
 
 impl<H: WorkerHost> wand::Host for WandHost<'_, H> {
     fn mode(&self, owner: SessionToken, session: &CanvasSession) -> selection::Mode {
-        if self.permit.token != owner || !std::ptr::eq(self.permit.source.as_ptr(), session) {
+        if !self.permit.origin.live(owner) || !std::ptr::eq(self.permit.source.as_ptr(), session) {
             return selection::Mode::Unknown;
         }
         checked_selection_mode(self.host.selection_mode(owner, session), session.select_hover_mark())
     }
 
     fn work(&self) -> HostWork {
-        if paint_gate(self.token == self.permit.token, &self.permit.lifetime, self.permit.work, Some(self.host.work()))
-            .is_ok()
-        {
+        if self.permit.check(self.token, Some(self.host.work())).is_ok() {
             HostWork::Settled
         } else {
             HostWork::Outstanding
@@ -198,7 +281,7 @@ fn wand_host<'a, H: WorkerHost>(
     permit: &'a PaintPermit,
 ) -> Result<WandHost<'a, H>, Reject> {
     let host = sink.as_mut().ok_or(Reject::Detached)?.host_mut();
-    paint_gate(token == permit.token, &permit.lifetime, permit.work, Some(host.work()))?;
+    permit.check(token, Some(host.work()))?;
     Ok(WandHost { host, token, permit })
 }
 
@@ -358,12 +441,12 @@ impl<H: WorkerHost> Owner<H> {
             Command::PaintStudy(request, permit) => {
                 let token = attached()?;
                 let host = self.sink.as_mut().map(|sink| sink.host_mut().work());
-                paint_gate(permit.token == token, &permit.lifetime, permit.work, host)?;
+                permit.check(token, host)?;
                 let doc = doc.ok_or(Reject::Detached)?;
                 let reply = doc.paint_study(token, &permit.source, *request, permit.work)?;
                 // A read can complete while the UI drops the mounted pair.
                 let host = self.sink.as_mut().map(|sink| sink.host_mut().work());
-                paint_gate(permit.token == token, &permit.lifetime, permit.work, host)?;
+                permit.check(token, host)?;
                 Ok(Event::PaintStudy(reply))
             }
             Command::Layers(stamp, context) => {
@@ -441,12 +524,28 @@ fn bind<'a, H: WorkerHost>(
     slot.as_mut().ok_or(Reject::Detached)
 }
 
-type Channel<J, D> = Link<Option<SessionToken>, Command<J>, Result<Event<J, D>, Error>>;
+impl<J> Command<J> {
+    fn publication_origin(&self) -> Option<&PublicationOrigin> {
+        match self {
+            Self::PaintStudy(_, permit) | Self::WandOptions(_, permit) | Self::SetWandOptions(_, permit) => {
+                Some(&permit.origin)
+            }
+            _ => None,
+        }
+    }
+}
+
+type Channel<J, D> = Link<Option<SessionToken>, Command<J>, (Result<Event<J, D>, Error>, Option<PublicationOrigin>)>;
 
 /// Keep a single handle in the GPUI host. No blocking send, receive or
 /// document call is required on the UI thread. Drop is abnormal abandonment.
 #[must_use]
-pub struct DocumentWorker<J, D>(Channel<J, D>);
+pub struct DocumentWorker<J, D> {
+    link: Channel<J, D>,
+    // Exclusive commands cannot overlap. Keep just their weak custody
+    // through polling and one synchronous publication on the issuing UI.
+    publication: Option<(Ticket, PublicationOrigin)>,
+}
 
 impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
     pub fn spawn<H: WorkerHost<Job = J, Delivery = D> + 'static>(
@@ -458,22 +557,25 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
         }
         let link = Link::launch(None, config.capacity, move || {
             let mut owner = Owner { doc: None, sink: None, retiring: None };
-            move |_, command| {
+            move |_, command: Command<J>| {
+                // Echo the worker's original weak renderer, never a new
+                // witness acquired by the UI when it receives the event.
+                let origin = command.publication_origin().cloned();
                 let result = owner.execute(&config, &mut host, command);
-                (owner.current(), result)
+                (owner.current(), (result, origin))
             }
         })?;
-        Ok(Self(link))
+        Ok(Self { link, publication: None })
     }
 
     /// Capture at ingress. Check generation() against the originating
     /// session. Do not stamp a delayed event with a replacement's ticket.
     pub fn ticket(&self) -> Ticket {
-        self.0.ticket()
+        self.link.ticket()
     }
 
     pub fn pending(&self) -> usize {
-        self.0.pending()
+        self.link.pending()
     }
 
     pub fn submit(&mut self, ticket: Ticket, mut command: Command<J>) -> Result<(), (Refusal, Command<J>)> {
@@ -518,21 +620,82 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             | Command::Drain { .. }
             | Command::PollCancel { .. } => Mode::Ordinary,
         };
-        self.0.submit(ticket, mode, command)
+        if let Some(origin) = command.publication_origin()
+            && !ticket.generation().is_some_and(|token| origin.live(token))
+        {
+            return Err((Refusal::Stale, command));
+        }
+        // Only an accepted command can supersede an unspent receipt.
+        self.link.submit(ticket, mode, command)?;
+        self.publication = None;
+        Ok(())
     }
 
     /// True wins the claim. Still poll for the returned command. A false
     /// result gives no permission to retry or discard a receipt.
     pub fn cancel(&self, ticket: Ticket) -> bool {
-        self.0.cancel(ticket)
+        self.link.cancel(ticket)
     }
 
     pub fn poll(&mut self) -> Result<Option<Reply<J, D>>, Refusal> {
-        self.0.poll()
+        let Some(queue::Reply { ticket, current, outcome }) =
+            self.link.poll().inspect_err(|_| self.publication = None)?
+        else {
+            return Ok(None);
+        };
+        let outcome = match outcome {
+            Outcome::Returned(reason, command) => Outcome::Returned(reason, command),
+            Outcome::Ran((mut result, origin)) => {
+                if let (Ok(event), Some(origin)) = (&mut result, origin) {
+                    // The queue sealed this exclusive turn until poll. Recheck
+                    // the generation even if the event sat unread after work.
+                    if current.is_some_and(|token| origin.live(token)) {
+                        self.publication = Some((ticket, origin));
+                    } else {
+                        match event {
+                            Event::PaintStudy(_) | Event::WandOptions(_) => result = Err(Reject::Stale.into()),
+                            Event::WandResult { terminal, .. } => {
+                                // A setter which ran cannot become an unstarted refusal.
+                                if matches!(terminal.outcome, wand::Outcome::OptionsConfirmed(_)) {
+                                    terminal.outcome = wand::Outcome::Unconfirmed;
+                                }
+                            }
+                            _ => return Err(Refusal::Protocol),
+                        }
+                    }
+                }
+                Outcome::Ran(result)
+            }
+        };
+        Ok(Some(Reply { ticket, current, outcome }))
+    }
+
+    /// Consume one matching exclusive receipt before any later submission.
+    /// Call from the connected UI turn. Verify the active connection, focus
+    /// and scene first, then redeem the study client inside publish. No other
+    /// worker command can start while the synchronous callback borrows us.
+    #[cfg(feature = "native-viewport")]
+    pub fn publish_for_stage<R>(
+        &mut self,
+        ticket: Ticket,
+        stage: &PaintStage,
+        view: &mut NativeViewport,
+        publish: impl FnOnce(&mut NativeViewport) -> R,
+    ) -> Result<Option<R>, ViewError> {
+        if self.pending() != 0 || self.ticket().generation() != Some(stage.token) {
+            return Ok(None);
+        }
+        let Some(witness) = take_publication(&mut self.publication, ticket, stage.token, &stage.lifetime) else {
+            return Ok(None);
+        };
+        if !view.accepts_publication(stage.token, &witness)? {
+            return Ok(None);
+        }
+        Ok(Some(publish(view)))
     }
 
     pub fn try_join(&mut self) -> Result<bool, Refusal> {
-        self.0.try_join()
+        self.link.try_join()
     }
 }
 
@@ -1037,6 +1200,13 @@ mod document_tests {
     ) -> Result<Response<J, D>, String> {
         let ticket = worker.ticket();
         worker.submit(ticket, command).map_err(|(e, _)| format!("{e:?}"))?;
+        receive(worker, ticket)
+    }
+
+    fn receive<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        ticket: Ticket,
+    ) -> Result<Response<J, D>, String> {
         let end = Instant::now() + Duration::from_secs(15);
         loop {
             if let Some(reply) = worker.poll().map_err(|e| format!("{e:?}"))? {
@@ -1124,6 +1294,10 @@ mod document_tests {
         let mut view = NativeViewport::new().map_err(|e| format!("{e:?}"))?;
         view.attach(Some(*binding)).map_err(|e| format!("{e:?}"))?;
         assert!(actions.attach(token, &session, CursorPolicy::Hidden));
+        let unmounted = stage.permit(Settled);
+        let witness = stage.publication_binding(&mut view).map_err(|e| format!("{e:?}"))?;
+        assert!(witness.live(token));
+        assert!(!unmounted.origin.live(token));
         let Ok(Event::Snapshot(first)) = call(&mut worker, Command::Snapshot)? else {
             return Err("no initial snapshot".into());
         };
@@ -1155,40 +1329,78 @@ mod document_tests {
         blocked.cancel();
         for panel in [Panel::Colour, Panel::Brush] {
             let (mut client, request) = open_panel(panel)?;
+            let issued = worker.ticket();
             let Ok(Event::PaintStudy(reply)) = call(&mut worker, Command::PaintStudy(request, stage.permit(Settled)))?
             else {
                 return Err("missing paint reply".into());
             };
+            let delivery = worker
+                .publish_for_stage(issued, &stage, &mut view, |viewport| {
+                    assert!(matches!(viewport.accepts_publication(token, &witness), Ok(true)));
+                    client.accept(*reply, &first, Settled)
+                })
+                .map_err(|e| format!("{e:?}"))?;
+            assert!(matches!(delivery, Some(Ok(Delivery::Opened { .. }))));
+            assert!(
+                worker.publish_for_stage(issued, &stage, &mut view, |_| ()).map_err(|e| format!("{e:?}"))?.is_none()
+            );
             let Ok(Event::Snapshot(current)) = call(&mut worker, Command::Snapshot)? else {
                 return Err("missing post-read snapshot".into());
             };
             assert_eq!(first.stamp, current.stamp);
-            assert!(matches!(client.accept(*reply, &current, Settled), Ok(Delivery::Opened { .. })));
             client.cancel();
         }
         let (mut late, request) = open_panel(Panel::Brush)?;
         assert!(matches!(call(&mut worker, Command::Input(Request::Tick(1.)))?, Ok(Event::Input(Ok(())))));
         assert!(matches!(call(&mut worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
+        let issued = worker.ticket();
         let Ok(Event::PaintStudy(reply)) = call(&mut worker, Command::PaintStudy(request, stage.permit(Settled)))?
         else {
             return Err("missing stale reply".into());
         };
+        let rejection = worker
+            .publish_for_stage(issued, &stage, &mut view, |_| late.accept(*reply, &first, Settled))
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(rejection, Some(Err(study::Refusal::Stale))));
         assert!(matches!(
             call(&mut worker, Command::WandOptions(first.stamp, stage.permit(Settled)))?,
             Err(Error::StaleReview)
         ));
-        assert!(matches!(late.accept(*reply, &first, Settled), Err(study::Refusal::Stale)));
         late.cancel();
         let Ok(Event::Snapshot(fresh)) = call(&mut worker, Command::Snapshot)? else {
             return Err("missing post-input snapshot".into());
         };
         let focus = Focus { panel: Panel::Colour, reference_index: 0, chosen_pixel: None };
         let (client, request) = Client::open(&fresh, Settled, focus).map_err(|e| format!("{e:?}"))?;
-        let pending = Command::PaintStudy(request, stage.permit(Settled));
-        drop(stage);
-        view.attach(None).map_err(|e| format!("{e:?}"))?;
-        assert!(matches!(call(&mut worker, pending)?, Err(Error::Dispatch(Reject::Stale))));
+        let issue = worker.ticket();
+        let Ok(Event::PaintStudy(delayed)) = call(&mut worker, Command::PaintStudy(request, stage.permit(Settled)))?
+        else {
+            return Err("missing deferred publication".into());
+        };
+        // Even an observation that changes no pixels ends this receipt turn.
+        assert!(matches!(call(&mut worker, Command::Snapshot)?, Ok(Event::Snapshot(_))));
+        assert!(witness.live(token));
+        assert!(worker.publish_for_stage(issue, &stage, &mut view, |_| ()).map_err(|e| format!("{e:?}"))?.is_none());
+        drop(delayed);
         client.cancel();
+        let (client, request) = Client::open(&fresh, Settled, focus).map_err(|e| format!("{e:?}"))?;
+        // Detach with a real exclusive turn in flight or waiting unread.
+        let unread = worker.ticket();
+        worker
+            .submit(unread, Command::PaintStudy(request, stage.permit(Settled)))
+            .map_err(|(e, _)| format!("{e:?}"))?;
+        let before_detach = stage.permit(Settled);
+        view.attach(None).map_err(|e| format!("{e:?}"))?;
+        assert!(!witness.live(token));
+        assert!(!before_detach.origin.live(token));
+        assert!(matches!(receive(&mut worker, unread)?, Err(Error::Dispatch(Reject::Stale))));
+        assert!(worker.publish_for_stage(unread, &stage, &mut view, |_| ()).map_err(|e| format!("{e:?}"))?.is_none());
+        client.cancel();
+        let (client, request) = Client::open(&fresh, Settled, focus).map_err(|e| format!("{e:?}"))?;
+        let pending = Command::PaintStudy(request, before_detach);
+        assert!(matches!(worker.submit(worker.ticket(), pending), Err((Refusal::Stale, Command::PaintStudy(..)))));
+        client.cancel();
+        drop(stage);
         assert!(matches!(call(&mut worker, Command::BeginRetirement)?, Ok(Event::Draining)));
         assert!(matches!(call(&mut worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
         let Ok(Event::Reviewing(stamp)) = call(&mut worker, Command::FinishRetirement)? else {
