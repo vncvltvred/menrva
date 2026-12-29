@@ -592,7 +592,7 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
 
 pub mod native {
     use super::*;
-    use crate::native_focus::{Dispatch, HostIntent, NativeFocus, Route};
+    use crate::native_focus::{self, Dispatch, HostIntent, NativeFocus, Route};
     use gpui::{App, Context, FocusHandle, Window};
 
     /// Root still supplies its real monotonically increasing window frame
@@ -679,6 +679,9 @@ pub mod native {
         {
             return Err(Error::Focus(focus::Error::WrongBinding(id)));
         }
+        if !native_focus.native_control_ready(stamp, id, window) {
+            return Ok(false);
+        }
         let before = native_focus.focused();
         let result = match request.event() {
             plugin::Event::Focus(target) if *target == id => native_focus.request_focus(stamp, id, request.origin()),
@@ -687,26 +690,13 @@ pub mod native {
             }
             _ => return Ok(false),
         };
-        let target = match result {
-            Route::Activate(ticket) => native_focus.redeem(ticket),
-            Route::Focus(Some(_)) => None,
-            _ => return Ok(false),
-        };
-        native_focus.sync_focus(window, cx);
-        let focused = focus(view).focused();
-        if before != focused {
-            dispatch(view, HostIntent::FocusChanged(focused), window, cx);
+        if !matches!(result, Route::Activate(_) | Route::Focus(Some(_))) {
+            return Ok(false);
         }
-        if let Some(target) = target {
-            // FocusChanged may retire the panel or its root frame; do not
-            // reinterpret the old redeemed ID under a new publication.
-            if focus(view).stamp() != stamp || focus(view).focused() != Some(target) {
-                return Ok(false);
-            }
-            dispatch(view, HostIntent::Activate(target), window, cx);
-        }
-        cx.notify();
-        Ok(true)
+        // Keep the original ticket sealed through the shared native delivery's
+        // FocusChanged callback. Equal frame/ID does not prove cancellation
+        // did not occur; only the live Registry can redeem the exact receipt.
+        Ok(native_focus::deliver(view, focus, result, before, dispatch, window, cx))
     }
 }
 

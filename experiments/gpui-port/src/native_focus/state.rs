@@ -401,6 +401,21 @@ impl<H: Clone + Eq> Registry<H> {
         }
     }
 
+    /// A host focus notification can change the physical handle without
+    /// updating the semantic registry. Native delivery must retain the
+    /// original ticket until after that callback and verify the real handle.
+    pub fn redeem_observed(&mut self, ticket: ActivationTicket, actual: Option<&H>) -> Option<FocusId> {
+        if actual.is_none() || self.focused_handle() != actual {
+            // Consume only this exact obsolete receipt, not a newer event
+            // installed by a reentrant host callback.
+            if self.ticket == Some(ticket) {
+                self.ticket = None;
+            }
+            return None;
+        }
+        self.redeem(ticket)
+    }
+
     /// Redeem once before returning a real action intent. GPUI keyboard-generated
     /// ClickEvent must never generate another ticket: the model's admitted key-up
     /// owns it. A rerender, focus or modal/window transfer invalidates the ticket.
@@ -701,6 +716,52 @@ mod tests {
         assert_eq!(registry.stamp(), stamp);
         assert_eq!(registry.focused(), Some(FIRST));
         assert_eq!(registry.redeem(ticket), None);
+        Ok(())
+    }
+
+    #[test]
+    fn native_delivery_never_redeems_against_a_different_actual_handle() -> Result<(), &'static str> {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        let Route::Activate(old) = registry.pointer_or_assistive(stamp, FIRST, Origin::Assistive) else {
+            return Err("missing original assistive ticket");
+        };
+        // Native focus changed during the host callback without a registry
+        // update. The stale ticket is permanently discarded.
+        assert_eq!(registry.redeem_observed(old, Some(&102)), None);
+        assert_eq!(registry.redeem_observed(old, Some(&101)), None);
+        let Route::Activate(old) = registry.pointer_or_assistive(stamp, FIRST, Origin::Pointer) else {
+            return Err("missing original pointer ticket");
+        };
+        let Route::Activate(next) = registry.pointer_or_assistive(stamp, FIRST, Origin::Assistive) else {
+            return Err("missing replacement ticket");
+        };
+        assert_eq!(registry.redeem_observed(old, None), None);
+        assert_eq!(registry.redeem_observed(next, Some(&101)), Some(FIRST));
+        assert_eq!(registry.redeem_observed(next, Some(&101)), None);
+        Ok(())
+    }
+
+    #[test]
+    fn assistive_modal_action_cannot_outlive_editor_focus_close_and_restore() -> Result<(), &'static str> {
+        let mut registry = registry();
+        assert_eq!(registry.request_focus(registry.stamp(), CANVAS, Origin::Pointer), Route::Focus(Some(CANVAS)));
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(SEARCH)), Route::Focus(Some(SEARCH)));
+        let stamp = registry.stamp();
+        let ime = KeyDown { composing: true, ..down(Key::Other) };
+        assert_eq!(registry.key_down(stamp, Some(&201), "", ime, true), Route::Owner(SEARCH));
+        let composing = registry.local_guard(stamp, SEARCH).ok_or("IME event not admitted")?;
+        let Route::Activate(click) = registry.pointer_or_assistive(stamp, APPLY, Origin::Assistive) else {
+            return Err("missing assistive activation");
+        };
+        assert!(!registry.current_local(composing));
+        // FocusChanged closes this owner before the native callback may
+        // dispatch its original activation. Restore the underlying canvas;
+        // neither the old ticket nor an IME release belongs to it.
+        assert_eq!(registry.close_modal(stamp, MODAL), Route::Focus(Some(CANVAS)));
+        assert_eq!(registry.redeem_observed(click, Some(&202)), None);
+        assert_eq!(registry.key_up(registry.stamp(), Some(&102), "", Key::Other, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.focused(), Some(CANVAS));
         Ok(())
     }
 

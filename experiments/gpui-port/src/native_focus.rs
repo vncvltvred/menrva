@@ -184,6 +184,21 @@ impl NativeFocus {
         self.registry.redeem(ticket)
     }
 
+    /// A retained accessibility callback must not bypass a native prompt, an
+    /// unmounted control or the actual active window's focus transition.
+    pub(crate) fn native_control_ready(&self, stamp: EventStamp, id: FocusId, window: &Window) -> bool {
+        !self.awaiting_render
+            && accepts_native_input(window)
+            && self.registry.current(stamp)
+            && self.binding(id).and_then(|b| b.handle).is_some_and(|h| h.is_rendered(window))
+    }
+
+    fn native_control_focused(&self, stamp: EventStamp, id: FocusId, window: &Window) -> bool {
+        self.native_control_ready(stamp, id, window)
+            && self.focused() == Some(id)
+            && self.registry.focused_handle().is_some_and(|h| h.is_focused(window))
+    }
+
     /// Only focus handles present in the most recently rendered GPUI tree.
     /// During a modal/frame transition use its active root fallback, never an
     /// underlying handle, and consume keys until the desired target mounts.
@@ -214,7 +229,7 @@ impl NativeFocus {
             return;
         }
         let wanted = self.registry.focused_handle().unwrap_or(&self.fallback);
-        if wanted.is_rendered(window) && wanted.is_focused(window) {
+        if !self.awaiting_render && wanted.is_rendered(window) && wanted.is_focused(window) {
             return;
         }
         let stamp = self.stamp();
@@ -245,7 +260,14 @@ fn stop(window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
 }
 
-fn deliver<T: 'static>(
+fn accepts_native_input(window: &Window) -> bool {
+    window.is_visible() && window.is_window_active() && !window.has_active_prompt()
+}
+
+/// Shared delivery for root keyboard capture and native pointer/assistive
+/// controls, including plugin presentations. False means no admitted action
+/// or focus transfer survived the native/host lifecycle.
+pub(crate) fn deliver<T: 'static>(
     view: &mut T,
     access: Access<T>,
     route: Route,
@@ -253,7 +275,11 @@ fn deliver<T: 'static>(
     dispatch: &Dispatch<T>,
     window: &mut Window,
     cx: &mut Context<T>,
-) {
+) -> bool {
+    if !accepts_native_input(window) {
+        access(view).cancel();
+        return false;
+    }
     let event_stamp = access(view).stamp();
     access(view).sync_focus(window, cx);
     let focused = access(view).focused();
@@ -263,24 +289,33 @@ fn deliver<T: 'static>(
     // FocusChanged is a real host callback. It can retire a panel, cancel
     // a press, change scope or reset the entire native owner. Do not turn
     // the one-shot ticket into a bare FocusId before that lifecycle step.
-    let current = access(view).registry.current(event_stamp) && access(view).focused() == focused;
+    let current =
+        accepts_native_input(window) && access(view).registry.current(event_stamp) && access(view).focused() == focused;
+    let physically_focused = focused.is_some_and(|id| access(view).native_control_focused(event_stamp, id, window));
     let intent = if current {
         match route {
-            Route::Activate(ticket) => access(view).redeem(ticket).map(HostIntent::Activate),
+            Route::Activate(ticket) => {
+                let actual = access(view).actual(window, cx).filter(|_| physically_focused);
+                access(view).registry.redeem_observed(ticket, actual.as_ref()).map(HostIntent::Activate)
+            }
             Route::Dismiss(owner) => Some(HostIntent::Dismiss(owner)),
             // A focus transfer may change document/command readiness after
             // the host classified this shortcut. Require a fresh press rather
             // than reusing the pre-transition policy on a new owner.
-            Route::Shortcut(scope) if previous == focused => Some(HostIntent::Shortcut(scope)),
+            Route::Shortcut(scope) if previous == focused && physically_focused => Some(HostIntent::Shortcut(scope)),
             Route::Consume | Route::Owner(_) | Route::Focus(_) | Route::Shortcut(_) => None,
         }
     } else {
         None
     };
-    if let Some(intent) = intent {
+    let delivered = if let Some(intent) = intent {
         dispatch(view, intent, window, cx);
-    }
+        true
+    } else {
+        current && matches!(route, Route::Focus(Some(id)) if focused == Some(id) && physically_focused)
+    };
     cx.notify();
+    delivered
 }
 
 /// Install exactly once on the active scope root. GPUI processes keymap actions
@@ -315,20 +350,34 @@ pub fn capture_keys<T: 'static, E: gpui::InteractiveElement>(
             // FocusChanged may synchronously replace or cancel the local
             // event, even when its semantic ID/frame is unchanged. Preserve
             // legitimate native text/IME events without a logical key name.
-            if !access(view).registry.current_local(guard) {
+            if !access(view).registry.current_local(guard) || !access(view).native_control_focused(stamp, id, window) {
                 stop(window, cx);
-                access(view).sync_focus(window, cx);
+                if access(view).registry.current_local(guard) {
+                    access(view).cancel();
+                }
+                if accepts_native_input(window) {
+                    access(view).sync_focus(window, cx);
+                }
                 cx.notify();
                 return;
             }
             let handled = local_key(view, id, event, window, cx);
-            if handled || !access(view).registry.current_local(guard) {
+            if handled
+                || !access(view).registry.current_local(guard)
+                || !access(view).native_control_focused(stamp, id, window)
+            {
                 stop(window, cx);
+                if access(view).registry.current_local(guard) && !access(view).native_control_focused(stamp, id, window)
+                {
+                    access(view).cancel();
+                }
                 let focused = access(view).focused();
                 if focused != Some(id) {
                     down_dispatch(view, HostIntent::FocusChanged(focused), window, cx);
                 }
-                access(view).sync_focus(window, cx);
+                if accepts_native_input(window) {
+                    access(view).sync_focus(window, cx);
+                }
                 cx.notify();
             }
         } else {
@@ -396,6 +445,9 @@ pub fn control<T: 'static>(
     let focus_dispatch = Rc::clone(&dispatch);
     element = element.track_focus(handle).on_a11y_action(AccessibleAction::Focus, move |_, window, app| {
         let _ = weak.update(app, |view, cx| {
+            if !access(view).native_control_ready(stamp, id, window) {
+                return;
+            }
             let before = access(view).focused();
             let route = access(view).request_focus(stamp, id, Origin::Assistive);
             if matches!(route, Route::Focus(_)) {
@@ -410,7 +462,9 @@ pub fn control<T: 'static>(
             .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                 // GPUI itself promotes plain Enter/Space to ClickEvent on key-up.
                 // The root capture's one-shot ticket already represents that press.
-                if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_)) {
+                if matches!(event, ClickEvent::Mouse(_) | ClickEvent::Touch(_))
+                    && access(view).native_control_ready(stamp, id, window)
+                {
                     let before = access(view).focused();
                     let route = access(view).pointer_or_assistive(stamp, id, Origin::Pointer);
                     deliver(view, access, route, before, &pointer_dispatch, window, cx);
@@ -419,6 +473,9 @@ pub fn control<T: 'static>(
             }))
             .on_a11y_action(AccessibleAction::Click, move |_, window, app| {
                 let _ = weak.update(app, |view, cx| {
+                    if !access(view).native_control_ready(stamp, id, window) {
+                        return;
+                    }
                     let before = access(view).focused();
                     let route = access(view).pointer_or_assistive(stamp, id, Origin::Assistive);
                     deliver(view, access, route, before, &dispatch, window, cx);
