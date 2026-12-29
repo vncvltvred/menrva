@@ -154,7 +154,14 @@ object AppLog {
      */
     fun toGpuStart(context: Context) {
         val runs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) endedRuns(context) else emptyList()
-        runCatching { hex.vncvltvred.menrva.core.gpuLastRuns(runs, Build.FINGERPRINT) }
+        val history = GraphicsRecovery.activeHistory
+        runCatching {
+            if (history.allHistory) {
+                hex.vncvltvred.menrva.core.gpuLastRuns(runs, Build.FINGERPRINT)
+            } else {
+                hex.vncvltvred.menrva.core.gpuLastRunsForProfile(runs, Build.FINGERPRINT, history.after, history.before)
+            }
+        }
             .onFailure { w(TAG, "how the last runs ended, for the GPU", it) }
     }
 
