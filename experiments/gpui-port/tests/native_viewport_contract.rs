@@ -351,6 +351,11 @@ mod native {
         gpu: &Gpu,
         started: Instant,
     ) -> Check {
+        // The first real task calls show_in on the session bound by use_gpu.
+        // prepare_offscreen is export-only and must not initialize an editor.
+        let fresh = frame(frames, atlas, source, session, gpu, started)?;
+        assert!(session.canvas_made());
+        session.fit_view();
         let straight = art();
         let expected = premultiplied(&straight);
         let blank = vec![0u8; BYTES];
@@ -358,6 +363,7 @@ mod native {
         session.insert_image(ThumbnailImage { width: W, height: H, rgba: straight }, false).ok_or("insert failed")?;
         backing(session, &expected)?;
         let initial = frame(frames, atlas, source, session, gpu, started)?;
+        assert_ne!(fresh, initial);
         for (x, y, bgra) in [
             (6, 6, [0, 0, 255, 255]),
             (58, 6, [0, 255, 0, 255]),
@@ -494,7 +500,7 @@ mod native {
         let mut second = SessionSource::bind_unshown(Arc::clone(&other), gpu.clone(), LIMITS, pool.clone(), started)
             .map_err(detail)?;
         lifecycle(&mut view, &mut source, &mut second, &session, &other, &pool)?;
-        assert_eq!(atlas.seen.len(), 7);
+        assert_eq!(atlas.seen.len(), 8);
         frames.request_redraw();
         let late = frames.begin().map_err(detail)?.ok_or("pending detach")?.run(&mut source);
         assert_eq!(pool.in_use().frames, 2);
@@ -512,7 +518,7 @@ mod native {
         );
         assert!(!converted);
         assert!(frames.paint(|image| atlas.observe(image))?.is_none());
-        assert_eq!(atlas.seen.len(), 7);
+        assert_eq!(atlas.seen.len(), 8);
         assert_eq!(pool.in_use().frames, 0);
         assert_eq!(pool.in_use().bytes, 0);
         backing(session.as_ref(), &premultiplied(&art()))?;
