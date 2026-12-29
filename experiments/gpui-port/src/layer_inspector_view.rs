@@ -45,6 +45,9 @@ impl Disabled {
             Self::Artwork(A::NoHistory) | Self::Material(M::NoHistory) => "No history step is available",
             Self::Artwork(A::HostRequired(flat::HostRoute::History))
             | Self::Material(M::HostRequired(model::HostRoute::History)) => "Requires the application's history host",
+            Self::Artwork(A::HostRequired(flat::HostRoute::DragReorder)) => {
+                "This move requires the structural reorder host"
+            }
             Self::Artwork(A::HostRequired(_)) => "Requires another application editor",
             Self::Material(M::HostRequired(model::HostRoute::TextureSetSwitch)) => {
                 "Switching sets requires the material transition host"
@@ -391,6 +394,37 @@ fn flat_row(geometry: Geometry, namespace: &str, snap: &flat::Snapshot, row: fla
                 "Add mask to current paint layer",
                 flat::RowAction::AddMask,
             ));
+            // Keep controls on the current layer, not every row. Each
+            // proposed move owns the original snapshot's adjacent sibling
+            // ticket, with no separately generated row-index mutation.
+            if geometry.interactive {
+                let move_ticket = |direction| {
+                    snap.sibling_move_request(row.key, direction).map(Ticket::Artwork).map_err(|reason| {
+                        if reason == flat::Disabled::InvalidValue {
+                            Disabled::Boundary
+                        } else {
+                            Disabled::Artwork(reason)
+                        }
+                    })
+                };
+                let up = move_ticket(flat::SiblingDirection::Up);
+                let down = move_ticket(flat::SiblingDirection::Down);
+                // Do not clutter an unqualified stack with a move toolbar.
+                // If one direction is valid, show the opposite disposition
+                // too, without a ticket or focus stop when refused.
+                if up.is_ok() || down.is_ok() {
+                    for (suffix, title, ticket) in [("move-up", "Move up", up), ("move-down", "Move down", down)] {
+                        block.controls.push(control(
+                            geometry,
+                            &id,
+                            suffix,
+                            title,
+                            format!("{title} one paint sibling: {}", data.name),
+                            ticket,
+                        ));
+                    }
+                }
+            }
         }
         if data.kind == flat::Kind::Group {
             block.controls.push(action("ungroup", "Ungroup", "Ungroup current group", flat::RowAction::Ungroup));
@@ -431,7 +465,7 @@ fn flat_row(geometry: Geometry, namespace: &str, snap: &flat::Snapshot, row: fla
 /// when the model's texture is currently displayed flat.
 pub fn artwork_view(namespace: &str, geometry: Geometry, snap: &flat::Snapshot) -> ViewPlan {
     let id = format!("{namespace}-artwork-layer-inspector");
-    let mut header = Block::section(format!("{id}-stack"), "Layers", "Top of stack first");
+    let mut header = Block::section(format!("{id}-stack"), "Layers", "Top of stack first · Drag reorder unavailable");
     if snap.model_unsupported() {
         header.details = "This artwork is a model; open the material layer inspector".into();
         return ViewPlan { id, geometry, blocks: vec![header] };
@@ -991,6 +1025,7 @@ mod tests {
     struct ArtworkSpy {
         state: RefCell<flat::ReadState>,
         calls: Cell<u32>,
+        requests: RefCell<Vec<flat::CoreCall>>,
     }
 
     impl ArtworkSpy {
@@ -1008,6 +1043,7 @@ mod tests {
                     can_redo: false,
                 }),
                 calls: Cell::new(0),
+                requests: RefCell::new(Vec::new()),
             })
         }
     }
@@ -1016,7 +1052,8 @@ mod tests {
         fn read_layers(&self) -> Result<flat::ReadState, flat::Disabled> {
             Ok(self.state.borrow().clone())
         }
-        fn apply(&self, _: flat::CoreCall) -> Result<(), flat::Disabled> {
+        fn apply(&self, call: flat::CoreCall) -> Result<(), flat::Disabled> {
+            self.requests.borrow_mut().push(call);
             self.calls.set(self.calls.get() + 1);
             Ok(())
         }
@@ -1132,6 +1169,150 @@ mod tests {
         let again = &mut plan2.blocks[0].children;
         assert_eq!(stack[2].id, again[2].id);
         assert_eq!(control_by(&mut stack[2], "-select").id, control_by(&mut again[2], "-select").id);
+    }
+
+    fn sibling_rows() -> Vec<flat::LayerRow> {
+        let mut above = layer(2, "Same", flat::Kind::Paint, 0, None);
+        above.locked = false;
+        above.picked = false;
+        vec![above, layer(1, "Same", flat::Kind::Paint, 0, None), layer(4, "Same", flat::Kind::Paint, 0, None)]
+    }
+
+    fn move_controls(block: &Block) -> impl Iterator<Item = &Control> {
+        block.controls.iter().filter(|control| control.id.ends_with("-move-up") || control.id.ends_with("-move-down"))
+    }
+
+    #[test]
+    fn adjacent_controls_are_current_row_only_and_redeem_original_direction_once() {
+        let source = ArtworkSpy::new();
+        source.state.borrow_mut().rows = sibling_rows();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut wide = artwork_view("dock", Geometry::new(300.0), snap);
+        let rows = &mut wide.blocks[0].children;
+        assert_eq!(move_controls(&rows[0]).count(), 0);
+        assert_eq!(move_controls(&rows[2]).count(), 0);
+        assert_eq!(move_controls(&rows[1]).count(), 2);
+        let up = control_by(&mut rows[1], "-move-up");
+        let up_id = up.id.clone();
+        assert!(up.accessible.contains("Move up one paint sibling"));
+        assert_eq!(up.disabled, None);
+        let Some(Ticket::Artwork(ticket)) = up.take() else { panic!("original up ticket missing") };
+        assert!(up.take().is_none());
+        let down = control_by(&mut rows[1], "-move-down");
+        assert_eq!(down.disabled, None);
+        let down_id = down.id.clone();
+        let Some(Ticket::Artwork(other)) = down.take() else { panic!("original down ticket missing") };
+        assert_ne!(up_id, down_id);
+        let compact = artwork_view("dock", Geometry::new(175.0), snap);
+        let ids: Vec<_> = move_controls(&compact.blocks[0].children[1]).map(|c| c.id.clone()).collect();
+        assert_eq!(ids, [up_id, down_id]);
+        assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(inspector.execute(other, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
+        assert_eq!(*source.requests.borrow(), [flat::CoreCall::MoveSibling(1, 2, flat::SiblingDirection::Up)]);
+    }
+
+    #[test]
+    fn adjacent_controls_are_mountable_only_on_a_qualified_flat_row() {
+        use crate::{
+            focus_accessibility::{OwnerEpoch, Role as FocusRole, Scope},
+            layer_focus_bridge::{Domain, LayerFocusIds, Surface},
+            panel_focus_contribution::PanelStamp,
+        };
+        use std::num::NonZeroU64;
+        let source = ArtworkSpy::new();
+        let mut eligible = sibling_rows();
+        eligible.pop(); // current is bottom; move down is unavailable
+        source.state.borrow_mut().rows = eligible;
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        let row = &mut view.blocks[0].children[1];
+        let up = control_by(row, "-move-up");
+        let up_key = up.id.clone();
+        assert_eq!(up.disabled, None);
+        let down = control_by(row, "-move-down");
+        let down_key = down.id.clone();
+        assert_eq!(down.disabled, Some(Disabled::Boundary));
+        assert!(down.take().is_none());
+        assert!(view.blocks[0].details.contains("Drag reorder unavailable"));
+        // Mounted visual copies cannot install another action bank.
+        let mut copy = view.mounted_visual();
+        assert!(control_by(&mut copy.blocks[0].children[1], "-move-up").take().is_none());
+
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let surface = |width| Surface {
+            namespace: "dock",
+            geometry: Geometry::new(width),
+            scope: Scope::Workspace,
+            tab_base: 20,
+            visible: true,
+            blend_expanded: false,
+        };
+        let prep = ids.artwork(PanelStamp { owner, publication: NonZeroU64::MIN }, surface(300.0), snap, None).unwrap();
+        let up_id = prep.mount.id(&up_key).unwrap();
+        let down_id = prep.mount.id(&down_key).unwrap();
+        let contribution = prep.contribution.unwrap();
+        assert!(contribution.controls().any(|c| c.id == up_id && c.enabled && c.role == FocusRole::Button));
+        assert!(contribution.controls().any(|c| c.id == down_id && !c.enabled && c.role == FocusRole::Button));
+        // Another worker read can rename a layer without changing its
+        // underlying row identity or its registered directional controls.
+        source.state.borrow_mut().rows[1].name = "Renamed".into();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let next = ids
+            .artwork(PanelStamp { owner, publication: NonZeroU64::new(2).unwrap() }, surface(175.0), snap, None)
+            .unwrap();
+        assert_eq!(next.mount.id(&up_key), Some(up_id));
+        assert_eq!(next.mount.id(&down_key), Some(down_id));
+        assert!(next.contribution.unwrap().controls().any(|c| c.id == up_id && c.label.contains("Renamed")));
+
+        let narrow = artwork_view("dock", Geometry::new(100.0), snap);
+        assert!(narrow.blocks[0].children.iter().all(|row| move_controls(row).next().is_none()));
+        let busy = inspector.refresh(flat::Context::Busy).unwrap();
+        assert!(
+            artwork_view("dock", Geometry::new(300.0), busy).blocks[0]
+                .children
+                .iter()
+                .all(|row| move_controls(row).next().is_none())
+        );
+        source.state.borrow_mut().rows[0].picked = true;
+        let picked = inspector.refresh(flat::Context::Ready).unwrap();
+        assert!(
+            artwork_view("dock", Geometry::new(300.0), picked).blocks[0]
+                .children
+                .iter()
+                .all(|row| move_controls(row).next().is_none())
+        );
+        let model = ModelSpy::new();
+        let mut material = model::Inspector::new(&model).unwrap();
+        let view = model_view("dock", Geometry::new(300.0), material.refresh(flat::Context::Ready).unwrap());
+        let mut all = HashSet::new();
+        for block in &view.blocks {
+            visit_ids(block, &mut all);
+        }
+        assert!(!all.iter().any(|id| id.ends_with("-move-up") || id.ends_with("-move-down")));
+        assert_eq!(source.calls.get(), 0);
+    }
+
+    #[test]
+    fn adjacent_control_refuses_if_target_changes_after_presentation() {
+        let source = ArtworkSpy::new();
+        source.state.borrow_mut().rows = sibling_rows();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        let Some(Ticket::Artwork(ticket)) = control_by(&mut view.blocks[0].children[1], "-move-up").take() else {
+            panic!("original up ticket missing")
+        };
+        source.state.borrow_mut().rows[0].locked = true;
+        assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
+        assert_eq!(source.calls.get(), 0);
+        let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        let row = &mut view.blocks[0].children[1];
+        let up = control_by(row, "-move-up");
+        assert_eq!(up.disabled, Some(Disabled::Artwork(flat::Disabled::Locked)));
+        assert!(up.take().is_none());
+        assert_eq!(control_by(row, "-move-down").disabled, None);
     }
 
     #[test]
