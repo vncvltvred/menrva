@@ -1798,6 +1798,8 @@ pub mod native {
         view: NativeViewport,
         retired: bool,
         session: Option<Weak<CanvasSession>>,
+        #[cfg(unix)]
+        stage: Option<Rc<menrva_gpui_experiment::document_worker::PaintStage>>,
         pub(super) token: SessionToken,
         last: Option<Admission>,
         bounds: Option<(Bounds<Pixels>, f32)>,
@@ -1830,6 +1832,8 @@ pub mod native {
                 view,
                 retired: false,
                 session: None,
+                #[cfg(unix)]
+                stage: None,
                 review: None,
                 permission: None,
                 prompt: None,
@@ -1878,6 +1882,10 @@ pub mod native {
         }
 
         fn fault(&mut self, reason: &'static str) {
+            #[cfg(unix)]
+            {
+                self.stage = None;
+            }
             self.gate.stop(reason);
             self.host.wake(self.token, None);
             self.publish(false, false);
@@ -2382,7 +2390,7 @@ pub mod native {
             app_actions::Stop,
             dispatch::{Progress, Reject},
             document_session::{Error, HostWork, Next, Start},
-            document_worker::{Command as Work, Config, Event, Outcome},
+            document_worker::{Command as Work, Config, Event, Outcome, PaintStage},
             native_input::Route,
             staging::StagingPool,
             studio_action_host::{self, ActionView, CursorPolicy},
@@ -2453,6 +2461,7 @@ pub mod native {
                 if let Some(link) = &mut connection {
                     link.prompt = None;
                     link.permission = None;
+                    link.stage = None;
                     // No live consumer remains. Revoke the renderer witness
                     // before retaining the owner for a separate decision.
                     // In particular, do not manufacture a frame completion.
@@ -2930,7 +2939,7 @@ pub mod native {
                 if !self.accepts_layers(&port, placement) {
                     port.borrow_mut().hide_layers();
                     let link = self.canvas.as_mut()?;
-                    let binding = link.view.publication_binding(link.token, link.session.as_ref()?).ok()?;
+                    let binding = link.stage.as_ref()?.publication_binding(&mut link.view).ok()?;
                     let next = self.epoch.checked_add(1)?;
                     self.epoch = next;
                     let mut p = port.borrow_mut();
@@ -3446,30 +3455,38 @@ pub mod native {
 
             async fn resume(&mut self, port: &RefCell<Port>, stamp: Stamp) -> ResultOf<SessionToken> {
                 let previous = stamp.token();
+                // Transfer the one old stage only across an ordinary resume.
+                // A precommit detach has already revoked its generation.
+                let previous_stage = self
+                    .update(|s, _, _| s.canvas.as_mut().filter(|l| l.token == previous).and_then(|l| l.stage.take()))?;
                 let Event::Resumed { next, source } = self.issue(Some(previous), Work::Resume(stamp)).await? else {
                     return Err(Protocol("Expected a resume receipt"));
                 };
                 if previous == next || self.worker.ticket().generation() != Some(next) {
                     return Err(Protocol("Invalid resume token"));
                 }
-                if let Some(retired) = self.retired.take()
-                    && self.update(|s, _, _| Self::restoring(s, stamp, &source).map(|link| link.is_some()))??
-                {
-                    let restored = self.issue(Some(next), Work::Frame(retired.restore(next))).await?;
-                    let Event::Frame(Receipt::Bound { token, session, binding }) = restored else {
-                        return Err(Protocol("Viewport restore failed"));
-                    };
-                    if token != next || !session.ptr_eq(&source) {
-                        return Err(Protocol("Foreign viewport restore"));
-                    }
-                    self.update(move |s, _, _| {
-                        let Some(link) = Self::restoring(s, stamp, &session)? else {
-                            return Ok(());
+                let mut stage = None;
+                if let Some(retired) = self.retired.take() {
+                    if self.update(|s, _, _| Self::restoring(s, stamp, &source).map(|link| link.is_some()))?? {
+                        let restored = self.issue(Some(next), Work::Frame(retired.restore(next))).await?;
+                        stage = Self::bound_stage(&restored);
+                        let Event::Frame(Receipt::Bound { token, session, binding }) = restored else {
+                            return Err(Protocol("Viewport restore failed"));
                         };
-                        link.view.attach(Some(*binding)).map_err(|_| Protocol("Cannot restore the viewport"))?;
-                        link.retired = false;
-                        Ok::<_, Fault>(())
-                    })??;
+                        if token != next || !session.ptr_eq(&source) {
+                            return Err(Protocol("Foreign viewport restore"));
+                        }
+                        self.update(move |s, _, _| {
+                            let Some(link) = Self::restoring(s, stamp, &session)? else {
+                                return Ok(());
+                            };
+                            link.view.attach(Some(*binding)).map_err(|_| Protocol("Cannot restore the viewport"))?;
+                            link.retired = false;
+                            Ok::<_, Fault>(())
+                        })??;
+                    }
+                } else if let Some(old) = previous_stage {
+                    stage = Rc::try_unwrap(old).ok().and_then(|old| old.resumed(previous, next, &source));
                 }
                 // A failed device bind never attached an action source. Such
                 // a connection can only cancel a close and stay stopped.
@@ -3480,10 +3497,23 @@ pub mod native {
                 if self.attached {
                     self.observe(port, next).await?;
                 }
-                if !self.update(|s, w, c| s.resumed(previous, next, &source, w, c))? {
-                    return Err(Protocol("Unexpected resume source"));
-                }
+                self.update(|s, w, c| {
+                    if !s.resumed(previous, next, &source, w, c) {
+                        return Err(Protocol("Unexpected resume source"));
+                    }
+                    if let Some(link) =
+                        s.canvas.as_mut().filter(|l| l.token == next && !matches!(l.gate.status(), Status::Fatal(_)))
+                    {
+                        link.stage = stage.map(Rc::new);
+                    }
+                    Ok::<_, Fault>(())
+                })??;
                 Ok(next)
+            }
+
+            fn bound_stage(reply: &Reply) -> Option<PaintStage> {
+                let Event::Frame(receipt) = reply else { return None };
+                PaintStage::bound(receipt)
             }
 
             async fn drive(
@@ -3517,6 +3547,7 @@ pub mod native {
                 let host = Box::new(Bridge { port: Rc::clone(&port), input });
                 let mut link = Connection::prepared(host, token, view);
                 let binding = self.issue(Some(token), Work::Frame(Request::bind(token))).await?;
+                let stage = Self::bound_stage(&binding);
                 match binding {
                     Event::Frame(Receipt::Bound { token: t, session, binding }) if t == token => {
                         // This host has no qualified physical reader yet. Keep the
@@ -3529,6 +3560,8 @@ pub mod native {
                         if let Err(error) = link.view.attach(Some(*binding)) {
                             eprintln!("Menrva GPUI document attach failed: {error:?}");
                             link.fault("Cannot attach this viewport");
+                        } else {
+                            link.stage = stage.map(Rc::new);
                         }
                     }
                     Event::Frame(Receipt::BindFailed { token: t, error }) if t == token => {
@@ -3620,6 +3653,7 @@ pub mod native {
                                         Err(Protocol("Missing renderer identity"))
                                     };
                                 };
+                                link.stage = None;
                                 let receipt = runtime::retire_presentation(&mut link.view, &pool, token, session)
                                     .map_err(|_| Protocol("Viewport retirement incomplete"))?;
                                 link.retired = true;
