@@ -268,7 +268,7 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
             if st.stop
                 || st.canvas_failed
                 || st.canvas.as_ref().is_none_or(|canvas| canvas.display_blank())
-                || st.gpu.as_ref().is_none_or(|current| current.device != gpu.device || current.is_lost())
+                || st.gpu.as_ref().is_none_or(|current| !current.same_device(gpu) || current.is_lost())
                 || gpu.is_lost()
             {
                 // A stopped/replaced window, a lost device, or a cleared/blank image does not

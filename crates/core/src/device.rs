@@ -776,7 +776,7 @@ mod tests {
         let Some(first) = kept().clone() else { return eprintln!("skipped: no GPU") };
         warm_gpu();
         let again = kept().clone().unwrap();
-        assert!(first.device == again.device);
+        assert!(first.same_device(&again));
     }
 
     /// An artwork exported from the gallery, never shown, draws on the app's own device (on the
@@ -787,7 +787,7 @@ mod tests {
         let Some(app) = kept().clone() else { return eprintln!("skipped: no GPU") };
         let s = crate::CanvasSession::new(64, 64);
         assert!(s.prepare_offscreen());
-        assert!(s.shared.lock().gpu.as_ref().is_some_and(|gpu| gpu.device == app.device));
+        assert!(s.shared.lock().gpu.as_ref().is_some_and(|gpu| gpu.same_device(&app)));
     }
 
     /// Two tries under way at once (a canvas made ahead of its window, and the window's first

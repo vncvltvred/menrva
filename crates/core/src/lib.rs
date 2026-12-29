@@ -1114,7 +1114,7 @@ pub(crate) struct State {
     /// Strokes started, to seed each one's randomness.
     strokes: u32,
     /// The small canvas brush previews are drawn on, and the exact device that made it.
-    preview: Option<(Box<Canvas>, Document, menrva_gpu::wgpu::Device)>,
+    preview: Option<(Box<Canvas>, Document, menrva_gpu::DeviceOwner)>,
     /// The library's brushes' shape and grain pictures as its sample strokes draw them: each
     /// brush's own (as the library holds it) beside the twin the strokes drew instead, until the
     /// library closes (see `brushes::preview_twins`).

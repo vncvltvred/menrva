@@ -892,6 +892,31 @@ pub struct Gpu {
     board: Arc<OnceLock<Arc<canvas::BoardDrawing>>>,
 }
 
+/// The exact native device that owns live GPU resources, retained independently of its adapter.
+///
+/// wgpu device IDs are scoped to the wgpu Instance: devices from independent instances may
+/// compare equal as raw `wgpu::Device` handles. Clone-shared ownership must not cross that boundary.
+#[derive(Clone)]
+pub struct DeviceOwner {
+    // Keep the old raw handle alive as well as its unique project-side ownership witness.
+    _device: wgpu::Device,
+    identity: Arc<AtomicU64>,
+}
+
+impl PartialEq for DeviceOwner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+
+impl Eq for DeviceOwner {}
+
+impl std::fmt::Debug for DeviceOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeviceOwner").field(&Arc::as_ptr(&self.identity)).finish()
+    }
+}
+
 /// Where the compute passes laying stamps by their stroke's rule write a part of the canvas, to be
 /// copied into the stroke after (see `Canvas::lay_by_rule`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -933,7 +958,7 @@ pub struct Sent(Arc<SentDone>, Option<std::time::Instant>);
 /// Private paced-piece receipt, captured immediately after the actual submit.
 #[derive(Debug)]
 pub(crate) struct PacedSubmission {
-    device: wgpu::Device,
+    owner: DeviceOwner,
     index: wgpu::SubmissionIndex,
     completion: Sent,
     registration_error: Option<GpuError>,
@@ -967,6 +992,23 @@ fn with_compiler(desc: wgpu::InstanceDescriptor) -> wgpu::InstanceDescriptor {
 }
 
 impl Gpu {
+    /// Whether both handles came from the same native device request, regardless of the raw
+    /// wgpu device ID or physical adapter. The per-device error counter is allocated once at
+    /// device creation and its Arc is shared by every Gpu clone; no extra identity allocation.
+    pub fn same_device(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.errors, &other.errors)
+    }
+
+    /// Retain live GPU resource ownership across work done outside the session that created it.
+    pub fn device_owner(&self) -> DeviceOwner {
+        DeviceOwner { _device: self.device.clone(), identity: Arc::clone(&self.errors) }
+    }
+
+    /// Whether a retained resource belongs to this exact device, without cloning a handle.
+    pub fn owns_device(&self, owner: &DeviceOwner) -> bool {
+        Arc::ptr_eq(&self.errors, &owner.identity)
+    }
+
     /// A wgpu instance for this platform: Vulkan on Android, the native API elsewhere.
     pub fn instance() -> wgpu::Instance {
         Gpu::instance_after(0).unwrap_or_else(|| {
@@ -1479,7 +1521,7 @@ impl Gpu {
             Err(panic) => (Sent(Arc::new(SentDone::default()), None), told(Err(panic)).err()),
         };
         completion.1 = slow_model::due_for(&self.device, &index);
-        PacedSubmission { device: self.device.clone(), index, completion, registration_error }
+        PacedSubmission { owner: self.device_owner(), index, completion, registration_error }
     }
 
     /// Wait for actual callback completion, without a raw index Wait poll.
@@ -1494,7 +1536,7 @@ impl Gpu {
         let began = std::time::Instant::now();
         let deadline = began + most;
         let result = (|| {
-            if piece.device != self.device {
+            if !self.owns_device(&piece.owner) {
                 return Err(GpuError::Failed("paced submission belongs to another device".to_owned()));
             }
             if self.is_lost() {
@@ -1991,19 +2033,26 @@ mod tests {
         use std::time::Duration;
         let gpu = super::Gpu::headless().expect("native GPU required");
         let foreign = super::Gpu::headless().expect("second native GPU device required");
+        assert!(gpu.same_device(&gpu.clone()));
+        assert!(!gpu.same_device(&foreign));
+        let owner = gpu.device_owner();
+        assert_eq!(owner, gpu.clone().device_owner());
+        assert_ne!(owner, foreign.device_owner());
+        assert!(gpu.owns_device(&owner));
+        assert!(!foreign.owns_device(&owner));
         let most = Duration::from_secs(5);
         let look = Duration::from_millis(1);
         let piece = gpu.paced_submission(gpu.queue.submit([]));
         assert!(matches!(foreign.wait_paced_submission(&piece, most, look), Err(super::GpuError::Failed(_))));
         gpu.wait_paced_submission(&piece, most, look).unwrap();
         let absent = super::PacedSubmission {
-            device: gpu.device.clone(),
+            owner: gpu.device_owner(),
             index: piece.index.clone(),
             completion: super::Sent(std::sync::Arc::new(super::SentDone::default()), None),
             registration_error: None,
         };
         let failed = super::PacedSubmission {
-            device: gpu.device.clone(),
+            owner: gpu.device_owner(),
             index: piece.index.clone(),
             completion: super::Sent(std::sync::Arc::new(super::SentDone::default()), None),
             registration_error: Some(super::GpuError::Lost),
