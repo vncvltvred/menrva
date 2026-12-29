@@ -1211,6 +1211,15 @@ pub(crate) struct Scene {
     /// What the stroke on the current part's colour lays down in its roughness and metalness as
     /// well (a stroke on the colour paints all three), while it goes on.
     material_paint: Option<[MaterialPaint; 2]>,
+    /// A proved Color checkpoint whose linked previews still need to
+    /// take turns in the one shared material target.
+    material_preview: Option<MaterialPreview>,
+    #[cfg(test)]
+    former_unproved_material_preview: bool,
+    #[cfg(test)]
+    refuse_preview_material: Option<usize>,
+    #[cfg(test)]
+    defer_preview_material_poll: bool,
     /// The brush's roughness and metalness sources as textures, with their keys.
     material_sources: [Option<(u64, wgpu::TextureView)>; 2],
     /// Strokes that painted the colour, roughness and metalness together, indexed by texture
@@ -1224,6 +1233,209 @@ pub(crate) struct Scene {
     /// first wanted: the colours', and the roughness and metalness's (a stroke on a colour draws
     /// in one of each at once, one channel after the other).
     strokes: [Option<SharedStroke>; 2],
+}
+
+/// A whole batch is pinned to the exact already-proved Color receipt and
+/// the original active material owners. Only one role's output can be
+/// outstanding in the shared destination, including during a retry.
+struct MaterialPreview {
+    color: u64,
+    checkpoint: u64,
+    part: usize,
+    layer: LayerId,
+    owners: [Option<u64>; 2],
+    dirty: IRect,
+    next: usize,
+    recovering: bool,
+    pending: Option<(Vec<IRect>, menrva_gpu::PendingProduction)>,
+}
+
+enum MaterialPreviewStatus {
+    Done,
+    Waiting(bool),
+    NewLanding,
+    LostOwner,
+}
+
+/// A preview does not allocate an additional stroke-sized texture or wait
+/// on a production fence. A role's exact producer must be proved and its
+/// composite submitted before another role writes the shared destination.
+fn carry_material_preview(
+    gpu: &Gpu,
+    scene: &mut Scene,
+    color: &Canvas,
+    layer: LayerId,
+    size: (u32, u32),
+    dirty: Option<IRect>,
+) -> MaterialPreviewStatus {
+    use MaterialPreviewStatus as S;
+    let Some(paint) = scene.material_paint else { return S::Done };
+    let part = scene.current;
+    let Some(checkpoint) = scene.carried_at else { return S::LostOwner };
+    if scene.channel != 0 || !color.has_stroke() {
+        return S::LostOwner;
+    }
+    // The pending role may have been encoded at the previous camera or
+    // mesh visibility. It must not be combined with another role at a new
+    // landing. Retire it without consumption and recover the full Color
+    // checkpoint, including all previous preview dirt.
+    scene.tell_view_what_shows();
+    scene.tell_view_what_takes_paint();
+    let Some(view) = scene.view.as_mut() else { return S::LostOwner };
+    view.paint_through = scene.paint_through;
+    view.within = color.selection_view().cloned();
+    if !view.carried_matches_landing(part, size) {
+        scene.material_preview = None;
+        scene.carried_at = None;
+        scene.color_recovering = true;
+        view.invalidate_carried_stroke();
+        return S::NewLanding;
+    }
+    let Some(channels) = scene.channels.get_mut(part) else { return S::LostOwner };
+    let owners = channels.each_ref().map(|s| s.as_ref().and_then(|s| s.canvas.as_ref()).map(|c| c.id()));
+    if channels.iter().zip(owners).any(|(s, owner)| s.is_some() != owner.is_some()) {
+        return S::LostOwner;
+    }
+    if owners.iter().all(Option::is_none) {
+        return S::Done;
+    }
+    let Some(shared) = scene.strokes[1].as_ref() else { return S::LostOwner };
+    for set in channels.iter().flatten() {
+        let Some(target) = set.canvas.as_ref() else { return S::LostOwner };
+        if set.doc.current() != layer || !target.admits_final_drawn_target(layer, shared) {
+            return S::LostOwner;
+        }
+    }
+    let mut preview = match scene.material_preview.take() {
+        Some(existing) => {
+            if (existing.color, existing.checkpoint, existing.part, existing.layer, existing.owners)
+                != (color.id(), checkpoint, part, layer, owners)
+            {
+                return S::LostOwner;
+            }
+            existing
+        }
+        None => {
+            let Some(dirty) = dirty else { return S::Done };
+            MaterialPreview {
+                color: color.id(),
+                checkpoint,
+                part,
+                layer,
+                owners,
+                dirty,
+                next: 0,
+                recovering: false,
+                pending: None,
+            }
+        }
+    };
+    while preview.next < 2 {
+        let k = preview.next;
+        let Some(set) = channels[k].as_mut() else {
+            preview.next += 1;
+            continue;
+        };
+        let Some(target) = set.canvas.as_mut() else { return S::LostOwner };
+        if let Some((parts, proof)) = preview.pending.take() {
+            #[cfg(test)]
+            if scene.defer_preview_material_poll {
+                preview.pending = Some((parts, proof));
+                scene.material_preview = Some(preview);
+                return S::Waiting(true);
+            }
+            match proof.poll(gpu) {
+                Ok(menrva_gpu::ProductionPoll::Proven) => {
+                    target.stroke_drawn_in(&parts);
+                    target.render(gpu, &mut set.doc, None);
+                    // The consumer was submitted before the next producer
+                    // can overwrite the shared target on this same queue.
+                    preview.next += 1;
+                    preview.recovering = false;
+                    continue;
+                }
+                Ok(menrva_gpu::ProductionPoll::Pending(proof)) => {
+                    preview.pending = Some((parts, proof));
+                    scene.material_preview = Some(preview);
+                    return S::Waiting(true);
+                }
+                Err(e) => {
+                    log::warn!("projected material preview {k} was not proved: {e}");
+                    let again = !preview.recovering;
+                    preview.recovering = true;
+                    scene.material_preview = Some(preview);
+                    // Do not consume another role's old bytes, forget
+                    // the obligation on an unchanged screen, or keep
+                    // scheduling retries after a sustained refusal.
+                    return S::Waiting(again);
+                }
+            }
+        }
+        let material = paint[k];
+        let source = scene
+            .material_sources
+            .get(k)
+            .and_then(Option::as_ref)
+            .filter(|(key, _)| Some(*key) == material.source)
+            .map(|(_, view)| view);
+        let look = menrva_gpu::MaterialLook {
+            amount: material.amount,
+            source,
+            tile: material.tile,
+            follows_camera: material.follows_camera,
+        };
+        let whole = preview.recovering || target.spreads_changes(&set.doc);
+        let parts = if whole { view.carried_parts() } else { vec![preview.dirty.union(target.waiting_to_composite())] };
+        let mut encoder =
+            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material preview") });
+        if !view.carry_material_checked(
+            gpu,
+            &mut encoder,
+            part,
+            k,
+            color.stroke_view(),
+            &look,
+            shared.view(),
+            &parts,
+            whole,
+        ) {
+            let again = !preview.recovering;
+            preview.recovering = true;
+            scene.material_preview = Some(preview);
+            return S::Waiting(again);
+        }
+        #[cfg(test)]
+        if scene.refuse_preview_material == Some(k) {
+            gpu.refuse_work(true);
+        }
+        let proof = gpu.submit_pending_proof(encoder);
+        #[cfg(test)]
+        if scene.refuse_preview_material == Some(k) {
+            gpu.refuse_work(false);
+        }
+        match proof {
+            Ok(proof) => {
+                // Recovery redraws and clears the whole current role.
+                // Include old preview dirt even if the new reach shrank.
+                let shown = if preview.recovering {
+                    vec![IRect::from_size(view.texture_size(), view.texture_size())]
+                } else {
+                    parts
+                };
+                preview.pending = Some((shown, proof));
+            }
+            Err(e) => {
+                log::warn!("could not start projected material preview {k}: {e}");
+                let again = !preview.recovering;
+                preview.recovering = true;
+                scene.material_preview = Some(preview);
+                return S::Waiting(again);
+            }
+        }
+        // Look immediately without a wait. If the driver already
+        // completed it, this frame can consume and advance both roles.
+    }
+    S::Done
 }
 
 /// Prepare every admitted linked role while its own active layer and
@@ -1798,6 +2010,13 @@ impl Scene {
             stroking: false,
             ending: false,
             material_paint: None,
+            material_preview: None,
+            #[cfg(test)]
+            former_unproved_material_preview: false,
+            #[cfg(test)]
+            refuse_preview_material: None,
+            #[cfg(test)]
+            defer_preview_material_poll: false,
             material_sources: [None, None],
             joint_steps: HashMap::new(),
             grain_source: None,
@@ -5445,6 +5664,7 @@ impl State {
         screen.begin_stroke(screen_doc.current(), style);
         screen.add_stamps(&stamps);
         scene.bounds = bounds_of(&stamps);
+        scene.material_preview = None;
         scene.carried_at = None;
         scene.pending_color = None;
         scene.color_recovering = false;
@@ -5577,6 +5797,7 @@ impl State {
         scene.stroking = false;
         scene.ending = false;
         scene.laying = None;
+        scene.material_preview = None;
         scene.pending_color = None;
         scene.carried_at = None;
         scene.color_recovering = false;
@@ -5665,6 +5886,32 @@ impl State {
             return;
         }
         let Some(canvas) = self.canvas.as_mut() else { return };
+        #[cfg(test)]
+        let former_preview = scene.former_unproved_material_preview;
+        #[cfg(not(test))]
+        let former_preview = false;
+        if scene.ending {
+            // Final production gets new independent whole-role receipts.
+            // Old asynchronous preview commands remain ordered in the
+            // queue, but cannot authorize a consumer after this point.
+            scene.material_preview = None;
+        } else if scene.material_preview.is_some() {
+            match carry_material_preview(gpu, scene, canvas, self.doc.current(), size, None) {
+                MaterialPreviewStatus::Done | MaterialPreviewStatus::NewLanding => {}
+                MaterialPreviewStatus::Waiting(again) => {
+                    self.needs_frame |= again;
+                    return;
+                }
+                MaterialPreviewStatus::LostOwner => {
+                    self.scene_stroke_cancel();
+                    self.crop_edit.failure.get_or_insert_with(|| {
+                        crate::tr("The model stroke could not be kept because its projection did not complete.")
+                            .to_owned()
+                    });
+                    return;
+                }
+            }
+        }
         let parts = match prepare_color_carry(gpu, scene, canvas, size) {
             ColorCarryStatus::Ready { parts, again } => {
                 self.needs_frame |= again;
@@ -5690,6 +5937,22 @@ impl State {
             }
         };
         if parts.is_empty() && !scene.ending {
+            return;
+        }
+        if !scene.ending && !former_preview {
+            let dirty = parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part));
+            match carry_material_preview(gpu, scene, canvas, self.doc.current(), size, Some(dirty)) {
+                MaterialPreviewStatus::Done => {}
+                MaterialPreviewStatus::Waiting(again) => self.needs_frame |= again,
+                MaterialPreviewStatus::NewLanding => self.needs_frame = true,
+                MaterialPreviewStatus::LostOwner => {
+                    self.scene_stroke_cancel();
+                    self.crop_edit.failure.get_or_insert_with(|| {
+                        crate::tr("The model stroke could not be kept because its projection did not complete.")
+                            .to_owned()
+                    });
+                }
+            }
             return;
         }
         #[cfg(test)]
@@ -5766,15 +6029,20 @@ impl State {
                     vec![together(parts.clone()).union(target.waiting_to_composite())]
                 };
                 if !prepared {
-                    // Existing preview path; only the final publication
-                    // consumes the independently proved role outputs.
+                    // Exact former preview/final route for native
+                    // comparison. Normal preview and publication both
+                    // take their independently proved role outputs.
                     let mut encoder = gpu
                         .device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material") });
                     let (coverage, into) = (canvas.stroke_view(), target.stroke_target());
                     view.carry_material(gpu, &mut encoder, part, k, coverage, &look, into, &parts, whole);
                     #[cfg(test)]
-                    let refuse = scene.ending && scene.refuse_final_material == Some(k);
+                    let refuse = if scene.ending {
+                        scene.refuse_final_material == Some(k)
+                    } else {
+                        scene.refuse_preview_material == Some(k)
+                    };
                     #[cfg(test)]
                     if refuse {
                         gpu.refuse_work(true);
@@ -5809,6 +6077,7 @@ impl State {
             scene.stroking = false;
             scene.ending = false;
             scene.laying = None;
+            scene.material_preview = None;
             scene.pending_color = None;
             scene.carried_at = None;
             scene.color_recovering = false;
@@ -5904,6 +6173,7 @@ impl State {
             let unmade = |s: &Option<TextureSet>| s.as_ref().is_some_and(|s| s.canvas.is_none());
             let colour = scene.sets.iter().any(unmade).then(|| scene.stroke(gpu, false));
             let material = scene.channels.iter().flatten().any(unmade).then(|| scene.stroke(gpu, true));
+            let linked = scene.stroking && scene.material_paint.is_some();
             let colours = scene.sets.iter_mut().flatten().map(|s| (s, &colour));
             let channels = scene.channels.iter_mut().flatten().flatten().map(|s| (s, &material));
             for (set, stroke) in colours.chain(channels) {
@@ -5916,8 +6186,11 @@ impl State {
                     }
                 } else if let TextureSet { canvas: Some(c), doc, .. } = set
                     && c.layer_put_pending(None)
+                    && !(linked && c.has_stroke())
                 {
-                    // An explicit texture replacement on a waiting owner must reach its
+                    // An active linked material canvas may only consume
+                    // its own proved shared-target preview. An explicit
+                    // texture replacement on another waiting owner must reach its
                     // real composite and layer version even if no channel tile is chosen.
                     c.render(gpu, doc, None);
                 }
@@ -5952,6 +6225,7 @@ impl State {
         {
             follow_waiting_picture(gpu, set, &self.doc);
         }
+        let linked = scene.stroking && scene.channel == 0 && scene.material_paint.is_some();
         for (part, pair) in scene.channels.iter_mut().enumerate() {
             let shared = if part == scene.current {
                 Some(&self.doc)
@@ -5962,7 +6236,11 @@ impl State {
                 for (k, slot) in pair.iter_mut().enumerate() {
                     if (part, k + 1) != (scene.current, scene.channel)
                         && let Some(set) = slot.as_mut()
+                        && !(linked && part == scene.current && set.canvas.as_ref().is_some_and(|c| c.has_stroke()))
                     {
+                        // Layer-picture changes on a live linked role
+                        // are not permission to composite the other role's
+                        // shared target. Adopt after its stroke retires.
                         follow_waiting_picture(gpu, set, shared);
                     }
                 }
@@ -10585,6 +10863,7 @@ mod tests {
                 b.set_setting("metallic_amount", 0.8);
                 let sc = st.scene.as_mut().unwrap();
                 sc.former_unproved_color_carry = former;
+                sc.former_unproved_material_preview = former;
                 sc.view.as_mut().unwrap().carry_whole_each_time(whole);
             }
             s
@@ -10623,12 +10902,12 @@ mod tests {
         let settle_preview = |s: &CanvasSession| {
             // Real production commands, deterministic completion for the
             // fixture only. Production preview never waits in this loop.
-            for _ in 0..6 {
+            for _ in 0..12 {
                 gpu.wait().unwrap();
                 let mut st = s.shared.lock();
                 st.carry_stroke();
                 let sc = st.scene.as_ref().unwrap();
-                if sc.carried_at.is_some() && sc.pending_color.is_none() {
+                if sc.carried_at.is_some() && sc.pending_color.is_none() && sc.material_preview.is_none() {
                     return;
                 }
             }
@@ -10843,11 +11122,18 @@ mod tests {
                     // and material stroke textures before it is canceled.
                     st.carry_stroke();
                     gpu.wait().unwrap();
-                    if st.scene.as_ref().unwrap().pending_color.is_some() {
+                    for _ in 0..12 {
+                        let scene = st.scene.as_ref().unwrap();
+                        if scene.pending_color.is_none() && scene.material_preview.is_none() {
+                            break;
+                        }
+                        gpu.wait().unwrap();
                         st.carry_stroke();
                     }
                     let scene = st.scene.as_ref().unwrap();
-                    assert!(scene.pending_color.is_none() && scene.carried_at.is_some());
+                    assert!(
+                        scene.pending_color.is_none() && scene.material_preview.is_none() && scene.carried_at.is_some()
+                    );
                     assert!(scene.stroking && scene.material_paint.is_some());
                     assert!(has_projection(st.canvas.as_ref().unwrap()));
                     let pair = &scene.channels[scene.current];
@@ -10925,6 +11211,253 @@ mod tests {
     }
 
     #[test]
+    fn native_material_preview_keeps_each_shared_role_owed_until_its_proof() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROJECTED MATERIAL PREVIEW PROOF");
+        };
+        let setup = |former: bool| {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            s.set_model_channel(1);
+            s.set_model_channel(2);
+            s.set_model_channel(0);
+            materials(&s, 0.2, 0.8);
+            frame(&s, 200);
+            {
+                let mut st = s.shared.lock();
+                st.strokes = 100;
+                st.color = [0.15, 0.25, 0.9];
+                st.scene.as_mut().unwrap().former_unproved_material_preview = former;
+            }
+            s
+        };
+        let capture = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let pair = &sc.channels[sc.current];
+            let c = [
+                st.canvas.as_ref().unwrap().as_ref(),
+                pair[0].as_ref().unwrap().canvas.as_ref().unwrap().as_ref(),
+                pair[1].as_ref().unwrap().canvas.as_ref().unwrap().as_ref(),
+            ];
+            let layers =
+                [st.doc.current(), pair[0].as_ref().unwrap().doc.current(), pair[1].as_ref().unwrap().doc.current()];
+            let raw = std::array::from_fn::<_, 3, _>(|k| c[k].read_layer(&gpu, layers[k]).unwrap());
+            let preview = [c[1].read_composite(&gpu).unwrap(), c[2].read_composite(&gpu).unwrap()];
+            let history = c.map(|c| (c.id(), c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended()));
+            (raw, preview, history)
+        };
+        let settle = |s: &CanvasSession| {
+            for _ in 0..12 {
+                gpu.wait().unwrap();
+                let mut st = s.shared.lock();
+                st.carry_stroke();
+                let sc = st.scene.as_ref().unwrap();
+                if sc.carried_at.is_some() && sc.pending_color.is_none() && sc.material_preview.is_none() {
+                    return;
+                }
+            }
+            panic!("native role preview did not settle");
+        };
+        let begin = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            st.scene_stroke_begin(PointerKind::Stylus, &[sample(65.0, 80.0, 0.0)]);
+            st.scene_stroke_add(&[sample(75.0, 80.0, 35.0)], false);
+            st.carry_stroke();
+            drop(st);
+            settle(s);
+        };
+        let extend = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            st.scene_stroke_add(&[sample(132.0, 114.0, 100.0), sample(145.0, 122.0, 150.0)], false);
+            st.carry_stroke();
+        };
+        let finish = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            st.scene_stroke_add(&[], true);
+            let sc = st.scene.as_ref().unwrap();
+            assert!(!sc.stroking && sc.material_preview.is_none());
+        };
+        let clean = setup(false);
+        let initial = capture(&clean);
+        begin(&clean);
+        let warm = capture(&clean);
+        assert_eq!((warm.0.clone(), warm.2), (initial.0.clone(), initial.2));
+        assert_ne!(warm.1[0], warm.1[1]);
+        extend(&clean);
+        settle(&clean);
+        let expected = capture(&clean);
+        assert_ne!(expected.1[0], warm.1[0]);
+        assert_ne!(expected.1[1], warm.1[1]);
+        assert_eq!((expected.0.clone(), expected.2), (initial.0.clone(), initial.2));
+        finish(&clean);
+        let finished = capture(&clean).0;
+
+        for role in 0..2 {
+            let old = setup(true);
+            begin(&old);
+            assert_eq!(capture(&old).1, warm.1);
+            old.shared.lock().scene.as_mut().unwrap().refuse_preview_material = Some(role);
+            extend(&old);
+            settle(&old);
+            assert_ne!(capture(&old).1[role], expected.1[role], "actual former reused role {role} preview is wrong");
+            old.shared.lock().scene.as_mut().unwrap().refuse_preview_material = None;
+            old.shared.lock().scene_stroke_cancel();
+
+            let s = setup(false);
+            let before = capture(&s);
+            begin(&s);
+            let prior = capture(&s);
+            assert_eq!(prior.1, warm.1);
+            s.shared.lock().scene.as_mut().unwrap().refuse_preview_material = Some(role);
+            extend(&s);
+            let mut refused = false;
+            for _ in 0..12 {
+                gpu.wait().unwrap();
+                let mut st = s.shared.lock();
+                st.carry_stroke();
+                refused = st
+                    .scene
+                    .as_ref()
+                    .unwrap()
+                    .material_preview
+                    .as_ref()
+                    .is_some_and(|p| p.next == role && p.recovering && p.pending.is_none());
+                if refused {
+                    break;
+                }
+            }
+            assert!(refused, "actual refused producer retains exactly its own role obligation");
+            let failed = capture(&s);
+            assert_eq!(failed.1[role], prior.1[role], "no speculative cross-role composite");
+            assert_eq!((failed.0, failed.2), (before.0.clone(), before.2));
+            // No new input or Color projection. Retry this same proven
+            // Color checkpoint rather than treating it as empty fresh.
+            let at = s.shared.lock().scene.as_ref().unwrap().carried_at;
+            s.shared.lock().scene.as_mut().unwrap().refuse_preview_material = None;
+            settle(&s);
+            assert_eq!(s.shared.lock().scene.as_ref().unwrap().carried_at, at);
+            let recovered = capture(&s);
+            assert_eq!(recovered.1, expected.1);
+            assert_eq!((recovered.0, recovered.2), (before.0.clone(), before.2));
+            finish(&s);
+            assert_eq!(capture(&s).0, finished);
+            assert!(s.undo().is_some());
+            assert_eq!(capture(&s).0, before.0);
+            assert!(s.redo().is_some());
+            assert_eq!(capture(&s).0, finished);
+        }
+
+        // The pending role has a real submitted producer, deliberately
+        // not polled by this fixture. No preview can consume it until
+        // proof, and pen lift/cancel may retire it without waiting.
+        let held = setup(false);
+        begin(&held);
+        held.shared.lock().scene.as_mut().unwrap().defer_preview_material_poll = true;
+        extend(&held);
+        for _ in 0..12 {
+            gpu.wait().unwrap();
+            let mut st = held.shared.lock();
+            st.carry_stroke();
+            if st.scene.as_ref().unwrap().material_preview.as_ref().is_some_and(|p| p.pending.is_some()) {
+                break;
+            }
+        }
+        {
+            let st = held.shared.lock();
+            let p = st.scene.as_ref().unwrap().material_preview.as_ref().unwrap();
+            assert_eq!(p.next, 0);
+            assert!(p.pending.is_some());
+        }
+        assert_eq!(capture(&held).1, warm.1, "even a completed but unclaimed real producer is not a preview receipt");
+        finish(&held);
+        assert_eq!(capture(&held).0, finished, "final full role proofs supersede a held preview");
+
+        // A different real camera landing cannot combine a pending
+        // old Roughness producer with a new Metallic orientation.
+        let turned = setup(false);
+        begin(&turned);
+        extend(&turned);
+        settle(&turned);
+        {
+            let mut st = turned.shared.lock();
+            assert!(st.scene_turn(23.0, 9.0));
+            st.carry_stroke();
+        }
+        settle(&turned);
+        let wanted_turn = capture(&turned).1;
+        finish(&turned);
+        let wanted_turn_final = capture(&turned).0;
+
+        let superseded = setup(false);
+        begin(&superseded);
+        superseded.shared.lock().scene.as_mut().unwrap().defer_preview_material_poll = true;
+        extend(&superseded);
+        for _ in 0..12 {
+            gpu.wait().unwrap();
+            let mut st = superseded.shared.lock();
+            st.carry_stroke();
+            if st.scene.as_ref().unwrap().material_preview.as_ref().is_some_and(|p| p.pending.is_some()) {
+                break;
+            }
+        }
+        {
+            let mut guard = superseded.shared.lock();
+            let st = &mut *guard;
+            assert!(st.scene.as_ref().unwrap().material_preview.as_ref().unwrap().pending.is_some());
+            assert!(st.scene_turn(23.0, 9.0));
+            let (layer, size) = (st.doc.current(), st.window_size);
+            assert!(matches!(
+                super::carry_material_preview(
+                    &gpu,
+                    st.scene.as_mut().unwrap(),
+                    st.canvas.as_ref().unwrap(),
+                    layer,
+                    size,
+                    None
+                ),
+                super::MaterialPreviewStatus::NewLanding
+            ));
+            let sc = st.scene.as_mut().unwrap();
+            assert!(sc.material_preview.is_none() && sc.carried_at.is_none() && sc.color_recovering);
+            sc.defer_preview_material_poll = false;
+            st.carry_stroke();
+        }
+        settle(&superseded);
+        assert_eq!(capture(&superseded).1, wanted_turn);
+        finish(&superseded);
+        assert_eq!(capture(&superseded).0, wanted_turn_final);
+
+        let canceled = setup(false);
+        let before = capture(&canceled);
+        begin(&canceled);
+        canceled.shared.lock().scene.as_mut().unwrap().defer_preview_material_poll = true;
+        extend(&canceled);
+        for _ in 0..12 {
+            gpu.wait().unwrap();
+            let mut st = canceled.shared.lock();
+            st.carry_stroke();
+            if st.scene.as_ref().unwrap().material_preview.as_ref().is_some_and(|p| p.pending.is_some()) {
+                break;
+            }
+        }
+        {
+            let mut st = canceled.shared.lock();
+            assert!(st.scene.as_ref().unwrap().material_preview.as_ref().unwrap().pending.is_some());
+            st.scene_stroke_cancel();
+            assert!(st.scene.as_ref().unwrap().material_preview.is_none());
+        }
+        let after = capture(&canceled);
+        assert_eq!((after.0, after.2), (before.0, before.2));
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn native_refused_final_material_role_cannot_publish_any_linked_channel() {
         let Ok(gpu) = Gpu::headless() else {
             return eprintln!("SKIPPED NATIVE FINAL PROJECTED MATERIAL PROOF");
@@ -10986,7 +11519,7 @@ mod tests {
                 let mut st = s.shared.lock();
                 st.carry_stroke();
                 let sc = st.scene.as_ref().unwrap();
-                if sc.carried_at.is_some() && sc.pending_color.is_none() {
+                if sc.carried_at.is_some() && sc.pending_color.is_none() && sc.material_preview.is_none() {
                     let shared = sc.strokes[1].as_ref().unwrap();
                     for set in sc.channels[sc.current].iter().flatten() {
                         let c = set.canvas.as_ref().unwrap();
