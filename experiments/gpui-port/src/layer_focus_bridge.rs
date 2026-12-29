@@ -3,7 +3,7 @@
 //! cross the actual serialized document owner. No second focus universe.
 
 use crate::{
-    focus_accessibility::{Control, FocusId, OwnerEpoch, Role, Scope},
+    focus_accessibility::{Control, EventStamp, FocusId, OwnerEpoch, Role, Scope},
     layer_inspector_view::{self as view, Ticket},
     layer_property_editor::{self as property, EditHandle, PropertyPlan},
     layout::Panel,
@@ -531,6 +531,15 @@ pub struct LayerMount {
     rename: Option<(FocusId, property::Target)>,
     gate: Rc<Gate>,
 }
+/// Identity of the actual current binding, not a roster ordinal.
+#[derive(Clone, Copy)]
+struct BlendBinding {
+    panel: Panel,
+    stamp: PanelStamp,
+    scope: Scope,
+    event: EventStamp,
+}
+
 impl LayerMount {
     pub fn stamp(&self) -> PanelStamp {
         self.stamp
@@ -540,6 +549,48 @@ impl LayerMount {
     }
     pub fn opacity_id(&self) -> Option<FocusId> {
         self.track
+    }
+
+    /// The exact direct children of the expanded blend choice scroll list.
+    /// Disabled choices have no focus target but retain their child ordinal.
+    /// This declaration alone is not proof of a current native binding:
+    /// the root uses native::blend_reveal_roster before scrolling.
+    pub fn blend_direct_children(&self) -> Option<Vec<Option<FocusId>>> {
+        self.blend_children(|_, _| true)
+    }
+
+    fn blend_children(&self, matches: impl Fn(FocusId, bool) -> bool) -> Option<Vec<Option<FocusId>>> {
+        if !self.visible || !self.interactive || !self.blend_expanded || self.gate.check().is_err() {
+            return None;
+        }
+        let plan = self.properties.as_ref()?;
+        plan.blend_choices
+            .iter()
+            .map(|choice| {
+                let id = self.id(&format!("{}-blend-{}", plan.id, choice.id))?;
+                let enabled = choice.disabled.is_none();
+                matches(id, enabled).then_some(enabled.then_some(id))
+            })
+            .collect()
+    }
+
+    fn bound_blend_children(
+        &self,
+        binding: Option<BlendBinding>,
+        current_event: EventStamp,
+        current_scope: Scope,
+        matches: impl Fn(FocusId, bool) -> bool,
+    ) -> Option<Vec<Option<FocusId>>> {
+        let binding = binding?;
+        if binding.panel != Panel::Layers
+            || binding.stamp != self.stamp
+            || binding.scope != Scope::Workspace
+            || current_scope != binding.scope
+            || current_event != binding.event
+        {
+            return None;
+        }
+        self.blend_children(matches)
     }
     pub fn rename_id(&self) -> Option<FocusId> {
         self.rename.map(|(id, _)| id)
@@ -785,10 +836,13 @@ pub mod native {
     use super::*;
     use crate::{
         focus_accessibility::Origin,
-        native_focus::{Access, Dispatch, FocusColours, Presentation},
+        native_focus::{Access, Dispatch, FocusColours, NativeFocus, Presentation},
         panel_focus_contribution::{BoundPanel, LocalAdmission, native as mounted},
     };
-    use gpui::{AnyElement, Context, Div, FocusHandle, Role as NativeRole, Stateful, Window, div, prelude::*, px, rgb};
+    use gpui::{
+        AnyElement, Context, Div, FocusHandle, Role as NativeRole, ScrollHandle, Stateful, Window, div, prelude::*, px,
+        rgb,
+    };
 
     /// Revalidate the central Frame (current scope/event/focus) after native
     /// focus_local has notified the host. This callback is not layer authority.
@@ -860,12 +914,59 @@ pub mod native {
         Some(view::native::render_mounted(mount.rows.mounted_visual(), tokens, &decorate))
     }
 
+    /// Root-only reveal mapping for this exact current expanded blend list.
+    /// A missing or stale native binding (including a disabled child's
+    /// identity) invalidates the roster rather than guessing its position.
+    pub fn blend_reveal_roster(
+        mount: &LayerMount,
+        bound: Option<&BoundPanel<FocusHandle>>,
+        focus: &NativeFocus,
+    ) -> Option<Vec<Option<FocusId>>> {
+        let binding = bound.map(|bound| BlendBinding {
+            panel: bound.panel(),
+            stamp: bound.stamp(),
+            scope: bound.scope(),
+            event: bound.event_stamp(),
+        });
+        mount.bound_blend_children(binding, focus.stamp(), focus.scope(), |id, enabled| {
+            let Some((registered, current)) = bound.and_then(|bound| bound.binding(id)).zip(focus.binding(id)) else {
+                return false;
+            };
+            registered.stamp == focus.stamp()
+                && current.stamp == registered.stamp
+                && current.control == registered.control
+                && current.handle == registered.handle
+                && registered.control.role == Role::Button
+                && registered.control.visible
+                && registered.control.enabled == enabled
+                && registered.handle.is_some() == enabled
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn properties<T: 'static>(
         mount: &Rc<LayerMount>,
         bound: &BoundPanel<FocusHandle>,
         tokens: view::Tokens,
         rename_editor: Option<AnyElement>,
+        access: Access<T>,
+        dispatch: Dispatch<T>,
+        validate: ValidateLocal<T>,
+        deliver: Deliver<T>,
+        cx: &Context<T>,
+    ) -> Option<Stateful<Div>> {
+        properties_with_blend_scroll(mount, bound, tokens, rename_editor, None, access, dispatch, validate, deliver, cx)
+    }
+
+    /// Same renderer and original activation bank; only the root can
+    /// supply an optional current inner-scroll handle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn properties_with_blend_scroll<T: 'static>(
+        mount: &Rc<LayerMount>,
+        bound: &BoundPanel<FocusHandle>,
+        tokens: view::Tokens,
+        rename_editor: Option<AnyElement>,
+        blend_scroll: Option<&ScrollHandle>,
         access: Access<T>,
         dispatch: Dispatch<T>,
         validate: ValidateLocal<T>,
@@ -954,11 +1055,12 @@ pub mod native {
                 }
             });
         });
-        Some(property::native::render_mounted(
+        Some(property::native::render_mounted_with_blend_scroll(
             plan,
             tokens,
             rename_editor,
             mount.blend_expanded,
+            blend_scroll,
             &property::native::Mounted { decorate: &decorate, local },
         ))
     }
@@ -1251,6 +1353,125 @@ mod tests {
         next.retire();
         assert!(!permit.is_live());
         assert!(matches!(RenameMount::prepare(permit, NonZeroU64::new(3).unwrap(), 20), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn blend_reveal_keeps_actual_direct_ordinals_across_disabled_choices_and_binding_changes() {
+        use crate::focus_accessibility::FocusModel;
+
+        let source = flat_source();
+        source.0.lock().unwrap().modes = vec![
+            flat::BlendChoice { id: 17, label: "Screen".into() },
+            flat::BlendChoice { id: 3, label: "Normal".into() },
+            flat::BlendChoice { id: 29, label: "Multiply".into() },
+        ];
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let snapshot = inspector.shared_snapshot().unwrap();
+        let owner = owner(75);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let prepared = ids
+            .artwork(
+                stamp(owner, 1),
+                surface(300.0, true, true),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+            )
+            .unwrap();
+        let mount = prepared.mount;
+        let property = mount.properties.as_ref().unwrap();
+        let blend_ids = [17, 3, 29].map(|choice| mount.id(&format!("{}-blend-{choice}", property.id)).unwrap());
+        let expected = vec![Some(blend_ids[0]), None, Some(blend_ids[2])];
+        assert_eq!(mount.blend_direct_children(), Some(expected.clone()));
+
+        // Actual original contribution and pure focus model; native
+        // binding validation uses the same declared IDs and boundary.
+        let contribution = prepared.contribution.unwrap();
+        let controls = contribution.controls().cloned().collect::<Vec<_>>();
+        let mut focus = FocusModel::default();
+        focus.replace_controls(1, controls.clone()).unwrap();
+        let current =
+            BlendBinding { panel: Panel::Layers, stamp: mount.stamp(), scope: focus.scope(), event: focus.stamp() };
+        let matches = |id, enabled| {
+            controls.iter().any(|control| control.id == id && control.visible && control.enabled == enabled)
+        };
+        assert!(matches(blend_ids[1], false)); // rendered disabled middle child
+        assert_eq!(
+            mount.bound_blend_children(Some(current), focus.stamp(), focus.scope(), matches),
+            Some(expected.clone())
+        );
+        assert_eq!(mount.bound_blend_children(None, focus.stamp(), focus.scope(), matches), None);
+        assert_eq!(
+            mount.bound_blend_children(
+                Some(BlendBinding { stamp: stamp(owner, 2), ..current }),
+                focus.stamp(),
+                focus.scope(),
+                matches,
+            ),
+            None
+        );
+        assert_eq!(
+            mount.bound_blend_children(Some(current), focus.stamp(), focus.scope(), |id, enabled| {
+                id != blend_ids[1] && matches(id, enabled)
+            }),
+            None
+        );
+        focus.replace_controls(2, controls.clone()).unwrap();
+        assert_eq!(mount.bound_blend_children(Some(current), focus.stamp(), focus.scope(), matches), None);
+        let next = BlendBinding { event: focus.stamp(), ..current };
+        assert_eq!(mount.bound_blend_children(Some(next), focus.stamp(), focus.scope(), matches), Some(expected));
+        focus.open_modal(OwnerEpoch(NonZeroU64::new(999).unwrap()), None);
+        assert_eq!(mount.bound_blend_children(Some(next), focus.stamp(), focus.scope(), matches), None);
+
+        // Reveal qualification was read-only: the original enabled
+        // choice's one-shot ticket remains the same and unspent.
+        let action = take_action(contribution, blend_ids[2]);
+        let Ticket::Artwork(request) = action.activate().unwrap() else { panic!("wrong domain") };
+        assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(*source.1.lock().unwrap(), [flat::CoreCall::Blend(1, 29)]);
+        assert_eq!(mount.blend_direct_children(), None); // spent
+    }
+
+    #[test]
+    fn blend_reveal_is_absent_for_compact_hidden_narrow_and_replaced_mounts() {
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let snapshot = inspector.shared_snapshot().unwrap();
+        let owner_id = owner(76);
+        let mut ids = LayerFocusIds::new(owner_id, Domain::Artwork);
+        let build = |ids: &mut LayerFocusIds, owner, publication, width, visible, expanded| {
+            ids.artwork(
+                stamp(owner, publication),
+                surface(width, visible, expanded),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+            )
+            .unwrap()
+            .mount
+        };
+        let first = build(&mut ids, owner_id, 1, 300.0, true, true);
+        assert!(first.blend_direct_children().is_some());
+        let compact = build(&mut ids, owner_id, 2, 190.0, true, false);
+        assert_eq!(first.blend_direct_children(), None);
+        assert_eq!(compact.blend_direct_children(), None);
+        let hidden = build(&mut ids, owner_id, 3, 300.0, false, true);
+        assert_eq!(hidden.blend_direct_children(), None);
+        assert!(matches!(
+            ids.artwork(stamp(owner_id, 4), surface(300.0, true, true), &snapshot, None),
+            Err(Error::Stale)
+        ));
+        let narrow_id = owner(77);
+        let mut narrow_ids = LayerFocusIds::new(narrow_id, Domain::Artwork);
+        let narrow = build(&mut narrow_ids, narrow_id, 1, 40.0, true, true);
+        assert_eq!(narrow.blend_direct_children(), None);
+        let next_id = owner(78);
+        let mut next_ids = LayerFocusIds::new(next_id, Domain::Artwork);
+        let next = build(&mut next_ids, next_id, 1, 300.0, true, true);
+        assert!(next.blend_direct_children().is_some());
+        next.retire();
+        assert_eq!(next.blend_direct_children(), None);
+        assert!(source.1.lock().unwrap().is_empty());
     }
 
     #[test]

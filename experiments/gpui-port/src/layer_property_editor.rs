@@ -717,8 +717,8 @@ pub mod native {
     use super::*;
     use crate::layer_inspector_view::{Tokens, native::Dispatch};
     use gpui::{
-        AccessibleAction, AnyElement, App, Bounds, Div, MouseButton, Pixels, Role, Stateful, Window, canvas, div, fill,
-        point, prelude::*, px, rgb, size,
+        AccessibleAction, AnyElement, App, Bounds, Div, MouseButton, Pixels, Role, ScrollHandle, Stateful, Window,
+        canvas, div, fill, point, prelude::*, px, rgb, size,
     };
 
     fn read_bounds(bounds: Bounds<Pixels>) -> TrackBounds {
@@ -1021,7 +1021,7 @@ pub mod native {
         blend_expanded: bool,
         dispatch: Dispatch,
     ) -> Stateful<Div> {
-        render_inner(plan, tokens, rename_editor, blend_expanded, Some(&dispatch), None)
+        render_inner(plan, tokens, rename_editor, blend_expanded, Some(&dispatch), None, None)
     }
     /// Render the same property controls through the shell's contributed
     /// focus handles, without duplicate button callbacks or local keys.
@@ -1032,8 +1032,23 @@ pub mod native {
         blend_expanded: bool,
         mounted: &Mounted<'_>,
     ) -> Stateful<Div> {
-        render_inner(plan, tokens, rename_editor, blend_expanded, None, Some(mounted))
+        render_mounted_with_blend_scroll(plan, tokens, rename_editor, blend_expanded, None, mounted)
     }
+
+    /// Same rendered direct children and original callbacks. The optional
+    /// root-owned handle belongs only to the inner blend-choice scroll,
+    /// never to the enclosing property pane.
+    pub fn render_mounted_with_blend_scroll(
+        plan: &PropertyPlan,
+        tokens: Tokens,
+        rename_editor: Option<AnyElement>,
+        blend_expanded: bool,
+        blend_scroll: Option<&ScrollHandle>,
+        mounted: &Mounted<'_>,
+    ) -> Stateful<Div> {
+        render_inner(plan, tokens, rename_editor, blend_expanded, None, Some(mounted), blend_scroll)
+    }
+
     fn render_inner(
         plan: &PropertyPlan,
         tokens: Tokens,
@@ -1041,6 +1056,7 @@ pub mod native {
         blend_expanded: bool,
         dispatch: Option<&Dispatch>,
         mounted: Option<&Mounted<'_>>,
+        blend_scroll: Option<&ScrollHandle>,
     ) -> Stateful<Div> {
         let mut body = div()
             .id(plan.id.clone())
@@ -1109,6 +1125,9 @@ pub mod native {
                 .flex()
                 .flex_col()
                 .gap_1();
+            if let Some(scroll) = blend_scroll {
+                choices = choices.track_scroll(scroll);
+            }
             for choice in &plan.blend_choices {
                 let handle = plan.handle.clone();
                 let id = choice.id;
