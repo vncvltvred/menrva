@@ -1234,11 +1234,19 @@ mod worker_tests {
     }
 
     #[cfg(feature = "native-viewport")]
-    #[test]
-    #[ignore = "requires an editable GPU and the serial native qualification slot"]
-    fn actual_native_worker_sibling_move_is_one_history_step_with_retained_selection() {
+    struct NativeFixture {
+        worker: crate::viewport_runtime::native::Worker<crate::frame_publisher::FrameTask<menrva_core::CanvasSession>>,
+        token: SessionToken,
+        viewport: crate::native_viewport::NativeViewport,
+        // Keep both the actual Studio channel and the artwork store alive
+        // for the duration of the worker. Scratch is dropped last.
+        _actions: crate::studio_action_host::ActionView,
+        _scratch: Scratch,
+    }
+
+    #[cfg(feature = "native-viewport")]
+    fn native_fixture() -> NativeFixture {
         use crate::{
-            document_session::History,
             frame_publisher::FrameTask,
             native_viewport::NativeViewport,
             staging::StagingPool,
@@ -1250,7 +1258,7 @@ mod worker_tests {
         use menrva_core::CanvasSession;
         use menrva_gpu::Gpu;
         type Task = FrameTask<CanvasSession>;
-        let (_scratch, config) = scratch_config();
+        let (scratch, config) = scratch_config();
         let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
         let pool = StagingPool::new(2, 2 * 65 * 37 * 4);
         let (factory, mut actions) = studio_action_host::channel();
@@ -1286,10 +1294,21 @@ mod worker_tests {
         };
         assert!(initial.canvas_made && !initial.can_undo && !initial.can_redo);
 
+        NativeFixture { worker, token, viewport, _actions: actions, _scratch: scratch }
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    #[ignore = "requires an editable GPU and the serial native qualification slot"]
+    fn actual_native_worker_sibling_move_is_one_history_step_with_retained_selection() {
+        use crate::document_session::History;
+        let mut fixture = native_fixture();
+        let worker = &mut fixture.worker;
+        let token = fixture.token;
         let mut controller = LayerController::new(token);
         controller.show(owner(71)).unwrap();
-        let (mut stamp, before, after) = move_current_down(&mut worker, &mut controller, token);
-        let Event::Snapshot(moved) = raw(&mut worker, token, Command::Snapshot) else { panic!("no moved state") };
+        let (mut stamp, before, after) = move_current_down(worker, &mut controller, token);
+        let Event::Snapshot(moved) = raw(worker, token, Command::Snapshot) else { panic!("no moved state") };
         assert!(moved.canvas_made && moved.can_undo && !moved.can_redo);
         assert_eq!(moved.stamp, stamp);
         assert_eq!(moved.current_layer.unwrap().0, before.first().unwrap().id);
@@ -1300,17 +1319,17 @@ mod worker_tests {
         // proving the move was one step rather than zero or several.
         for (direction, expected) in [(History::Undo, &before), (History::Redo, &after), (History::Undo, &before)] {
             controller.invalidate();
-            let Event::History(history) = raw(&mut worker, token, Command::History(stamp, direction)) else {
+            let Event::History(history) = raw(worker, token, Command::History(stamp, direction)) else {
                 panic!("missing native history receipt")
             };
             assert_eq!(history.before, stamp);
             assert_eq!(history.action, direction);
             assert_ne!(history.after, stamp);
             stamp = history.after;
-            refresh(&mut worker, &mut controller);
+            refresh(worker, &mut controller);
             assert_eq!(view(&controller).stamp, stamp);
             assert_eq!(&layer_data(&view(&controller).snapshot), expected);
-            let Event::Snapshot(snapshot) = raw(&mut worker, token, Command::Snapshot) else {
+            let Event::Snapshot(snapshot) = raw(worker, token, Command::Snapshot) else {
                 panic!("no history snapshot")
             };
             assert_eq!(snapshot.stamp, stamp);
@@ -1319,25 +1338,268 @@ mod worker_tests {
             assert_eq!(snapshot.can_redo, direction == History::Undo);
         }
         controller.invalidate();
-        let Event::History(history) = raw(&mut worker, token, Command::History(stamp, History::Undo)) else {
+        let Event::History(history) = raw(worker, token, Command::History(stamp, History::Undo)) else {
             panic!("missing add-layer undo")
         };
         assert_eq!(history.before, stamp);
         assert_ne!(history.after, stamp);
-        refresh(&mut worker, &mut controller);
+        refresh(worker, &mut controller);
         assert_eq!(view(&controller).stamp, history.after);
         let restored = layer_data(&view(&controller).snapshot);
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.first().unwrap().id, before.last().unwrap().id);
         assert!(restored.first().unwrap().current);
-        let Event::Snapshot(final_state) = raw(&mut worker, token, Command::Snapshot) else {
+        let Event::Snapshot(final_state) = raw(worker, token, Command::Snapshot) else {
             panic!("no restored history state")
         };
         assert!(!final_state.can_undo && final_state.can_redo);
         assert_eq!(final_state.current_layer.unwrap().0, restored.first().unwrap().id);
         controller.retire();
-        viewport.attach(None).unwrap();
+        fixture.viewport.attach(None).unwrap();
+        close(worker, token);
+    }
+
+    fn take_pair<A>(contribution: Contribution<A>, first: FocusId, second: FocusId) -> (A, A) {
+        assert_ne!(first, second);
+        let controls: Vec<_> =
+            contribution.controls().filter(|c| c.enabled && c.role.activates()).map(|c| c.id).collect();
+        let mut index = 0;
+        let (mut a, mut b) = (None, None);
+        let _ = contribution.map_activation(|action| {
+            let id = *controls.get(index).unwrap();
+            index += 1;
+            if id == first {
+                a = Some(action);
+            } else if id == second {
+                b = Some(action);
+            }
+        });
+        (a.unwrap(), b.unwrap())
+    }
+
+    struct OpacityWitness {
+        selected_top: Vec<flat::LayerRow>,
+        selected_bottom: Vec<flat::LayerRow>,
+        changed: Vec<flat::LayerRow>,
+        stamp: Stamp,
+    }
+
+    fn opacity_step_after_selection<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        controller: &mut LayerController,
+        token: SessionToken,
+    ) -> OpacityWitness {
+        use crate::focus_accessibility::Role as FocusRole;
+        refresh(worker, controller);
+        let initial = view(controller).snapshot.clone();
+        assert_eq!(initial.rows().count(), 1);
+        let first = mount(controller);
+        let job = controller
+            .edit(
+                first.stamp(),
+                Ticket::Artwork(initial.panel_request(flat::PanelAction::AddPaint).unwrap()),
+                flat::Context::Ready,
+            )
+            .unwrap();
+        assert!(matches!(
+            drive(worker, controller, job),
+            Receipt::Action { outcome: flat::Outcome::Applied, current_mount: true, .. }
+        ));
+        refresh(worker, controller);
+        let original = view(controller).snapshot.clone();
+        let selected_top = layer_data(&original);
+        let [top, bottom] = selected_top.as_slice() else { panic!("expected two real layers") };
+        assert!(top.current && !bottom.current);
+        assert!(selected_top.iter().all(|row| row.kind == flat::Kind::Paint && !row.picked && row.opacity == 1.0));
+        let top_key = original.rows().find(|row| row.data.id == top.id).unwrap().key;
+        let bottom_key = original.rows().find(|row| row.data.id == bottom.id).unwrap().key;
+        let before_selection = view(controller).stamp;
+        let Mounted::Publish { mount: old, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing real layer bank")
+        };
+
+        let top_property = format!("{}-properties-{}", surface().namespace, top_key.element_id());
+        let top_down = old.id(&format!("{top_property}-opacity-decrease")).unwrap();
+        let select_bottom = old
+            .id(&format!("{}-artwork-layer-inspector-{}-select", surface().namespace, bottom_key.element_id()))
+            .unwrap();
+        assert!(contribution.controls().any(|c| c.id == top_down && c.enabled && c.role == FocusRole::Button));
+        assert!(contribution.controls().any(|c| c.id == select_bottom && c.enabled && c.role == FocusRole::Toggle));
+        let (delayed_opacity, select) = take_pair(contribution, top_down, select_bottom);
+
+        // Both actions came from the actual current mounted contribution.
+        // Model the root's focus redemption, not a synthetic native event.
+        let job = controller.edit(old.stamp(), select.activate().unwrap(), flat::Context::Ready).unwrap();
+        assert!(controller.pending() && !old.publication_live());
+        assert!(matches!(delayed_opacity.activate(), Err(focus::Error::Stale)));
+        let Receipt::Action { stamp: after_selection, outcome: flat::Outcome::Applied, current_mount: true } =
+            drive(worker, controller, job)
+        else {
+            panic!("no actual select receipt")
+        };
+        assert_eq!(after_selection.token(), token);
+        assert_ne!(after_selection, before_selection);
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, after_selection);
+        let selected_bottom = layer_data(&view(controller).snapshot);
+        let mut expect_selected = selected_top.clone();
+        for row in &mut expect_selected {
+            row.current = row.id == bottom.id;
+        }
+        assert_eq!(selected_bottom, expect_selected);
+
+        let snap = view(controller).snapshot.clone();
+        let selected_key = snap.current_visible_row().unwrap().0;
+        assert_eq!(selected_key.layer(), bottom.id);
+        let prefix = format!("{}-properties-{}", surface().namespace, selected_key.element_id());
+        let Mounted::Publish { mount: replaced, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing selected layer opacity bank")
+        };
+        assert!(replaced.id(&format!("{top_property}-opacity-decrease")).is_none());
+        let delayed_id = replaced.id(&format!("{prefix}-opacity-decrease")).unwrap();
+        let delayed = take_contributed_action(contribution, delayed_id);
+        let delayed_ticket = Ticket::Artwork(snap.row_request(selected_key, flat::RowAction::Opacity(0.75)).unwrap());
+        let old_epoch = replaced.stamp().owner;
+        let new_epoch = OwnerEpoch(NonZeroU64::new(old_epoch.0.get() + 1).unwrap());
+        controller.hide();
+        assert!(!replaced.publication_live());
+        assert!(matches!(controller.show(old_epoch), Err(Block::Stale)));
+        controller.show(new_epoch).unwrap();
+        refresh(worker, controller);
+        // Reopen the owner without a document action. Same document Stamp
+        // is not permission to redeem the old publication or focus ID.
+        assert_eq!(view(controller).stamp, after_selection);
+        assert_eq!(layer_data(&view(controller).snapshot), selected_bottom);
+        assert!(matches!(delayed.activate(), Err(focus::Error::Stale)));
+        let fresh = view(controller).snapshot.clone();
+        let fresh_key = fresh.current_visible_row().unwrap().0;
+        assert_eq!(fresh_key.layer(), bottom.id);
+        let prefix = format!("{}-properties-{}", surface().namespace, fresh_key.element_id());
+        let Mounted::Publish { mount: current, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing fresh selected opacity bank")
+        };
+        assert_eq!(current.stamp().owner, new_epoch);
+        let decrease = current.id(&format!("{prefix}-opacity-decrease")).unwrap();
+        let increase = current.id(&format!("{prefix}-opacity-increase")).unwrap();
+        assert_ne!(decrease, delayed_id);
+        assert!(contribution.controls().any(|c| c.id == decrease && c.enabled && c.role == FocusRole::Button));
+        assert!(contribution.controls().any(|c| c.id == increase && !c.enabled && c.role == FocusRole::Button));
+        assert!(matches!(controller.edit(replaced.stamp(), delayed_ticket, flat::Context::Ready), Err(Block::Stale)));
+        assert!(controller.has_view() && !controller.pending());
+        assert_eq!(view(controller).stamp, after_selection);
+
+        // Original mounted step owns exactly one committed whole-percent
+        // change. No numerical gesture is invented and no live preview.
+        let ticket = take_contributed_action(contribution, decrease).activate().unwrap();
+        let job = controller.edit(current.stamp(), ticket, flat::Context::Ready).unwrap();
+        assert_eq!(job.token(), token);
+        assert!(controller.pending() && !current.publication_live() && !controller.has_view());
+        controller.dispatch_ready(&job, flat::Context::Ready).unwrap();
+        let (flight, command) = job.into_worker::<J>();
+        assert!(matches!(&command, Command::LayerAction(stamp, _, flat::Context::Ready) if *stamp == after_selection));
+        let Receipt::Action { stamp, outcome: flat::Outcome::Applied, current_mount: true } =
+            controller.complete(flight, issue(worker, Some(token), command))
+        else {
+            panic!("missing actual opacity worker receipt")
+        };
+        assert_eq!(stamp.token(), token);
+        assert_ne!(stamp, after_selection);
+        assert!(!controller.has_view());
+        // An old sealed target cannot be replayed with its original stamp
+        // at the actual worker after the successful property edit.
+        let duplicate = fresh.row_request(fresh_key, flat::RowAction::Opacity(0.99)).unwrap();
+        assert!(matches!(
+            issue(worker, Some(token), Command::LayerAction(after_selection, duplicate, flat::Context::Ready)),
+            Terminal::Matched(Err(OwnerError::StaleReview))
+        ));
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, stamp);
+        let changed = layer_data(&view(controller).snapshot);
+        let mut expect_changed = selected_bottom.clone();
+        expect_changed.iter_mut().find(|row| row.id == bottom.id).unwrap().opacity = 0.99;
+        // Exact opacity, both original identities, current row, order,
+        // blend, visibility, and all other real row metadata.
+        assert_eq!(changed, expect_changed);
+        assert_eq!(layer_data(&fresh), selected_bottom);
+        assert_eq!(layer_data(&original), selected_top);
+
+        let Event::Snapshot(after) = raw(worker, token, Command::Snapshot) else {
+            panic!("missing real opacity readback")
+        };
+        assert_eq!(after.stamp, stamp);
+        assert_eq!(after.current_layer.unwrap().0, bottom.id);
+        OpacityWitness { selected_top, selected_bottom, changed, stamp }
+    }
+
+    #[test]
+    fn actual_worker_opacity_step_keeps_selected_row_and_retires_old_owner_even_at_same_stamp() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(72)).unwrap();
+        let witness = opacity_step_after_selection(&mut worker, &mut controller, token);
+        assert_eq!(view(&controller).stamp, witness.stamp);
+        assert_eq!(witness.selected_top.len(), 2);
+        assert_eq!(witness.selected_bottom.iter().find(|row| row.current).unwrap().opacity, 1.0);
+        assert_eq!(witness.changed.iter().find(|row| row.current).unwrap().opacity, 0.99);
+        let Event::Snapshot(snapshot) = raw(&mut worker, token, Command::Snapshot) else { panic!("no core readback") };
+        // Core-only fixture does not qualify editable canvas history.
+        assert!(!snapshot.canvas_made);
+        controller.retire();
         close(&mut worker, token);
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    #[ignore = "requires an editable GPU and the serial native qualification slot"]
+    fn actual_native_worker_opacity_step_is_one_history_step_on_original_selected_row() {
+        use crate::document_session::History;
+        let mut fixture = native_fixture();
+        let worker = &mut fixture.worker;
+        let token = fixture.token;
+        let mut controller = LayerController::new(token);
+        controller.show(owner(74)).unwrap();
+        let OpacityWitness { selected_top, selected_bottom, changed, mut stamp } =
+            opacity_step_after_selection(worker, &mut controller, token);
+        let Event::Snapshot(edited) = raw(worker, token, Command::Snapshot) else { panic!("no editable readback") };
+        assert_eq!(edited.stamp, stamp);
+        assert!(edited.canvas_made && edited.can_undo && !edited.can_redo);
+
+        // Undo restores only opacity, Redo restores the exact changed
+        // state, then another Undo restores the original opacity. The
+        // next Undo must be the earlier real Select (not a hidden second
+        // opacity step or a stale property bank on the previous row).
+        for (direction, expected) in [
+            (History::Undo, &selected_bottom),
+            (History::Redo, &changed),
+            (History::Undo, &selected_bottom),
+            (History::Undo, &selected_top),
+        ] {
+            controller.invalidate();
+            let Event::History(history) = raw(worker, token, Command::History(stamp, direction)) else {
+                panic!("missing native opacity history receipt")
+            };
+            assert_eq!(history.before, stamp);
+            assert_eq!(history.action, direction);
+            assert_ne!(history.after, stamp);
+            stamp = history.after;
+            refresh(worker, &mut controller);
+            assert_eq!(view(&controller).stamp, stamp);
+            assert_eq!(&layer_data(&view(&controller).snapshot), expected);
+            let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else { panic!("no history readback") };
+            assert_eq!(state.stamp, stamp);
+            assert_eq!(state.current_layer.unwrap().0, expected.iter().find(|row| row.current).unwrap().id);
+            assert!(state.can_undo);
+            assert_eq!(state.can_redo, direction == History::Undo);
+        }
+        controller.retire();
+        fixture.viewport.attach(None).unwrap();
+        close(worker, token);
     }
 
     #[test]
