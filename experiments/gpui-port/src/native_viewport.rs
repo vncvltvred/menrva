@@ -484,6 +484,12 @@ impl NativeViewport {
         self.publisher.wake()
     }
 
+    /// Session draw and copy metadata for the last accepted paint of this
+    /// front. GPUI device completion and compositor feedback are separate.
+    pub fn acknowledged_receipt(&self) -> Option<crate::staging::RenderReceipt> {
+        self.publisher.acknowledged_receipt()
+    }
+
     pub fn acknowledged(&self) -> Option<FrameTicket> {
         self.publisher.acknowledged()
     }
@@ -641,7 +647,10 @@ mod native_tests {
             );
             viewport.resize(bounds, 1.).map_err(report)?.ok_or("hidden")?;
             let task = viewport.begin().map_err(report)?.ok_or("no task")?;
+            let ticket = task.ticket();
+            let draw_before = session.frames_drawn();
             assert_eq!(viewport.publish(task.run(&mut source)).map_err(report)?, Completion::Accepted);
+            assert_eq!(viewport.acknowledged_receipt(), None);
             // A second direct session draw of the unchanged static document.
             // No staging or reference swizzle in the oracle path.
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -679,6 +688,11 @@ mod native_tests {
                     Ok::<_, String>(())
                 })?
                 .ok_or("no image")?;
+            // The oracle advanced the session again before the paint. The
+            // accepted image still identifies the original display draw.
+            let receipt = viewport.acknowledged_receipt().ok_or("missing display receipt")?;
+            assert_eq!(receipt.ticket, ticket);
+            assert_eq!((receipt.frames_before, receipt.frames_after), (draw_before, before));
             device::check(&gpu, source.errors).map_err(report)?;
             assert_eq!(pool.in_use().frames, 1);
         }

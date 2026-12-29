@@ -5,7 +5,7 @@
 use std::{sync::Arc, time::Instant};
 
 use crate::{
-    staging::{CpuFrame, PresentationLease},
+    staging::{CpuFrame, PresentationLease, RenderReceipt},
     viewport::{
         Completion, CounterExhausted, Extent, FrameProducer, FrameRequest, FrameTicket, Geometry, Presentation,
         ReadyFrame, Route, TargetFormat, Viewport,
@@ -136,7 +136,7 @@ impl<S, T> FramePublisher<S, T> {
         if frame.ticket != ticket
             || frame.presentation != REFERENCE
             || self.geometry.map(Geometry::extent) != Some(frame.extent)
-            || frame.payload.pixels.extent() != frame.extent
+            || !frame.payload.pixels.matches(ticket, frame.extent, frame.presentation)
         {
             self.viewport.fail(ticket);
             return Ok(Completion::Invalid);
@@ -162,9 +162,16 @@ impl<S, T> FramePublisher<S, T> {
         self.wake
     }
 
+    /// Return the producer's original draw receipt only for the current
+    /// successfully painted lease. Never sample a newer session counter here.
+    pub fn acknowledged_receipt(&self) -> Option<RenderReceipt> {
+        let receipt = self.viewport.presented()?.payload.receipt();
+        (self.acknowledged == Some(receipt.ticket)).then_some(receipt)
+    }
+
     /// The current image's ticket only if its latest paint attempt succeeded.
     pub fn acknowledged(&self) -> Option<FrameTicket> {
-        self.acknowledged
+        self.acknowledged_receipt().map(|receipt| receipt.ticket)
     }
 
     /// Paint only the latest accepted image. The consumer must take over its
@@ -175,7 +182,7 @@ impl<S, T> FramePublisher<S, T> {
         self.acknowledged = None;
         paint(frame.payload.payload())?;
         self.acknowledged = Some(frame.ticket);
-        Ok(self.acknowledged)
+        Ok(self.acknowledged())
     }
 }
 
@@ -183,7 +190,7 @@ impl<S, T> FramePublisher<S, T> {
 mod tests {
     use super::*;
     use crate::{
-        staging::{Encoding, ReadbackLayout, RenderEvidence, RenderReceipt, RowOrder, StageError, StagingPool},
+        staging::{Encoding, ReadbackLayout, RenderEvidence, RowOrder, StageError, StagingPool},
         viewport::{LogicalRect, TargetLimits},
     };
 
@@ -307,6 +314,54 @@ mod tests {
         assert_eq!(p.acknowledged(), Some(ticket));
         p.attach(None).map_err(problem)?;
         assert_eq!(source.0.in_use(), crate::staging::InUse { frames: 0, bytes: 0 });
+        Ok(())
+    }
+
+    #[test]
+    fn current_envelope_cannot_publish_another_viewports_same_size_pixels() -> TestResult {
+        let setup = |red| {
+            let mut view = FramePublisher::<u8, Vec<u8>>::new().map_err(problem)?;
+            view.attach(Some(Arc::new(red))).map_err(problem)?;
+            view.set_geometry(Some(rect(2, 1).map_err(problem)?)).map_err(problem)?;
+            Ok::<_, String>(view)
+        };
+        let (mut a, mut b) = (setup(43)?, setup(71)?);
+        let mut source = Bytes(StagingPool::new(3, 24));
+        let first = a.begin().map_err(problem)?.ok_or("first")?;
+        let ticket = first.ticket();
+        assert_eq!(a.publish(first.run(&mut source), keep), Ok(Completion::Accepted));
+        assert_eq!(a.acknowledged_receipt(), None);
+        assert_eq!(a.paint(|_| Ok::<_, ()>(())), Ok(Some(ticket)));
+        let receipt = a.acknowledged_receipt().ok_or("no draw receipt")?;
+        assert_eq!(receipt.ticket, ticket);
+        assert_eq!((receipt.frames_before, receipt.frames_after), (8, 9));
+
+        a.request_redraw();
+        let mut current = a.begin().map_err(problem)?.ok_or("next")?.run(&mut source);
+        let mut other = b.begin().map_err(problem)?.ok_or("other")?.run(&mut source);
+        std::mem::swap(
+            &mut current.result.as_mut().map_err(problem)?.payload.pixels,
+            &mut other.result.as_mut().map_err(problem)?.payload.pixels,
+        );
+        a.request_redraw();
+        assert_eq!(a.publish(current, |_, _| Err("wrong upload")), Ok(Completion::Invalid));
+        assert_eq!(b.publish(other, |_, _| Err("wrong upload")), Ok(Completion::Invalid));
+        assert_eq!(source.0.in_use().frames, 1);
+        assert_eq!(a.wake(), None);
+        assert_eq!(a.acknowledged_receipt(), Some(receipt));
+        assert_eq!(a.paint(|_| Err("repaint refused")), Err("repaint refused"));
+        assert_eq!(a.acknowledged_receipt(), None);
+        assert_eq!(a.paint(|_| Ok::<_, ()>(())), Ok(Some(ticket)));
+        assert_eq!(a.acknowledged_receipt(), Some(receipt));
+        let next = a.begin().map_err(problem)?.ok_or("lost redraw")?;
+        let replacement = next.ticket();
+        assert_eq!(a.publish(next.run(&mut source), keep), Ok(Completion::Accepted));
+        assert_eq!(a.acknowledged_receipt(), None);
+        assert_eq!(a.paint(|_| Ok::<_, ()>(())), Ok(Some(replacement)));
+        assert_ne!(replacement, ticket);
+        a.attach(None).map_err(problem)?;
+        assert_eq!(a.acknowledged_receipt(), None);
+        assert_eq!(source.0.in_use().frames, 0);
         Ok(())
     }
 

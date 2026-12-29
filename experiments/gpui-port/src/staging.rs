@@ -222,7 +222,13 @@ impl StagingJob {
             ticket: self.ticket,
             extent: self.layout.extent,
             presentation: self.presentation,
-            payload: CpuFrame { bytes: source, extent: self.layout.extent, permit: self.permit },
+            payload: CpuFrame {
+                bytes: source,
+                extent: self.layout.extent,
+                presentation: self.presentation,
+                receipt,
+                permit: self.permit,
+            },
         })
     }
 }
@@ -249,6 +255,10 @@ impl StagingBuffer {
 pub struct CpuFrame {
     bytes: Vec<u8>,
     extent: Extent,
+    // ReadyFrame is a public envelope. Keep the original target and verified
+    // receipt with the allocation even if a producer repackages its payload.
+    presentation: Presentation,
+    receipt: RenderReceipt,
     permit: Permit,
 }
 
@@ -261,6 +271,10 @@ impl CpuFrame {
         self.extent
     }
 
+    pub(crate) fn matches(&self, ticket: FrameTicket, extent: Extent, presentation: Presentation) -> bool {
+        self.receipt.ticket == ticket && self.extent == extent && self.presentation == presentation
+    }
+
     /// Transfer the Vec into a native image constructor without copying.
     /// The constructor must consume the bytes into the result and not retain
     /// additional unaccounted copies. Keep the returned lease alive through
@@ -270,7 +284,7 @@ impl CpuFrame {
         consume: impl FnOnce(Vec<u8>, Extent) -> Result<T, E>,
     ) -> Result<PresentationLease<T>, E> {
         let payload = consume(self.bytes, self.extent)?;
-        Ok(PresentationLease { payload, permit: self.permit })
+        Ok(PresentationLease { payload, receipt: self.receipt, permit: self.permit })
     }
 }
 
@@ -279,10 +293,15 @@ impl CpuFrame {
 /// underlying image independently of the lease's lifetime.
 pub struct PresentationLease<T> {
     payload: T,
+    receipt: RenderReceipt,
     permit: Permit,
 }
 
 impl<T> PresentationLease<T> {
+    pub(crate) fn receipt(&self) -> RenderReceipt {
+        self.receipt
+    }
+
     pub fn payload(&self) -> &T {
         &self.payload
     }
@@ -356,6 +375,9 @@ mod tests {
         let answer = source.finish(receipt(&request)).map_err(detail)?;
         assert_eq!(answer.payload.bgra(), [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 97, 33, 17, 255],);
         assert_eq!(answer.payload.extent(), Extent { width: 2, height: 2 });
+        assert!(answer.payload.matches(request.ticket(), answer.extent, request.presentation));
+        let relabelled = Presentation { format: BGRA, ..request.presentation };
+        assert!(!answer.payload.matches(request.ticket(), answer.extent, relabelled));
         assert_eq!(pool.in_use(), InUse { frames: 1, bytes: 24 });
         drop(answer);
         assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
