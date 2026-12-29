@@ -2725,6 +2725,34 @@ mod tests {
             })
         };
         let (a, b) = (texture("a"), texture("b"));
+        // Hardware retains the authored 600-copy workload; a user-supplied LONG_WAIT_COPIES
+        // remains authoritative. On a CPU implementation choose work from an actual calibrated
+        // copy duration, targeting about one second so the fixed five-second wait is meaningful.
+        // This changes the stimulus, not the wait limit or inter-slice latency assertion.
+        let calibrated =
+            gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu && std::env::var("LONG_WAIT_COPIES").is_err();
+        let copies = if calibrated {
+            let sample = 8;
+            let mut fastest = Duration::MAX;
+            for _ in 0..2 {
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                for _ in 0..sample {
+                    encoder.copy_texture_to_texture(a.as_image_copy(), b.as_image_copy(), size);
+                    encoder.copy_texture_to_texture(b.as_image_copy(), a.as_image_copy(), size);
+                }
+                let started = Instant::now();
+                gpu.queue.submit([encoder.finish()]);
+                gpu.wait().unwrap();
+                fastest = fastest.min(started.elapsed());
+            }
+            let chosen = ((Duration::from_secs(1).as_secs_f64() / fastest.as_secs_f64().max(0.000_001)) * sample as f64)
+                .round() as usize;
+            let chosen = chosen.clamp(sample, copies);
+            eprintln!("CPU copy workload: {chosen} pairs, {sample} pilot pairs took {fastest:?}");
+            chosen
+        } else {
+            copies
+        };
         // the work, waited for on a thread of its own (`one_poll`: as one poll, as before), and
         // the longest a call taking the device meanwhile took, and the work's time
         let run = |one_poll: bool| {
@@ -2763,6 +2791,12 @@ mod tests {
         };
         let (before, before_worked) = run(true);
         let (taking, worked) = run(false);
+        if calibrated {
+            assert!(
+                before_worked >= WAIT_SLICE * 2 && worked >= WAIT_SLICE * 2,
+                "calibrated workload must actually span multiple wait slices: {before_worked:?}, {worked:?}"
+            );
+        }
         println!(
             "{}: waited for as one poll, a call taking the device waited {} ms at most (the work took {} ms); in \
              slices, {} ms (the work {} ms)",
