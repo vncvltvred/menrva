@@ -4242,6 +4242,21 @@ impl Interface {
                 crate::files::share_log();
             }
             Some(Act::Flip { horizontal }) => session.flip_canvas(horizontal),
+            Some(Act::RotateView { clockwise }) => {
+                if !self.model {
+                    let step = 15.0_f32.to_radians() * if clockwise { 1.0 } else { -1.0 };
+                    // view_turn reads the target of an in-progress turn, so repeated
+                    // presses advance it instead of losing increments during settling.
+                    session.turn_view_to(session.view_turn() + step);
+                    ctx.request_repaint();
+                }
+            }
+            Some(Act::ResetViewRotation) => {
+                if !self.model {
+                    session.turn_view_to(0.0);
+                    ctx.request_repaint();
+                }
+            }
             Some(Act::AddText) => self.add_text(ctx, session),
             Some(act @ (Act::InsertFile | Act::InsertPhoto | Act::InsertPrivateFile | Act::InsertPrivatePhoto)) => {
                 self.open = None;
@@ -4974,6 +4989,10 @@ impl Interface {
                 "o" => self.actions.push(Action::Open),
                 "=" | "plus" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, menrva_core::KEY_ZOOM, 0.0),
                 "-" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, 1.0 / menrva_core::KEY_ZOOM, 0.0),
+                "0" | ")" if press.shift && !press.alt && !self.model => {
+                    session.turn_view_to(0.0);
+                    ctx.request_repaint();
+                }
                 "0" => session.settle_to_fit(),
                 _ => {
                     return self.canvas_press(ctx, session, info, press);

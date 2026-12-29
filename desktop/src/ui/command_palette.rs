@@ -206,7 +206,13 @@ impl Interface {
         showing.plugin_controls.clear();
         showing.plugin_exports.clear();
         for (group, name, act) in crate::actions::command_rows(&showing, &self.prefs) {
-            list.push(Command::new(&group, &name, "", Target::Act(act)));
+            let shortcut = match act {
+                Act::RotateView { clockwise: true } => "R",
+                Act::RotateView { clockwise: false } => "Shift R",
+                Act::ResetViewRotation => "Ctrl/⌘ Shift 0",
+                _ => "",
+            };
+            list.push(Command::new(&group, &name, shortcut, Target::Act(act)));
         }
         list.push(Command::new("Scientific color", "Scientific Atelier", "", Target::Act(Act::ScientificAtelier)));
         for m in menrva_core::ViewStudy::ALL {

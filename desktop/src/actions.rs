@@ -131,6 +131,9 @@ pub enum Act {
     Workspaces,
     GestureControls,
     CanvasInfo,
+    /// Turn only the viewport, never the artwork's pixels.
+    RotateView { clockwise: bool },
+    ResetViewRotation,
     Study(menrva_core::ViewStudy),
     StudyGrey,
     ScientificAtelier,
@@ -482,6 +485,12 @@ fn groups(tab: usize, showing: &Showing, prefs: &Prefs) -> Vec<Vec<Row>> {
         .into_iter()
         // what plugins put here
         .chain(Some(plugin_placed_rows(showing)).filter(|rows| !rows.is_empty()))
+        // View controls are grouped separately without moving the existing Canvas rows.
+        .chain(std::iter::once(vec![
+            Button(tr("Rotate view clockwise 15°"), None, Some(Act::RotateView { clockwise: true })),
+            Button(tr("Rotate view anticlockwise 15°"), None, Some(Act::RotateView { clockwise: false })),
+            Button(tr("Reset view rotation"), None, Some(Act::ResetViewRotation)),
+        ]))
         // and Edit Layout, while a plugin lets the bars move
         .chain(showing.edit_layout.then(|| vec![Button(tr(tr("Edit Layout")), None, Some(Act::EditLayout))]))
         .collect(),
@@ -608,6 +617,8 @@ pub(crate) fn command_rows(showing: &Showing, prefs: &Prefs) -> Vec<(String, Str
                 | Act::Workspaces
                 | Act::GestureControls
                 | Act::CanvasInfo
+                | Act::RotateView { .. }
+                | Act::ResetViewRotation
                 | Act::AnimationAssist
                 | Act::PageAssist
                 | Act::TimeLapseReplay
@@ -4713,6 +4724,26 @@ mod tests {
         assert!((at[0].x - (left + TABS_LEFT + pitch / 2.0)).abs() < 0.5, "{at:?}");
         assert!((at[6].x + pitch / 2.0 - (left + TABS_LEFT + TABS_WIDTH)).abs() < 0.5, "{at:?}");
         assert!(left + TABS_LEFT + TABS_WIDTH <= left + ACTIONS_WIDTH - 6.0);
+    }
+
+    #[test]
+    fn canvas_rotation_actions_are_reachable_and_not_offered_on_models() {
+        let prefs = Prefs::default();
+        let rotation = [
+            Act::RotateView { clockwise: true },
+            Act::RotateView { clockwise: false },
+            Act::ResetViewRotation,
+        ];
+        let showing = Showing::default();
+        let menu = groups(1, &showing, &prefs);
+        let commands = command_rows(&showing, &prefs);
+        for action in rotation {
+            assert!(menu.iter().flatten().any(|row| matches!(row, Row::Button(_, _, Some(a)) if *a == action)));
+            assert!(commands.iter().any(|(group, _, a)| group == "Canvas" && *a == action));
+        }
+        let model = Showing { model: true, ..Showing::default() };
+        let commands = command_rows(&model, &prefs);
+        assert!(!commands.iter().any(|(_, _, a)| rotation.contains(a)));
     }
 
     #[test]
