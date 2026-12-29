@@ -27367,6 +27367,58 @@ fn a_long_press_reloads_the_selection_last_made() {
     assert_eq!(mask(&s), round);
 }
 
+/// The fastest completed run still has to meet the frame bound. Check all
+/// completed runs against the original pixels before choosing by time alone.
+fn checked_brush_runs(
+    name: &str,
+    at_once: &[u8],
+    mut draw: impl FnMut() -> Option<(Vec<u8>, u64, std::time::Duration)>,
+) -> Option<(u64, std::time::Duration)> {
+    let mut best = None;
+    for run in 1..=3 {
+        let Some((paced, work, elapsed)) = draw() else {
+            continue;
+        };
+        let delta = differ(at_once, &paced);
+        println!(
+            "{name} paced run {run}: slowest frame {elapsed:?}, largest channel delta and changed channels {delta:?}"
+        );
+        assert_eq!(delta, (0, 0), "{name}: paced run {run} unlike all at once");
+        if best.is_none_or(|(_, earlier)| elapsed < earlier) {
+            best = Some((work, elapsed));
+        }
+        if elapsed <= std::time::Duration::from_millis(200) {
+            break;
+        }
+    }
+    best
+}
+
+#[test]
+fn a_missing_brush_retry_cannot_hide_a_measured_overrun() {
+    use std::time::Duration;
+    let pixel = [1, 2, 3, 255];
+    let slow = (pixel.to_vec(), 9, Duration::from_millis(438));
+    let slower = (pixel.to_vec(), 7, Duration::from_millis(450));
+    let mut runs = [Some(slow.clone()), None, Some(slower)].into_iter();
+    assert_eq!(checked_brush_runs("retry", &pixel, || runs.next().unwrap()), Some((9, slow.2)));
+    let mut runs = [None, Some(slow), Some((pixel.to_vec(), 5, Duration::from_millis(200)))].into_iter();
+    assert_eq!(checked_brush_runs("retry", &pixel, || runs.next().unwrap()), Some((5, Duration::from_millis(200))));
+    assert_eq!(checked_brush_runs("missing", &pixel, || None), None);
+}
+
+#[test]
+#[should_panic(expected = "paced run 1 unlike all at once")]
+fn a_faster_brush_retry_cannot_hide_a_changed_channel() {
+    use std::time::Duration;
+    let mut runs = [
+        Some((vec![1, 2, 2, 255], 9, Duration::from_millis(438))),
+        Some((vec![1, 2, 3, 255], 9, Duration::from_millis(150))),
+    ]
+    .into_iter();
+    let _ = checked_brush_runs("retry", &[1, 2, 3, 255], || runs.next().unwrap());
+}
+
 /// The library's first brush (set, place) `wanted` says yes to.
 /// Stamps laid in a stroke's textures in a frame that shows the canvas go no faster than the GPU
 /// gets through them in a while (see `PACED_MOST_MS`), the rest left to the frames after: a heavy
@@ -27391,14 +27443,14 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
     let (width, height) = (2560u32, 1600u32);
     // (`paced`: none, at a crawl taken as the GPU's pace, at a set share, or at its own; the layer,
     // the most work a frame laid, and the slowest frame's GPU work)
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum Pace {
         Off,
         Crawl,
         Share,
         Own,
     }
-    let drawn = |name: &str, pace: Pace| -> Option<(Vec<u8>, u64, u64, Duration)> {
+    let drawn = |name: &str, pace: Pace| -> Option<(Vec<u8>, u64, Duration)> {
         let gpu = Gpu::headless().ok()?;
         let s = CanvasSession::new(width, height);
         {
@@ -27453,15 +27505,23 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
         let view = target.create_view(&Default::default());
         let started = Instant::now();
         let mut slowest = Duration::ZERO;
+        let mut slowest_frame = None;
+        let mut ordinal = 0;
         let mut frame = |s: &CanvasSession| -> bool {
-            let more = {
+            let (more, note) = {
                 let mut st = s.shared.lock();
                 st.draw_frame(&view, format, (width, height), menrva_engine::profile::Profile::Srgb, started);
-                st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames())
+                let more = st.needs_frame || st.canvas.as_ref().is_some_and(|c| c.lays_over_frames());
+                (more, st.canvas.as_ref().map(|c| c.last_render()))
             };
             let t = Instant::now();
             gpu.flush();
-            slowest = slowest.max(t.elapsed());
+            let elapsed = t.elapsed();
+            if elapsed > slowest {
+                slowest = elapsed;
+                slowest_frame = Some((ordinal, note));
+            }
+            ordinal += 1;
             more
         };
         frame(&s);
@@ -27491,33 +27551,26 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
                 }
             }
         }
+        println!("{name} {pace:?} slowest flush {slowest:?}, frame (0 = initial) and last render {slowest_frame:?}");
         let (most, _) = s.shared.lock().canvas.as_ref()?.dry_laid_most();
         let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
-        Some((layer_rgba(&s, current), most, 0, slowest))
+        Some((layer_rgba(&s, current), most, slowest))
     };
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     for name in ["Quicksilver", "Verbena"] {
         let (
-            Some((at_once, most_at_once, _, slowest_at_once)),
+            Some((at_once, most_at_once, slowest_at_once)),
             Some((crawl, most_crawl, ..)),
             Some((share, most_share, ..)),
         ) = (drawn(name, Pace::Off), drawn(name, Pace::Crawl), drawn(name, Pace::Share))
         else {
             continue;
         };
-        // the GPU's own pace: the quietest of up to three runs (other tests' GPU work beside it can
-        // hold a frame up)
-        let mut own = drawn(name, Pace::Own);
-        for _ in 0..2 {
-            if own.as_ref().is_some_and(|o| o.3 <= Duration::from_millis(200)) {
-                break;
-            }
-            let again = drawn(name, Pace::Own);
-            if again.as_ref().map(|a| a.3) < own.as_ref().map(|o| o.3) {
-                own = again;
-            }
-        }
-        let Some((paced, most_paced, _, slowest)) = own else { continue };
+        assert_eq!(at_once.len(), width as usize * height as usize * 4, "{name} layer extent");
+        assert_eq!(differ(&at_once, &crawl), (0, 0), "{name}: laid at a crawl unlike all at once");
+        assert_eq!(differ(&at_once, &share), (0, 0), "{name}: laid at a set share unlike all at once");
+        let (most_paced, slowest) = checked_brush_runs(name, &at_once, || drawn(name, Pace::Own))
+            .expect("no paced run after three completed reference draws");
         println!(
             "{name}: the most work a frame laid {most_at_once} at once, {most_crawl} at a crawl, {most_share} at a set share, \
              {most_paced} at the GPU's pace; the slowest frame's GPU work {:.1} ms at once, {:.1} ms at the GPU's pace",
@@ -27534,9 +27587,6 @@ fn a_heavy_brushs_stamps_are_laid_a_frames_share_at_a_time_and_come_out_the_same
         // within the most a frame may take (`PACED_MOST_MS`, 150 ms of the GPU as seen), with room
         // for other tests' GPU work beside it
         assert!(slowest <= Duration::from_millis(200), "{name}: a frame's GPU work took {slowest:?}");
-        assert_eq!(differ(&at_once, &crawl), (0, 0), "{name}: laid at a crawl unlike all at once");
-        assert_eq!(differ(&at_once, &share), (0, 0), "{name}: laid at a set share unlike all at once");
-        assert_eq!(differ(&at_once, &paced), (0, 0), "{name}: laid at the GPU's pace unlike all at once");
     }
 }
 
