@@ -377,6 +377,13 @@ impl EditHandle {
         self.0.borrow_mut().gesture = None;
     }
 
+    /// A reveal must never move the track underneath the bank's actual
+    /// local pointer gesture. Native hitbox capture is not this receipt.
+    /// If the bank is currently borrowed, do not admit a measurement.
+    pub(crate) fn opacity_gesture_idle(&self) -> bool {
+        self.0.try_borrow().is_ok_and(|bank| bank.gesture.is_none())
+    }
+
     /// Pointer-down is only a local gesture receipt; no core mutation.
     pub fn begin_opacity(&self, bounds: TrackBounds, x: f32, y: f32) -> Result<(), Refusal> {
         let mut bank = self.0.borrow_mut();

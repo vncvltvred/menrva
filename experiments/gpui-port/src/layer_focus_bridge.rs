@@ -632,6 +632,9 @@ impl LayerMount {
             return None;
         }
         let plan = self.properties.as_ref()?;
+        if !plan.handle.opacity_gesture_idle() {
+            return None;
+        }
         if plan.opacity_disabled.is_none() {
             if self.opacity_id() == Some(focus) {
                 return Some(property::MeasureTarget::OpacityTrack);
@@ -1537,6 +1540,71 @@ mod tests {
         next.retire();
         assert!(!permit.is_live());
         assert!(matches!(RenameMount::prepare(permit, NonZeroU64::new(3).unwrap(), 20), Err(Error::Stale)));
+    }
+
+    #[test]
+    fn held_opacity_mouse_gesture_refuses_reveal_after_same_focus_key_without_canceling_drag() {
+        use crate::focus_accessibility::{Decision, FocusModel, Key, KeyDown, Modifiers, Origin};
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let snapshot = inspector.shared_snapshot().unwrap();
+        let owner = owner(80);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let prepared = ids
+            .artwork(
+                stamp(owner, 1),
+                surface(300.0, true, true),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+            )
+            .unwrap();
+        let mount = prepared.mount;
+        let plan = mount.properties.as_ref().unwrap();
+        let track = mount.opacity_id().unwrap();
+        let controls = prepared.contribution.unwrap().controls().cloned().collect::<Vec<_>>();
+        let mut focus = FocusModel::default();
+        focus.replace_controls(1, controls).unwrap();
+        let event = focus.stamp();
+        let binding = BlendBinding { panel: Panel::Layers, stamp: mount.stamp(), scope: focus.scope(), event };
+        let bounds = property::TrackBounds { left: 10.0, top: 20.0, width: 100.0, height: 44.0 };
+        assert_eq!(focus.request_focus(event, track, Origin::Keyboard), Decision::Focus(Some(track)));
+        let prior = mount.measure_request(Some(binding), event, focus.scope(), track, [4, 8]).unwrap();
+        for modifiers in [Modifiers { shift: false, other: false }, Modifiers { shift: true, other: false }] {
+            assert_eq!(focus.request_focus(event, track, Origin::Pointer), Decision::Focus(Some(track)));
+            assert!(!focus.focus_visible(track));
+            plan.handle.begin_opacity(bounds, 15.0, 30.0).unwrap();
+            // Unrelated key, including modified input: the existing native
+            // focus model can show keyboard focus without changing owner.
+            // The actual Studio classifier has no opacity command here.
+            assert_eq!(
+                focus.key_down(
+                    KeyDown { key: Key::Other, modifiers, held: false, composing: false, shortcut: None },
+                    true
+                ),
+                Decision::Owner(track)
+            );
+            assert!(focus.focus_visible(track));
+            assert_eq!(focus.focused(), Some(track));
+            assert_eq!(focus.stamp(), event);
+            // Blocks both a newly attempted measurement and the exact
+            // previous measurement's finish recheck at unchanged identity.
+            let current = mount.measure_request(Some(binding), event, focus.scope(), track, [4, 8]);
+            assert!(current.is_none());
+            assert_ne!(current, Some(prior));
+            assert!(source.1.lock().unwrap().is_empty());
+            mount.cancel_gesture();
+            assert_eq!(mount.measure_request(Some(binding), event, focus.scope(), track, [4, 8]), Some(prior));
+        }
+        plan.handle.begin_opacity(bounds, 15.0, 30.0).unwrap();
+        assert!(mount.measure_request(Some(binding), event, focus.scope(), track, [4, 8]).is_none());
+        // Read-only admission did not cancel or move the user's original
+        // gesture; its matching measured release still yields exactly
+        // the existing sealed opacity ticket, once.
+        let ticket = plan.handle.release_opacity(bounds, 30.0, 30.0).unwrap();
+        let Ticket::Artwork(request) = mount.gate.finish(ticket).unwrap() else { panic!("wrong domain") };
+        assert_eq!(inspector.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(*source.1.lock().unwrap(), [flat::CoreCall::Opacity(1, 0.2)]);
     }
 
     #[test]
