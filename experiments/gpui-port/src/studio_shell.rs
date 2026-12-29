@@ -776,3 +776,322 @@ pub mod developer {
         }
     }
 }
+
+/// Configuration is a separate, explicitly selected GPUI directory. Loading,
+/// switching layouts, changing a theme and resizing a dock never write.
+pub mod settings {
+    use super::*;
+    use menrva_gpui_experiment::{
+        dock_panel_host::{DockPlan, Slot},
+        studio_theme::Theme,
+        workspace_controls::PreferenceFeedback,
+        workspace_prefs::{PrefsError, WorkspacePrefs},
+        workspace_splitter::{DockSide, DockTarget, ResizeContext, ResizeStamp, SizePreferences, Step},
+    };
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+    };
+
+    const OPTION: &str = "--gpui-settings-dir";
+
+    pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<(Option<PathBuf>, Vec<OsString>), &'static str> {
+        let mut args = args.into_iter();
+        let mut chosen = None;
+        let mut tail = Vec::new();
+        while let Some(arg) = args.next() {
+            if arg != OPTION {
+                tail.push(arg);
+                continue;
+            }
+            let path = PathBuf::from(args.next().ok_or("Missing dedicated GPUI settings directory")?);
+            if chosen.is_some() || !path.is_absolute() {
+                return Err("Choose one absolute GPUI settings directory");
+            }
+            chosen = Some(path);
+        }
+        Ok((chosen, tail))
+    }
+
+    pub fn load(directory: &Path) -> Result<WorkspacePrefs, PrefsError> {
+        let meta = directory.symlink_metadata()?;
+        if !directory.is_absolute() || !meta.is_dir() || directory.canonicalize()?.as_os_str() != directory.as_os_str()
+        {
+            return Err(PrefsError::Invalid);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o077 != 0 {
+                return Err(PrefsError::Invalid);
+            }
+        }
+        WorkspacePrefs::load(directory)
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Edit {
+        Theme(Theme),
+        Resize(DockTarget, Step),
+        Reset,
+        Save(Field),
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Field {
+        Selection,
+        Theme,
+        Sizes,
+    }
+
+    pub struct Row {
+        pub control: Control,
+        pub edit: Edit,
+        pub selected: Option<bool>,
+    }
+
+    pub struct Workspace {
+        owner: Option<WorkspacePrefs>,
+        pub theme: Theme,
+        sizes: Vec<SizePreferences>,
+    }
+
+    pub struct Publication {
+        owner: WorkspacePrefs,
+        field: Field,
+        selection: ShellLayout,
+        theme: Theme,
+        sizes: SizePreferences,
+    }
+
+    impl Publication {
+        /// Called on the background executor. Only the explicitly chosen
+        /// field is published, with the original owner's stale-write check.
+        pub fn execute(mut self) -> (WorkspacePrefs, PreferenceFeedback) {
+            let result = match self.field {
+                Field::Selection => self.owner.save_if_changed(self.selection),
+                Field::Theme => self.owner.save_theme(Some(self.theme)),
+                Field::Sizes => self.owner.save_sizes(self.sizes),
+            };
+            let feedback = match result {
+                Ok(Some(status)) => PreferenceFeedback::saved(Ok(status)),
+                Ok(None) => PreferenceFeedback::Quiet,
+                Err(error) => PreferenceFeedback::saved(Err(&error)),
+            };
+            (self.owner, feedback)
+        }
+    }
+
+    impl Workspace {
+        pub fn restore(
+            restored: Option<Result<WorkspacePrefs, PrefsError>>,
+        ) -> (Self, ShellLayout, PreferenceFeedback) {
+            let feedback = restored.as_ref().map_or(PreferenceFeedback::Quiet, |r| {
+                PreferenceFeedback::restored(r.as_ref().map(WorkspacePrefs::status))
+            });
+            let owner = restored.and_then(Result::ok);
+            let state = owner.as_ref().map(WorkspacePrefs::state).unwrap_or_default();
+            let theme = owner.as_ref().and_then(WorkspacePrefs::theme).unwrap_or(Theme::NeutralDark);
+            let sizes = Layout::ALL
+                .into_iter()
+                .map(|layout| owner.as_ref().map_or_else(|| SizePreferences::new(layout), |p| p.sizes(layout)))
+                .collect();
+            (Self { owner, theme, sizes }, state, feedback)
+        }
+        pub fn sizes(&self, layout: Layout) -> SizePreferences {
+            self.sizes.iter().find(|s| s.layout == layout).copied().unwrap_or_else(|| SizePreferences::new(layout))
+        }
+        pub fn plan(&self, shell: ShellLayout, stamp: ResizeStamp, width: f32, height: f32) -> Option<DockPlan> {
+            if !width.is_finite() || !height.is_finite() {
+                return None;
+            }
+            let context = ResizeContext { stamp, shell, width: width.floor() as u32, height: height.floor() as u32 };
+            DockPlan::for_preferences(context, self.sizes(shell.layout)).ok()
+        }
+        pub fn can_save(&self) -> bool {
+            self.owner.is_some()
+        }
+        pub fn returned(&mut self, owner: WorkspacePrefs) {
+            self.owner = Some(owner);
+        }
+        pub fn publish(&mut self, field: Field, selection: ShellLayout) -> Option<Publication> {
+            let owner = self.owner.as_ref()?;
+            let sizes = self.sizes(selection.layout);
+            let changed = match field {
+                Field::Selection => owner.state() != selection,
+                Field::Theme => owner.theme().unwrap_or(Theme::NeutralDark) != self.theme,
+                Field::Sizes => owner.sizes(selection.layout) != sizes,
+            };
+            if !changed {
+                return None;
+            }
+            Some(Publication { owner: self.owner.take()?, field, selection, theme: self.theme, sizes })
+        }
+        pub fn apply(&mut self, edit: Edit, plan: &DockPlan) -> bool {
+            let context = plan.context();
+            let layout = context.shell.layout;
+            let Some(sizes) = self.sizes.iter_mut().find(|s| s.layout == layout) else { return false };
+            if context.project(*sizes) != Ok(plan.layout_plan()) {
+                return false;
+            }
+            match edit {
+                Edit::Theme(theme) => self.theme = theme,
+                Edit::Reset => *sizes = SizePreferences::new(layout),
+                Edit::Resize(target, step) => {
+                    let Ok(commit) = context.step(*sizes, target, step, true) else {
+                        return false;
+                    };
+                    *sizes = commit.projection().preferences;
+                }
+                Edit::Save(_) => return false,
+            }
+            true
+        }
+
+        pub fn rows(&self, owner: OwnerEpoch, plan: &DockPlan) -> Vec<Row> {
+            let context = plan.context();
+            let sizes = self.sizes(context.shell.layout);
+            let mut rows = Vec::new();
+            let mut row = |control, key: &'static str, name: String, edit, selected, enabled| {
+                let mut item = button(FocusId { owner, control }, Scope::Workspace, key, 10);
+                item.label = name;
+                item.enabled = enabled;
+                rows.push(Row { control: item, edit, selected });
+            };
+            for theme in Theme::ALL {
+                let id = match theme {
+                    Theme::NeutralDark => 51,
+                    Theme::NeutralLight => 52,
+                };
+                row(id, theme.label(), theme.label().into(), Edit::Theme(theme), Some(self.theme == theme), true);
+            }
+            for request in plan.slots() {
+                let Slot::Dock(target) = request.slot else { continue };
+                let Ok(limit) = context.bounds(sizes, target) else { continue };
+                let id = match target.side {
+                    DockSide::Left => 60,
+                    DockSide::Right => 62,
+                    DockSide::Bottom => 64,
+                };
+                for (offset, verb, step, enabled) in [
+                    (0, "Shrink", Step::Shrink, limit.current > limit.minimum),
+                    (1, "Grow", Step::Grow, limit.current < limit.maximum),
+                ] {
+                    let caption = format!("{verb} {} · {} pt", target.panel.label(), limit.current);
+                    row(id + offset, verb, caption, Edit::Resize(target, step), None, enabled);
+                }
+            }
+            if sizes.entries().next().is_some() {
+                row(70, "Reset sizes", "Reset this layout’s sizes".into(), Edit::Reset, None, true);
+            }
+            if let Some(p) = self.owner.as_ref() {
+                for (id, field, key, changed) in [
+                    (71, Field::Selection, "Save current workspace", p.state() != context.shell),
+                    (72, Field::Theme, "Save theme", p.theme().unwrap_or(Theme::NeutralDark) != self.theme),
+                    (73, Field::Sizes, "Save this layout’s sizes", p.sizes(context.shell.layout) != sizes),
+                ] {
+                    if changed {
+                        row(id, key, key.into(), Edit::Save(field), None, true);
+                    }
+                }
+            }
+            rows
+        }
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::{settings::*, *};
+    use menrva_gpui_experiment::{
+        dock_panel_host::Slot,
+        studio_theme::Theme,
+        workspace_controls::PreferenceFeedback,
+        workspace_splitter::{ResizeStamp, Step},
+    };
+    use std::num::NonZeroU64;
+    const STAMP: ResizeStamp = ResizeStamp { document: 1, layout: 2, geometry: 3 };
+
+    #[test]
+    fn default_chrome_has_no_file_owner_and_no_hidden_resize_controls() -> Result<(), String> {
+        let (mut model, layout, _) = Workspace::restore(None);
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        assert!(!model.can_save());
+        assert!(model.publish(Field::Selection, layout).is_none());
+        for preset in Layout::ALL {
+            let shell = ShellLayout { layout: preset, ..layout };
+            for (width, height) in [(0., 0.), (320., 200.), (1456.5, 936.25)] {
+                let plan = model.plan(shell, STAMP, width, height).ok_or("plan")?;
+                let rows = model.rows(owner, &plan);
+                assert!(rows.iter().all(|r| !matches!(r.edit, Edit::Save(_))));
+                for r in rows {
+                    if let Edit::Resize(target, _) = r.edit {
+                        assert!(plan.slot(Slot::Dock(target)).is_some());
+                    }
+                }
+            }
+        }
+        assert!(model.plan(layout, STAMP, f32::NAN, 600.).is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_fields_survive_reload_and_malformed_files_are_not_repaired() -> Result<(), Box<dyn std::error::Error>> {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+        let folder = std::env::temp_dir().canonicalize()?.join(format!(
+            "gpui-settings-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&folder)?;
+        let opts = vec![
+            "--gpui-settings-dir".into(),
+            folder.clone().into_os_string(),
+            "--gpui-new-fixture".into(),
+            folder.join("dev").into_os_string(),
+        ];
+        let (settings, args) = parse(opts)?;
+        assert_eq!(settings, Some(folder.clone()));
+        assert_eq!(developer::target(args)?, Some(folder.join("dev")));
+        let (mut model, state, _) = Workspace::restore(Some(load(&folder)));
+        assert!(model.can_save());
+        for field in [Field::Selection, Field::Theme, Field::Sizes] {
+            assert!(model.publish(field, state).is_none());
+        }
+        let plan = model.plan(state, STAMP, 1540., 800.).ok_or("wide plan")?;
+        let target =
+            plan.slots().iter().find_map(|s| if let Slot::Dock(t) = s.slot { Some(t) } else { None }).ok_or("dock")?;
+        assert!(model.apply(Edit::Theme(Theme::NeutralLight), &plan));
+        assert!(model.apply(Edit::Resize(target, Step::Grow), &plan));
+        assert!(!model.apply(Edit::Resize(target, Step::Grow), &plan));
+        let wide = model.plan(state, STAMP, 1540., 800.).ok_or("resized")?;
+        assert_ne!(wide.layout_plan(), plan.layout_plan());
+        assert!(model.plan(state, STAMP, 300., 200.).ok_or("narrow")?.slot(Slot::Dock(target)).is_none());
+        assert_eq!(fs::read_dir(&folder)?.count(), 0);
+        for field in [Field::Theme, Field::Sizes] {
+            let pending = model.publish(field, state).ok_or("changed field")?;
+            assert!(model.publish(field, state).is_none());
+            let (owner, feedback) = pending.execute();
+            model.returned(owner);
+            assert_ne!(feedback, PreferenceFeedback::NotSaved);
+            assert!(model.publish(field, state).is_none());
+        }
+        let changed = ShellLayout { layout: Layout::Canvas, ..state };
+        let (saved, _) = model.publish(Field::Selection, changed).ok_or("selection")?.execute();
+        assert_eq!(saved.state(), changed);
+        let (reopened, selected, _) = Workspace::restore(Some(load(&folder)));
+        assert_eq!(selected, changed);
+        assert_eq!(reopened.theme, Theme::NeutralLight);
+        assert_eq!(reopened.plan(state, STAMP, 1540., 800.), Some(wide));
+        let file = folder.join("gpui-workspace.prefs");
+        fs::write(&file, b"invalid")?;
+        let (mut denied, _, feedback) = Workspace::restore(Some(load(&folder)));
+        assert_eq!(feedback, PreferenceFeedback::Blocked);
+        assert!(denied.publish(Field::Selection, changed).is_none());
+        assert_eq!(fs::read(&file)?, b"invalid");
+        fs::remove_file(file)?;
+        fs::remove_dir(folder)?;
+        Ok(())
+    }
+}

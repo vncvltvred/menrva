@@ -7,35 +7,34 @@ use gpui::{
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use menrva_gpui_experiment::{
+    dock_panel_host::{DockPlan, Slot, SlotContent, native::compose},
     focus_accessibility::{FocusId, OwnerEpoch, Scope},
     layout::{Inspector, Layout, LayoutPlan, Panel, ShellLayout},
     native_focus::{self as focus, HostIntent, KeyPolicy, NativeFocus},
     panel_chrome::{PanelNotice, native::notice},
     platform_services::{Services, lifecycle::intercept_close},
-    studio_theme::{ChromeTokens, EdgeRole, SurfaceRole, TextRole, Theme},
+    studio_theme::{EdgeRole, SurfaceRole, TextRole},
     studio_toolbar::ToolbarRow,
     workspace_controls::{
         Availability, Choice, ControlGeometry, ControlIntent, PreferenceFeedback, native as controls, placement_label,
     },
     workspace_prefs::{PrefsError, WorkspacePrefs},
+    workspace_splitter::ResizeStamp,
 };
 use std::{num::NonZeroU64, rc::Rc};
 use studio_shell::{Navigation, Page, Status, back, inspector_id, tool_id};
 
-const TOKENS: ChromeTokens = Theme::NeutralDark.tokens();
-const CHROME: u32 = TOKENS.surface(SurfaceRole::Chrome).hex();
-const PANEL: u32 = TOKENS.surface(SurfaceRole::Panel).hex();
-const WELL: u32 = TOKENS.surface(SurfaceRole::Recessed).hex();
-const EDGE: u32 = TOKENS.edge(EdgeRole::Decorative).hex();
-const INK: u32 = TOKENS.text(TextRole::Primary).hex();
-const MUTED: u32 = TOKENS.text(TextRole::Secondary).hex();
-const CRIMSON: u32 = TOKENS.surface(SurfaceRole::Selected).hex();
-const TEAL: u32 = TOKENS.edge(EdgeRole::Focus).hex();
+use studio_shell::settings::{self, Edit, Workspace};
 const HEADER: f32 = 52.0;
 const FOOTER: f32 = 30.0;
 
 pub struct Studio {
     nav: Navigation,
+    settings: Workspace,
+    save: Option<gpui::Task<()>>,
+    settings_scroll: ScrollHandle,
+    layout_generation: u64,
+    geometry_generation: u64,
     focus: NativeFocus,
     frame: u64,
     owner: OwnerEpoch,
@@ -66,14 +65,10 @@ impl Studio {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        restored: Option<Result<&WorkspacePrefs, &PrefsError>>,
+        restored: Option<Result<WorkspacePrefs, PrefsError>>,
     ) -> Self {
         window.set_window_title("Menrva · GPUI experiment");
-        let (layout, feedback) = match restored {
-            None => (ShellLayout::default(), PreferenceFeedback::Quiet),
-            Some(Ok(prefs)) => (prefs.state(), PreferenceFeedback::restored(Ok(prefs.status()))),
-            Some(Err(error)) => (ShellLayout::default(), PreferenceFeedback::restored(Err(error))),
-        };
+        let (settings, layout, feedback) = Workspace::restore(restored);
         let subscriptions = vec![
             cx.observe_window_bounds(window, Self::remeasure),
             cx.observe_window_display(window, Self::remeasure),
@@ -87,6 +82,11 @@ impl Studio {
         });
         Self {
             nav: Navigation::new(layout),
+            settings,
+            save: None,
+            settings_scroll: ScrollHandle::new(),
+            layout_generation: 1,
+            geometry_generation: 1,
             focus: NativeFocus::new(window, cx),
             frame: 0,
             owner: OwnerEpoch(NonZeroU64::MIN),
@@ -115,7 +115,7 @@ impl Studio {
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.services.busy() || window.has_active_prompt() {
+        if self.save.is_some() || self.services.busy() || window.has_active_prompt() {
             self.message = Some("Finish the active operation before closing");
             cx.notify();
             return;
@@ -157,6 +157,7 @@ impl Studio {
     }
 
     fn remeasure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.geometry_generation = self.geometry_generation.saturating_add(1);
         #[cfg(feature = "native-viewport")]
         if let Some(link) = &mut self.canvas {
             link.invalidate();
@@ -171,7 +172,7 @@ impl Studio {
     }
 
     fn availability(&self, panel: Panel) -> Availability {
-        if self.panel_view(panel).is_some() {
+        if panel == Panel::Settings || self.panel_view(panel).is_some() {
             Availability::Available
         } else {
             Availability::Unavailable("No native controller")
@@ -205,6 +206,13 @@ impl Studio {
             HostIntent::FocusChanged(id) => {
                 if let Some(owner) = modal {
                     focus::reveal_workspace_focus(&self.focus, owner, &mut self.nav.chooser, &self.scroll);
+                } else if self.nav.feature == Some(Panel::Settings) {
+                    if let Some(plan) = self.dock_plan(window)
+                        && let Some(index) =
+                            self.settings.rows(self.owner, &plan).iter().position(|r| Some(r.control.id) == id)
+                    {
+                        self.settings_scroll.scroll_to_item(index);
+                    }
                 } else if let Some(index) = self.tools.iter().position(|t| Some(tool_id(self.owner, t.action)) == id) {
                     self.tool_scroll.scroll_to_item(index);
                 }
@@ -216,8 +224,13 @@ impl Studio {
             HostIntent::Activate(id) if id == back(modal.unwrap_or(self.owner)) => ControlIntent::Dismiss,
             HostIntent::Activate(id) => {
                 if modal.is_none() {
+                    if self.nav.feature == Some(Panel::Settings) && id.owner == self.owner && id.control >= 50 {
+                        self.settings_edit(id, window, cx);
+                        return;
+                    }
                     if let Some(tab) = Inspector::ALL.into_iter().find(|tab| inspector_id(self.owner, *tab) == id) {
                         if self.nav.inspect(tab) {
+                            self.layout_generation = self.layout_generation.saturating_add(1);
                             cx.notify();
                         }
                         return;
@@ -267,6 +280,7 @@ impl Studio {
                 self.focus.close_modal(self.focus.stamp(), owner);
             }
         }
+        self.layout_generation = self.layout_generation.saturating_add(1);
         self.focus.sync_focus(window, cx);
         self.remeasure(window, cx);
     }
@@ -285,15 +299,20 @@ impl Studio {
             .items_center()
             .flex_shrink_0()
             .rounded_md()
-            .bg(rgb(if selected == Some(true) { CRIMSON } else { CHROME }))
+            .bg(rgb(if selected == Some(true) {
+                self.settings.theme.tokens().surface(SurfaceRole::Selected).hex()
+            } else {
+                self.settings.theme.tokens().surface(SurfaceRole::Chrome).hex()
+            }))
             .text_sm()
             .px_2()
             .py_1()
             .child(text.into());
         if binding.handle.is_some() {
-            base = base.cursor_pointer().hover(|style| style.bg(rgb(EDGE)));
+            let edge = self.settings.theme.tokens().edge(EdgeRole::Decorative).hex();
+            base = base.cursor_pointer().hover(move |style| style.bg(rgb(edge)));
         } else {
-            base = base.text_color(rgb(TOKENS.text(TextRole::Disabled).hex()));
+            base = base.text_color(rgb(self.settings.theme.tokens().text(TextRole::Disabled).hex()));
         }
         let choice = matches!(binding.control.scope, Scope::Modal(_)) && selected.is_some();
         let presentation = focus::Presentation {
@@ -301,10 +320,13 @@ impl Studio {
             selected: if choice { selected } else { None },
             disabled_description: disabled,
             colours: focus::FocusColours {
-                normal_edge: TOKENS
+                normal_edge: self
+                    .settings
+                    .theme
+                    .tokens()
                     .edge(if selected == Some(true) { EdgeRole::Selected } else { EdgeRole::Control })
                     .hex(),
-                focused_edge: TEAL,
+                focused_edge: self.settings.theme.tokens().edge(EdgeRole::Focus).hex(),
             },
         };
         focus::control(base, &binding, presentation, Self::access, Rc::new(Self::dispatch), cx).into_any_element()
@@ -346,7 +368,7 @@ impl Studio {
             .flex_col()
             .p_2()
             .gap_2()
-            .bg(rgb(PANEL))
+            .bg(rgb(self.settings.theme.tokens().surface(SurfaceRole::Panel).hex()))
             .child(div().flex().items_center().justify_between().child(label).child(self.button(
                 back(owner),
                 "Close",
@@ -373,8 +395,16 @@ impl Studio {
     }
 
     fn destination(&self, panel: Panel, cx: &Context<Self>) -> AnyElement {
-        let mut content =
-            div().size_full().min_h_0().min_w_0().overflow_hidden().bg(rgb(PANEL)).p_2().flex().flex_col().gap_2();
+        let mut content = div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(rgb(self.settings.theme.tokens().surface(SurfaceRole::Panel).hex()))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_2();
         if self.nav.page() == Page::Work && self.nav.layout.layout == Layout::Studio {
             let mut tabs = div().flex().gap_1();
             for inspector in Inspector::ALL {
@@ -394,7 +424,7 @@ impl Studio {
             content = content.child(div().text_sm().child(panel.label())).child(notice(
                 panel,
                 PanelNotice::Unavailable("No native controller"),
-                TOKENS.panel_tokens(),
+                self.settings.theme.tokens().panel_tokens(),
             ));
         }
         content.into_any_element()
@@ -414,7 +444,12 @@ impl Studio {
 
     fn viewport(&self, _cx: &Context<Self>) -> AnyElement {
         let status = self.status();
-        let area = div().flex_1().min_h_0().min_w_0().overflow_hidden().bg(rgb(WELL));
+        let area = div().size_full().min_h_0().min_w_0().overflow_hidden().bg(rgb(self
+            .settings
+            .theme
+            .tokens()
+            .surface(SurfaceRole::Recessed)
+            .hex()));
         #[cfg(feature = "native-viewport")]
         if let Some(link) = &self.canvas
             && !matches!(status, Status::Fatal(_) | Status::Closing)
@@ -435,14 +470,21 @@ impl Studio {
             .size_full();
             let id = studio_shell::canvas(self.owner);
             let Some(binding) = self.focus.binding(id) else {
-                return area.border_1().border_color(rgb(WELL)).child(canvas).into_any_element();
+                return area
+                    .border_1()
+                    .border_color(rgb(self.settings.theme.tokens().surface(SurfaceRole::Recessed).hex()))
+                    .child(canvas)
+                    .into_any_element();
             };
             let stamp = binding.stamp;
             let presentation = focus::Presentation {
                 role: Role::Group,
                 selected: None,
                 disabled_description: None,
-                colours: focus::FocusColours { normal_edge: WELL, focused_edge: TEAL },
+                colours: focus::FocusColours {
+                    normal_edge: self.settings.theme.tokens().surface(SurfaceRole::Recessed).hex(),
+                    focused_edge: self.settings.theme.tokens().edge(EdgeRole::Focus).hex(),
+                },
             };
             return focus::control(area, &binding, presentation, Self::access, Rc::new(Self::dispatch), _cx)
                 .on_mouse_down(
@@ -470,40 +512,126 @@ impl Studio {
             .items_center()
             .gap_2()
             .child(div().text_xl().child(status.label()))
-            .child(div().text_sm().text_color(rgb(MUTED)).child(status.detail()))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(self.settings.theme.tokens().text(TextRole::Secondary).hex()))
+                    .child(status.detail()),
+            )
             .into_any_element()
     }
 
-    fn work(&self, plan: LayoutPlan, cx: &Context<Self>) -> AnyElement {
-        let mut row = div().flex().flex_1().min_h_0().min_w_0();
-        if plan.rail_width != 0 {
-            let rail = div().w(px(plan.rail_width as f32)).flex_shrink_0().bg(rgb(PANEL)).overflow_hidden();
-            row = row.child(if let Some(tools) = self.panel_view(Panel::Tools) {
-                rail.child(tools)
+    fn dock_plan(&self, window: &Window) -> Option<DockPlan> {
+        let size = window.viewport_size();
+        self.settings.plan(
+            self.nav.layout,
+            ResizeStamp {
+                document: self.owner.0.get(),
+                layout: self.layout_generation,
+                geometry: self.geometry_generation,
+            },
+            f32::from(size.width),
+            f32::from(size.height) - HEADER - FOOTER,
+        )
+    }
+
+    fn settings_edit(&mut self, id: FocusId, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() || self.services.busy() || self.focus.focused() != Some(id) {
+            return;
+        }
+        let Some(plan) = self.dock_plan(window) else { return };
+        let Some(row) =
+            self.settings.rows(self.owner, &plan).into_iter().find(|r| r.control.id == id && r.control.enabled)
+        else {
+            return;
+        };
+        match row.edit {
+            Edit::Save(field) => {
+                if self.save.is_some() {
+                    return;
+                }
+                let Some(publication) = self.settings.publish(field, self.nav.layout) else { return };
+                let task = cx.background_executor().spawn(async move { publication.execute() });
+                self.save = Some(cx.spawn_in(window, async move |weak, app| {
+                    let (prefs, feedback) = task.await;
+                    let _ = weak.update_in(app, |view, _, cx| {
+                        view.settings.returned(prefs);
+                        view.save = None;
+                        view.feedback = feedback;
+                        cx.notify();
+                    });
+                }));
+            }
+            edit => {
+                if self.settings.apply(edit, &plan) {
+                    self.layout_generation = self.layout_generation.saturating_add(1);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn settings_view(&self, plan: &DockPlan, cx: &Context<Self>) -> AnyElement {
+        let label = if self.save.is_some() {
+            "Saving preferences…"
+        } else if self.settings.can_save() {
+            "Choose which settings to save"
+        } else {
+            "Changes apply to this window"
+        };
+        let mut list = div()
+            .id("studio-preferences")
+            .role(Role::Group)
+            .aria_label("Workspace settings")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .flex_1()
+            .items_start()
+            .gap_2()
+            .p_3()
+            .overflow_y_scroll()
+            .track_scroll(&self.settings_scroll);
+        for row in self.settings.rows(self.owner, plan) {
+            let text = if row.selected == Some(true) {
+                format!("{} · Current", row.control.label)
             } else {
-                rail.flex()
-                    .flex_col()
-                    .items_center()
-                    .pt_3()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Tools")
-                    .child("Offline")
-            });
+                row.control.label
+            };
+            list = list.child(self.button(
+                row.control.id,
+                text,
+                row.selected,
+                (!row.control.enabled).then_some("Dock limit reached"),
+                cx,
+            ));
         }
-        if let Some(dock) = plan.left {
-            row = row.child(div().w(px(dock.extent as f32)).flex_shrink_0().child(self.destination(dock.panel, cx)));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(self.settings.theme.tokens().surface(SurfaceRole::Panel).hex()))
+            .child(div().px_3().pt_2().text_sm().child(label))
+            .child(list)
+            .into_any_element()
+    }
+
+    fn work(&self, dock: &DockPlan, cx: &Context<Self>) -> AnyElement {
+        let bound = dock.bind(|request| {
+            Some(match request.slot {
+                Slot::Canvas => SlotContent::Available(self.viewport(cx)),
+                Slot::ToolsRail => match self.panel_view(Panel::Tools) {
+                    Some(view) => SlotContent::Available(view.into_any_element()),
+                    None => SlotContent::Unavailable("Offline"),
+                },
+                Slot::Dock(target) => SlotContent::Available(self.destination(target.panel, cx)),
+            })
+        });
+        match bound {
+            Ok(bound) => compose(bound, self.settings.theme.tokens(), |_| None).into_any_element(),
+            Err(_) => div().id("dock-error").role(Role::Alert).child("Workspace unavailable").into_any_element(),
         }
-        row = row.child(self.viewport(cx));
-        if let Some(dock) = plan.right {
-            row = row.child(div().w(px(dock.extent as f32)).flex_shrink_0().child(self.destination(dock.panel, cx)));
-        }
-        let mut body = div().flex_1().min_h_0().flex().flex_col().child(row);
-        if let Some(deck) = plan.bottom {
-            body = body.child(div().h(px(deck.extent as f32)).flex_shrink_0().child(self.destination(deck.panel, cx)));
-        }
-        body.into_any_element()
     }
 }
 
@@ -512,14 +640,22 @@ impl Render for Studio {
         let size = window.viewport_size();
         let width = f32::from(size.width);
         let height = f32::from(size.height);
-        let (plan, geometry) = self.nav.plan(width, height - HEADER - FOOTER);
+        let Some(dock) = self.dock_plan(window) else {
+            self.deactivate();
+            return div().id("layout-error").role(Role::Alert).child("Workspace bounds unavailable").into_any_element();
+        };
+        let plan = dock.layout_plan();
+        let geometry = ControlGeometry::for_body(dock.context().width, dock.context().height);
         let status = self.status();
         let live = matches!(status, Status::Connected);
         #[cfg(feature = "native-viewport")]
         self.refresh_tools(width, window);
-        let entries = self
+        let mut entries = self
             .nav
             .controls(self.owner, self.focus.scope(), plan, live, &self.tools, |panel| self.availability(panel));
+        if self.nav.feature == Some(Panel::Settings) {
+            entries.extend(self.settings.rows(self.owner, &dock).into_iter().map(|r| r.control));
+        }
         let before = self.focus.focused();
         self.frame = self.frame.saturating_add(1);
         if self.focus.replace_frame(self.frame, entries, cx).is_err() {
@@ -553,11 +689,14 @@ impl Render for Studio {
                     .gap_2()
                     .items_center()
                     .border_b_1()
-                    .border_color(rgb(EDGE));
+                    .border_color(rgb(self.settings.theme.tokens().edge(EdgeRole::Decorative).hex()));
                 if width >= 660. {
-                    title = title
-                        .child(div().text_xl().child("Menrva"))
-                        .child(div().text_xs().text_color(rgb(TEAL)).child("GPUI"));
+                    title = title.child(div().text_xl().child("Menrva")).child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(self.settings.theme.tokens().edge(EdgeRole::Focus).hex()))
+                            .child("GPUI"),
+                    );
                 }
                 let label = if geometry.compact {
                     "Workspace".to_owned()
@@ -606,22 +745,25 @@ impl Render for Studio {
                     .gap_3()
                     .items_center()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(self.settings.theme.tokens().text(TextRole::Secondary).hex()))
                     .border_t_1()
-                    .border_color(rgb(EDGE))
+                    .border_color(rgb(self.settings.theme.tokens().edge(EdgeRole::Decorative).hex()))
                     .aria_label(status.label())
                     .aria_description(status.detail())
                     .child(status.label());
-                let colours = menrva_gpui_experiment::studio_theme::native::workspace_colours(TOKENS);
+                let colours =
+                    menrva_gpui_experiment::studio_theme::native::workspace_colours(self.settings.theme.tokens());
                 if let Some(feedback) = controls::feedback(self.feedback, colours) {
                     footer = footer.child(feedback);
                 } else if width >= 660. {
                     footer = footer.child(self.message.unwrap_or("Command search unavailable"));
                 }
-                let body = if let Some(panel) = self.nav.feature {
+                let body = if self.nav.feature == Some(Panel::Settings) {
+                    self.settings_view(&dock, cx)
+                } else if let Some(panel) = self.nav.feature {
                     div().flex_1().min_h_0().child(self.destination(panel, cx)).into_any_element()
                 } else {
-                    self.work(plan, cx)
+                    self.work(&dock, cx)
                 };
                 div()
                     .id("studio")
@@ -636,7 +778,9 @@ impl Render for Studio {
         };
         // Scope alone is never permission to infer or execute a command.
         focus::capture_keys(
-            root.overflow_hidden().bg(rgb(CHROME)).text_color(rgb(INK)),
+            root.overflow_hidden()
+                .bg(rgb(self.settings.theme.tokens().surface(SurfaceRole::Chrome).hex()))
+                .text_color(rgb(self.settings.theme.tokens().text(TextRole::Primary).hex())),
             self.focus.stamp(),
             Self::access,
             |_, _| KeyPolicy::default(),
@@ -1754,7 +1898,15 @@ pub mod native {
 
 fn main() -> std::process::ExitCode {
     use std::cell::Cell;
-    let requested = match studio_shell::developer::target(std::env::args_os().skip(1)) {
+    let (settings_path, args) = match settings::parse(std::env::args_os().skip(1)) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("Menrva GPUI: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let restored = settings_path.as_deref().map(settings::load);
+    let requested = match studio_shell::developer::target(args) {
         Ok(requested) => requested,
         Err(error) => {
             eprintln!("Menrva GPUI: {error}");
@@ -1785,7 +1937,7 @@ fn main() -> std::process::ExitCode {
         };
         let opening = app.open_window(options, move |window, app| {
             app.new(|cx| {
-                let studio = Studio::new(window, cx, None);
+                let studio = Studio::new(window, cx, restored);
                 #[cfg(all(feature = "native-viewport", unix))]
                 let mut studio = studio;
                 #[cfg(all(feature = "native-viewport", unix))]
