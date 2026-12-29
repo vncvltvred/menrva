@@ -1271,3 +1271,71 @@ mod terminal_tests {
         Ok(())
     }
 }
+
+/// A mounted panel cannot mint a canvas, shell button or modal identity.
+/// A disabled description stays discoverable but gets no activation path.
+pub struct PanelFrame {
+    pub panel: Panel,
+    pub owner: OwnerEpoch,
+    rows: Vec<Control>,
+}
+
+impl PanelFrame {
+    pub fn checked(panel: Panel, owner: OwnerEpoch, rows: Vec<Control>) -> Option<Self> {
+        let mut ids = std::collections::BTreeSet::new();
+        if rows.iter().any(|c| {
+            c.id.owner != owner
+                || !ids.insert(c.id)
+                || c.scope != Scope::Workspace
+                || c.role == Role::Canvas
+                || c.label.trim().is_empty()
+                || c.label_key.trim().is_empty()
+        }) {
+            return None;
+        }
+        Some(Self { panel, owner, rows })
+    }
+    pub fn rows(&self) -> &[Control] {
+        &self.rows
+    }
+    pub fn target(&self, id: FocusId) -> Option<&Control> {
+        self.rows.iter().find(|c| c.id == id && c.enabled && c.visible)
+    }
+}
+
+#[cfg(test)]
+mod panel_tests {
+    use super::*;
+    use std::num::NonZeroU64;
+    #[test]
+    fn mounted_panels_cannot_alias_the_workspace_or_activate_stale_handles() -> Result<(), &'static str> {
+        use menrva_gpui_experiment::{
+            focus_accessibility::Origin,
+            native_focus::state::{Registry, Route},
+        };
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let other = OwnerEpoch(NonZeroU64::MAX);
+        let row = button(back(owner), Scope::Workspace, "Layer", 10);
+        for malformed in [
+            vec![row.clone(), row.clone()],
+            vec![Control { role: Role::Canvas, ..row.clone() }],
+            vec![Control { scope: Scope::Modal(owner), ..row.clone() }],
+            vec![Control { id: back(other), ..row.clone() }],
+        ] {
+            assert!(PanelFrame::checked(Panel::Layers, owner, malformed).is_none());
+        }
+        let first = PanelFrame::checked(Panel::Layers, owner, vec![row.clone()]).ok_or("first panel")?;
+        let mut focus = Registry::default();
+        focus.set_active(true);
+        focus.replace_frame(1, first.rows().to_vec(), |c| c.id).map_err(|_| "register panel")?;
+        let stale = focus.stamp();
+        assert!(matches!(focus.pointer_or_assistive(stale, row.id, Origin::Pointer), Route::Activate(_)));
+        let disabled = PanelFrame::checked(Panel::Layers, owner, vec![Control { enabled: false, ..row.clone() }])
+            .ok_or("disabled panel")?;
+        assert!(disabled.target(row.id).is_none());
+        focus.replace_frame(2, disabled.rows().to_vec(), |c| c.id).map_err(|_| "disable panel")?;
+        assert_eq!(focus.pointer_or_assistive(stale, row.id, Origin::Pointer), Route::Consume);
+        assert_eq!(focus.pointer_or_assistive(focus.stamp(), row.id, Origin::Assistive), Route::Consume);
+        Ok(())
+    }
+}

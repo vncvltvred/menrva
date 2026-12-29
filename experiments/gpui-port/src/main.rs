@@ -48,6 +48,8 @@ pub struct Studio {
     _subscriptions: Vec<Subscription>,
     gallery: Option<AnyView>,
     #[cfg(feature = "native-viewport")]
+    mounts: Vec<native::Mount>,
+    #[cfg(feature = "native-viewport")]
     canvas: Option<native::Connection>,
     #[cfg(feature = "native-viewport")]
     canvas_observers: Option<(gpui::FocusHandle, Subscription, Subscription)>,
@@ -103,6 +105,8 @@ impl Studio {
             feedback,
             _subscriptions: subscriptions,
             gallery: None,
+            #[cfg(feature = "native-viewport")]
+            mounts: Vec::new(),
             #[cfg(feature = "native-viewport")]
             canvas: None,
             #[cfg(feature = "native-viewport")]
@@ -189,7 +193,15 @@ impl Studio {
     }
 
     fn availability(&self, panel: Panel) -> Availability {
-        if panel == Panel::Settings || self.panel_view(panel).is_some() {
+        #[cfg(feature = "native-viewport")]
+        if self.controller(panel).is_some() {
+            return Availability::Available;
+        }
+        if panel == Panel::Settings
+            || (panel == Panel::Files
+                && self.gallery.is_some()
+                && !matches!(self.status(), Status::Closing | Status::Fatal(_)))
+        {
             Availability::Available
         } else {
             Availability::Unavailable("No native controller")
@@ -197,6 +209,10 @@ impl Studio {
     }
 
     fn local_key(&mut self, _id: FocusId, event: &KeyDownEvent, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        #[cfg(feature = "native-viewport")]
+        if self.focus.scope() == Scope::Workspace {
+            return self.panel_event(_id, native::PanelEvent::LocalKey(event), _window, _cx);
+        }
         let Scope::Modal(owner) = self.focus.scope() else { return false };
         let key = &event.keystroke;
         let m = key.modifiers;
@@ -237,6 +253,13 @@ impl Studio {
                 } else if let Some(index) = self.tools.iter().position(|t| Some(tool_id(self.owner, t.action)) == id) {
                     self.tool_scroll.scroll_to_item(index);
                 }
+                #[cfg(feature = "native-viewport")]
+                if let Some(id) = id
+                    && modal.is_none()
+                    && id.owner != self.owner
+                {
+                    self.panel_event(id, native::PanelEvent::Focused, window, cx);
+                }
                 self.focus_changed(window, cx);
                 return;
             }
@@ -245,6 +268,11 @@ impl Studio {
             HostIntent::Activate(id) if id == back(modal.unwrap_or(self.owner)) => ControlIntent::Dismiss,
             HostIntent::Activate(id) => {
                 if modal.is_none() {
+                    #[cfg(feature = "native-viewport")]
+                    if id.owner != self.owner {
+                        self.panel_event(id, native::PanelEvent::Activate, window, cx);
+                        return;
+                    }
                     #[cfg(all(feature = "native-viewport", unix))]
                     if let Some(action) =
                         studio_shell::launch::Action::resolve(self.owner, id, self.nav.page(), self.status())
@@ -408,16 +436,23 @@ impl Studio {
             .into_any_element()
     }
 
-    fn panel_view(&self, panel: Panel) -> Option<AnyView> {
+    fn panel_view(&self, panel: Panel, _cx: &Context<Self>) -> Option<AnyElement> {
         if matches!(self.status(), Status::Closing | Status::Fatal(_)) {
             return None;
         }
         if panel == Panel::Files {
-            return self.gallery.clone();
+            return self.gallery.clone().map(IntoElement::into_any_element);
         }
         #[cfg(feature = "native-viewport")]
-        if let Some(link) = &self.canvas {
-            return link.host.panel(panel);
+        if let Some(mount) = self.mounts.iter().find(|m| m.frame.panel == panel) {
+            let bindings = mount
+                .frame
+                .rows()
+                .iter()
+                .filter(|row| row.visible)
+                .map(|row| self.focus.binding(row.id))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(mount.controller.render(native::PanelBindings { token: mount.token, bindings, cx: _cx }));
         }
         None
     }
@@ -446,7 +481,7 @@ impl Studio {
             }
             content = content.child(tabs);
         }
-        if let Some(view) = self.panel_view(panel) {
+        if let Some(view) = self.panel_view(panel, cx) {
             content = content.child(view);
         } else {
             content = content.child(div().text_sm().child(panel.label())).child(notice(
@@ -671,8 +706,8 @@ impl Studio {
         let bound = dock.bind(|request| {
             Some(match request.slot {
                 Slot::Canvas => SlotContent::Available(self.viewport(cx)),
-                Slot::ToolsRail => match self.panel_view(Panel::Tools) {
-                    Some(view) => SlotContent::Available(view.into_any_element()),
+                Slot::ToolsRail => match self.panel_view(Panel::Tools, cx) {
+                    Some(view) => SlotContent::Available(view),
                     None => SlotContent::Unavailable("Offline"),
                 },
                 Slot::Dock(target) => SlotContent::Available(self.destination(target.panel, cx)),
@@ -721,6 +756,8 @@ impl Render for Studio {
         if status == Status::Disconnected && self.nav.feature.is_none() {
             entries.extend(studio_shell::launch::Action::ALL.map(|action| action.control(self.owner)));
         }
+        #[cfg(feature = "native-viewport")]
+        self.register_panels(&dock, &mut entries);
         let before = self.focus.focused();
         self.frame = self.frame.saturating_add(1);
         if self.focus.replace_frame(self.frame, entries, cx).is_err() {
@@ -902,6 +939,123 @@ pub mod native {
         }
     }
 
+    use menrva_gpui_experiment::focus_accessibility::Control as PanelControl;
+
+    pub enum PanelEvent<'a> {
+        Focused,
+        Activate,
+        LocalKey(&'a KeyDownEvent),
+    }
+
+    /// Return one stable controller per document and panel. A remount gets
+    /// a fresh epoch. Register only controls actually rendered by this owner.
+    pub trait MountedPanel {
+        fn panel(&self) -> Panel;
+        fn controls(&self, owner: OwnerEpoch) -> Vec<PanelControl>;
+        fn render(&self, parts: PanelBindings<'_>) -> AnyElement;
+        fn dispatch(
+            &self,
+            token: SessionToken,
+            id: FocusId,
+            event: PanelEvent<'_>,
+            window: &mut Window,
+            app: &mut App,
+        ) -> bool;
+    }
+
+    pub struct PanelBindings<'a> {
+        pub token: SessionToken,
+        pub bindings: Vec<focus::Binding<gpui::FocusHandle>>,
+        pub(super) cx: &'a Context<'a, Studio>,
+    }
+
+    impl PanelBindings<'_> {
+        /// Use this for actionable controls, and the supplied registry
+        /// handle for text/composite children. No private Tab or Enter map.
+        pub fn button(
+            &self,
+            id: FocusId,
+            base: gpui::Div,
+            style: focus::Presentation<'_>,
+        ) -> Option<gpui::Stateful<gpui::Div>> {
+            let binding = self.bindings.iter().find(|b| b.control.id == id && b.control.role.activates())?;
+            Some(focus::control(base, binding, style, Studio::access, Rc::new(Studio::dispatch), self.cx))
+        }
+    }
+
+    pub(super) struct Mount {
+        pub(super) frame: studio_shell::PanelFrame,
+        pub(super) token: SessionToken,
+        pub(super) controller: Rc<dyn MountedPanel>,
+    }
+
+    impl Studio {
+        pub(super) fn controller(&self, panel: Panel) -> Option<Rc<dyn MountedPanel>> {
+            if matches!(panel, Panel::Settings | Panel::Files) {
+                return None;
+            }
+            let link = self.canvas.as_ref().filter(|l| l.gate.status() == Status::Connected)?;
+            link.host.panel(panel).filter(|p| p.panel() == panel)
+        }
+
+        pub(super) fn register_panels(&mut self, dock: &DockPlan, entries: &mut Vec<PanelControl>) {
+            let previous = std::mem::take(&mut self.mounts);
+            let Some(token) = self.canvas.as_ref().map(|l| l.token) else { return };
+            let visible = if let Some(panel) = self.nav.feature {
+                vec![panel]
+            } else {
+                dock.slots().iter().filter_map(|r| r.slot.panel()).collect()
+            };
+            for panel in visible {
+                let Some(controller) = self.controller(panel) else { continue };
+                let owner = if let Some(existing) = previous
+                    .iter()
+                    .find(|m| m.token == token && m.frame.panel == panel && Rc::ptr_eq(&m.controller, &controller))
+                {
+                    existing.frame.owner
+                } else {
+                    let Some(next) = self.epoch.checked_add(1) else { continue };
+                    self.epoch = next;
+                    OwnerEpoch(next)
+                };
+                let Some(frame) = studio_shell::PanelFrame::checked(panel, owner, controller.controls(owner)) else {
+                    continue;
+                };
+                entries.extend_from_slice(frame.rows());
+                self.mounts.push(Mount { frame, controller, token });
+            }
+        }
+
+        pub(super) fn panel_event(
+            &self,
+            id: FocusId,
+            event: PanelEvent<'_>,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> bool {
+            if !window.is_window_active()
+                || self.services.busy()
+                || window.has_active_prompt()
+                || self.focus.scope() != Scope::Workspace
+                || self.focus.focused() != Some(id)
+            {
+                return false;
+            }
+            let Some(m) = self.mounts.iter().find(|m| m.frame.target(id).is_some()) else { return false };
+            if self.canvas.as_ref().map(|l| l.token) != Some(m.token)
+                || !self.controller(m.frame.panel).is_some_and(|p| Rc::ptr_eq(&p, &m.controller))
+                || m.controller.controls(m.frame.owner) != m.frame.rows()
+            {
+                return false;
+            }
+            let consumed = m.controller.dispatch(m.token, id, event, window, cx);
+            if consumed {
+                cx.notify();
+            }
+            consumed
+        }
+    }
+
     pub trait Host: ToolbarHost<SessionToken> {
         /// Exactly one NativeInput per native window. Hardware event readers
         /// use this same epoch and capture owner. No GPUI mouse promotion.
@@ -922,7 +1076,7 @@ pub mod native {
         /// Recheck the exact review, release frame resources and commit only
         /// Next::Close with settled host work. Report the outcome once.
         fn commit_close(&mut self, stamp: Stamp, leave: Leave);
-        fn panel(&self, panel: Panel) -> Option<AnyView>;
+        fn panel(&self, panel: Panel) -> Option<Rc<dyn MountedPanel>>;
     }
 
     pub struct Connection {
@@ -1055,6 +1209,7 @@ pub mod native {
             self.epoch = self.epoch.saturating_add(1);
             self.owner = OwnerEpoch(self.epoch);
             self.canvas_observers = None;
+            self.mounts.clear();
             self.tools.clear();
             self.message = None;
         }
@@ -1838,7 +1993,7 @@ pub mod native {
             fn commit_close(&mut self, stamp: Stamp, leave: Leave) {
                 self.port.borrow_mut().control(stamp.token(), Control::Commit(stamp, leave));
             }
-            fn panel(&self, _: Panel) -> Option<AnyView> {
+            fn panel(&self, _: Panel) -> Option<Rc<dyn MountedPanel>> {
                 None
             }
         }
