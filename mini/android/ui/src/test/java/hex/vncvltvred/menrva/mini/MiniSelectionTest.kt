@@ -7,6 +7,7 @@ import hex.vncvltvred.menrva.core.SelectTouch
 import hex.vncvltvred.menrva.core.SelectionDisplay
 import hex.vncvltvred.menrva.core.SelectionJoin
 import hex.vncvltvred.menrva.core.TouchCommand
+import hex.vncvltvred.menrva.core.WandSource
 import hex.vncvltvred.menrva.ui.SelectionMarks
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -30,6 +31,7 @@ class MiniSelectionTest {
     /** A canvas whose selection tool behaves as the core's does (its select_finger_tests.rs), noting what is asked of it. */
     private class Canvas {
         val calls = mutableListOf<String>()
+        val wandOptions = mutableListOf<Pair<WandSource, Int>>()
         var view = listOf(1f, 0f, 0f, 1f, 0f, 0f)
         var how: SelectTouch? = null
         var look: SelectionDisplay? = null
@@ -52,8 +54,14 @@ class MiniSelectionTest {
         private fun onScreen(p: List<Float>) = p.chunked(2).flatMap { (x, y) -> canvasToWindow(x, y, view).let { listOf(it.x, it.y) } }
 
         val session = Proxy.newProxyInstance(CanvasSessionInterface::class.java.classLoader, arrayOf(CanvasSessionInterface::class.java)) { _, m, args ->
-            calls += m.name
-            when (m.name) {
+            // The unsigned gap gives setWandOptions a JVM suffix and arrives as an Int.
+            val name = m.name.substringBefore('-')
+            calls += name
+            when (name) {
+                "setWandOptions" -> {
+                    wandOptions += (args[0] as WandSource) to (args[1] as Int)
+                    null
+                }
                 "setTouchSelecting" -> {
                     how = args[0] as SelectTouch?
                     // the core lets go of a path still open when the tool is told closed
@@ -115,6 +123,26 @@ class MiniSelectionTest {
     }
 
     private fun open() = tool.begin(canvas.session)
+
+    @Test
+    fun wandOptionsFollowTheSourceAndClampedGapWhenReopened() {
+        open()
+        tool.chooseWandGap(12)
+        tool.chooseWandSource(WandSource.ACTIVE_LAYER)
+        tool.chooseWandGap(-1)
+        tool.end()
+        open()
+        assertEquals(
+            listOf(
+                WandSource.AUTOMATIC to 0,
+                WandSource.AUTOMATIC to 8,
+                WandSource.ACTIVE_LAYER to 8,
+                WandSource.ACTIVE_LAYER to 0,
+                WandSource.ACTIVE_LAYER to 0,
+            ),
+            canvas.wandOptions,
+        )
+    }
 
     private val lasso = listOf(10f, 10f, 90f, 10f, 90f, 60f)
 
