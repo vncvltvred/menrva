@@ -351,6 +351,130 @@ fn unavailable_declared_outside_paint_refuses_editing_but_preserves_exact_galler
     crate::storage::simulated::fresh();
 }
 
+#[test]
+fn failed_off_canvas_transform_readback_refuses_whole_save_and_preserves_exact_retry() {
+    use std::sync::atomic::Ordering;
+    let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::storage::simulated::fresh();
+    let gpu = Gpu::headless().unwrap();
+    let side = 64;
+    let dir = std::env::temp_dir().join(format!("menrva-outside-save-refusal-{}", crate::gallery::fresh_name()));
+    let s = CanvasSession::new(side, side);
+    show(&s, &gpu, side);
+    let layer = {
+        let mut st = s.shared.lock();
+        let layer = st.doc.current();
+        st.canvas.as_mut().unwrap().put_layer_region(layer, 18, 18, 8, 8, [220, 60, 10, 255].repeat(64));
+        layer
+    };
+    s.set_keep_off_canvas_paint(true);
+    s.transform_begin().unwrap();
+    s.transform_grab(TransformHandle::Move, 22.0, 22.0);
+    s.transform_drag(63.0, 22.0).unwrap();
+    s.transform_release().unwrap();
+    s.transform_end(true);
+    let original = {
+        let st = s.shared.lock();
+        Arc::clone(st.doc.layer(layer).unwrap().outside.as_ref().unwrap())
+    };
+    let hidden = original.encode().unwrap();
+    let hash = original.hash(crate::project::pixels_hash).unwrap().unwrap();
+    assert!(hidden.len() > 4);
+    let visible = layer_rgba(&s, layer.0);
+    s.save(text(&dir)).unwrap();
+    let edits_saved = s.edits_saved();
+    let marker = dir.join("artwork.json");
+    let png = crate::project::layer_path(&dir, layer);
+    let outside = dir.join("layers").join(format!("{}-{hash:016x}.outside", layer.0));
+    let previous = dir.join(crate::previous::FOLDER);
+    let prior_document = std::fs::read(&marker).unwrap();
+    let prior_png = std::fs::read(&png).unwrap();
+    let prior_thumb = std::fs::read(dir.join("thumbnail.png")).unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), hidden);
+    assert!(!previous.exists());
+
+    // Real new visible paint remains unsaved, while the shared producer's
+    // actual error value is injected into the layer's off-canvas owner.
+    stroke_across(&s, 38.0, 12.0, 47.0);
+    let changed = layer_rgba(&s, layer.0);
+    assert_ne!(visible, changed);
+    assert!(s.set_name("New visible paint, failed outside readback".into())); // i18n: literal — native fixture title
+    let edited = s.edits();
+    assert_ne!(edits_saved, Some(edited));
+    let failed = Arc::new(menrva_engine::outside::Paint::pending(1));
+    // This is the same Pending→Err completion the GPU readback worker
+    // publishes. Deliberately use misleading disk-full-like words to
+    // ensure a producer read failure never authorizes history deletion.
+    failed.finish(Err("off-canvas readback refused: no space left".into())); // i18n: literal — native fixture diagnostic
+    assert!(failed.hash(crate::project::pixels_hash).is_err());
+    {
+        let mut st = s.shared.lock();
+        assert!(Arc::ptr_eq(st.doc.layer(layer).unwrap().outside.as_ref().unwrap(), &original));
+        st.doc.set_outside(layer, Some(failed.clone()));
+    }
+    s.shared.previous_due.store(crate::previous::DUE_OPENED, Ordering::Relaxed);
+    let mut bytes_before = std::collections::BTreeMap::new();
+    fn inventory(dir: &Path, at: &Path, files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if at == dir
+                && !matches!(
+                    entry.file_name().to_str(),
+                    Some("artwork.json" | "thumbnail.png" | "layers" | "history" | "previous")
+                )
+            {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                inventory(dir, &path, files);
+            } else {
+                files.insert(path.strip_prefix(dir).unwrap().to_path_buf(), std::fs::read(path).unwrap());
+            }
+        }
+    }
+    inventory(&dir, &dir, &mut bytes_before);
+    assert!(s.save(text(&dir)).is_err());
+    assert_eq!(s.edits_saved(), edits_saved);
+    assert_eq!(s.shared.previous_due.load(Ordering::Relaxed), crate::previous::DUE_OPENED);
+    assert!(!crate::storage::full());
+    assert!(!previous.exists());
+    let mut after = std::collections::BTreeMap::new();
+    inventory(&dir, &dir, &mut after);
+    assert_eq!(after, bytes_before);
+    assert!(Arc::ptr_eq(s.shared.lock().doc.layer(layer).unwrap().outside.as_ref().unwrap(), &failed));
+    assert_eq!(layer_rgba(&s, layer.0), changed);
+
+    // A completed Err is immutable, not something a retry may reinterpret
+    // as no paint. Explicitly restore the original valid retained owner
+    // (simulating a user restoring the real successfully read transform).
+    assert!(s.save(text(&dir)).is_err());
+    assert_eq!(std::fs::read(&marker).unwrap(), prior_document);
+    assert_eq!(std::fs::read(&png).unwrap(), prior_png);
+    assert_eq!(std::fs::read(dir.join("thumbnail.png")).unwrap(), prior_thumb);
+    assert_eq!(std::fs::read(&outside).unwrap(), hidden);
+    {
+        let mut st = s.shared.lock();
+        st.doc.set_outside(layer, Some(original));
+    }
+    s.save(text(&dir)).unwrap();
+    assert_eq!(s.edits_saved(), Some(edited));
+    assert_eq!(s.shared.previous_due.load(Ordering::Relaxed), crate::previous::NOT_DUE);
+    assert_eq!(std::fs::read(&outside).unwrap(), hidden);
+    assert_eq!(std::fs::read(previous.join("artwork.json")).unwrap(), prior_document);
+    assert_eq!(std::fs::read(previous.join("layers").join(outside.file_name().unwrap())).unwrap(), hidden);
+    assert_ne!(std::fs::read(&marker).unwrap(), prior_document);
+    assert_ne!(std::fs::read(&png).unwrap(), prior_png);
+    drop(s);
+    let reopened = opened(&dir, None, &gpu, side);
+    assert_eq!(layer_rgba(&reopened, layer.0), changed);
+    assert_eq!(reopened.shared.lock().doc.layer(layer).unwrap().outside.as_ref().unwrap().encode().unwrap(), hidden);
+    drop(reopened);
+    assert_eq!(gpu.errors(), 0, "GPU validation errors");
+    std::fs::remove_dir_all(&dir).unwrap();
+    crate::storage::simulated::fresh();
+}
+
 /// What a session shows: each layer's pixels, a vector layer's items, and the paint it keeps off the
 /// canvas (by its hash).
 pub(super) type Look = Vec<(u64, Vec<u8>, Option<Vec<crate::plugin_layers::Item>>, Option<u64>)>;

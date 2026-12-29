@@ -1333,20 +1333,34 @@ fn write_or_keep_changed(
     let only_laid = laid != saved.laid && saved.changed.as_ref().is_some_and(|(at, was, _)| at == dir && *was == count);
     let document = dir.join("artwork.json");
     let edited = only_laid.then(|| fs::metadata(&document).and_then(|m| m.modified()).ok()).flatten();
-    // the version the folder holds kept first, once a run and before a canvas-wide change, so a
-    // save that writes something wrong can be undone from the gallery (see `previous.rs`); one
-    // that can't be kept never holds up the save
-    let due = session.shared.previous_due.swap(crate::previous::NOT_DUE, std::sync::atomic::Ordering::Relaxed);
-    if let Some(why) = crate::previous::due_why(due) {
-        if let Err(e) = crate::previous::keep(dir, why) {
-            log::warn!("keeping the artwork's previous version: {e}");
+    // A finished transform may still be waiting for its off-canvas
+    // tiles. Refusal is not an empty tile set: the snapshot cannot replace
+    // the saved layer or prune its previous paint in that state. Admit the
+    // actual captured document outside the canvas hold, before consuming
+    // the previous-version request or starting any artwork writes.
+    // Paint caches a successful hash; the writer's hash check reuses it.
+    let outside = snapshot.file.document.layers().iter().filter_map(|l| l.outside.as_ref()).try_for_each(|paint| {
+        paint.hash(pixels_hash).map(|_| ()).map_err(|e| file_error(crate::message!("writing off-canvas paint"), e))
+    });
+    let outside_admitted = outside.is_ok();
+    let result = outside.and_then(|()| {
+        // the version the folder holds kept first, once a run and before a canvas-wide change, so a
+        // save that writes something wrong can be undone from the gallery (see `previous.rs`); one
+        // that can't be kept never holds up the save
+        let due = session.shared.previous_due.swap(crate::previous::NOT_DUE, std::sync::atomic::Ordering::Relaxed);
+        if let Some(why) = crate::previous::due_why(due) {
+            if let Err(e) = crate::previous::keep(dir, why) {
+                log::warn!("keeping the artwork's previous version: {e}");
+            }
+            saved.history.previous_changed();
         }
-        saved.history.previous_changed();
-    }
-    let result = write_artwork(saved, dir, snapshot);
+        write_artwork(saved, dir, snapshot)
+    });
+    // A producer's failed read is not disk exhaustion, even if its error
+    // happens to contain similar words. Keep prior versions and history.
     // the storage too full for the save: the kept version goes (it holds files the save lets go
     // of), and the undo history, so the next save has the room this one would have had without them
-    if result.as_ref().is_err_and(|e| crate::storage::says_full(&e.to_string())) {
+    if outside_admitted && result.as_ref().is_err_and(|e| crate::storage::says_full(&e.to_string())) {
         if crate::previous::forget(dir) {
             log::warn!("the storage is full: the artwork's previous version let go");
             saved.history.previous_changed();
@@ -1370,7 +1384,9 @@ fn write_or_keep_changed(
     {
         session.shared.lock().restore_save_changed(owner, changed);
     }
-    session.note_room(&result);
+    if outside_admitted {
+        session.note_room(&result);
+    }
     if result.is_ok() {
         session.folder_saved(dir, notice);
     }
@@ -2445,21 +2461,19 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             });
             stage(written, path, None, &mut staged)?;
         }
-        // each layer's paint kept off the canvas (one that couldn't be read back from the GPU is
-        // left out, never the artwork with it)
+        // Each layer's admitted off-canvas paint. A confirmed empty
+        // tile set is distinct from any failed hash or encoded read.
         for layer in file.document.layers() {
             if let Some(paint) = &layer.outside {
-                let hash = match paint.hash(pixels_hash) {
-                    Ok(Some(hash)) => hash,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        log::warn!("layer {}'s paint off the canvas left out: {e}", layer.id.0);
-                        continue;
-                    }
+                let Some(hash) =
+                    paint.hash(pixels_hash).map_err(|e| file_error(crate::message!("writing off-canvas paint"), e))?
+                else {
+                    continue;
                 };
                 let path = outside_path(dir, layer.id, hash);
                 if !path.is_file() {
-                    let Ok(bytes) = paint.encode() else { continue };
+                    let bytes =
+                        paint.encode().map_err(|e| file_error(crate::message!("writing off-canvas paint"), e))?;
                     let written = stage_beside(&path, first_ordinal, |_, out| {
                         out.write_all(&bytes).map_err(|e| file_error(crate::message!("writing off-canvas paint"), e))
                     });
