@@ -496,7 +496,7 @@ mod native {
         ) -> Result<Self, Failure> {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let epoch = NEXT
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| Failure::Queue(Refusal::Exhausted))?;
             let profile = Arc::new(profile);
             let retained = Arc::clone(&profile);
