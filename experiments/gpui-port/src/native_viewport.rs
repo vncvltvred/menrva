@@ -2,9 +2,13 @@
 //! runs SessionSource. Only NativeViewport touches the window. The two GPU
 //! devices never exchange textures or submission indices.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Weak},
+    time::Instant,
+};
 
 use crate::{
+    dispatch::SessionToken,
     frame_publisher::{Captured, FramePublisher, FrameTask, PublishError, REFERENCE, Reply, Wake},
     staging::{StageError, StagingPool},
     viewport::{
@@ -268,7 +272,13 @@ impl SessionSource {
 
     /// Send this binding to the UI owner. No document copy or second binding.
     pub fn binding(&self) -> Binding {
-        Binding { session: Arc::clone(&self.session), gpu: self.gpu.clone(), limits: self.limits, errors: self.errors }
+        Binding {
+            generation: Arc::new(()),
+            session: Arc::clone(&self.session),
+            gpu: self.gpu.clone(),
+            limits: self.limits,
+            errors: self.errors,
+        }
     }
 }
 
@@ -308,7 +318,29 @@ impl FrameProducer<CanvasSession> for SessionSource {
     }
 }
 
+/// Identifies a single installed renderer for cross-turn observations.
+/// Holding a witness never pins a session, payload, GPU or texture.
+#[derive(Clone, Debug)]
+pub struct BindingWitness {
+    token: SessionToken,
+    generation: Weak<()>,
+}
+
+impl BindingWitness {
+    /// Early rejection on the serialized owner. Also validate the study
+    /// itself there, then check NativeViewport::accepts_publication at delivery.
+    pub fn live(&self, token: SessionToken) -> bool {
+        token == self.token && self.generation.strong_count() != 0
+    }
+
+    fn matches(&self, token: SessionToken, generation: &Arc<()>) -> bool {
+        token == self.token && self.generation.ptr_eq(&Arc::downgrade(generation))
+    }
+}
+
 pub struct Binding {
+    // Only this non-cloneable binding owns the strong generation marker.
+    generation: Arc<()>,
     session: Arc<CanvasSession>,
     gpu: Gpu,
     limits: TargetLimits,
@@ -367,6 +399,34 @@ impl NativeViewport {
             return Err(ViewError::Source(error));
         }
         Ok(binding.limits)
+    }
+
+    /// Supply the verified token and weak owner from the connected broker.
+    /// This checks the binding only. Studio still gates visibility on paint.
+    pub fn publication_binding(
+        &mut self,
+        token: SessionToken,
+        owner: &Weak<CanvasSession>,
+    ) -> Result<BindingWitness, ViewError> {
+        let binding = self.binding.as_ref().ok_or(ViewError::Detached)?;
+        if !owner.ptr_eq(&Arc::downgrade(&binding.session)) {
+            return Err(ViewError::Source(SourceError::WrongOwner));
+        }
+        let generation = Arc::downgrade(&binding.generation);
+        self.limits()?;
+        Ok(BindingWitness { token, generation })
+    }
+
+    /// Recheck immediately before installing a read-only publication in the UI.
+    /// Ordinary redraws keep this binding. For screen-relative pixels also
+    /// require the original nonempty acknowledged frame ticket and layout.
+    pub fn accepts_publication(&mut self, token: SessionToken, witness: &BindingWitness) -> Result<bool, ViewError> {
+        let Some(binding) = &self.binding else { return Ok(false) };
+        if !witness.matches(token, &binding.generation) {
+            return Ok(false);
+        }
+        self.limits()?;
+        Ok(true)
     }
 
     /// Call at layout, after the previous input geometry's cancellation barrier.
