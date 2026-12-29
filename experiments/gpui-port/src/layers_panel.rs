@@ -258,6 +258,7 @@ pub struct Snapshot {
     indices: HashMap<u64, usize>,
     hidden: HashSet<u64>,
     masked: HashSet<u64>,
+    current_index: Option<usize>,
 }
 
 impl Snapshot {
@@ -265,8 +266,9 @@ impl Snapshot {
         let mut indices = HashMap::with_capacity(state.rows.len());
         let mut masked = HashSet::new();
         let mut hidden = HashSet::new();
+        let mut current_index = None;
         if state.model {
-            return Ok(Self { key, state, context, indices, hidden, masked });
+            return Ok(Self { key, state, context, indices, hidden, masked, current_index });
         }
         let mut groups = Vec::<u64>::new();
         let mut closed_ancestor = Vec::<bool>::new();
@@ -276,6 +278,9 @@ impl Snapshot {
                 return Err(Disabled::InvalidTree);
             }
             current += usize::from(row.current);
+            if row.current {
+                current_index = Some(at);
+            }
             if row.current && row.picked {
                 // Core's picked set excludes the current layer.
                 return Err(Disabled::InvalidTree);
@@ -314,7 +319,7 @@ impl Snapshot {
         if current != 1 || state.solo.is_some_and(|id| !indices.contains_key(&id)) {
             return Err(Disabled::InvalidTree);
         }
-        Ok(Self { key, state, context, indices, hidden, masked })
+        Ok(Self { key, state, context, indices, hidden, masked, current_index })
     }
 
     pub fn key(&self) -> SnapshotKey {
@@ -335,6 +340,16 @@ impl Snapshot {
 
     pub fn background_visible(&self) -> bool {
         self.state.background_visible
+    }
+
+    /// Current property owner from the already validated immutable
+    /// stack, without formatting every preceding row's presentation.
+    /// Like rows(), a collapsed ancestor or flat-in-model view exposes
+    /// no current row; never retarget to a different visible layer.
+    pub(crate) fn current_visible_row(&self) -> Option<(RowKey, &LayerRow)> {
+        let row = self.state.rows.get(self.current_index?)?;
+        (!self.state.model && row.current && !self.hidden.contains(&row.id))
+            .then_some((RowKey { panel: self.key.panel, layer: row.id }, row))
     }
 
     pub fn rows(&self) -> impl Iterator<Item = RowPresentation<'_>> {

@@ -329,6 +329,7 @@ pub struct Snapshot {
     hidden_rows: HashSet<u64>,
     masked: HashSet<u64>,
     mesh_counts: Vec<usize>,
+    current_index: Option<usize>,
 }
 
 fn valid_index(index: u32) -> Result<usize, Refusal> {
@@ -358,11 +359,15 @@ impl Snapshot {
         let mut masked = HashSet::new();
         let mut groups: Vec<(u64, bool)> = Vec::new();
         let mut current = 0;
+        let mut current_index = None;
         for (at, row) in state.layers.iter().enumerate() {
             if row.id == 0 || indices.insert(row.id, at).is_some() || !row.opacity.is_finite() {
                 return Err(Refusal::Inconsistent);
             }
             current += usize::from(row.current);
+            if row.current {
+                current_index = Some(at);
+            }
             if row.current && row.picked {
                 return Err(Refusal::Inconsistent);
             }
@@ -396,7 +401,7 @@ impl Snapshot {
         if current != 1 || state.solo.is_some_and(|id| !indices.contains_key(&id)) {
             return Err(Refusal::Inconsistent);
         }
-        Ok(Self { stamp, state, context, indices, hidden_rows, masked, mesh_counts })
+        Ok(Self { stamp, state, context, indices, hidden_rows, masked, mesh_counts, current_index })
     }
 
     pub fn scope(&self) -> Scope {
@@ -481,6 +486,14 @@ impl Snapshot {
                 label,
             })
         }))
+    }
+
+    /// Current property owner is already qualified by the active
+    /// material/channel snapshot and its validated ordered tree. Do not
+    /// synthesize another material's current row or format the stack.
+    pub(crate) fn current_visible_row(&self) -> Option<(RowKey, &LayerRow)> {
+        let row = self.state.layers.get(self.current_index?)?;
+        (row.current && !self.hidden_rows.contains(&row.id)).then_some((self.row_key(row.id), row))
     }
 
     /// Layer rows appear under the active material exactly once, not once

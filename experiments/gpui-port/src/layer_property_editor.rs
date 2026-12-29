@@ -539,7 +539,7 @@ impl PropertyPlan {
     pub fn follow_artwork(&self, snap: &flat::Snapshot) -> bool {
         let same = match self.target {
             Target::Artwork { key, generation } => {
-                generation == snap.key() && snap.rows().any(|row| row.key == key && row.data.current)
+                generation == snap.key() && snap.current_visible_row().is_some_and(|(current, _)| current == key)
             }
             _ => false,
         };
@@ -556,17 +556,12 @@ impl PropertyPlan {
     pub fn follow_material(&self, snap: &model::Snapshot) -> bool {
         let same = match self.target {
             Target::Material { key, scope, revision } if scope == snap.scope() && revision == snap.revision() => {
-                snap.materials().find(|part| part.active).and_then(|part| snap.rows(part.key).ok()).is_some_and(
-                    |mut rows| {
-                        rows.any(|row| {
-                            row.key == key
-                                && row.layer.current
-                                && row.layer.name == self.name
-                                && row.layer.opacity == self.opacity
-                                && row.layer.blend == self.handle.0.borrow().current_blend
-                        })
-                    },
-                )
+                snap.current_visible_row().is_some_and(|(current, row)| {
+                    current == key
+                        && row.name == self.name
+                        && row.opacity == self.opacity
+                        && row.blend == self.handle.0.borrow().current_blend
+                })
             }
             _ => false,
         };
@@ -656,18 +651,18 @@ fn plan(
 
 /// Build on the serialized document owner without a GPUI-local Rc.
 pub fn artwork_detached(namespace: &str, snap: &flat::Snapshot) -> Result<DetachedPropertyPlan, Refusal> {
-    let row = snap.rows().find(|row| row.data.current).ok_or(Refusal::NoCurrentRow)?;
-    let target = Target::Artwork { key: row.key, generation: snap.key() };
+    let (key, row) = snap.current_visible_row().ok_or(Refusal::NoCurrentRow)?;
+    let target = Target::Artwork { key, generation: snap.key() };
     let rename_disabled = snap
-        .row_enabled(row.key, &flat::RowAction::Rename("New name".into()))
+        .row_enabled(key, &flat::RowAction::Rename("New name".into()))
         .err()
         .map(|reason| Refusal::Admission(Disabled::Artwork(reason)));
-    Ok(plan(namespace, target, row.data, snap.blend_choices(), rename_disabled, |action| {
+    Ok(plan(namespace, target, row, snap.blend_choices(), rename_disabled, |action| {
         let action = match action {
             PropertyAction::Opacity(value) => flat::RowAction::Opacity(value.opacity()),
             PropertyAction::Blend(mode) => flat::RowAction::Blend(mode),
         };
-        snap.row_request(row.key, action)
+        snap.row_request(key, action)
             .map(Ticket::Artwork)
             .map_err(|reason| Refusal::Admission(Disabled::Artwork(reason)))
     }))
@@ -692,23 +687,18 @@ pub(crate) fn artwork_visible_detached(
 /// Build on the serialized document owner; sealed role/part stamps
 /// remain in the original bank during cross-thread transport.
 pub fn material_detached(namespace: &str, snap: &model::Snapshot) -> Result<DetachedPropertyPlan, Refusal> {
-    let owner = snap.materials().find(|part| part.active).ok_or(Refusal::NoCurrentRow)?.key;
-    let row = snap
-        .rows(owner)
-        .map_err(|reason| Refusal::Admission(Disabled::Material(reason)))?
-        .find(|row| row.layer.current)
-        .ok_or(Refusal::NoCurrentRow)?;
-    let target = Target::Material { key: row.key, scope: snap.scope(), revision: snap.revision() };
+    let (key, row) = snap.current_visible_row().ok_or(Refusal::NoCurrentRow)?;
+    let target = Target::Material { key, scope: snap.scope(), revision: snap.revision() };
     let rename_disabled = snap
-        .row_enabled(row.key, &model::RowAction::Rename("New name".into()))
+        .row_enabled(key, &model::RowAction::Rename("New name".into()))
         .err()
         .map(|reason| Refusal::Admission(Disabled::Material(reason)));
-    Ok(plan(namespace, target, row.layer, snap.blends(), rename_disabled, |action| {
+    Ok(plan(namespace, target, row, snap.blends(), rename_disabled, |action| {
         let action = match action {
             PropertyAction::Opacity(value) => model::RowAction::Opacity(value.opacity()),
             PropertyAction::Blend(mode) => model::RowAction::Blend(mode),
         };
-        snap.row_request(row.key, action)
+        snap.row_request(key, action)
             .map(Ticket::Material)
             .map_err(|reason| Refusal::Admission(Disabled::Material(reason)))
     }))
@@ -1559,6 +1549,201 @@ mod tests {
     }
     fn bounds() -> TrackBounds {
         TrackBounds { left: 10.0, top: 20.0, width: 200.0, height: 44.0 }
+    }
+
+    /// Real validated snapshot shape: many structural rows, a deep
+    /// group chain, and a mask immediately before its paint owner.
+    /// No cap, truncation, or simulated native layout.
+    fn large_current_fixture(current: flat::Kind, collapsed: bool) -> (Vec<flat::LayerRow>, Vec<u64>) {
+        let mut rows = Vec::new();
+        let mut shown = Vec::new();
+        for i in 0..4096 {
+            let id = 10_000 + i;
+            let mut group = layer(id, flat::Kind::Group, false);
+            group.picked = i == 12;
+            rows.push(group);
+            shown.push(id);
+        }
+        for depth in 0..64 {
+            let id = 20_000 + u64::from(depth);
+            let mut group = layer(id, flat::Kind::Group, current == flat::Kind::Group && depth == 63);
+            group.parent = (depth > 0).then_some(id - 1);
+            group.depth = depth;
+            group.collapsed = collapsed && depth == 20;
+            rows.push(group);
+            if !collapsed || depth <= 20 {
+                shown.push(id);
+            }
+        }
+        let mut mask = layer(2, flat::Kind::Mask, current == flat::Kind::Mask);
+        mask.depth = 64;
+        mask.private = true;
+        mask.visible = false; // inspector visibility is not compositing visibility
+        rows.push(mask);
+        let mut paint = layer(1, flat::Kind::Paint, current == flat::Kind::Paint);
+        paint.parent = Some(20_063);
+        paint.depth = 64;
+        paint.alpha_lock = true;
+        paint.soloed_out = true;
+        rows.push(paint);
+        if !collapsed {
+            shown.extend([2, 1]);
+        }
+        rows.push(layer(3, flat::Kind::Paint, false));
+        shown.push(3);
+        (rows, shown)
+    }
+
+    #[test]
+    fn indexed_current_lookup_matches_complete_flat_and_material_hierarchy() {
+        let artwork = Artwork::new();
+        let material = Model::new();
+        let mut flat_owner = flat::Inspector::new(&artwork).unwrap();
+        let mut model_owner = model::Inspector::new(&material).unwrap();
+        for kind in [flat::Kind::Paint, flat::Kind::Mask, flat::Kind::Group] {
+            for collapsed in [false, true] {
+                let (rows, shown) = large_current_fixture(kind, collapsed);
+                artwork.state.lock().unwrap().rows = rows.clone();
+                let flat = flat_owner.refresh(flat::Context::Ready).unwrap();
+                let old_flat = flat.rows().find(|row| row.data.current).map(|row| (row.key, row.data));
+                assert_eq!(flat.current_visible_row(), old_flat);
+                assert_eq!(flat.rows().map(|row| row.key.layer()).collect::<Vec<_>>(), shown);
+                let old_key = old_flat.map(|(key, _)| key);
+                match artwork_detached("dock", flat) {
+                    Ok(plan) => {
+                        let plan = plan.attach();
+                        assert_eq!(
+                            Some(plan.target),
+                            old_key.map(|key| Target::Artwork { key, generation: flat.key() })
+                        );
+                        assert!(plan.follow_artwork(flat));
+                    }
+                    Err(reason) => {
+                        assert!(collapsed);
+                        assert_eq!(reason, Refusal::NoCurrentRow);
+                    }
+                }
+
+                // Same complete tree under the active material and each
+                // real channel; the inactive material remains foreign.
+                for channel in model::Channel::ALL {
+                    {
+                        let mut state = material.state.lock().unwrap();
+                        state.scope = model::Scope { part: 1, channel };
+                        state.active_meshes = vec![1];
+                        state.layers = rows.clone();
+                    }
+                    let snap = model_owner.refresh(flat::Context::Ready).unwrap();
+                    let active = snap.materials().find(|part| part.active).unwrap().key;
+                    let inactive = snap.materials().find(|part| !part.active).unwrap().key;
+                    assert_eq!(snap.rows(inactive).err(), Some(model::Refusal::WrongScope));
+                    let old = snap.rows(active).unwrap().find(|row| row.layer.current).map(|row| (row.key, row.layer));
+                    assert_eq!(snap.current_visible_row(), old);
+                    assert_eq!(snap.rows(active).unwrap().map(|row| row.key.layer()).collect::<Vec<_>>(), shown);
+                    match material_detached("dock", snap) {
+                        Ok(plan) => {
+                            let plan = plan.attach();
+                            assert_eq!(
+                                Some(plan.target),
+                                old.map(|(key, _)| Target::Material {
+                                    key,
+                                    scope: snap.scope(),
+                                    revision: snap.revision()
+                                })
+                            );
+                            assert!(plan.follow_material(snap));
+                        }
+                        Err(reason) => {
+                            assert!(collapsed);
+                            assert_eq!(reason, Refusal::NoCurrentRow);
+                        }
+                    }
+                }
+            }
+        }
+        artwork.state.lock().unwrap().model = true;
+        let model = flat_owner.refresh(flat::Context::Ready).unwrap();
+        assert_eq!(model.current_visible_row(), None);
+        assert!(model.rows().next().is_none());
+        assert!(artwork.calls.lock().unwrap().is_empty());
+        assert!(material.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn indexed_current_lookup_keeps_original_property_ticket_and_avoids_prefix_projection() {
+        use std::{hint::black_box, time::Instant};
+        let (rows, shown) = large_current_fixture(flat::Kind::Paint, false);
+        let artwork = Artwork::new();
+        artwork.state.lock().unwrap().rows = rows.clone();
+        let mut flat_owner = flat::Inspector::new(&artwork).unwrap();
+        let flat = flat_owner.refresh(flat::Context::Ready).unwrap();
+        let expected = flat.rows().find(|row| row.data.current).map(|row| (row.key, row.data)).unwrap();
+        const REPEATS: usize = 64;
+        let mut projected = 0;
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            let old = black_box(flat)
+                .rows()
+                .inspect(|_| projected += 1)
+                .find(|row| row.data.current)
+                .map(|row| (row.key, row.data));
+            assert_eq!(black_box(old), Some(expected));
+        }
+        let old = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            assert_eq!(black_box(black_box(flat).current_visible_row()), Some(expected));
+        }
+        let indexed = start.elapsed();
+        assert_eq!(projected, REPEATS * (shown.len() - 1));
+        println!(
+            "flat {} iterations, legacy {} projected labels {:?}, indexed raw {:?}",
+            REPEATS, projected, old, indexed
+        );
+        let plan = artwork_detached("dock", flat).unwrap().attach();
+        let Ticket::Artwork(request) = plan.handle.set_percent(Percent::new(37).unwrap()).unwrap() else { panic!() };
+        assert_eq!(flat_owner.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(*artwork.calls.lock().unwrap(), [flat::CoreCall::Opacity(1, 0.37)]);
+
+        let material = Model::new();
+        material.state.lock().unwrap().layers = rows;
+        let mut model_owner = model::Inspector::new(&material).unwrap();
+        let snap = model_owner.refresh(flat::Context::Ready).unwrap();
+        let material_key = snap.materials().find(|part| part.active).unwrap().key;
+        let expected =
+            snap.rows(material_key).unwrap().find(|row| row.layer.current).map(|row| (row.key, row.layer)).unwrap();
+        let mut projected = 0;
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            let view = black_box(snap);
+            let owner = view.materials().find(|part| part.active).unwrap().key;
+            let old = view
+                .rows(owner)
+                .unwrap()
+                .inspect(|_| projected += 1)
+                .find(|row| row.layer.current)
+                .map(|row| (row.key, row.layer));
+            assert_eq!(black_box(old), Some(expected));
+        }
+        let old = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..REPEATS {
+            assert_eq!(black_box(black_box(snap).current_visible_row()), Some(expected));
+        }
+        let indexed = start.elapsed();
+        assert_eq!(projected, REPEATS * (shown.len() - 1));
+        println!(
+            "model {} iterations, legacy {} projected labels {:?}, indexed raw {:?}",
+            REPEATS, projected, old, indexed
+        );
+        let plan = material_detached("dock", snap).unwrap().attach();
+        let Ticket::Material(request) = plan.handle.set_percent(Percent::new(37).unwrap()).unwrap() else { panic!() };
+        let result = model_owner.execute(request, flat::Context::Ready);
+        // Existing bool layer call qualification is exact surviving
+        // model scope, unlike the void mesh/tile readback path. This spy
+        // records the request; it is not an actual core pixel effect.
+        assert_eq!(result, model::Outcome::Applied);
+        assert_eq!(*material.calls.lock().unwrap(), [model::ModelCall::Layer(flat::CoreCall::Opacity(1, 0.37))]);
     }
 
     #[test]
