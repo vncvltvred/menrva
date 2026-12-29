@@ -530,6 +530,11 @@ impl Drop for Atelier {
     }
 }
 impl Atelier {
+    fn retire_snapshot(&mut self) {
+        self.snapshot = None;
+        self.structure.retire_source();
+        self.ground.retire_source();
+    }
     fn queue(&mut self, fresh: bool) {
         self.generation = self.generation.wrapping_add(1);
         self.queued = true;
@@ -538,7 +543,7 @@ impl Atelier {
         self.retry = false;
         self.next_try = Instant::now();
         if fresh {
-            self.snapshot = None;
+            self.retire_snapshot();
         }
         self.ready = None;
         self.region_reuse = None;
@@ -582,6 +587,14 @@ impl Atelier {
         }
     }
     fn read(&mut self, ctx: &Context, session: &Arc<CanvasSession>) {
+        // Retired children keep their one existing worker admission until
+        // it actually terminates, even while their tabs are hidden. Drop
+        // any completed obsolete answer without creating/publishing textures.
+        let retiring_structure = self.structure.reap_retired();
+        let retiring_ground = self.ground.reap_retired();
+        if retiring_structure || retiring_ground {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         // Separate source-owning scientific studies must not request
         // an artwork read. Any already-running analysis job remains
         // isolated until the original analysis tab is visited again.
@@ -617,6 +630,7 @@ impl Atelier {
                                 }
                             }
                             Err(ScientificSnapshotError::Changed) if !self.retry => {
+                                self.retire_snapshot();
                                 self.region_reuse = None;
                                 self.retry = true;
                                 self.fresh = true;
@@ -1793,6 +1807,178 @@ mod tests {
         assert!(ready.work.data.full.is_err());
         assert_eq!(ready.work.data.full_analyses, 1);
         eprintln!("NATIVE SCIENTIFIC ROI CACHE EXACT SOURCE/BASIS REFUSAL AND FAILED OWNER RETIREMENT");
+    }
+
+    fn atelier_click_child(ctx: &Context, a: &mut Atelier, session: &Arc<CanvasSession>, time: &mut f64, label: &str) {
+        let out = atelier_read_frame(ctx, a, session, vec![], time);
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|s| atelier_find_label(&s.shape, label).filter(|p| s.clip_rect.contains(*p)))
+            .expect("actual native scientific child Compute control");
+        let pointer = |pressed| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let _ = atelier_read_frame(ctx, a, session, pointer(true), time);
+        let _ = atelier_read_frame(ctx, a, session, pointer(false), time);
+    }
+    fn atelier_compute_child(
+        ctx: &Context,
+        a: &mut Atelier,
+        session: &Arc<CanvasSession>,
+        time: &mut f64,
+        tab: Tab,
+    ) -> Vec<egui::TextureId> {
+        a.tab = tab;
+        let label = match tab {
+            Tab::Ground => tr("Compute backing proof"),
+            Tab::Structure => tr("Compute structure"),
+            _ => panic!("not a source-owned scientific child"),
+        };
+        atelier_click_child(ctx, a, session, time, label);
+        let start = Instant::now();
+        loop {
+            let _ = atelier_read_frame(ctx, a, session, vec![], time);
+            let ids = match tab {
+                Tab::Ground => a.ground.fixture_texture_ids(),
+                Tab::Structure => a.structure.fixture_texture_ids(),
+                _ => unreachable!(),
+            };
+            if !ids.is_empty() {
+                return ids;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "actual native child did not produce its textures");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn native_scientific_fresh_source_retires_hidden_children_and_revokes_same_stamp_pending_workers() {
+        let session = CanvasSession::new(16, 16);
+        let _ = roi_summary_snapshot(&session, 13, 11, |i| [0, 1, 127, 128, 254, 255][(i % 6) as usize]);
+        let origin = ScientificSource::Reference(0);
+        assert!(
+            session.scientific_stamp(ScientificSource::Canvas).is_err(),
+            "unattached canvas is the refused B source"
+        );
+        let stamp = session.scientific_stamp(origin).unwrap();
+        let before = (session.edits(), session.color(), session.layers(), session.reference_picture());
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let mut a = Atelier::default();
+        a.tab = Tab::Regions;
+        a.source(origin);
+        let mut time = 0.;
+        atelier_wait(&ctx, &mut a, &session, &mut time, |_| {});
+        let ground = atelier_compute_child(&ctx, &mut a, &session, &mut time, Tab::Ground);
+        let structure = atelier_compute_child(&ctx, &mut a, &session, &mut time, Tab::Structure);
+        assert_eq!((ground.len(), structure.len()), (5, 3));
+        // Source is unchanged on a config-only queue. Both exact child
+        // owners (including the currently hidden one) may survive it.
+        a.tab = Tab::Regions;
+        a.queue(false);
+        let mut freed = Vec::new();
+        atelier_wait(&ctx, &mut a, &session, &mut time, |delta| freed.extend(delta.free.iter().copied()));
+        assert_eq!(a.ground.fixture_texture_ids(), ground);
+        assert_eq!(a.structure.fixture_texture_ids(), structure);
+        assert!(ground.iter().chain(&structure).all(|id| !freed.contains(id)));
+
+        // Fresh source request retires all eight child textures even
+        // though neither child is shown and the requested source refuses.
+        a.source(ScientificSource::Canvas);
+        freed.clear();
+        atelier_wait(&ctx, &mut a, &session, &mut time, |delta| freed.extend(delta.free.iter().copied()));
+        assert!(a.ready.is_none() && a.error.is_some());
+        assert!(ground.iter().chain(&structure).all(|id| freed.contains(id)));
+        assert!(a.ground.fixture_texture_ids().is_empty() && a.structure.fixture_texture_ids().is_empty());
+        assert_eq!(a.ground.fixture_worker_state(), (false, false, false));
+        assert_eq!(a.structure.fixture_worker_state(), (false, false, false));
+
+        a.source(origin);
+        atelier_wait(&ctx, &mut a, &session, &mut time, |_| {});
+        assert_eq!(a.ready.as_ref().unwrap().work.snapshot.stamp, stamp);
+
+        // Each child separately delivers a successful old result and a
+        // disconnect. A -> refused B -> exact same A stamp never restores
+        // admission to the earlier explicitly revoked child request.
+        for (ground_success, structure_success) in [(true, false), (false, true)] {
+            let new_ground = atelier_compute_child(&ctx, &mut a, &session, &mut time, Tab::Ground);
+            let new_structure = atelier_compute_child(&ctx, &mut a, &session, &mut time, Tab::Structure);
+            assert!(new_ground.iter().all(|id| !ground.contains(id)));
+            assert!(new_structure.iter().all(|id| !structure.contains(id)));
+            let snapshot = Arc::clone(&a.ready.as_ref().unwrap().work.snapshot);
+            let finish_ground = a.ground.fixture_hold_native_answer(&snapshot);
+            let finish_structure = a.structure.fixture_hold_native_answer(&snapshot);
+            assert_eq!(a.ground.fixture_worker_state(), (true, false, false));
+            assert_eq!(a.structure.fixture_worker_state(), (true, false, false));
+
+            a.tab = Tab::Regions;
+            a.source(ScientificSource::Canvas);
+            atelier_wait(&ctx, &mut a, &session, &mut time, |_| {});
+            assert!(a.error.is_some() && a.ready.is_none());
+            assert_eq!(a.ground.fixture_worker_state(), (true, true, false));
+            assert_eq!(a.structure.fixture_worker_state(), (true, true, false));
+            a.source(origin);
+            atelier_wait(&ctx, &mut a, &session, &mut time, |_| {});
+            assert_eq!(a.ready.as_ref().unwrap().work.snapshot.stamp, stamp);
+            assert_eq!(a.ground.fixture_worker_state(), (true, true, false));
+            assert_eq!(a.structure.fixture_worker_state(), (true, true, false));
+
+            // Native Compute controls remain disabled until the old
+            // physical receiver actually terminates. No overlapping job.
+            a.tab = Tab::Ground;
+            atelier_click_child(&ctx, &mut a, &session, &mut time, tr("Compute backing proof"));
+            assert_eq!(a.ground.fixture_worker_state(), (true, true, false));
+            a.tab = Tab::Structure;
+            atelier_click_child(&ctx, &mut a, &session, &mut time, tr("Compute structure"));
+            assert_eq!(a.structure.fixture_worker_state(), (true, true, false));
+            finish_ground(ground_success);
+            finish_structure(structure_success);
+            a.tab = Tab::Reference; // Neither child shown, no source capture.
+            let _ = atelier_read_frame(&ctx, &mut a, &session, vec![], &mut time);
+            assert_eq!(a.ground.fixture_worker_state(), (false, false, false));
+            assert_eq!(a.structure.fixture_worker_state(), (false, false, false));
+            assert!(a.ground.fixture_texture_ids().is_empty());
+            assert!(a.structure.fixture_texture_ids().is_empty());
+            // Revisiting an exact matching source still requires explicit
+            // new compute; the old terminal result cannot appear on show.
+            a.tab = Tab::Ground;
+            let _ = atelier_read_frame(&ctx, &mut a, &session, vec![], &mut time);
+            a.tab = Tab::Structure;
+            let _ = atelier_read_frame(&ctx, &mut a, &session, vec![], &mut time);
+            assert!(a.ground.fixture_texture_ids().is_empty());
+            assert!(a.structure.fixture_texture_ids().is_empty());
+        }
+        // The actual normal worker can be explicitly admitted again.
+        let fresh_ground = atelier_compute_child(&ctx, &mut a, &session, &mut time, Tab::Ground);
+        let fresh_structure = atelier_compute_child(&ctx, &mut a, &session, &mut time, Tab::Structure);
+        assert_eq!((fresh_ground.len(), fresh_structure.len()), (5, 3));
+
+        // A Changed result causes a fresh retry without the ordinary
+        // queue(true) path. It must retire these same hidden children.
+        a.tab = Tab::Regions;
+        a.queue(false);
+        let (send, receiver) = mpsc::channel();
+        a.read = Some(Reading { generation: a.generation, receiver });
+        a.queued = false;
+        assert!(send.send(Err(ScientificSnapshotError::Changed)).is_ok());
+        let out = atelier_read_frame(&ctx, &mut a, &session, vec![], &mut time);
+        assert!(a.snapshot.is_none() && a.ready.is_none());
+        assert!(a.ground.fixture_texture_ids().is_empty() && a.structure.fixture_texture_ids().is_empty());
+        assert!(fresh_ground.iter().chain(&fresh_structure).all(|id| out.textures_delta.free.contains(id)));
+        assert_eq!((session.edits(), session.color(), session.layers(), session.reference_picture()), before);
+        eprintln!(
+            "NATIVE SCIENTIFIC SOURCE RETIREMENT: EIGHT HIDDEN TEXTURES; BOTH OLD SUCCESS/DISCONNECT ORDERS; NO OVERLAP OR RESURRECTION"
+        );
     }
 
     #[test]

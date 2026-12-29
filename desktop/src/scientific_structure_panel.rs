@@ -43,6 +43,7 @@ struct Work {
 struct Reading {
     key: Key,
     recv: mpsc::Receiver<Result<Work, String>>,
+    retired: bool,
 }
 struct Ready {
     key: Key,
@@ -74,6 +75,54 @@ impl Default for StructurePanel {
     }
 }
 impl StructurePanel {
+    pub(crate) fn retire_source(&mut self) {
+        self.ready = None;
+        self.error = None;
+        self.selected = None;
+        if let Some(read) = &mut self.reading {
+            read.retired = true;
+        }
+        self.reap_retired();
+    }
+    /// Keep the admission slot while the revoked worker is actually running.
+    pub(crate) fn reap_retired(&mut self) -> bool {
+        if self
+            .reading
+            .as_ref()
+            .is_some_and(|read| read.retired && !matches!(read.recv.try_recv(), Err(mpsc::TryRecvError::Empty)))
+        {
+            self.reading = None;
+        }
+        self.reading.as_ref().is_some_and(|read| read.retired)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_texture_ids(&self) -> Vec<egui::TextureId> {
+        self.ready.as_ref().map_or_else(Vec::new, |r| vec![r.value.id(), r.chroma.id(), r.near.id()])
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_worker_state(&self) -> (bool, bool, bool) {
+        (self.reading.is_some(), self.reading.as_ref().is_some_and(|r| r.retired), self.error.is_some())
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_hold_native_answer(
+        &mut self,
+        snapshot: &Arc<ScientificSnapshot>,
+    ) -> impl FnOnce(bool) + use<> {
+        assert!(self.reading.is_none());
+        let key = self.ready.take().unwrap().key;
+        self.error = None;
+        self.selected = None;
+        let result = compute(snapshot, &key);
+        assert!(result.is_ok());
+        let (send, recv) = mpsc::channel();
+        self.reading = Some(Reading { key, recv, retired: false });
+        move |deliver| {
+            if deliver {
+                assert!(send.send(result).is_ok());
+            }
+        }
+    }
+
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -120,6 +169,11 @@ impl StructurePanel {
             ui.add(egui::DragValue::new(&mut self.options.min_chroma).range(0.0001..=1.).speed(0.005).max_decimals(4));
         });
         let key = Key { stamp: snapshot.stamp.clone(), analysis, options: self.options };
+        if let Some(read) = &mut self.reading {
+            if read.key.stamp != key.stamp {
+                read.retired = true;
+            }
+        }
         // Never display an old report under changed source identity, ROI,
         // alpha/band input or threshold controls.
         if self.ready.as_ref().is_some_and(|r| r.key != key) {
@@ -132,7 +186,7 @@ impl StructurePanel {
         if let Some(read) = &self.reading {
             match read.recv.try_recv() {
                 Ok(answer) => {
-                    let current = read.key == key;
+                    let current = !read.retired && read.key == key;
                     self.reading = None;
                     if current {
                         match answer {
@@ -146,7 +200,7 @@ impl StructurePanel {
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let current = read.key == key;
+                    let current = !read.retired && read.key == key;
                     self.reading = None;
                     if current {
                         self.error = Some((key.clone(), tr("The structure worker stopped.").into()));
@@ -272,7 +326,7 @@ impl StructurePanel {
             let _ = send.send(answer);
         });
         if worker.is_ok() {
-            self.reading = Some(Reading { key, recv });
+            self.reading = Some(Reading { key, recv, retired: false });
         } else {
             self.error = Some((key, tr("The structure worker could not start.").into()));
         }

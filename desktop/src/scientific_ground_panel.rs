@@ -25,6 +25,7 @@ struct Key {
 struct Reading {
     key: Key,
     recv: mpsc::Receiver<Result<Proof, String>>,
+    retired: bool,
 }
 struct Ready {
     key: Key,
@@ -420,6 +421,53 @@ fn counts(ui: &mut Ui, label: &str, c: Counts) {
     ));
 }
 impl GroundPanel {
+    pub(crate) fn retire_source(&mut self) {
+        self.ready = None;
+        self.error = None;
+        if let Some(read) = &mut self.read {
+            read.retired = true;
+        }
+        self.reap_retired();
+    }
+    /// A revoked receiver still owns this panel's one worker slot until
+    /// success, failure or disconnect. Never install its answer.
+    pub(crate) fn reap_retired(&mut self) -> bool {
+        if self
+            .read
+            .as_ref()
+            .is_some_and(|read| read.retired && !matches!(read.recv.try_recv(), Err(mpsc::TryRecvError::Empty)))
+        {
+            self.read = None;
+        }
+        self.read.as_ref().is_some_and(|read| read.retired)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_texture_ids(&self) -> Vec<egui::TextureId> {
+        self.ready.as_ref().map_or_else(Vec::new, |r| r.textures.iter().map(TextureHandle::id).collect())
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_worker_state(&self) -> (bool, bool, bool) {
+        (self.read.is_some(), self.read.as_ref().is_some_and(|r| r.retired), self.error.is_some())
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_hold_native_answer(
+        &mut self,
+        snapshot: &Arc<ScientificSnapshot>,
+    ) -> impl FnOnce(bool) + use<> {
+        assert!(self.read.is_none());
+        let key = self.ready.take().unwrap().key;
+        self.error = None;
+        let result = calculate(snapshot, &key);
+        assert!(result.is_ok());
+        let (send, recv) = mpsc::channel();
+        self.read = Some(Reading { key, recv, retired: false });
+        move |deliver| {
+            if deliver {
+                assert!(send.send(result).is_ok());
+            }
+        }
+    }
+
     pub(crate) fn show(&mut self, ui: &mut Ui, snapshot: &Arc<ScientificSnapshot>) {
         ui.heading(tr("Paired backing proof"));
         ui.small(tr("One exact source; two opaque neutral display grounds. Linear-light source-over, independent of the editor blend mode. No physical paper or pigment prediction."));
@@ -440,6 +488,13 @@ impl GroundPanel {
             threshold: self.threshold,
         };
         let key = Key { stamp: snapshot.stamp.clone(), options };
+        if let Some(read) = &mut self.read {
+            // Independent direct panel use must also revoke a changed source,
+            // not merely compare a key that could become equal again later.
+            if read.key.stamp != key.stamp {
+                read.retired = true;
+            }
+        }
         if self.ready.as_ref().is_some_and(|r| r.key != key) {
             self.ready = None;
         }
@@ -449,7 +504,7 @@ impl GroundPanel {
         if let Some(read) = &self.read {
             match read.recv.try_recv() {
                 Ok(answer) => {
-                    let current = read.key == key;
+                    let current = !read.retired && read.key == key;
                     self.read = None;
                     if current {
                         match answer {
@@ -462,7 +517,7 @@ impl GroundPanel {
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let current = read.key == key;
+                    let current = !read.retired && read.key == key;
                     self.read = None;
                     if current {
                         self.error = Some((key.clone(), tr("Backing worker stopped.").into()));
@@ -489,7 +544,7 @@ impl GroundPanel {
                 })
                 .is_ok()
             {
-                self.read = Some(Reading { key: key.clone(), recv });
+                self.read = Some(Reading { key: key.clone(), recv, retired: false });
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             } else {
                 self.error = Some((key.clone(), tr("Could not start backing proof.").into()));
