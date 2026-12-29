@@ -567,6 +567,13 @@ impl Library {
                     list.clone()
                 }
             };
+            // Each instance protects its last local gradient, but opposing
+            // deletions can remove both during the cross-instance merge.
+            // The reader cannot admit an empty library. Keep the previous
+            // bytes and local pending edit, rather than inventing a row.
+            if all.is_empty() {
+                return Err(io::Error::other("concurrent gradient deletions leave no gradient")); // i18n: literal — private I/O diagnosis
+            }
             write_gradient_file(file, &lock, write(&all))?;
             // This is our own last successfully published local list, not
             // an unacknowledged draft and not someone else's merged view.
@@ -951,6 +958,76 @@ mod tests {
         assert_eq!(read_file(&file).unwrap()[1].name, "Pending after substitution"); // i18n: literal — native fixture title
         assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign replacement");
         assert!(displaced.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn opposing_last_gradient_deletions_refuse_empty_publication_until_explicit_addition() {
+        let dir =
+            std::env::temp_dir().join(format!("menrva-gradient-opposing-deletions-{}", crate::gallery::fresh_name()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("gradients.json");
+        let original = ours().into_iter().take(2).collect::<Vec<_>>();
+        assert_eq!(original.len(), 2);
+        assert!(read(&write(&[])).is_none());
+        std::fs::write(&file, write(&original)).unwrap();
+        let open = || Gradients::open(file.to_string_lossy().into_owned());
+        let first = open();
+        let second = open();
+        assert_eq!(first.list(), original);
+        assert_eq!(second.list(), original);
+
+        first.delete(0);
+        assert_eq!(first.save_failure(), None);
+        assert_eq!(first.list(), [original[1].clone()]);
+        let valid = std::fs::read(&file).unwrap();
+        let inventory = || {
+            let mut names =
+                std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let before = inventory();
+        storage::FLUSHED.with_borrow_mut(Vec::clear);
+
+        second.delete(1);
+        let conflict = "concurrent gradient deletions leave no gradient"; // i18n: literal — exact private I/O diagnosis
+        assert_eq!(second.save_failure().as_deref(), Some(conflict));
+        assert_eq!(second.list(), [original[0].clone()]);
+        assert_eq!(*second.library.held.lock().unwrap(), original);
+        assert_eq!(std::fs::read(&file).unwrap(), valid);
+        assert_eq!(open().list(), first.list());
+        assert_eq!(inventory(), before);
+        assert!(storage::FLUSHED.with_borrow(Vec::is_empty));
+
+        // Retrying alone cannot authorize an unreadable empty library;
+        // the last local row is still protected too.
+        assert!(!second.retry_save());
+        second.delete(0);
+        assert_eq!(second.list(), [original[0].clone()]);
+        assert_eq!(*second.library.held.lock().unwrap(), original);
+        assert_eq!(second.save_failure().as_deref(), Some(conflict));
+        assert_eq!(std::fs::read(&file).unwrap(), valid);
+        assert_eq!(inventory(), before);
+        assert!(storage::FLUSHED.with_borrow(Vec::is_empty));
+
+        // An actual explicit addition supplies the only surviving row of
+        // the merged library. No fallback palette or silently restored
+        // deleted gradient is needed, and ordinary subsequent edits work.
+        assert_eq!(second.add_first(), 0);
+        assert_eq!(second.save_failure(), None);
+        assert_eq!(open().list(), [fresh()]);
+        second.rename(0, "Recovery C".into()); // i18n: literal — native fixture title
+        let mut recovered = fresh();
+        recovered.name = "Recovery C".into(); // i18n: literal — native fixture title
+        assert_eq!(second.save_failure(), None);
+        assert_eq!(read_file(&file).unwrap(), [recovered.clone()]);
+        assert_eq!(open().list(), [recovered]);
+        assert!(!storage::FLUSHED.with_borrow(Vec::is_empty));
+        assert_eq!(inventory(), before);
+        drop(first);
+        drop(second);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
