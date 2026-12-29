@@ -1,0 +1,763 @@
+//! One serialized owner for the GPUI experiment's active native Gallery artwork.
+//! Keep this on the input worker. Even reads may wait for core history or storage.
+
+use std::{
+    fs::{File, TryLockError},
+    path::{Path, PathBuf},
+    sync::{Arc, Weak},
+};
+
+use menrva_core::{
+    ArtworkStore, CanvasSession, GalleryCreationDestination, GalleryMobileOpen, MobileError, PackageTimeLapse, ToolKind,
+};
+
+use crate::{
+    app_actions::{AppActionHost, AppActionSink, Drain, drain_actions},
+    canvas_adapter::CanvasInputOwner,
+    dispatch::{AfterCancel, Progress, Refused, Reject, Request, SessionToken, Transition},
+};
+
+#[derive(Debug)]
+pub enum Error {
+    Dispatch(Reject),
+    Core(MobileError),
+    Lock(std::io::Error),
+    InUse,
+    Dimensions,
+    DestinationRequired,
+    PackageTarget,
+    MaterialConfirmationRequired,
+    CanvasNotReady,
+    LocationChanged,
+    StaleReview,
+    Dirty,
+    Busy,
+    HistoryUnavailable,
+    /// A write may already be durable. Inspect this member before retrying.
+    Unconfirmed(String),
+    RetainedReservation {
+        directory: Option<String>,
+        cause: Box<Error>,
+    },
+}
+
+impl From<Reject> for Error {
+    fn from(e: Reject) -> Self {
+        Self::Dispatch(e)
+    }
+}
+
+impl From<MobileError> for Error {
+    fn from(e: MobileError) -> Self {
+        Self::Core(e)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Active,
+    Draining,
+    Reviewing,
+}
+
+/// The dispatch token identifies the exact session. Even within the same
+/// session a previous Save As or an editor history step invalidates a dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    token: SessionToken,
+    edits: u64,
+    sequence: u64,
+    recovery: u64,
+    phase: Phase,
+}
+
+impl Stamp {
+    pub fn token(self) -> SessionToken {
+        self.token
+    }
+
+    pub fn edits(self) -> u64 {
+        self.edits
+    }
+
+    pub fn recovery(self) -> u64 {
+        self.recovery
+    }
+
+    fn verify(self, observed: Stamp) -> Result<(), Error> {
+        if self != observed {
+            return Err(Error::StaleReview);
+        }
+        Ok(())
+    }
+
+    fn confirmed(self, saved: Option<u64>, observed: u64) -> bool {
+        saved == Some(self.edits) && self.edits == observed
+    }
+
+    fn approve(self, choice: Leave, dirty: bool) -> Result<(), Error> {
+        if self.phase != Phase::Reviewing {
+            return Err(Reject::Transition.into());
+        }
+        if dirty && choice == Leave::OnlyIfClean {
+            return Err(Error::Dirty);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    OnlyIfClean,
+    DiscardReviewedChanges,
+}
+
+/// Host work which touch quiescence alone cannot witness, including guide
+/// editing, unfinished selection work, plugin effects and renderer retirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostWork {
+    Outstanding,
+    Settled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum History {
+    Undo,
+    Redo,
+}
+
+/// The core supplies an optional command name, not a success boolean.
+/// In particular an unnamed step can move history and a step can be deferred.
+#[derive(Debug)]
+pub struct HistoryRequest {
+    pub action: History,
+    pub name: Option<String>,
+    pub before: Stamp,
+    pub after: Stamp,
+}
+
+#[derive(Clone, Debug)]
+pub struct Busy {
+    pub queued: (usize, usize),
+    pub returned_actions: usize,
+    pub input_unsettled: bool,
+    pub editor_open: bool,
+    pub export_stage: String,
+    pub canvas_error: Option<String>,
+}
+
+impl Busy {
+    fn input_busy(&self) -> bool {
+        self.queued.0 != 0 || self.returned_actions != 0 || self.input_unsettled
+    }
+
+    fn check_handoff(&self, host: HostWork) -> Result<(), Error> {
+        if host != HostWork::Settled
+            || self.input_busy()
+            || self.editor_open
+            || !self.export_stage.is_empty()
+            || self.canvas_error.is_some()
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub stamp: Stamp,
+    pub phase: Phase,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub current_layer: Option<(u64, String)>,
+    pub tool: ToolKind,
+    pub revision: u64,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub canvas_made: bool,
+    pub private_material: bool,
+    pub directory: Option<String>,
+    pub dirty: bool,
+    pub busy: Busy,
+}
+
+pub enum Start {
+    New {
+        width: u32,
+        height: u32,
+    },
+    /// A retained Gallery selection, not a path looked up after a dialog.
+    Open(Arc<GalleryMobileOpen>),
+    /// An explicit external file choice. Imported packages begin unsaved in Gallery.
+    ImportPackage(PathBuf),
+}
+
+impl Start {
+    /// Adapt a Gallery OpenRequest without substituting a new file at
+    /// its path. Keep the original pinned request alive until both checks.
+    pub fn reviewed<'a>(store: &ArtworkStore, reviewed_path: impl Fn() -> Option<&'a str>) -> Result<Self, Error> {
+        let directory = reviewed_path().ok_or(Error::LocationChanged)?;
+        let review = store.capture_mobile_open_at(directory.to_owned()).ok_or(Error::LocationChanged)?;
+        if reviewed_path() != Some(directory) || !store.mobile_open_current(Arc::clone(&review)) {
+            return Err(Error::LocationChanged);
+        }
+        Ok(Self::Open(review))
+    }
+}
+
+pub enum Next {
+    Replace(Start),
+    Reopen,
+    Close,
+}
+
+/// An OS picker or the host's revalidated prior package receipt owns the path.
+/// Neither the document title nor a Gallery path is an export destination.
+pub enum PackageTarget {
+    Create(PathBuf),
+    ReplaceConfirmed(PathBuf),
+}
+
+pub struct PackageCopy {
+    pub target: PackageTarget,
+    pub seed: u64,
+    pub time_lapse: Option<PackageTimeLapse>,
+    pub material_copy_confirmed: bool,
+}
+
+#[derive(Debug)]
+pub struct PackageReceipt {
+    pub path: PathBuf,
+    pub stamp: Stamp,
+}
+
+fn package_path(path: &Path, gallery: &Path, existing: bool) -> Result<String, Error> {
+    if !path.is_absolute() || !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("procraft")) {
+        return Err(Error::PackageTarget);
+    }
+    let parent = path.parent().ok_or(Error::PackageTarget)?.canonicalize().map_err(|_| Error::PackageTarget)?;
+    if parent.starts_with(gallery.canonicalize().map_err(|_| Error::PackageTarget)?) {
+        return Err(Error::PackageTarget);
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if existing && meta.is_file() => {}
+        Err(e) if !existing && e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(Error::PackageTarget),
+    }
+    path.to_str().map(str::to_owned).ok_or(Error::PackageTarget)
+}
+
+pub enum Save {
+    Current,
+    /// The exact root or stack captured when the user chose it.
+    As(Arc<GalleryCreationDestination>),
+    Cancel,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveResult {
+    Cancelled,
+    Saved { directory: String, stamp: Stamp },
+}
+
+// Use the shipping desktop's advisory lock namespace (held_artwork.rs).
+// Only the lock file is opened here. Core alone writes project data.
+fn acquire(locks: &Path, dir: &str) -> Result<Arc<File>, Error> {
+    let mut parts = dir.rsplit(['/', '\\']).filter(|s| !s.is_empty());
+    let member = parts.next().ok_or(Error::LocationChanged)?;
+    let parent = parts.next().ok_or(Error::LocationChanged)?;
+    let name: String =
+        format!("{parent}-{member}").chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let path = locks.join(format!("{name}.lock"));
+    let file = File::options().read(true).write(true).create(true).truncate(false).open(path).map_err(Error::Lock)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Arc::new(file)),
+        Err(TryLockError::WouldBlock) => Err(Error::InUse),
+        Err(TryLockError::Error(e)) => Err(Error::Lock(e)),
+    }
+}
+
+#[derive(Clone)]
+struct Binding {
+    review: Arc<GalleryMobileOpen>,
+    lease: Arc<File>,
+    saved_edits: u64,
+}
+
+impl Binding {
+    fn directory(&self) -> String {
+        self.review.artwork().dir
+    }
+
+    fn current(&self, store: &ArtworkStore) -> bool {
+        store.mobile_open_current(Arc::clone(&self.review))
+    }
+}
+
+struct Live {
+    session: Arc<CanvasSession>,
+    owner: CanvasInputOwner,
+    token: SessionToken,
+    phase: Phase,
+    sequence: u64,
+    binding: Option<Binding>,
+    // Unshown canvases can still have lazy layer reads from the original
+    // artwork after Save As. Keep the original lease until that session retires.
+    source: Option<Binding>,
+}
+
+impl Live {
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            token: self.token,
+            edits: self.session.edits(),
+            phase: self.phase,
+            sequence: self.sequence,
+            recovery: self.session.reopened_after_loss(),
+        }
+    }
+
+    fn verify(&self, stamp: Stamp) -> Result<(), Error> {
+        stamp.verify(self.stamp())
+    }
+
+    fn next_sequence(&self) -> Result<u64, Error> {
+        self.sequence.checked_add(1).ok_or(Error::Dispatch(Reject::Exhausted))
+    }
+
+    fn dirty(&self, store: &ArtworkStore, edits: u64) -> bool {
+        self.binding.as_ref().is_none_or(|b| b.saved_edits != edits || !b.current(store))
+    }
+
+    fn busy(&self, canvas_error: Option<String>) -> Busy {
+        let s = &self.session;
+        Busy {
+            queued: self.owner.queued(),
+            returned_actions: self.owner.pending_actions(),
+            input_unsettled: !s.touch_input_quiescent() || s.touch_deadline().is_some(),
+            editor_open: s.transform_open()
+                || s.is_adjusting()
+                || s.editing_text().is_some()
+                || s.quickshape_info().is_some()
+                || s.crop_shown().is_some()
+                || s.pour_finishing(),
+            export_stage: s.export_stage(),
+            canvas_error,
+        }
+    }
+
+    fn check_leave(&self, stamp: Stamp, store: &ArtworkStore, host: HostWork, leave: Leave) -> Result<(), Error> {
+        self.verify(stamp)?;
+        stamp.approve(leave, self.dirty(store, stamp.edits))?;
+        self.busy(self.session.info().error).check_handoff(host)?;
+        self.verify(stamp)
+    }
+}
+
+struct Gallery {
+    store: Arc<ArtworkStore>,
+    locks: PathBuf,
+    limits: (usize, usize),
+}
+
+impl Gallery {
+    fn attach(&self, session: Arc<CanvasSession>, binding: Option<Binding>) -> Result<Live, Error> {
+        let (owner, token) = CanvasInputOwner::new(Arc::clone(&session), self.limits.0, self.limits.1)?;
+        let source = binding.clone();
+        Ok(Live { session, owner, token, phase: Phase::Active, sequence: 0, binding, source })
+    }
+
+    fn open(&self, review: Arc<GalleryMobileOpen>, lease: Arc<File>) -> Result<Live, Error> {
+        let session = self.store.open_mobile_reviewed(Arc::clone(&review))?;
+        let saved_edits = session.edits();
+        let binding = Binding { review, lease, saved_edits };
+        if !binding.current(&self.store) {
+            return Err(Error::LocationChanged);
+        }
+        self.attach(session, Some(binding))
+    }
+
+    fn prepare(&self, start: Start) -> Result<Live, Error> {
+        match start {
+            Start::New { width, height } => {
+                if width == 0 || height == 0 {
+                    return Err(Error::Dimensions);
+                }
+                let session = CanvasSession::new(width, height);
+                let info = session.info();
+                // The core may clamp to a smaller device-specific maximum.
+                if (info.width, info.height) != (width, height) {
+                    return Err(Error::Dimensions);
+                }
+                self.attach(session, None)
+            }
+            Start::ImportPackage(path) => {
+                let source = package_path(&path, Path::new(&self.store.root()), true)?;
+                self.attach(CanvasSession::open_package(source)?, None)
+            }
+            Start::Open(review) => {
+                if !self.store.mobile_open_current(Arc::clone(&review)) {
+                    return Err(Error::LocationChanged);
+                }
+                let lease = acquire(&self.locks, &review.artwork().dir)?;
+                self.open(review, lease)
+            }
+        }
+    }
+
+    fn reopen(&self, binding: &Binding) -> Result<Live, Error> {
+        if !binding.current(&self.store) {
+            return Err(Error::LocationChanged);
+        }
+        // Opening consumes a review exactly once. Pin the exact marker on
+        // both sides of obtaining a fresh one, retaining the exclusive lease.
+        let next = self.store.capture_mobile_open_at(binding.directory()).ok_or(Error::LocationChanged)?;
+        if !binding.current(&self.store) {
+            return Err(Error::LocationChanged);
+        }
+        self.open(next, Arc::clone(&binding.lease))
+    }
+
+    fn publish(
+        &self,
+        live: &Live,
+        stamp: Stamp,
+        target: Option<Arc<GalleryCreationDestination>>,
+    ) -> Result<Binding, Error> {
+        if !live.session.canvas_made() && live.source.as_ref().is_some_and(|b| !b.current(&self.store)) {
+            return Err(Error::LocationChanged);
+        }
+        let reservation = target.map(|d| self.store.reserve_new_artwork_for_import(d)).transpose()?;
+        let mut reserved_path = None;
+        let result = (|| {
+            let (directory, lease) = if let Some(r) = &reservation {
+                let path = self.store.reserved_new_artwork_path(Arc::clone(r)).ok_or(Error::LocationChanged)?;
+                reserved_path = Some(path.clone());
+                let lease = acquire(&self.locks, &path)?;
+                if self.store.reserved_new_artwork_path(Arc::clone(r)).as_ref() != Some(&path) {
+                    return Err(Error::LocationChanged);
+                }
+                (path, lease)
+            } else {
+                let old = live.binding.as_ref().ok_or(Error::DestinationRequired)?;
+                if !old.current(&self.store) {
+                    return Err(Error::LocationChanged);
+                }
+                (old.directory(), Arc::clone(&old.lease))
+            };
+            live.verify(stamp)?;
+            if !live.session.save_if_idle(directory.clone())? {
+                return Err(Error::Busy);
+            }
+            let review = match &reservation {
+                Some(r) => self.store.capture_reserved_import_open(Arc::clone(r)),
+                None => self.store.capture_mobile_open_at(directory.clone()),
+            };
+            let Some(review) = review else { return Err(Error::Unconfirmed(directory)) };
+            if review.artwork().dir != directory
+                || !self.store.mobile_open_current(Arc::clone(&review))
+                || !stamp.confirmed(live.session.edits_saved(), live.session.edits())
+                || live.session.reopened_after_loss() != stamp.recovery
+            {
+                return Err(Error::Unconfirmed(directory));
+            }
+            Ok(Binding { review, lease, saved_edits: stamp.edits })
+        })();
+        match (result, reservation) {
+            (Err(error @ Error::Unconfirmed(_)), _) => Err(error),
+            (Err(error), Some(r)) => {
+                // Core refuses to remove another owner or partial content.
+                if self.store.discard_new_artwork_reservation(r) {
+                    Err(error)
+                } else {
+                    Err(Error::RetainedReservation { directory: reserved_path, cause: Box::new(error) })
+                }
+            }
+            (outcome, _) => outcome,
+        }
+    }
+}
+
+/// Construct on the serialized host. The Gallery and its private app/open
+/// lock directory must be the same ones used by the supported desktop.
+pub struct DocumentSession {
+    gallery: Gallery,
+    live: Option<Live>,
+}
+
+impl DocumentSession {
+    pub fn new(
+        store: Arc<ArtworkStore>,
+        locks: PathBuf,
+        request_limit: usize,
+        weight_limit: usize,
+        start: Start,
+    ) -> Result<Self, Error> {
+        if request_limit == 0 || weight_limit == 0 {
+            return Err(Reject::Invalid.into());
+        }
+        let gallery = Gallery { store, locks, limits: (request_limit, weight_limit) };
+        let live = gallery.prepare(start)?;
+        Ok(Self { gallery, live: Some(live) })
+    }
+
+    pub fn token(&self) -> Option<SessionToken> {
+        self.live.as_ref().map(|s| s.token)
+    }
+
+    fn get(&self, token: SessionToken) -> Result<&Live, Reject> {
+        let live = self.live.as_ref().ok_or(Reject::Detached)?;
+        if live.token != token {
+            return Err(Reject::Stale);
+        }
+        Ok(live)
+    }
+
+    fn get_mut(&mut self, token: SessionToken) -> Result<&mut Live, Reject> {
+        let live = self.live.as_mut().ok_or(Reject::Detached)?;
+        if live.token != token {
+            return Err(Reject::Stale);
+        }
+        Ok(live)
+    }
+
+    /// For a renderer on the same ownership schedule. Invalidate frame jobs
+    /// by token and release all upgrades before acknowledging HostWork::Settled.
+    /// Never issue input, save, history or release through this weak handle.
+    pub fn frame_source(&self, token: SessionToken) -> Result<Weak<CanvasSession>, Reject> {
+        let live = self.get(token)?;
+        if live.phase != Phase::Active {
+            return Err(Reject::Transition);
+        }
+        Ok(Arc::downgrade(&live.session))
+    }
+
+    pub fn snapshot(&self, token: SessionToken) -> Result<Snapshot, Error> {
+        let live = self.get(token)?;
+        let stamp = live.stamp();
+        let s = &live.session;
+        let info = s.info();
+        let current_layer = s.layers().into_iter().find(|l| l.current).map(|l| (l.id, l.name));
+        let result = Snapshot {
+            stamp,
+            phase: live.phase,
+            title: s.display_name(),
+            width: info.width,
+            height: info.height,
+            current_layer,
+            tool: info.tool,
+            revision: info.revision,
+            can_undo: info.can_undo,
+            can_redo: info.can_redo,
+            canvas_made: s.canvas_made(),
+            private_material: s.has_private_oil_material_for_export(),
+            directory: live.binding.as_ref().map(Binding::directory),
+            dirty: live.dirty(&self.gallery.store, stamp.edits),
+            busy: live.busy(info.error),
+        };
+        live.verify(stamp)?;
+        Ok(result)
+    }
+
+    pub fn submit(&mut self, token: SessionToken, request: Request) -> Result<(), Refused> {
+        let live = match self.get_mut(token) {
+            Ok(live) => live,
+            Err(reason) => return Err(Refused { reason, request }),
+        };
+        if live.phase == Phase::Active
+            && matches!(&request, Request::Contact(crate::input_bridge::Command::Down { .. }))
+            && !live.session.canvas_made()
+        {
+            return Err(Refused { reason: Reject::Busy, request });
+        }
+        live.owner.submit(token, request)
+    }
+
+    pub fn advance(&mut self, token: SessionToken) -> Result<Progress, Reject> {
+        self.get_mut(token)?.owner.advance(token)
+    }
+
+    pub fn deadline(&self, token: SessionToken) -> Result<Option<f64>, Reject> {
+        self.get(token)?.owner.deadline(token)
+    }
+
+    pub fn bind_actions<H: AppActionHost>(&self, token: SessionToken, host: H) -> Result<AppActionSink<H>, Reject> {
+        let live = self.get(token)?;
+        if live.phase == Phase::Reviewing {
+            return Err(Reject::Transition);
+        }
+        Ok(AppActionSink::new(&live.session, host))
+    }
+
+    pub fn drain<H: AppActionHost>(
+        &mut self,
+        token: SessionToken,
+        sink: &mut AppActionSink<H>,
+        budget: usize,
+    ) -> Result<Drain, Reject> {
+        drain_actions(&mut self.get_mut(token)?.owner, token, sink, budget)
+    }
+
+    /// Menu/keyboard history only. Returned touch actions are handled by the
+    /// bound host on their own batch, never by recursively entering here.
+    pub fn history(&mut self, stamp: Stamp, action: History) -> Result<HistoryRequest, Error> {
+        let live = self.get_mut(stamp.token)?;
+        live.verify(stamp)?;
+        if live.phase != Phase::Active {
+            return Err(Reject::Transition.into());
+        }
+        let info = live.session.info();
+        let busy = live.busy(info.error);
+        if busy.input_busy() || !busy.export_stage.is_empty() || busy.canvas_error.is_some() {
+            return Err(Error::Busy);
+        }
+        let next = live.next_sequence()?;
+        let name = match action {
+            History::Undo if info.can_undo => live.session.undo(),
+            History::Redo if info.can_redo => live.session.redo(),
+            _ => return Err(Error::HistoryUnavailable),
+        };
+        live.sequence = next;
+        Ok(HistoryRequest { before: stamp, action, name, after: live.stamp() })
+    }
+
+    /// A cancellation performs no write, allocation of a destination or close.
+    /// In review, pass the returned saved stamp to commit with OnlyIfClean.
+    pub fn save(&mut self, stamp: Stamp, target: Save, host: HostWork) -> Result<SaveResult, Error> {
+        let live = self.get(stamp.token)?;
+        live.verify(stamp)?;
+        let destination = match target {
+            Save::Cancel => return Ok(SaveResult::Cancelled),
+            Save::As(destination) => Some(destination),
+            Save::Current => None,
+        };
+        if live.phase == Phase::Draining {
+            return Err(Reject::Transition.into());
+        }
+        live.busy(live.session.info().error).check_handoff(host)?;
+        let next = live.next_sequence()?;
+        let result = self.gallery.publish(live, stamp, destination);
+        let live = self.get_mut(stamp.token)?;
+        // Even a failed write may have published bytes. Never replay a dialog.
+        live.sequence = next;
+        let binding = result?;
+        let directory = binding.directory();
+        if live.source.as_ref().is_some_and(|s| Arc::ptr_eq(&s.lease, &binding.lease)) {
+            live.source = Some(binding.clone());
+        }
+        live.binding = Some(binding);
+        Ok(SaveResult::Saved { directory, stamp: Stamp { sequence: next, ..stamp } })
+    }
+
+    /// Save an explicitly chosen compatible copy. None is picker cancellation.
+    /// On success the caller may offer this file for later revalidation.
+    /// No package action can discharge the native Gallery dirty gate.
+    pub fn save_package(
+        &mut self,
+        stamp: Stamp,
+        choice: Option<PackageCopy>,
+        host: HostWork,
+    ) -> Result<Option<PackageReceipt>, Error> {
+        let live = self.get(stamp.token)?;
+        live.verify(stamp)?;
+        let Some(copy) = choice else { return Ok(None) };
+        if live.phase == Phase::Draining {
+            return Err(Reject::Transition.into());
+        }
+        live.busy(live.session.info().error).check_handoff(host)?;
+        if !copy.material_copy_confirmed && live.session.has_private_oil_material_for_export() {
+            return Err(Error::MaterialConfirmationRequired);
+        }
+        if !live.session.canvas_made() {
+            return Err(Error::CanvasNotReady);
+        }
+        let (path, exists) = match copy.target {
+            PackageTarget::Create(path) => (path, false),
+            PackageTarget::ReplaceConfirmed(path) => (path, true),
+        };
+        let file = package_path(&path, Path::new(&self.gallery.store.root()), exists)?;
+        let live = self.get_mut(stamp.token)?;
+        live.verify(stamp)?;
+        live.sequence = live.next_sequence()?;
+        live.session.export_package(file.clone(), copy.seed, copy.time_lapse)?;
+        let after = live.stamp();
+        if after.edits != stamp.edits || after.recovery != stamp.recovery {
+            return Err(Error::Unconfirmed(file));
+        }
+        Ok(Some(PackageReceipt { path, stamp: after }))
+    }
+
+    /// Stop admission immediately. Continue bounded advance/drain on this
+    /// token, poll deferred input when due, then ask for a fresh review.
+    pub fn begin_retirement(&mut self, token: SessionToken) -> Result<(), Reject> {
+        let live = self.get_mut(token)?;
+        live.owner.begin_cancel(token, AfterCancel::Detach)?;
+        live.phase = Phase::Draining;
+        Ok(())
+    }
+
+    pub fn poll_cancel(&mut self, token: SessionToken, now_ms: f64) -> Result<Progress, Reject> {
+        self.get_mut(token)?.owner.poll_cancel(token, now_ms)
+    }
+
+    /// No destructive permission is carried across the drain. This may have
+    /// kept a final stroke. The post-drain stamp is the only close authority.
+    pub fn finish_retirement(&mut self, token: SessionToken) -> Result<Stamp, Error> {
+        let live = self.get_mut(token)?;
+        if live.phase != Phase::Draining {
+            return Err(Reject::Transition.into());
+        }
+        match live.owner.finish_cancel(token)? {
+            Transition::Detached(old) if Arc::ptr_eq(&old, &live.session) => {
+                live.phase = Phase::Reviewing;
+                Ok(live.stamp())
+            }
+            _ => Err(Reject::Faulted.into()),
+        }
+    }
+
+    /// A cancelled close keeps this exact Arc and its editor/history. A fresh
+    /// input owner ensures that an old pointer or timer cannot reach it.
+    pub fn resume(&mut self, token: SessionToken) -> Result<SessionToken, Error> {
+        let (requests, weight) = self.gallery.limits;
+        let live = self.get_mut(token)?;
+        if live.phase != Phase::Reviewing {
+            return Err(Reject::Transition.into());
+        }
+        let (owner, next) = CanvasInputOwner::new(Arc::clone(&live.session), requests, weight)?;
+        live.owner = owner;
+        live.token = next;
+        live.phase = Phase::Active;
+        Ok(next)
+    }
+
+    /// Prepare the entire replacement first. On any refusal the old session
+    /// remains in review, with its own lease, and can be resumed.
+    pub fn commit(
+        &mut self,
+        stamp: Stamp,
+        leave: Leave,
+        next: Next,
+        host: HostWork,
+    ) -> Result<Option<SessionToken>, Error> {
+        let live = self.get(stamp.token)?;
+        live.check_leave(stamp, &self.gallery.store, host, leave)?;
+        let replacement = match next {
+            Next::Close => None,
+            Next::Replace(start) => Some(self.gallery.prepare(start)?),
+            Next::Reopen => Some(self.gallery.reopen(live.binding.as_ref().ok_or(Error::DestinationRequired)?)?),
+        };
+        live.check_leave(stamp, &self.gallery.store, host, leave)?;
+        live.session.stop_autosave();
+        live.session.detach_window();
+        live.session.release_canvas();
+        self.live = replacement;
+        Ok(self.token())
+    }
+}
+
+#[cfg(test)]
+#[path = "document_session/tests.rs"]
+mod tests;
