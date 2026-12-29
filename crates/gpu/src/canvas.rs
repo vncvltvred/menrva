@@ -5917,6 +5917,11 @@ impl SharedStroke {
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }
+
+    /// The actual destination of an external, full-resolution producer.
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
 }
 
 /// An array of brush images (shapes or grains) viewed whole.
@@ -6929,6 +6934,48 @@ impl Canvas {
         }
         self.stroke = stroke.texture.clone();
         self.stroke_view = stroke.view.clone();
+        self.bind_brush_images(&gpu.device);
+        true
+    }
+
+    /// A still-open, externally drawn, plain material stroke on the
+    /// exact admitted layer and shared destination. No queued internal
+    /// work may consume or clear a different destination.
+    pub fn admits_final_drawn_target(&self, layer: LayerId, previous: &SharedStroke) -> bool {
+        self.stroke == previous.texture
+            && self.active.is_some_and(|s| {
+                s.layer == layer && !s.style.in_place() && !s.pencil && s.second.is_none() && s.oil_pick.is_none()
+            })
+            && self.picture_stroke.is_none()
+            && self.ops.is_empty()
+            && self.smudge.is_none()
+            && self.tip.is_none()
+            && self.second_tip.is_none()
+            && self.in_place_tip.is_none()
+            && self.prediction.is_empty()
+            && self.laid_count == 0
+            && self.laid_second_count == 0
+    }
+
+    /// Adopt a separately produced final stroke only after its caller has
+    /// proved that exact destination's submission. Rebinding does not
+    /// advance history or end the open stroke. The prior shared target is
+    /// restored through draw_strokes_in after its final render.
+    pub fn adopt_final_drawn_target(
+        &mut self,
+        gpu: &Gpu,
+        layer: LayerId,
+        previous: &SharedStroke,
+        proved: &SharedStroke,
+    ) -> bool {
+        if !self.admits_final_drawn_target(layer, previous)
+            || (proved.texture.width(), proved.texture.height()) != (self.width, self.height)
+            || proved.texture.format() != self.stroke_format()
+        {
+            return false;
+        }
+        self.stroke = proved.texture.clone();
+        self.stroke_view = proved.view.clone();
         self.bind_brush_images(&gpu.device);
         true
     }

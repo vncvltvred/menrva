@@ -3404,8 +3404,26 @@ impl MeshView {
         parts: &[IRect],
         afresh: bool,
     ) {
+        self.carry_material_checked(gpu, encoder, part, slot, coverage, look, target, parts, afresh);
+    }
+
+    /// Whether both actual role-specific material passes were encoded.
+    /// Only a proof on that submission permits adoption of its output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn carry_material_checked(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        part: usize,
+        slot: usize,
+        coverage: &wgpu::TextureView,
+        look: &MaterialLook<'_>,
+        target: &wgpu::TextureView,
+        parts: &[IRect],
+        afresh: bool,
+    ) -> bool {
         let only = (!self.carries_whole).then_some(Only { parts, afresh });
-        self.material_into(gpu, encoder, part, slot, coverage, look, target, only);
+        self.material_into(gpu, encoder, part, slot, coverage, look, target, only)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3419,7 +3437,7 @@ impl MeshView {
         look: &MaterialLook<'_>,
         target: &wgpu::TextureView,
         only: Option<Only<'_>>,
-    ) {
+    ) -> bool {
         let shown = self.shown_ranges(part);
         let drawn = only.map(|only| self.drawn_parts(only.parts, &shown));
         self.count_drawn(drawn.as_deref());
@@ -3434,13 +3452,13 @@ impl MeshView {
                 || p.material_uniforms.get(slot).is_none()
         }) || self.prepare_part(gpu, encoder, part).is_none()
         {
-            return;
+            return false;
         }
-        let Some(projector) = self.projector.as_ref() else { return };
+        let Some(projector) = self.projector.as_ref() else { return false };
         let (Some((_, scratch)), Some(Some(_)), Some(uniform)) =
             (&projector.scratch, projector.islands.get(part), projector.material_uniforms.get(slot))
         else {
-            return;
+            return false;
         };
         let has_source = if look.source.is_some() { 1.0 } else { 0.0 };
         let tile = (look.tile * TILE_UNITS_PER_PIXEL).max(1e-4);
@@ -3460,7 +3478,7 @@ impl MeshView {
         );
         let Some(look_bind) = projector.material_look_bind(gpu, slot, look.source, !gpu.is_lost() && gpu.errors() == 0)
         else {
-            return;
+            return false;
         };
         // the part in its texture's space, each texel the amount where the colour has coverage
         {
@@ -3489,7 +3507,9 @@ impl MeshView {
         // selected stroke binding 3 is the actual destination Color
         // coverage, not its selection a second time or an unrestricted
         // texel. This external view is bound for this pass only.
-        let Some(bind) = projector.dilation_bind(gpu, part, destination_coverage.then_some(coverage)) else { return };
+        let Some(bind) = projector.dilation_bind(gpu, part, destination_coverage.then_some(coverage)) else {
+            return false;
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("dilate material"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3516,6 +3536,7 @@ impl MeshView {
             Some(parts) => draw_within(&mut pass, parts),
             None => pass.draw(0..3, 0..1),
         }
+        true
     }
 
     /// Whether strokes carried onto the model find the nearest surface in floats (else in a
