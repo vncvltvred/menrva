@@ -211,7 +211,9 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          # Robolectric's Android 16 (SDK 36) sandbox requires Java 21.
+          # Android source and bytecode targets remain Java 17.
+          java-version: "21"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
