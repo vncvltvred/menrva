@@ -182,7 +182,7 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Starting => "Opening a new development document",
+            Self::Starting => "Opening artwork",
             Self::Disconnected => "Disconnected · no artwork",
             Self::Waiting => "Waiting for a canvas frame",
             Self::Connected => "Canvas connected",
@@ -678,7 +678,134 @@ mod tests {
     }
 }
 
-/// Only an explicit developer launch can reserve a private store. A target
+/// The three launch routes have distinct file and directory contracts.
+/// Only a completed document selection may request a fresh writable store.
+#[cfg(unix)]
+pub mod launch {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Action {
+        New,
+        Open,
+        Browse,
+    }
+
+    impl Action {
+        pub const ALL: [Self; 3] = [Self::New, Self::Open, Self::Browse];
+        pub fn control(self, owner: OwnerEpoch) -> Control {
+            let (control, label) = match self {
+                Self::New => (80, "New 1024 × 768…"),
+                Self::Open => (81, "Open .procraft…"),
+                Self::Browse => (82, "Browse Gallery · read only…"),
+            };
+            button(FocusId { owner, control }, Scope::Workspace, label, control as u32)
+        }
+
+        pub fn resolve(owner: OwnerEpoch, id: FocusId, page: Page, status: Status) -> Option<Self> {
+            if page != Page::Work || status != Status::Disconnected {
+                return None;
+            }
+            Self::ALL.into_iter().find(|a| a.control(owner).id == id)
+        }
+    }
+
+    pub enum Selection {
+        Gallery(String),
+        Document { fresh: PathBuf, source: Option<PathBuf> },
+    }
+
+    fn exact(path: &Path) -> bool {
+        path.is_absolute()
+            && path.to_str().is_some()
+            && path.canonicalize().is_ok_and(|p| p.as_os_str() == path.as_os_str())
+    }
+
+    /// Inspect the user's complete selection off the event thread, before
+    /// reserving anything. The core rechecks the package at worker admission.
+    pub fn selected(action: Action, folders: Vec<PathBuf>, source: Option<PathBuf>) -> Result<Selection, &'static str> {
+        let [root] = folders.as_slice() else { return Err("Choose one folder") };
+        if !exact(root) || !root.is_dir() {
+            return Err("Choose an existing absolute folder without aliases");
+        }
+        match (action, &source) {
+            (Action::Browse, None) => {
+                return Ok(Selection::Gallery(root.to_str().ok_or("Invalid Gallery path")?.to_owned()));
+            }
+            (Action::New, None) => (),
+            (Action::Open, Some(path))
+                if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("procraft"))
+                    && exact(path)
+                    && path.is_file() => {}
+            _ => return Err("Choose one regular .procraft file without aliases"),
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "Session clock unavailable")?
+            .as_nanos();
+        let fresh = root.join(format!("Menrva-session-{stamp}"));
+        Ok(Selection::Document { fresh, source })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{
+            fs,
+            num::NonZeroU64,
+            os::unix::fs::{DirBuilderExt, symlink},
+        };
+
+        #[test]
+        fn launch_requires_the_current_workspace_and_no_session() {
+            let owner = OwnerEpoch(NonZeroU64::MIN);
+            for action in Action::ALL {
+                let id = action.control(owner).id;
+                assert_eq!(Action::resolve(owner, id, Page::Work, Status::Disconnected), Some(action));
+                assert_eq!(Action::resolve(owner, id, Page::Drawer(Panel::Files), Status::Disconnected), None);
+                assert_eq!(Action::resolve(owner, id, Page::Work, Status::Starting), None);
+                assert_eq!(Action::resolve(owner, id, Page::Work, Status::Connected), None);
+                assert_eq!(Action::resolve(OwnerEpoch(NonZeroU64::MAX), id, Page::Work, Status::Disconnected), None);
+            }
+        }
+
+        #[test]
+        fn explicit_paths_are_read_only_until_private_session_reservation() -> Result<(), Box<dyn std::error::Error>> {
+            let root = std::env::temp_dir().canonicalize()?.join(format!("menrva-launch-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root)?;
+            let source = root.join("Chosen.PROCRAFT");
+            fs::write(&source, b"source retained")?;
+            let alias = root.join("alias.procraft");
+            symlink(&source, &alias)?;
+            let choose = |action, path| selected(action, vec![root.clone()], path);
+            assert!(selected(Action::New, vec![], None).is_err());
+            assert!(selected(Action::Browse, vec![root.clone(), root.clone()], None).is_err());
+            assert!(choose(Action::Open, None).is_err());
+            assert!(choose(Action::Open, Some(alias)).is_err());
+            assert!(choose(Action::Open, Some(root.join("missing.procraft"))).is_err());
+            assert!(choose(Action::New, Some(source.clone())).is_err());
+            assert!(choose(Action::Browse, Some(source.clone())).is_err());
+            assert!(matches!(choose(Action::Browse,None)?,Selection::Gallery(path) if Path::new(&path)==root));
+            assert!(matches!(choose(Action::New, None)?, Selection::Document { source: None, .. }));
+            let Selection::Document { fresh, source: Some(chosen) } = choose(Action::Open, Some(source.clone()))?
+            else {
+                return Err("expected package".into());
+            };
+            assert_eq!(chosen, source);
+            assert_eq!(fresh.parent(), Some(root.as_path()));
+            assert_eq!(fs::read_dir(&root)?.count(), 2);
+            let paths = developer::reserve(&fresh)?;
+            assert!(Path::new(&paths.gallery).is_dir() && paths.locks.is_dir());
+            assert!(developer::reserve(&fresh).is_err());
+            assert_eq!(fs::read(&source)?, b"source retained");
+            fs::remove_dir_all(root)?;
+            Ok(())
+        }
+    }
+}
+
+/// Shared private store reservation for explicit launches. A target
 /// must be new, so ArtworkStore::open cannot sweep an existing Gallery.
 pub mod developer {
     use std::{
@@ -715,17 +842,17 @@ pub mod developer {
             os::unix::fs::{DirBuilderExt, MetadataExt},
         };
         let parent = path.parent().ok_or("Missing parent")?;
-        let name = path.file_name().ok_or("Missing fixture name")?;
-        let real = parent.canonicalize().map_err(|_| "Cannot resolve fixture parent")?;
-        let metadata = real.metadata().map_err(|_| "Cannot verify fixture parent")?;
+        let name = path.file_name().ok_or("Missing session name")?;
+        let real = parent.canonicalize().map_err(|_| "Cannot resolve session parent")?;
+        let metadata = real.metadata().map_err(|_| "Cannot verify session parent")?;
         if real.join(name).as_os_str() != path.as_os_str() || !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
             return Err("Use a canonical path under a trusted private directory");
         }
-        let gallery = path.join("gallery").into_os_string().into_string().map_err(|_| "Invalid fixture path")?;
+        let gallery = path.join("gallery").into_os_string().into_string().map_err(|_| "Invalid session path")?;
         let locks = path.join("open");
         let mut create = DirBuilder::new();
         create.mode(0o700);
-        create.create(path).map_err(|_| "Fixture root must be fresh and writable")?;
+        create.create(path).map_err(|_| "Session root must be fresh and writable")?;
         create.create(&gallery).map_err(|_| "Cannot create private gallery")?;
         create.create(&locks).map_err(|_| "Cannot create private lock directory")?;
         Ok(Paths { gallery, locks })

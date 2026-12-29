@@ -54,9 +54,11 @@ pub struct Studio {
     #[cfg(feature = "native-viewport")]
     scheduled: bool,
     #[cfg(all(feature = "native-viewport", unix))]
-    fixture_task: Option<gpui::Task<()>>,
+    selecting: Option<gpui::Task<()>>,
     #[cfg(all(feature = "native-viewport", unix))]
-    fixture_status: Option<Status>,
+    document_task: Option<gpui::Task<()>>,
+    #[cfg(all(feature = "native-viewport", unix))]
+    document_status: Option<Status>,
     #[cfg(all(feature = "native-viewport", unix))]
     close_when_ready: bool,
 }
@@ -106,15 +108,21 @@ impl Studio {
             #[cfg(feature = "native-viewport")]
             scheduled: false,
             #[cfg(all(feature = "native-viewport", unix))]
-            fixture_task: None,
+            selecting: None,
             #[cfg(all(feature = "native-viewport", unix))]
-            fixture_status: None,
+            document_task: None,
+            #[cfg(all(feature = "native-viewport", unix))]
+            document_status: None,
             #[cfg(all(feature = "native-viewport", unix))]
             close_when_ready: false,
         }
     }
 
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "native-viewport", unix))]
+        if self.selecting.is_some() {
+            return;
+        }
         if self.save.is_some() || self.services.busy() || window.has_active_prompt() {
             self.message = Some("Finish the active operation before closing");
             cx.notify();
@@ -126,7 +134,7 @@ impl Studio {
             return;
         }
         #[cfg(all(feature = "native-viewport", unix))]
-        if self.fixture_status == Some(Status::Starting) {
+        if self.document_status == Some(Status::Starting) {
             self.close_when_ready = true;
             cx.notify();
             return;
@@ -197,6 +205,10 @@ impl Studio {
     }
 
     fn dispatch(&mut self, event: HostIntent, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(feature = "native-viewport", unix))]
+        if self.selecting.is_some() {
+            return;
+        }
         let modal = match self.focus.scope() {
             Scope::Modal(owner) => Some(owner),
             Scope::Workspace => None,
@@ -224,6 +236,13 @@ impl Studio {
             HostIntent::Activate(id) if id == back(modal.unwrap_or(self.owner)) => ControlIntent::Dismiss,
             HostIntent::Activate(id) => {
                 if modal.is_none() {
+                    #[cfg(all(feature = "native-viewport", unix))]
+                    if let Some(action) =
+                        studio_shell::launch::Action::resolve(self.owner, id, self.nav.page(), self.status())
+                    {
+                        self.choose(action, window, cx);
+                        return;
+                    }
                     if self.nav.feature == Some(Panel::Settings) && id.owner == self.owner && id.control >= 50 {
                         self.settings_edit(id, window, cx);
                         return;
@@ -436,7 +455,7 @@ impl Studio {
             return link.gate.status();
         }
         #[cfg(all(feature = "native-viewport", unix))]
-        if let Some(status) = self.fixture_status {
+        if let Some(status) = self.document_status {
             return status;
         }
         Status::Disconnected
@@ -505,6 +524,28 @@ impl Studio {
                 )
                 .child(canvas)
                 .into_any_element();
+        }
+        #[cfg(all(feature = "native-viewport", unix))]
+        if status == Status::Disconnected {
+            let mut home = area
+                .id("studio-launch")
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .p_3()
+                .child(div().text_xl().child("Start in Studio"))
+                .child(div().text_sm().child("New and Open create a session in a private folder you choose."))
+                .child(div().text_sm().child("Documents are unsaved. Painting and saving are unavailable."));
+            for action in studio_shell::launch::Action::ALL {
+                let control = action.control(self.owner);
+                home = home.child(self.button(control.id, control.label, None, None, _cx));
+            }
+            if let Some(message) = self.message {
+                home = home.child(div().id("launch-feedback").role(Role::Status).child(message));
+            }
+            return home.into_any_element();
         }
         area.flex()
             .flex_col()
@@ -637,6 +678,17 @@ impl Studio {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(feature = "native-viewport", unix))]
+        if self.selecting.is_some() {
+            return div()
+                .id("studio-picker")
+                .size_full()
+                .role(Role::Status)
+                .bg(rgb(self.settings.theme.tokens().surface(SurfaceRole::Panel).hex()))
+                .text_color(rgb(self.settings.theme.tokens().text(TextRole::Primary).hex()))
+                .child("Waiting for selection · choose or cancel in the dialog")
+                .into_any_element();
+        }
         let size = window.viewport_size();
         let width = f32::from(size.width);
         let height = f32::from(size.height);
@@ -655,6 +707,10 @@ impl Render for Studio {
             .controls(self.owner, self.focus.scope(), plan, live, &self.tools, |panel| self.availability(panel));
         if self.nav.feature == Some(Panel::Settings) {
             entries.extend(self.settings.rows(self.owner, &dock).into_iter().map(|r| r.control));
+        }
+        #[cfg(all(feature = "native-viewport", unix))]
+        if status == Status::Disconnected && self.nav.feature.is_none() {
+            entries.extend(studio_shell::launch::Action::ALL.map(|action| action.control(self.owner)));
         }
         let before = self.focus.focused();
         self.frame = self.frame.saturating_add(1);
@@ -1066,6 +1122,10 @@ pub mod native {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) -> Result<(), Box<Connection>> {
+            #[cfg(unix)]
+            if self.selecting.is_some() {
+                return Err(next);
+            }
             if self.canvas.is_some() {
                 return Err(next);
             }
@@ -1120,8 +1180,8 @@ pub mod native {
                         return;
                     }
                     #[cfg(unix)]
-                    if self.fixture_task.is_some() {
-                        eprintln!("Menrva GPUI development scene accepted {ticket:?}, bounds {bounds:?}");
+                    if self.document_task.is_some() {
+                        eprintln!("Menrva GPUI canvas scene accepted {ticket:?}, bounds {bounds:?}");
                     }
                 }
                 Ok(None) => return,
@@ -1400,7 +1460,7 @@ pub mod native {
     // Creation is opt-in and isolated. No Gallery import, autosave, command
     // mutation or OS pointer source is implied by renderer availability.
     #[cfg(unix)]
-    pub(crate) mod fixture {
+    pub(crate) mod session {
         use super::*;
         use gpui::{AsyncWindowContext, WeakEntity};
         use menrva_core::ArtworkStore;
@@ -1418,13 +1478,148 @@ pub mod native {
                 native::{self as runtime, Receipt, Refused, Request, Worker},
             },
         };
+        use menrva_gpui_experiment::{
+            gallery_view::native::GalleryPane,
+            platform_services::{Error as PickerError, admission::selected},
+        };
         use std::{
             cell::RefCell,
             future::{Future, pending, poll_fn},
             task::{Poll, Waker},
             time::Duration,
         };
-        use studio_shell::developer::{self, HEIGHT, WIDTH};
+        use studio_shell::developer;
+        use studio_shell::launch::{self, Action, Selection};
+
+        enum Ready {
+            Gallery(String),
+            Document(Config, Start),
+        }
+
+        fn selection_error(error: PickerError) -> &'static str {
+            match error {
+                PickerError::Cancelled => "Selection cancelled",
+                PickerError::Path(_) => "Choose a .procraft package",
+                _ => "File chooser unavailable or expired",
+            }
+        }
+
+        impl Studio {
+            fn pending_choice(&self, epoch: NonZeroU64) -> bool {
+                self.selecting.is_some()
+                    && self.epoch == epoch
+                    && self.canvas.is_none()
+                    && self.nav.page() == Page::Work
+                    && self.status() == Status::Disconnected
+            }
+
+            pub(crate) fn choose(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+                if self.selecting.is_some()
+                    || self.document_task.is_some()
+                    || self.services.busy()
+                    || self.save.is_some()
+                    || window.has_active_prompt()
+                    || !window.is_window_active()
+                {
+                    return;
+                }
+                let Some(epoch) = self.epoch.checked_add(1) else { return };
+                self.epoch = epoch;
+                self.focus.cancel();
+                self.message = None;
+                let executor = cx.background_executor().clone();
+                // A single retained task owns both dialogs. Do not create a store
+                // when either picker was cancelled or its window was released.
+                self.selecting = Some(cx.spawn_in(window, async move |ui, app| {
+                    let result = async {
+                        const EXPIRED: &str = "Selection expired";
+                        let source = if action == Action::Open {
+                            let request = ui
+                                .update_in(app, |s, w, c| {
+                                    if !s.pending_choice(epoch) {
+                                        return Err(EXPIRED);
+                                    }
+                                    s.services.open(w, c, Document::Gallery(s.epoch.get())).map_err(selection_error)
+                                })
+                                .map_err(|_| EXPIRED)??;
+                            let held = request.await.map_err(selection_error)?;
+                            let path = ui
+                                .update_in(app, move |s, w, _| {
+                                    if !s.pending_choice(epoch) {
+                                        return Err(EXPIRED);
+                                    }
+                                    s.services
+                                        .deliver(w, Document::Gallery(s.epoch.get()), held, |asset, _| {
+                                            asset.path().to_owned()
+                                        })
+                                        .map_err(selection_error)
+                                })
+                                .map_err(|_| EXPIRED)??;
+                            Some(path)
+                        } else {
+                            None
+                        };
+                        let request = ui
+                            .update_in(app, |s, _, c| {
+                                if !s.pending_choice(epoch) {
+                                    return Err(EXPIRED);
+                                }
+                                let prompt = if action == Action::Browse {
+                                    "Browse Gallery read only"
+                                } else {
+                                    "Create session in this private folder"
+                                };
+                                Ok(c.prompt_for_paths(gpui::PathPromptOptions {
+                                    files: false,
+                                    directories: true,
+                                    multiple: false,
+                                    prompt: Some(prompt.into()),
+                                }))
+                            })
+                            .map_err(|_| EXPIRED)??;
+                        let folders = selected(request.await).map_err(selection_error)?;
+                        if !ui.update_in(app, |s, _, _| s.pending_choice(epoch)).unwrap_or(false) {
+                            return Err(EXPIRED);
+                        }
+                        executor
+                            .spawn(async move {
+                                match launch::selected(action, folders, source)? {
+                                    Selection::Gallery(root) => Ok(Ready::Gallery(root)),
+                                    Selection::Document { fresh, source } => {
+                                        let start = source
+                                            .map_or(Start::New { width: 1024, height: 768 }, Start::ImportPackage);
+                                        Ok(Ready::Document(prepare(&fresh)?, start))
+                                    }
+                                }
+                            })
+                            .await
+                    }
+                    .await;
+                    let _ = ui.update_in(app, move |s, w, c| {
+                        let current = s.pending_choice(epoch);
+                        s.selecting = None;
+                        if current {
+                            match result {
+                                Err(reason) => s.message = Some(reason),
+                                Ok(Ready::Gallery(root)) => {
+                                    let pane = c.new(|c| GalleryPane::new(root, None, c));
+                                    s.set_gallery(Some(pane.into()), c);
+                                    s.nav.feature = Some(Panel::Files);
+                                    s.message = Some("Gallery · read only");
+                                    s.remeasure(w, c);
+                                }
+                                Ok(Ready::Document(config, start)) => {
+                                    s.set_gallery(None, c);
+                                    s.start_document(config, start, w, c);
+                                }
+                            }
+                        }
+                        c.notify();
+                    });
+                }));
+                cx.notify();
+            }
+        }
 
         const LIMITS: TargetLimits = TargetLimits { max_edge: 4096, max_bytes: 64 * 1024 * 1024 };
         const CHECK: Duration = Duration::from_millis(4);
@@ -1719,9 +1914,9 @@ pub mod native {
                 Ok(next)
             }
 
-            async fn drive(&mut self, view: NativeViewport, input: NativeInput) -> ResultOf<()> {
+            async fn drive(&mut self, view: NativeViewport, input: NativeInput, start: Start) -> ResultOf<()> {
                 let clock = Instant::now();
-                let mut token = match self.issue(None, Work::Open(Start::New { width: WIDTH, height: HEIGHT })).await {
+                let mut token = match self.issue(None, Work::Open(start)).await {
                     Ok(Event::Opened(token)) => token,
                     Err(error) => {
                         if self.worker.ticket().generation().is_none() {
@@ -1729,7 +1924,7 @@ pub mod native {
                         }
                         return Err(error);
                     }
-                    _ => return Err(Protocol("Expected a new document")),
+                    _ => return Err(Protocol("Expected a document")),
                 };
                 let port = Rc::new(RefCell::new(Port::new(token)));
                 let host = Box::new(Bridge { port: Rc::clone(&port), input });
@@ -1739,24 +1934,24 @@ pub mod native {
                     Event::Frame(Receipt::Bound { token: t, session, binding }) if t == token => {
                         link.session = Some(session);
                         if let Err(error) = link.view.attach(Some(*binding)) {
-                            eprintln!("Menrva GPUI fixture attach failed: {error:?}");
+                            eprintln!("Menrva GPUI document attach failed: {error:?}");
                             link.fault("Cannot attach this viewport");
                         }
                     }
                     Event::Frame(Receipt::BindFailed { token: t, error }) if t == token => {
-                        eprintln!("Menrva GPUI fixture device failed: {error:?}");
+                        eprintln!("Menrva GPUI document device failed: {error:?}");
                         link.fault("Could not initialize the canvas device");
                     }
                     Event::Frame(Receipt::Unstarted { token: t, reason, cancelled: None }) if t == token => {
-                        eprintln!("Menrva GPUI fixture bind refused: {reason:?}");
+                        eprintln!("Menrva GPUI document bind refused: {reason:?}");
                         link.fault("The owner refused the canvas device");
                     }
                     _ => return Err(Protocol("Wrong viewport binding receipt")),
                 }
                 self.update(move |s, w, c| {
-                    s.fixture_status = None;
+                    s.document_status = None;
                     s.connect(Box::new(link), w, c).map_err(|_| Protocol("Window already owns a document"))?;
-                    s.message = Some("Development document · painting and saving unavailable");
+                    s.message = Some("Unsaved · painting and saving unavailable");
                     if std::mem::take(&mut s.close_when_ready) {
                         s.close(c);
                     }
@@ -1858,9 +2053,16 @@ pub mod native {
         }
 
         impl Studio {
-            pub(crate) fn start_fixture(&mut self, config: Config, window: &mut Window, cx: &mut Context<Self>) {
+            pub(crate) fn start_document(
+                &mut self,
+                config: Config,
+                start: Start,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) {
+                self.document_status = Some(Status::Starting);
                 let pool = StagingPool::new(2, 128 * 1024 * 1024);
-                self.fixture_task = Some(cx.spawn_in(window, async move |ui, app| {
+                self.document_task = Some(cx.spawn_in(window, async move |ui, app| {
                     let run = async {
                         let view = NativeViewport::new().map_err(|_| Protocol("Viewport unavailable"))?;
                         let input =
@@ -1869,11 +2071,11 @@ pub mod native {
                             runtime::Renderer::<_, Job, _>::new(DirectCoreOnly, Gpu::headless, LIMITS, pool.clone())
                         })
                         .map_err(|_| Protocol("Document worker unavailable"))?;
-                        Driver { worker, ui: ui.clone(), cx: app }.drive(view, input).await
+                        Driver { worker, ui: ui.clone(), cx: app }.drive(view, input, start).await
                     }
                     .await;
                     if let Err(error) = run {
-                        eprintln!("Menrva GPUI fixture stopped: {error:?}");
+                        eprintln!("Menrva GPUI document stopped: {error:?}");
                         let reason = match error {
                             Fault::Protocol(message) => message,
                             Fault::Owner(_) => "Document owner failed",
@@ -1882,7 +2084,7 @@ pub mod native {
                             if let Some(link) = &s.canvas {
                                 s.fatal(link.token, reason, w, c);
                             } else {
-                                s.fixture_status = Some(Status::Fatal(reason));
+                                s.document_status = Some(Status::Fatal(reason));
                                 if s.close_when_ready {
                                     w.remove_window();
                                 }
@@ -1919,7 +2121,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::FAILURE;
     }
     #[cfg(all(feature = "native-viewport", unix))]
-    let fixture = match requested.as_deref().map(native::fixture::prepare).transpose() {
+    let fixture = match requested.as_deref().map(native::session::prepare).transpose() {
         Ok(config) => config,
         Err(reason) => {
             eprintln!("Menrva GPUI: {reason}");
@@ -1942,8 +2144,18 @@ fn main() -> std::process::ExitCode {
                 let mut studio = studio;
                 #[cfg(all(feature = "native-viewport", unix))]
                 if let Some(config) = fixture {
-                    studio.fixture_status = Some(studio_shell::Status::Starting);
-                    cx.defer_in(window, move |view, window, cx| view.start_fixture(config, window, cx));
+                    studio.document_status = Some(studio_shell::Status::Starting);
+                    cx.defer_in(window, move |view, window, cx| {
+                        view.start_document(
+                            config,
+                            menrva_gpui_experiment::document_session::Start::New {
+                                width: studio_shell::developer::WIDTH,
+                                height: studio_shell::developer::HEIGHT,
+                            },
+                            window,
+                            cx,
+                        )
+                    });
                 }
                 studio
             })
