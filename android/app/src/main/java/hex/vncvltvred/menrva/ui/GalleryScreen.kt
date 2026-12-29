@@ -1282,7 +1282,8 @@ private const val DRAGGED_ALPHA = 0.3f
 private val DropWash = Color(0x800064DC)
 
 /** How long a dragged artwork rests on a stack (or a stack's way back) before it opens (the gallery): the shared core's. */
-private val SPRING_MS = hex.vncvltvred.menrva.core.gallerySpringMs()
+// Do not load the native core when a gallery helper unrelated to dragging is first called.
+private val SPRING_MS by lazy { hex.vncvltvred.menrva.core.gallerySpringMs() }
 
 /** Where the gallery's own drags land: the grid showing (its state, and its place and height in the root), and a stack's way back. */
 private class DropPlaces {
