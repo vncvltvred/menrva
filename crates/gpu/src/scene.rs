@@ -811,6 +811,10 @@ pub struct MeshView {
     carries_whole: bool,
     /// The texels drawn as strokes were carried on and levels made, all told.
     texels_drawn: u64,
+    #[cfg(test)]
+    former_mip_rect_duplicates: bool,
+    #[cfg(test)]
+    mip_region_draws: usize,
     /// What builds the albedos' smaller levels.
     mipper: Option<Mipper>,
     /// What finds which tiles of a texture a stroke reaches.
@@ -1519,6 +1523,10 @@ impl MeshView {
             projection_range_work: ProjectionRangeWork::default(),
             carries_whole: false,
             texels_drawn: 0,
+            #[cfg(test)]
+            former_mip_rect_duplicates: false,
+            #[cfg(test)]
+            mip_region_draws: 0,
             mipper: None,
             footprint: None,
             footprint_marks: None,
@@ -1838,8 +1846,25 @@ impl MeshView {
             }
             previous_size = size;
             rects.retain(|r| !r.is_empty());
+            // Adjacent equal destination scissors may arise after
+            // several source rectangles contract onto the same texels.
+            // Every mip pass replaces pixels from its distinct,
+            // immutable previous level (no blend): repeating an exact
+            // rectangle gives the same values. Removing only adjacent
+            // equality keeps all other original draw order and bounds.
+            #[cfg(test)]
+            let former = self.former_mip_rect_duplicates;
+            #[cfg(not(test))]
+            let former = false;
+            if !former {
+                rects.dedup();
+            }
             if rects.is_empty() {
                 break;
+            }
+            #[cfg(test)]
+            {
+                self.mip_region_draws += rects.len();
             }
             self.texels_drawn += rects.iter().map(|r| r.area()).sum::<u64>();
             let load =
@@ -7353,6 +7378,102 @@ mod tests {
             eprintln!(
                 "MODEL MIP {side}: actual dirty {dirty_work} vs full {full_work} texels, {n} retained mip bindings"
             );
+        }
+        // The first four distinct texels converge into one destination
+        // after the first level. Keep all other extreme corners until
+        // they converge at the final 1x1 level. Exercise the exact former
+        // repeated draw route against current and complete regeneration.
+        for (side, old_draws, new_draws, byte_count) in
+            [(65u32, 49, 28, 22_360), (257, 63, 36, 351_576), (513, 70, 40, 1_402_200)]
+        {
+            let size = wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 };
+            let texture = gpu.texture(&wgpu::TextureDescriptor {
+                label: Some("adjacent mip dirty source"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ALBEDO,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let source = texture.create_view(&Default::default());
+            let mut m = MeshView::with_samples(&gpu, &mesh, side, ALBEDO, 1);
+            m.show_environment(&gpu, false);
+            let upload = |pixels: &[u8]| {
+                gpu.write_texture(
+                    texture.as_image_copy(),
+                    pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(side * 4),
+                        rows_per_image: Some(side),
+                    },
+                    size,
+                );
+            };
+            let update = |m: &mut MeshView, dirty: Option<&[IRect]>| {
+                let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("adjacent exact mip dirty"),
+                });
+                m.set_albedo_filtered(&gpu, &mut e, 0, &source, dirty);
+                gpu.queue.submit([e.finish()]);
+            };
+            let base: Vec<u8> = (0..side * side).flat_map(|i| [17, 21, (i % 37) as u8, 255]).collect();
+            upload(&base);
+            update(&mut m, None);
+            let original = read_levels(&gpu, &m, side);
+            let binding_count = m.mipper.as_ref().unwrap().bind_creations;
+            let binding_keys = |m: &MeshView| {
+                m.parts[0].mips.as_ref().unwrap().each.iter().map(|l| l.from.clone().unwrap()).collect::<Vec<_>>()
+            };
+            let bindings = binding_keys(&m);
+            let edge = side - 1;
+            let points = [(0, 0), (1, 0), (0, 1), (1, 1), (edge, 0), (0, edge), (edge, edge)];
+            let mut pixels = base.clone();
+            let dirty: Vec<_> = points
+                .iter()
+                .enumerate()
+                .map(|(k, &(x, y))| {
+                    let at = ((y * side + x) * 4) as usize;
+                    pixels[at..at + 4].copy_from_slice(&[200 + k as u8, 90, 53, 255]);
+                    IRect::new(x as i32, y as i32, x as i32 + 1, y as i32 + 1)
+                })
+                .collect();
+            upload(&pixels);
+            // Negative control: a real omitted extreme corner must
+            // remain wrong. Deduplication is not a looser dirty rule.
+            update(&mut m, Some(&dirty[..6]));
+            let omitted = read_levels(&gpu, &m, side);
+            let at = (side as usize * side as usize - 1) * 4;
+            assert_eq!(&omitted[0][at..at + 4], &original[0][at..at + 4]);
+            assert_ne!(&omitted[0][at..at + 4], &pixels[at..at + 4]);
+
+            m.former_mip_rect_duplicates = true;
+            let before = (m.mip_region_draws, m.texels_drawn());
+            update(&mut m, Some(&dirty));
+            assert_eq!(m.mip_region_draws - before.0, old_draws);
+            let former_area = m.texels_drawn() - before.1;
+            let former = read_levels(&gpu, &m, side);
+            assert_eq!(former.iter().map(Vec::len).sum::<usize>(), byte_count);
+            assert_ne!(former, omitted);
+            let former_picture = m.picture(&gpu, 81, 65, [0.0; 4]).unwrap();
+
+            m.former_mip_rect_duplicates = false;
+            let before = (m.mip_region_draws, m.texels_drawn());
+            update(&mut m, Some(&dirty));
+            assert_eq!(m.mip_region_draws - before.0, new_draws);
+            assert!(m.texels_drawn() - before.1 < former_area);
+            let current = read_levels(&gpu, &m, side);
+            assert_eq!(current, former, "every actual encoded RGBA byte across all mip levels");
+            assert_eq!(m.picture(&gpu, 81, 65, [0.0; 4]).unwrap(), former_picture);
+            assert_eq!(m.mipper.as_ref().unwrap().bind_creations, binding_count);
+            assert_eq!(binding_keys(&m), bindings);
+            update(&mut m, None);
+            assert_eq!(read_levels(&gpu, &m, side), current, "complete regeneration keeps the exact dirty bytes");
+            compare(&current, &pixels, side);
+            assert_eq!(m.mipper.as_ref().unwrap().bind_creations, binding_count);
+            assert_eq!(binding_keys(&m), bindings);
         }
         assert_eq!(gpu.errors(), 0);
         eprintln!("MODEL ODD MIP NATIVE EXECUTED: actual even/odd area oracle, edge custody, exact dirty/full");
