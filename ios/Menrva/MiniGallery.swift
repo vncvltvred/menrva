@@ -117,6 +117,7 @@ struct MiniGalleryHeader: View {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 20 * metrics.unit, weight: .semibold))
                             .frame(width: metrics.target, height: metrics.target)
+                            .galleryControlSurface(in: Circle(), accent: backLit, interactive: false, filledFallback: false)
                         Text(verbatim: stack)
                             .font(.system(size: 25 * metrics.unit, weight: .bold))
                             .lineLimit(1)
@@ -149,6 +150,7 @@ struct MiniGalleryHeader: View {
                         .font(.system(size: 24 * metrics.unit))
                         .foregroundStyle(Pc.galleryTitle)
                         .frame(width: metrics.target, height: metrics.target)
+                        .galleryControlSurface(in: Circle(), filledFallback: false)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

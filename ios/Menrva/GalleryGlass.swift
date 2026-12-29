@@ -8,6 +8,7 @@ private struct GalleryControlSurface<S: InsettableShape>: ViewModifier {
     let accent: Bool
     let enabled: Bool
     let interactive: Bool
+    let filledFallback: Bool
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -20,14 +21,19 @@ private struct GalleryControlSurface<S: InsettableShape>: ViewModifier {
         return Pc.capsule
     }
 
+    @ViewBuilder
     private func fallback(_ content: Content) -> some View {
-        content
-            .background(shape.fill(fallbackFill))
-            .overlay {
-                if outline {
-                    shape.strokeBorder(Pc.capsuleEdge, lineWidth: 1)
+        if filledFallback {
+            content
+                .background(shape.fill(fallbackFill))
+                .overlay {
+                    if outline {
+                        shape.strokeBorder(Pc.capsuleEdge, lineWidth: 1)
+                    }
                 }
-            }
+        } else {
+            content
+        }
     }
 
     @ViewBuilder
@@ -65,15 +71,19 @@ private struct GalleryControlGroup: ViewModifier {
 }
 
 extension View {
+    /// On an already solid Gallery background, an originally bare glyph can remain bare
+    /// on older systems or when Reduce Transparency is enabled.
     func galleryControlSurface<S: InsettableShape>(
         in shape: S,
         outline: Bool = false,
         accent: Bool = false,
         enabled: Bool = true,
-        interactive: Bool = true
+        interactive: Bool = true,
+        filledFallback: Bool = true
     ) -> some View {
         modifier(GalleryControlSurface(
-            shape: shape, outline: outline, accent: accent, enabled: enabled, interactive: interactive
+            shape: shape, outline: outline, accent: accent, enabled: enabled, interactive: interactive,
+            filledFallback: filledFallback
         ))
     }
 

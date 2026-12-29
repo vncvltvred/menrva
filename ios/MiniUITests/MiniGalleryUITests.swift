@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 /// Native iPhone simulator journeys through the actual SwiftUI Mini edition. Each launch
 /// uses the app's existing DEBUG GalleryModel-backed seeded capture route, not a mock gallery.
@@ -122,10 +123,34 @@ final class MiniGalleryUITests: XCTestCase {
 
     func testActualStackRouteAndBack() {
         launch("gallery-stack")
-        reach("pocket.gallery.back", tap: true)
+        reach("pocket.gallery.back")
+        let back = app.buttons["pocket.gallery.back"]
+        XCTAssertTrue(back.label.hasPrefix("Back, "))
+        // The stack-name portion remains part of the same tap target as the chevron.
+        back.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5)).tap()
         reach("pocket.gallery.new")
         let wordmark = app.staticTexts["pocket.gallery.wordmark"]
         XCTAssertTrue(wordmark.exists)
         XCTAssertEqual(wordmark.label, "Menrva Mini")
+        reach("pocket.gallery.about")
+        XCTAssertFalse(back.exists)
+    }
+
+    func testAboutHeaderOpensAndClosesInBothOrientations() {
+        launch()
+        let about = app.buttons["pocket.gallery.about"]
+        let close = app.buttons["pocket.gallery.sheet.close"]
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            XCUIDevice.shared.orientation = orientation
+            reach("pocket.gallery.about")
+            XCTAssertEqual(about.label, "About Menrva")
+            about.tap()
+            reach("pocket.gallery.sheet.close")
+            XCTAssertTrue(app.buttons["Start Gallery Recovery"].exists)
+            close.tap()
+            reach("pocket.gallery.about")
+            XCTAssertFalse(close.exists)
+        }
+        XCUIDevice.shared.orientation = .portrait
     }
 }

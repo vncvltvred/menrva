@@ -1209,7 +1209,8 @@ private struct GalleryHeader: View {
                 let ink = backLit ? Pc.accent : Pc.galleryTitle
                 HStack(spacing: 0) {
                     PcIconView(PcIcons.chevronLeft, size: 28, color: ink)
-                        .frame(width: 40)
+                        .frame(width: 40, height: 41)
+                        .galleryControlSurface(in: Circle(), accent: backLit, interactive: false, filledFallback: false)
                     GalleryTitle(text: stack, ink: ink, fit: fit)
                 }
                 .frame(height: 41)
