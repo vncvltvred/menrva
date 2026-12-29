@@ -464,7 +464,7 @@ mod timing {
         // sample. An earlier lift, exact tie or cancellation always wins.
         fn tick(&self, cmd: Option<Command>) -> Option<f64> {
             let due = self.due?;
-            let now = self.last.as_secs_f64() * 1000.;
+            let now = crate::native_input::elapsed_ms(self.last);
             if self.last < self.tick_after || now < due {
                 return None;
             }
@@ -707,6 +707,54 @@ mod timing {
             assert_eq!(timing.tick(Some(Command::Up { id: 7, sample: None })), None);
             assert_eq!(timing.tick(Some(Command::CancelAll)), None);
             assert_eq!(timing.tick(None), Some(300.));
+        }
+
+        #[test]
+        fn wrapped_xi2_lift_on_draw_and_hold_deadline_precedes_tick() {
+            use crate::{
+                input_bridge::Hit,
+                native_input::{
+                    Device, Point, Tool,
+                    backend_contract::ingress::Session,
+                    platform_pen::{Axis, Pen},
+                },
+                viewport::{Geometry, LogicalRect, TargetLimits},
+            };
+
+            let mut seat = Session::new().unwrap();
+            let rect = LogicalRect { left: 0., top: 0., width: 128., height: 64. };
+            let limits = TargetLimits { max_edge: 512, max_bytes: 1_048_576 };
+            seat.arm(Geometry::new(rect, 1., limits).unwrap()).unwrap();
+            let force = Axis { value: 512., min: 0., max: 2048. };
+            let pen = Pen::xinput(false, Some(force), None).unwrap();
+            let device = Device { slot: Session::slot(7), tool: Tool::Pen(pen) };
+            let now = Duration::from_millis(1200);
+            let time = seat.clock.stamp(u32::MAX - 1049, Duration::from_millis(82)).unwrap();
+            let start = Point { x: 1., y: 4., time };
+            let down = seat.land(7, true, false, || Ok((pen, start)), |_| Hit::Canvas).unwrap();
+            assert!(matches!(down, Some(Command::Down { .. })));
+            let owner = seat.capture(7).unwrap();
+            let end = Point { x: 101., time: seat.clock.stamp(u32::MAX - 649, now).unwrap(), ..start };
+            let Command::Move { sample, .. } = seat.input.moved(owner, device, end).unwrap() else { panic!() };
+            // The default 650 ms hold starts at the last qualifying motion.
+            let timing = Timing { last: now, due: Some(sample.time_ms + 650.), ..Timing::default() };
+            let lifted = Point { time: seat.clock.stamp(0, now).unwrap(), ..end };
+            let up = seat.input.up(owner, device, Some(lifted)).unwrap();
+            assert_eq!(timing.due, Some(1132.));
+            assert_eq!(timing.tick(Some(up)), None);
+            assert!(matches!(up, Command::Up { sample: Some(s), .. } if s.time_ms == 1132.));
+        }
+
+        #[test]
+        fn exact_millisecond_wakes_without_rounding_away_adjacent_nanoseconds() {
+            let due = Duration::from_millis(1001);
+            let ns = Duration::from_nanos(1);
+            let mut timing = Timing { last: due - ns, due: Some(1001.), ..Timing::default() };
+            assert_eq!(timing.tick(None), None);
+            timing.last = due;
+            assert_eq!(timing.tick(None), Some(1001.));
+            timing.last += ns;
+            assert!(timing.tick(None).is_some_and(|v| v > 1001.));
         }
 
         #[test]

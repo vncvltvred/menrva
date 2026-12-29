@@ -31,6 +31,12 @@ pub struct Capabilities {
     pub gpui_hardware_time: bool,
 }
 
+// Keep whole XI2 milliseconds exact on both sides of a deadline. Going
+// through fractional seconds can turn a tied lift into a later sample.
+fn elapsed_ms(time: Duration) -> f64 {
+    time.as_secs() as f64 * 1000. + f64::from(time.subsec_nanos()) / 1_000_000.
+}
+
 /// Coordinates in logical window points. The host maps a real measurement
 /// onto the same monotonic origin as touch_tick. Never a predicted position.
 #[derive(Debug, Clone, Copy)]
@@ -66,7 +72,7 @@ impl Tool {
             Self::Finger { force } => (force, None, None),
             _ => (None, None, None),
         };
-        NativeSample { x: at.x, y: at.y, time_ms: at.time.as_secs_f64() * 1000., pressure, lean, roll }
+        NativeSample { x: at.x, y: at.y, time_ms: elapsed_ms(at.time), pressure, lean, roll }
     }
 }
 
