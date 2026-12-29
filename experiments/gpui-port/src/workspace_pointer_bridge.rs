@@ -366,10 +366,10 @@ impl<W: Copy + Eq> WorkspacePointerBridge<W> {
         if let Some(effect) = self.check_live(snapshot, origin) {
             return DownEffect { dispatch: None, effect };
         }
-        if self.owner.blocks_canvas() {
-            return DownEffect { dispatch: None, effect: Effect::consume() };
-        }
-        let Some(snapshot) = snapshot.filter(|s| self.pointer_enabled(window, *s)) else {
+        // check_live already validated the held route. Only a new claim
+        // requires an unblocked canvas and a current rendered handle.
+        let held = self.owner.blocks_canvas();
+        let Some(snapshot) = snapshot.filter(|s| held || self.pointer_enabled(window, *s)) else {
             return DownEffect { dispatch: None, effect: Effect::default() };
         };
         let Some(route) = origin.qualified(snapshot) else {
@@ -377,10 +377,19 @@ impl<W: Copy + Eq> WorkspacePointerBridge<W> {
         };
         let Some(serial) = self.dispatch.checked_add(1).and_then(NonZeroU64::new) else {
             self.exhausted = true;
-            return DownEffect { dispatch: None, effect: Effect::refused(BridgeError::Exhausted) };
+            let mut effect = self.cancel_pointer(window);
+            effect.error = Some(BridgeError::Exhausted);
+            return DownEffect { dispatch: None, effect };
         };
         self.dispatch = serial.get();
-        let Some(press) = decode(serial).filter(|press| press.sequence == serial) else {
+        let press = decode(serial).filter(|press| press.sequence == serial);
+        if held {
+            // A primary up has no matching press identity. After another
+            // primary down it cannot safely commit the previous preview.
+            let effect = if press.is_some() { self.cancel_pointer(window) } else { Effect::consume() };
+            return DownEffect { dispatch: None, effect };
+        }
+        let Some(press) = press else {
             return DownEffect { dispatch: None, effect: Effect::default() };
         };
         self.pending = Some(Pending { press, snapshot, route });
@@ -984,6 +993,61 @@ mod tests {
         checked(bridge.frame(WINDOW, 5, native).plan)?;
         assert!(bridge.pointer_enabled(WINDOW, native));
         assert!(bridge.capture_down(WINDOW, Some(native), origin, press).dispatch.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_primary_retires_splitter_without_applying_later_release() -> Check {
+        let (mut bridge, state, handle) = framed()?;
+        begin(&mut bridge, state, handle)?;
+        assert!(bridge.motion(WINDOW, Some(state), Origin::Gpui, Motion::PrimaryHeld(MOVED)).redraw);
+        checked(bridge.frame(WINDOW, 2, state).plan)?;
+        let second = bridge.capture_down(WINDOW, Some(state), Origin::Gpui, |sequence| {
+            Some(Press { sequence, position: MOVED, first_focus_click: false })
+        });
+        assert!(second.effect.consumed && second.effect.redraw);
+        assert!(second.dispatch.is_none() && bridge.pending_press(WINDOW).is_none());
+        assert!(second.effect.terminal.is_none());
+        let ticket = second.effect.retirement.ok_or("cancelled preview")?;
+        let up = bridge.release(WINDOW, Some(state), Origin::Gpui, Some(MOVED));
+        assert!(up.terminal.is_none() && up.retirement.is_none());
+        assert!(bridge.blocks_canvas());
+        assert!(!bridge.acknowledge_retirement(WINDOW, proof(ticket, 2, state), state));
+        checked(bridge.frame(WINDOW, 3, state).plan)?;
+        let fresh = ready_proof(&bridge, ticket)?;
+        assert!(bridge.acknowledge_retirement(WINDOW, fresh, state));
+        let (new_handle, _) = checked(bridge.handle(WINDOW, TARGET))?;
+        begin(&mut bridge, state, new_handle)?;
+        assert!(bridge.release(WINDOW, Some(state), Origin::Gpui, Some(MOVED)).terminal.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn nonprimary_foreign_and_stale_dispatch_cannot_retire_held_splitter() -> Check {
+        let (mut bridge, state, handle) = framed()?;
+        begin(&mut bridge, state, handle)?;
+        let foreign = Origin::IdentifiedNativeMouse(NonZeroU64::MIN);
+        for down in [
+            bridge.capture_down(WINDOW, Some(state), Origin::Gpui, |_| None),
+            bridge.capture_down(WINDOW, Some(state), foreign, press),
+            bridge.capture_down(WINDOW, Some(state), Origin::Gpui, |_| press(NonZeroU64::MIN)),
+        ] {
+            assert!(down.dispatch.is_none() && down.effect.consumed && !down.effect.has_work());
+        }
+        assert!(bridge.release(WINDOW, Some(state), Origin::Gpui, Some(MOVED)).terminal.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_dispatch_retires_held_splitter_without_commit() -> Check {
+        let (mut bridge, state, handle) = framed()?;
+        begin(&mut bridge, state, handle)?;
+        bridge.dispatch = u64::MAX;
+        let down = bridge.capture_down(WINDOW, Some(state), Origin::Gpui, press);
+        assert_eq!(down.effect.error, Some(BridgeError::Exhausted));
+        assert!(down.effect.consumed && down.effect.retirement.is_some());
+        assert!(bridge.release(WINDOW, Some(state), Origin::Gpui, Some(MOVED)).terminal.is_none());
+        assert!(bridge.blocks_canvas());
         Ok(())
     }
 
