@@ -1859,6 +1859,84 @@ impl Document {
         false
     }
 
+    /// Whether visible rows outside this unit can contribute to its
+    /// incoming backdrop, walking outward only through pass-through
+    /// parents. An isolated parent's own stack starts transparent.
+    fn visible_backdrop_before(&self, mut id: LayerId) -> Option<bool> {
+        let mut outside = false;
+        for _ in 0..=self.layers.len() {
+            let parent = self.group_of(id);
+            let siblings = self.members(parent);
+            let at = siblings.iter().position(|&row| row == id)?;
+            outside |=
+                siblings.get(..at)?.iter().any(|&row| self.layer(row).is_some_and(|l| l.visible && l.opacity > 0.0));
+            let Some(group) = parent else { return Some(outside || self.background_visible) };
+            if !self.layer(group)?.passes_through() {
+                return Some(outside);
+            }
+            id = group;
+        }
+        None
+    }
+
+    /// Exact ordinary source that can prove an opaque incoming stack.
+    /// A lower pass-through group may itself have a first visible,
+    /// full ordinary member concealing all outside pixels; do not
+    /// guess this from its metadata or from its overall painted bounds.
+    pub fn opaque_group_backdrop_receiver(&self, mut id: LayerId) -> Option<LayerId> {
+        for _ in 0..=self.layers.len() {
+            let row = self.layer(id)?;
+            if row.kind == LayerKind::Group {
+                if !row.visible || !row.passes_through() {
+                    return None;
+                }
+                id = self
+                    .members(Some(id))
+                    .into_iter()
+                    .find(|&child| self.layer(child).is_some_and(|l| l.visible && l.opacity > 0.0))?;
+                continue;
+            }
+            return (row.kind == LayerKind::Paint
+                && !row.drawn_from_data()
+                && row.visible
+                && row.opacity == 1.0
+                && row.blend == BlendMode::Normal
+                && self.clip_base(id).is_none()
+                && !self.mask_of(id).is_some_and(|mask| self.layer(mask).is_some_and(|m| m.visible)))
+            .then_some(id);
+        }
+        None
+    }
+
+    /// Explicit Flatten's complete backdrop admission. Some(None) is
+    /// independent; Some(Some(id)) must prove this actual opaque source
+    /// and the final composite before its document can be changed.
+    /// An omitted visible upper could hide an alpha-changing filter.
+    pub fn flatten_group_backdrop_proof(&self, id: LayerId) -> Option<Option<LayerId>> {
+        self.layer(id).filter(|g| g.kind == LayerKind::Group)?;
+        if self.destructive_unit_locked(id) || self.raster_merge_privacy([id]).is_none() {
+            return None;
+        }
+        if !self.pass_through_reads_backdrop(id) {
+            return Some(None);
+        }
+        if self.solo.is_some() || self.animation.is_some() {
+            return None;
+        }
+        if !self.visible_backdrop_before(id)? {
+            return Some(None);
+        }
+        if self.group_of(id).is_some() {
+            return None;
+        }
+        let siblings = self.members(None);
+        let at = siblings.iter().position(|&row| row == id)?;
+        if siblings.get(at + 1..)?.iter().any(|&row| self.layer(row).is_some_and(|l| l.visible && l.opacity > 0.0)) {
+            return None;
+        }
+        self.opaque_group_backdrop_receiver(id).map(Some)
+    }
+
     /// Admission for a pass-through group's incoming backdrop when
     /// destructively combining selected roots. None: it cannot be
     /// represented by this merge; Some(true): the core must additionally
@@ -1887,46 +1965,13 @@ impl Document {
         if siblings.get(from..=to)?.iter().any(|&id| visible(id) && !selected.contains(&id)) {
             return None;
         }
-        let mut outside = siblings.get(..from)?.iter().any(|&id| visible(id));
-        let mut at = parent;
-        let mut boundary = false;
-        for _ in 0..=self.layers.len() {
-            let Some(group) = at else {
-                outside |= self.background_visible;
-                boundary = true;
-                break;
-            };
-            let g = self.layer(group)?;
-            if !g.passes_through() {
-                // An isolated parent starts over transparency.
-                boundary = true;
-                break;
-            }
-            let next = self.group_of(group);
-            let others = self.members(next);
-            let group_index = others.iter().position(|&id| id == group)?;
-            outside |= others.get(..group_index)?.iter().any(|&id| visible(id));
-            at = next;
-        }
-        if !boundary {
-            return None;
-        }
-        if !outside {
+        if !self.visible_backdrop_before(lower)? {
             return Some(false);
         }
-        // Only the top-level ordinary receiver can prove both that it
-        // concealed all omitted lower/background pixels and that the
-        // final selected result is still opaque. An upper unselected
-        // visible row could hide transparency in that final result.
-        let receiver = self.layer(lower)?;
-        if parent.is_some()
-            || receiver.kind != LayerKind::Paint
-            || receiver.drawn_from_data()
-            || !receiver.visible
-            || receiver.opacity != 1.0
-            || receiver.blend != BlendMode::Normal
-            || self.mask_of(lower).is_some_and(visible)
-        {
+        // Only the top-level receiver (or its exact opaque first member
+        // in a pass-through group) and actual full visible final output
+        // can establish that the outside pixels were concealed.
+        if parent.is_some() || self.opaque_group_backdrop_receiver(lower).is_none() {
             return None;
         }
         let last = siblings.iter().rposition(|id| selected.contains(id))?;
@@ -2310,6 +2355,24 @@ impl Document {
     /// bottom layer and with the group's opacity, blend and visibility, made current. The renderer
     /// draws the group into it. Mixed public/private groups cannot flatten into one faithful raster.
     pub fn flatten(&mut self, id: LayerId) -> Option<LayerId> {
+        self.flatten_group_backdrop_proof(id)?;
+        self.flatten_admitted(id)
+    }
+
+    /// A lower group of an admitted combined merge is flattened into
+    /// its intermediate raster. The complete selected stack has been
+    /// admitted as one operation, including a required core pixel proof
+    /// when the backdrop is external; a standalone Flatten's excluded
+    /// upper test would be wrong for its selected subsequent uppers.
+    pub fn flatten_for_merge(&mut self, id: LayerId, uppers: &[LayerId]) -> Option<LayerId> {
+        let (lower, selected) = self.merge_chosen_plan()?;
+        if lower != id || selected.as_slice() != uppers {
+            return None;
+        }
+        self.flatten_admitted(id)
+    }
+
+    fn flatten_admitted(&mut self, id: LayerId) -> Option<LayerId> {
         if self.destructive_unit_locked(id) {
             return None;
         }
@@ -3306,11 +3369,24 @@ mod tests {
         assert_eq!(above.merge_pass_through_backdrop_proof(receiver, &[intervening, group]), None);
         assert!(above.set_visible(above.current(), false));
         assert_eq!(above.merge_pass_through_backdrop_proof(receiver, &[intervening, group]), Some(true));
-        // A lower group with a live pass-through filter cannot silently
-        // flatten against transparency when it read a visible backdrop.
+        // A lower pass-through group with its first ordinary member
+        // may be representable, but only on actual opaque pixel proof,
+        // never because its group or first member has metadata alone.
         let mut lower_group = missing.clone();
         lower_group.clear_picks();
-        assert_eq!(lower_group.merge_chosen_plan(), None);
+        assert_eq!(lower_group.merge_chosen_plan(), Some((group, vec![])));
+        assert_eq!(lower_group.merge_pass_through_backdrop_proof(group, &[]), Some(true));
+        assert_eq!(lower_group.flatten_group_backdrop_proof(group), Some(Some(blank)));
+        let mut unproved = lower_group.clone();
+        assert!(unproved.set_opacity(blank, 0.5));
+        let before = unproved.clone();
+        assert_eq!(unproved.flatten_group_backdrop_proof(group), None);
+        assert!(unproved.flatten(group).is_none());
+        assert_eq!(unproved, before);
+        let mut isolated = lower_group.clone();
+        assert!(isolated.set_opacity(group, 0.5));
+        assert_eq!(isolated.flatten_group_backdrop_proof(group), Some(None));
+        assert!(isolated.flatten(group).is_some());
     }
 
     #[test]
@@ -3459,7 +3535,12 @@ mod tests {
         };
         assert!(doc.choose_between(group, upper));
         assert_eq!(doc.merge_chosen_plan(), Some((group, vec![upper])));
-        let flat = doc.flatten(group).unwrap();
+        assert_eq!(doc.merge_pass_through_backdrop_proof(group, &[upper]), Some(true));
+        assert_eq!(doc.opaque_group_backdrop_receiver(group), Some(base));
+        // As a standalone Flatten the visible upper could hide query
+        // alpha; the exact selected combined plan can qualify instead.
+        assert_eq!(doc.flatten_group_backdrop_proof(group), None);
+        let flat = doc.flatten_for_merge(group, &[upper]).unwrap();
         assert!(doc.merge_raster_receiver(flat));
         assert!(doc.finish_merge_chosen(flat, &[upper]));
         assert!(doc.layer(base).is_none() && doc.layer(filter).is_none() && doc.layer(upper).is_none());

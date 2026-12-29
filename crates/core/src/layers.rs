@@ -964,19 +964,43 @@ impl CanvasSession {
         .is_some()
     }
 
+    /// For a backdrop-sensitive group, an actual already settled
+    /// full-alpha ordinary receiver and final visible output are the
+    /// sole root pixel proof. Do not settle any input for this read.
+    fn proves_opaque_group_backdrop(&self, st: &crate::State, receiver: LayerId) -> bool {
+        st.idle()
+            && !self.shared.input_waiting()
+            && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
+            && st
+                .canvas
+                .as_deref()
+                .zip(st.gpu.as_ref())
+                .is_some_and(|(c, g)| c.proves_opaque_merge_backdrop(g, receiver))
+            && !self.shared.input_waiting()
+            && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Replaces an unlocked group with no locked descendants with one
     /// layer showing the same; returns the new layer's id.
     pub fn flatten_group(&self, id: u64) -> Option<u64> {
-        {
-            let st = self.shared.lock();
-            if st.doc.destructive_unit_locked(LayerId(id)) || st.doc.raster_merge_privacy([LayerId(id)]).is_none() {
-                return None;
-            }
-        }
-        self.keep_text_and_fill();
+        let id = LayerId(id);
         let mut guard = self.shared.lock();
+        let initial = guard.doc.flatten_group_backdrop_proof(id)?;
+        if initial.is_none() {
+            // Independent ordinary/isolated groups retain their old
+            // explicit edit settlement. A proof-dependent group cannot
+            // finish text or fill just to see whether it qualifies.
+            drop(guard);
+            self.keep_text_and_fill();
+            guard = self.shared.lock();
+        }
         let st = &mut *guard;
-        if st.doc.destructive_unit_locked(LayerId(id)) || st.doc.raster_merge_privacy([LayerId(id)]).is_none() {
+        let admitted = |st: &crate::State| match st.doc.flatten_group_backdrop_proof(id) {
+            Some(None) => true,
+            Some(Some(receiver)) => self.proves_opaque_group_backdrop(st, receiver),
+            None => false,
+        };
+        if !admitted(st) {
             return None;
         }
         st.finish_stroke();
@@ -987,13 +1011,16 @@ impl CanvasSession {
         // Queued undo/redo may change the document when rendered. Admit the actual latest
         // document before a GPU flatten, not the metadata from before that work.
         st.flush();
+        if !admitted(st) {
+            return None;
+        }
         let before = st.doc.clone();
-        let affected = before.contents(LayerId(id));
+        let affected = before.contents(id);
         let prior_current = before.current();
-        let layer = st.doc.flatten(LayerId(id))?;
+        let layer = st.doc.flatten(id)?;
         if let Some(canvas) = st.canvas.as_mut() {
             canvas.name_next_step(crate::message!("Flatten"));
-            canvas.flatten_group(LayerId(id), layer, before);
+            canvas.flatten_group(id, layer, before);
         }
         st.finish_oil_layer_structure(&affected, prior_current);
         // the version last saved kept by the next save (see `previous.rs`)
@@ -1917,18 +1944,9 @@ impl CanvasSession {
             .merge_pass_through_backdrop_proof(base, uppers)
         {
             Some(false) => true,
-            Some(true) => {
-                state.idle()
-                    && !self.shared.input_waiting()
-                    && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
-                    && state
-                        .canvas
-                        .as_deref()
-                        .zip(state.gpu.as_ref())
-                        .is_some_and(|(c, g)| c.proves_opaque_merge_backdrop(g, base))
-                    && !self.shared.input_waiting()
-                    && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
-            }
+            Some(true) => doc
+                .opaque_group_backdrop_receiver(base)
+                .is_some_and(|receiver| self.proves_opaque_group_backdrop(state, receiver)),
             None => false,
         };
         let plan_admitted =
@@ -1982,7 +2000,7 @@ impl CanvasSession {
         // a group at the bottom goes whole: flattened into one layer first (named after its bottom
         // layer), which the rest merge into, the two one step
         let lower = if st.doc.layer(base).is_some_and(|l| l.kind == LayerKind::Group) {
-            let Some(flat) = st.doc.flatten(base) else {
+            let Some(flat) = st.doc.flatten_for_merge(base, &uppers) else {
                 st.doc = before;
                 return false;
             };

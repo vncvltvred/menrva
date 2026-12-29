@@ -5729,6 +5729,153 @@ mod tests {
     }
 
     #[test]
+    fn actual_standalone_pass_through_flatten_requires_real_backdrop_and_preserves_complete_picked_merge() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use crate::selection::SelectionJoin;
+        use crate::{PenSample, PointerKind};
+        use menrva_engine::document::LayerId;
+        const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
+        let dir = store("pass-through-standalone-flatten");
+        let plugins = app_at(&dir);
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        let gpu = gpu().expect("native standalone group backdrop requires GPU"); // i18n: literal
+        for case in 0..6 {
+            let s = new_canvas(&gpu, 32, 32);
+            s.use_plugins(Arc::clone(&plugins));
+            crate::tests::no_streamline(&s);
+            let first = s.shared.lock().doc.current();
+            let outside = if case == 3 {
+                assert!(s.set_background_visible(false));
+                None
+            } else {
+                s.set_color(1., 0., 0.);
+                assert!(s.fill_layer(first.0));
+                Some(first)
+            };
+            let child = outside.map_or(first, |_| LayerId(s.add_layer()));
+            if matches!(case, 1 | 2 | 3 | 5) {
+                s.set_color(1., 0., 0.);
+                if case == 3 {
+                    s.select_shape(false, 16., 0., 32., 32., SelectionJoin::Add);
+                }
+                assert!(s.fill_layer(child.0));
+                if case == 3 {
+                    s.select_none();
+                }
+            }
+            let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+            assert_ne!(filter.0, 0);
+            let group = LayerId(s.combine_down(filter.0).unwrap());
+            if case == 4 {
+                assert!(s.set_layer_opacity(group.0, 0.5, true));
+            }
+            let upper = if matches!(case, 2 | 5) {
+                assert!(s.select_layer(group.0));
+                let id = LayerId(s.add_layer());
+                s.select_shape(false, 0., 0., 16., 32., SelectionJoin::Add);
+                s.set_color(0., 1., 0.);
+                assert!(s.fill_layer(id.0));
+                s.select_none();
+                Some(id)
+            } else {
+                None
+            };
+            assert!(s.select_layer(group.0));
+            if let Some(upper) = upper.filter(|_| case == 2) {
+                assert!(s.pick_layer(upper.0));
+            }
+            let snap = || {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                let rows = st.doc.pixel_layer_ids().map(|id| (id, c.read_layer(g, id).ok())).collect::<Vec<_>>();
+                (st.doc.clone(), c.history_at(), st.revision, rows, c.read_composite(g).unwrap())
+            };
+            let before = snap();
+            if case == 0 || case == 5 {
+                // Blank first member cannot certify that it hides the
+                // external backdrop. A visible excluded upper cannot
+                // certify the isolated group's resulting alpha either.
+                assert!(s.flatten_group(group.0).is_none());
+                assert_eq!(snap(), before);
+                if case == 0 {
+                    assert!(!s.merge_picked());
+                    assert_eq!(snap(), before);
+                    let outside = outside.unwrap();
+                    assert!(s.select_layer(outside.0));
+                    let before = snap();
+                    let pen = |x, time| PenSample {
+                        x,
+                        y: 16.,
+                        pressure: 0.8,
+                        tilt: 0.3,
+                        orientation: 0.1,
+                        roll: 0.,
+                        time_ms: time,
+                    };
+                    s.set_color(0., 0., 1.);
+                    s.set_brush_size(0.24);
+                    s.stroke_begin(PointerKind::Stylus, vec![pen(7., 100.)]);
+                    s.stroke_add(vec![pen(12., 110.)]);
+                    assert!(s.flatten_group(group.0).is_none());
+                    assert!(s.flatten_group(outside.0).is_none());
+                    {
+                        let st = s.shared.lock();
+                        assert!(st.stroke.is_some());
+                        assert_eq!(st.doc, before.0);
+                        assert_eq!(st.canvas.as_ref().unwrap().history_at(), before.1);
+                        assert_eq!(st.revision, before.2);
+                    }
+                    s.stroke_end(vec![pen(20., 120.)]);
+                    assert_ne!(snap().3, before.3);
+                    assert!(s.undo().is_some());
+                }
+                assert_eq!(gpu.errors(), 0);
+                continue;
+            }
+            let flat = if case == 2 {
+                // Complete combined merge proves the full selected
+                // result; a standalone Flatten cannot omit its upper.
+                assert!(s.flatten_group(group.0).is_none());
+                assert_eq!(snap(), before);
+                assert!(s.merge_picked());
+                s.shared.lock().doc.current()
+            } else {
+                LayerId(s.flatten_group(group.0).unwrap())
+            };
+            let merged = snap();
+            assert_eq!(merged.1.0, before.1.0 + 1);
+            assert_eq!(merged.4, before.4);
+            assert!(
+                merged.0.layer(group).is_none() && merged.0.layer(child).is_none() && merged.0.layer(filter).is_none()
+            );
+            assert!(merged.0.layer(flat).is_some());
+            let raw = merged.3.iter().find(|r| r.0 == flat).unwrap().1.as_ref().unwrap();
+            if case == 4 {
+                assert!(raw.iter().all(|&v| v == 0));
+                assert_eq!(merged.0.layer(flat).unwrap().opacity, 0.5);
+            } else {
+                assert_eq!(raw, &merged.4);
+            }
+            if case == 1 {
+                assert!(raw.chunks_exact(4).all(|p| p == [0, 255, 255, 255]));
+            }
+            assert!(s.undo().is_some());
+            let restored = snap();
+            assert_eq!(restored.0, before.0);
+            assert_eq!((&restored.3, &restored.4), (&before.3, &before.4));
+            assert!(restored.0.layer(filter).unwrap().filter.is_some());
+            assert!(s.redo().is_some());
+            let redone = snap();
+            assert_eq!(redone.0, merged.0);
+            assert_eq!((&redone.3, &redone.4), (&merged.3, &merged.4));
+            assert_eq!(gpu.errors(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn actual_pass_through_group_merge_uses_visible_backdrop_and_refuses_missing_or_unproved_input() {
         use crate::history_size_tests::{gpu, new_canvas};
         use crate::selection::SelectionJoin;
