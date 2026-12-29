@@ -173,11 +173,13 @@ impl State {
         let Some(mut pixels) = self.layer_part(current, rect) else { return false };
         let [r, g, b] = self.color.map(|c| c.clamp(0.0, 1.0));
         let alpha_lock = self.doc.layer(current).is_some_and(|l| l.alpha_lock);
+        let mut changed = false;
         for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&crate::layer_ops::mask_part(&mask, rect)) {
-            let [pr, pg, pb, pa] = px;
             if m == 0 {
                 continue;
             }
+            let before = *px;
+            let [pr, pg, pb, pa] = px;
             // the colour over what is there, as much as is selected (only where there is paint,
             // with the alpha locked)
             let k = f32::from(m) / 255.0;
@@ -187,6 +189,15 @@ impl State {
                 *dst = to_byte(src * cover + f32::from(*dst) / 255.0 * (1.0 - k));
             }
             *pa = to_byte(out_a);
+            changed |= *px != before;
+        }
+        // A valid fill can leave every quantized pixel as it was (for
+        // example, alpha lock in an empty corner). A GPU raster write
+        // would nevertheless record a step and dry a retained wet store.
+        // Keep successful no-op admission for Color Fill closing the
+        // selection, but do not create that raster edit.
+        if !changed {
+            return true;
         }
         let Some(canvas) = self.canvas.as_mut() else { return false };
         canvas.write_layer_part(current, rect, pixels);

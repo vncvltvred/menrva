@@ -3897,6 +3897,162 @@ fn actual_fill_refusal_preserves_aged_wet_pen_and_genuine_fill() {
     fill_admission_fixture(Some(palette), Some(CureSettings::default()));
 }
 
+fn selected_fill_noop_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
+    use crate::selection::SelectionJoin;
+    let g = gpu().expect("native Selection Fill material custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 96, 96);
+    let owner = s.shared.lock().doc.current();
+    let recipe = WetSettings {
+        continuous_contact: true,
+        stroke_load: 100_000,
+        binder_share: 512,
+        deposit: 340,
+        mobility: 0,
+        pickup: 0,
+        drag: 0,
+        leveling: 0,
+        ..WetSettings::default()
+    };
+    s.set_brush_size(0.19);
+    s.set_brush_opacity(0.84);
+    assert!(if palette.is_some() {
+        s.set_bound_wet_material_settings(recipe, palette.clone(), curing)
+    } else {
+        s.set_wet_material_settings(Some(recipe))
+    });
+    draw(&s, points(21., 100.));
+    if curing.is_some() {
+        assert!(s.advance_bound_wet_material(crate::oil_curing::Environment::default(), 192));
+        assert_eq!(s.bound_wet_material_info().unwrap().clock, 192);
+    }
+    let seeded = actual(&s);
+    assert!(seeded.layers[0].3.is_some() && !seeded.layers[0].4.is_empty());
+    assert!(s.set_wet_material_settings(None));
+    assert!(s.set_layer_alpha_lock(owner.0, true));
+    // Select an empty far corner, proving the actual selected coverage
+    // is nonempty but every selected premultiplied texel is zero.
+    s.select_shape(false, 78., 78., 94., 94., SelectionJoin::Add);
+    let selection = || s.shared.lock().selection.clone();
+    let mask = selection().unwrap();
+    assert!(mask.data.iter().any(|&v| v != 0));
+    let seeded_pixels = &seeded.layers[0].2;
+    assert!(mask.data.iter().zip(seeded_pixels.chunks_exact(4)).all(|(&m, p)| m == 0 || p == [0; 4]));
+    assert!(seeded_pixels.chunks_exact(4).any(|p| p[3] > 0 && p[..3].iter().any(|&v| v != 0)));
+    // An actual visibility step in redo, with this same selection
+    // and material owner still live. A redundant raster write used
+    // to discard it along with the complete material store.
+    assert!(s.set_layer_visible(owner.0, false));
+    let hidden = actual(&s);
+    assert!(s.undo().is_some());
+    s.set_color(0., 0., 0.);
+    let before = actual(&s);
+    let image = composite(&s);
+    let receipt = s.wet_material_receipt();
+    let age = s.wet_cohort_receipt();
+    assert_eq!(before.history.1, 1);
+    same_material(&before, &seeded, owner);
+    assert_eq!(selection(), Some(mask.clone()));
+    for _ in 0..2 {
+        s.fill_selection();
+        assert_eq!(actual(&s), before);
+        assert_eq!(composite(&s), image);
+        assert_eq!(selection(), Some(mask.clone()));
+        assert_eq!(s.wet_material_receipt(), receipt);
+        assert_eq!(s.wet_cohort_receipt(), age);
+    }
+    assert!(s.redo().is_some());
+    let redone = actual(&s);
+    assert_eq!(redone.document, hidden.document);
+    row_bytes_equal(&redone, &hidden);
+    assert_eq!(selection(), Some(mask.clone()));
+    assert!(s.undo().is_some());
+    // A Color Fill tool close with the same zero-effect fill is
+    // still successful: it clears only selection, as a real step.
+    let before_close = actual(&s);
+    assert!(s.close_selection_tool(true));
+    assert!(!s.has_selection());
+    let closed = actual(&s);
+    assert_eq!(closed.history.0, before_close.history.0 + 1);
+    same_material(&closed, &before_close, owner);
+    assert_eq!(composite(&s), image);
+    assert!(s.undo().is_some());
+    assert_eq!(selection(), Some(mask));
+    same_material(&actual(&s), &before_close, owner);
+    // A contrasting fill over real painted pixels still genuinely
+    // changes the raw raster and retires material only as an
+    // undoable explicit raster edit.
+    s.select_none();
+    s.select_shape(false, 0., 0., 96., 96., SelectionJoin::Add);
+    let before_fill = actual(&s);
+    let painted_selection = selection();
+    s.fill_selection();
+    let filled = actual(&s);
+    assert_eq!(filled.document, before_fill.document);
+    assert_eq!(filled.history.0, before_fill.history.0 + 1);
+    assert!(filled.layers[0].3.is_none() && filled.layers[0].4.is_empty());
+    assert_ne!(filled.layers[0].2, before_fill.layers[0].2);
+    assert!(filled.layers[0].2.chunks_exact(4).zip(before_fill.layers[0].2.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
+    assert_eq!(selection(), painted_selection);
+    assert!(s.has_private_oil_material_for_export());
+    assert!(s.undo().is_some());
+    let restored = actual(&s);
+    assert_eq!(restored.document, before_fill.document);
+    row_bytes_equal(&restored, &before_fill);
+    assert_eq!(selection(), painted_selection);
+    assert!(s.redo().is_some());
+    let reapplied = actual(&s);
+    assert_eq!(reapplied.document, filled.document);
+    row_bytes_equal(&reapplied, &filled);
+    assert_eq!(selection(), painted_selection);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
+fn actual_zero_selection_fill_preserves_wet_store_and_redo() {
+    selected_fill_noop_fixture(None, None);
+}
+
+#[test]
+#[ignore = "requires actual native GPU and original local CIE source files"] // i18n: literal
+fn actual_zero_selection_fill_preserves_aged_store_and_redo() {
+    let [palette, _] = crate::oil_render::spectral_fixture_pair();
+    selected_fill_noop_fixture(Some(palette), Some(CureSettings::default()));
+}
+
+#[test]
+fn actual_ordinary_same_color_selection_fill_preserves_redo_but_real_fill_changes_it() {
+    use crate::selection::SelectionJoin;
+    let g = gpu().expect("native ordinary Selection Fill identity requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 32, 32);
+    let owner = s.shared.lock().doc.current();
+    s.set_color(1., 0., 0.);
+    assert!(s.fill_layer(owner.0));
+    s.select_shape(false, 4., 4., 28., 28., SelectionJoin::Add);
+    assert!(s.set_layer_visible(owner.0, false));
+    assert!(s.undo().is_some());
+    let before = actual(&s);
+    assert_eq!(before.history.1, 1);
+    let mask = s.shared.lock().selection.clone();
+    s.fill_selection();
+    assert_eq!(actual(&s), before);
+    assert_eq!(s.shared.lock().selection, mask);
+    s.set_color(0., 0., 1.);
+    s.fill_selection();
+    let blue = actual(&s);
+    assert_eq!(blue.history.0, before.history.0 + 1);
+    assert_eq!(blue.history.1, 0);
+    let at = |x, y| (y * 32 + x) * 4;
+    let inside: usize = at(16, 16);
+    let outside: usize = at(0, 0);
+    assert_eq!(&blue.layers[0].2[inside..inside + 4], &[0, 0, 255, 255]);
+    assert_eq!(&blue.layers[0].2[outside..outside + 4], &[255, 0, 0, 255]);
+    assert!(s.undo().is_some());
+    row_bytes_equal(&actual(&s), &before);
+    assert!(s.redo().is_some());
+    row_bytes_equal(&actual(&s), &blue);
+    assert_eq!(g.errors(), 0);
+}
+
 #[test]
 fn actual_fill_refusal_does_not_close_ordinary_pen() {
     let g = gpu().expect("native ordinary pen and fill admission requires GPU"); // i18n: literal
