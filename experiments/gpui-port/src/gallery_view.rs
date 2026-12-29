@@ -264,6 +264,60 @@ impl GalleryView {
     }
 }
 
+#[cfg(any(feature = "core-adapter", test))]
+impl GalleryView {
+    fn page_label(&self) -> Option<String> {
+        let count = self.count();
+        if count == 0 {
+            return None;
+        }
+        // Reviewed pages may hide every slot while checks are pending or
+        // after a refusal. Inventory still controls Previous and Next.
+        if self.requires_review() {
+            let page = self.first() / PAGE_ROWS + 1;
+            let pages = count.div_ceil(PAGE_ROWS);
+            let shown = self.rows().count();
+            return Some(format!("Page {page} of {pages} · {shown} shown"));
+        }
+        Some(format!("{}–{} of {count}", self.first() + 1, (self.first() + PAGE_ROWS).min(count)))
+    }
+
+    fn status_message(&self, reading: bool) -> String {
+        match self.state() {
+            State::Loading => "Reading saved artwork…",
+            State::Idle => "Refresh to load saved artwork.",
+            State::Empty => "No saved artwork to show.",
+            State::NoMatches => "No matching artwork. Reset the filters to see all artwork.",
+            State::Failed(Failure::Cancelled) if reading => "Cancelling the gallery scan…",
+            State::Failed(Failure::Cancelled) => "Gallery scan cancelled. Refresh to try again.",
+            #[cfg(windows)]
+            State::Failed(Failure::RootUnavailable) => {
+                "Gallery unavailable. Choose an accessible drive folder without redirection."
+            }
+            State::Failed(_) => "Couldn’t read the complete gallery. Check the folder and refresh.",
+            State::Ready => {
+                let mut messages = Vec::new();
+                if self.requires_review() {
+                    messages.push("Saved previews are unavailable. Only verified artwork is shown.");
+                    if self.cells.iter().any(|c| matches!(c.preview, Preview::Pending)) {
+                        messages.push("Checking saved artwork…");
+                    }
+                }
+                // A changed optional thumbnail can still have a valid
+                // document receipt. Never describe it as a failed review.
+                if self.cells.iter().any(|c| c.review.is_none() && matches!(c.preview, Preview::Changed)) {
+                    messages.push("Some artwork changed or couldn’t be verified. Refresh to review it again.");
+                }
+                if self.cells.iter().any(|c| matches!(c.preview, Preview::HandedOff)) {
+                    messages.push("Open requested. Refresh to review the artwork again.");
+                }
+                return messages.join(" ");
+            }
+        }
+        .to_owned()
+    }
+}
+
 impl Drop for GalleryView {
     fn drop(&mut self) {
         self.page.store(true, Ordering::Release);
@@ -415,7 +469,7 @@ fn decode(dir: &Path, stamp: Stamp, cancelled: &AtomicBool) -> Option<Pixels> {
 pub mod native {
     use super::*;
     use crate::gallery_model::{Scope, Sort};
-    use gpui::{App, ObjectFit, RenderImage, Window, div, img, prelude::*, px, rgb};
+    use gpui::{App, ObjectFit, RenderImage, Role, Window, div, img, prelude::*, px, rgb};
     use std::collections::HashMap;
 
     /// The host supplies its ordinary reviewed opener, including busy/confirmation
@@ -527,6 +581,8 @@ pub mod native {
         ) -> impl IntoElement {
             div()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(label)
                 .px_3()
                 .py_2()
                 .rounded_md()
@@ -539,9 +595,10 @@ pub mod native {
 
     impl Render for GalleryPane {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let title = if self.open.is_some() { "Gallery" } else { "Gallery · read only" };
             let filter = self.view.filter();
             let mut bar =
-                div().flex().flex_wrap().items_center().gap_2().flex_shrink_0().child(div().text_xl().child("Gallery"));
+                div().flex().flex_wrap().items_center().gap_2().flex_shrink_0().child(div().text_xl().child(title));
             if self.view.state() == State::Loading {
                 bar = bar.child(Self::button(
                     "gallery-cancel",
@@ -586,35 +643,11 @@ pub mod native {
                 bar = bar.child(Self::button("gallery-clear", "Reset", |p, _, cx| p.filter(Filter::default(), cx), cx));
             }
             let mut list = div().id("gallery-list").flex_1().min_h_0().overflow_y_scroll();
-            let status = match self.view.state() {
-                State::Loading => "Reading saved artwork…",
-                State::Idle => "Refresh to load saved artwork.",
-                State::Empty => "No saved artwork to show.",
-                State::NoMatches => "No matching artwork. Reset the filters to see all artwork.",
-                State::Failed(Failure::Cancelled) if self.reading => "Cancelling the gallery scan…",
-                State::Failed(Failure::Cancelled) => "Gallery scan cancelled. Refresh to try again.",
-                #[cfg(windows)]
-                State::Failed(Failure::RootUnavailable) => {
-                    "Gallery unavailable. Choose an accessible drive folder without redirection."
-                }
-                State::Failed(_) => "Couldn’t read the complete gallery. Check the folder and refresh.",
-                State::Ready => "",
-            };
+            let status = self.view.status_message(self.reading);
             if !status.is_empty() {
-                list = list.child(div().py_2().child(status));
+                list = list.child(div().id("gallery-status").role(Role::Status).py_2().child(status));
             }
-            if self.view.requires_review() && self.view.state() == State::Ready {
-                list = list.child("Saved previews are unavailable. Only verified artwork is shown.");
-                if self.view.cells.iter().any(|c| matches!(c.preview, Preview::Changed)) {
-                    list = list.child("Some artwork changed or couldn’t be verified. Refresh to review it again.");
-                }
-                if self.view.cells.iter().any(|c| matches!(c.preview, Preview::Pending)) {
-                    list = list.child("Checking saved artwork…");
-                }
-                if self.view.cells.iter().any(|c| matches!(c.preview, Preview::HandedOff)) {
-                    list = list.child("Open requested. Refresh to review the artwork again.");
-                }
-            }
+            let mut options = div().id("gallery-rows").role(Role::ListBox).aria_label("Saved artwork");
             let mut selected = None;
             for row in self.view.rows() {
                 let (width, height) = row.artwork.dimensions();
@@ -649,9 +682,13 @@ pub mod native {
                     selected = Some(row.token.clone());
                 }
                 let token = row.token;
-                list = list.child(
+                options = options.child(
                     div()
                         .id(row.artwork.id().widget_key())
+                        .role(Role::ListBoxOption)
+                        .aria_selected(row.selected)
+                        .aria_label(row.artwork.title().to_owned())
+                        .aria_description(details.clone())
                         .flex()
                         .items_center()
                         .gap_3()
@@ -676,12 +713,8 @@ pub mod native {
             let page = self.view.first() / PAGE_ROWS;
             let count = self.view.count();
             let mut footer = div().flex().flex_wrap().items_center().gap_2().flex_shrink_0();
-            if count > 0 {
-                footer = footer.child(format!(
-                    "{}–{} of {count}",
-                    self.view.first() + 1,
-                    (self.view.first() + PAGE_ROWS).min(count)
-                ));
+            if let Some(label) = self.view.page_label() {
+                footer = footer.child(div().id("gallery-count").role(Role::Status).child(label));
             }
             if let Some(prev) = page.checked_sub(1) {
                 footer = footer.child(Self::button("gallery-prev", "Previous", move |p, _, cx| p.page(prev, cx), cx));
@@ -689,12 +722,12 @@ pub mod native {
             if self.view.first() + PAGE_ROWS < count {
                 footer = footer.child(Self::button("gallery-next", "Next", move |p, _, cx| p.page(page + 1, cx), cx));
             }
-            if self.open.is_none() {
-                footer = footer.child("Document opening is unavailable.");
-            } else if let Some(token) = selected {
+            if self.open.is_some()
+                && let Some(token) = selected
+            {
                 footer = footer.child(Self::button(
                     "gallery-open",
-                    "Open",
+                    "Open native artwork",
                     move |p, win, cx| {
                         if let Some(open) = &mut p.open {
                             let result = p.view.take_open(&token);
@@ -714,6 +747,9 @@ pub mod native {
                 ));
             }
             div()
+                .id("gallery-pane")
+                .role(Role::Group)
+                .aria_label(title)
                 .size_full()
                 .flex()
                 .flex_col()
@@ -723,7 +759,7 @@ pub mod native {
                 .text_color(rgb(0xece7e2))
                 .text_sm()
                 .child(bar)
-                .child(list)
+                .child(list.child(options))
                 .child(footer)
         }
     }
@@ -818,9 +854,12 @@ mod tests {
         assert_eq!(view.rows().filter(|r| r.selected).count(), 1);
         assert!(view.set_filter(Filter { minimum: Some((24, 12)), ..Default::default() }));
         assert_eq!(view.state(), State::NoMatches);
+        assert!(view.status_message(false).starts_with("No matching artwork."));
+        assert!(view.page_label().is_none());
         view.set_filter(Filter::default());
         let notice = view.refresh();
         assert_eq!(view.state(), State::Loading);
+        assert_eq!(view.status_message(true), "Reading saved artwork…");
         assert!(view.publish(notice.read()));
         assert_eq!(view.selected(), chosen.as_ref());
         assert_eq!(view.rows().position(|r| r.selected), Some(0));
@@ -829,6 +868,7 @@ mod tests {
         let offer = view.take_open(&token(&view, 0)?).map_err(|_| io::Error::other("expected approval"))?;
         assert_eq!(offer.reviewed_path().map(Path::new), Some(root.0.join("s/c").as_path()));
         assert!(view.take_open(&token(&view, 0)?).is_err());
+        assert!(view.status_message(false).starts_with("Open requested."));
         assert!(first.exists());
         Ok(())
     }
@@ -837,8 +877,11 @@ mod tests {
     fn scan_generation_cancel_failure_and_read_only_source() -> io::Result<()> {
         let root = Root::new()?;
         let mut view = root.view();
+        assert_eq!(view.status_message(false), "Refresh to load saved artwork.");
         refresh(&mut view);
         assert_eq!(view.state(), State::Empty);
+        assert_eq!(view.status_message(false), "No saved artwork to show.");
+        assert!(view.page_label().is_none());
         let old = view.refresh().read();
         let a = root.art("art", "First")?;
         let importing = root.art("incoming", "Hidden")?;
@@ -848,7 +891,9 @@ mod tests {
         let stamp = Stamp::file(fs::symlink_metadata(&marker)?);
         let cancelled = view.refresh();
         view.cancel_refresh();
+        assert_eq!(view.status_message(true), "Cancelling the gallery scan…");
         assert!(!view.publish(cancelled.read()));
+        assert!(view.status_message(false).starts_with("Gallery scan cancelled."));
         assert_eq!(view.state(), State::Failed(Failure::Cancelled));
         refresh(&mut view);
         assert!(!view.publish(old));
@@ -872,6 +917,8 @@ mod tests {
         let mut missing = GalleryView::new(absent.to_string_lossy().into_owned());
         refresh(&mut missing);
         assert_eq!(missing.state(), State::Failed(Failure::Incomplete));
+        assert!(missing.status_message(false).starts_with("Couldn’t read the complete gallery."));
+        assert!(missing.page_label().is_none());
         assert!(!absent.exists());
         Ok(())
     }
@@ -959,6 +1006,10 @@ mod tests {
         preview(&a, 29)?;
         assert!(!view.publish_thumbnail(offer));
         assert!(view.rows().all(|r| matches!(r.preview, Preview::Changed)));
+        assert!(view.select(&token(&view, 0)?));
+        assert!(view.rows().any(|r| r.can_open));
+        assert!(view.status_message(false).is_empty());
+        assert_eq!(view.page_label().as_deref(), Some("1–1 of 1"));
         refresh(&mut view);
         let fresh = next(&mut view)?.read();
         assert!(view.publish_thumbnail(fresh));
@@ -970,6 +1021,8 @@ mod tests {
         fs::rename(&doc, a.join("old.json"))?;
         fs::write(&doc, &bytes)?;
         assert!(view.take_open(&selected).is_err());
+        assert!(view.status_message(false).contains("Refresh to review"));
+        assert!(!view.rows().any(|r| r.can_open));
         refresh(&mut view);
         let stale = next(&mut view)?.read();
         fs::rename(&doc, a.join("second.json"))?;
@@ -1113,6 +1166,36 @@ mod reviewed_tests {
         refresh(&mut bad);
         assert_eq!(bad.state(), State::Failed(Failure::RootUnavailable));
         assert!(bad.next_thumbnail().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_page_counts_only_displayed_rows_and_keeps_navigation() -> io::Result<()> {
+        let root = Library::new()?;
+        for n in 0..=PAGE_ROWS {
+            root.add(&n.to_string())?;
+        }
+        fs::write(root.0.join("order.txt"), "0\n1\n2\n3\n4\n5\n6\n7\n8\n")?;
+        let mut view = root.view();
+        assert_eq!(view.page_label().as_deref(), Some("Page 1 of 2 · 0 shown"));
+        assert!(view.status_message(false).contains("Checking saved artwork"));
+        let first = admit(&mut view)?;
+        assert!(view.select(&first));
+        assert_eq!(view.page_label().as_deref(), Some("Page 1 of 2 · 1 shown"));
+        let _held = view.take_open(&first).map_err(|_| io::Error::other("handoff"))?;
+        assert_eq!(view.rows().count(), 0);
+        assert!(view.status_message(false).contains("Open requested."));
+        assert_eq!(view.page_label().as_deref(), Some("Page 1 of 2 · 0 shown"));
+        assert!(view.show_page(1));
+        let late = job(&mut view)?.read();
+        replace_marker(&root.0.join("8"))?;
+        assert!(!view.publish_thumbnail(late));
+        assert_eq!(view.state(), State::Ready);
+        assert_eq!(view.rows().count(), 0);
+        assert_eq!(view.page_label().as_deref(), Some("Page 2 of 2 · 0 shown"));
+        assert!(view.status_message(false).contains("Refresh to review"));
+        assert!(!view.status_message(false).contains("Checking saved artwork"));
+        assert!(view.show_page(0));
         Ok(())
     }
 
