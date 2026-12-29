@@ -95,8 +95,25 @@ impl Studio {
     ) -> Self {
         window.set_window_title("Menrva · GPUI experiment");
         let (settings, layout, feedback) = Workspace::restore(restored);
+        #[cfg(all(feature = "native-viewport", unix))]
+        let bounds = {
+            // GPUI 0.3 also calls bounds_changed immediately after activation.
+            // Keep the normal resize path unless only the active bit changed.
+            let metrics = |w: &Window| (w.bounds(), w.viewport_size(), w.scale_factor(), w.rem_size());
+            let mut last = (window.is_window_active(), metrics(window));
+            cx.observe_window_bounds(window, move |studio, window, cx| {
+                let now = (window.is_window_active(), metrics(window));
+                let (active, geometry) = std::mem::replace(&mut last, now);
+                let activation_only = active != now.0 && geometry == now.1;
+                let keep =
+                    activation_only && window.is_visible() && !window.has_active_prompt() && studio.idle_canvas();
+                studio.refresh_layout(window, cx, keep);
+            })
+        };
+        #[cfg(not(all(feature = "native-viewport", unix)))]
+        let bounds = cx.observe_window_bounds(window, Self::remeasure);
         let subscriptions = vec![
-            cx.observe_window_bounds(window, Self::remeasure),
+            bounds,
             cx.observe_window_display(window, Self::remeasure),
             NativeFocus::observe_window(Self::access, Self::deactivate, window, cx),
             cx.observe_window_activation(window, Self::focus_changed),
@@ -225,11 +242,15 @@ impl Studio {
     }
 
     fn remeasure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_layout(window, cx, false);
+    }
+
+    fn refresh_layout(&mut self, window: &mut Window, cx: &mut Context<Self>, _keep_canvas: bool) {
         #[cfg(all(feature = "native-viewport", unix))]
         self.end_study(cx);
         self.geometry_generation = self.geometry_generation.saturating_add(1);
         #[cfg(feature = "native-viewport")]
-        if let Some(link) = &mut self.canvas {
+        if !_keep_canvas && let Some(link) = &mut self.canvas {
             link.invalidate();
         }
         self.focus_changed(window, cx);
@@ -3621,6 +3642,35 @@ pub mod native {
             }
         }
         impl Studio {
+            pub(crate) fn idle_canvas(&self) -> bool {
+                let Some(link) = &self.canvas else { return false };
+                if self.nav.page() != Page::Work
+                    || self.focus.scope() != Scope::Workspace
+                    || self.services.busy()
+                    || self.scheduled
+                    || link.retired
+                    || link.dirty
+                    || link.gate.status() != Status::Connected || !link.gate.can_begin()
+                    || link.view.acknowledged().is_none()
+                    // A failed replacement can retain the old ticket but has no wake.
+                    || link.view.wake().is_none_or(|wake| wake.wants_frame)
+                    || !link.host.commands_idle(link.token)
+                {
+                    return false;
+                }
+                let Some(LayerPort(port)) = link.host.layer_port() else { return false };
+                let p = port.borrow();
+                // An empty queue can also mean the driver is awaiting a worker
+                // reply, including layer readback after its ledger was cleared.
+                // Only Driver::wait installs this waker, and signal takes it.
+                p.token == link.token
+                    && p.waiter.is_some()
+                    && !p.available()
+                    && p.study.is_none()
+                    && p.queued_layer.is_none()
+                    && !p.layers.pending()
+            }
+
             pub(crate) fn layer_available(&self) -> bool {
                 self.canvas.as_ref().is_some_and(|link| {
                     link.gate.may_measure()
