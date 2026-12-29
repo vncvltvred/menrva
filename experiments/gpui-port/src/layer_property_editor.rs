@@ -81,6 +81,53 @@ impl Percent {
     }
 }
 
+/// The registered native controls and the visible property surface must
+/// describe the same existing whole-percent step policy.
+pub(crate) const OPACITY_STEPS: [(i8, &str, &str); 2] =
+    [(-1, "decrease", "Decrease opacity"), (1, "increase", "Increase opacity")];
+
+#[derive(Debug, PartialEq)]
+struct OpacityReadout {
+    label: String,
+    percent: f64,
+    whole_percent: bool,
+}
+
+/// Show the committed float, not the bank's nearest editable whole percent.
+/// Shift its shortest round-trippable decimal by two places to avoid both
+/// false precision from binary float expansion and hiding a fractional
+/// committed value. A numeric AT value is parsed from that same decimal.
+fn opacity_readout(opacity: f32) -> Option<OpacityReadout> {
+    let rounded = Percent::from_opacity(opacity).ok()?;
+    let whole_percent = opacity == rounded.opacity();
+    let decimal = if opacity == 0.0 {
+        "0".to_owned()
+    } else if opacity == 1.0 {
+        "100".to_owned()
+    } else {
+        let fraction = opacity.to_string();
+        let shifted = fraction.strip_prefix("0.").and_then(|digits| {
+            let mut digits = digits.to_owned();
+            while digits.len() < 2 {
+                digits.push('0');
+            }
+            let (integer, rest) = digits.split_at_checked(2)?;
+            let integer = integer.trim_start_matches('0');
+            let integer = if integer.is_empty() { "0" } else { integer };
+            let rest = rest.trim_end_matches('0');
+            Some(if rest.is_empty() { integer.to_owned() } else { format!("{integer}.{rest}") })
+        });
+        // All valid finite f32 values have an exact f64 percent product.
+        // Keep that fallback for any exotic representation that would
+        // otherwise fail to round-trip through the percentage.
+        shifted
+            .filter(|value| value.parse::<f64>().is_ok_and(|n| (n / 100.0) as f32 == opacity))
+            .unwrap_or_else(|| (f64::from(opacity) * 100.0).to_string())
+    };
+    let percent = decimal.parse::<f64>().ok()?;
+    Some(OpacityReadout { label: format!("{decimal}%"), percent, whole_percent })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrackBounds {
     pub left: f32,
@@ -703,6 +750,27 @@ pub mod native {
         pub decorate: &'a crate::layer_inspector_view::native::Decoration<'a>,
         pub local: LocalOpacity,
     }
+    const OPACITY_HELP: &str = "Choose a whole percent on the track or use arrows for whole-percent steps from the nearest whole percent. Home and End set limits.";
+
+    fn opacity_accessible_value(
+        element: Stateful<Div>,
+        readout: Option<&OpacityReadout>,
+        enabled: bool,
+    ) -> Stateful<Div> {
+        let Some(readout) = readout else {
+            return element;
+        };
+        let element = element
+            .aria_value(readout.label.clone())
+            .aria_numeric_value(readout.percent)
+            .aria_min_numeric_value(0.0)
+            .aria_max_numeric_value(100.0);
+        // A fractional committed value has no fixed one-percentage-point
+        // increment/decrement: the bank rounds first. Do not advertise
+        // such a step to AT until its committed value is on the grid.
+        if enabled && readout.whole_percent { element.aria_numeric_value_step(1.0) } else { element }
+    }
+
     fn opacity_track(
         plan: &PropertyPlan,
         tokens: Tokens,
@@ -712,7 +780,8 @@ pub mod native {
         let id = format!("{}-opacity-track", plan.id);
         let enabled = plan.opacity_disabled.is_none();
         let role = if enabled { Role::Slider } else { Role::Group };
-        let value = if plan.opacity.is_finite() { plan.opacity.clamp(0.0, 1.0) } else { 0.0 };
+        let readout = opacity_readout(plan.opacity);
+        let value = if readout.is_some() { plan.opacity } else { 0.0 };
         let mut base = div().min_h(px(44.0)).w_full().border_1().border_color(rgb(tokens.edge)).bg(rgb(tokens.button));
         let bounds = Rc::new(RefCell::new(None));
         let painted = Rc::clone(&bounds);
@@ -740,11 +809,11 @@ pub mod native {
         base = base.child(bar);
         if let Some(mount) = mounted {
             let disabled = plan.opacity_disabled.map(Refusal::reason);
-            let element = (mount.decorate)(base, &id, role, "Layer opacity", None, disabled)
-                .aria_numeric_value(f64::from(value) * 100.0)
-                .aria_min_numeric_value(0.0)
-                .aria_max_numeric_value(100.0)
-                .aria_numeric_value_step(1.0);
+            let element = opacity_accessible_value(
+                (mount.decorate)(base, &id, role, "Layer opacity", None, disabled),
+                readout.as_ref(),
+                enabled,
+            );
             if disabled.is_some() {
                 return element;
             }
@@ -757,7 +826,7 @@ pub mod native {
             let up_bounds = Rc::clone(&bounds);
             return element
                 .cursor_pointer()
-                .aria_description("Release on track or use arrows for one percentage point; Home and End set limits.")
+                .aria_description(OPACITY_HELP)
                 .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     cx.stop_propagation();
                     let event = if !event.modifiers.modified() {
@@ -793,15 +862,11 @@ pub mod native {
                     decrement(OpacityEvent::Step(-1), window, cx)
                 });
         }
-        let element = base
-            .id(id.clone())
-            .accessibility_id(id)
-            .role(role)
-            .aria_label("Layer opacity")
-            .aria_numeric_value(f64::from(value) * 100.0)
-            .aria_min_numeric_value(0.0)
-            .aria_max_numeric_value(100.0)
-            .aria_numeric_value_step(1.0);
+        let element = opacity_accessible_value(
+            base.id(id.clone()).accessibility_id(id).role(role).aria_label("Layer opacity"),
+            readout.as_ref(),
+            enabled,
+        );
         if let Some(refused) = plan.opacity_disabled {
             return element.aria_description(refused.reason());
         }
@@ -822,7 +887,7 @@ pub mod native {
         let decrement = plan.handle.clone();
         let focus = tokens.focus;
         element
-            .aria_description("Release on track or use arrows for one percentage point; Home and End set limits.")
+            .aria_description(OPACITY_HELP)
             .tab_index(0)
             .focus_visible(move |style| style.border_color(rgb(focus)))
             .cursor_pointer()
@@ -1006,13 +1071,16 @@ pub mod native {
                     .child(div().text_xs().text_color(rgb(tokens.muted)).child("Rename requires the bound text editor"))
             }
         }
-        body = body.child(div().text_sm().child(format!("Opacity {:.0}%", plan.opacity * 100.0)));
+        let current = opacity_readout(plan.opacity)
+            .map_or_else(|| "Opacity unavailable".to_owned(), |value| format!("Opacity {}", value.label));
+        body = body.child(div().text_sm().child(current));
         body = body.child(opacity_track(plan, tokens, dispatch, mounted));
         if let Some(reason) = plan.opacity_disabled {
             body = body.child(div().text_xs().text_color(rgb(tokens.muted)).child(reason.reason()));
         } else {
+            body = body.child(div().text_xs().text_color(rgb(tokens.muted)).child("Whole-percent steps"));
             let mut steps = div().flex().flex_wrap().gap_1();
-            for (delta, suffix, title) in [(-1, "decrease", "Opacity −1%"), (1, "increase", "Opacity +1%")] {
+            for (delta, suffix, title) in OPACITY_STEPS {
                 let handle = plan.handle.clone();
                 let disabled = plan.step_disabled(delta);
                 steps = steps.child(button(
@@ -1313,6 +1381,69 @@ mod tests {
         assert!(checked_name(&"界".repeat(256), "old").is_ok());
         assert_eq!(checked_name(" old ", "old"), Err(Refusal::NoChange));
         assert_eq!(checked_name("  New name  ", "old").unwrap(), "New name");
+    }
+
+    #[test]
+    fn fractional_opacity_readout_matches_accessible_value_and_original_whole_percent_bank() {
+        // Fractional values move from the rounded whole percent, not
+        // necessarily by a one-percentage-point delta. Even near the
+        // endpoints the admitted bank remains unchanged.
+        for (opacity, shown, whole, down, up) in [
+            (0.754, "75.4%", false, Some(74u8), Some(76u8)),
+            (0.004, "0.4%", false, Some(0), Some(1)),
+            (0.996, "99.6%", false, Some(99), Some(100)),
+            (0.5, "50%", true, Some(49), Some(51)),
+            (0.0, "0%", true, None, Some(1)),
+            (1.0, "100%", true, Some(99), None),
+        ] {
+            for (delta, expected) in [(-1, down), (1, up)] {
+                let src = Artwork::new();
+                src.state.lock().unwrap().rows.iter_mut().find(|row| row.current).unwrap().opacity = opacity;
+                let mut owner = flat::Inspector::new(&src).unwrap();
+                let plan = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
+                let display = opacity_readout(plan.opacity).unwrap();
+                assert_eq!(display.label, shown);
+                assert_eq!(display.whole_percent, whole);
+                assert_eq!(display.label.strip_suffix('%').unwrap().parse::<f64>().unwrap(), display.percent);
+                assert_eq!((display.percent / 100.0) as f32, opacity);
+                assert!(src.calls.lock().unwrap().is_empty());
+                let ticket = plan.handle.step(delta);
+                if let Some(expected) = expected {
+                    assert_eq!(plan.step_disabled(delta), None);
+                    let Ticket::Artwork(request) = ticket.unwrap() else { panic!("wrong owner") };
+                    assert_eq!(owner.execute(request, flat::Context::Ready), flat::Outcome::Applied);
+                    assert_eq!(
+                        src.calls.lock().unwrap().as_slice(),
+                        &[flat::CoreCall::Opacity(1, f32::from(expected) / 100.0)]
+                    );
+                    assert_eq!(plan.handle.step(delta).err(), Some(Refusal::AlreadySubmitted));
+                } else {
+                    assert_eq!(plan.step_disabled(delta), Some(Refusal::NoChange));
+                    assert_eq!(ticket.err(), Some(Refusal::NoChange));
+                    assert!(src.calls.lock().unwrap().is_empty());
+                }
+                assert_eq!(plan.opacity, opacity);
+            }
+        }
+        assert_eq!(OPACITY_STEPS, [(-1, "decrease", "Decrease opacity"), (1, "increase", "Increase opacity")]);
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            assert_eq!(opacity_readout(invalid), None);
+        }
+        assert_eq!(opacity_readout(-0.0).unwrap().label, "0%");
+        // Deterministic finite coverage including tiny positive fractions
+        // and near-one representable values, never display them as zero
+        // or silently use the quantized bank value.
+        let mut bits = 0x1234_5678u32;
+        let mut values = vec![f32::from_bits(1), f32::from_bits(0x3f7f_ffff)];
+        for _ in 0..4096 {
+            bits = bits.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            values.push(f32::from_bits(bits % 0x3f80_0001));
+        }
+        for opacity in values {
+            let readout = opacity_readout(opacity).unwrap();
+            assert_eq!((readout.percent / 100.0) as f32, opacity);
+            assert_eq!(readout.label.strip_suffix('%').unwrap().parse::<f64>().unwrap(), readout.percent);
+        }
     }
 
     #[test]

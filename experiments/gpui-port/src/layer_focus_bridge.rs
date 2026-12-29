@@ -482,7 +482,7 @@ impl Build<'_> {
         // Exactly the two mounted step controls from the existing property
         // surface. A boundary has no ticket even though its label remains.
         if plan.opacity_disabled.is_none() {
-            for (by, suffix, label) in [(-1, "decrease", "Opacity −1%"), (1, "increase", "Opacity +1%")] {
+            for (by, suffix, label) in property::OPACITY_STEPS {
                 self.entry(
                     &format!("{}-opacity-{suffix}", plan.id),
                     Role::Button,
