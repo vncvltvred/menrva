@@ -145,6 +145,15 @@ impl Studio {
         if self.selecting.is_some() {
             return;
         }
+        #[cfg(all(feature = "native-viewport", unix))]
+        if self.lost.is_some() {
+            // driver_failed revoked the service. A transport fault retains
+            // that dead lease until explicit abandonment, never as a drain.
+            if self.save.is_none() && !window.has_active_prompt() {
+                self.confirm_abandonment(window, cx);
+            }
+            return;
+        }
         if self.save.is_some() || self.services.busy() || window.has_active_prompt() {
             self.message = Some("Finish the active operation before closing");
             cx.notify();
@@ -153,11 +162,6 @@ impl Studio {
         #[cfg(feature = "native-viewport")]
         if self.canvas.is_some() {
             self.close(cx);
-            return;
-        }
-        #[cfg(all(feature = "native-viewport", unix))]
-        if self.lost.is_some() {
-            self.confirm_abandonment(window, cx);
             return;
         }
         #[cfg(all(feature = "native-viewport", unix))]
@@ -2344,7 +2348,7 @@ pub mod native {
         /// Retain the actual failed owner until the user explicitly abandons
         /// it. There is no command consumer left and no reviewable drain stamp.
         pub(crate) struct Lost {
-            _worker: Worker<Job>,
+            _worker: Owner,
             _connection: Option<Connection>,
             consent: studio_shell::Abandonment,
             prompt: Option<gpui::Task<()>>,
@@ -2369,8 +2373,10 @@ pub mod native {
                     let _ = weak.update_in(app, move |s, w, c| {
                         let Some(lost) = &mut s.lost else { return };
                         lost.prompt = None;
-                        let idle =
-                            s.canvas.is_none() && s.save.is_none() && !s.services.busy() && !w.has_active_prompt();
+                        let idle = s.canvas.is_none()
+                            && s.save.is_none()
+                            && (!s.services.busy() || lost._worker.bridge.ticket().is_err())
+                            && !w.has_active_prompt();
                         if lost.consent.answer(&ticket, response, idle) {
                             w.remove_window();
                         } else {
@@ -2380,7 +2386,7 @@ pub mod native {
                 }));
             }
 
-            fn driver_failed(&mut self, worker: Worker<Job>, window: &mut Window, cx: &mut Context<Self>) {
+            fn driver_failed(&mut self, worker: Owner, window: &mut Window, cx: &mut Context<Self>) {
                 self.document_task = None;
                 let mut connection = self.canvas.take();
                 if let Some(link) = &mut connection {
@@ -2402,9 +2408,104 @@ pub mod native {
             }
         }
 
+        use menrva_gpui_experiment::platform_services::host_bridge::{
+            Effect, HostBridge, PackageSource, PinnedPackage,
+        };
+        use std::sync::Arc;
+
+        pub(crate) enum Launch {
+            New { width: u32, height: u32 },
+            Package { pin: Box<PinnedPackage>, fresh: std::path::PathBuf, epoch: NonZeroU64 },
+        }
+
+        enum Begin {
+            New { width: u32, height: u32 },
+            Opened(SessionToken),
+        }
         enum Ready {
             Gallery(String),
-            Document(Config, Start),
+            Document(Config, Launch),
+        }
+
+        // The bridge owns the only worker for its entire lifetime. Preserve
+        // the private source through any lazy reads, review, Stop and join.
+        struct Owner {
+            bridge: HostBridge<Request<Job>, Receipt<Delivery>>,
+            source: Option<Arc<PackageSource>>,
+        }
+
+        impl Owner {
+            async fn begin(
+                &mut self,
+                start: Launch,
+                store: Arc<ArtworkStore>,
+                ui: &WeakEntity<Studio>,
+                app: &mut AsyncWindowContext,
+            ) -> ResultOf<Begin> {
+                let (pin, fresh, epoch) = match start {
+                    Launch::New { width, height } => return Ok(Begin::New { width, height }),
+                    Launch::Package { pin, fresh, epoch } => (pin, fresh, epoch),
+                };
+                let ticket = self.bridge.ticket().map_err(|_| Protocol("Worker busy before import"))?;
+                if ticket.generation().is_some() {
+                    return Err(Protocol("Import requires an empty worker"));
+                }
+                let request = app
+                    .background_executor()
+                    .spawn(async move { pin.prepare(ticket, &fresh, &store) })
+                    .await
+                    .map_err(|_| Protocol("Selected package changed or could not be staged"))?;
+                ui.update_in(app, |s, w, _| {
+                    if s.epoch != epoch
+                        || s.canvas.is_some()
+                        || s.document_status != Some(Status::Starting)
+                        || s.lost.is_some()
+                        || s.save.is_some()
+                        || s.selecting.is_some()
+                        || s.focus.scope() != Scope::Workspace
+                        || s.nav.page() != Page::Work
+                    {
+                        return Err(Protocol("Package selection expired"));
+                    }
+                    self.bridge
+                        .submit(&s.services, w, Document::Gallery(s.epoch.get()), HostWork::Settled, request)
+                        .map_err(|_| Protocol("Package admission refused"))
+                })
+                .map_err(|_| Protocol("Window was released"))??;
+                loop {
+                    let reply = self
+                        .bridge
+                        .poll(|issued, current, effect, revoked| (issued, current, effect, revoked))
+                        .map_err(|_| Protocol("Package receipt lost"))?;
+                    let Some((issued, current, effect, revoked)) = reply else {
+                        app.background_executor().timer(CHECK).await;
+                        continue;
+                    };
+                    return match effect {
+                        Effect::Opened { token, source: Some(source) } => {
+                            self.source = Some(source);
+                            if revoked
+                                || ticket != issued
+                                || current != Document::Gallery(epoch.get())
+                                || self.bridge.ticket().map_err(|_| Protocol("Import owner busy"))?.generation()
+                                    != Some(token)
+                                || !ui
+                                    .update_in(app, |s, _, _| {
+                                        s.epoch == epoch
+                                            && s.canvas.is_none()
+                                            && s.document_status == Some(Status::Starting)
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                return Err(Protocol("Opened package has a stale owner"));
+                            }
+                            Ok(Begin::Opened(token))
+                        }
+                        Effect::Failed(error) => Err(Fault::Owner(error)),
+                        _ => Err(Protocol("Package open did not produce a source")),
+                    };
+                }
+            }
         }
 
         fn selection_error(error: PickerError) -> &'static str {
@@ -2454,25 +2555,25 @@ pub mod native {
                                 })
                                 .map_err(|_| EXPIRED)??;
                             let held = request.await.map_err(selection_error)?;
-                            let path = ui
+                            let choice = ui
                                 .update_in(app, move |s, w, _| {
                                     if !s.pending_choice(epoch) {
                                         return Err(EXPIRED);
                                     }
                                     s.services
-                                        .deliver(w, Document::Gallery(s.epoch.get()), held, |asset, _| {
-                                            asset.path().to_owned()
-                                        })
+                                        .worker_package(w, Document::Gallery(s.epoch.get()), held)
                                         .map_err(selection_error)
                                 })
                                 .map_err(|_| EXPIRED)??;
-                            Some(path)
+                            // Pin the selected file and keep its service lease before
+                            // another dialog can race replacement of the original path.
+                            Some(executor.spawn(async move { choice.pin() }).await.map_err(selection_error)?)
                         } else {
                             None
                         };
                         let request = ui
-                            .update_in(app, |s, _, c| {
-                                if !s.pending_choice(epoch) {
+                            .update_in(app, |s, w, c| {
+                                if !s.pending_choice(epoch) || w.has_active_prompt() {
                                     return Err(EXPIRED);
                                 }
                                 let prompt = if action == Action::Browse {
@@ -2494,12 +2595,16 @@ pub mod native {
                         }
                         executor
                             .spawn(async move {
-                                match launch::selected(action, folders, source)? {
+                                let path = source.as_ref().map(|pin| pin.selected().to_owned());
+                                match launch::selected(action, folders, path)? {
                                     Selection::Gallery(root) => Ok(Ready::Gallery(root)),
-                                    Selection::Document { fresh, source } => {
-                                        let start = source
-                                            .map_or(Start::New { width: 1024, height: 768 }, Start::ImportPackage);
-                                        Ok(Ready::Document(prepare(&fresh)?, start))
+                                    Selection::Document { fresh, .. } => {
+                                        let config = prepare(&fresh)?;
+                                        let start = match source {
+                                            Some(pin) => Launch::Package { pin: Box::new(pin), fresh, epoch },
+                                            None => Launch::New { width: 1024, height: 768 },
+                                        };
+                                        Ok(Ready::Document(config, start))
                                     }
                                 }
                             })
@@ -2707,7 +2812,7 @@ pub mod native {
         type ResultOf<T> = Result<T, Fault>;
 
         struct Driver<'a> {
-            worker: Worker<Job>,
+            worker: &'a mut Worker<Job>,
             actions: ActionView,
             pool: StagingPool,
             retired: Option<runtime::Retired>,
@@ -2917,17 +3022,32 @@ pub mod native {
                 Ok(next)
             }
 
-            async fn drive(&mut self, view: NativeViewport, input: NativeInput, start: Start) -> ResultOf<()> {
+            async fn drive(
+                &mut self,
+                view: NativeViewport,
+                input: NativeInput,
+                start: ResultOf<Begin>,
+            ) -> ResultOf<()> {
                 let clock = Instant::now();
-                let mut token = match self.issue(None, Work::Open(start)).await {
-                    Ok(Event::Opened(token)) => token,
+                let opened = match start {
+                    Ok(Begin::New { width, height }) => {
+                        match self.issue(None, Work::Open(Start::New { width, height })).await {
+                            Ok(Event::Opened(token)) => Ok(token),
+                            Ok(_) => Err(Protocol("Expected a new document")),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(Begin::Opened(token)) => Ok(token),
+                    Err(error) => Err(error),
+                };
+                let mut token = match opened {
+                    Ok(token) => token,
                     Err(error) => {
                         if self.worker.ticket().generation().is_none() {
                             self.stop().await?;
                         }
                         return Err(error);
                     }
-                    _ => return Err(Protocol("Expected a document")),
                 };
                 let port = Rc::new(RefCell::new(Port::new(token)));
                 let host = Box::new(Bridge { port: Rc::clone(&port), input });
@@ -3042,7 +3162,7 @@ pub mod native {
                             })??;
                             self.retired = retired;
                             let work = match &self.retired {
-                                Some(receipt) => receipt.work(&self.worker),
+                                Some(receipt) => receipt.work(self.worker),
                                 // A failed bind has no renderer source or restoration
                                 // receipt. Still check this worker and the exact pool.
                                 None if !self.attached
@@ -3100,7 +3220,7 @@ pub mod native {
             pub(crate) fn start_document(
                 &mut self,
                 config: Config,
-                start: Start,
+                start: Launch,
                 window: &mut Window,
                 cx: &mut Context<Self>,
             ) {
@@ -3113,6 +3233,7 @@ pub mod native {
                             NativeInput::new(Route::NativeOnly).map_err(|_| Protocol("Input admission unavailable"))?;
                         let (factory, actions) = studio_action_host::channel();
                         let renderer_pool = pool.clone();
+                        let store = Arc::clone(&config.store);
                         let worker = Worker::<Job>::spawn(config, move || {
                             runtime::Renderer::<_, Job, _>::new(
                                 factory.host(),
@@ -3122,16 +3243,36 @@ pub mod native {
                             )
                         })
                         .map_err(|_| Protocol("Document worker unavailable"))?;
-                        let mut driver =
-                            Driver { worker, actions, pool, retired: None, attached: false, ui: ui.clone(), cx: app };
-                        if let Err(error) = driver.drive(view, input, start).await {
-                            let Driver { worker, ui, cx, .. } = driver;
+                        let mut owner = Owner { bridge: HostBridge::new(worker), source: None };
+                        let begin = owner.begin(start, store, &ui, app).await;
+                        let result = match owner.bridge.idle_worker() {
+                            Ok(worker) => {
+                                Driver {
+                                    worker,
+                                    actions,
+                                    pool,
+                                    retired: None,
+                                    attached: false,
+                                    ui: ui.clone(),
+                                    cx: app,
+                                }
+                                .drive(view, input, begin)
+                                .await
+                            }
+                            Err(_) => Err(Protocol("Unresolved import owner")),
+                        };
+                        if let Err(error) = result {
                             eprintln!("Menrva GPUI driver stopped: {error:?}");
-                            let _ = ui.update_in(cx, move |s, w, c| {
-                                if s.canvas.is_some() || worker.ticket().generation().is_some() {
-                                    s.driver_failed(worker, w, c);
+                            let reason = match error {
+                                Fault::Protocol(message) => message,
+                                Fault::Owner(_) => "Could not open the document",
+                            };
+                            let _ = ui.update_in(app, move |s, w, c| {
+                                if s.canvas.is_some() || !owner.bridge.ticket().is_ok_and(|t| t.generation().is_none())
+                                {
+                                    s.driver_failed(owner, w, c);
                                 } else {
-                                    s.open_failed("Could not open the document", w, c);
+                                    s.open_failed(reason, w, c);
                                 }
                             });
                         }
@@ -3204,7 +3345,7 @@ fn main() -> std::process::ExitCode {
                     cx.defer_in(window, move |view, window, cx| {
                         view.start_document(
                             config,
-                            menrva_gpui_experiment::document_session::Start::New {
+                            native::session::Launch::New {
                                 width: studio_shell::developer::WIDTH,
                                 height: studio_shell::developer::HEIGHT,
                             },
