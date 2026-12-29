@@ -378,6 +378,87 @@ fn stale_window_and_reset_are_explicit_only_no_op_does_not_migrate() -> Check {
 }
 
 #[test]
+fn reset_collapsed_studio_sizes_preserves_other_presets_and_reconciles_focus() -> Check {
+    use menrva_gpui_experiment::workspace_splitter::DockSide;
+    use shell::settings::{Edit, Field, Row, Workspace};
+
+    // Match Studio's Settings frame, including the workspace controls ahead of the settings rows.
+    fn settings_frame(
+        workspace: &Workspace,
+        nav: &Navigation,
+        focus: &mut FocusModel,
+        stamp: ResizeStamp,
+        width: f32,
+    ) -> Check<(DockPlan, Vec<Row>)> {
+        assert_eq!(nav.page(), Page::Drawer(Panel::Settings));
+        let dock = workspace.plan(nav.layout, stamp, width, 400.).ok_or("body plan")?;
+        let rows = workspace.rows(OWNER, &dock);
+        let mut controls = nav.controls(OWNER, Scope::Workspace, dock.layout_plan(), false, &[], available);
+        controls.extend(rows.iter().map(|row| row.control.clone()));
+        checked(focus.replace_controls(focus.frame() + 1, controls))?;
+        Ok((dock, rows))
+    }
+
+    let (mut workspace, initial, _) = Workspace::restore(None);
+    let mut nav = Navigation::new(initial);
+    let mut focus = FocusModel::default();
+    let mut stamp = ResizeStamp { document: OWNER.0.get(), layout: 1, geometry: 1 };
+    let layers = DockTarget { side: DockSide::Right, panel: Panel::Layers };
+
+    // Both presets use the same dock target. Reset must be scoped to the current preset.
+    for (epoch, preset) in [(2, Layout::Animation), (3, Layout::Studio)] {
+        select_preset(&mut nav, &mut focus, OWNER, OwnerEpoch(NonZeroU64::new(epoch).ok_or("epoch")?), preset)?;
+        assert!(nav.apply(ControlIntent::OpenFeatures, available));
+        assert!(nav.apply(ControlIntent::RevealFeature(Panel::Settings), available));
+        stamp.layout += 1;
+        let (dock, rows) = settings_frame(&workspace, &nav, &mut focus, stamp, 1280.)?;
+        let grow =
+            rows.iter().find(|r| r.edit == Edit::Resize(layers, Step::Grow) && r.control.enabled).ok_or("grow")?;
+        let id = grow.control.id;
+        assert_eq!(focus.activate(focus.stamp(), id, Origin::Pointer), Decision::Activate(id));
+        assert!(workspace.apply(grow.edit, &dock));
+        stamp.layout += 1;
+        if preset == Layout::Animation {
+            assert!(nav.apply(ControlIntent::Dismiss, available));
+        }
+    }
+    let animation = workspace.sizes(Layout::Animation);
+    assert_eq!(animation.get(layers).ok_or("Animation size")?.extent, 304);
+    let (wide, rows) = settings_frame(&workspace, &nav, &mut focus, stamp, 1280.)?;
+    assert_eq!(wide.layout_plan().right.ok_or("Studio dock")?.extent, 336);
+    let id = rows.iter().find(|r| r.edit == Edit::Reset).ok_or("reset")?.control.id;
+    assert_eq!(focus.request_focus(focus.stamp(), id, Origin::Keyboard), Decision::Focus(Some(id)));
+    let before = focus.stamp();
+
+    // One point below the 600 + 56 + 320 threshold. The stored size still offers Reset.
+    stamp.geometry += 1;
+    let (narrow, rows) = settings_frame(&workspace, &nav, &mut focus, stamp, 975.)?;
+    assert_eq!(workspace.sizes(Layout::Studio).get(layers).ok_or("hidden size")?.extent, 336);
+    assert!(narrow.slot(Slot::Dock(layers)).is_none());
+    assert!(!rows.iter().any(|r| matches!(r.edit, Edit::Resize(..))));
+    let reset = rows.iter().find(|r| r.control.id == id && r.control.enabled).ok_or("collapsed reset")?;
+    assert_eq!(reset.edit, Edit::Reset);
+    assert_eq!(focus.focused(), Some(id));
+    assert_eq!(focus.activate(before, id, Origin::Assistive), Decision::Handled);
+    let current = focus.stamp();
+    assert_eq!(focus.activate(current, id, Origin::Assistive), Decision::Activate(id));
+    assert!(workspace.apply(reset.edit, &narrow));
+
+    stamp.layout += 1;
+    let (_, rows) = settings_frame(&workspace, &nav, &mut focus, stamp, 975.)?;
+    assert!(!rows.iter().any(|r| r.edit == Edit::Reset));
+    assert_eq!(focus.focused(), Some(workspace_trigger_id(OWNER, true)));
+    assert_eq!(focus.activate(current, id, Origin::Assistive), Decision::Handled);
+    stamp.geometry += 1;
+    let (restored, _) = settings_frame(&workspace, &nav, &mut focus, stamp, 1280.)?;
+    assert_eq!(restored.layout_plan().right.ok_or("restored Studio dock")?.extent, 320);
+    assert_eq!(workspace.sizes(Layout::Animation), animation);
+    assert!(!workspace.can_save());
+    assert!(workspace.publish(Field::Sizes, nav.layout).is_none());
+    Ok(())
+}
+
+#[test]
 fn disconnected_actual_shell_exposes_no_canvas_input_or_fake_connected_status() -> Check {
     let disconnected = shell::Status::Disconnected;
     assert!(disconnected.label().contains("Disconnected"));
