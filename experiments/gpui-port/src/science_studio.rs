@@ -1830,7 +1830,16 @@ impl ScienceStudio {
 
     fn atlas(&self, v: &Available, cx: &Buttons<'_, '_, Self>) -> Div {
         let Some(a) = &v.atlas else {
-            return self.note("Stage a Munsell row in Colour to inspect its source here.");
+            // The measured workspace can retain Study after its secondary
+            // Colour dock collapses. An inspector kind alone cannot prove visibility.
+            let help = match cx {
+                Buttons::Local(_) => "Stage a Munsell row in Colour to inspect its source here.",
+                #[cfg(feature = "native-viewport")]
+                Buttons::Shared(_) => {
+                    "No staged chip available. If Colour is hidden, widen the window until both docks fit. In Colour, open Munsell atlas to stage a chip."
+                }
+            };
+            return column().child(self.note(help).id("study-atlas-guidance").role(Role::Label).aria_label(help));
         };
         let m = a.source;
         let [x, y, z] = m.d65_xyz;
