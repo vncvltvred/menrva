@@ -116,3 +116,5 @@ pub mod workspace_pointer_owner;
 
 #[cfg(feature = "core-adapter")]
 pub mod gallery_open_bridge;
+
+pub mod panel_focus_contribution;
