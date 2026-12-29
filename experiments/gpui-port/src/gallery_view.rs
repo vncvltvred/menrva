@@ -515,6 +515,25 @@ fn decode(dir: &Path, stamp: Stamp, cancelled: &AtomicBool) -> Option<Pixels> {
 }
 
 // This adapter is separately reviewable from the declarative projection.
+// At 440 points the split layout leaves at least 96 for a complete
+// artwork row even with two capped strips and a half-height notice.
+#[cfg(any(feature = "core-adapter", test))]
+fn single_flow(width: f32, height: f32, rem: f32) -> bool {
+    let scale = (rem / 16.).max(1.);
+    width < 480. * scale || height < 440. * scale
+}
+
+#[cfg(any(feature = "core-adapter", test))]
+fn reveal_delta(top: f32, bottom: f32, row_top: f32, row_bottom: f32) -> f32 {
+    if row_top < top || row_bottom - row_top > bottom - top {
+        top - row_top
+    } else if row_bottom > bottom {
+        bottom - row_bottom
+    } else {
+        0.
+    }
+}
+
 /// Semantic Browse controls for Studio's single focus registry. No native
 /// focus handles, thumbnail buffers or document-open permissions are retained.
 #[cfg(any(feature = "core-adapter", test))]
@@ -559,6 +578,7 @@ pub mod browse {
     /// present, precedes the pager. The ListBox contains only these rows.
     #[derive(Clone)]
     pub struct BrowseRoster {
+        flow: bool,
         page: Arc<AtomicBool>,
         tools: Vec<BrowseButton>,
         rows: Vec<BrowseRow>,
@@ -570,6 +590,7 @@ pub mod browse {
     impl PartialEq for BrowseRoster {
         fn eq(&self, other: &Self) -> bool {
             Arc::ptr_eq(&self.page, &other.page)
+                && self.flow == other.flow
                 && self.tools == other.tools
                 && self.rows == other.rows
                 && self.status == other.status
@@ -585,6 +606,11 @@ pub mod browse {
     }
 
     impl BrowseRoster {
+        /// A single outer scroll owns the viewport in short/narrow panes.
+        /// Do not use direct-row reveal on the outer controls/list/footer.
+        pub fn single_flow(&self) -> bool {
+            self.flow
+        }
         pub fn tools(&self) -> &[BrowseButton] {
             &self.tools
         }
@@ -601,7 +627,7 @@ pub mod browse {
             &self.pager
         }
 
-        pub(super) fn capture(view: &GalleryView, reading: bool, has_opener: bool) -> Option<Self> {
+        pub(super) fn capture(view: &GalleryView, reading: bool, has_opener: bool, flow: bool) -> Option<Self> {
             if has_opener {
                 return None;
             }
@@ -617,6 +643,7 @@ pub mod browse {
                 .collect();
             Some(Self {
                 page: view.page.clone(),
+                flow,
                 tools: tools(view, reading).collect(),
                 rows,
                 status: view.status_message(reading),
@@ -727,6 +754,7 @@ pub mod native {
     pub struct GalleryPane {
         theme: Theme,
         view: GalleryView,
+        flow: bool,
         list_scroll: ScrollHandle,
         reveal: Option<SelectionReveal>,
         images: HashMap<ArtworkId, Arc<RenderImage>>,
@@ -771,6 +799,7 @@ pub mod native {
             let mut pane = Self {
                 theme: Theme::NeutralDark,
                 view: GalleryView::new(root),
+                flow: true,
                 list_scroll: ScrollHandle::new(),
                 reveal: None,
                 images: HashMap::new(),
@@ -874,7 +903,7 @@ pub mod native {
 
         /// Only the ordinary read-only pane can contribute this route.
         pub fn browse_roster(&self) -> Option<BrowseRoster> {
-            BrowseRoster::capture(&self.view, self.reading, self.open.is_some())
+            BrowseRoster::capture(&self.view, self.reading, self.open.is_some(), self.flow)
         }
 
         /// Studio must first admit its own entity, frame, scope and focus
@@ -952,55 +981,72 @@ pub mod native {
         }
     }
 
-    // Keep wrapped controls reachable in narrow panes without pushing
-    // the artwork list or the opposite strip out of the visible area.
-    fn controls(id: &'static str) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id)
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .flex_shrink_0()
-            .min_h_0()
-            .max_h(gpui::relative(0.25))
-            .overflow_y_scroll()
+    // The pane already excludes the host's title, footer and insets. In a
+    // short or narrow destination use one viewport, even for wrapped actions.
+    fn controls(id: &'static str, flow: bool) -> gpui::Stateful<gpui::Div> {
+        let strip = div().id(id).flex().flex_wrap().items_center().gap_2().flex_shrink_0();
+        if flow { strip } else { strip.min_h_0().max_h(gpui::relative(0.25)).overflow_y_scroll() }
+    }
+
+    // In a flow the ListBox is nested. Its untracked direct child bounds
+    // already include the outer offset. Apply the admitted row's vertical
+    // overflow in the same prepaint, never an outer child index.
+    fn flow_options(handle: &ScrollHandle, target: Option<usize>) -> gpui::Div {
+        let Some(index) = target else { return div() };
+        let handle = handle.clone();
+        div().on_children_prepainted(move |rows, window, _| {
+            let Some(row) = rows.get(index) else { return };
+            let viewport = handle.bounds();
+            let delta = reveal_delta(
+                f32::from(viewport.top()),
+                f32::from(viewport.bottom()),
+                f32::from(row.top()),
+                f32::from(row.bottom()),
+            );
+            let mut offset = handle.offset();
+            let next = (offset.y + px(delta)).clamp(-handle.max_offset().y, px(0.));
+            if offset.y != next {
+                offset.y = next;
+                handle.set_offset(offset);
+                window.request_animation_frame();
+            }
+        })
     }
 
     impl Render for GalleryPane {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let t = self.theme.tokens();
             let title = if self.open.is_some() { "Gallery" } else { "Gallery · read only" };
-            let mut bar = controls("gallery-controls").child(div().text_xl().child(title));
+            let flow = self.flow;
+            let mut bar = controls("gallery-controls", flow).child(div().text_xl().child(title));
             for button in browse::tools(&self.view, self.reading) {
                 bar = bar.child(Self::browse_button(t, button, cx));
             }
-            let mut list = div().id("gallery-list").flex().flex_col().flex_1().min_h_0();
+            let group = div().id("gallery-list").flex().flex_col();
+            let mut list = if flow { group.flex_shrink_0() } else { group.flex_1().min_h_0() };
             let status = self.view.status_message(self.reading);
             if !status.is_empty() {
-                let notice = div()
-                    .id("gallery-status")
-                    .role(Role::Status)
-                    .aria_label(status.clone())
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .py_2()
-                    .child(status);
-                // Keep long messages scrollable without displacing all artwork.
-                list = list.child(if self.view.rows().next().is_some() {
-                    notice.max_h(gpui::relative(0.5))
+                let notice =
+                    div().id("gallery-status").role(Role::Status).aria_label(status.clone()).py_2().child(status);
+                let notice = if flow {
+                    notice.flex_shrink_0()
                 } else {
-                    notice
-                });
+                    let notice = notice.min_h_0().overflow_y_scroll();
+                    if self.view.rows().next().is_some() { notice.max_h(gpui::relative(0.5)) } else { notice }
+                };
+                list = list.child(notice);
             }
-            let mut options = div()
-                .id("gallery-rows")
-                .role(Role::ListBox)
-                .aria_label("Saved artwork")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.list_scroll);
+            let target = SelectionReveal::poll(&mut self.reveal, &self.view);
+            let rows = if flow { flow_options(&self.list_scroll, target) } else { div() };
+            let options = rows.id("gallery-rows").role(Role::ListBox).aria_label("Saved artwork");
+            let mut options = if flow {
+                options.flex_shrink_0()
+            } else {
+                if let Some(index) = target {
+                    self.list_scroll.scroll_to_item(index);
+                }
+                options.flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.list_scroll)
+            };
             let mut selected = None;
             for row in self.view.rows() {
                 let details = browse::details(row.artwork);
@@ -1067,10 +1113,7 @@ pub mod native {
                         ),
                 );
             }
-            if let Some(index) = SelectionReveal::poll(&mut self.reveal, &self.view) {
-                self.list_scroll.scroll_to_item(index);
-            }
-            let mut footer = controls("gallery-pagination");
+            let mut footer = controls("gallery-pagination", flow);
             if let Some(label) = self.view.page_label() {
                 footer =
                     footer.child(div().id("gallery-count").role(Role::Status).aria_label(label.clone()).child(label));
@@ -1103,7 +1146,7 @@ pub mod native {
                     cx,
                 ));
             }
-            div()
+            let pane = div()
                 .id("gallery-pane")
                 .role(Role::Group)
                 .aria_label(title)
@@ -1111,13 +1154,42 @@ pub mod native {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .p_3()
                 .bg(colour(t.surface(SurfaceRole::Chrome)))
                 .text_color(colour(t.text(TextRole::Primary)))
                 .text_sm()
                 .child(bar)
                 .child(list.child(options))
-                .child(footer)
+                .child(footer);
+            let pane = if flow { pane.px_2().overflow_y_scroll().track_scroll(&self.list_scroll) } else { pane.p_3() };
+            // Measure the allocated frame, never the scroll content. Keep
+            // the safe flow until the host has actually laid out this pane.
+            let entity = cx.weak_entity();
+            div()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .on_children_prepainted(move |children, window, _| {
+                    let Some(bounds) = children.first() else { return };
+                    let next = single_flow(
+                        f32::from(bounds.size.width),
+                        f32::from(bounds.size.height),
+                        f32::from(window.rem_size()),
+                    );
+                    if next != flow {
+                        let entity = entity.clone();
+                        window.on_next_frame(move |_, app| {
+                            let _ = entity.update(app, |pane, cx| {
+                                if pane.flow != next {
+                                    pane.flow = next;
+                                    pane.list_scroll = ScrollHandle::new();
+                                    pane.reveal = SelectionReveal::capture(&pane.view);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                })
+                .child(pane)
         }
     }
 }
@@ -1236,7 +1308,7 @@ mod tests {
         }
         let mut view = root.view();
         let snapshot = |v: &GalleryView, reading| {
-            BrowseRoster::capture(v, reading, false).ok_or_else(|| io::Error::other("missing roster"))
+            BrowseRoster::capture(v, reading, false, false).ok_or_else(|| io::Error::other("missing roster"))
         };
         let control = BrowseKey::Control;
         let scan = view.refresh();
@@ -1255,7 +1327,11 @@ mod tests {
         assert!(view.set_filter(Filter { sort: Sort::Title, ..Filter::default() }));
         assert!(view.show_page(1));
         let page = snapshot(&view, false)?;
-        assert!(BrowseRoster::capture(&view, false, true).is_none());
+        let narrow =
+            BrowseRoster::capture(&view, false, false, true).ok_or_else(|| io::Error::other("narrow roster"))?;
+        assert!(narrow.single_flow() && !page.single_flow());
+        assert!(page.resolve(&narrow, &control("gallery-next")).is_none());
+        assert!(BrowseRoster::capture(&view, false, true, false).is_none());
         assert_eq!((page.tools().len(), page.rows().len(), page.pager().len()), (4, PAGE_ROWS, 2));
         assert_eq!(page.count_label(), Some("9–16 of 17"));
         assert!(matches!(page.resolve(&page, &control("gallery-next")), Some(Request::Button(Action::Page(2)))));
@@ -1658,7 +1734,7 @@ mod reviewed_tests {
         fs::write(root.0.join("order.txt"), "a\nb\n")?;
         let mut view = root.view();
         let snapshot =
-            |v: &GalleryView| BrowseRoster::capture(v, false, false).ok_or_else(|| io::Error::other("roster"));
+            |v: &GalleryView| BrowseRoster::capture(v, false, false, false).ok_or_else(|| io::Error::other("roster"));
         let pending = snapshot(&view)?;
         assert!(pending.rows().is_empty());
         let first = admit(&mut view)?;
@@ -1679,6 +1755,21 @@ mod reviewed_tests {
         assert!(current.resolve(&snapshot(&view)?, &key).is_none());
         assert!(view.take_open(&token).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn short_panes_use_the_whole_height_and_move_only_as_far_as_needed() {
+        assert!(single_flow(304., 102., 16.));
+        assert!(single_flow(320., 750., 16.));
+        assert!(single_flow(920., 439., 16.));
+        assert!(single_flow(920., 500., 20.));
+        assert!(!single_flow(480., 440., 16.));
+        // The parent has a nonzero origin and a 102-point viewport.
+        for (start, end, expected) in
+            [(62., 142., 0.), (30., 110., 30.), (97., 177., -15.), (400., 480., -318.), (66., 198., -6.)]
+        {
+            assert!((reveal_delta(60., 162., start, end) - expected).abs() < f32::EPSILON);
+        }
     }
 
     #[test]
