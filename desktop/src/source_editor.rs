@@ -59,14 +59,11 @@ const IMPORTS: [(&Icon, &str, f32); 4] = [
     (&icons::TEXT_PASTE, menrva_core::message!("Paste"), 40.0),
 ];
 
-/// The source library while it shows: the grains (else the shapes), what is searched for, and
-/// the shipped images as pictures with their names.
+/// The current source editor's library: its own shipped names and previews, and the search.
 struct Library {
-    grains: bool,
     query: String,
-    shapes: Vec<String>,
-    grain_images: Vec<String>,
-    previews: HashMap<(bool, u32), Option<TextureHandle>>,
+    names: Vec<String>,
+    previews: HashMap<u32, Option<TextureHandle>>,
 }
 
 pub struct SourceEditor {
@@ -491,9 +488,7 @@ impl SourceEditor {
         }
     }
 
-    /// The source library: a sheet over everything with its title and Cancel, Shape Source and
-    /// Grain Source with a search by name, then the shipped images three across with their names.
-    /// A pick of the other kind than the one being edited isn't taken.
+    /// The source library shows only the current editor's source kind, with search by name.
     fn library_view(&mut self, ui: &mut Ui, screen: Rect) {
         let grain = self.grain();
         let Some(library) = self.library.as_mut() else { return };
@@ -508,33 +503,35 @@ impl SourceEditor {
         let cancel =
             text(ui.painter(), at, Align2::RIGHT_CENTER, tr("Cancel"), 17.0, Weight::Regular, argb(LIBRARY_DIM));
         let mut close = ui.interact(cancel.expand(8.0), ui.scope_id().with("library cancel"), Sense::click()).clicked();
-        let tabs = Rect::from_min_size(pos2(sheet.left() + 43.0, head.bottom() + 25.0), vec2(0.0, 45.0));
-        for (k, label) in [tr("Shape Source"), tr("Grain Source")].into_iter().enumerate() {
-            let tab =
-                Rect::from_min_size(pos2(tabs.left() + k as f32 * (115.0 + 11.0), tabs.top() + 2.0), vec2(115.0, 41.0));
-            let on = library.grains == (k == 1);
-            let ink = if on { argb(pc::MENU_INK) } else { argb(LIBRARY_DIM) };
-            text(ui.painter(), tab.center(), Align2::CENTER_CENTER, label, 17.0, Weight::Regular, ink);
-            if ui.interact(tab, ui.scope_id().with(("library tab", k)), Sense::click()).clicked() {
-                library.grains = k == 1;
-            }
-        }
-        let search = Rect::from_min_size(pos2(tabs.left() + 2.0 * (115.0 + 11.0) + 8.0, tabs.top()), vec2(225.0, 45.0));
+        let row =
+            Rect::from_min_size(pos2(sheet.left() + 43.0, head.bottom() + 25.0), vec2(sheet.width() - 86.0, 45.0));
+        let search = Rect::from_min_size(pos2(row.right() - 225.0, row.top()), vec2(225.0, 45.0));
+        let label = if grain { tr("Grain Source") } else { tr("Shape Source") };
+        let painter = ui.painter().with_clip_rect(Rect::from_min_max(row.min, pos2(search.left() - 8.0, row.bottom())));
+        text(
+            &painter,
+            pos2(row.left(), row.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            17.0,
+            Weight::Regular,
+            argb(pc::MENU_INK),
+        );
         search_field(ui, search, &mut library.query);
         let query = library.query.trim().to_lowercase();
-        let all = if library.grains { &library.grain_images } else { &library.shapes };
-        let shown: Vec<_> = all
+        let shown: Vec<_> = library
+            .names
             .iter()
             .enumerate()
             .filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query))
             .collect();
         let grid =
-            Rect::from_min_max(pos2(sheet.left() + 16.0, tabs.bottom()), pos2(sheet.right() - 16.0, sheet.bottom()));
+            Rect::from_min_max(pos2(sheet.left() + 16.0, row.bottom()), pos2(sheet.right() - 16.0, sheet.bottom()));
         let step = (grid.width() - 2.0 * CELL_GAP) / 3.0 + CELL_GAP;
         let mut picked = None;
         ui.scope_builder(UiBuilder::new().max_rect(grid), |ui| {
             ScrollArea::vertical()
-                .id_salt(("source library", library.grains))
+                .id_salt(("source library", grain))
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -552,8 +549,8 @@ impl SourceEditor {
                                 continue;
                             }
                             let index = index as u32;
-                            let texture = library.previews.entry((library.grains, index)).or_insert_with(|| {
-                                let pixels = menrva_core::studio_library_image(library.grains, index, false);
+                            let texture = library.previews.entry(index).or_insert_with(|| {
+                                let pixels = menrva_core::studio_library_image(grain, index, false);
                                 picture(ui.ctx(), &pixels, false, false)
                             });
                             ui.painter().rect_filled(square, 8, Color32::BLACK);
@@ -574,9 +571,7 @@ impl SourceEditor {
                             let painter = ui.painter().with_clip_rect(label.intersect(ui.clip_rect()));
                             let at = pos2(square.left() + 3.0, square.bottom() + 5.0);
                             text(&painter, at, Align2::LEFT_TOP, name, 13.0, Weight::Bold, argb(LIBRARY_TITLE));
-                            // each kind takes its own: a grain picked in the shape editor is not taken
                             if ui.interact(cell, ui.scope_id().with(("library cell", index)), Sense::click()).clicked()
-                                && library.grains == grain
                             {
                                 picked = Some(index);
                             }
@@ -793,14 +788,24 @@ mod procedural_tip_ui_tests {
 }
 
 impl Library {
-    fn new(grains: bool) -> Library {
-        Library {
-            grains,
-            query: String::new(),
-            shapes: menrva_core::studio_source_library(false),
-            grain_images: menrva_core::studio_source_library(true),
-            previews: HashMap::new(),
-        }
+    fn new(grain: bool) -> Library {
+        Library { query: String::new(), names: menrva_core::studio_source_library(grain), previews: HashMap::new() }
+    }
+}
+
+#[cfg(test)]
+mod source_library_tests {
+    use super::*;
+
+    #[test]
+    fn source_library_contains_only_the_editors_kind_in_picker_order() {
+        let shape = Library::new(false);
+        let grain = Library::new(true);
+        assert_eq!(shape.names, menrva_core::studio_source_library(false));
+        assert_eq!(grain.names, menrva_core::studio_source_library(true));
+        assert!(!shape.names.is_empty() && !grain.names.is_empty());
+        assert_ne!(shape.names, grain.names);
+        assert!(shape.previews.is_empty() && grain.previews.is_empty());
     }
 }
 

@@ -509,16 +509,12 @@ private struct RepeatSwitch: View {
     }
 }
 
-/// The source library: a sheet (580 x 575, 74 down) over the editor with its title and Cancel,
-/// Shape Source and Grain Source with a search by name, then the shipped images three across (147
-/// square, their names under them). A pick of the other kind than the one being edited isn't
-/// taken.
+/// The current editor's source library, with search by name and three columns of shipped images.
 private struct SourceLibrary: View {
     let grain: Bool
     let onPick: (Int) -> Void
     let onCancel: () -> Void
 
-    @State private var showGrains = false
     @State private var query = ""
     @State private var previews: [Bool: [Int: UIImage]] = [:]
     private static let shapes = studioSourceLibrary(grain: false)
@@ -526,28 +522,22 @@ private struct SourceLibrary: View {
 
     private var found: [(index: Int, name: String)] {
         let wanted = query.trimmingCharacters(in: .whitespaces)
-        let items = showGrains ? Self.grains : Self.shapes
+        let items = grain ? Self.grains : Self.shapes
         return items.enumerated()
             .filter { wanted.isEmpty || $0.element.localizedCaseInsensitiveContains(wanted) }
             .map { (index: $0.offset, name: $0.element) }
     }
 
-    private var tabs: some View {
-        HStack(spacing: 0) {
-            ForEach([false, true], id: \.self) { isGrain in
-                Text(verbatim: isGrain ? tr("Grain Source") : tr("Shape Source"))
-                    .font(.system(size: 17))
-                    .foregroundStyle(showGrains == isGrain ? Pc.menuInk : libraryDim)
-                    .lineLimit(1)
-                    .frame(width: 115, height: 41)
-                    .contentShape(Rectangle())
-                    .onTapGesture { showGrains = isGrain }
-                    .padding(.trailing, 11)
-            }
-            Color.clear.frame(width: 8)
+    private var category: some View {
+        HStack(spacing: 8) {
+            Text(verbatim: grain ? tr("Grain Source") : tr("Shape Source"))
+                .font(.system(size: 17))
+                .foregroundStyle(Pc.menuInk)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
             search
         }
-        .padding(.leading, 43)
+        .padding(.horizontal, 43)
         .padding(.top, 25)
         .frame(height: 70, alignment: .bottom)
     }
@@ -591,7 +581,7 @@ private struct SourceLibrary: View {
 
     private func cell(_ index: Int, _ name: String) -> some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .circular)
-        let tab = showGrains
+        let tab = grain
         return VStack(alignment: .leading, spacing: 0) {
             ZStack {
                 Color.black
@@ -614,12 +604,7 @@ private struct SourceLibrary: View {
         }
         .frame(width: 147, alignment: .leading)
         .contentShape(Rectangle())
-        .onTapGesture {
-            // each kind takes its own: a grain picked in the shape editor is not taken
-            if showGrains == grain {
-                onPick(index)
-            }
-        }
+        .onTapGesture { onPick(index) }
         .task(id: tab) {
             guard previews[tab]?[index] == nil else { return }
             let image = await Task.detached(priority: .userInitiated) {
@@ -654,7 +639,7 @@ private struct SourceLibrary: View {
                 .padding(.horizontal, 19)
                 .padding(.top, 69)
                 .frame(height: 108, alignment: .bottom)
-                tabs
+                category
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.fixed(147), spacing: 53), count: 3), spacing: 18) {
                         ForEach(found, id: \.index) { item in
@@ -673,6 +658,5 @@ private struct SourceLibrary: View {
             .offset(y: 74)
         }
         .ignoresSafeArea(.keyboard)
-        .onAppear { showGrains = grain }
     }
 }

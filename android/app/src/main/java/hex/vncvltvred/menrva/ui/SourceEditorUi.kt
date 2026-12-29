@@ -349,16 +349,12 @@ private fun SimpleSlider(value: Float, onChange: (Float) -> Unit, modifier: Modi
 }
 
 /**
- * The source library: a sheet (580 x 575, 74 down) over the editor with its title and Cancel, Shape
- * Source and Grain Source with a search by name, then the shipped images three across (147 square,
- * their names under them). A pick of the other kind than the one being edited isn't taken.
+ * The current editor's source library, with search by name and three columns of shipped images.
  */
 @Composable
 private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> Unit, onCancel: () -> Unit) {
-    var showGrains by remember { mutableStateOf(grain) }
-    var query by remember { mutableStateOf("") }
-    val tab = showGrains
-    val all = if (tab) vm.studioGrainLibrary else vm.studioShapeLibrary
+    var query by remember(grain) { mutableStateOf("") }
+    val all = if (grain) vm.studioGrainLibrary else vm.studioShapeLibrary
     val shown = all.withIndex().filter { query.isBlank() || it.value.contains(query.trim(), ignoreCase = true) }
     // over the whole window, the studio's pages dimmed too, the sheet in the window's middle
     val atOrigin = remember {
@@ -381,12 +377,8 @@ private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> 
                 Text(tr("Source Library"), color = LibraryTitle, fontSize = 32.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
                 Text(tr("Cancel"), color = LibraryDim, fontSize = 17.sp, maxLines = 1, modifier = Modifier.tap(onCancel))
             }
-            Row(Modifier.padding(start = 43.dp, top = 25.dp).height(45.dp), verticalAlignment = Alignment.CenterVertically) {
-                for ((label, isGrain) in listOf(tr("Shape Source") to false, tr("Grain Source") to true)) {
-                    Box(Modifier.padding(end = 11.dp).size(115.dp, 41.dp).tap { showGrains = isGrain }, contentAlignment = Alignment.Center) {
-                        Text(label, color = if (showGrains == isGrain) Pc.MenuInk else LibraryDim, fontSize = 17.sp, maxLines = 1)
-                    }
-                }
+            Row(Modifier.fillMaxWidth().padding(start = 43.dp, end = 43.dp, top = 25.dp).height(45.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (grain) tr("Grain Source") else tr("Shape Source"), color = Pc.MenuInk, fontSize = 17.sp, maxLines = 1, modifier = Modifier.weight(1f))
                 Spacer(Modifier.width(8.dp))
                 LibrarySearch(query) { query = it }
             }
@@ -399,16 +391,13 @@ private fun SourceLibrary(vm: CanvasViewModel, grain: Boolean, onPick: (Int) -> 
                 flingBehavior = rememberScrollFling(),
                 overscrollEffect = rememberScrollEdges(),
             ) {
-                items(shown.size, key = { k -> "$tab:${shown[k].index}" }) { k ->
+                items(shown.size, key = { k -> "$grain:${shown[k].index}" }) { k ->
                     val (i, name) = shown[k]
-                    val image by produceState<ImageBitmap?>(null, tab, i) {
-                        value = vm.libraryThumbnail(tab, i)
+                    val image by produceState<ImageBitmap?>(null, grain, i) {
+                        value = vm.libraryThumbnail(grain, i)
                     }
                     Column(
-                        Modifier.width(147.dp).tap {
-                            // each kind takes its own: a grain picked in the shape editor is not taken
-                            if (tab == grain) onPick(i)
-                        },
+                        Modifier.width(147.dp).tap { onPick(i) },
                     ) {
                         Box(Modifier.size(147.dp, 146.dp).clip(RoundedCornerShape(8.dp)).background(Color.Black).border(1.dp, LibraryEdge, RoundedCornerShape(8.dp))) {
                             image?.let { Image(it, contentDescription = name, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
