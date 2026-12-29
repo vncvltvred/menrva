@@ -31780,15 +31780,22 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
                 }
                 frame();
             }
+            let st = s.shared.lock();
+            let canvas = st.canvas.as_ref().expect("actual wet dual canvas");
+            assert!(!canvas.wants_frame(), "a frame still owed: {}", canvas.queued_work());
+            assert!(canvas.queued_work().is_empty(), "stroke work still queued: {}", canvas.queued_work());
+            assert!(st.stroke.is_none() && !canvas.has_stroke(), "a stroke still open");
         };
         {
             let mut st = s.shared.lock();
             let canvas = st.canvas.as_mut()?;
-            // a piece of a stroke's end a frame, paint laid in place all at once, and no render cut
-            // for taking long to record: the same frames each time, whatever the time. (A render
-            // cut so, the PC busy, left its paint a level apart on a few pixels, on any backend)
+            // A piece of the stroke's end a frame, but neither the paint nor its dry second
+            // paced by measured GPU throughput. Otherwise their different synthesis costs can
+            // split different frames even with the record timer disabled. Compare the two
+            // synthesis orders, not two independently measured pacing schedules.
             canvas.set_relay_at_once(std::time::Duration::ZERO);
             canvas.set_in_place_paced(false);
+            canvas.set_dry_paced(false, None);
             canvas.set_record_most(std::time::Duration::MAX);
             canvas.join_synthesis(joined);
         }
@@ -31831,9 +31838,13 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
                 }
                 frame();
             }
+            // An actual live rewind owner can retain mark storage only when its compute
+            // path was constructed and admitted. Read it before the lift retires the stroke.
+            let marks_at_lift = s.shared.lock().canvas.as_ref().expect("actual wet dual canvas").rewinds_made();
             s.stroke_end(vec![]);
             frame();
             settle();
+            marks_at_lift
         };
         // slow and waving, fast across, then pressed from nothing to full along a line
         stroke(24, &|k, _| {
@@ -31841,10 +31852,23 @@ fn a_wet_dual_brushs_stroke_gone_back_to_a_mark_ends_as_with_its_second_put_toge
             pen(150.0 + t * 2.5, 220.0 + 30.0 * (t * 0.05).sin(), 0.5 + 0.3 * (t * 0.07).sin(), 0.3, 1.0, k)
         });
         stroke(8, &|k, _| pen(100.0 + k as f32 * 40.0, 420.0 + k as f32 * 8.0, 0.8, 0.2, 0.5, k));
-        stroke(20, &|k, n| {
+        let rewinds = || s.shared.lock().canvas.as_ref().expect("actual wet dual canvas").rewinds_made();
+        let (made_before, rewound_before, _) = rewinds();
+        let (made_at_lift, _, rewind_bytes) = stroke(20, &|k, n| {
             let t = k as f32 / (n - 1) as f32;
             pen(120.0 + k as f32 * 16.0, 640.0, (t * 1.02).clamp(0.0, 1.0), 0.0, 0.0, k)
         });
+        let (made, rewound, _) = rewinds();
+        if rewind_bytes != 0 {
+            assert!(made_at_lift > made_before, "the final wet stroke made no mark before its lift");
+            assert!(rewound > rewound_before, "the final wet stroke went back to no mark");
+        }
+        // No live mark storage is legitimate on the fragment fallback. It also may mean
+        // that no rewind was admitted for this stroke. Keep the exact image comparison on
+        // all paths; a zero-byte receipt alone cannot qualify the mark-specific premise.
+        println!(
+            "wet dual (joined {joined}): marks {made_before}/{made_at_lift}/{made}, rewinds {rewound_before}/{rewound}, live rewind bytes at lift {rewind_bytes}"
+        );
         let current = s.layers().iter().find(|l| l.current).map_or(0, |l| l.id);
         Some(layer_rgba(&s, current))
     };
