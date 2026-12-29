@@ -2576,7 +2576,8 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         let _ = fs::remove_file(dir.join(crate::reference_window::REFERENCE_PICTURE));
     }
     saved.more_pictures = more_pictures.iter().map(|png| png.as_deref().map(|png| pixels_hash(png))).collect();
-    for i in 0..crate::reference_window::MOST_REFERENCE_WINDOWS {
+    // The total includes the primary; only seven additional files belong to this artwork schema.
+    for i in 0..crate::reference_window::MOST_REFERENCE_WINDOWS - 1 {
         if more_pictures.get(i).is_none_or(Option::is_none) && !keep_more_pictures.get(i).copied().unwrap_or(false) {
             let _ = fs::remove_file(dir.join(crate::reference_window::more_picture(i)));
         }

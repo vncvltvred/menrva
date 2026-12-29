@@ -2019,6 +2019,60 @@ mod tests {
     }
 
     #[test]
+    fn native_reference_cleanup_keeps_unowned_ninth_file_and_removes_only_cleared_eighth() {
+        let dir = folder("exact-reference-ownership-boundary");
+        std::fs::create_dir_all(&dir).unwrap();
+        // The schema owns eight picture slots in total, not eight extras.
+        let ninth = dir.join(more_picture(MOST_REFERENCE_WINDOWS - 1));
+        let png = |color: u8| {
+            let mut bytes = Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([color, 21, 31, 255]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let unrelated = png(219);
+        std::fs::write(&ninth, &unrelated).unwrap();
+        let s = CanvasSession::new(64, 48);
+        for index in 1..MOST_REFERENCE_WINDOWS {
+            assert_eq!(s.add_reference_window(state()), Some(index as u32));
+        }
+        assert_eq!(s.add_reference_window(state()), None);
+        let expected: Vec<_> = (0..MOST_REFERENCE_WINDOWS).map(|index| png(40 + 10 * index as u8)).collect();
+        for (index, bytes) in expected.iter().enumerate() {
+            s.set_reference_picture_at(index as u32, bytes.clone());
+        }
+        s.save(path(&dir)).unwrap();
+        assert_eq!(std::fs::read(&ninth).unwrap(), unrelated);
+        let eighth = dir.join(more_picture(MOST_REFERENCE_WINDOWS - 2));
+        assert_eq!(std::fs::read(&eighth).unwrap(), expected[MOST_REFERENCE_WINDOWS - 1]);
+        drop(s);
+        let opened = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(opened.reference_window_count() as usize, MOST_REFERENCE_WINDOWS);
+        assert_eq!(opened.reference_picture_at(MOST_REFERENCE_WINDOWS as u32), None);
+        assert!(opened.set_name("Reference title only".into())); // i18n: literal — native fixture title
+        opened.save(path(&dir)).unwrap();
+        assert_eq!(std::fs::read(&ninth).unwrap(), unrelated);
+        assert_eq!(std::fs::read(&eighth).unwrap(), expected[MOST_REFERENCE_WINDOWS - 1]);
+        opened.clear_reference_picture_at((MOST_REFERENCE_WINDOWS - 1) as u32);
+        opened.save(path(&dir)).unwrap();
+        assert!(!eighth.exists());
+        assert_eq!(std::fs::read(&ninth).unwrap(), unrelated);
+        drop(opened);
+        let reopened = CanvasSession::open(path(&dir)).unwrap();
+        assert_eq!(reopened.reference_window_count() as usize, MOST_REFERENCE_WINDOWS);
+        assert_eq!(reopened.reference_picture_at((MOST_REFERENCE_WINDOWS - 1) as u32), None);
+        for (index, bytes) in expected.iter().take(MOST_REFERENCE_WINDOWS - 1).enumerate() {
+            assert_eq!(reopened.reference_picture_at(index as u32).as_ref(), Some(bytes));
+            let owned = if index == 0 { dir.join(REFERENCE_PICTURE) } else { dir.join(more_picture(index - 1)) };
+            assert_eq!(std::fs::read(owned).unwrap(), *bytes);
+        }
+        drop(reopened);
+        assert_eq!(std::fs::read(&ninth).unwrap(), unrelated);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_package_s_window_and_picture_come_in_upright() {
         use menrva_engine::document::Document;
         let mut png = Cursor::new(Vec::new());
