@@ -1602,6 +1602,298 @@ mod worker_tests {
         close(worker, token);
     }
 
+    fn mounted_row_id(mount: &LayerMount, key: flat::RowKey, suffix: &str) -> Option<FocusId> {
+        mount.id(&format!("{}-artwork-layer-inspector-{}-{suffix}", surface().namespace, key.element_id()))
+    }
+
+    // Exercise the real submitted flight, not a local optimistic flag.
+    fn do_layer_ticket<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        controller: &mut LayerController,
+        token: SessionToken,
+        mount: &LayerMount,
+        ticket: Ticket,
+    ) -> Stamp {
+        let before = view(controller).stamp;
+        let job = controller.edit(mount.stamp(), ticket, flat::Context::Ready).unwrap();
+        assert_eq!(job.token(), token);
+        assert!(controller.pending() && !mount.publication_live() && !controller.has_view());
+        controller.dispatch_ready(&job, flat::Context::Ready).unwrap();
+        let (flight, command) = job.into_worker::<J>();
+        assert!(matches!(&command, Command::LayerAction(stamp, _, flat::Context::Ready) if *stamp == before));
+        let Receipt::Action { stamp, outcome: flat::Outcome::Applied, current_mount: true } =
+            controller.complete(flight, issue(worker, Some(token), command))
+        else {
+            panic!("missing actual layer action receipt")
+        };
+        assert_eq!(stamp.token(), token);
+        assert_ne!(stamp, before);
+        assert!(!controller.has_view());
+        assert!(matches!(controller.mount(surface(), true), Err(Block::NotReady)));
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, stamp);
+        stamp
+    }
+
+    struct ClippingWitness {
+        unlocked: Vec<flat::LayerRow>,
+        locked: Vec<flat::LayerRow>,
+        clipped: Vec<flat::LayerRow>,
+        stamp: Stamp,
+    }
+
+    fn clip_and_unclip_current<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        controller: &mut LayerController,
+        token: SessionToken,
+    ) -> ClippingWitness {
+        use crate::focus_accessibility::Role as FocusRole;
+        refresh(worker, controller);
+        let start = view(controller).snapshot.clone();
+        assert_eq!(start.rows().count(), 1);
+        let panel = mount(controller);
+        let add = Ticket::Artwork(start.panel_request(flat::PanelAction::AddPaint).unwrap());
+        do_layer_ticket(worker, controller, token, &panel, add);
+        let original = view(controller).snapshot.clone();
+        let unlocked = layer_data(&original);
+        let [top, bottom] = unlocked.as_slice() else { panic!("expected two actual paint rows") };
+        assert!(top.current && top.can_clip && !top.locked && !bottom.current && !bottom.can_clip);
+        assert!(unlocked.iter().all(|row| row.kind == flat::Kind::Paint && !row.picked && !row.clipped));
+        let key = original.current_visible_row().unwrap().0;
+        let Mounted::Publish { mount: panel, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing original lock contribution")
+        };
+        let lock = mounted_row_id(&panel, key, "lock").unwrap();
+        assert!(contribution.controls().any(|c| c.id == lock && c.enabled && c.role == FocusRole::Button));
+        // Actual current-row Lock is a separate prior layer history step.
+        let locked_stamp = do_layer_ticket(
+            worker,
+            controller,
+            token,
+            &panel,
+            take_contributed_action(contribution, lock).activate().unwrap(),
+        );
+        let locked_snap = view(controller).snapshot.clone();
+        let locked = layer_data(&locked_snap);
+        let mut expected = unlocked.clone();
+        expected.first_mut().unwrap().locked = true;
+        assert_eq!(locked, expected);
+        let key = locked_snap.current_visible_row().unwrap().0;
+        let Mounted::Publish { mount: old, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing locked layer Clip contribution")
+        };
+        let clip = mounted_row_id(&old, key, "clipping-mask").unwrap();
+        assert!(contribution.controls().any(|c| c.id == clip && c.enabled && c.role == FocusRole::Toggle));
+        let delayed = take_contributed_action(contribution, clip);
+        let ui_stale = Ticket::Artwork(locked_snap.row_request(key, flat::RowAction::ClippingMask).unwrap());
+        let worker_stale = locked_snap.row_request(key, flat::RowAction::ClippingMask).unwrap();
+
+        // Same document Stamp does not revive the retired UI publication.
+        let successor = OwnerEpoch(NonZeroU64::new(old.stamp().owner.0.get() + 1).unwrap());
+        controller.show(successor).unwrap();
+        assert!(!old.publication_live());
+        assert!(matches!(controller.show(old.stamp().owner), Err(Block::Stale)));
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, locked_stamp);
+        assert_eq!(layer_data(&view(controller).snapshot), locked);
+        assert!(matches!(delayed.activate(), Err(focus::Error::Stale)));
+
+        let current = view(controller).snapshot.clone();
+        let key = current.current_visible_row().unwrap().0;
+        assert_eq!(key.layer(), top.id);
+        let Mounted::Publish { mount: panel, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing fresh Clip bank")
+        };
+        let fresh_id = mounted_row_id(&panel, key, "clipping-mask").unwrap();
+        assert_ne!(fresh_id, clip);
+        assert!(contribution.controls().any(|c| c.id == fresh_id && c.enabled && c.role == FocusRole::Toggle));
+        assert!(matches!(controller.edit(old.stamp(), ui_stale, flat::Context::Ready), Err(Block::Stale)));
+        assert!(controller.has_view() && !controller.pending());
+        let clipped_stamp = do_layer_ticket(
+            worker,
+            controller,
+            token,
+            &panel,
+            take_contributed_action(contribution, fresh_id).activate().unwrap(),
+        );
+        assert_ne!(clipped_stamp, locked_stamp);
+        let clipped = layer_data(&view(controller).snapshot);
+        let mut expected = locked.clone();
+        expected.first_mut().unwrap().clipped = true;
+        assert_eq!(clipped, expected);
+        assert_eq!(layer_data(&locked_snap), locked);
+        assert_eq!(layer_data(&original), unlocked);
+
+        // Deliberately bypass the retired UI and try to wrap the original
+        // Clip request with the NEW document Stamp. The worker must still
+        // reject the old Inspector ticket; this is not Unclip or a repeat.
+        let Event::LayerAction { stamp, outcome } =
+            raw(worker, token, Command::LayerAction(clipped_stamp, worker_stale, flat::Context::Ready))
+        else {
+            panic!("missing worker stale-ticket refusal")
+        };
+        assert_eq!(stamp, clipped_stamp);
+        assert_eq!(outcome, flat::Outcome::Refused(flat::Disabled::Stale));
+        controller.invalidate();
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, clipped_stamp);
+        assert_eq!(layer_data(&view(controller).snapshot), clipped);
+
+        // Real accepted Clip readback now supplies the original qualified
+        // Unclip toggle; do not manufacture a second action from a row ID.
+        let current = view(controller).snapshot.clone();
+        let key = current.current_visible_row().unwrap().0;
+        assert_eq!(key.layer(), top.id);
+        let Mounted::Publish { mount: panel, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing fresh Unclip bank")
+        };
+        let unclip = mounted_row_id(&panel, key, "clipping-mask").unwrap();
+        assert_ne!(unclip, fresh_id);
+        assert!(contribution.controls().any(|c| c.id == unclip && c.enabled && c.role == FocusRole::Toggle));
+        let stamp = do_layer_ticket(
+            worker,
+            controller,
+            token,
+            &panel,
+            take_contributed_action(contribution, unclip).activate().unwrap(),
+        );
+        assert_ne!(stamp, clipped_stamp);
+        assert_eq!(layer_data(&view(controller).snapshot), locked);
+        assert_eq!(layer_data(&current), clipped);
+        let Event::Snapshot(after) = raw(worker, token, Command::Snapshot) else {
+            panic!("missing actual clipping readback")
+        };
+        assert_eq!(after.stamp, stamp);
+        assert_eq!(after.current_layer.unwrap().0, top.id);
+        ClippingWitness { unlocked, locked, clipped, stamp }
+    }
+
+    #[test]
+    fn actual_worker_clip_unclip_locked_paint_refuses_stale_owner_and_base_or_mask() {
+        use crate::focus_accessibility::Role as FocusRole;
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(76)).unwrap();
+        let witness = clip_and_unclip_current(&mut worker, &mut controller, token);
+        assert_eq!(view(&controller).stamp, witness.stamp);
+        assert!(!witness.unlocked.first().unwrap().locked);
+        assert!(witness.clipped.first().unwrap().clipped && witness.locked.first().unwrap().locked);
+        let snapshot = view(&controller).snapshot.clone();
+        let base = snapshot.rows().find(|row| !row.data.current).unwrap().key;
+        let Mounted::Publish { mount: panel, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing current row/select bank")
+        };
+        let select = mounted_row_id(&panel, base, "select").unwrap();
+        do_layer_ticket(
+            &mut worker,
+            &mut controller,
+            token,
+            &panel,
+            take_contributed_action(contribution, select).activate().unwrap(),
+        );
+        let snapshot = view(&controller).snapshot.clone();
+        let base = snapshot.current_visible_row().unwrap().0;
+        assert!(!snapshot.current_visible_row().unwrap().1.can_clip);
+        assert!(matches!(snapshot.row_request(base, flat::RowAction::ClippingMask), Err(flat::Disabled::WrongKind)));
+        let Mounted::Publish { mount: panel, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing real base paint bank")
+        };
+        let clip = mounted_row_id(&panel, base, "clipping-mask").unwrap();
+        assert!(contribution.controls().any(|c| c.id == clip && !c.enabled && c.role == FocusRole::Toggle));
+
+        // An attached mask has a different native owner: the real Add Mask
+        // route selects its own mask row. It never becomes the clip switch.
+        let mask = mounted_row_id(&panel, base, "mask").unwrap();
+        assert!(contribution.controls().any(|c| c.id == mask && c.enabled));
+        do_layer_ticket(
+            &mut worker,
+            &mut controller,
+            token,
+            &panel,
+            take_contributed_action(contribution, mask).activate().unwrap(),
+        );
+        let snapshot = view(&controller).snapshot.clone();
+        let current = snapshot.rows().find(|row| row.data.current).unwrap();
+        assert_eq!(current.data.kind, flat::Kind::Mask);
+        assert_eq!(current.data.parent, Some(base.layer()));
+        assert!(matches!(
+            snapshot.row_request(current.key, flat::RowAction::ClippingMask),
+            Err(flat::Disabled::WrongKind)
+        ));
+        let panel = mount(&mut controller);
+        assert!(snapshot.rows().all(|row| mounted_row_id(&panel, row.key, "clipping-mask").is_none()));
+        assert!(snapshot.rows().all(|row| !row.data.clipped));
+        let Event::Snapshot(state) = raw(&mut worker, token, Command::Snapshot) else { panic!("no core readback") };
+        assert!(!state.canvas_made);
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    #[ignore = "requires an editable GPU and the serial native qualification slot"]
+    fn actual_native_worker_clip_and_unclip_each_own_one_history_step() {
+        use crate::document_session::History;
+        let mut fixture = native_fixture();
+        let worker = &mut fixture.worker;
+        let token = fixture.token;
+        let mut controller = LayerController::new(token);
+        controller.show(owner(78)).unwrap();
+        let ClippingWitness { unlocked, locked, clipped, mut stamp } =
+            clip_and_unclip_current(worker, &mut controller, token);
+        let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else {
+            panic!("no editable clipping state")
+        };
+        assert_eq!(state.stamp, stamp);
+        assert!(state.canvas_made && state.can_undo && !state.can_redo);
+
+        // Actual Unclip undo -> Clip, actual Clip undo -> original locked
+        // paint. Redo both. Then unwind to the earlier unlocked paint,
+        // proving each Clip/Unclip has one history entry and no stale
+        // request or rejected owner generated a hidden step.
+        for (direction, expected, redo) in [
+            (History::Undo, &clipped, true),
+            (History::Undo, &locked, true),
+            (History::Redo, &clipped, true),
+            (History::Redo, &locked, false),
+            (History::Undo, &clipped, true),
+            (History::Undo, &locked, true),
+            (History::Undo, &unlocked, true),
+        ] {
+            controller.invalidate();
+            let Event::History(history) = raw(worker, token, Command::History(stamp, direction)) else {
+                panic!("missing actual clip history receipt")
+            };
+            assert_eq!(history.before, stamp);
+            assert_eq!(history.action, direction);
+            assert_ne!(history.after, stamp);
+            stamp = history.after;
+            refresh(worker, &mut controller);
+            assert_eq!(view(&controller).stamp, stamp);
+            assert_eq!(&layer_data(&view(&controller).snapshot), expected);
+            let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else { panic!("no history readback") };
+            assert_eq!(state.stamp, stamp);
+            assert_eq!(state.current_layer.unwrap().0, expected.first().unwrap().id);
+            assert!(state.can_undo);
+            assert_eq!(state.can_redo, redo);
+        }
+        controller.retire();
+        fixture.viewport.attach(None).unwrap();
+        close(worker, token);
+    }
+
     #[test]
     fn actual_typed_rename_launcher_and_corrected_commit_use_same_permit_only_one_worker_action() {
         use crate::{layer_focus_bridge::LayerIntent, layout::Panel, panel_focus_contribution::Activated};
