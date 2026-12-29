@@ -8,11 +8,12 @@ use crate::{
     dispatch::SessionToken,
     document_session::{Error as OwnerError, Phase, Snapshot as DocumentSnapshot, Stamp},
     document_worker::{Command, Event, Refusal as QueueRefusal},
-    focus_accessibility::OwnerEpoch,
+    focus_accessibility::{FocusId, OwnerEpoch},
     layer_focus_bridge::{self as focus, Domain, LayerActivation, LayerFocusIds, LayerMount, Surface},
     layer_inspector_view::Ticket,
     layer_property_editor as property, layers_panel as flat,
     panel_focus_contribution::{Contribution, PanelStamp},
+    search_editor::EditorPermit,
 };
 use std::{num::NonZeroU64, rc::Rc, sync::Arc};
 
@@ -105,9 +106,9 @@ mod protocol {
     mod tests {
         use super::*;
         #[test]
-        fn one_flight_persists_across_repeated_revocation_and_completes_once() {
+        fn one_flight_persists_across_repeated_revocation_and_completes_once() -> Result<(), Block> {
             let mut book = Ledger::default();
-            let read = book.start(1).unwrap();
+            let read = book.start(1)?;
             assert_eq!(book.start(2), Err(Block::Pending));
             assert!(book.dispatch_ready(read));
             book.invalidate();
@@ -115,31 +116,34 @@ mod protocol {
             assert!(book.pending());
             assert!(!book.dispatch_ready(read));
             assert_eq!(book.complete(read), Ok(false));
-            let fresh = book.start(2).unwrap();
+            let fresh = book.start(2)?;
             assert_ne!(read, fresh);
             assert_eq!(book.complete(fresh), Ok(true));
             assert_eq!(book.complete(fresh), Err(Block::Uncertain));
             assert_eq!(book.start(3), Err(Block::Uncertain));
+            Ok(())
         }
         #[test]
-        fn wrong_receipt_never_clears_the_real_flight() {
+        fn wrong_receipt_never_clears_the_real_flight() -> Result<(), Block> {
             let mut book = Ledger::default();
-            let a = book.start(1).unwrap();
+            let a = book.start(1)?;
             assert_eq!(book.complete(Key { kind: 2, ..a }), Err(Block::Uncertain));
             assert!(book.pending());
             assert_eq!(book.complete(a), Ok(false));
             assert!(!book.pending());
             assert_eq!(book.start(3), Err(Block::Uncertain));
+            Ok(())
         }
         #[test]
-        fn counters_fail_closed_instead_of_reusing_authority() {
+        fn counters_fail_closed_instead_of_reusing_authority() -> Result<(), Block> {
             let mut book = Ledger::<u8> { next: NonZeroU64::MAX, ..Default::default() };
             assert_eq!(book.start(1), Err(Block::Exhausted));
             let mut other = Ledger::<u8> { boundary: u64::MAX, ..Default::default() };
-            let key = other.start(1).unwrap();
+            let key = other.start(1)?;
             other.invalidate();
             assert_eq!(other.complete(key), Ok(false));
             assert!(other.faulted());
+            Ok(())
         }
     }
 }
@@ -149,6 +153,7 @@ enum Expected {
     Snapshot,
     Layers(Stamp),
     Edit(Stamp),
+    Rename(Stamp),
 }
 
 /// Only the driver may turn this into a worker command; dropping it without
@@ -162,6 +167,7 @@ enum Operation {
     Snapshot,
     Layers(Stamp),
     Edit(Stamp, flat::Request),
+    Rename(Stamp, flat::Request),
 }
 impl Operation {
     fn expected(&self) -> Expected {
@@ -169,6 +175,7 @@ impl Operation {
             Self::Snapshot => Expected::Snapshot,
             Self::Layers(stamp) => Expected::Layers(*stamp),
             Self::Edit(stamp, _) => Expected::Edit(*stamp),
+            Self::Rename(stamp, _) => Expected::Rename(*stamp),
         }
     }
 }
@@ -182,6 +189,12 @@ impl Job {
     pub fn token(&self) -> SessionToken {
         self.flight.token
     }
+    /// A rename uses the existing LayerAction command; the UI driver must
+    /// first remove its committed editor and recheck real placement,
+    /// document/input eligibility and the exact originating flight.
+    pub fn is_rename(&self) -> bool {
+        matches!(self.command, Operation::Rename(..))
+    }
     /// `Flight` stays with the UI driver, not on the worker. `Command` is the
     /// actual existing typed worker route and contains the original request.
     /// Call `LayerController::dispatch_ready` immediately before submitting;
@@ -191,7 +204,9 @@ impl Job {
         let command = match command {
             Operation::Snapshot => Command::Snapshot,
             Operation::Layers(stamp) => Command::Layers(stamp, flat::Context::Ready),
-            Operation::Edit(stamp, request) => Command::LayerAction(stamp, request, flat::Context::Ready),
+            Operation::Edit(stamp, request) | Operation::Rename(stamp, request) => {
+                Command::LayerAction(stamp, request, flat::Context::Ready)
+            }
         };
         (flight, command)
     }
@@ -230,11 +245,58 @@ struct Presented {
     snapshot: Arc<flat::Snapshot>,
     publication: NonZeroU64,
 }
+
+struct RenameDraft {
+    presented: Presented,
+    original: property::ArtworkRename,
+    identity: Rc<()>,
+    permit: EditorPermit,
+}
+
+/// Shell-owned, non-cloneable witness to one editor, not a document
+/// handle or an independently actionable row. The original layer snapshot
+/// and source lease stay in LayerController. The shell must mount the exact
+/// fresh editor owner with central focus, preserve the initial text exactly,
+/// and revalidate its actual committed text on explicit Commit.
+#[must_use = "bind the exact editor or cancel the rename"]
+pub struct RenameLease {
+    identity: Rc<()>,
+    permit: EditorPermit,
+    initial: String,
+    token: SessionToken,
+    original_panel: PanelStamp,
+}
+
+impl RenameLease {
+    pub fn permit(&self) -> &EditorPermit {
+        &self.permit
+    }
+    pub fn editor_id(&self) -> FocusId {
+        self.permit.id()
+    }
+    pub fn initial(&self) -> &str {
+        &self.initial
+    }
+    pub fn token(&self) -> SessionToken {
+        self.token
+    }
+    pub fn original_panel(&self) -> PanelStamp {
+        self.original_panel
+    }
+}
+impl Drop for RenameLease {
+    fn drop(&mut self) {
+        self.permit.revoke();
+    }
+}
+
 enum State {
     Hidden,
     NeedSnapshot,
     NeedLayers(Stamp),
     Ready(Presented),
+    Renaming(RenameDraft),
+    RenamePending,
     ModelUnavailable,
     Faulted,
 }
@@ -290,7 +352,11 @@ impl LayerController {
     pub fn show(&mut self, owner: OwnerEpoch) -> Result<(), Block> {
         self.check_life()?;
         if self.owner == Some(owner) {
-            return Ok(());
+            return if matches!(self.state, State::Renaming(_) | State::RenamePending) {
+                Err(Block::Busy)
+            } else {
+                Ok(())
+            };
         }
         if self.last_owner.is_some_and(|old| owner <= old) {
             return Err(Block::Stale);
@@ -315,6 +381,7 @@ impl LayerController {
     }
     fn hide_inner(&mut self) {
         self.ledger.invalidate();
+        self.retire_rename_owner();
         self.drop_mount();
         if let Some(mut ids) = self.focus.take() {
             ids.retire();
@@ -329,6 +396,16 @@ impl LayerController {
             mount.retire();
         }
     }
+    fn retire_rename_owner(&mut self) {
+        if let State::Renaming(draft) = &self.state {
+            draft.permit.revoke();
+        }
+        // This editor epoch is never a regular layer owner, even after
+        // successful commit, cancellation or a terminal refusal.
+        if matches!(self.state, State::Renaming(_) | State::RenamePending) {
+            self.owner = None;
+        }
+    }
     fn check_life(&self) -> Result<(), Block> {
         if self.closed {
             return Err(Block::Hidden);
@@ -339,6 +416,7 @@ impl LayerController {
         Ok(())
     }
     fn fresh_required(&mut self) {
+        self.retire_rename_owner();
         self.drop_mount();
         if self.ledger.faulted() {
             self.state = State::Faulted;
@@ -350,6 +428,7 @@ impl LayerController {
     }
     fn fault(&mut self) {
         self.ledger.fault();
+        self.retire_rename_owner();
         self.drop_mount();
         self.state = State::Faulted;
     }
@@ -360,6 +439,142 @@ impl LayerController {
     pub fn invalidate(&mut self) {
         self.ledger.invalidate();
         self.fresh_required();
+    }
+
+    pub fn rename_active(&self) -> bool {
+        !self.closed && matches!(&self.state, State::Renaming(draft) if draft.permit.is_live())
+    }
+
+    /// Only after the actual central registry redeems the qualified Rename
+    /// launcher. Use a globally fresh editor FocusId; the original layer
+    /// publication is immediately and permanently retired. The editor is an
+    /// inline replacement, not an unqualified core modal or a second owner
+    /// of document state.
+    pub fn begin_rename(
+        &mut self,
+        panel: PanelStamp,
+        editor_id: FocusId,
+        context: flat::Context,
+    ) -> Result<RenameLease, Block> {
+        self.check_life()?;
+        if self.pending() {
+            return Err(Block::Pending);
+        }
+        let Some(live) = self.mounted.as_ref().filter(|live| live.stamp() == panel) else {
+            return Err(Block::Stale);
+        };
+        if !live.publication_live() {
+            self.hide();
+            return Err(Block::Stale);
+        }
+        if self.last_owner.is_some_and(|prior| editor_id.owner <= prior) {
+            return Err(Block::Stale);
+        }
+        let State::Ready(presented) = &self.state else {
+            return Err(Block::NotReady);
+        };
+        if context != flat::Context::Ready {
+            self.invalidate();
+            return Err(Block::Busy);
+        }
+        let target = presented
+            .snapshot
+            .rows()
+            .find(|row| row.data.current)
+            .ok_or(Block::Property(property::Refusal::NoCurrentRow))?
+            .key;
+        let original = property::ArtworkRename::begin(&presented.snapshot, target).map_err(Block::Property)?;
+        let initial = original.initial().to_owned();
+        self.ledger.invalidate();
+        if self.ledger.faulted() {
+            self.fault();
+            return Err(Block::Exhausted);
+        }
+        let State::Ready(presented) = std::mem::replace(&mut self.state, State::Hidden) else {
+            self.fault();
+            return Err(Block::Uncertain);
+        };
+        self.drop_mount();
+        if let Some(mut ids) = self.focus.take() {
+            ids.retire();
+        }
+        self.owner = Some(editor_id.owner);
+        self.last_owner = Some(editor_id.owner);
+        let identity = Rc::new(());
+        let permit = EditorPermit::new(editor_id);
+        self.state = State::Renaming(RenameDraft {
+            presented,
+            original,
+            identity: Rc::clone(&identity),
+            permit: permit.clone(),
+        });
+        Ok(RenameLease { identity, permit, initial, token: self.token, original_panel: panel })
+    }
+
+    fn rename_draft(&self, lease: &RenameLease) -> Result<&RenameDraft, Block> {
+        if lease.token != self.token {
+            return Err(Block::Stale);
+        }
+        let State::Renaming(draft) = &self.state else { return Err(Block::Stale) };
+        if !Rc::ptr_eq(&draft.identity, &lease.identity)
+            || self.owner != Some(lease.editor_id().owner)
+            || draft.permit.id() != lease.editor_id()
+        {
+            return Err(Block::Stale);
+        }
+        Ok(draft)
+    }
+
+    /// The shell must revalidate the actual central Commit activation,
+    /// editor entity, exact permit, committed readback/revision and absence
+    /// of IME composition before calling this. Invalid text leaves the
+    /// current lease editable. The sole driver submits only after removing
+    /// the editor controls and rechecking actual readiness.
+    pub fn commit_rename(&mut self, lease: &RenameLease, text: &str, context: flat::Context) -> Result<Job, Block> {
+        self.check_life()?;
+        if self.pending() {
+            return Err(Block::Pending);
+        }
+        let draft = self.rename_draft(lease)?;
+        if !draft.permit.is_live() {
+            self.hide();
+            return Err(Block::Stale);
+        }
+        if context != flat::Context::Ready {
+            self.hide();
+            return Err(Block::Busy);
+        }
+        draft.original.validate(&draft.presented.snapshot, text).map_err(Block::Property)?;
+        let State::Renaming(draft) = std::mem::replace(&mut self.state, State::RenamePending) else {
+            self.fault();
+            return Err(Block::Uncertain);
+        };
+        draft.permit.revoke();
+        let request = match draft.original.commit(&draft.presented.snapshot, text) {
+            Ok(Ticket::Artwork(request)) => request,
+            Ok(Ticket::Material(_)) => {
+                self.fault();
+                return Err(Block::ModelUnavailable);
+            }
+            Err(reason) => {
+                self.hide();
+                return Err(Block::Property(reason));
+            }
+        };
+        let job = self.job(Operation::Rename(draft.presented.stamp, request));
+        if job.is_err() {
+            self.hide();
+        }
+        job
+    }
+
+    /// Explicit editor cancellation uses its own lease, never an old panel
+    /// stamp. A late callback for another draft cannot hide a newer editor.
+    pub fn cancel_rename(&mut self, lease: &RenameLease) -> Result<(), Block> {
+        self.check_life()?;
+        self.rename_draft(lease)?;
+        self.hide();
+        Ok(())
     }
 
     fn job(&mut self, command: Operation) -> Result<Job, Block> {
@@ -382,6 +597,12 @@ impl LayerController {
             State::NeedSnapshot => self.job(Operation::Snapshot).map(Some),
             State::NeedLayers(stamp) => self.job(Operation::Layers(stamp)).map(Some),
             State::Ready(_) | State::Hidden => Ok(None),
+            State::Renaming(_) if self.rename_active() => Ok(None),
+            State::Renaming(_) => {
+                self.hide();
+                Err(Block::Stale)
+            }
+            State::RenamePending => Err(Block::Pending),
             State::ModelUnavailable => Err(Block::ModelUnavailable),
             State::Faulted => Err(Block::Uncertain),
         }
@@ -402,6 +623,9 @@ impl LayerController {
         }
         if self.owner.is_none() {
             return Err(Block::Hidden);
+        }
+        if job.is_rename() && !matches!(self.state, State::RenamePending) {
+            return Err(Block::Stale);
         }
         if context != flat::Context::Ready {
             return Err(Block::Busy);
@@ -451,13 +675,21 @@ impl LayerController {
             self.fault();
             return Receipt::Uncertain;
         }
+        let rename = matches!(flight.key.kind, Expected::Rename(_));
         let current = match self.ledger.complete(flight.key) {
-            Ok(current) => current && self.owner.is_some() && !self.closed,
+            Ok(current) => current && self.owner.is_some() && !self.closed && !rename,
             Err(_) => {
                 self.fault();
                 return Receipt::Uncertain;
             }
         };
+        // A rename receipt belongs to the old editor, which was already
+        // closed. Retire that editor epoch if still current, without
+        // disrupting a fresh pane the shell may have requested while the
+        // original claimed job was in flight.
+        if rename && matches!(self.state, State::RenamePending) {
+            self.fresh_required();
+        }
         match terminal {
             Terminal::Uncertain => {
                 self.fault();
@@ -503,7 +735,7 @@ impl LayerController {
                     self.state = State::Ready(Presented { stamp, snapshot, publication });
                     Receipt::LayersReady
                 }
-                (Expected::Edit(before), Event::LayerAction { stamp, outcome })
+                (Expected::Edit(before) | Expected::Rename(before), Event::LayerAction { stamp, outcome })
                     if stamp.token() == self.token && (outcome != flat::Outcome::Applied || stamp != before) =>
                 {
                     self.fresh_required();
@@ -561,6 +793,16 @@ impl LayerController {
         let mount = Rc::new(mount);
         self.mounted = Some(Rc::clone(&mount));
         Ok(Mounted::Publish { mount, contribution })
+    }
+}
+
+impl Drop for LayerController {
+    fn drop(&mut self) {
+        self.retire_rename_owner();
+        self.drop_mount();
+        if let Some(mut focus) = self.focus.take() {
+            focus.retire();
+        }
     }
 }
 
@@ -706,6 +948,174 @@ mod worker_tests {
             assert!(Instant::now() < end);
             thread::park_timeout(Duration::from_millis(1));
         }
+    }
+
+    fn rename_editor(n: u64) -> FocusId {
+        FocusId { owner: owner(n), control: 1 }
+    }
+
+    #[test]
+    fn actual_worker_rename_uses_original_stamp_and_retires_editor_owner() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(30)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let initial = view(&controller).snapshot.clone();
+        let current = initial.rows().find(|row| row.data.current).unwrap();
+        let initial_name = current.data.name.clone();
+        let layer = current.key.layer();
+        let original = view(&controller).stamp;
+        let panel = mount(&mut controller);
+        let stale = Ticket::Artwork(initial.panel_request(flat::PanelAction::AddPaint).unwrap());
+        let lease = controller.begin_rename(panel.stamp(), rename_editor(31), flat::Context::Ready).unwrap();
+        assert_eq!(lease.initial(), initial_name);
+        assert_eq!(lease.token(), token);
+        assert_eq!(lease.original_panel(), panel.stamp());
+        assert_eq!(lease.editor_id(), rename_editor(31));
+        assert!(controller.rename_active() && lease.permit().is_live());
+        assert!(!panel.publication_live());
+        assert!(!controller.has_view());
+        assert!(controller.next(flat::Context::Ready).unwrap().is_none());
+        assert!(matches!(controller.mount(surface(), true), Err(Block::NotReady)));
+        assert!(matches!(controller.show(owner(31)), Err(Block::Busy)));
+        assert!(matches!(controller.edit(panel.stamp(), stale, flat::Context::Ready), Err(Block::Stale)));
+        for (name, reason) in [
+            ("", property::Refusal::EmptyName),
+            ("bad\u{0}name", property::Refusal::ControlCharacter),
+            (initial_name.as_str(), property::Refusal::NoChange),
+        ] {
+            assert!(matches!(controller.commit_rename(&lease, name, flat::Context::Ready),
+                Err(Block::Property(actual)) if actual == reason));
+            assert!(controller.rename_active() && !controller.pending());
+        }
+        let too_long = "x".repeat(257);
+        assert!(matches!(
+            controller.commit_rename(&lease, &too_long, flat::Context::Ready),
+            Err(Block::Property(property::Refusal::NameTooLong))
+        ));
+        // A legal layer name longer than the old 100-character palette cap
+        // is carried byte-for-byte to the actual worker, not truncated.
+        let accepted = "Layer α".repeat(21);
+        let job = controller.commit_rename(&lease, &accepted, flat::Context::Ready).unwrap();
+        assert!(job.is_rename());
+        assert!(controller.pending() && !controller.rename_active());
+        assert!(!lease.permit().is_live());
+        assert!(controller.dispatch_ready(&job, flat::Context::Ready).is_ok());
+        let (flight, command) = job.into_worker::<Infallible>();
+        assert!(matches!(&command, Command::LayerAction(stamp, _, flat::Context::Ready) if *stamp == original));
+        assert!(matches!(
+            controller.complete(flight, issue(&mut worker, Some(token), command)),
+            Receipt::Action { outcome: flat::Outcome::Applied, current_mount: false, .. }
+        ));
+        assert!(matches!(controller.show(owner(31)), Err(Block::Stale)));
+        assert!(controller.next(flat::Context::Ready).unwrap().is_none());
+        controller.show(owner(32)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let renamed = view(&controller).snapshot.rows().find(|row| row.data.current).unwrap();
+        assert_eq!(renamed.key.layer(), layer);
+        assert_eq!(renamed.data.name, accepted);
+        assert_eq!(view(&controller).snapshot.rows().count(), initial.rows().count());
+        mount(&mut controller);
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[test]
+    fn cancelled_or_external_editor_lease_cannot_disrupt_a_newer_editor_or_start_old_rename() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(40)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let original_name = view(&controller).snapshot.rows().find(|row| row.data.current).unwrap().data.name.clone();
+        let panel = mount(&mut controller);
+        let old = controller.begin_rename(panel.stamp(), rename_editor(41), flat::Context::Ready).unwrap();
+        controller.cancel_rename(&old).unwrap();
+        assert!(!old.permit().is_live());
+        assert!(matches!(controller.show(owner(41)), Err(Block::Stale)));
+
+        controller.show(owner(42)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let panel = mount(&mut controller);
+        let active = controller.begin_rename(panel.stamp(), rename_editor(43), flat::Context::Ready).unwrap();
+        assert!(matches!(controller.commit_rename(&old, "Stale", flat::Context::Ready), Err(Block::Stale)));
+        assert!(matches!(controller.cancel_rename(&old), Err(Block::Stale)));
+        drop(old);
+        assert!(controller.rename_active() && active.permit().is_live());
+        let job = controller.commit_rename(&active, "Unstarted", flat::Context::Ready).unwrap();
+        controller.invalidate();
+        assert!(matches!(controller.dispatch_ready(&job, flat::Context::Ready), Err(Block::Stale)));
+        let (flight, _) = job.into_worker::<Infallible>();
+        assert!(matches!(
+            controller.complete::<Infallible, Infallible>(flight, Terminal::Unstarted(QueueRefusal::Cancelled)),
+            Receipt::Unstarted(QueueRefusal::Cancelled)
+        ));
+        controller.show(owner(44)).unwrap();
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).snapshot.rows().find(|r| r.data.current).unwrap().data.name, original_name);
+        let panel = mount(&mut controller);
+        let revoked = controller.begin_rename(panel.stamp(), rename_editor(45), flat::Context::Ready).unwrap();
+        revoked.permit().revoke();
+        assert!(!controller.rename_active());
+        assert!(matches!(controller.commit_rename(&revoked, "Unreachable", flat::Context::Ready), Err(Block::Stale)));
+        assert!(matches!(controller.show(owner(45)), Err(Block::Stale)));
+        controller.show(owner(46)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let panel = mount(&mut controller);
+        let dropped = controller.begin_rename(panel.stamp(), rename_editor(47), flat::Context::Ready).unwrap();
+        let permit = dropped.permit().clone();
+        drop(dropped);
+        assert!(!permit.is_live());
+        assert!(matches!(controller.next(flat::Context::Ready), Err(Block::Stale)));
+        controller.show(owner(48)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let panel = mount(&mut controller);
+        let final_editor = controller.begin_rename(panel.stamp(), rename_editor(49), flat::Context::Ready).unwrap();
+        let permit = final_editor.permit().clone();
+        drop(controller);
+        assert!(!permit.is_live());
+        close(&mut worker, token);
+    }
+
+    #[test]
+    fn claimed_rename_terminal_does_not_retire_new_pane_or_lose_actual_effect() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(50)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let panel = mount(&mut controller);
+        let lease = controller.begin_rename(panel.stamp(), rename_editor(51), flat::Context::Ready).unwrap();
+        let job = controller.commit_rename(&lease, "Claimed rename", flat::Context::Ready).unwrap();
+        assert!(controller.dispatch_ready(&job, flat::Context::Ready).is_ok());
+        let (flight, command) = job.into_worker::<Infallible>();
+        let ticket = worker.ticket();
+        worker.submit(ticket, command).unwrap_or_else(|(e, _)| panic!("submission failed: {e:?}"));
+        controller.hide();
+        controller.show(owner(52)).unwrap();
+        assert!(controller.pending());
+        let end = Instant::now() + Duration::from_secs(15);
+        let terminal = loop {
+            if let Some(reply) = worker.poll().unwrap() {
+                assert_eq!(reply.ticket, ticket);
+                assert_eq!(reply.current, Some(token));
+                break match reply.outcome {
+                    Outcome::Ran(result) => Terminal::Matched(result),
+                    Outcome::Returned(reason, _) => Terminal::Unstarted(reason),
+                };
+            }
+            assert!(Instant::now() < end);
+            thread::park_timeout(Duration::from_millis(1));
+        };
+        assert!(matches!(
+            controller.complete(flight, terminal),
+            Receipt::Action { outcome: flat::Outcome::Applied, current_mount: false, .. }
+        ));
+        // No show(old editor) or new hide is required: the newer requested
+        // owner may read the actual post-rename state.
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).snapshot.rows().find(|r| r.data.current).unwrap().data.name, "Claimed rename");
+        assert_eq!(mount(&mut controller).stamp().owner, owner(52));
+        controller.retire();
+        close(&mut worker, token);
     }
 
     #[test]

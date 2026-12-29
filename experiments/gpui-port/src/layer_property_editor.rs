@@ -602,7 +602,9 @@ impl ArtworkRename {
     pub fn initial(&self) -> &str {
         &self.initial
     }
-    pub fn commit(self, snap: &flat::Snapshot, text: &str) -> Result<Ticket, Refusal> {
+    /// Check the same original offer without consuming it, allowing a
+    /// qualified editor to correct invalid text before explicit commit.
+    pub(crate) fn validate(&self, snap: &flat::Snapshot, text: &str) -> Result<String, Refusal> {
         if snap.key() != self.stamp {
             return Err(Refusal::Stale);
         }
@@ -610,7 +612,16 @@ impl ArtworkRename {
         if !row.data.current || row.data.name != self.initial {
             return Err(Refusal::WrongSelection);
         }
-        let name = checked_name(text, &self.initial)?;
+        // A legacy name can contain leading/trailing whitespace. Opening
+        // and explicitly committing an unchanged editor must not turn
+        // the core's normal rename trimming into an unintended edit.
+        if text == self.initial {
+            return Err(Refusal::NoChange);
+        }
+        checked_name(text, &self.initial)
+    }
+    pub fn commit(self, snap: &flat::Snapshot, text: &str) -> Result<Ticket, Refusal> {
+        let name = self.validate(snap, text)?;
         snap.row_request(self.target, flat::RowAction::Rename(name))
             .map(Ticket::Artwork)
             .map_err(|reason| Refusal::Admission(Disabled::Artwork(reason)))
@@ -1437,6 +1448,26 @@ mod tests {
         src.state.lock().unwrap().scope.channel = model::Channel::Metallic;
         assert_eq!(owner.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
         assert!(src.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rename_preserves_unchanged_legacy_whitespace_without_normalizing_it() {
+        let source = Artwork::new();
+        source.state.lock().unwrap().rows[1].name = "  Legacy name  ".into();
+        let mut owner = flat::Inspector::new(&source).unwrap();
+        let snap = owner.refresh(flat::Context::Ready).unwrap();
+        let key = snap.rows().find(|r| r.data.current).unwrap().key;
+        let lease = ArtworkRename::begin(snap, key).unwrap();
+        assert_eq!(lease.initial(), "  Legacy name  ");
+        assert_eq!(lease.validate(snap, lease.initial()), Err(Refusal::NoChange));
+        assert_eq!(lease.commit(snap, "  Legacy name  ").err(), Some(Refusal::NoChange));
+        assert!(source.calls.lock().unwrap().is_empty());
+        // An explicitly changed name still follows the actual core's trim
+        // semantics, and only a valid explicit commit issues its ticket.
+        let lease = ArtworkRename::begin(snap, key).unwrap();
+        let Ticket::Artwork(ticket) = lease.commit(snap, "Changed name").unwrap() else { panic!("wrong domain") };
+        assert_eq!(owner.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(source.calls.lock().unwrap().as_slice(), &[flat::CoreCall::Rename(1, "Changed name".into())]);
     }
 
     #[test]
