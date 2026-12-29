@@ -1129,12 +1129,20 @@ fn source_name(source: ScientificSource) -> String {
         ScientificSource::Reference(i) => format!("Stored reference {}", u64::from(i) + 1),
     }
 }
-fn region_line(label: &str, r: Region, s: RegionSummary) -> String {
+fn region_line(label: &str, r: Region, s: RegionSummary, ground: Ground) -> String {
     let c = s.contrasts;
+    let weight = match ground {
+        Ground::Coverage => "Source alpha-byte sum",
+        Ground::Black | Ground::MidGrey | Ground::White => "Effective weight after backing · 255 per pixel",
+    };
+    let edges = if s.included == 1 {
+        "One included sample · no adjacent comparison".to_owned()
+    } else {
+        format!("Weighted mean of local maxima\nY {:.4} · ab {:.4}", c.mean_luma_edge, c.mean_chroma_edge)
+    };
     format!(
-        "{label} · x {}  y {} · {} × {} px\n{} samples · coverage {}/255 px\n\
-         Mean Y {:.4} · σ {:.4}\nRange {:.4} – {:.4}\n\
-         Mean edges · Y {:.4} · ab {:.4}",
+        "{label} · x {}  y {} · {} × {} px\n{} samples\n{weight} · {}\n\
+         Mean Y {:.4} · weighted population σ {:.4}\nRange {:.4} – {:.4}\n{edges}",
         r.x,
         r.y,
         r.width,
@@ -1144,10 +1152,96 @@ fn region_line(label: &str, r: Region, s: RegionSummary) -> String {
         c.mean_luminance,
         c.rms_contrast,
         c.min_luminance,
-        c.max_luminance,
-        c.mean_luma_edge,
-        c.mean_chroma_edge
+        c.max_luminance
     )
+}
+
+fn contrast_line(a: f32, b: f32, d: menrva_core::scientific_analysis::RegionContrast) -> String {
+    let contrast = if a == 0. && b == 0. {
+        "Michelson undefined · both means zero (model convention 0)".to_owned()
+    } else {
+        format!("Michelson of means {:.4}", d.michelson_mean)
+    };
+    format!("{contrast}\nDistance between mean Oklab vectors {:.4}", d.mean_oklab_distance)
+}
+
+fn backing_only(slots: impl Iterator<Item = (u32, u32)>, binder: [u32; 2]) -> Option<&'static str> {
+    if !slots.eq([(0, 0); 4]) {
+        return None;
+    }
+    Some(if binder == [0, 0] {
+        "No pigment or binder stock. Only the declared backing contributes."
+    } else {
+        "No pigment stock. The ideal binder is transparent. Only the declared backing contributes."
+    })
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+    use menrva_core::scientific_analysis::{AnalysisError, AnalysisOptions, analyze_summary, compare_contrasts};
+
+    #[test]
+    fn black_means_are_undefined_but_rounded_black_can_have_defined_contrast() -> Result<(), AnalysisError> {
+        let options = AnalysisOptions::new(Region { x: 0, y: 0, width: 1, height: 1 });
+        let read = |b| analyze_summary(1, 1, &[0, 0, b, 255], Encoding::SrgbStraightRgba8, &options);
+        let black = read(0)?;
+        let dim = read(1)?;
+        let line = |a: RegionSummary, b: RegionSummary| {
+            contrast_line(
+                a.contrasts.mean_luminance,
+                b.contrasts.mean_luminance,
+                compare_contrasts(&a.contrasts, &b.contrasts),
+            )
+        };
+        assert!(line(black, black).contains("undefined"));
+        assert!(dim.contrasts.mean_luminance > 0.);
+        assert_eq!(format!("{:.4}", dim.contrasts.mean_luminance), "0.0000");
+        assert!(line(dim, dim).contains("Michelson of means 0.0000"));
+        assert!(line(black, dim).contains("Michelson of means 1.0000"));
+        assert!(line(black, dim).contains("Distance between mean Oklab vectors"));
+        assert!(region_line("A", options.roi, black, Ground::Coverage).contains("no adjacent comparison"));
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_samples_and_opaque_backing_keep_different_weights() -> Result<(), AnalysisError> {
+        let roi = Region { x: 0, y: 0, width: 3, height: 1 };
+        let mut options = AnalysisOptions::new(roi);
+        let read = |rgba: &[u8], o: &AnalysisOptions| analyze_summary(3, 1, rgba, Encoding::SrgbStraightRgba8, o);
+        let pixels = [0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 128];
+        let source = read(&pixels, &options)?;
+        assert_eq!((source.included, source.contrasts.weight), (2, 383));
+        assert_eq!(source.contrasts.mean_luma_edge, 0.);
+        assert!(source.contrasts.rms_contrast > 0.);
+        assert!(region_line("A", roi, source, Ground::Coverage).contains("Source alpha-byte sum · 383"));
+        assert!(matches!(read(&[0; 12], &options), Err(AnalysisError::Empty)));
+        options.alpha = AlphaPolicy::CompositeOnNeutral(128);
+        let covered = read(&pixels, &options)?;
+        assert_eq!(covered.contrasts.weight, 765);
+        assert!(region_line("A", roi, covered, Ground::MidGrey).contains("255 per pixel · 765"));
+        assert!((read(&[0; 12], &options)?.contrasts.mean_luminance - 0.21586).abs() < 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    fn backing_only_requires_zero_stock_in_every_actual_pigment_slot() {
+        let blank = [(0, 0); 4];
+        assert!(backing_only(blank.into_iter(), [0, 0]).is_some_and(|m| m.contains("No pigment or binder")));
+        for binder in [[1, 0], [0, 1], [1, 1]] {
+            assert!(backing_only(blank.into_iter(), binder).is_some_and(|m| m.contains("transparent")));
+        }
+        assert_eq!(backing_only(std::iter::empty(), [0, 0]), None);
+        for at in 0..4 {
+            for stock in [(1, 0), (0, 1)] {
+                let mut slots = blank;
+                if let Some(place) = slots.get_mut(at) {
+                    *place = stock;
+                }
+                assert_eq!(backing_only(slots.into_iter(), [1, 1]), None);
+            }
+        }
+    }
 }
 
 impl ScienceStudio {
@@ -1470,14 +1564,17 @@ impl ScienceStudio {
                 .child(self.note(
                     "Sample coordinates start at 0. Relative linear Y runs from 0 to 1. Chroma edges use Oklab a,b.",
                 ))
-                .child(self.note(region_line("A", sample.a.0, sample.a.1)));
+                .child(self.note("Each sample uses its largest difference among four direct neighbors. Zero-weight pairs are skipped. Isolated samples contribute zero."))
+                .child(self.note("A zero edge score can also mean no comparable neighbors."))
+                .child(self.note(region_line("A", sample.a.0, sample.a.1, sample.ground)));
             if let Some((r, b, d)) = sample.comparison {
                 pane = pane
-                    .child(self.note(region_line("B", r, b)))
+                    .child(self.note(region_line("B", r, b, sample.ground)))
                     .child(format!("Y · B − A {:+.4}", d.delta_luminance))
-                    .child(self.note(format!(
-                        "Michelson of means {:.4}\nMean Oklab distance {:.4}",
-                        d.michelson_mean, d.mean_oklab_distance
+                    .child(self.note(contrast_line(
+                        sample.a.1.contrasts.mean_luminance,
+                        b.contrasts.mean_luminance,
+                        d,
                     )));
             }
         }
@@ -1653,13 +1750,22 @@ impl ScienceStudio {
                 m.protocol.medium_state(),
                 m.protocol.method_id()
             )));
+        if let Some(message) = backing_only(m.slots.iter().map(|s| (s.mobile, s.fixed)), m.binder) {
+            pane = pane.child(self.note(message));
+        }
+        pane = pane
+            .child(self.note("Shares use luminance weighting. Radiant energy is not reported."))
+            .child(self.note("Band closure checks numerical balance. It does not estimate measurement uncertainty."));
         for side in &m.returns {
             let [y, film, _, base] = side.relative_y;
             let gamut = if side.in_gamut { "sRGB" } else { "clipped sRGB" };
             pane = pane
                 .child(format!("Backing R {:.0} · #{:06X}", side.backing, side.rgb))
-                .child(self.note(format!("{gamut} · relative Y shares\nReturn {y:.3}% · film {film:.3}%")))
-                .child(self.note(format!("Backing {base:.3}%\nMax band residual {:.2e}", side.max_balance_error)));
+                .child(self.note(format!("{gamut} · relative Y shares\nReturn {y:.3}% · film loss {film:.3}%")))
+                .child(self.note(format!(
+                    "Backing loss {base:.3}%\nMax band closure residual · fraction {:.2e}",
+                    side.max_balance_error
+                )));
         }
         let [mobile, fixed] = m.binder;
         pane = pane.child(self.note(format!(
