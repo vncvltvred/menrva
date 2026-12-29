@@ -1086,16 +1086,20 @@ pub mod native {
             if !geometry.stacked_actions {
                 base = base.flex_1();
             } else {
-                base = base.w_full();
+                // The outer scroll viewport, not these button boxes, owns
+                // vertical overflow when the warning and actions do not fit.
+                base = base.w_full().flex_shrink_0();
             }
             if button.enabled {
                 base = base.cursor_pointer();
             }
             base = base
-                .child(div().text_sm().text_color(rgb(ink)).child(button.label.clone()))
-                .child(div().text_xs().text_color(rgb(ink)).child(button.detail.clone()));
+                .child(div().min_w_0().flex_shrink_0().text_sm().text_color(rgb(ink)).child(button.label.clone()))
+                .child(div().min_w_0().flex_shrink_0().text_xs().text_color(rgb(ink)).child(button.detail.clone()));
             if let Some(reason) = &button.disabled_reason {
-                base = base.child(div().text_xs().text_color(rgb(colours.muted)).child(reason.clone()));
+                base = base.child(
+                    div().min_w_0().flex_shrink_0().text_xs().text_color(rgb(colours.muted)).child(reason.clone()),
+                );
             }
             let description = button
                 .disabled_reason
@@ -1134,8 +1138,8 @@ pub mod native {
             .border_color(rgb(colours.edge))
             .bg(rgb(colours.panel))
             .text_color(rgb(colours.ink))
-            .child(div().text_lg().child(view.title().to_owned()))
-            .child(div().text_sm().child(view.detail().to_owned()));
+            .child(div().min_w_0().flex_shrink_0().text_lg().child(view.title().to_owned()))
+            .child(div().min_w_0().flex_shrink_0().text_sm().child(view.detail().to_owned()));
         if let Some(status) = view.status() {
             let id = format!("decision-status-{}", view.owner().0);
             content = content.child(
@@ -1144,6 +1148,8 @@ pub mod native {
                     .role(Role::Status)
                     .accessibility_id(id)
                     .aria_label(status.to_owned())
+                    .min_w_0()
+                    .flex_shrink_0()
                     .text_sm()
                     .text_color(rgb(colours.muted))
                     .child(status.to_owned()),
@@ -1153,7 +1159,7 @@ pub mod native {
         if geometry.stacked_actions {
             content = content.children(rendered_buttons);
         } else {
-            content = content.child(div().w_full().flex().flex_row().gap_2().children(rendered_buttons));
+            content = content.child(div().w_full().flex().flex_row().flex_shrink_0().gap_2().children(rendered_buttons));
         }
         if geometry.usable() {
             scroll.reveal(view, focus, geometry);
