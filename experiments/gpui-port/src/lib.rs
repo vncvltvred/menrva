@@ -7,3 +7,6 @@ pub mod staging;
 pub mod input_bridge;
 
 pub mod dispatch;
+
+#[cfg(feature = "core-adapter")]
+pub mod canvas_adapter;

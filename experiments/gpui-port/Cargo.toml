@@ -11,7 +11,11 @@ description = "Isolated native GPUI shell experiment for Menrva"
 [workspace]
 resolver = "3"
 
+[features]
+core-adapter = ["dep:menrva-core"]
+
 [dependencies]
+menrva-core = { path = "../../crates/core", optional = true }
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 
