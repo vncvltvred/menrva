@@ -469,14 +469,20 @@ fn decode(dir: &Path, stamp: Stamp, cancelled: &AtomicBool) -> Option<Pixels> {
 pub mod native {
     use super::*;
     use crate::gallery_model::{Scope, Sort};
-    use gpui::{App, ObjectFit, RenderImage, Role, Window, div, img, prelude::*, px, rgb};
+    use crate::studio_theme::{ChromeTokens, EdgeRole, SurfaceRole, TextRole, Theme, native::colour};
+    use gpui::{App, ObjectFit, RenderImage, Role, Window, div, img, prelude::*, px};
     use std::collections::HashMap;
 
     /// The host supplies its ordinary reviewed opener, including busy/confirmation
     /// policy. Without it this entity deliberately has no clickable Open control.
     pub type OpenHandoff = Box<dyn FnMut(OpenRequest, &mut Window, &mut App)>;
 
+    // Keep the original opaque backing under artwork. A themed surface
+    // would change the appearance of partially transparent pixels.
+    const THUMBNAIL_BACKING: u32 = 0x111113;
+
     pub struct GalleryPane {
+        theme: Theme,
         view: GalleryView,
         images: HashMap<ArtworkId, Arc<RenderImage>>,
         open: Option<OpenHandoff>,
@@ -499,9 +505,24 @@ pub mod native {
     impl GalleryPane {
         pub fn new(root: String, open: Option<OpenHandoff>, cx: &mut Context<Self>) -> Self {
             cx.on_release(|pane, app| pane.release_images(app)).detach();
-            let mut pane = Self { view: GalleryView::new(root), images: HashMap::new(), open, reading: false };
+            let mut pane = Self {
+                theme: Theme::NeutralDark,
+                view: GalleryView::new(root),
+                images: HashMap::new(),
+                open,
+                reading: false,
+            };
             pane.refresh(cx);
             pane
+        }
+
+        /// Apply the window's theme on mount and when it changes. Leave the
+        /// current review, thumbnail requests and decoded images in place.
+        pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+            if self.theme != theme {
+                self.theme = theme;
+                cx.notify();
+            }
         }
 
         fn release_images(&mut self, app: &mut App) {
@@ -574,6 +595,7 @@ pub mod native {
         }
 
         fn button(
+            t: ChromeTokens,
             id: &'static str,
             label: &'static str,
             action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -586,7 +608,10 @@ pub mod native {
                 .px_3()
                 .py_2()
                 .rounded_md()
-                .bg(rgb(0x343136))
+                .border_1()
+                .border_color(colour(t.edge(EdgeRole::Control)))
+                .bg(colour(t.surface(SurfaceRole::Recessed)))
+                .hover(move |style| style.bg(colour(t.hover_surface(false))))
                 .cursor_pointer()
                 .on_click(cx.listener(move |pane, _, window, cx| action(pane, window, cx)))
                 .child(label)
@@ -595,12 +620,14 @@ pub mod native {
 
     impl Render for GalleryPane {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = self.theme.tokens();
             let title = if self.open.is_some() { "Gallery" } else { "Gallery · read only" };
             let filter = self.view.filter();
             let mut bar =
                 div().flex().flex_wrap().items_center().gap_2().flex_shrink_0().child(div().text_xl().child(title));
             if self.view.state() == State::Loading {
                 bar = bar.child(Self::button(
+                    t,
                     "gallery-cancel",
                     "Cancel",
                     |p, _, cx| {
@@ -610,7 +637,7 @@ pub mod native {
                     cx,
                 ));
             } else if !self.reading {
-                bar = bar.child(Self::button("gallery-refresh", "Refresh", |p, _, cx| p.refresh(cx), cx));
+                bar = bar.child(Self::button(t, "gallery-refresh", "Refresh", |p, _, cx| p.refresh(cx), cx));
             }
             let (sort_label, next_sort) = match filter.sort {
                 Sort::Gallery => ("Gallery order", Sort::Recent),
@@ -624,6 +651,7 @@ pub mod native {
             };
             bar = bar
                 .child(Self::button(
+                    t,
                     "gallery-sort",
                     sort_label,
                     move |p, _, cx| {
@@ -632,6 +660,7 @@ pub mod native {
                     cx,
                 ))
                 .child(Self::button(
+                    t,
                     "gallery-scope",
                     scope_label,
                     move |p, _, cx| {
@@ -640,7 +669,13 @@ pub mod native {
                     cx,
                 ));
             if filter != &Filter::default() {
-                bar = bar.child(Self::button("gallery-clear", "Reset", |p, _, cx| p.filter(Filter::default(), cx), cx));
+                bar = bar.child(Self::button(
+                    t,
+                    "gallery-clear",
+                    "Reset",
+                    |p, _, cx| p.filter(Filter::default(), cx),
+                    cx,
+                ));
             }
             let mut list = div().id("gallery-list").flex_1().min_h_0().overflow_y_scroll();
             let status = self.view.status_message(self.reading);
@@ -656,32 +691,34 @@ pub mod native {
                     details.push_str("  ·  ");
                     details.push_str(stack);
                 }
-                let preview = div()
-                    .w(px(84.))
-                    .h(px(64.))
-                    .flex_shrink_0()
-                    .bg(rgb(0x111113))
-                    .flex()
-                    .items_center()
-                    .justify_center();
+                let preview = div().w(px(84.)).h(px(64.)).flex_shrink_0().flex().items_center().justify_center();
                 let preview = if matches!(row.preview, Preview::Ready(_))
                     && let Some(image) = self.images.get(row.artwork.id())
                 {
-                    preview.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
+                    preview
+                        .bg(gpui::rgb(THUMBNAIL_BACKING))
+                        .child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
                 } else {
-                    preview.text_xs().child(match row.preview {
-                        Preview::Pending => "Loading…",
-                        Preview::Changed => "Refresh",
-                        Preview::HandedOff => "Requested",
-                        Preview::Missing | Preview::Unreadable | Preview::Unavailable | Preview::Ready(_) => {
-                            "No preview"
-                        }
-                    })
+                    preview
+                        .bg(colour(t.surface(SurfaceRole::Recessed)))
+                        .text_color(colour(t.text(TextRole::Secondary)))
+                        .text_xs()
+                        .child(match row.preview {
+                            Preview::Pending => "Loading…",
+                            Preview::Changed => "Refresh",
+                            Preview::HandedOff => "Requested",
+                            Preview::Missing | Preview::Unreadable | Preview::Unavailable | Preview::Ready(_) => {
+                                "No preview"
+                            }
+                        })
                 };
                 if row.can_open {
                     selected = Some(row.token.clone());
                 }
                 let token = row.token;
+                let is_selected = row.selected;
+                let bg = if is_selected { SurfaceRole::Selected } else { SurfaceRole::Panel };
+                let edge = if is_selected { EdgeRole::Selected } else { EdgeRole::Control };
                 options = options.child(
                     div()
                         .id(row.artwork.id().widget_key())
@@ -693,7 +730,10 @@ pub mod native {
                         .items_center()
                         .gap_3()
                         .p_2()
-                        .bg(rgb(if row.selected { 0x73313a } else { 0x222124 }))
+                        .border_l_2()
+                        .border_color(colour(t.edge(edge)))
+                        .bg(colour(t.surface(bg)))
+                        .hover(move |style| style.bg(colour(t.hover_surface(is_selected))))
                         .cursor_pointer()
                         .on_click(cx.listener(move |pane, _, _, cx| {
                             if pane.view.select(&token) || pane.view.requires_review() {
@@ -706,7 +746,13 @@ pub mod native {
                                 .flex_1()
                                 .min_w_0()
                                 .child(div().truncate().child(row.artwork.title().to_owned()))
-                                .child(div().truncate().text_xs().text_color(rgb(0xe8dfd0)).child(details)),
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(colour(t.text(TextRole::Secondary)))
+                                        .child(details),
+                                ),
                         ),
                 );
             }
@@ -717,15 +763,18 @@ pub mod native {
                 footer = footer.child(div().id("gallery-count").role(Role::Status).child(label));
             }
             if let Some(prev) = page.checked_sub(1) {
-                footer = footer.child(Self::button("gallery-prev", "Previous", move |p, _, cx| p.page(prev, cx), cx));
+                footer =
+                    footer.child(Self::button(t, "gallery-prev", "Previous", move |p, _, cx| p.page(prev, cx), cx));
             }
             if self.view.first() + PAGE_ROWS < count {
-                footer = footer.child(Self::button("gallery-next", "Next", move |p, _, cx| p.page(page + 1, cx), cx));
+                footer =
+                    footer.child(Self::button(t, "gallery-next", "Next", move |p, _, cx| p.page(page + 1, cx), cx));
             }
             if self.open.is_some()
                 && let Some(token) = selected
             {
                 footer = footer.child(Self::button(
+                    t,
                     "gallery-open",
                     "Open native artwork",
                     move |p, win, cx| {
@@ -755,8 +804,8 @@ pub mod native {
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .bg(rgb(0x19181a))
-                .text_color(rgb(0xece7e2))
+                .bg(colour(t.surface(SurfaceRole::Chrome)))
+                .text_color(colour(t.text(TextRole::Primary)))
                 .text_sm()
                 .child(bar)
                 .child(list.child(options))
