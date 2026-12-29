@@ -97,3 +97,6 @@ pub mod plugin_inspector_view;
 
 #[cfg(feature = "native-viewport")]
 pub mod viewport_runtime;
+
+#[cfg(feature = "core-adapter")]
+pub mod science_studio;
