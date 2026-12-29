@@ -1,0 +1,653 @@
+//! Model-driven native handle admission, parameterized for renderer-free verification.
+
+use crate::focus_accessibility::{
+    Control, Decision, EventStamp, FocusId, FocusModel, FrameError, Key, KeyDown, Modifiers, Origin, OwnerEpoch, Scope,
+    ShortcutScope,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ActivationTicket {
+    id: FocusId,
+    stamp: EventStamp,
+    sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    Consume,
+    Owner(FocusId),
+    Focus(Option<FocusId>),
+    Activate(ActivationTicket),
+    Dismiss(OwnerEpoch),
+    Shortcut(ShortcutScope),
+}
+
+impl Route {
+    pub fn consumed(self) -> bool {
+        !matches!(self, Self::Owner(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RegistryError {
+    Frame(FrameError),
+    AliasedHandle(FocusId),
+}
+
+#[derive(Clone, Debug)]
+pub struct Binding<H> {
+    pub control: Control,
+    pub stamp: EventStamp,
+    pub handle: Option<H>,
+    pub focus_visible: bool,
+}
+
+impl<H> Binding<H> {
+    pub fn stable_id(&self) -> String {
+        format!("focus-{}-{}", self.control.id.owner.0, self.control.id.control)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PressRoute {
+    Local,
+    Shortcut(ShortcutScope),
+}
+
+#[derive(Debug)]
+pub struct Registry<H> {
+    model: FocusModel,
+    controls: BTreeMap<FocusId, Control>,
+    handles: BTreeMap<FocusId, H>,
+    active: bool,
+    suspended: bool,
+    sequence: u64,
+    ticket: Option<ActivationTicket>,
+    initial_focus: Option<(OwnerEpoch, FocusId)>,
+    // Track admitted logical presses to keep physical repeats/releases within
+    // the same owner. GPUI's key is not a hardware scan code; the text and
+    // canvas adapters retain their source-specific physical identity.
+    pressed: BTreeMap<String, (FocusId, PressRoute)>,
+}
+
+impl<H> Default for Registry<H> {
+    fn default() -> Self {
+        Self {
+            model: FocusModel::default(),
+            controls: BTreeMap::new(),
+            handles: BTreeMap::new(),
+            active: true,
+            suspended: false,
+            sequence: 0,
+            ticket: None,
+            initial_focus: None,
+            pressed: BTreeMap::new(),
+        }
+    }
+}
+
+impl<H: Clone + Eq> Registry<H> {
+    pub fn stamp(&self) -> EventStamp {
+        self.model.stamp()
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.model.scope()
+    }
+
+    pub fn focused(&self) -> Option<FocusId> {
+        if self.suspended { None } else { self.model.focused() }
+    }
+
+    pub fn active(&self) -> bool {
+        self.active
+    }
+
+    pub fn current(&self, stamp: EventStamp) -> bool {
+        self.active && !self.suspended && self.stamp() == stamp
+    }
+
+    pub fn binding(&self, id: FocusId) -> Option<Binding<H>> {
+        if self.suspended {
+            return None;
+        }
+        let control = self.controls.get(&id)?;
+        if control.scope != self.scope() || !control.visible {
+            return None;
+        }
+        Some(Binding {
+            control: control.clone(),
+            stamp: self.stamp(),
+            handle: self.handles.get(&id).cloned(),
+            focus_visible: self.model.focus_visible(id),
+        })
+    }
+
+    pub fn focused_handle(&self) -> Option<&H> {
+        let id = self.focused()?;
+        self.handles.get(&id)
+    }
+
+    /// Handles survive localization, ordering and a temporary modal cover; not
+    /// destruction, disablement, a scope/role change, or ownership replacement.
+    /// Reject malformed/aliased registries without publishing their callbacks.
+    pub fn replace_frame(
+        &mut self,
+        frame: u64,
+        controls: Vec<Control>,
+        mut make_handle: impl FnMut(&Control) -> H,
+    ) -> Result<Route, RegistryError> {
+        if frame <= self.model.frame() {
+            return Err(RegistryError::Frame(FrameError::Stale));
+        }
+        let mut ids = BTreeSet::new();
+        let mut next_handles = BTreeMap::new();
+        for control in &controls {
+            if !ids.insert(control.id) {
+                self.suspend();
+                return Err(RegistryError::Frame(FrameError::DuplicateIdentity(control.id)));
+            }
+            if control.label.trim().is_empty() || control.label_key.trim().is_empty() {
+                self.suspend();
+                return Err(RegistryError::Frame(FrameError::MissingLabel(control.id)));
+            }
+            if control.visible && control.enabled {
+                let previous = self.controls.get(&control.id);
+                let reusable = previous.is_some_and(|old| old.role == control.role && old.scope == control.scope);
+                let handle = if reusable { self.handles.get(&control.id).cloned() } else { None }
+                    .unwrap_or_else(|| make_handle(control));
+                if next_handles.values().any(|other| other == &handle) {
+                    self.suspend();
+                    return Err(RegistryError::AliasedHandle(control.id));
+                }
+                next_handles.insert(control.id, handle);
+            }
+        }
+        let previous_target = self.focused();
+        let previous_handle = self.focused_handle().cloned();
+        let decision = self.model.replace_controls(frame, controls.clone()).map_err(RegistryError::Frame)?;
+        self.handles = next_handles;
+        self.controls = controls.into_iter().map(|c| (c.id, c)).collect();
+        self.suspended = false;
+        self.ticket = None;
+        if previous_target != self.focused() || previous_handle.as_ref() != self.focused_handle() {
+            self.pressed.clear();
+        }
+        // A modal may open before its subtree mounts. Admit its requested initial
+        // control on the first complete frame, never later if unavailable.
+        if let Some((owner, id)) = self.initial_focus.take()
+            && self.scope() == Scope::Modal(owner)
+            && self.binding(id).is_some_and(|b| b.handle.is_some())
+        {
+            let decision = self.model.request_focus(self.stamp(), id, Origin::Keyboard);
+            return Ok(self.route(decision));
+        }
+        Ok(self.route(decision))
+    }
+
+    fn suspend(&mut self) {
+        self.suspended = true;
+        self.cancel();
+    }
+
+    pub fn cancel(&mut self) {
+        self.ticket = None;
+        self.pressed.clear();
+        self.model.cancel_activation();
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        if self.active != active {
+            self.active = active;
+            self.cancel();
+            self.model.set_window_active(active);
+        }
+    }
+
+    pub fn open_modal(&mut self, stamp: EventStamp, owner: OwnerEpoch, initial: Option<FocusId>) -> Route {
+        if !self.current(stamp) {
+            return Route::Consume;
+        }
+        let decision = self.model.open_modal(owner, initial);
+        if matches!(decision, Decision::Focus(_)) {
+            self.cancel();
+            self.initial_focus = initial.filter(|id| !self.controls.contains_key(id)).map(|id| (owner, id));
+        }
+        self.route(decision)
+    }
+
+    pub fn close_modal(&mut self, stamp: EventStamp, owner: OwnerEpoch) -> Route {
+        if !self.current(stamp) {
+            return Route::Consume;
+        }
+        let decision = self.model.close_modal(owner);
+        if matches!(decision, Decision::Focus(_)) {
+            self.cancel();
+            self.initial_focus = None;
+        }
+        self.route(decision)
+    }
+
+    pub fn request_focus(&mut self, stamp: EventStamp, id: FocusId, origin: Origin) -> Route {
+        if !self.current(stamp) || self.binding(id).is_none_or(|b| b.handle.is_none()) {
+            return Route::Consume;
+        }
+        let before = self.focused();
+        let decision = self.model.request_focus(stamp, id, origin);
+        if before != self.focused() || origin == Origin::Pointer {
+            self.pressed.clear();
+            self.ticket = None;
+        }
+        self.route(decision)
+    }
+
+    /// Observe a native handle only if it is admitted by the current scope and
+    /// registry. None means the native active-scope fallback or an actual blur.
+    /// Unknown/covered handles are never allowed to originate keyboard routing.
+    pub fn observe(&mut self, stamp: EventStamp, actual: Option<&H>, origin: Origin) -> bool {
+        if !self.current(stamp) {
+            return false;
+        }
+        if self.focused_handle() == actual {
+            return true;
+        }
+        let target = actual.and_then(|handle| {
+            self.handles.iter().find_map(|(id, h)| {
+                (h == handle && self.binding(*id).is_some_and(|b| b.handle.is_some())).then_some(*id)
+            })
+        });
+        if let Some(id) = target {
+            matches!(self.request_focus(stamp, id, origin), Route::Focus(Some(target)) if target == id)
+        } else {
+            self.cancel();
+            false
+        }
+    }
+
+    pub fn pointer_or_assistive(&mut self, stamp: EventStamp, id: FocusId, origin: Origin) -> Route {
+        if !self.current(stamp) || self.binding(id).is_none_or(|b| b.handle.is_none()) {
+            return Route::Consume;
+        }
+        self.cancel();
+        let decision = self.model.activate(stamp, id, origin);
+        self.route(decision)
+    }
+
+    /// This router never classifies tool/app bindings itself. Only the supplied
+    /// typed policy can produce a Shortcut outcome; the host's dispatcher rechecks it.
+    pub fn key_down(
+        &mut self,
+        stamp: EventStamp,
+        actual: Option<&H>,
+        logical_key: &str,
+        event: KeyDown,
+        document_ready: bool,
+    ) -> Route {
+        if !self.observe(stamp, actual, Origin::Programmatic) {
+            return Route::Consume;
+        }
+        self.ticket = None;
+        let before = self.focused();
+        if !event.held {
+            self.pressed.remove(logical_key);
+        }
+        if event.held && event.key != Key::Tab && self.pressed.get(logical_key).map(|(id, _)| *id) != before {
+            return Route::Consume;
+        }
+        let decision = self.model.key_down(event, document_ready);
+        let admitted_route = match decision {
+            Decision::Owner(_) => Some(PressRoute::Local),
+            Decision::Shortcut(scope) => Some(PressRoute::Shortcut(scope)),
+            _ => None,
+        };
+        if event.held
+            && event.key != Key::Tab
+            && admitted_route.is_some()
+            && self.pressed.get(logical_key).map(|(_, route)| *route) != admitted_route
+        {
+            return Route::Consume;
+        }
+        if before != self.focused() {
+            self.pressed.clear();
+        }
+        // Preserve a key's original ownership across repeats; Tab explicitly
+        // traverses owners. Bounded storage for a malformed synthetic feed.
+        if !event.held
+            && let (Some(id), Some(admitted_route)) = (before, admitted_route)
+            && before == self.focused()
+            && self.pressed.len() < 256
+            && !logical_key.is_empty()
+        {
+            self.pressed.insert(logical_key.to_owned(), (id, admitted_route));
+        }
+        self.route(decision)
+    }
+
+    pub fn key_up(
+        &mut self,
+        stamp: EventStamp,
+        actual: Option<&H>,
+        logical_key: &str,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> Route {
+        if !self.observe(stamp, actual, Origin::Programmatic) {
+            return Route::Consume;
+        }
+        self.ticket = None;
+        let pressed = self.pressed.remove(logical_key);
+        let decision = self.model.key_up(key, modifiers);
+        if key == Key::Other
+            && matches!(decision, Decision::Handled)
+            && let Some((owner, PressRoute::Local)) = pressed
+            && self.focused() == Some(owner)
+        {
+            return Route::Owner(owner);
+        }
+        self.route(decision)
+    }
+
+    fn route(&mut self, decision: Decision) -> Route {
+        match decision {
+            Decision::Handled => Route::Consume,
+            Decision::Owner(id) => Route::Owner(id),
+            Decision::Focus(id) => Route::Focus(id),
+            Decision::Dismiss(owner) => Route::Dismiss(owner),
+            Decision::Shortcut(scope) => Route::Shortcut(scope),
+            Decision::Activate(id) => {
+                let Some(sequence) = self.sequence.checked_add(1) else {
+                    return Route::Consume;
+                };
+                self.sequence = sequence;
+                let ticket = ActivationTicket { id, stamp: self.stamp(), sequence };
+                self.ticket = Some(ticket);
+                Route::Activate(ticket)
+            }
+        }
+    }
+
+    /// Redeem once before returning a real action intent. GPUI keyboard-generated
+    /// ClickEvent must never generate another ticket: the model's admitted key-up
+    /// owns it. A rerender, focus or modal/window transfer invalidates the ticket.
+    pub fn redeem(&mut self, ticket: ActivationTicket) -> Option<FocusId> {
+        if self.ticket != Some(ticket)
+            || !self.current(ticket.stamp)
+            || self.focused() != Some(ticket.id)
+            || self
+                .binding(ticket.id)
+                .is_none_or(|binding| binding.handle.is_none() || !binding.control.role.activates())
+        {
+            return None;
+        }
+        self.ticket = None;
+        Some(ticket.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::focus_accessibility::{Role, Shortcut, ShortcutScope};
+    use std::num::NonZeroU64;
+
+    const WORK: OwnerEpoch = OwnerEpoch(NonZeroU64::MIN);
+    const MODAL: OwnerEpoch = OwnerEpoch(NonZeroU64::MIN.saturating_add(1));
+    const INNER: OwnerEpoch = OwnerEpoch(NonZeroU64::MIN.saturating_add(2));
+    const NEW: OwnerEpoch = OwnerEpoch(NonZeroU64::MIN.saturating_add(3));
+    const FIRST: FocusId = FocusId { owner: WORK, control: 1 };
+    const CANVAS: FocusId = FocusId { owner: WORK, control: 2 };
+    const SEARCH: FocusId = FocusId { owner: MODAL, control: 1 };
+    const APPLY: FocusId = FocusId { owner: MODAL, control: 2 };
+    const CONFIRM: FocusId = FocusId { owner: INNER, control: 1 };
+
+    fn node(id: FocusId, scope: Scope, role: Role, label: &'static str) -> Control {
+        Control {
+            id,
+            scope,
+            role,
+            label_key: label,
+            label: label.into(),
+            tab_order: u32::try_from(id.control).unwrap_or(100),
+            visible: true,
+            enabled: true,
+        }
+    }
+
+    fn nodes() -> Vec<Control> {
+        vec![
+            node(FIRST, Scope::Workspace, Role::Button, "Open"),
+            node(CANVAS, Scope::Workspace, Role::Canvas, "Canvas"),
+            node(SEARCH, Scope::Modal(MODAL), Role::TextField, "Search"),
+            node(APPLY, Scope::Modal(MODAL), Role::Button, "Apply"),
+            node(CONFIRM, Scope::Modal(INNER), Role::Button, "Confirm"),
+        ]
+    }
+
+    fn handle(control: &Control) -> u64 {
+        control.id.owner.0.get() * 100 + control.id.control
+    }
+
+    fn registry() -> Registry<u64> {
+        let mut registry = Registry::default();
+        assert_eq!(registry.replace_frame(1, nodes(), handle), Ok(Route::Focus(Some(FIRST))));
+        registry
+    }
+
+    fn down(key: Key) -> KeyDown {
+        KeyDown { key, modifiers: Modifiers::default(), held: false, composing: false, shortcut: None }
+    }
+
+    #[test]
+    fn stable_handle_and_author_id_survive_rerender_translation_and_order() {
+        let mut registry = registry();
+        let binding = registry.binding(FIRST);
+        assert!(binding.is_some_and(|b| b.handle == Some(101) && b.stable_id() == "focus-1-1"));
+        let old_stamp = registry.stamp();
+        let mut controls = nodes();
+        controls.reverse();
+        for c in &mut controls {
+            if c.id == FIRST {
+                c.label = "開く".into();
+            }
+        }
+        assert_eq!(registry.replace_frame(2, controls, |_| 999), Ok(Route::Focus(Some(FIRST))));
+        assert!(registry.binding(FIRST).is_some_and(|b| b.handle == Some(101) && b.control.label == "開く"));
+        assert_eq!(registry.pointer_or_assistive(old_stamp, FIRST, Origin::Pointer), Route::Consume);
+    }
+
+    #[test]
+    fn disabled_hidden_and_covered_controls_cannot_install_click_or_focus_handle() {
+        let mut registry = registry();
+        let mut controls = nodes();
+        for c in &mut controls {
+            if c.id == FIRST {
+                c.enabled = false;
+            }
+        }
+        assert_eq!(registry.replace_frame(2, controls, handle), Ok(Route::Focus(Some(CANVAS))));
+        assert!(registry.binding(FIRST).is_some_and(|b| b.handle.is_none() && b.control.label == "Open"));
+        assert_eq!(registry.request_focus(registry.stamp(), FIRST, Origin::Assistive), Route::Consume);
+        assert_eq!(registry.pointer_or_assistive(registry.stamp(), FIRST, Origin::Pointer), Route::Consume);
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(SEARCH)), Route::Focus(Some(SEARCH)));
+        assert!(registry.binding(CANVAS).is_none());
+        assert!(!registry.observe(registry.stamp(), Some(&102), Origin::Pointer));
+        assert_eq!(registry.focused(), Some(SEARCH));
+    }
+
+    #[test]
+    fn ticket_is_once_and_synthetic_keyboard_click_cannot_issue_second_ticket() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_down(stamp, Some(&101), "enter", down(Key::Enter), false), Route::Consume);
+        for _ in 0..20 {
+            assert_eq!(
+                registry.key_down(stamp, Some(&101), "enter", KeyDown { held: true, ..down(Key::Enter) }, false),
+                Route::Consume
+            );
+        }
+        let route = registry.key_up(stamp, Some(&101), "enter", Key::Enter, Modifiers::default());
+        if let Route::Activate(ticket) = route {
+            assert_eq!(registry.redeem(ticket), Some(FIRST));
+            assert_eq!(registry.redeem(ticket), None);
+        } else {
+            assert_eq!(route, Route::Activate(ActivationTicket { id: FIRST, stamp, sequence: 1 }));
+        }
+        assert_eq!(registry.pointer_or_assistive(stamp, FIRST, Origin::Keyboard), Route::Consume);
+        assert_eq!(registry.key_up(stamp, Some(&101), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+    }
+
+    #[test]
+    fn ticket_is_revoked_on_native_focus_aba_modal_or_new_render() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        let route = registry.pointer_or_assistive(stamp, FIRST, Origin::Assistive);
+        assert!(matches!(route, Route::Activate(_)));
+        assert!(registry.observe(stamp, Some(&102), Origin::Pointer));
+        assert!(registry.observe(stamp, Some(&101), Origin::Pointer));
+        if let Route::Activate(ticket) = route {
+            assert_eq!(registry.redeem(ticket), None);
+        }
+        let route = registry.pointer_or_assistive(stamp, FIRST, Origin::Pointer);
+        assert_eq!(registry.open_modal(stamp, MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        assert_eq!(registry.close_modal(registry.stamp(), MODAL), Route::Focus(Some(FIRST)));
+        if let Route::Activate(ticket) = route {
+            assert_eq!(registry.redeem(ticket), None);
+        }
+        let route = registry.pointer_or_assistive(registry.stamp(), FIRST, Origin::Assistive);
+        assert_eq!(registry.replace_frame(2, nodes(), handle), Ok(Route::Focus(Some(FIRST))));
+        if let Route::Activate(ticket) = route {
+            assert_eq!(registry.redeem(ticket), None);
+        }
+    }
+
+    #[test]
+    fn old_callback_cannot_activate_or_focus_after_window_roundtrip() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        registry.set_active(false);
+        assert_eq!(registry.pointer_or_assistive(stamp, FIRST, Origin::Assistive), Route::Consume);
+        registry.set_active(true);
+        assert_eq!(registry.request_focus(stamp, CANVAS, Origin::Pointer), Route::Consume);
+        assert_eq!(registry.key_down(stamp, Some(&101), "enter", down(Key::Enter), false), Route::Consume);
+    }
+
+    #[test]
+    fn modal_opener_registers_initial_selection_after_first_mount_and_restores() {
+        let mut registry = Registry::default();
+        let controls = nodes().into_iter().filter(|c| c.scope == Scope::Workspace).collect();
+        assert_eq!(registry.replace_frame(1, controls, handle), Ok(Route::Focus(Some(FIRST))));
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(APPLY)), Route::Focus(None));
+        assert_eq!(registry.replace_frame(2, nodes(), handle), Ok(Route::Focus(Some(APPLY))));
+        assert_eq!(registry.open_modal(registry.stamp(), INNER, Some(CONFIRM)), Route::Focus(Some(CONFIRM)));
+        assert_eq!(registry.close_modal(registry.stamp(), MODAL), Route::Consume);
+        assert_eq!(registry.close_modal(registry.stamp(), INNER), Route::Focus(Some(APPLY)));
+        assert_eq!(registry.close_modal(registry.stamp(), MODAL), Route::Focus(Some(FIRST)));
+    }
+
+    #[test]
+    fn initial_disabled_target_is_not_retried_on_later_frame() {
+        let mut registry = Registry::default();
+        let controls = nodes().into_iter().filter(|c| c.scope == Scope::Workspace).collect();
+        assert_eq!(registry.replace_frame(1, controls, handle), Ok(Route::Focus(Some(FIRST))));
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(APPLY)), Route::Focus(None));
+        let mut controls = nodes();
+        for c in &mut controls {
+            if c.id == APPLY {
+                c.enabled = false;
+            }
+        }
+        assert_eq!(registry.replace_frame(2, controls, handle), Ok(Route::Focus(Some(SEARCH))));
+        assert_eq!(registry.replace_frame(3, nodes(), handle), Ok(Route::Focus(Some(SEARCH))));
+    }
+
+    #[test]
+    fn invalid_frame_suspends_callbacks_until_valid_reconciliation() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        let mut controls = nodes();
+        controls.push(node(FIRST, Scope::Workspace, Role::Button, "Duplicate"));
+        assert_eq!(
+            registry.replace_frame(2, controls, handle),
+            Err(RegistryError::Frame(FrameError::DuplicateIdentity(FIRST)))
+        );
+        assert!(registry.binding(FIRST).is_none());
+        assert_eq!(registry.pointer_or_assistive(stamp, FIRST, Origin::Pointer), Route::Consume);
+        assert_eq!(registry.replace_frame(2, nodes(), handle), Ok(Route::Focus(Some(FIRST))));
+        assert!(registry.binding(FIRST).is_some());
+    }
+
+    #[test]
+    fn aliased_native_handle_refused_and_new_owner_gets_fresh_handle() {
+        let mut registry = Registry::<u64>::default();
+        assert_eq!(registry.replace_frame(1, nodes(), |_| 1), Err(RegistryError::AliasedHandle(CANVAS)));
+        assert_eq!(registry.replace_frame(1, nodes(), handle), Ok(Route::Focus(Some(FIRST))));
+        let replacement = FocusId { owner: NEW, control: FIRST.control };
+        let mut controls = nodes();
+        controls.retain(|c| c.id != FIRST);
+        controls.push(node(replacement, Scope::Workspace, Role::Button, "Open"));
+        assert_eq!(registry.replace_frame(2, controls, handle), Ok(Route::Focus(Some(replacement))));
+        assert!(!registry.observe(registry.stamp(), Some(&101), Origin::Pointer));
+        assert!(registry.binding(replacement).is_some_and(|b| b.handle == Some(401)));
+        assert_eq!(registry.request_focus(registry.stamp(), FIRST, Origin::Assistive), Route::Consume);
+    }
+
+    #[test]
+    fn observed_text_owner_and_ime_keep_raw_character_and_release_local() {
+        let mut registry = registry();
+        assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        let stamp = registry.stamp();
+        // A real native text field accepted focus; do not route through stale former button.
+        let event = KeyDown {
+            composing: true,
+            shortcut: Some(Shortcut { scope: ShortcutScope::Document, repeatable: true }),
+            ..down(Key::Other)
+        };
+        assert_eq!(registry.key_down(stamp, Some(&201), "a", event, true), Route::Owner(SEARCH));
+        assert_eq!(registry.key_up(stamp, Some(&201), "a", Key::Other, Modifiers::default()), Route::Owner(SEARCH));
+        assert_eq!(
+            registry.key_down(stamp, Some(&201), "enter", KeyDown { composing: true, ..down(Key::Enter) }, true),
+            Route::Owner(SEARCH)
+        );
+        assert_eq!(registry.key_up(stamp, Some(&201), "enter", Key::Enter, Modifiers::default()), Route::Owner(SEARCH));
+    }
+
+    #[test]
+    fn stale_repeat_and_release_never_reach_replacement_canvas() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_down(stamp, Some(&101), "space", down(Key::Space), true), Route::Consume);
+        assert!(registry.observe(stamp, Some(&102), Origin::Pointer));
+        assert_eq!(
+            registry.key_down(stamp, Some(&102), "space", KeyDown { held: true, ..down(Key::Space) }, true),
+            Route::Consume
+        );
+        assert_eq!(registry.key_up(stamp, Some(&102), "space", Key::Space, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.key_down(stamp, Some(&102), "r", down(Key::Other), true), Route::Owner(CANVAS));
+        assert!(registry.observe(stamp, Some(&101), Origin::Pointer));
+        assert!(registry.observe(stamp, Some(&102), Origin::Pointer));
+        assert_eq!(
+            registry.key_down(stamp, Some(&102), "r", KeyDown { held: true, ..down(Key::Other) }, true),
+            Route::Consume
+        );
+        assert_eq!(registry.key_up(stamp, Some(&102), "r", Key::Other, Modifiers::default()), Route::Consume);
+    }
+
+    #[test]
+    fn classified_shortcut_is_not_raw_local_release_and_has_no_global_fallback() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        assert!(registry.observe(stamp, Some(&102), Origin::Pointer));
+        let event = KeyDown {
+            shortcut: Some(Shortcut { scope: ShortcutScope::Document, repeatable: true }),
+            ..down(Key::Other)
+        };
+        assert_eq!(registry.key_down(stamp, Some(&102), "z", event, true), Route::Shortcut(ShortcutScope::Document));
+        assert_eq!(registry.key_up(stamp, Some(&102), "z", Key::Other, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.key_down(stamp, Some(&102), "z", event, false), Route::Consume);
+        assert_eq!(registry.key_down(stamp, Some(&102), "z", KeyDown { held: true, ..event }, true), Route::Consume);
+        assert_eq!(registry.open_modal(stamp, MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        assert_eq!(registry.key_down(registry.stamp(), Some(&102), "z", event, true), Route::Consume);
+        assert_eq!(registry.key_down(registry.stamp(), Some(&202), "z", event, true), Route::Consume);
+    }
+}

@@ -41,3 +41,5 @@ pub mod studio_status;
 pub mod native_input;
 
 pub mod parity_fixtures;
+
+pub mod native_focus;
