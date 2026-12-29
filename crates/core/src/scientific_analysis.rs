@@ -49,6 +49,16 @@ pub fn region_swatches(
     options: &AnalysisOptions,
     limit: usize,
 ) -> Result<Vec<RegionSwatch>, AnalysisError> {
+    region_swatches_with_ranking::<true>(width, height, rgba, encoding, options, limit)
+}
+fn region_swatches_with_ranking<const BOUNDED: bool>(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    encoding: Encoding,
+    options: &AnalysisOptions,
+    limit: usize,
+) -> Result<Vec<RegionSwatch>, AnalysisError> {
     let (sw, _, _, neutral) = admitted_dimensions(width, height, rgba, encoding, options)?;
     let roi = options.roi;
     let mut counts = std::collections::BTreeMap::<u32, (u32, u64)>::new();
@@ -78,16 +88,99 @@ pub fn region_swatches(
     if counts.is_empty() {
         return Err(AnalysisError::Empty);
     }
-    let mut ranked = counts.into_iter().collect::<Vec<_>>();
-    ranked.sort_unstable_by_key(|(rgb, (_, weight))| (std::cmp::Reverse(*weight), *rgb));
-    ranked
+    let keep = limit.clamp(1, 8);
+    rank_region_counts::<BOUNDED>(counts, keep)
         .into_iter()
-        .take(limit.clamp(1, 8))
+        .take(keep)
         .map(|(rgb, (count, weight))| {
             let (nearest, delta_e00) = crate::munsell::nearest(rgb).ok_or(AnalysisError::InvalidImageAtlas)?;
             Ok(RegionSwatch { rgb, count, weight, nearest, delta_e00 })
         })
         .collect()
+}
+
+type RegionRankEntry = (u32, (u32, u64));
+fn region_rank_key(&(rgb, (_, weight)): &RegionRankEntry) -> (std::cmp::Reverse<u64>, u32) {
+    (std::cmp::Reverse(weight), rgb)
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RegionRankWork {
+    distinct: usize,
+    peak_len: usize,
+    initial_capacity: usize,
+    final_capacity: usize,
+    growths: usize,
+    replaced: usize,
+}
+#[cfg(test)]
+std::thread_local! {
+    static REGION_RANK_PROBE:std::cell::Cell<Option<RegionRankWork>>=const{std::cell::Cell::new(None)};
+}
+#[cfg(test)]
+fn record_region_rank(work: RegionRankWork) {
+    REGION_RANK_PROBE.with(|probe| {
+        if probe.get().is_some() {
+            probe.set(Some(work));
+        }
+    });
+}
+fn rank_region_counts<const BOUNDED: bool>(
+    counts: std::collections::BTreeMap<u32, (u32, u64)>,
+    keep: usize,
+) -> Vec<RegionRankEntry> {
+    debug_assert!((1..=8).contains(&keep));
+    if !BOUNDED {
+        // Same-artifact former route, sorting every distinct interpreted RGB
+        // before the original take. Only the requested subset is published.
+        let mut ranked = counts.into_iter().collect::<Vec<_>>();
+        ranked.sort_unstable_by_key(region_rank_key);
+        #[cfg(test)]
+        record_region_rank(RegionRankWork {
+            distinct: ranked.len(),
+            peak_len: ranked.len(),
+            initial_capacity: ranked.capacity(),
+            final_capacity: ranked.capacity(),
+            ..Default::default()
+        });
+        return ranked;
+    }
+    let mut ranked: Vec<RegionRankEntry> = Vec::with_capacity(keep.min(counts.len()));
+    #[cfg(test)]
+    let mut work = RegionRankWork {
+        distinct: counts.len(),
+        initial_capacity: ranked.capacity(),
+        final_capacity: ranked.capacity(),
+        ..Default::default()
+    };
+    for entry in counts {
+        // The exact total ranking key is greatest coverage then least RGB;
+        // the count and atlas result are never an alternative sort key.
+        let key = region_rank_key(&entry);
+        let position = ranked.partition_point(|other| region_rank_key(other) < key);
+        if position >= keep {
+            continue;
+        }
+        if ranked.len() == keep {
+            // Drop the worst before inserting a winner, so a full buffer
+            // never even transiently grows beyond the requested slots.
+            let _ = ranked.pop();
+            #[cfg(test)]
+            {
+                work.replaced += 1;
+            }
+        }
+        ranked.insert(position, entry);
+        #[cfg(test)]
+        {
+            work.peak_len = work.peak_len.max(ranked.len());
+            work.growths += usize::from(work.final_capacity != ranked.capacity());
+            work.final_capacity = ranked.capacity();
+        }
+    }
+    #[cfg(test)]
+    record_region_rank(work);
+    ranked
 }
 
 /// The explicit owner of the RGB numbers. Premultiplied here specifically

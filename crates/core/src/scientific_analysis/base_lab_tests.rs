@@ -461,6 +461,153 @@ fn scientific_byte_transfer_max_opaque_source_uses_only_exact_table_lookups() {
     eprintln!("SCIENTIFIC 512x512 OPAQUE DIRECT DECODE CALLS 786432 -> 0; CHANNEL LOOKUPS 0 -> 786432");
 }
 
+fn rank_counted<R>(run: impl FnOnce() -> R) -> (R, RegionRankWork) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            REGION_RANK_PROBE.with(|p| p.set(None));
+        }
+    }
+    REGION_RANK_PROBE.with(|p| {
+        assert!(p.get().is_none());
+        p.set(Some(RegionRankWork::default()));
+    });
+    let _reset = Reset;
+    let value = run();
+    let work = REGION_RANK_PROBE.with(|p| p.get().unwrap());
+    (value, work)
+}
+fn assert_same_ranked_swatches(a: &[RegionSwatch], b: &[RegionSwatch]) {
+    assert_eq!(a, b);
+    assert!(a.iter().zip(b).all(|(a, b)| a.delta_e00.to_bits() == b.delta_e00.to_bits()));
+}
+fn assert_bounded_rank(work: RegionRankWork, distinct: usize, limit: usize) {
+    let keep = limit.clamp(1, 8).min(distinct);
+    assert_eq!(work.distinct, distinct);
+    assert_eq!(work.peak_len, keep);
+    // Instrument the actual capacity throughout insertion. No growth is
+    // permitted even on a winner replacing a full eight-entry buffer.
+    assert_eq!(work.initial_capacity, keep);
+    assert_eq!(work.final_capacity, work.initial_capacity);
+    assert_eq!(work.growths, 0);
+}
+#[test]
+fn scientific_region_rank_exact_bounded_top_eight_all_tie_and_replacement_orders() {
+    use std::collections::BTreeMap;
+    let mut comparisons = 0;
+    // All nine-entry ascending/scrambled weight patterns over three
+    // positive weights; count is deliberately NOT correlated with weight.
+    for case in 0..3u32.pow(9) {
+        let mut pattern = case;
+        let counts = (0..9u32)
+            .map(|i| {
+                let w = 1 + pattern % 3;
+                pattern /= 3;
+                (0x010101 * i, (17 - i, u64::from(w)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        for keep in [1, 3, 8] {
+            let new = rank_region_counts::<true>(counts.clone(), keep);
+            let old = rank_region_counts::<false>(counts.clone(), keep);
+            assert_eq!(new.as_slice(), &old[..keep]);
+            comparisons += 1;
+        }
+    }
+    assert_eq!(comparisons, 59049);
+
+    // Force a replacement on every subsequent entry while the buffer is
+    // already full. Pop before insert must preserve the allocation.
+    let counts = (0..512u32).map(|i| (i, (512 - i, u64::from(i) + 1))).collect::<BTreeMap<_, _>>();
+    let (actual, work) = rank_counted(|| rank_region_counts::<true>(counts.clone(), 8));
+    let (former, old_work) = rank_counted(|| rank_region_counts::<false>(counts, 8));
+    assert_eq!(actual.as_slice(), &former[..8]);
+    assert_eq!(actual.iter().map(|(rgb, _)| *rgb).collect::<Vec<_>>(), (504..512).rev().collect::<Vec<_>>());
+    assert_bounded_rank(work, 512, 8);
+    assert_eq!(work.replaced, 504);
+    assert_eq!(old_work.peak_len, 512);
+    assert!(old_work.final_capacity >= 512);
+    eprintln!("SCIENTIFIC REGION RANK 59049 EXACT TIE ORDER CONTROLS; FULL REPLACEMENTS WITHOUT GROWTH");
+}
+
+#[test]
+fn scientific_region_rank_actual_swatches_atlas_weights_and_errors_exact() {
+    let (w, h) = (17, 13);
+    let roi = Region { x: 2, y: 1, width: 11, height: 9 };
+    for encoding in [Encoding::SrgbStraightRgba8, Encoding::SrgbPremultipliedRgba8] {
+        let bytes = input(w, h, encoding, false);
+        for alpha in [AlphaPolicy::ExcludeTransparent, AlphaPolicy::CompositeOnNeutral(117)] {
+            let options = AnalysisOptions { roi, alpha, bands: vec![0.2, 0.5, 0.8] };
+            for limit in [0, 1, 3, 8, 99] {
+                let (current, work) =
+                    rank_counted(|| region_swatches(w, h, &bytes, encoding, &options, limit).unwrap());
+                let (former, old) = rank_counted(|| {
+                    region_swatches_with_ranking::<false>(w, h, &bytes, encoding, &options, limit).unwrap()
+                });
+                assert_same_ranked_swatches(&current, &former);
+                assert_bounded_rank(work, old.distinct, limit);
+                assert_eq!(old.peak_len, old.distinct);
+                assert_eq!(current.len(), limit.clamp(1, 8).min(old.distinct));
+            }
+        }
+    }
+    let actual = [255, 0, 0, 100, 255, 0, 0, 100, 0, 0, 255, 200, 0, 255, 0, 255, 125, 186, 99, 0];
+    let opt = AnalysisOptions::new(Region { x: 0, y: 0, width: 5, height: 1 });
+    let (new, work) = rank_counted(|| region_swatches(5, 1, &actual, Encoding::SrgbStraightRgba8, &opt, 8).unwrap());
+    let (old, former) = rank_counted(|| {
+        region_swatches_with_ranking::<false>(5, 1, &actual, Encoding::SrgbStraightRgba8, &opt, 8).unwrap()
+    });
+    assert_same_ranked_swatches(&new, &old);
+    assert_eq!(former.distinct, 3);
+    assert_bounded_rank(work, 3, 8);
+    // Equal exact coverage, but blue's smaller numeric RGB takes priority
+    // over red's higher sample count. Transparent hidden RGB has no rank.
+    assert_eq!(
+        new.iter().map(|e| (e.rgb, e.count, e.weight)).collect::<Vec<_>>(),
+        [(0x00ff00, 1, 255), (0x0000ff, 1, 200), (0xff0000, 2, 200)]
+    );
+
+    let clear = [255, 22, 99, 0, 0, 255, 1, 0];
+    let invalid = [0, 0, 0, 0, 2, 0, 0, 1];
+    let opt = AnalysisOptions::new(Region { x: 0, y: 0, width: 2, height: 1 });
+    for (w, h, bytes, encoding, why) in [
+        (2, 1, clear.as_slice(), Encoding::SrgbStraightRgba8, AnalysisError::Empty),
+        (2, 1, invalid.as_slice(), Encoding::SrgbPremultipliedRgba8, AnalysisError::InvalidPremultiplication),
+        (2, 1, clear.as_slice(), Encoding::DisplayP3Rgba8, AnalysisError::UnsupportedEncoding),
+        (2, 1, &clear[..7], Encoding::SrgbStraightRgba8, AnalysisError::InvalidLength),
+        (0, 0, &[], Encoding::SrgbStraightRgba8, AnalysisError::InvalidDimensions),
+    ] {
+        let (a, new) = rank_counted(|| region_swatches(w, h, bytes, encoding, &opt, 0));
+        let (b, old) = rank_counted(|| region_swatches_with_ranking::<false>(w, h, bytes, encoding, &opt, 0));
+        assert_eq!((a.unwrap_err(), b.unwrap_err()), (why, why));
+        assert_eq!(new, RegionRankWork::default());
+        assert_eq!(old, RegionRankWork::default());
+    }
+    eprintln!("SCIENTIFIC REGION RANK EXACT ATLAS IDS, SWATCH DELTA E F64 BITS, ALPHA COVERAGE AND REFUSALS");
+}
+
+#[test]
+fn scientific_region_rank_max_distinct_source_has_eight_unchanged_winners_and_no_growth() {
+    let side = 512;
+    let bytes = (0..side * side).flat_map(|i: u32| [i as u8, (i >> 8) as u8, (i >> 16) as u8, 255]).collect::<Vec<_>>();
+    let opt = AnalysisOptions::new(Region { x: 0, y: 0, width: side, height: side });
+    let (new, work) =
+        rank_counted(|| region_swatches(side, side, &bytes, Encoding::SrgbStraightRgba8, &opt, 8).unwrap());
+    let (old, former) = rank_counted(|| {
+        region_swatches_with_ranking::<false>(side, side, &bytes, Encoding::SrgbStraightRgba8, &opt, 8).unwrap()
+    });
+    assert_same_ranked_swatches(&new, &old);
+    assert_eq!(former.distinct, 262144, "all actual interpreted RGB source values survive this fixture");
+    assert_eq!(former.peak_len, 262144);
+    assert!(former.final_capacity >= 262144);
+    assert_bounded_rank(work, 262144, 8);
+    assert_eq!(work.replaced, 0, "ascending RGB already owns all equal-weight winners");
+    assert_eq!(new.iter().map(|e| e.rgb).collect::<Vec<_>>(), [0, 1, 2, 3, 0x100, 0x101, 0x102, 0x103]);
+    assert!(new.iter().all(|e| e.count == 1 && e.weight == 255));
+    eprintln!(
+        "SCIENTIFIC REGION RANK 512x512 DISTINCT ACTUAL SOURCE: PEAK RANK ENTRIES 262144 -> 8 (HISTOGRAM UNCHANGED)"
+    );
+}
+
 fn timed<R>(run: impl FnOnce() -> R) -> Duration {
     let t = Instant::now();
     black_box(run());
