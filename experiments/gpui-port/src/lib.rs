@@ -125,3 +125,6 @@ pub mod layer_focus_bridge;
 
 #[cfg(feature = "core-adapter")]
 pub mod paint_study_worker;
+
+#[cfg(feature = "core-adapter")]
+pub mod layer_controller;

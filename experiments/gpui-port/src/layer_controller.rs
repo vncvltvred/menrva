@@ -1,0 +1,821 @@
+//! UI-side custody of the serialized 2D layer worker route. The existing
+//! Driver remains the sole submit/poll consumer of DocumentWorker; this
+//! controller owns only immutable receipts, the mounted focus contribution,
+//! and one in-flight command. No session Arc, renderer weak reference, or
+//! mutable layer copy crosses this bridge.
+
+use crate::{
+    dispatch::SessionToken,
+    document_session::{Error as OwnerError, Phase, Snapshot as DocumentSnapshot, Stamp},
+    document_worker::{Command, Event, Refusal as QueueRefusal},
+    focus_accessibility::OwnerEpoch,
+    layer_focus_bridge::{self as focus, Domain, LayerActivation, LayerFocusIds, LayerMount, Surface},
+    layer_inspector_view::Ticket,
+    layer_property_editor as property, layers_panel as flat,
+    panel_focus_contribution::{Contribution, PanelStamp},
+};
+use std::{num::NonZeroU64, rc::Rc, sync::Arc};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Block {
+    Hidden,
+    Pending,
+    NotReady,
+    Stale,
+    Busy,
+    ModelUnavailable,
+    Uncertain,
+    Exhausted,
+    Focus(focus::Error),
+    Property(property::Refusal),
+}
+
+/// This small generic tracker is the actual controller's one-flight and
+/// revocation logic, independently testable without manufacturing a Stamp.
+mod protocol {
+    use super::Block;
+    use std::num::NonZeroU64;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct Key<K> {
+        serial: NonZeroU64,
+        boundary: u64,
+        pub(super) kind: K,
+    }
+    pub(super) struct Ledger<K> {
+        next: NonZeroU64,
+        boundary: u64,
+        pending: Option<Key<K>>,
+        faulted: bool,
+    }
+    impl<K: Copy + Eq> Default for Ledger<K> {
+        fn default() -> Self {
+            Self { next: NonZeroU64::MIN, boundary: 0, pending: None, faulted: false }
+        }
+    }
+    impl<K: Copy + Eq> Ledger<K> {
+        pub(super) fn pending(&self) -> bool {
+            self.pending.is_some()
+        }
+        pub(super) fn dispatch_ready(&self, key: Key<K>) -> bool {
+            !self.faulted && self.pending == Some(key) && key.boundary == self.boundary
+        }
+        pub(super) fn faulted(&self) -> bool {
+            self.faulted
+        }
+        pub(super) fn fault(&mut self) {
+            self.faulted = true;
+        }
+        pub(super) fn start(&mut self, kind: K) -> Result<Key<K>, Block> {
+            if self.faulted {
+                return Err(Block::Uncertain);
+            }
+            if self.pending() {
+                return Err(Block::Pending);
+            }
+            let key = Key { serial: self.next, boundary: self.boundary, kind };
+            let Some(next) = self.next.checked_add(1) else {
+                self.fault();
+                return Err(Block::Exhausted);
+            };
+            self.next = next;
+            self.pending = Some(key);
+            Ok(key)
+        }
+        pub(super) fn invalidate(&mut self) {
+            // A still-pending command must have its terminal receipt consumed.
+            // Revocation changes only whether its read may become presentation.
+            if let Some(boundary) = self.boundary.checked_add(1) {
+                self.boundary = boundary;
+            } else {
+                self.fault();
+            }
+        }
+        pub(super) fn complete(&mut self, key: Key<K>) -> Result<bool, Block> {
+            if self.pending != Some(key) {
+                self.fault();
+                return Err(Block::Uncertain);
+            }
+            self.pending = None;
+            Ok(!self.faulted && key.boundary == self.boundary)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn one_flight_persists_across_repeated_revocation_and_completes_once() {
+            let mut book = Ledger::default();
+            let read = book.start(1).unwrap();
+            assert_eq!(book.start(2), Err(Block::Pending));
+            assert!(book.dispatch_ready(read));
+            book.invalidate();
+            book.invalidate();
+            assert!(book.pending());
+            assert!(!book.dispatch_ready(read));
+            assert_eq!(book.complete(read), Ok(false));
+            let fresh = book.start(2).unwrap();
+            assert_ne!(read, fresh);
+            assert_eq!(book.complete(fresh), Ok(true));
+            assert_eq!(book.complete(fresh), Err(Block::Uncertain));
+            assert_eq!(book.start(3), Err(Block::Uncertain));
+        }
+        #[test]
+        fn wrong_receipt_never_clears_the_real_flight() {
+            let mut book = Ledger::default();
+            let a = book.start(1).unwrap();
+            assert_eq!(book.complete(Key { kind: 2, ..a }), Err(Block::Uncertain));
+            assert!(book.pending());
+            assert_eq!(book.complete(a), Ok(false));
+            assert!(!book.pending());
+            assert_eq!(book.start(3), Err(Block::Uncertain));
+        }
+        #[test]
+        fn counters_fail_closed_instead_of_reusing_authority() {
+            let mut book = Ledger::<u8> { next: NonZeroU64::MAX, ..Default::default() };
+            assert_eq!(book.start(1), Err(Block::Exhausted));
+            let mut other = Ledger::<u8> { boundary: u64::MAX, ..Default::default() };
+            let key = other.start(1).unwrap();
+            other.invalidate();
+            assert_eq!(other.complete(key), Ok(false));
+            assert!(other.faulted());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Expected {
+    Snapshot,
+    Layers(Stamp),
+    Edit(Stamp),
+}
+
+/// Only the driver may turn this into a worker command; dropping it without
+/// reporting that it never started leaves this controller intentionally busy.
+#[must_use = "forward to the sole worker dispatcher and consume its terminal receipt"]
+pub struct Job {
+    flight: Flight,
+    command: Operation,
+}
+enum Operation {
+    Snapshot,
+    Layers(Stamp),
+    Edit(Stamp, flat::Request),
+}
+impl Operation {
+    fn expected(&self) -> Expected {
+        match self {
+            Self::Snapshot => Expected::Snapshot,
+            Self::Layers(stamp) => Expected::Layers(*stamp),
+            Self::Edit(stamp, _) => Expected::Edit(*stamp),
+        }
+    }
+}
+#[must_use = "return the exact flight with the matching worker terminal outcome"]
+pub struct Flight {
+    origin: Rc<()>,
+    token: SessionToken,
+    key: protocol::Key<Expected>,
+}
+impl Job {
+    pub fn token(&self) -> SessionToken {
+        self.flight.token
+    }
+    /// `Flight` stays with the UI driver, not on the worker. `Command` is the
+    /// actual existing typed worker route and contains the original request.
+    /// Call `LayerController::dispatch_ready` immediately before submitting;
+    /// if denied, split only to report Unstarted without sending the command.
+    pub fn into_worker<J>(self) -> (Flight, Command<J>) {
+        let Self { flight, command } = self;
+        let command = match command {
+            Operation::Snapshot => Command::Snapshot,
+            Operation::Layers(stamp) => Command::Layers(stamp, flat::Context::Ready),
+            Operation::Edit(stamp, request) => Command::LayerAction(stamp, request, flat::Context::Ready),
+        };
+        (flight, command)
+    }
+}
+
+/// The sole transport driver must first match the actual worker ticket and
+/// current session generation, exactly as Driver::issue does. A transport
+/// error with no proof of an unstarted command is Uncertain, never a retry.
+pub enum Terminal<J, D> {
+    Matched(Result<Event<J, D>, OwnerError>),
+    Unstarted(QueueRefusal),
+    Uncertain,
+}
+
+#[derive(Debug)]
+pub enum Receipt {
+    NeedLayers,
+    LayersReady,
+    Busy,
+    ModelUnavailable,
+    /// Actual worker response, including fulfilled edit after a hidden or
+    /// retired mount. Frame/document refresh still belongs to the driver.
+    Action {
+        stamp: Stamp,
+        outcome: flat::Outcome,
+        current_mount: bool,
+    },
+    OwnerRefused(OwnerError),
+    Unstarted(QueueRefusal),
+    Revoked,
+    Uncertain,
+}
+
+struct Presented {
+    stamp: Stamp,
+    snapshot: Arc<flat::Snapshot>,
+    publication: NonZeroU64,
+}
+enum State {
+    Hidden,
+    NeedSnapshot,
+    NeedLayers(Stamp),
+    Ready(Presented),
+    ModelUnavailable,
+    Faulted,
+}
+
+/// Shell-owned publication handoff. Retain carries the same mounted control
+/// and central contribution; never mint another contribution on a frame-only
+/// render. Publish carries the contribution exactly once.
+pub enum Mounted {
+    Publish { mount: Rc<LayerMount>, contribution: Option<Contribution<LayerActivation>> },
+    Retain(Rc<LayerMount>),
+}
+
+pub struct LayerController {
+    origin: Rc<()>,
+    token: SessionToken,
+    ledger: protocol::Ledger<Expected>,
+    state: State,
+    owner: Option<OwnerEpoch>,
+    last_owner: Option<OwnerEpoch>,
+    focus: Option<LayerFocusIds>,
+    mounted: Option<Rc<LayerMount>>,
+    publication: u64,
+    closed: bool,
+}
+impl LayerController {
+    pub fn new(token: SessionToken) -> Self {
+        Self {
+            origin: Rc::new(()),
+            token,
+            ledger: protocol::Ledger::default(),
+            state: State::Hidden,
+            owner: None,
+            last_owner: None,
+            focus: None,
+            mounted: None,
+            publication: 0,
+            closed: false,
+        }
+    }
+    pub fn token(&self) -> SessionToken {
+        self.token
+    }
+    pub fn pending(&self) -> bool {
+        self.ledger.pending()
+    }
+    pub fn has_view(&self) -> bool {
+        matches!(self.state, State::Ready(_)) && !self.pending()
+    }
+
+    /// The shell allocates a fresh globally unique owner on remount; it
+    /// cannot reattach a detached pane using the old epoch. Initial show
+    /// or replacement always requires an actual worker document/layer read.
+    pub fn show(&mut self, owner: OwnerEpoch) -> Result<(), Block> {
+        self.check_life()?;
+        if self.owner == Some(owner) {
+            return Ok(());
+        }
+        if self.last_owner.is_some_and(|old| owner <= old) {
+            return Err(Block::Stale);
+        }
+        self.hide_inner();
+        self.owner = Some(owner);
+        self.last_owner = Some(owner);
+        self.focus = Some(LayerFocusIds::new(owner, Domain::Artwork));
+        self.state = State::NeedSnapshot;
+        Ok(())
+    }
+    pub fn hide(&mut self) {
+        if self.owner.is_some() {
+            self.hide_inner();
+        }
+    }
+    /// Retirement never abandons a claimed edit. `complete` still accepts
+    /// the exact old flight, but no result can reopen this controller.
+    pub fn retire(&mut self) {
+        self.hide_inner();
+        self.closed = true;
+    }
+    fn hide_inner(&mut self) {
+        self.ledger.invalidate();
+        self.drop_mount();
+        if let Some(mut ids) = self.focus.take() {
+            ids.retire();
+        }
+        self.owner = None;
+        if !self.ledger.faulted() {
+            self.state = State::Hidden;
+        }
+    }
+    fn drop_mount(&mut self) {
+        if let Some(mount) = self.mounted.take() {
+            mount.retire();
+        }
+    }
+    fn check_life(&self) -> Result<(), Block> {
+        if self.closed {
+            return Err(Block::Hidden);
+        }
+        if self.ledger.faulted() || matches!(self.state, State::Faulted) {
+            return Err(Block::Uncertain);
+        }
+        Ok(())
+    }
+    fn fresh_required(&mut self) {
+        self.drop_mount();
+        if self.ledger.faulted() {
+            self.state = State::Faulted;
+        } else if self.owner.is_some() && !self.closed {
+            self.state = State::NeedSnapshot;
+        } else {
+            self.state = State::Hidden;
+        }
+    }
+    fn fault(&mut self) {
+        self.ledger.fault();
+        self.drop_mount();
+        self.state = State::Faulted;
+    }
+    /// Invoke on any input/editor admission, history/other layer effect,
+    /// document recovery, changed geometry eligibility, or explicit refresh.
+    /// A no-pixel input still invalidates the worker inspector. Do not infer
+    /// continued validity from an unchanged revision or a renderer frame.
+    pub fn invalidate(&mut self) {
+        self.ledger.invalidate();
+        self.fresh_required();
+    }
+
+    fn job(&mut self, command: Operation) -> Result<Job, Block> {
+        let key = self.ledger.start(command.expected())?;
+        Ok(Job { flight: Flight { origin: Rc::clone(&self.origin), token: self.token, key }, command })
+    }
+    pub fn next(&mut self, context: flat::Context) -> Result<Option<Job>, Block> {
+        self.check_life()?;
+        if self.pending() {
+            return Err(Block::Pending);
+        }
+        if self.owner.is_none() {
+            return Ok(None);
+        }
+        if context != flat::Context::Ready {
+            self.invalidate();
+            return Err(Block::Busy);
+        }
+        match self.state {
+            State::NeedSnapshot => self.job(Operation::Snapshot).map(Some),
+            State::NeedLayers(stamp) => self.job(Operation::Layers(stamp)).map(Some),
+            State::Ready(_) | State::Hidden => Ok(None),
+            State::ModelUnavailable => Err(Block::ModelUnavailable),
+            State::Faulted => Err(Block::Uncertain),
+        }
+    }
+
+    /// Recheck the originating controller and latest UI gate just before
+    /// the sole driver's actual worker submission. A delayed, not-yet-sent
+    /// action invalidated by input/hiding never becomes a claimed command.
+    /// Return its exact Flight as Unstarted instead. Once submitted the
+    /// driver must consume the terminal receipt even if the pane is gone.
+    pub fn dispatch_ready(&self, job: &Job, context: flat::Context) -> Result<(), Block> {
+        self.check_life()?;
+        if !Rc::ptr_eq(&job.flight.origin, &self.origin)
+            || job.token() != self.token
+            || !self.ledger.dispatch_ready(job.flight.key)
+        {
+            return Err(Block::Stale);
+        }
+        if self.owner.is_none() {
+            return Err(Block::Hidden);
+        }
+        if context != flat::Context::Ready {
+            return Err(Block::Busy);
+        }
+        Ok(())
+    }
+
+    /// Central focus after-redeem or validated local composite route only.
+    /// Reject a different panel publication before changing the current one.
+    /// Retire its original mount BEFORE handing the sealed action to the
+    /// transport; neither an offered nor accepted command is a document edit.
+    pub fn edit(&mut self, mount: PanelStamp, ticket: Ticket, context: flat::Context) -> Result<Job, Block> {
+        self.check_life()?;
+        if self.pending() {
+            return Err(Block::Pending);
+        }
+        if !self.mounted.as_ref().is_some_and(|live| live.stamp() == mount) {
+            return Err(Block::Stale);
+        }
+        let State::Ready(presented) = &self.state else {
+            return Err(Block::NotReady);
+        };
+        let stamp = presented.stamp;
+        if context != flat::Context::Ready {
+            self.invalidate();
+            return Err(Block::Busy);
+        }
+        let Ticket::Artwork(request) = ticket else {
+            self.invalidate();
+            return Err(Block::ModelUnavailable);
+        };
+        // No UI state survives which could turn another button from the same
+        // receipt into a second action, even if the worker does not start.
+        self.fresh_required();
+        self.job(Operation::Edit(stamp, request))
+    }
+
+    pub fn complete<J, D>(&mut self, flight: Flight, terminal: Terminal<J, D>) -> Receipt {
+        if !Rc::ptr_eq(&flight.origin, &self.origin) || flight.token != self.token {
+            self.fault();
+            return Receipt::Uncertain;
+        }
+        let current = match self.ledger.complete(flight.key) {
+            Ok(current) => current && self.owner.is_some() && !self.closed,
+            Err(_) => {
+                self.fault();
+                return Receipt::Uncertain;
+            }
+        };
+        match terminal {
+            Terminal::Uncertain => {
+                self.fault();
+                Receipt::Uncertain
+            }
+            Terminal::Unstarted(reason) => {
+                self.fresh_required();
+                Receipt::Unstarted(reason)
+            }
+            Terminal::Matched(Err(error)) => {
+                if current && matches!(&error, OwnerError::Layers(flat::Disabled::ModelRequiresScope)) {
+                    self.state = State::ModelUnavailable;
+                    return Receipt::ModelUnavailable;
+                }
+                self.fresh_required();
+                Receipt::OwnerRefused(error)
+            }
+            Terminal::Matched(Ok(event)) => match (flight.key.kind, event) {
+                (Expected::Snapshot, Event::Snapshot(snapshot)) if snapshot.stamp.token() == self.token => {
+                    if !current {
+                        return Receipt::Revoked;
+                    }
+                    if !ready(&snapshot) {
+                        self.fresh_required();
+                        return Receipt::Busy;
+                    }
+                    self.state = State::NeedLayers(snapshot.stamp);
+                    Receipt::NeedLayers
+                }
+                (Expected::Layers(expected), Event::Layers { stamp, snapshot }) if stamp == expected => {
+                    if !current {
+                        return Receipt::Revoked;
+                    }
+                    if snapshot.model_unsupported() {
+                        self.state = State::ModelUnavailable;
+                        return Receipt::ModelUnavailable;
+                    }
+                    let Some(publication) = self.publication.checked_add(1).and_then(NonZeroU64::new) else {
+                        self.fault();
+                        return Receipt::Uncertain;
+                    };
+                    self.publication = publication.get();
+                    self.state = State::Ready(Presented { stamp, snapshot, publication });
+                    Receipt::LayersReady
+                }
+                (Expected::Edit(before), Event::LayerAction { stamp, outcome })
+                    if stamp.token() == self.token && (outcome != flat::Outcome::Applied || stamp != before) =>
+                {
+                    self.fresh_required();
+                    // Even after hiding/revocation, the claimed worker result
+                    // remains real. Caller may schedule the actual frame/read;
+                    // no stale panel is allowed to display it optimistically.
+                    Receipt::Action { stamp, outcome, current_mount: current }
+                }
+                _ => {
+                    self.fault();
+                    Receipt::Uncertain
+                }
+            },
+        }
+    }
+
+    /// Called once per accepted real layer publication. Same-publication
+    /// frame-only renders retain this Rc and the central focus contribution.
+    /// On a shell ownership/eligibility transition call hide/show or invalidate
+    /// before requesting another mount. No action can mount from pending work.
+    pub fn mount(&mut self, surface: Surface<'_>, include_properties: bool) -> Result<Mounted, Block> {
+        self.check_life()?;
+        if self.pending() {
+            return Err(Block::Pending);
+        }
+        if !surface.visible || !surface.geometry.interactive {
+            self.hide();
+            return Err(Block::Hidden);
+        }
+        let State::Ready(presented) = &self.state else {
+            return Err(Block::NotReady);
+        };
+        let owner = self.owner.ok_or(Block::Hidden)?;
+        let panel = PanelStamp { owner, publication: presented.publication };
+        if let Some(current) = self.mounted.as_ref() {
+            if current.stamp() == panel {
+                return Ok(Mounted::Retain(Rc::clone(current)));
+            }
+            return Err(Block::Stale);
+        }
+        let detached = if include_properties {
+            Some(property::artwork_detached(surface.namespace, &presented.snapshot).map_err(Block::Property)?)
+        } else {
+            None
+        };
+        let ids = self.focus.as_mut().ok_or(Block::Hidden)?;
+        let focus::Prepared { mount, contribution } =
+            ids.artwork(panel, surface, &presented.snapshot, detached).map_err(Block::Focus)?;
+        let mount = Rc::new(mount);
+        self.mounted = Some(Rc::clone(&mount));
+        Ok(Mounted::Publish { mount, contribution })
+    }
+}
+
+fn ready(snapshot: &DocumentSnapshot) -> bool {
+    let busy = &snapshot.busy;
+    snapshot.phase == Phase::Active
+        && busy.queued.0 == 0
+        && busy.returned_actions == 0
+        && !busy.input_unsettled
+        && !busy.editor_open
+        && busy.export_stage.is_empty()
+        && busy.canvas_error.is_none()
+}
+
+#[cfg(test)]
+mod worker_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use crate::{
+        app_actions::DirectCoreOnly,
+        dispatch::{Progress, Request},
+        document_session::{HostWork, Leave, Next, Start},
+        document_worker::{Config, DocumentWorker, Outcome},
+        focus_accessibility::Scope,
+        layer_inspector_view::Geometry,
+    };
+    use menrva_core::ArtworkStore;
+    use std::{
+        convert::Infallible,
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    type Worker = DocumentWorker<Infallible, Infallible>;
+    type Work = Command<Infallible>;
+    type WorkerEvent = Event<Infallible, Infallible>;
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn fixture() -> (Scratch, Worker, SessionToken) {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "menrva-layer-controller-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let scratch = Scratch(root);
+        let locks = scratch.0.join("open");
+        fs::create_dir(&locks).unwrap();
+        let store = ArtworkStore::open(scratch.0.join("gallery").into_os_string().into_string().unwrap());
+        let mut worker =
+            DocumentWorker::spawn(Config { store, locks, capacity: 2, request_limit: 2, weight_limit: 8 }, || {
+                DirectCoreOnly
+            })
+            .unwrap();
+        let Terminal::Matched(Ok(Event::Opened(token))) =
+            issue(&mut worker, None, Command::Open(Start::New { width: 27, height: 19 }))
+        else {
+            panic!("actual worker failed to open")
+        };
+        (scratch, worker, token)
+    }
+    fn issue(worker: &mut Worker, origin: Option<SessionToken>, command: Work) -> Terminal<Infallible, Infallible> {
+        let ticket = worker.ticket();
+        assert_eq!(ticket.generation(), origin);
+        if let Err((reason, _)) = worker.submit(ticket, command) {
+            return Terminal::Unstarted(reason);
+        }
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(reply) = worker.poll().unwrap() {
+                assert_eq!(reply.ticket, ticket);
+                assert_eq!(reply.current, worker.ticket().generation());
+                return match reply.outcome {
+                    Outcome::Ran(result) => Terminal::Matched(result),
+                    Outcome::Returned(reason, _) => Terminal::Unstarted(reason),
+                };
+            }
+            assert!(Instant::now() < end, "worker receipt missing");
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+    fn raw(worker: &mut Worker, token: SessionToken, command: Work) -> WorkerEvent {
+        let Terminal::Matched(Ok(event)) = issue(worker, Some(token), command) else {
+            panic!("raw worker route failed")
+        };
+        event
+    }
+    fn drive(worker: &mut Worker, controller: &mut LayerController, job: Job) -> Receipt {
+        controller.dispatch_ready(&job, flat::Context::Ready).unwrap();
+        let token = job.token();
+        let (flight, command) = job.into_worker::<Infallible>();
+        controller.complete(flight, issue(worker, Some(token), command))
+    }
+    fn refresh(worker: &mut Worker, controller: &mut LayerController) {
+        let job = controller.next(flat::Context::Ready).unwrap().unwrap();
+        assert!(matches!(drive(worker, controller, job), Receipt::NeedLayers));
+        let job = controller.next(flat::Context::Ready).unwrap().unwrap();
+        assert!(matches!(drive(worker, controller, job), Receipt::LayersReady));
+        assert!(controller.has_view());
+    }
+    fn owner(n: u64) -> OwnerEpoch {
+        OwnerEpoch(NonZeroU64::new(n).unwrap())
+    }
+    fn surface() -> Surface<'static> {
+        Surface {
+            namespace: "worker-layer",
+            geometry: Geometry::new(300.0),
+            scope: Scope::Workspace,
+            tab_base: 100,
+            visible: true,
+            blend_expanded: true,
+        }
+    }
+    fn view(controller: &LayerController) -> &Presented {
+        let State::Ready(snapshot) = &controller.state else { panic!("no real view") };
+        snapshot
+    }
+    fn mount(controller: &mut LayerController) -> Rc<LayerMount> {
+        let Mounted::Publish { mount, contribution: Some(_) } = controller.mount(surface(), true).unwrap() else {
+            panic!("expected fresh contribution")
+        };
+        mount
+    }
+    fn close(worker: &mut Worker, token: SessionToken) {
+        assert!(matches!(raw(worker, token, Command::BeginRetirement), Event::Draining));
+        assert!(matches!(raw(worker, token, Command::Advance), Event::Progress(Progress::Executed)));
+        let Event::Reviewing(stamp) = raw(worker, token, Command::FinishRetirement) else { panic!("missing review") };
+        assert!(matches!(
+            raw(worker, token, Command::Commit(stamp, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled)),
+            Event::Committed { next: None, .. }
+        ));
+        assert!(matches!(issue(worker, None, Command::Stop), Terminal::Matched(Ok(Event::Stopped))));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !worker.try_join().unwrap() {
+            assert!(Instant::now() < end);
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn actual_worker_edit_retires_mount_and_requires_fresh_real_snapshot() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(5)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let initial = view(&controller).snapshot.clone();
+        let start = initial.rows().count();
+        let first = mount(&mut controller);
+        assert!(matches!(controller.mount(surface(),true),Ok(Mounted::Retain(again)) if Rc::ptr_eq(&first,&again)));
+        // Actual sealed worker-issued request; this unit test models the root
+        // calling edit after its real focus redemption, not native pointer UI.
+        let ticket = Ticket::Artwork(initial.panel_request(flat::PanelAction::AddPaint).unwrap());
+        let delayed = Ticket::Artwork(initial.panel_request(flat::PanelAction::AddPaint).unwrap());
+        let job = controller.edit(first.stamp(), ticket, flat::Context::Ready).unwrap();
+        assert!(controller.pending());
+        assert!(!controller.has_view());
+        assert!(matches!(controller.mount(surface(), true), Err(Block::Pending)));
+        assert!(matches!(controller.edit(first.stamp(), delayed, flat::Context::Ready), Err(Block::Pending)));
+        assert_eq!(initial.rows().count(), start);
+        assert!(matches!(
+            drive(&mut worker, &mut controller, job),
+            Receipt::Action { outcome: flat::Outcome::Applied, current_mount: true, .. }
+        ));
+        assert!(!controller.has_view());
+        assert!(matches!(controller.mount(surface(), true), Err(Block::NotReady)));
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).snapshot.rows().count(), start + 1);
+        let next = mount(&mut controller);
+        assert_ne!(next.stamp(), first.stamp());
+        let stale = Ticket::Artwork(initial.panel_request(flat::PanelAction::AddPaint).unwrap());
+        assert!(matches!(controller.edit(first.stamp(), stale, flat::Context::Ready), Err(Block::Stale)));
+        assert!(controller.has_view());
+        // A no-pixel input also stops the original bank (even if stamp equal).
+        controller.invalidate();
+        assert!(matches!(raw(&mut worker, token, Command::Input(Request::Tick(1.0))), Event::Input(Ok(()))));
+        assert!(matches!(raw(&mut worker, token, Command::Advance), Event::Progress(Progress::Executed)));
+        refresh(&mut worker, &mut controller);
+        assert_ne!(view(&controller).snapshot.key(), initial.key());
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[test]
+    fn hidden_claimed_edit_keeps_real_terminal_result_but_never_remounts() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(10)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let initial = view(&controller).snapshot.clone();
+        let first = mount(&mut controller);
+        let request = Ticket::Artwork(initial.panel_request(flat::PanelAction::AddPaint).unwrap());
+        let job = controller.edit(first.stamp(), request, flat::Context::Ready).unwrap();
+        controller.dispatch_ready(&job, flat::Context::Ready).unwrap();
+        let (flight, command) = job.into_worker::<Infallible>();
+        let ticket = worker.ticket();
+        worker.submit(ticket, command).unwrap_or_else(|(e, _)| panic!("submission failed: {e:?}"));
+        controller.hide();
+        assert!(controller.pending());
+        // Poll the actual original receipt even after the drawer closes.
+        let end = Instant::now() + Duration::from_secs(15);
+        let terminal = loop {
+            if let Some(reply) = worker.poll().unwrap() {
+                assert_eq!(reply.ticket, ticket);
+                assert_eq!(reply.current, Some(token));
+                break match reply.outcome {
+                    Outcome::Ran(result) => Terminal::Matched(result),
+                    Outcome::Returned(reason, _) => Terminal::Unstarted(reason),
+                };
+            }
+            assert!(Instant::now() < end);
+            thread::park_timeout(Duration::from_millis(1));
+        };
+        assert!(matches!(
+            controller.complete(flight, terminal),
+            Receipt::Action { outcome: flat::Outcome::Applied, current_mount: false, .. }
+        ));
+        assert!(!controller.has_view());
+        assert!(controller.next(flat::Context::Ready).unwrap().is_none());
+        assert!(matches!(controller.show(owner(10)), Err(Block::Stale)));
+        controller.show(owner(11)).unwrap();
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).snapshot.rows().count(), initial.rows().count() + 1);
+        mount(&mut controller);
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[test]
+    fn unstarted_and_uncertain_never_replay_or_remint() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(15)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let initial = view(&controller).snapshot.clone();
+        let first = mount(&mut controller);
+        let ticket = Ticket::Artwork(initial.panel_request(flat::PanelAction::AddPaint).unwrap());
+        let job = controller.edit(first.stamp(), ticket, flat::Context::Ready).unwrap();
+        controller.hide();
+        assert!(matches!(controller.dispatch_ready(&job, flat::Context::Ready), Err(Block::Stale)));
+        let (flight, _command) = job.into_worker::<Infallible>();
+        // The test driver explicitly didn't submit the revoked command; only that
+        // known condition admits Unstarted. No automatic edit retry.
+        assert!(matches!(
+            controller.complete::<Infallible, Infallible>(flight, Terminal::Unstarted(QueueRefusal::Cancelled)),
+            Receipt::Unstarted(QueueRefusal::Cancelled)
+        ));
+        controller.show(owner(16)).unwrap();
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).snapshot.rows().count(), initial.rows().count());
+        let next = mount(&mut controller);
+        let request = Ticket::Artwork(view(&controller).snapshot.panel_request(flat::PanelAction::AddPaint).unwrap());
+        let job = controller.edit(next.stamp(), request, flat::Context::Ready).unwrap();
+        let (flight, _command) = job.into_worker::<Infallible>();
+        assert!(matches!(
+            controller.complete::<Infallible, Infallible>(flight, Terminal::Uncertain),
+            Receipt::Uncertain
+        ));
+        assert!(matches!(controller.next(flat::Context::Ready), Err(Block::Uncertain)));
+        assert!(matches!(controller.show(owner(17)), Err(Block::Uncertain)));
+        controller.retire();
+        close(&mut worker, token);
+    }
+}
