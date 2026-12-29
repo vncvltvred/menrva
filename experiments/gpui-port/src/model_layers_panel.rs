@@ -501,6 +501,7 @@ impl Snapshot {
             let kind = match row.kind {
                 Kind::Group => "group",
                 Kind::Mask => "mask",
+                Kind::Paint if row.has_mixed_content() => "Mixed content layer",
                 Kind::Paint if row.text => "text layer",
                 Kind::Paint if row.filter.is_some() => "filter layer",
                 Kind::Paint if row.plugin_kind.is_some() => "plugin layer",

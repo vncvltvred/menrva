@@ -71,6 +71,16 @@ pub struct LayerRow {
     pub label: Option<u32>,
 }
 
+impl LayerRow {
+    /// Stored paint-layer content flags are not a priority list. A row
+    /// reporting multiple data owners gets one explicit ambiguous label;
+    /// this method never changes the layer or its existing admission.
+    pub(crate) fn has_mixed_content(&self) -> bool {
+        self.kind == Kind::Paint
+            && u8::from(self.text) + u8::from(self.plugin_kind.is_some()) + u8::from(self.filter.is_some()) > 1
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BlendChoice {
     pub id: u32,
@@ -340,6 +350,7 @@ impl Snapshot {
             let kind = match row.kind {
                 Kind::Group => "Group",
                 Kind::Mask => "Mask",
+                Kind::Paint if row.has_mixed_content() => "Mixed content layer",
                 Kind::Paint if row.text => "Text layer",
                 Kind::Paint if row.filter.is_some() => "Filter layer",
                 Kind::Paint if row.plugin_kind.is_some() => "Plugin layer",

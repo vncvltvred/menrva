@@ -258,6 +258,7 @@ fn row_title(kind: flat::Kind, data: &flat::LayerRow) -> &'static str {
     match kind {
         flat::Kind::Group => "Group",
         flat::Kind::Mask => "Mask",
+        flat::Kind::Paint if data.has_mixed_content() => "Mixed content layer",
         flat::Kind::Paint if data.text => "Text",
         flat::Kind::Paint if data.plugin_kind.is_some() => "Plugin",
         flat::Kind::Paint if data.filter.is_some() => "Filter",
@@ -1327,6 +1328,54 @@ mod tests {
         assert!(retained_row.details.ends_with("Text data retained; text editor unavailable"));
         assert_eq!(*source.calls.lock().unwrap(), 0);
         assert!(source.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn visual_and_semantic_kind_agree_for_every_stored_content_combination() {
+        let artwork = ArtworkSpy::new();
+        let meshes = ModelSpy::new();
+        let mut flat = flat::Inspector::new(&artwork).unwrap();
+        let mut material = model::Inspector::new(&meshes).unwrap();
+        for bits in 0u8..8 {
+            let mut row = layer(1, "Text Vector Shape", flat::Kind::Paint, 0, None);
+            row.text = bits & 1 != 0;
+            row.plugin_kind = (bits & 2 != 0).then_some(VECTOR_LAYER_KIND.into());
+            row.filter = (bits & 4 != 0).then_some("Actual filter".into());
+            assert_eq!(row.has_mixed_content(), bits.count_ones() > 1);
+            artwork.state.lock().unwrap().rows = vec![row.clone()];
+            meshes.state.lock().unwrap().layers = vec![row];
+            let (visible, semantic) = match bits {
+                0 => ("Paint", "Paint layer"),
+                1 => ("Text", "Text layer"),
+                2 => ("Plugin", "Plugin layer"),
+                4 => ("Filter", "Filter layer"),
+                _ => ("Mixed content layer", "Mixed content layer"),
+            };
+            let flat_plan = artwork_view("dock", Geometry::new(264.0), flat.refresh(flat::Context::Ready).unwrap());
+            let selected = flat_plan.blocks[0].children.iter().find(|b| b.emphasis == Emphasis::Current).unwrap();
+            assert!(selected.details.starts_with(&format!("{visible} · ")));
+            assert!(selected.accessible.contains(&format!(", {semantic}, level ")));
+            if bits.count_ones() > 1 {
+                assert!(selected.details.ends_with("Multiple stored content types; content editing unavailable"));
+                assert!(selected.accessible.ends_with("Multiple stored content types; content editing unavailable"));
+            }
+            // Existing shared model row renderer must agree with its own
+            // semantic row label too, without changing material admission.
+            let model_plan = model_view("dock", Geometry::new(264.0), material.refresh(flat::Context::Ready).unwrap());
+            let selected = model_plan
+                .blocks
+                .iter()
+                .flat_map(|part| &part.children)
+                .flat_map(|stack| &stack.children)
+                .find(|b| b.emphasis == Emphasis::Current)
+                .unwrap();
+            let semantic = if bits.count_ones() > 1 { semantic.to_owned() } else { semantic.to_ascii_lowercase() };
+            assert!(selected.details.starts_with(&format!("{visible} · ")));
+            assert!(selected.accessible.contains(&format!(", {semantic}, Color channel")));
+            assert!(selected.controls.iter().any(|c| c.id.ends_with("-rename") && c.disabled.is_some()));
+        }
+        assert!(artwork.requests.lock().unwrap().is_empty());
+        assert_eq!(*meshes.calls.lock().unwrap(), 0);
     }
 
     #[test]
