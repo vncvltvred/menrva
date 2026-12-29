@@ -2723,7 +2723,7 @@ impl Document {
     /// A private group hides its contents, and a mask of a private paint layer cannot show
     /// independently. A private mask of a public paint layer, however, is a distinct private
     /// input: its effect must not be baked into a public raster.
-    fn effective_raster_private(&self, id: LayerId) -> Option<bool> {
+    pub fn effective_raster_private(&self, id: LayerId) -> Option<bool> {
         let l = self.layer(id)?;
         if l.private || self.mask_owner(id).is_some_and(|owner| self.layer(owner).is_some_and(|l| l.private)) {
             return Some(true);

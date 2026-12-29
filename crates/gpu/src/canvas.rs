@@ -19485,6 +19485,74 @@ impl Canvas {
         Ok(())
     }
 
+    /// Stages the exact pixels of a new, not-yet-published ordinary
+    /// layer. The zeroed backdrop and upload are on the same encoder
+    /// as the first mandatory readback proof; every ROI strip is
+    /// verified byte-for-byte. Never insert, replace or dirty a native
+    /// layer until its own complete upload has succeeded.
+    pub fn upload_new_layer_part_proved(
+        &mut self,
+        gpu: &Gpu,
+        id: LayerId,
+        rect: IRect,
+        part: &[u8],
+    ) -> Result<(), GpuError> {
+        if id.0 == 0
+            || self.oil_material_reserved_plane(id)
+            || self.layers.contains_key(&id)
+            || self.parked.contains_key(&id)
+            || self.stores.contains_key(&id)
+            || self.versions.contains_key(&id)
+            || self.layer_put_pending(Some(id))
+        {
+            return Err(GpuError::Failed("Selection copy destination is not new".into())); // i18n: literal
+        }
+        let expected = (rect.width() as usize).checked_mul(rect.height() as usize).and_then(|n| n.checked_mul(4));
+        if rect.is_empty() || rect.intersect(self.full()) != rect || expected != Some(part.len()) {
+            return Err(GpuError::Readback("Selection copy rectangle does not fit".into())); // i18n: literal
+        }
+        let rows =
+            rendered_strip_rows(rect.width(), rect.height(), READ_STRIP_BYTES, gpu.device.limits().max_buffer_size)
+                .ok_or_else(|| GpuError::Readback("No room for a proved selection copy row".into()))?; // i18n: literal
+        let layer = gpu.checked(|| -> Result<LayerGpu, GpuError> {
+            let texture = texture(gpu, "selection copy staging", self.width, self.height, LAYER_FORMAT); // i18n: literal — GPU label
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let row = rect.width() as usize * 4;
+            let mut y = rect.y0;
+            while y < rect.y1 {
+                let to = y.saturating_add(i32::try_from(rows).unwrap_or(i32::MAX)).min(rect.y1);
+                let strip = IRect::new(rect.x0, y, rect.x1, to);
+                let from = (y - rect.y0) as usize * row;
+                let end = (to - rect.y0) as usize * row;
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("selection copy upload"), // i18n: literal — GPU label
+                });
+                if y == rect.y0 {
+                    drop(render_pass(
+                        &mut encoder,
+                        "selection copy clear", // i18n: literal — GPU label
+                        &view,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    ));
+                }
+                let buffer = self
+                    .upload(gpu, &mut encoder, &texture, strip, part, from, row)
+                    .ok_or_else(|| GpuError::Readback("Selection copy upload was not encoded".into()))?; // i18n: literal
+                let produced = start_reading_part_in(gpu, &texture, strip, Some(encoder), true).pixels();
+                self.uploads.give_back(buffer);
+                if part.get(from..end) != Some(produced?.as_slice()) {
+                    return Err(GpuError::Readback("Selection copy upload bytes do not match".into())); // i18n: literal
+                }
+                y = to;
+            }
+            Ok(LayerGpu { texture, view })
+        })??;
+        self.layers.insert(id, layer);
+        self.touched(id);
+        self.invalidate();
+        Ok(())
+    }
+
     /// [`Canvas::upload_layer`] for a layer as just made (clear): of `rgba`, the canvas's size,
     /// only `painted` is sent (where it isn't clear; none: nothing is). Not an undo step.
     pub fn upload_layer_painted(
@@ -23951,6 +24019,45 @@ fn start_reading_part_in(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_new_selection_copy_upload_is_proved_before_install_and_never_replaces_existing_owner() {
+        use super::{Canvas, IRect};
+        use crate::Gpu;
+        use menrva_engine::document::{Document, LayerId};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut doc = Document::new(16, 16);
+        let source = doc.current();
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        let red = [255, 0, 0, 255].repeat(16 * 16);
+        canvas.put_layer(source, red.clone());
+        canvas.render(&gpu, &mut doc, None);
+        let next = doc.clone().add_layer();
+        let rect = IRect::new(3, 4, 9, 10);
+        let part = [7, 17, 39, 128].repeat(6 * 6);
+        let history = canvas.history_at();
+        assert!(canvas.upload_new_layer_part_proved(&gpu, LayerId(0), rect, &part).is_err());
+        assert!(canvas.upload_new_layer_part_proved(&gpu, source, rect, &part).is_err());
+        assert!(canvas.upload_new_layer_part_proved(&gpu, next, rect, &part[..4]).is_err());
+        gpu.refuse_work(true);
+        let refused = canvas.upload_new_layer_part_proved(&gpu, next, rect, &part);
+        gpu.refuse_work(false);
+        assert!(refused.is_err());
+        assert!(!canvas.layer_on_gpu(next));
+        assert_eq!(canvas.layer_version(next), 0);
+        assert_eq!(canvas.history_at(), history);
+        assert_eq!(canvas.read_layer(&gpu, source).unwrap(), red);
+        canvas.upload_new_layer_part_proved(&gpu, next, rect, &part).unwrap();
+        let wanted: Vec<u8> = (0..16 * 16)
+            .flat_map(
+                |i| if (3..9).contains(&(i % 16)) && (4..10).contains(&(i / 16)) { [7, 17, 39, 128] } else { [0; 4] },
+            )
+            .collect();
+        assert_eq!(canvas.read_layer(&gpu, next).unwrap(), wanted);
+        assert_eq!(canvas.read_layer(&gpu, source).unwrap(), red);
+        assert_eq!(canvas.history_at(), history);
+        assert_eq!(gpu.errors(), 0);
+    }
+
     #[test]
     fn native_history_boundary_retires_only_dependent_undo_or_redo_and_invalidates_packing() {
         use super::Canvas;

@@ -40,6 +40,77 @@ fn middle(img: &ThumbnailImage) -> [u8; 4] {
 }
 
 #[test]
+fn actual_selection_copy_keeps_source_effective_privacy_in_public_frames_and_gallery() {
+    use crate::SelectionJoin;
+    use crate::history_size_tests::{folder, text};
+    let gpu = Gpu::headless().expect("native Selection Copy privacy custody requires GPU"); // i18n: literal
+    for case in 0..4 {
+        let s = new_canvas(&gpu, 32, 32);
+        let public = picture(&s, [0, 0, 255, 255], false);
+        let red = picture(&s, [255, 0, 0, 255], matches!(case, 0 | 3));
+        let source = if case == 2 {
+            let blank = s.add_layer();
+            let group = s.combine_down(blank).unwrap();
+            assert!(s.shared.lock().doc.set_private(LayerId(group), true));
+            assert!(!marker(&s, red));
+            red
+        } else if case == 3 {
+            let mask = s.add_mask(red).unwrap();
+            assert!(!marker(&s, mask));
+            mask
+        } else {
+            red
+        };
+        let private = case != 1;
+        assert!(s.select_layer(source));
+        assert_eq!(s.shared.lock().doc.effective_raster_private(LayerId(source)), Some(private));
+        s.select_shape(false, 0., 0., 32., 32., SelectionJoin::Add);
+        let before = snapshot(&s);
+        let public_before = s.time_lapse_frame(32).unwrap();
+        assert_eq!(middle(&public_before), if private { [0, 0, 255, 255] } else { [255, 0, 0, 255] });
+        let copy = s.copy_selection_to_layer().expect("native proved private selection copy"); // i18n: literal
+        assert_ne!(copy, 0);
+        let expected = if case == 3 { [255; 4] } else { [255, 0, 0, 255] };
+        let copied = snapshot(&s);
+        assert_eq!(copied.undo, before.undo + 1);
+        assert_eq!(copied.doc.current(), LayerId(copy));
+        assert_eq!(copied.doc.effective_raster_private(LayerId(copy)), Some(private));
+        assert_eq!(marker(&s, copy), private);
+        assert!(!marker(&s, public));
+        assert_eq!(copied.pixels.iter().find(|row| row.0 == LayerId(copy)).unwrap().1, expected.repeat(32 * 32));
+        assert_eq!(s.time_lapse_frame(32).unwrap(), public_before);
+        assert!(s.undo().is_some());
+        let restored = snapshot(&s);
+        let mut old_doc = before.doc.clone();
+        old_doc.keep_ids_from(&restored.doc);
+        assert_eq!(restored.doc, old_doc);
+        assert_eq!(restored.pixels, before.pixels);
+        assert!(s.redo().is_some());
+        assert_eq!(marker(&s, copy), private);
+        assert_eq!(s.time_lapse_frame(32).unwrap(), public_before);
+        // Hide the original red source so only the actual copied pixels
+        // remain over blue. Inherited privacy (private group or private
+        // mask owner) is explicitly carried by the new raster.
+        assert!(s.set_layer_visible(red, false));
+        assert_eq!(middle(&s.canvas_thumbnail(32).unwrap()), expected);
+        assert_eq!(middle(&s.time_lapse_frame(32).unwrap()), if private { [0, 0, 255, 255] } else { expected });
+        let dir = folder("selection-copy-privacy");
+        s.save(text(&dir)).unwrap();
+        let png = std::fs::read(dir.join("thumbnail.png")).unwrap();
+        let (w, h, rgba) = crate::brush_files::thumbnail_pixels(&png).unwrap();
+        let at = ((h / 2 * w + w / 2) * 4) as usize;
+        assert_eq!(&rgba[at..at + 3], if private { &[0, 0, 255] } else { &[255, 0, 0] });
+        drop(s);
+        let reopened = opened(&dir, &gpu);
+        assert_eq!(marker(&reopened, copy), private);
+        assert_eq!(middle(&reopened.time_lapse_frame(32).unwrap()), if private { [0, 0, 255, 255] } else { expected });
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(gpu.errors(), 0);
+    }
+}
+
+#[test]
 fn mixed_private_public_merges_refuse_before_pixels_history_or_selection_change() {
     let gpu = Gpu::headless().expect("actual native GPU required");
     for (bottom_private, top_private) in [(false, true), (true, false)] {

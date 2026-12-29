@@ -812,43 +812,120 @@ impl CanvasSession {
     /// returns its id. The explicit action closes any still-open freehand
     /// path at this shared entry, even when a caller did not do so itself.
     pub fn copy_selection_to_layer(&self) -> Option<u64> {
-        // Touch state must be read before the canvas is held, as for other
-        // selection actions. Existing app-side close calls remain idempotent.
-        self.close_freehand();
-        // only what the selection's box holds is read back and copied
-        let part = {
-            let mut guard = self.shared.lock();
-            let st = &mut *guard;
-            let mask = st.selection.clone()?;
-            match crate::layer_ops::mask_rect(&mask) {
-                Some(rect) => {
-                    let mut pixels = st.layer_part(st.doc.current(), rect)?;
-                    for (px, &m) in
-                        pixels.as_chunks_mut::<4>().0.iter_mut().zip(&crate::layer_ops::mask_part(&mask, rect))
-                    {
-                        let k = u16::from(m);
-                        for c in px.iter_mut() {
-                            *c = ((u16::from(*c) * k + 127) / 255) as u8;
-                        }
-                    }
-                    // Retain the actual selected mask and its history, but
-                    // settle its now-consumed visual draft outlines.
-                    st.settle_shapes();
-                    Some((rect, pixels))
-                }
-                None => None,
+        // A full document must refuse before even closing an open
+        // freehand selection or settling unrelated pen/redo. Capture
+        // the exact source and native canvas across the touch lock.
+        let request = {
+            let st = self.shared.lock();
+            let current = st.doc.current();
+            if !st.doc.has_room(1) || !st.doc.layer(current).is_some_and(|l| l.kind != LayerKind::Group) {
+                return None;
             }
+            (
+                st.canvas.as_ref()?.id(),
+                current,
+                (st.doc.width(), st.doc.height()),
+                st.doc.effective_raster_private(current)?,
+            )
         };
-        let id = self.add_layer_quietly();
+        let admitted = |st: &State| {
+            st.doc.has_room(1)
+                && st.gpu.is_some()
+                && st.canvas.as_ref().is_some_and(|c| c.id() == request.0)
+                && st.doc.current() == request.1
+                && (st.doc.width(), st.doc.height()) == request.2
+                && st.doc.layer(request.1).is_some_and(|l| l.kind != LayerKind::Group)
+                && st.doc.effective_raster_private(request.1) == Some(request.3)
+        };
+        // Touch state must be read before the canvas is held, as for
+        // other selection actions. Existing host close calls remain
+        // idempotent; a valid open lasso still closes on Copy.
+        self.close_freehand();
+        {
+            let st = self.shared.lock();
+            if !admitted(&st) || !st.selection.as_ref().is_some_and(|m| mask_fits(m, &st.doc) && !m.is_empty()) {
+                return None;
+            }
+        }
+        self.keep_text_and_fill();
         let mut guard = self.shared.lock();
         let st = &mut *guard;
-        if let (Some(canvas), Some(gpu), Some((rect, pixels))) = (st.canvas.as_mut(), st.gpu.as_ref(), part) {
-            let _ = canvas.upload_layer_part(gpu, menrva_engine::document::LayerId(id), rect, &pixels);
+        if !admitted(st) {
+            return None;
         }
+        let mask = st.selection.as_ref().filter(|m| mask_fits(m, &st.doc) && !m.is_empty())?.clone();
+        let rect = crate::layer_ops::mask_rect(&mask)?;
+        let mut pixels = st.layer_part(request.1, rect)?;
+        if !admitted(st) || st.selection.as_ref() != Some(&mask) {
+            return None;
+        }
+        let coverage = crate::layer_ops::mask_part(&mask, rect);
+        let count = (rect.width() as usize).checked_mul(rect.height() as usize)?;
+        if coverage.len() != count || pixels.len() != count.checked_mul(4)? {
+            return None;
+        }
+        for (px, &m) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(&coverage) {
+            let k = u16::from(m);
+            for c in px.iter_mut() {
+                *c = ((u16::from(*c) * k + 127) / 255) as u8;
+            }
+        }
+        // Prepare a new exact row on disposable metadata. Its real
+        // native texture must be installed successfully before the
+        // document, history, or host-visible success can be published.
+        let before = st.doc.clone();
+        let mut next = before.clone();
+        let id = next.add_layer();
+        if id.0 == 0
+            || before.layer(id).is_some()
+            || next.current() != id
+            || next.layer(id).is_none()
+            || !next.set_private(id, request.3)
+            || next.effective_raster_private(id) != Some(request.3)
+        {
+            return None;
+        }
+        let (canvas, gpu) = (st.canvas.as_mut()?, st.gpu.as_ref()?);
+        #[cfg(test)]
+        let refuse = REFUSE_SELECTION_COPY_UPLOAD.with(|f| f.replace(false));
+        #[cfg(test)]
+        if refuse {
+            gpu.refuse_work(true);
+        }
+        let uploaded = canvas.upload_new_layer_part_proved(gpu, id, rect, &pixels);
+        #[cfg(test)]
+        if refuse {
+            gpu.refuse_work(false);
+        }
+        if let Err(error) = uploaded {
+            log::warn!("initializing a copied selection layer: {error}"); // i18n: literal
+            return None;
+        }
+        let name = crate::message!("new layer");
+        let had = before.layers().len();
+        canvas.name_next_step(name);
+        canvas.record_document_transition(before, &next);
+        st.doc = next;
+        // Retain the actual mask and its history, but settle its
+        // consumed draft outlines only once the copy is genuine.
+        st.settle_shapes();
+        crate::layers::note_layers(name, had, &st.doc);
         st.revision += 1;
         self.shared.frame(st);
-        Some(id)
+        Some(id.0)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_SELECTION_COPY_UPLOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Refuse only the actual new destination producer, after a good
+/// source read, in the native core Selection Copy regression.
+#[cfg(test)]
+pub(crate) fn refuse_selection_copy_upload_for_test() {
+    REFUSE_SELECTION_COPY_UPLOAD.with(|f| f.set(true));
 }
 
 // Count only explicit mask payload copies in the feather owner, not the engine's blur scratch,

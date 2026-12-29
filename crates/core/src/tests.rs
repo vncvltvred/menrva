@@ -7096,6 +7096,99 @@ fn issue_651_shared_copy_closes_real_lifted_freehand_and_copies_only_mask() {
     assert_eq!(s.layers().len(), count, "no selection cannot invent an empty copy");
 }
 #[test]
+fn actual_selection_copy_capacity_and_destination_proof_preserve_redo_and_exact_selected_pixels() {
+    use crate::history_size_tests::{gpu, new_canvas};
+    use crate::selection::SelectionJoin;
+    let g = gpu().expect("native Selection Copy destination custody requires GPU"); // i18n: literal
+    let s = new_canvas(&g, 16, 16);
+    let source = s.shared.lock().doc.current();
+    s.set_color(0.8, 0.2, 0.1);
+    assert!(s.fill_layer(source.0));
+    s.select_shape(false, 3.25, 3.5, 12.5, 12.25, SelectionJoin::Add);
+    s.select_feather(0.06);
+    s.select_feather_done();
+    let last = {
+        let mut st = s.shared.lock();
+        let mut last = source;
+        // Real Document capacity with tiny actual hidden texture rows,
+        // not a global limit override or a simulated zero return.
+        while st.doc.has_room(1) {
+            last = st.doc.add_layer();
+            assert!(st.doc.set_visible(last, false));
+        }
+        assert!(st.doc.set_current(source));
+        st.flush();
+        last
+    };
+    let snap = || {
+        let mut st = s.shared.lock();
+        st.flush();
+        let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+        (
+            st.doc.clone(),
+            c.history_at(),
+            st.revision,
+            st.selection.clone(),
+            c.selection().map(|p| p.to_vec()),
+            c.read_layer(g, source).unwrap(),
+        )
+    };
+    assert!(s.set_layer_visible(source.0, false));
+    assert!(s.undo().is_some());
+    let full = snap();
+    assert!(!full.0.has_room(1));
+    assert_eq!(full.1.1, 1);
+    assert!(full.3.as_ref().unwrap().data.iter().any(|&m| m > 0 && m < 255));
+    assert!(s.copy_selection_to_layer().is_none());
+    assert_eq!(snap(), full);
+    assert!(s.redo().is_some());
+    assert!(s.undo().is_some());
+    assert!(s.delete_layer(last.0));
+    assert!(s.select_layer(source.0));
+    assert!(s.set_layer_visible(source.0, false));
+    assert!(s.undo().is_some());
+    let available = snap();
+    assert!(available.0.has_room(1) && !available.0.has_room(2));
+    assert_eq!(available.1.1, 1);
+    // The source read and metadata admission succeed but this actual
+    // destination producer is refused. No row, selection or history
+    // is published and the same genuine redo remains available.
+    crate::selection::refuse_selection_copy_upload_for_test();
+    assert!(s.copy_selection_to_layer().is_none());
+    assert_eq!(snap(), available);
+    let id = s.copy_selection_to_layer().expect("one actual available layer must copy"); // i18n: literal
+    assert_ne!(id, 0);
+    let copied = snap();
+    assert_eq!(copied.1.0, available.1.0 + 1);
+    assert_eq!(copied.1.1, 0);
+    assert_eq!(copied.0.current().0, id);
+    assert_eq!((&copied.3, &copied.4, &copied.5), (&available.3, &available.4, &available.5));
+    assert!(!copied.0.has_room(1));
+    let expected = available
+        .5
+        .chunks_exact(4)
+        .zip(&available.3.as_ref().unwrap().data)
+        .flat_map(|(px, &m)| px.iter().map(move |&v| ((u16::from(v) * u16::from(m) + 127) / 255) as u8))
+        .collect::<Vec<_>>();
+    let actual = || {
+        let mut st = s.shared.lock();
+        st.flush();
+        st.canvas.as_ref().unwrap().read_layer(st.gpu.as_ref().unwrap(), menrva_engine::document::LayerId(id)).unwrap()
+    };
+    assert!(expected.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255));
+    assert_eq!(actual(), expected);
+    assert!(s.undo().is_some());
+    let restored = snap();
+    let mut restored_expected = available.0.clone();
+    restored_expected.keep_ids_from(&restored.0);
+    assert_eq!(restored.0, restored_expected);
+    assert_eq!((&restored.3, &restored.4, &restored.5), (&available.3, &available.4, &available.5));
+    assert!(s.redo().is_some());
+    assert_eq!(actual(), expected);
+    assert_eq!(g.errors(), 0);
+}
+
+#[test]
 fn a_selection_copied_to_a_layer_is_what_it_takes_of_the_layer() {
     use crate::selection::SelectionJoin;
     let Some(s) = session(300, 300) else { return };
