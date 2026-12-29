@@ -191,6 +191,19 @@ impl<S, P> Default for MountedPanels<S, P> {
     }
 }
 
+impl<S, P> Drop for MountedPanels<S, P> {
+    fn drop(&mut self) {
+        // GPUI callbacks can retain a LayerMount Rc or cloned EditorPermit
+        // after the shell replaces its complete focus composition. Dropping
+        // the registry's action bank alone cannot revoke those independent
+        // local handles. Retire every visual publication, including covered
+        // ones, rather than waiting for the final external clone to drop.
+        for visual in &self.visuals {
+            visual.retire(false);
+        }
+    }
+}
+
 impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
     fn visual(&self, panel: Panel) -> Option<&Visual<S, P>> {
         self.visuals.iter().find(|v| v.panel() == panel)
@@ -242,6 +255,19 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
                 match update {
                     Update::Retain(panel) => {
                         let current = self.visual(panel).ok_or(Error::MissingPanel(panel))?;
+                        // External controller retirement (worker claim, hide,
+                        // failure) can revoke a shared mount between renders.
+                        // Retaining that declaration would register handles
+                        // whose real native renderer now refuses to mount.
+                        match current {
+                            Visual::Layers { mount, contributed } if *contributed != mount.publication_live() => {
+                                return Err(Error::Replaced(panel));
+                            }
+                            Visual::Plugins { editor: Some(permit), .. } if !permit.is_live() => {
+                                return Err(Error::Replaced(panel));
+                            }
+                            _ => {}
+                        }
                         if current.contributed() {
                             mounts.push(Mount::Retain(current.stamp().owner));
                         }
@@ -265,6 +291,10 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
                             return Err(Error::Replaced(panel));
                         }
                         let contributed = contribution.is_some();
+                        if contributed != mount.publication_live() {
+                            mount.retire();
+                            return Err(Error::MissingContribution);
+                        }
                         if let Some(c) = contribution {
                             if c.panel() != Panel::Layers || c.stamp() != mount.stamp() {
                                 mount.retire();
@@ -1029,6 +1059,91 @@ mod tests {
                 vec![Update::Plugins { view: v, tab_base: 100 }]
             ),
             Err(Error::Hidden(Panel::Actions))
+        ));
+        assert!(panels.plugin().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn drop_revokes_retained_layer_local_bank_and_covered_plugin_editor() -> Check {
+        let (layer, contribution) = layer_mount()?;
+        assert!(layer.publication_live());
+        let mut panels = MountedPanels::<u64, u64>::default();
+        ok(panels.reconcile(
+            surface(Layout::Studio, None),
+            Scope::Workspace,
+            shell(),
+            vec![Update::Layers { mount: Rc::clone(&layer), contribution }],
+        ))?;
+        let external = some(panels.layers(), "external native layer Rc")?;
+        assert!(external.publication_live());
+        // Simulate the real owner's composition replacement/destructor while
+        // native callbacks still hold the old property/row mount.
+        drop(panels);
+        assert!(!layer.publication_live());
+        assert!(!external.publication_live());
+
+        let inv = inventory()?;
+        let view = plugin_view(&mut plugin::Gate::default(), &inv, PLUGINS, false)?;
+        let drawer = surface(Layout::Studio, Some(Panel::Actions));
+        let mut panels = MountedPanels::<u64, u64>::default();
+        ok(panels.reconcile(drawer, Scope::Workspace, shell(), vec![Update::Plugins { view, tab_base: 100 }]))?;
+        let permit = some(panels.plugin_editor(), "external native editor permit")?;
+        let mut buffer = crate::search_editor::QueryBuffer::new(permit.clone(), "old");
+        assert_eq!(buffer.preedit(None, "仮", None), crate::search_editor::Effect::Preview);
+        ok(panels.reconcile(drawer, Scope::Modal(MODAL), shell(), vec![Update::Retain(Panel::Actions)]))?;
+        assert!(permit.is_live()); // a temporary cover only retains the logical editor owner
+        drop(panels); // actual final disposal, not a temporary hide
+        assert!(!permit.is_live());
+        assert_eq!(buffer.replace(None, "late"), crate::search_editor::Effect::Rejected);
+        assert_eq!(buffer.committed_text(), "old");
+        Ok(())
+    }
+
+    #[test]
+    fn externally_retired_layer_or_editor_cannot_register_or_retain_live_focus_controls() -> Check {
+        let (mount, contribution) = layer_mount()?;
+        let mut panels = MountedPanels::<u64, u64>::default();
+        let work = surface(Layout::Studio, None);
+        ok(panels.reconcile(
+            work,
+            Scope::Workspace,
+            shell(),
+            vec![Update::Layers { mount: Rc::clone(&mount), contribution }],
+        ))?;
+        assert!(mount.publication_live());
+        mount.retire(); // actual serialized controller invalidates its local UI bank
+        assert!(matches!(
+            panels.reconcile(work, Scope::Workspace, shell(), vec![Update::Retain(Panel::Layers)]),
+            Err(Error::Replaced(Panel::Layers))
+        ));
+        assert!(panels.layers().is_none());
+
+        let (mount, _original_contribution) = layer_mount()?;
+        assert!(mount.publication_live());
+        let mut panels = MountedPanels::<u64, u64>::default();
+        assert!(matches!(
+            panels.reconcile(
+                work,
+                Scope::Workspace,
+                shell(),
+                vec![Update::Layers { mount: Rc::clone(&mount), contribution: None }]
+            ),
+            Err(Error::MissingContribution)
+        ));
+        assert!(!mount.publication_live());
+        assert!(panels.layers().is_none());
+
+        let inv = inventory()?;
+        let view = plugin_view(&mut plugin::Gate::default(), &inv, PLUGINS, false)?;
+        let drawer = surface(Layout::Studio, Some(Panel::Actions));
+        let mut panels = MountedPanels::<u64, u64>::default();
+        ok(panels.reconcile(drawer, Scope::Workspace, shell(), vec![Update::Plugins { view, tab_base: 100 }]))?;
+        let permit = some(panels.plugin_editor(), "editor permit")?;
+        permit.revoke(); // real external editor retired before a layout repaint
+        assert!(matches!(
+            panels.reconcile(drawer, Scope::Workspace, shell(), vec![Update::Retain(Panel::Actions)]),
+            Err(Error::Replaced(Panel::Actions))
         ));
         assert!(panels.plugin().is_none());
         Ok(())
