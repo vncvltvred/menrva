@@ -1,5 +1,8 @@
 //! Experimental native GPUI shell. Artwork, input and GPU work stay with their actual owners.
 
+// Proving Job: Send reaches the canvas session's nested WGPU pipeline types.
+#![cfg_attr(all(feature = "native-viewport", unix), recursion_limit = "256")]
+
 use menrva_gpui_experiment::studio_shell;
 
 use gpui::{
