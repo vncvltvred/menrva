@@ -15,11 +15,11 @@ use crate::{
     app_actions::{AppActionHost, AppActionSink, Blocked, DirectCoreOnly, Drain},
     dispatch::{Progress, Refused, Reject, Request, SessionToken},
     document_session::{
-        DeselectOutcome, DeselectReceipt, DocumentSession, Error, History, HistoryRequest, HostWork, Leave, Next,
-        PackageCopy, PackageReceipt, Save, SaveResult, Snapshot, Stamp, Start, ViewStudyOutcome, ViewStudyReceipt,
-        ViewStudyRequest,
+        DeselectOutcome, DeselectReceipt, DocumentSession, Error, History, HistoryRequest, HostWork, Leave,
+        ModelLayerReceipt, Next, PackageCopy, PackageReceipt, Save, SaveResult, Snapshot, Stamp, Start,
+        ViewStudyOutcome, ViewStudyReceipt, ViewStudyRequest,
     },
-    layers_panel as flat, paint_study_worker as study,
+    layers_panel as flat, model_layers_panel as model, paint_study_worker as study,
     selection_tool_focus::worker as wand,
     selection_tool_view as selection,
 };
@@ -145,7 +145,17 @@ fn take_publication(
 }
 
 impl PaintPermit {
-    fn check(&self, token: SessionToken, host: Option<HostWork>) -> Result<(), Reject> {
+    pub(crate) fn current_for(&self, token: SessionToken, session: &Arc<CanvasSession>) -> bool {
+        std::ptr::eq(self.source.as_ptr(), Arc::as_ptr(session))
+            && self.work == HostWork::Settled
+            && self.origin.live(token)
+    }
+
+    pub(crate) fn same_stage(&self, other: &Self) -> bool {
+        self.origin.lifetime.ptr_eq(&other.origin.lifetime) && self.source.ptr_eq(&other.source)
+    }
+
+    pub(crate) fn check(&self, token: SessionToken, host: Option<HostWork>) -> Result<(), Reject> {
         paint_gate(self.origin.live(token), &self.origin.lifetime, self.work, host)
     }
 }
@@ -298,6 +308,11 @@ pub enum Command<J> {
     Snapshot,
     /// Context::Ready is supplied only after verifying UI work and editors.
     Layers(Stamp, flat::Context),
+    /// For both commands, Settled must cover the original active model panel,
+    /// including sliders, editors, plugin work, gestures and transitions.
+    /// The only authorized calls are active material visibility and lock.
+    ModelLayers(Stamp, PaintPermit),
+    ModelLayerAction(Stamp, Box<model::Request>, PaintPermit),
     PaintStudy(Box<study::Request>, PaintPermit),
     /// Reviewed closed-tool selection.deselect. Neither a toggle nor a touch action.
     Deselect(Stamp, PaintPermit),
@@ -340,6 +355,11 @@ pub enum Event<J, D> {
         stamp: Stamp,
         snapshot: Arc<flat::Snapshot>,
     },
+    ModelLayers {
+        stamp: Stamp,
+        snapshot: Arc<model::Snapshot>,
+    },
+    ModelLayerAction(Box<ModelLayerReceipt>),
     LayerAction {
         stamp: Stamp,
         outcome: flat::Outcome,
@@ -440,6 +460,19 @@ impl<H: WorkerHost> Owner<H> {
                 }
             }
             Command::Snapshot => Ok(Event::Snapshot(Box::new(doc.ok_or(Reject::Detached)?.snapshot(attached()?)?))),
+            Command::ModelLayers(stamp, permit) => {
+                attached()?;
+                let host = self.sink.as_mut().ok_or(Reject::Detached)?.host_mut();
+                let snapshot = doc.ok_or(Reject::Detached)?.model_layers(stamp, permit, || host.work())?;
+                Ok(Event::ModelLayers { stamp, snapshot })
+            }
+            Command::ModelLayerAction(stamp, request, permit) => {
+                attached()?;
+                let host = self.sink.as_mut().ok_or(Reject::Detached)?.host_mut();
+                let receipt =
+                    doc.ok_or(Reject::Detached)?.model_layer_action(stamp, *request, &permit, || host.work())?;
+                Ok(Event::ModelLayerAction(Box::new(receipt)))
+            }
             Command::SetViewStudy(request, permit) => {
                 let token = attached()?;
                 let host = self.sink.as_mut().ok_or(Reject::Detached)?.host_mut();
@@ -568,6 +601,8 @@ impl<J> Command<J> {
     fn publication_origin(&self) -> Option<&PublicationOrigin> {
         match self {
             Self::Deselect(_, permit)
+            | Self::ModelLayers(_, permit)
+            | Self::ModelLayerAction(_, _, permit)
             | Self::SetViewStudy(_, permit)
             | Self::PaintStudy(_, permit)
             | Self::WandOptions(_, permit)
@@ -636,7 +671,9 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             return Err((Refusal::Stale, command));
         }
         let reviewed = match &command {
-            Command::Deselect(stamp, _) => Some(*stamp),
+            Command::Deselect(stamp, _) | Command::ModelLayers(stamp, _) | Command::ModelLayerAction(stamp, _, _) => {
+                Some(*stamp)
+            }
             Command::SetViewStudy(request, _) => Some(request.stamp),
             _ => None,
         };
@@ -665,6 +702,8 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             Command::Stop => Mode::Stop,
             Command::Open(_)
             | Command::Layers(..)
+            | Command::ModelLayers(..)
+            | Command::ModelLayerAction(..)
             | Command::PaintStudy(..)
             | Command::Deselect(..)
             | Command::SetViewStudy(..)
@@ -735,7 +774,15 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
                         self.publication = Some((ticket, origin));
                     } else {
                         match event {
-                            Event::PaintStudy(_) | Event::WandOptions(_) => result = Err(Reject::Stale.into()),
+                            Event::PaintStudy(_) | Event::WandOptions(_) | Event::ModelLayers { .. } => {
+                                result = Err(Reject::Stale.into())
+                            }
+                            Event::ModelLayerAction(receipt) => {
+                                if receipt.outcome == model::Outcome::Applied {
+                                    receipt.confirmed = None;
+                                    receipt.outcome = model::Outcome::Uncertain;
+                                }
+                            }
                             Event::ViewStudy(receipt) => {
                                 receipt.outcome = ViewStudyOutcome::Unconfirmed;
                             }
@@ -1588,6 +1635,131 @@ mod document_tests {
 
     #[cfg(feature = "native-viewport")]
     #[test]
+    #[ignore = "requires an editable GPU and the serial native qualification slot"]
+    fn active_material_flags_use_one_bound_review_and_real_history() -> Result<(), String> {
+        use crate::{
+            native_viewport::NativeViewport,
+            staging::StagingPool,
+            studio_action_host::{self, CursorPolicy},
+            viewport::TargetLimits,
+            viewport_runtime::native::{Receipt, Renderer, Request as Frame, Worker as NativeWorker},
+        };
+        use HostWork::Settled;
+        use model::{MaterialAction, Outcome as Effect};
+        type Task = ViewStudyFrame;
+        let (scratch, config) = scratch_config()?;
+        let file = scratch.0.join("material.procraft");
+        let gpu = menrva_gpu::Gpu::headless().map_err(|e| format!("{e:?}"))?;
+        {
+            let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\n\
+                vt 0 0\nvt 1 0\nvt 0 1\no Twin\nusemtl Shared\nf 1/1 2/2 3/3\n\
+                o Twin\nusemtl Separate\nf 4/1 5/2 6/3\n";
+            let fixture = CanvasSession::open_model(obj.to_vec(), "flags.obj".into(), Vec::new(), "Flags".into(), 64)
+                .map_err(|e| format!("{e:?}"))?;
+            fixture.use_gpu(gpu.clone());
+            fixture.show_in(65, 37);
+            fixture.export_package(file.to_str().ok_or("path")?.to_owned(), 1, None).map_err(|e| format!("{e:?}"))?;
+        }
+        let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
+        let pool = StagingPool::new(2, 2 * 65 * 37 * 4);
+        let (factory, mut actions) = studio_action_host::channel();
+        let mut worker = NativeWorker::<Task>::spawn(config, move || {
+            let gpu = gpu.clone();
+            Renderer::<_, Task, _>::new(factory.host(), move || Ok(gpu), limits, pool.clone())
+        })
+        .map_err(|e| e.to_string())?;
+        let Ok(Event::Opened(token)) = call(&mut worker, Command::Open(Start::ImportPackage(file)))? else {
+            return Err("model import failed".into());
+        };
+        let Ok(Event::Frame(bound)) = call(&mut worker, Command::Frame(Frame::bind(token)))? else {
+            return Err("bind failed".into());
+        };
+        let stage = PaintStage::bound(&bound).ok_or("missing live stage")?;
+        let other = PaintStage::bound(&bound).ok_or("missing other stage")?;
+        let Receipt::Bound { session, binding, .. } = bound else {
+            return Err("renderer unavailable".into());
+        };
+        let mut view = NativeViewport::new().map_err(|e| format!("{e:?}"))?;
+        view.attach(Some(*binding)).map_err(|e| format!("{e:?}"))?;
+        assert!(actions.attach(token, &session, CursorPolicy::Hidden));
+        for mounted in [&stage, &other] {
+            mounted.publication_binding(&mut view).map_err(|e| format!("{e:?}"))?;
+        }
+        let Ok(Event::Snapshot(initial)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("no initial snapshot".into());
+        };
+        let stamp = initial.stamp;
+        let read = |worker: &mut NativeWorker<Task>,
+                    view: &mut NativeViewport,
+                    stamp|
+         -> Result<Arc<model::Snapshot>, String> {
+            let ticket = worker.ticket();
+            let Ok(Event::ModelLayers { stamp: got, snapshot }) =
+                call(worker, Command::ModelLayers(stamp, stage.permit(Settled)))?
+            else {
+                return Err("no model snapshot".into());
+            };
+            assert_eq!(got, stamp);
+            worker
+                .publish_for_stage(ticket, &stage, view, |_| snapshot)
+                .map_err(|e| format!("{e:?}"))?
+                .ok_or("snapshot revoked".into())
+        };
+        let hide = |s: &model::Snapshot, active: bool| -> Result<_, String> {
+            let key = s.materials().find(|m| m.active == active).ok_or("missing material")?.key;
+            Ok(Box::new(s.material_request(key, MaterialAction::SetHidden(true)).map_err(|e| format!("{e:?}"))?))
+        };
+        let first = read(&mut worker, &mut view, stamp)?;
+        let wrong = Command::ModelLayerAction(stamp, hide(&first, false)?, stage.permit(Settled));
+        let Ok(Event::ModelLayerAction(refused)) = call(&mut worker, wrong)? else {
+            return Err("missing foreign material refusal".into());
+        };
+        assert_eq!(refused.outcome, Effect::Refused(model::Refusal::WrongScope));
+        assert_eq!(refused.after, stamp);
+        assert!(refused.attempted.is_none());
+        let next = read(&mut worker, &mut view, stamp)?;
+        let swapped = Command::ModelLayerAction(stamp, hide(&next, true)?, other.permit(Settled));
+        assert!(matches!(call(&mut worker, swapped)?, Err(Error::Dispatch(Reject::Stale))));
+        let source = read(&mut worker, &mut view, stamp)?;
+        let ticket = worker.ticket();
+        let command = || -> Result<_, String> {
+            Ok(Command::ModelLayerAction(stamp, hide(&source, true)?, stage.permit(Settled)))
+        };
+        let Ok(Event::ModelLayerAction(result)) = call(&mut worker, command()?)? else {
+            return Err("missing flags receipt".into());
+        };
+        let result = worker
+            .publish_for_stage(ticket, &stage, &mut view, |_| result)
+            .map_err(|e| format!("{e:?}"))?
+            .ok_or("receipt revoked")?;
+        assert_eq!(result.scope, source.scope());
+        assert_eq!(result.outcome, Effect::Applied);
+        assert_eq!(result.attempted, Some(MaterialAction::SetHidden(true)));
+        assert!(result.confirmed.is_some_and(|flags| flags.hidden && flags.can_undo && !flags.can_redo));
+        assert!(matches!(call(&mut worker, command()?)?, Err(Error::Model(model::Refusal::Stale))));
+        let mut current = result.after;
+        for (action, hidden) in [(History::Undo, false), (History::Redo, true)] {
+            let Ok(Event::History(h)) = call(&mut worker, Command::History(current, action))? else {
+                return Err("history request failed".into());
+            };
+            current = h.after;
+            let fresh = read(&mut worker, &mut view, current)?;
+            assert_eq!(fresh.scope(), source.scope());
+            assert!(fresh.materials().all(|m| m.part.hidden == (m.active && hidden)));
+        }
+        view.attach(None).map_err(|e| format!("{e:?}"))?;
+        drop(stage);
+        drop(other);
+        assert!(matches!(call(&mut worker, Command::BeginRetirement)?, Ok(Event::Draining)));
+        assert!(matches!(call(&mut worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
+        let Ok(Event::Reviewing(final_stamp)) = call(&mut worker, Command::FinishRetirement)? else {
+            return Err("missing review".into());
+        };
+        close(&mut worker, final_stamp)
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
     #[ignore = "requires a working GPU and the serial native qualification slot"]
     fn mounted_paint_studies_expire_on_input_and_detach() -> Result<(), String> {
         use crate::{
@@ -1635,6 +1807,10 @@ mod document_tests {
         assert!(matches!(
             call(&mut worker, Command::SetViewStudy(request(), stage.permit(HostWork::Outstanding)))?,
             Err(Error::Dispatch(Reject::Busy))
+        ));
+        assert!(matches!(
+            call(&mut worker, Command::ModelLayers(original.stamp, stage.permit(Settled)))?,
+            Err(Error::Model(model::Refusal::NoModel))
         ));
         let issued = worker.ticket();
         let Ok(Event::ViewStudy(receipt)) = call(&mut worker, Command::SetViewStudy(request(), stage.permit(Settled)))?

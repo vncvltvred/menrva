@@ -560,3 +560,134 @@ fn cancelled_package_and_failed_import_retain_the_active_document() -> Result<()
     assert!(d.snapshot(current)?.dirty);
     Ok(())
 }
+
+#[cfg(feature = "native-viewport")]
+#[test]
+#[ignore = "requires an editable GPU and the serial native qualification slot"]
+fn material_preclaim_loses_actual_studio_owner_with_live_renderer() -> Result<(), Error> {
+    use crate::{
+        document_worker::{ViewStudyFrame, WorkerHost},
+        native_viewport::NativeViewport,
+        staging::StagingPool,
+        studio_action_host::{self, CursorPolicy},
+        viewport::TargetLimits,
+        viewport_runtime::native::{Receipt, Renderer, Request as Frame},
+    };
+    use std::cell::Cell;
+    let scratch = Scratch::create()?;
+    let gallery = Gallery {
+        store: ArtworkStore::open(scratch.0.join("gallery").to_str().ok_or(Error::LocationChanged)?.to_owned()),
+        locks: scratch.0.join("open"),
+        limits: (2, 2),
+    };
+    let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\no Flag\nusemtl Flag\nf 1/1 2/2 3/3\n";
+    let s = CanvasSession::open_model(obj.to_vec(), "flag.obj".into(), Vec::new(), "Flag".into(), 64)?;
+    let mut doc = DocumentSession { live: Some(gallery.attach(Arc::clone(&s), None)?), gallery };
+    let token = doc.token().ok_or(Reject::Detached)?;
+    let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
+    let (factory, mut actions) = studio_action_host::channel();
+    let mut renderer = Renderer::<_, ViewStudyFrame, _>::new(
+        factory.host(),
+        menrva_gpu::Gpu::headless,
+        limits,
+        StagingPool::new(2, 2 * 65 * 37 * 4),
+    );
+    let bound = renderer.frame(token, &s, Frame::bind(token));
+    let stage = crate::document_worker::PaintStage::bound(&bound).ok_or(Error::CanvasNotReady)?;
+    let Receipt::Bound { session, binding, .. } = bound else { return Err(Error::CanvasNotReady) };
+    let mut view = NativeViewport::new().map_err(|_| Error::CanvasNotReady)?;
+    view.attach(Some(*binding)).map_err(|_| Error::CanvasNotReady)?;
+    assert!(actions.attach(token, &session, CursorPolicy::Hidden));
+    let witness = stage.publication_binding(&mut view).map_err(|_| Error::CanvasNotReady)?;
+    let stamp = doc.snapshot(token)?.stamp;
+    let permit = || stage.permit(HostWork::Settled);
+    let review = doc.model_layers(stamp, permit(), || renderer.work())?;
+    let key = review.materials().find(|m| m.active).ok_or(Error::Model(model::Refusal::Missing))?.key;
+    let lock = || review.material_request(key, model::MaterialAction::SetLocked(true)).map_err(Error::Model);
+    let original = s.texture_sets_locked();
+    let owner = Cell::new(Some(actions));
+    let queries = Cell::new(0_u32);
+    let result = doc.model_layer_action(stamp, lock()?, &permit(), || {
+        // Admission and layer handoff see the real settled host. Withdraw
+        // the actual action owner on the post-reread, pre-setter query.
+        queries.set(queries.get() + 1);
+        if queries.get() == 3 {
+            drop(owner.take());
+        }
+        renderer.work()
+    });
+    assert_eq!(queries.get(), 3);
+    assert_eq!(renderer.work(), HostWork::Outstanding);
+    assert!(witness.live(token));
+    assert!(matches!(result, Err(Error::Busy)));
+    assert_eq!(s.texture_sets_locked(), original);
+    assert_eq!(doc.snapshot(token)?.stamp, stamp);
+    assert!(matches!(
+        doc.model_layer_action(stamp, lock()?, &permit(), || renderer.work()),
+        Err(Error::Model(model::Refusal::Stale))
+    ));
+    Ok(())
+}
+
+#[test]
+fn material_claim_requires_the_original_target_and_exact_change() -> Result<(), model::Refusal> {
+    use model::{Channel, ModelCall::*, Part, ReadModel, Refusal, Scope};
+    let part = Part { name: "same".into(), hidden: false, locked: false };
+    let mut state = ReadModel {
+        revision: 5,
+        scope: Scope { part: 1, channel: Channel::Color },
+        parts: vec![part.clone(), part],
+        meshes: vec![],
+        active_meshes: vec![],
+        layers: vec![],
+        blends: vec![],
+        solo: None,
+        tile_chosen: false,
+        flat: false,
+        placing: false,
+        can_add: true,
+        can_undo: false,
+        can_redo: true,
+    };
+    let prepare = |read: &ReadModel, call| MaterialClaim::prepare(read, &call);
+    for call in [MaterialHidden(0, true), MaterialLocked(0, true)] {
+        assert!(matches!(prepare(&state, call), Err(Refusal::WrongScope)));
+    }
+    for call in [MeshHidden(1, true), PickMesh(1), ChooseCurrentTile(Channel::Color), LeaveCurrentTile] {
+        assert!(matches!(prepare(&state, call), Err(Refusal::WrongKind)));
+    }
+    assert!(matches!(prepare(&state, MaterialHidden(1, false)), Err(Refusal::NoChange)));
+    let hide = prepare(&state, MaterialHidden(1, true))?;
+    assert_eq!(hide.action, model::MaterialAction::SetHidden(true));
+    assert!(hide.confirm(&state).is_none());
+    state.parts.last_mut().ok_or(Refusal::Missing)?.hidden = true;
+    state.revision += 1;
+    assert!(hide.confirm(&state).is_none());
+    state.can_undo = true;
+    state.can_redo = false;
+    assert_eq!(
+        hide.confirm(&state),
+        Some(MaterialFlags { revision: 6, hidden: true, locked: false, can_undo: true, can_redo: false })
+    );
+    let lock = prepare(&state, MaterialLocked(1, true))?;
+    state.parts.last_mut().ok_or(Refusal::Missing)?.locked = true;
+    state.revision += 1;
+    assert!(lock.confirm(&state).is_some());
+    for call in [MaterialHidden(1, false), MaterialLocked(1, false)] {
+        assert!(prepare(&state, call).is_ok());
+    }
+    let mut changed = state.clone();
+    changed.parts.first_mut().ok_or(Refusal::Missing)?.locked = true;
+    assert!(lock.confirm(&changed).is_none());
+    for other in [
+        ReadModel { scope: Scope { channel: Channel::Metallic, ..state.scope }, ..state.clone() },
+        ReadModel { tile_chosen: true, ..state.clone() },
+        ReadModel { flat: true, ..state.clone() },
+        ReadModel { placing: true, ..state.clone() },
+        ReadModel { revision: u64::MAX, ..state.clone() },
+    ] {
+        assert!(lock.confirm(&other).is_none());
+        assert!(prepare(&other, MaterialLocked(1, false)).is_err());
+    }
+    Ok(())
+}

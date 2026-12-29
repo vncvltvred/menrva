@@ -16,7 +16,8 @@ use crate::{
     app_actions::{AppActionHost, AppActionSink, Drain, drain_actions},
     canvas_adapter::CanvasInputOwner,
     dispatch::{AfterCancel, Progress, Refused, Reject, Request, SessionToken, Transition},
-    layers_panel as flat, paint_study_worker as study,
+    document_worker::PaintPermit,
+    layers_panel as flat, model_layers_panel as model, paint_study_worker as study,
     selection_tool_focus::worker as wand,
     selection_tool_view as selection,
 };
@@ -25,6 +26,7 @@ use crate::{
 pub enum Error {
     Dispatch(Reject),
     Layers(flat::Disabled),
+    Model(model::Refusal),
     Wand(selection::Refusal),
     Core(MobileError),
     Lock(std::io::Error),
@@ -424,10 +426,102 @@ fn direct_clear_needs_explicit_closure_and_no_installed_tool() {
     assert!(permits_direct_clear(Closed, false));
 }
 
+/// Flags on the original active material only. A verified result describes
+/// core state at this exclusive turn, never presentation or undo completion.
+#[derive(Debug)]
+pub struct ModelLayerReceipt {
+    pub before: Stamp,
+    pub after: Stamp,
+    pub scope: model::Scope,
+    pub attempted: Option<model::MaterialAction>,
+    pub outcome: model::Outcome,
+    pub confirmed: Option<MaterialFlags>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MaterialFlags {
+    pub revision: u64,
+    pub hidden: bool,
+    pub locked: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
+struct MaterialClaim {
+    action: model::MaterialAction,
+    expected: model::ReadModel,
+}
+
+impl MaterialClaim {
+    fn domain(state: &model::ReadModel) -> Result<(), model::Refusal> {
+        if state.placing {
+            return Err(model::Refusal::Busy);
+        }
+        // This route is for the lit model's ordinary Color row only.
+        if state.flat || state.tile_chosen || state.scope.channel != model::Channel::Color {
+            return Err(model::Refusal::WrongScope);
+        }
+        Ok(())
+    }
+
+    fn prepare(before: &model::ReadModel, call: &model::ModelCall) -> Result<Self, model::Refusal> {
+        use model::{ModelCall, Refusal};
+        Self::domain(before)?;
+        // Inspector resolved the original sealed MaterialKey. Its target can
+        // differ from the active part even when the entire scope is unchanged.
+        let (target, action) = match *call {
+            ModelCall::MaterialHidden(index, on) => (index, model::MaterialAction::SetHidden(on)),
+            ModelCall::MaterialLocked(index, on) => (index, model::MaterialAction::SetLocked(on)),
+            _ => return Err(Refusal::WrongKind),
+        };
+        if target != before.scope.part {
+            return Err(Refusal::WrongScope);
+        }
+        let mut expected = before.clone();
+        let index = usize::try_from(target).map_err(|_| Refusal::Inconsistent)?;
+        let part = expected.parts.get_mut(index).ok_or(Refusal::Inconsistent)?;
+        let (flag, on) = match action {
+            model::MaterialAction::SetHidden(on) => (&mut part.hidden, on),
+            model::MaterialAction::SetLocked(on) => (&mut part.locked, on),
+        };
+        if *flag == on {
+            return Err(Refusal::NoChange);
+        }
+        *flag = on;
+        expected.revision = before.revision.checked_add(1).ok_or(Refusal::Exhausted)?;
+        expected.can_undo = true;
+        expected.can_redo = false;
+        Ok(Self { action, expected })
+    }
+
+    fn confirm(&self, read: &model::ReadModel) -> Option<MaterialFlags> {
+        if read != &self.expected {
+            return None;
+        }
+        let part = read.parts.get(usize::try_from(read.scope.part).ok()?)?;
+        Some(MaterialFlags {
+            revision: read.revision,
+            hidden: part.hidden,
+            locked: part.locked,
+            can_undo: read.can_undo,
+            can_redo: read.can_redo,
+        })
+    }
+}
+
+// Lives only on the document worker. Never retain a host callback or
+// upgrade a renderer handle for admission or execution.
+struct MaterialBank {
+    stamp: Stamp,
+    mount: PaintPermit,
+    inspector: model::Inspector<CanvasSession>,
+}
+
 struct Live {
     session: Arc<CanvasSession>,
     owner: CanvasInputOwner,
     layers: Option<(Stamp, flat::Inspector<CanvasSession>)>,
+    material: Option<MaterialBank>,
     study: study::Owner,
     // Only the owner keeps the current sequence alive. A frame cannot pin an old review.
     #[cfg(feature = "native-viewport")]
@@ -458,6 +552,7 @@ impl Live {
     }
 
     fn invalidate_study(&mut self) {
+        self.material = None;
         self.study.clear();
         #[cfg(feature = "native-viewport")]
         {
@@ -512,6 +607,51 @@ impl Live {
         self.verify(stamp)
     }
 
+    fn check_material(
+        &self,
+        stamp: Stamp,
+        scope: model::Scope,
+        revision: u64,
+        mount: &PaintPermit,
+        permit: &PaintPermit,
+        host: &impl Fn() -> HostWork,
+    ) -> Result<(), Error> {
+        let s = &self.session;
+        if !s.touch_input_quiescent() {
+            return Err(Error::Busy);
+        }
+        if scope.channel != model::Channel::Color
+            || s.texture_set() != scope.part
+            || s.model_channel() != scope.channel.id()
+            || s.model_flat()
+            || s.channel_tile_chosen()
+            || s.model_picture_box().is_some()
+        {
+            return Err(Error::Model(model::Refusal::WrongScope));
+        }
+        if !s.canvas_made() || s.recolor_on() || s.arranging_pictures() || s.select_hover_mark() {
+            return Err(Error::Busy);
+        }
+        let info = s.info();
+        if info.revision != revision {
+            return Err(Error::StaleReview);
+        }
+        let readiness = self.busy(info.error);
+        self.verify(stamp)?;
+        if !s.touch_input_quiescent() {
+            return Err(Error::Busy);
+        }
+        // All potentially blocking reads precede the real, borrowed host
+        // query. Both permits must still identify the original binding.
+        let work = host();
+        readiness.check_handoff(work)?;
+        if !mount.same_stage(permit) || !mount.current_for(stamp.token, s) {
+            return Err(Reject::Stale.into());
+        }
+        permit.check(stamp.token, Some(work))?;
+        Ok(())
+    }
+
     fn check_leave(&self, stamp: Stamp, store: &ArtworkStore, host: HostWork, leave: Leave) -> Result<(), Error> {
         self.verify(stamp)?;
         stamp.approve(leave, self.dirty(store, stamp.edits))?;
@@ -535,6 +675,7 @@ impl Gallery {
             session,
             owner,
             layers: None,
+            material: None,
             study: study::Owner::default(),
             #[cfg(feature = "native-viewport")]
             scene_epoch: None,
@@ -971,6 +1112,101 @@ impl DocumentSession {
         Ok(reply)
     }
 
+    pub(crate) fn model_layers(
+        &mut self,
+        stamp: Stamp,
+        mount: PaintPermit,
+        host: impl Fn() -> HostWork,
+    ) -> Result<Arc<model::Snapshot>, Error> {
+        let live = self.get_mut(stamp.token)?;
+        live.layers = None;
+        live.material = None;
+        mount.check(stamp.token, Some(host()))?;
+        if !mount.current_for(stamp.token, &live.session) {
+            return Err(Reject::Stale.into());
+        }
+        if !live.session.touch_input_quiescent() {
+            return Err(Error::Busy);
+        }
+        live.check_layers(stamp, flat::Context::Ready, host())?;
+        if !live.session.canvas_made() {
+            return Err(Error::CanvasNotReady);
+        }
+        let mut inspector = model::Inspector::new(&live.session).map_err(Error::Model)?;
+        inspector.refresh(flat::Context::Ready).map_err(Error::Model)?;
+        let snapshot = inspector.shared_snapshot().ok_or(Error::Model(model::Refusal::Stale))?;
+        live.check_material(stamp, snapshot.scope(), snapshot.revision(), &mount, &mount, &host)?;
+        live.material = Some(MaterialBank { stamp, mount, inspector });
+        Ok(snapshot)
+    }
+
+    pub(crate) fn model_layer_action(
+        &mut self,
+        stamp: Stamp,
+        request: model::Request,
+        permit: &PaintPermit,
+        host: impl Fn() -> HostWork,
+    ) -> Result<ModelLayerReceipt, Error> {
+        use model::ModelSource;
+        let live = self.get_mut(stamp.token)?;
+        live.layers = None;
+        let MaterialBank { stamp: issued, mount, mut inspector } =
+            live.material.take().ok_or(Error::Model(model::Refusal::Stale))?;
+        issued.verify(stamp)?;
+        let scope = inspector.snapshot().ok_or(Error::Model(model::Refusal::Stale))?.scope();
+        if !mount.same_stage(permit) || !mount.current_for(stamp.token, &live.session) {
+            return Err(Reject::Stale.into());
+        }
+        permit.check(stamp.token, Some(host()))?;
+        if !live.session.touch_input_quiescent() {
+            return Err(Error::Busy);
+        }
+        live.check_layers(stamp, flat::Context::Ready, host())?;
+        let next = live.next_sequence()?;
+        let mut attempted = None;
+        let mut denied = None;
+        let outcome = inspector.execute_guarded(request, flat::Context::Ready, |before, call| {
+            let claim = MaterialClaim::prepare(before, call)?;
+            if let Err(error) = live.check_material(stamp, scope, before.revision, &mount, permit, &host) {
+                denied = Some(error);
+                return Err(model::Refusal::Busy);
+            }
+            attempted = Some(claim);
+            Ok(())
+        });
+        if let Some(error) = denied {
+            return Err(error);
+        }
+        let Some(claim) = attempted else {
+            if !live.session.touch_input_quiescent() {
+                return Err(Error::Busy);
+            }
+            return Ok(ModelLayerReceipt {
+                before: stamp,
+                after: live.stamp(),
+                scope,
+                attempted: None,
+                outcome,
+                confirmed: None,
+            });
+        };
+        // A void setter ran. Lose the review even on missing readback or
+        // renderer loss, and never return a retryable preflight error.
+        live.advance_sequence(next);
+        let read = live.session.read_model();
+        let after = live.stamp();
+        let confirmed = read.ok().and_then(|state| claim.confirm(&state)).filter(|flags| {
+            // State::edits wraps revision + steps + ended strokes. A settled
+            // change_scene_look increments revision and flushes one outside step.
+            outcome == model::Outcome::Applied
+                && after.recovery == stamp.recovery
+                && after.edits == stamp.edits.wrapping_add(2)
+                && live.check_material(after, scope, flags.revision, &mount, permit, &host).is_ok()
+        });
+        let outcome = if confirmed.is_some() { model::Outcome::Applied } else { model::Outcome::Uncertain };
+        Ok(ModelLayerReceipt { before: stamp, after, scope, attempted: Some(claim.action), outcome, confirmed })
+    }
+
     /// Bind a 2D inspector to this exact live session. No frame handle,
     /// cached UI row, or host-owned copy is accepted as a layer source.
     pub(crate) fn layer_snapshot(
@@ -980,6 +1216,7 @@ impl DocumentSession {
         host: HostWork,
     ) -> Result<Arc<flat::Snapshot>, Error> {
         let live = self.get_mut(stamp.token)?;
+        live.material = None;
         let prior = live.layers.take();
         live.check_layers(stamp, context, host)?;
         let mut panel = match prior {
@@ -1006,6 +1243,7 @@ impl DocumentSession {
         host: HostWork,
     ) -> Result<(Stamp, flat::Outcome), Error> {
         let live = self.get_mut(stamp.token)?;
+        live.material = None;
         let prior = live.layers.take();
         live.check_layers(stamp, context, host)?;
         let Some((issued, mut panel)) = prior else {

@@ -784,6 +784,17 @@ impl<S: ModelSource> Inspector<S> {
     }
 
     pub fn execute(&mut self, request: Request, context: Context) -> Outcome {
+        self.execute_guarded(request, context, |_, _| Ok(()))
+    }
+
+    /// One borrowed check after the exact reread and immediately before
+    /// the original call. A refusal consumes the review without an effect.
+    pub(crate) fn execute_guarded(
+        &mut self,
+        request: Request,
+        context: Context,
+        admit: impl FnOnce(&ReadModel, &ModelCall) -> Result<(), Refusal>,
+    ) -> Outcome {
         if context != Context::Ready {
             self.invalidate();
             return Outcome::Refused(Refusal::Busy);
@@ -806,7 +817,11 @@ impl<S: ModelSource> Inspector<S> {
         // Calls that change only a mesh/look/tile have void APIs in the
         // core. They need exact readback to qualify as applied. For bool
         // layer commands we still verify the same material owner survives.
-        if let Err(refused) = source.apply_model(request.call.clone()) {
+        let call = request.call.clone();
+        if let Err(refused) = admit(&before, &call) {
+            return Outcome::Refused(refused);
+        }
+        if let Err(refused) = source.apply_model(call) {
             return Outcome::Refused(refused);
         }
         match source.read_model() {
@@ -1123,6 +1138,45 @@ mod tests {
         assert!(!Arc::ptr_eq(&published, &fresh));
         assert_eq!(fresh.active_meshes(), &[0, 2]);
         assert_eq!(src.calls.lock().unwrap().as_slice(), &[ModelCall::PickMore(2)]);
+    }
+
+    #[test]
+    fn losing_admission_during_identical_model_reread_spends_review_without_effect() -> Result<(), Refusal> {
+        use std::sync::atomic::AtomicBool;
+        struct Observed {
+            source: Arc<Spy>,
+            reread: AtomicBool,
+        }
+        impl ModelSource for Observed {
+            fn read_model(&self) -> Result<ReadModel, Refusal> {
+                let state = self.source.read_model()?;
+                self.reread.store(true, Ordering::Release);
+                Ok(state)
+            }
+            fn apply_model(&self, call: ModelCall) -> Result<(), Refusal> {
+                self.source.apply_model(call)
+            }
+        }
+        let observed = Arc::new(Observed { source: Spy::new(), reread: AtomicBool::new(false) });
+        let mut owner = Inspector::new(&observed)?;
+        let s = owner.refresh(Context::Ready)?;
+        let key = material(s, 0);
+        let first = s.material_request(key, MaterialAction::SetHidden(true))?;
+        let duplicate = s.material_request(key, MaterialAction::SetHidden(true))?;
+        observed.reread.store(false, Ordering::Release);
+        let mut checked = 0;
+        let result = owner.execute_guarded(first, Context::Ready, |state, call| {
+            checked += 1;
+            assert_eq!(state.scope.part, 0);
+            assert_eq!(call, &ModelCall::MaterialHidden(0, true));
+            if observed.reread.load(Ordering::Acquire) { Err(Refusal::Busy) } else { Ok(()) }
+        });
+        assert_eq!(checked, 1);
+        assert_eq!(result, Outcome::Refused(Refusal::Busy));
+        assert!(owner.shared_snapshot().is_none());
+        assert_eq!(owner.execute(duplicate, Context::Ready), Outcome::Refused(Refusal::Stale));
+        assert!(observed.source.calls.lock().map_err(|_| Refusal::Busy)?.is_empty());
+        Ok(())
     }
 
     #[test]
