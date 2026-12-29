@@ -1081,10 +1081,49 @@ fn palette_chip(entry: &RegionSwatch) -> Option<&'static menrva_core::munsell::M
     menrva_core::munsell::chips().get(entry.nearest).filter(|chip| chip.in_gamut)
 }
 
+fn palette_labels(entry: &RegionSwatch, alpha: AlphaPolicy) -> Option<(u32, String, String)> {
+    let chip = palette_chip(entry)?;
+    let basis = match alpha {
+        AlphaPolicy::ExcludeTransparent => "source alpha weight",
+        AlphaPolicy::CompositeOnNeutral(_) => "effective weight",
+    };
+    let sample = format!("#{:06X} · {} px · {basis} {}", entry.rgb, entry.count, entry.weight);
+    let reference =
+        format!("{} · #{:06X} · Display ΔE00 {:.3}", menrva_core::munsell::notation(chip), chip.rgb, entry.delta_e00);
+    Some((chip.rgb, sample, reference))
+}
+
+fn retained_clock(clock: Option<u64>) -> String {
+    let Some(ticks) = clock else {
+        return "Palette only · no retained age book. Model time unknown.".into();
+    };
+    let hours = ticks as f64 / f64::from(menrva_core::oil_curing::TICKS_PER_MODEL_HOUR);
+    format!(
+        "Retained layer clock · {ticks} ticks ({hours:.3} model hours)\n\
+        Age-book check covers the selected cell. Time progresses only through explicit model advances. \
+        Painting and idle time do not advance it. Undo/redo can restore a different retained clock. \
+        Individual cohort times are not reported by this capture. Actual drying time is unknown."
+    )
+}
+
 #[cfg(test)]
 mod palette_tests {
     use super::*;
     use menrva_core::ScientificRoute;
+
+    #[test]
+    fn absent_age_book_is_distinct_from_a_retained_zero_clock() {
+        assert!(retained_clock(None).contains("Model time unknown"));
+        assert!(!retained_clock(None).contains("ticks"));
+        for (ticks, expected) in [(0, "0.000"), (1, "0.125"), (8, "1.000"), (13, "1.625"), (192, "24.000")] {
+            let label = retained_clock(Some(ticks));
+            assert!(label.contains(&format!("{ticks} ticks ({expected} model hours)")));
+            assert!(label.contains("selected cell") && label.contains("Individual cohort times are not reported"));
+            assert!(label.contains("Undo/redo can restore a different retained clock."));
+            assert!(label.contains("Painting and idle time do not advance it."));
+            assert!(label.contains("Actual drying time is unknown."));
+        }
+    }
 
     #[test]
     fn palette_admission_excludes_flat_canvas_and_mismatched_routes() {
@@ -1119,11 +1158,22 @@ mod palette_tests {
         let chip = palette_chip(row).ok_or("missing display match")?;
         assert_eq!(menrva_core::munsell::notation(chip), "N 5/");
         assert_eq!((chip.rgb, row.delta_e00), (0x797979, 0.));
+        let (display, sample, reference) = palette_labels(row, options.alpha).ok_or("missing labels")?;
+        assert_eq!(display, chip.rgb);
+        assert_eq!(sample, "#797979 · 1 px · source alpha weight 128");
+        assert_eq!(reference, "N 5/ · #797979 · Display ΔE00 0.000");
+        let mut invalid = row.clone();
+        invalid.nearest = usize::MAX;
+        assert!(palette_labels(&invalid, options.alpha).is_none());
         let composite = PalettePart::B.options(Areas::LeftRight, Ground::White, [3, 1]).map_err(|e| e.to_string())?;
         assert_eq!(composite.alpha, AlphaPolicy::CompositeOnNeutral(255));
         let opaque = read(&composite)?;
         assert_eq!(opaque.len(), 2);
         assert!(opaque.iter().all(|e| e.weight == 255));
+        for entry in &opaque {
+            let (_, sample, _) = palette_labels(entry, composite.alpha).ok_or("missing label")?;
+            assert!(sample.contains("effective weight 255"));
+        }
         assert!(opaque.iter().any(|e| e.rgb == 0xffffff));
         Ok(())
     }
@@ -1706,8 +1756,8 @@ impl ScienceStudio {
                         "Nearest in-gamut Munsell display HEX by CIEDE2000. No pigment or paint match is implied.",
                     ),
                 );
-            for entry in entries {
-                let Some(chip) = palette_chip(entry) else {
+            for (rank, entry) in entries.iter().enumerate() {
+                let Some((display, sample, reference)) = palette_labels(entry, *alpha) else {
                     return pane.child(self.note("Atlas display row unavailable."));
                 };
                 let swatch = |code| {
@@ -1718,18 +1768,14 @@ impl ScienceStudio {
                         .border_color(rgb(self.colors.divider))
                         .bg(rgb(code))
                 };
-                pane = pane
-                    .child(
-                        row()
-                            .child(swatch(entry.rgb))
-                            .child(format!("#{:06X} · {} px · weight {}", entry.rgb, entry.count, entry.weight)),
-                    )
-                    .child(row().child(swatch(chip.rgb)).child(self.note(format!(
-                        "{} · #{:06X} · Display ΔE00 {:.3}",
-                        menrva_core::munsell::notation(chip),
-                        chip.rgb,
-                        entry.delta_e00
-                    ))));
+                pane = pane.child(
+                    column()
+                        .id(format!("study-palette-row-{rank}"))
+                        .role(Role::Label)
+                        .aria_label(format!("{sample}\n{reference}"))
+                        .child(row().child(swatch(entry.rgb)).child(sample))
+                        .child(row().child(swatch(display)).child(self.note(reference))),
+                );
             }
         }
         if let Some(Ok(Reading::Regions { stamp, source_dimensions: [sw, sh], sample })) = self.port.published.result()
@@ -1935,20 +1981,19 @@ impl ScienceStudio {
         };
         let [x, y] = m.at;
         let [w, h] = m.extent;
-        let clock = m
-            .clock
-            .map_or_else(|| "No retained age book".into(), |ticks| format!("Age book clock · {ticks} model ticks"));
+        let clock = format!("Layer {} · binding revision {}\n{}", m.layer, m.revision, retained_clock(m.clock));
+        let thickness = format!(
+            "Model film thickness {:.6e} · scale {}\nProtocol · {}\nMeasured height and curing depth are unavailable.",
+            m.thickness,
+            m.depth_scale,
+            m.protocol.units().label()
+        );
         pane = pane
             .child(format!("Cell {x}, {y} · {w} × {h}"))
-            .child(self.note(format!("Layer {} · binding revision {}\n{clock}", m.layer, m.revision)))
+            .child(self.note(clock.clone()).id("study-layer-clock").role(Role::Label).aria_label(clock))
             .child(self.note("Diffuse model · D65 / CIE 1931 2° · 380–780 nm in 5 nm steps."))
             .child(self.note("Opaque test grounds. No added film or assumed canvas backing."))
-            .child(self.note(format!(
-                "Thickness {:.6e} · scale {}\n{}",
-                m.thickness,
-                m.depth_scale,
-                m.protocol.units().label()
-            )))
+            .child(self.note(thickness.clone()).id("study-film-thickness").role(Role::Label).aria_label(thickness))
             .child(self.note(format!(
                 "{}\n{} · {}",
                 m.protocol.origin().label(),
