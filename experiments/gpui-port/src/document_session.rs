@@ -318,20 +318,21 @@ impl Binding {
     }
 }
 
-// A host's explicit tool or Continue Fill policy vetoes the direct path.
-// Unknown is not evidence of closure. The owner independently checks the
-// installed core SelectTouch policy and requires drained touch mail.
+// An absent SelectTouch cannot rule out idle Continue Fill. Require the
+// host's explicit closed mode as well as the independent lifecycle gate.
 fn permits_direct_clear(reported: selection::Mode, installed: bool) -> bool {
-    !installed && matches!(reported, selection::Mode::Closed | selection::Mode::Unknown)
+    !installed && reported == selection::Mode::Closed
 }
 
 #[test]
-fn direct_clear_needs_the_actual_tool_closed_and_no_conflicting_host_policy() {
+fn direct_clear_needs_explicit_closure_and_no_installed_tool() {
     use selection::Mode::{Automatic, Closed, ContinueFill, OtherSelection, Unknown};
-    for mode in [Automatic, OtherSelection, ContinueFill, Closed, Unknown] {
+    for mode in [Unknown, ContinueFill, Automatic, OtherSelection] {
+        assert!(!permits_direct_clear(mode, false));
         assert!(!permits_direct_clear(mode, true));
-        assert_eq!(permits_direct_clear(mode, false), matches!(mode, Closed | Unknown));
     }
+    assert!(!permits_direct_clear(Closed, true));
+    assert!(permits_direct_clear(Closed, false));
 }
 
 struct Live {
@@ -673,6 +674,8 @@ impl DocumentSession {
         if !source.ptr_eq(&Arc::downgrade(s)) {
             return Err(Reject::Stale.into());
         }
+        // A missing lifecycle owner must not obscure an already stale review.
+        live.verify(stamp)?;
         let (work, mode) = host(s)?;
         let snapshot = self.mounted_snapshot(stamp.token, source, work)?;
         stamp.verify(snapshot.stamp)?;
@@ -685,11 +688,13 @@ impl DocumentSession {
             return Err(Error::Busy);
         }
         let selected = s.has_selection();
+        let installed = s.select_hover_mark();
+        let readiness = live.busy(s.info().error);
         live.verify(stamp)?;
-        // Recheck the worker and stage after any blocking core reads.
+        // Claim the stage last, after all blocking reads and fresh input checks.
         let (work, mode) = host(s)?;
-        snapshot.busy.check_handoff(work)?;
-        if !permits_direct_clear(mode, s.select_hover_mark()) {
+        readiness.check_handoff(work)?;
+        if !permits_direct_clear(mode, installed) {
             return Err(Error::Busy);
         }
         Ok((snapshot, selected))

@@ -274,6 +274,21 @@ fn brush_studio_owns_the_session_until_explicit_end() -> Result<(), Error> {
 }
 
 #[test]
+fn settled_studio_work_does_not_attest_deselect_lifecycle() -> Result<(), Error> {
+    use crate::document_worker::WorkerHost;
+    let scratch = Scratch::create()?;
+    let doc = scratch.fixture()?;
+    let token = doc.token().ok_or(Reject::Detached)?;
+    let session = &doc.get(token)?.session;
+    let (factory, _actions) = crate::studio_action_host::channel();
+    let host = factory.host();
+    assert_eq!(host.work(), HostWork::Settled);
+    assert_eq!(host.selection_mode(token, session), selection::Mode::Unknown);
+    assert_eq!(host.deselect_lifecycle(token, session), HostWork::Outstanding);
+    Ok(())
+}
+
+#[test]
 fn deselect_rejects_foreign_sources_and_an_unbound_canvas() -> Result<(), Error> {
     let scratch = Scratch::create()?;
     let mut doc = scratch.fixture()?;
@@ -298,7 +313,9 @@ fn deselect_spends_the_review_once_and_keeps_uncertain_writes_terminal() -> Resu
     let token = doc.token().ok_or(Reject::Detached)?;
     let s = Arc::clone(&doc.get(token)?.session);
     let source = Arc::downgrade(&s);
-    let ready = |_: &CanvasSession| Ok((HostWork::Settled, selection::Mode::Unknown));
+    // Synthetic lifecycle owner for this isolated core fixture only.
+    // The real Studio host has no such authority.
+    let qualified = |_: &CanvasSession| Ok((HostWork::Settled, selection::Mode::Closed));
     s.use_gpu(menrva_gpu::Gpu::headless().map_err(|_| Error::CanvasNotReady)?);
     s.show_in(240, 180);
     s.set_display_scale(1.);
@@ -311,29 +328,41 @@ fn deselect_spends_the_review_once_and_keeps_uncertain_writes_terminal() -> Resu
     assert!(s.has_selection());
     let before = doc.snapshot(token)?;
     assert!(matches!(
-        doc.deselect(before.stamp, &source, |_| Ok((HostWork::Outstanding, selection::Mode::Unknown))),
+        doc.deselect(before.stamp, &source, |_| Ok((HostWork::Outstanding, selection::Mode::Closed))),
         Err(Error::Busy)
     ));
-    assert!(matches!(
-        doc.deselect(before.stamp, &source, |_| Ok((HostWork::Settled, selection::Mode::ContinueFill))),
-        Err(Error::Busy)
-    ));
+    s.set_touch_filling(Some(menrva_core::Fill { r: 0., g: 0., b: 0., threshold: 0.5 }));
+    assert!(!s.select_hover_mark());
+    for mode in [selection::Mode::Unknown, selection::Mode::ContinueFill] {
+        assert!(matches!(doc.deselect(before.stamp, &source, |_| Ok((HostWork::Settled, mode))), Err(Error::Busy)));
+        assert!(s.has_selection());
+        assert_eq!(doc.snapshot(token)?.stamp, before.stamp);
+    }
+    s.set_touch_filling(None);
     s.set_touch_selecting(Some(SelectTouch { kind: SelectKind::Freehand, join: SelectionJoin::Add, threshold: 0.5 }));
     assert!(s.select_hover_mark());
     let open = doc.snapshot(token)?.stamp;
-    assert!(matches!(doc.deselect(open, &source, ready), Err(Error::Busy)));
+    assert!(matches!(doc.deselect(open, &source, qualified), Err(Error::Busy)));
     s.set_touch_selecting(None);
     assert!(!s.select_hover_mark());
     assert!(s.has_selection());
     let reviewed = doc.snapshot(token)?;
-    let receipt = doc.deselect(reviewed.stamp, &source, ready)?;
+    // A lost stage at the last pre-write check must not spend the review.
+    let checked = std::cell::Cell::new(false);
+    let revoked = doc.deselect(reviewed.stamp, &source, |current| {
+        if checked.replace(true) { Err(Reject::Stale) } else { qualified(current) }
+    });
+    assert!(matches!(revoked, Err(Error::Dispatch(Reject::Stale))));
+    assert_eq!(doc.snapshot(token)?.stamp, reviewed.stamp);
+    assert!(s.has_selection());
+    let receipt = doc.deselect(reviewed.stamp, &source, qualified)?;
     assert_eq!(receipt.before, reviewed.stamp);
     let DeselectOutcome::Cleared(fresh) = receipt.outcome else { return Err(Error::HistoryUnavailable) };
     assert_eq!(receipt.after, fresh.stamp);
     assert_eq!(fresh.revision, reviewed.revision.checked_add(1).ok_or(Reject::Exhausted)?);
     assert!(!s.has_selection());
-    assert!(matches!(doc.deselect(reviewed.stamp, &source, ready), Err(Error::StaleReview)));
-    assert!(matches!(doc.deselect(fresh.stamp, &source, ready), Err(Error::NoSelection)));
+    assert!(matches!(doc.deselect(reviewed.stamp, &source, qualified), Err(Error::StaleReview)));
+    assert!(matches!(doc.deselect(fresh.stamp, &source, qualified), Err(Error::NoSelection)));
     let undo = doc.history(fresh.stamp, History::Undo)?;
     assert!(s.has_selection());
     let redo = doc.history(undo.after, History::Redo)?;
@@ -342,12 +371,12 @@ fn deselect_spends_the_review_once_and_keeps_uncertain_writes_terminal() -> Resu
     assert!(s.has_selection());
     // Withdraw readiness precisely after the core mask was changed.
     let lost = doc.deselect(restored.after, &source, |current| {
-        if current.has_selection() { ready(current) } else { Err(Reject::Stale) }
+        if current.has_selection() { qualified(current) } else { Err(Reject::Stale) }
     })?;
     assert!(matches!(lost.outcome, DeselectOutcome::Unconfirmed));
     assert!(!s.has_selection());
     assert_ne!(lost.after, restored.after);
-    assert!(matches!(doc.deselect(restored.after, &source, ready), Err(Error::StaleReview)));
+    assert!(matches!(doc.deselect(restored.after, &source, qualified), Err(Error::StaleReview)));
     drop(s);
     let reviewed = retire(&mut doc, token)?;
     assert_eq!(doc.commit(reviewed, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled)?, None);

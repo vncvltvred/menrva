@@ -62,6 +62,13 @@ pub trait WorkerHost: AppActionHost {
     fn selection_mode(&self, _token: SessionToken, _session: &CanvasSession) -> selection::Mode {
         selection::Mode::Unknown
     }
+
+    /// Only the lifecycle owner for this exact token and canvas may attest
+    /// that Continue Fill, guide edits, feather and plugin work have settled.
+    /// Generic work() and touch quiescence cannot establish this.
+    fn deselect_lifecycle(&self, _token: SessionToken, _session: &CanvasSession) -> HostWork {
+        HostWork::Outstanding
+    }
 }
 
 /// A headless owner cannot accept render jobs. This synchronous host has no
@@ -434,8 +441,10 @@ impl<H: WorkerHost> Owner<H> {
                 let token = attached()?;
                 let host = self.sink.as_mut().ok_or(Reject::Detached)?.host_mut();
                 let receipt = doc.ok_or(Reject::Detached)?.deselect(stamp, &permit.source, |session| {
+                    let lifecycle = host.deselect_lifecycle(token, session);
+                    let mode = host.selection_mode(token, session);
                     permit.check(token, Some(host.work()))?;
-                    Ok((permit.work, host.selection_mode(token, session)))
+                    Ok((lifecycle, mode))
                 })?;
                 Ok(Event::Deselected(receipt))
             }
@@ -1330,16 +1339,13 @@ mod document_tests {
         let Ok(Event::Snapshot(first)) = call(&mut worker, Command::Snapshot)? else {
             return Err("no initial snapshot".into());
         };
-        // These use the same real bound owner and queue as the inspectors.
-        // The empty mask is a refusal, never an additional history step.
+        // Even a bound viewport and settled UI lack a selection lifecycle
+        // owner here. Deselect must refuse before checking the mask.
         assert!(matches!(
             call(&mut worker, Command::Deselect(first.stamp, stage.permit(HostWork::Outstanding)))?,
             Err(Error::Dispatch(Reject::Busy))
         ));
-        assert!(matches!(
-            call(&mut worker, Command::Deselect(first.stamp, stage.permit(Settled)))?,
-            Err(Error::NoSelection)
-        ));
+        assert!(matches!(call(&mut worker, Command::Deselect(first.stamp, stage.permit(Settled)))?, Err(Error::Busy)));
         // The viewport and real paint host are bound, but the shell has
         // not installed an Automatic selection policy.
         let Ok(Event::WandOptions(observed)) =
