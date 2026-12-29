@@ -256,7 +256,8 @@ jobs:
           # serialize its workers. Configuration cache can parallelize tasks
           # within a project regardless of --no-parallel; opt out only here.
           started="$(python3 -c 'import time; print(time.time_ns())')"
-          ./gradlew --no-daemon --max-workers=1 --no-parallel --no-configuration-cache \
+          # Continue independent variant tasks after a failure; Gradle still exits nonzero.
+          ./gradlew --no-daemon --continue --max-workers=1 --no-parallel --no-configuration-cache \
             "-Dorg.gradle.jvmargs=-Xmx${gradle_heap}m -Dfile.encoding=UTF-8" \
             "-Pkotlin.daemon.jvmargs=-Xmx${kotlin_heap}m" \
             :app:lintFullRelease :app:lintMiniRelease \

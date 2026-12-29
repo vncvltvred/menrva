@@ -143,7 +143,7 @@ exec /usr/bin/awk "$@"
             args = self.assembly_marker.read_text().splitlines()
             if ci:
                 gradle_heap, kotlin_heap = heaps
-                assert args == ["--no-daemon", "--max-workers=1", "--no-parallel", "--no-configuration-cache",
+                assert args == ["--no-daemon", "--continue", "--max-workers=1", "--no-parallel", "--no-configuration-cache",
                                 f"-Dorg.gradle.jvmargs=-Xmx{gradle_heap}m -Dfile.encoding=UTF-8",
                                 f"-Pkotlin.daemon.jvmargs=-Xmx{kotlin_heap}m",
                                 ":app:lintFullRelease", ":app:lintMiniRelease",
