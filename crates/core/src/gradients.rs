@@ -3,7 +3,8 @@
 //! once; with nothing kept yet it holds ours.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
@@ -281,6 +282,9 @@ struct Library {
     /// What was kept as the file was last read or written: another run of the app (two windows on a
     /// computer) may have changed it since ([`merged_lists`]).
     held: Mutex<Vec<GradientInfo>>,
+    /// A refused durable write leaves the live edit pending; asking for
+    /// this status never mistakes an in-memory edit for publication.
+    write_failure: Mutex<Option<String>>,
     /// A stop moved since the file was written last, and a thread is at work writing it out.
     moved: AtomicBool,
     keeping: AtomicBool,
@@ -292,10 +296,18 @@ impl Gradients {
     #[uniffi::constructor]
     pub fn open(path: String) -> Arc<Gradients> {
         let file = PathBuf::from(path);
-        let kept = storage::read_soon(|| read_file(&file));
-        if kept.as_ref().is_err_and(|why| *why == Unread::Damaged) {
-            // set aside before the first change writes ours over it
-            storage::set_unreadable_aside(&file);
+        let mut kept = storage::read_soon(|| read_file(&file));
+        if kept.as_ref().is_err_and(|why| *why == Unread::Damaged)
+            && let Ok(lock) = gradient_writer_lock(&file)
+        {
+            // Another library may have repaired it while we waited.
+            // Set aside only the actually re-observed damaged source.
+            kept = storage::read_soon(|| read_file(&file));
+            if kept.as_ref().is_err_and(|why| *why == Unread::Damaged) {
+                if let Err(e) = lock.verify().and_then(|()| keep_damaged_gradient(&file)) {
+                    log::warn!("keeping unreadable gradients: {e}");
+                }
+            }
         }
         let kept = kept.unwrap_or_else(|_| ours());
         Arc::new(Gradients { library: Library::holding(Some(file), kept) })
@@ -303,6 +315,18 @@ impl Gradients {
 
     pub fn list(&self) -> Vec<GradientInfo> {
         self.kept().entries.clone()
+    }
+
+    /// The latest refused durable write, if still unresolved. A live
+    /// gradient edit may already be displayed even when this is set.
+    pub fn save_failure(&self) -> Option<String> {
+        self.library.write_failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Retry the actual latest local state, merging with the most recently
+    /// published library. True means this write completed (or is in memory).
+    pub fn retry_save(&self) -> bool {
+        self.library.write_out().is_ok()
     }
 
     /// The colour gradient `index` has at `p` (0..1), 0xRRGGBB.
@@ -433,7 +457,8 @@ impl Gradients {
     /// Compare the exact opening owner and expected live coordinate, then
     /// update the stop and advance its ticket under one list mutex. Refused
     /// or same-RGB attempts neither publish nor redraw a different stop.
-    /// Successful changes retain the library's existing persistence policy.
+    /// True admits the live edit, not its disk write. A refused durable
+    /// write remains pending via save_failure and retry_save.
     pub fn set_stop_colour_checked(&self, edit: &mut GradientStopColourEdit, rgb: u32) -> bool {
         let mut kept = self.kept();
         if !edit.matches(&self.library, &kept) || rgb > 0xFF_FFFF {
@@ -447,7 +472,7 @@ impl Gradients {
         edit.expected.rgb = rgb;
         edit.generation = kept.generation;
         drop(kept);
-        self.library.write_out();
+        let _ = self.library.write_out();
         true
     }
 
@@ -461,7 +486,7 @@ impl Gradients {
         f(&mut kept.entries);
         kept.changed();
         drop(kept);
-        self.library.write_out();
+        let _ = self.library.write_out();
     }
 
     /// The gradient's stops as Gradient Map takes them: sorted, (position, r, g, b) each, 0..1.
@@ -485,6 +510,7 @@ impl Library {
             file,
             held,
             list: Mutex::new(LibraryList { entries: list, generation: 0 }),
+            write_failure: Mutex::default(),
             moved: false.into(),
             keeping: false.into(),
         })
@@ -505,7 +531,7 @@ impl Library {
         let started = std::thread::Builder::new().name("gradients".into()).spawn(move || {
             loop {
                 while library.moved.swap(false, SeqCst) {
-                    library.write_out();
+                    let _ = library.write_out();
                 }
                 library.keeping.store(false, SeqCst);
                 // (one moved since the last look found this thread still at work)
@@ -516,32 +542,193 @@ impl Library {
         });
         if started.is_err() {
             self.keeping.store(false, SeqCst);
-            self.write_out();
+            let _ = self.write_out();
         }
     }
 
-    fn write_out(&self) {
-        let Some(file) = &self.file else { return };
+    fn write_out(&self) -> io::Result<()> {
+        let Some(file) = &self.file else { return Ok(()) };
+        // Keep the original same-instance serialization. Distinct instances
+        // (including cooperating processes) also share this persistent
+        // per-store lock during read, merge, flush and publication.
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        let list = self.list().entries.clone();
-        // with what another run changed there; not while the file can't be read just now (its gradients
-        // would be gone: ours only stand in for them then)
-        let all = match storage::read_soon(|| read_file(file)) {
-            Ok(theirs) => merged_lists(&held, &list, &theirs),
-            Err(Unread::NotNow) => return,
-            Err(why) => {
-                if why == Unread::Damaged {
-                    storage::set_unreadable_aside(file);
+        let result = (|| {
+            let lock = gradient_writer_lock(file)?;
+            let list = self.list().entries.clone();
+            // with what another run changed there; not while the file can't be read just now
+            let all = match storage::read_soon(|| read_file(file)) {
+                Ok(theirs) => merged_lists(&held, &list, &theirs),
+                Err(Unread::NotNow) => return Err(io::Error::other("gradient library is unavailable")), // i18n: literal — private I/O diagnosis
+                Err(why) => {
+                    if why == Unread::Damaged {
+                        lock.verify()?;
+                        keep_damaged_gradient(file)?;
+                    }
+                    list.clone()
                 }
-                list.clone()
+            };
+            write_gradient_file(file, &lock, write(&all))?;
+            // This is our own last successfully published local list, not
+            // an unacknowledged draft and not someone else's merged view.
+            *held = list;
+            Ok(())
+        })();
+        *self.write_failure.lock().unwrap_or_else(|e| e.into_inner()) = result.as_ref().err().map(ToString::to_string);
+        if let Err(e) = &result {
+            log::warn!("keeping the gradients: {e}");
+        }
+        result
+    }
+}
+
+fn keep_damaged_gradient(file: &Path) -> io::Result<()> {
+    if storage::holds_something(file) && storage::set_unreadable_aside(file).is_none() {
+        return Err(io::Error::other("damaged gradient library could not be preserved")); // i18n: literal — private I/O diagnosis
+    }
+    Ok(())
+}
+
+struct GradientWriterLock {
+    _file: std::fs::File,
+    owner: storage::OwnedPath,
+}
+
+impl GradientWriterLock {
+    fn verify(&self) -> io::Result<()> {
+        self.owner.verify()
+    }
+}
+
+fn gradient_lock_path(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(".lock");
+    name.into()
+}
+
+/// Lock the stable sibling name rather than the replaced JSON inode, using
+/// the same native file locking primitives as the palette library. Keep the
+/// sibling permanently; removing it would split future lock owners.
+fn gradient_writer_lock(file: &Path) -> io::Result<GradientWriterLock> {
+    use std::fs::{File, TryLockError};
+    use std::time::{Duration, Instant};
+    if let Some(dir) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(storage::noted)?;
+    }
+    let path = gradient_lock_path(file);
+    #[cfg(unix)]
+    let lock = {
+        use rustix::fs::{Mode, OFlags, open};
+        File::from(
+            open(
+                &path,
+                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(|e| storage::noted(e.into()))?,
+        )
+    };
+    #[cfg(windows)]
+    let lock = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(3)
+            .custom_flags(0x0020_0000)
+            .open(&path)
+            .map_err(storage::noted)?
+    };
+    #[cfg(any(unix, windows))]
+    {
+        let meta = lock.metadata()?;
+        if !meta.is_file() || meta.len() != 0 {
+            return Err(io::Error::other("gradient library lock is not an empty regular file")); // i18n: literal — private I/O diagnosis
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(io::Error::other("gradient library lock is a reparse point")); // i18n: literal — private I/O diagnosis
             }
-        };
-        let tmp = file.with_extension("tmp");
-        // on the disk before they take the last ones' place, as the palettes are
-        let written = storage::write(&tmp, write(&all)).and_then(|()| storage::flush(&tmp));
-        match written.and_then(|()| std::fs::rename(&tmp, file)) {
-            Ok(()) => *held = list,
-            Err(e) => log::warn!("keeping the gradients: {e}"),
+        }
+        // A normal overlapping save waits for the exact merge owner, not
+        // just its flush. Bound prolonged contention; no endless UI stall
+        // on another hung process. The local edit remains retryable.
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                    #[cfg(test)]
+                    gradient_write_hooks::waiting();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return Err(io::Error::other(e)),
+            }
+        }
+        if lock.metadata()?.len() != 0 {
+            return Err(io::Error::other("gradient library lock changed while waiting")); // i18n: literal — private I/O diagnosis
+        }
+        let owner = storage::OwnedPath::from_open_file(&path, &lock)?;
+        owner.verify()?;
+        Ok(GradientWriterLock { _file: lock, owner })
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(io::Error::new(io::ErrorKind::Unsupported, "gradient library locking unavailable")) // i18n: literal — private I/O diagnosis
+}
+
+fn write_gradient_file(file: &Path, lock: &GradientWriterLock, text: String) -> io::Result<()> {
+    let mut reservation = None;
+    for _ in 0..32 {
+        let mut name = file.as_os_str().to_os_string();
+        name.push(format!(".{}.tmp", crate::gallery::fresh_name()));
+        let tmp = PathBuf::from(name);
+        // The existing byte writer reserves a new leaf, strictly flushes
+        // the held file and returns its exact owner, never a shared path.
+        match storage::write_new_export_bytes(&tmp, text.as_bytes()) {
+            Ok(payload) => {
+                reservation = Some((tmp, payload));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, payload) = reservation.ok_or_else(|| io::Error::other("gradient temporary reservation unavailable"))?; // i18n: literal — private I/O diagnosis
+    #[cfg(test)]
+    gradient_write_hooks::flushed(&tmp);
+    let result = lock
+        .verify()
+        .and_then(|()| payload.verify())
+        .and_then(|()| std::fs::rename(&tmp, file).map_err(storage::noted));
+    if result.is_err() {
+        if let Err(e) = payload.discard() {
+            log::warn!("leaving changed gradient temporary alone: {e}");
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod gradient_write_hooks {
+    use std::cell::Cell;
+    use std::path::Path;
+    type Flushed = Box<dyn FnOnce(&Path)>;
+    type Waiting = Box<dyn FnOnce()>;
+    std::thread_local! {
+        pub(super) static FLUSHED: Cell<Option<Flushed>> = const { Cell::new(None) };
+        pub(super) static WAITING: Cell<Option<Waiting>> = const { Cell::new(None) };
+    }
+    pub(super) fn flushed(path: &Path) {
+        if let Some(callback) = FLUSHED.with(Cell::take) {
+            callback(path);
+        }
+    }
+    pub(super) fn waiting() {
+        if let Some(callback) = WAITING.with(Cell::take) {
+            callback();
         }
     }
 }
@@ -590,7 +777,16 @@ mod tests {
         // on the disk before it takes the last one's place
         storage::FLUSHED.with_borrow_mut(Vec::clear);
         two.rename(4, "Second's".into());
-        assert!(storage::FLUSHED.with_borrow(|files| files.contains(&file.with_extension("tmp"))), "not flushed");
+        assert!(
+            storage::FLUSHED.with_borrow(|files| files.iter().any(|p| {
+                p.parent() == file.parent()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("gradients.json.") && n.ends_with(".tmp"))
+                    && !p.exists()
+            })),
+            "exact new stage not flushed"
+        ); // i18n: literal — native fixture diagnostic
 
         let cut: &[u8] = b"{\"gradients\":[{\"name\":\"Mi";
         std::fs::write(&file, cut).unwrap();
@@ -598,6 +794,164 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("gradients.json.unreadable")).unwrap(), cut);
         assert_eq!(names().len(), ours().len() + 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn independently_opened_gradient_writers_merge_after_prior_flush_without_touching_sibling() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("menrva-gradient-serialized-{}", crate::gallery::fresh_name()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("gradients.json");
+        let sibling = file.with_extension("tmp");
+        let sentinel = b"unrelated pre-existing gradient sibling";
+        std::fs::write(&sibling, sentinel).unwrap();
+        std::fs::write(&file, write(&ours())).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let open = || Gradients::open(file.to_string_lossy().into_owned());
+        let a = open();
+        let b = open();
+        assert!(!Arc::ptr_eq(&a.library, &b.library));
+        let (flushed, at_flush) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let worker_a = {
+            let a = a.clone();
+            std::thread::spawn(move || {
+                gradient_write_hooks::FLUSHED.with(|hook| {
+                    hook.set(Some(Box::new(move |path| {
+                        flushed.send(path.to_path_buf()).unwrap();
+                        resumed.recv_timeout(Duration::from_secs(12)).unwrap();
+                    })))
+                });
+                a.rename(1, "First independent edit".into()); // i18n: literal — native fixture title
+                assert_eq!(a.save_failure(), None);
+            })
+        };
+        let stage = at_flush.recv_timeout(Duration::from_secs(12)).unwrap();
+        assert_ne!(stage, sibling);
+        assert_eq!(read_file(&stage).unwrap()[1].name, "First independent edit"); // i18n: literal — native fixture title
+        // Writer A has flushed its own named bytes but has not published.
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        let (waiting, waited) = mpsc::channel();
+        let (done, completed) = mpsc::channel();
+        let worker_b = {
+            let b = b.clone();
+            std::thread::spawn(move || {
+                gradient_write_hooks::WAITING.with(|hook| hook.set(Some(Box::new(move || waiting.send(()).unwrap()))));
+                b.rename(4, "Second independent edit".into()); // i18n: literal — native fixture title
+                done.send(b.save_failure()).unwrap();
+            })
+        };
+        // Actual B reached the OS lock while A owns the complete
+        // read→merge→flush→replace transaction, not just an in-memory mutex.
+        waited.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(completed.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(std::fs::read(&sibling).unwrap(), sentinel);
+        resume.send(()).unwrap();
+        worker_a.join().unwrap();
+        assert_eq!(completed.recv_timeout(Duration::from_secs(12)).unwrap(), None);
+        worker_b.join().unwrap();
+        let mut expected = ours();
+        expected[1].name = "First independent edit".into(); // i18n: literal — native fixture title
+        expected[4].name = "Second independent edit".into(); // i18n: literal — native fixture title
+        assert_eq!(open().list(), expected);
+        assert_eq!(std::fs::read(&sibling).unwrap(), sentinel);
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(gradient_lock_path(&file)).unwrap(), b"");
+        // Both writers' own held list stays local, so subsequent merges
+        // must also preserve the other independently published edit.
+        a.rename(2, "Third independent edit".into()); // i18n: literal — native fixture title
+        expected[2].name = "Third independent edit".into(); // i18n: literal — native fixture title
+        assert_eq!(open().list(), expected);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn gradient_late_flush_failure_keeps_local_edit_pending_and_preserves_original_until_retry() {
+        let _one = storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        storage::simulated::fresh();
+        let dir = std::env::temp_dir().join(format!("menrva-gradient-late-sync-{}", crate::gallery::fresh_name()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("gradients.json");
+        let sibling = file.with_extension("tmp");
+        let old = ours();
+        let bytes = write(&old).into_bytes();
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::write(&sibling, b"older independent sibling").unwrap();
+        let open = || Gradients::open(file.to_string_lossy().into_owned());
+        let owner = open();
+        let other = open();
+        let disk = storage::FullDisk::at(&dir, 1 << 20);
+        disk.refuse_next_sync();
+        owner.rename(1, "Local title pending".into()); // i18n: literal — native fixture title
+        assert_eq!(disk.refused(), 1);
+        assert!(owner.save_failure().is_some());
+        assert_eq!(*owner.library.held.lock().unwrap(), old);
+        assert_eq!(owner.list()[1].name, "Local title pending"); // i18n: literal — native fixture title
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"older independent sibling");
+        assert_eq!(open().list(), old);
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("gradients.json.") && name.ends_with(".tmp"))
+        }));
+        disk.refuse_next_sync();
+        assert!(!owner.retry_save());
+        assert_eq!(disk.refused(), 2);
+        assert!(owner.save_failure().is_some());
+        assert_eq!(*owner.library.held.lock().unwrap(), old);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        // An independent published edit may arrive while our write is
+        // pending; retry must merge it rather than replay a stale snapshot.
+        other.rename(4, "Independent while pending".into()); // i18n: literal — native fixture title
+        assert!(owner.retry_save());
+        assert_eq!(owner.save_failure(), None);
+        let mut expected = old;
+        expected[1].name = "Local title pending".into(); // i18n: literal — native fixture title
+        expected[4].name = "Independent while pending".into(); // i18n: literal — native fixture title
+        assert_eq!(open().list(), expected);
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"older independent sibling");
+        drop(disk);
+        std::fs::remove_dir_all(&dir).unwrap();
+        storage::simulated::fresh();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn substituted_gradient_stage_refuses_publication_and_does_not_delete_foreign_bytes() {
+        let dir = std::env::temp_dir().join(format!("menrva-gradient-stage-owner-{}", crate::gallery::fresh_name()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("gradients.json");
+        let before = write(&ours()).into_bytes();
+        std::fs::write(&file, &before).unwrap();
+        let owner = Gradients::open(file.to_string_lossy().into_owned());
+        let displaced = dir.join("displaced-encoded-gradient");
+        let moved = displaced.clone();
+        let (seen, received) = std::sync::mpsc::channel();
+        gradient_write_hooks::FLUSHED.with(|hook| {
+            hook.set(Some(Box::new(move |path| {
+                std::fs::rename(path, &moved).unwrap();
+                std::fs::write(path, b"foreign replacement").unwrap();
+                seen.send(path.to_path_buf()).unwrap();
+            })))
+        });
+        owner.rename(1, "Pending after substitution".into()); // i18n: literal — native fixture title
+        let foreign = received.recv().unwrap();
+        assert!(owner.save_failure().is_some());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign replacement");
+        assert_eq!(read_file(&displaced).unwrap()[1].name, "Pending after substitution"); // i18n: literal — native fixture title
+        assert!(owner.retry_save());
+        assert_eq!(read_file(&file).unwrap()[1].name, "Pending after substitution"); // i18n: literal — native fixture title
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign replacement");
+        assert!(displaced.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
