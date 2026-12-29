@@ -2703,7 +2703,12 @@ pub mod native {
         };
         use std::sync::Arc;
 
-        pub(crate) enum Launch {
+        pub(crate) enum Setup {
+            Fixture(Config),
+            Selected { folder: launch::PendingFolder, pin: Option<Box<PinnedPackage>>, epoch: NonZeroU64 },
+        }
+
+        enum Launch {
             New { width: u32, height: u32 },
             Package { pin: Box<PinnedPackage>, fresh: std::path::PathBuf, epoch: NonZeroU64 },
         }
@@ -2714,7 +2719,7 @@ pub mod native {
         }
         enum Ready {
             Gallery(String),
-            Document(Config, Launch),
+            Document(Setup),
         }
 
         // Only the existing consumer reports elapsed time. A slow receipt
@@ -2908,12 +2913,13 @@ pub mod native {
                                 match launch::selected(action, folders, path)? {
                                     Selection::Gallery(root) => Ok(Ready::Gallery(root)),
                                     Selection::Document { fresh, .. } => {
-                                        let config = prepare(&fresh)?;
-                                        let start = match source {
-                                            Some(pin) => Launch::Package { pin: Box::new(pin), fresh, epoch },
-                                            None => Launch::New { width: 1024, height: 768 },
-                                        };
-                                        Ok(Ready::Document(config, start))
+                                        // Still a chooser result. The owner can disappear
+                                        // before this background inspection returns.
+                                        Ok(Ready::Document(Setup::Selected {
+                                            folder: launch::PendingFolder::inspect(fresh)?,
+                                            pin: source.map(Box::new),
+                                            epoch,
+                                        }))
                                     }
                                 }
                             })
@@ -2933,10 +2939,7 @@ pub mod native {
                                     s.message = Some("Gallery · read only");
                                     s.remeasure(w, c);
                                 }
-                                Ok(Ready::Document(config, start)) => {
-                                    s.set_gallery(None, c);
-                                    s.start_document(config, start, w, c);
-                                }
+                                Ok(Ready::Document(setup)) => s.start_document(setup, w, c),
                             }
                         }
                         c.notify();
@@ -2952,14 +2955,17 @@ pub mod native {
         type Reply = Event<Request<Job>, Receipt<Delivery>>;
 
         pub(crate) fn prepare(path: &std::path::Path) -> Result<Config, &'static str> {
-            let paths = developer::reserve(path)?;
-            Ok(Config {
+            developer::reserve(path).map(configuration)
+        }
+
+        fn configuration(paths: developer::Paths) -> Config {
+            Config {
                 store: ArtworkStore::open(paths.gallery),
                 locks: paths.locks,
                 capacity: 4,
                 request_limit: 64,
                 weight_limit: 128,
-            })
+            }
         }
 
         impl runtime::Job for Job {
@@ -4581,13 +4587,7 @@ pub mod native {
                 cx.notify();
             }
 
-            pub(crate) fn start_document(
-                &mut self,
-                config: Config,
-                start: Launch,
-                window: &mut Window,
-                cx: &mut Context<Self>,
-            ) {
+            pub(crate) fn start_document(&mut self, setup: Setup, window: &mut Window, cx: &mut Context<Self>) {
                 self.document_status = Some(Status::Starting);
                 let pool = StagingPool::new(2, 128 * 1024 * 1024);
                 self.document_task = Some(cx.spawn_in(window, async move |ui, app| {
@@ -4595,6 +4595,47 @@ pub mod native {
                         let view = NativeViewport::new().map_err(|_| Protocol("Viewport unavailable"))?;
                         let input =
                             NativeInput::new(Route::NativeOnly).map_err(|_| Protocol("Input admission unavailable"))?;
+                        let (config, start) = match setup {
+                            Setup::Fixture(config) => {
+                                (config, Launch::New { width: developer::WIDTH, height: developer::HEIGHT })
+                            }
+                            Setup::Selected { folder, pin, epoch } => {
+                                // The sole retained document task now owns this
+                                // launch. No picker task can create a store.
+                                let current = |s: &Self| {
+                                    s.epoch == epoch
+                                        && s.status() == Status::Starting
+                                        && s.canvas.is_none()
+                                        && s.selecting.is_none()
+                                        && s.lost.is_none()
+                                        && s.nav.page() == Page::Work
+                                        && s.focus.scope() == Scope::Workspace
+                                };
+                                if !ui.update_in(app, |s, _, _| current(s)).unwrap_or(false) {
+                                    return Err(Protocol("Session launch expired"));
+                                }
+                                let (config, fresh) =
+                                    app.background_executor()
+                                        .spawn(async move {
+                                            folder.reserve().map(|(path, paths)| (configuration(paths), path))
+                                        })
+                                        .await
+                                        .map_err(Protocol)?;
+                                ui.update_in(app, |s, _, c| {
+                                    if !current(s) {
+                                        return Err(Protocol("Session launch expired"));
+                                    }
+                                    s.set_gallery(None, c);
+                                    Ok(())
+                                })
+                                .map_err(|_| Protocol("Window was released"))??;
+                                let start = match pin {
+                                    Some(pin) => Launch::Package { pin, fresh, epoch },
+                                    None => Launch::New { width: 1024, height: 768 },
+                                };
+                                (config, start)
+                            }
+                        };
                         let (factory, actions) = studio_action_host::channel();
                         let renderer_pool = pool.clone();
                         let store = Arc::clone(&config.store);
@@ -4710,15 +4751,7 @@ fn main() -> std::process::ExitCode {
                 if let Some(config) = fixture {
                     studio.document_status = Some(studio_shell::Status::Starting);
                     cx.defer_in(window, move |view, window, cx| {
-                        view.start_document(
-                            config,
-                            native::session::Launch::New {
-                                width: studio_shell::developer::WIDTH,
-                                height: studio_shell::developer::HEIGHT,
-                            },
-                            window,
-                            cx,
-                        )
+                        view.start_document(native::session::Setup::Fixture(config), window, cx)
                     });
                 }
                 studio

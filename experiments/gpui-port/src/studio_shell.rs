@@ -989,6 +989,35 @@ pub mod launch {
         Document { fresh: PathBuf, source: Option<PathBuf> },
     }
 
+    /// A picker result holds only the selected parent. Dropping an
+    /// expired choice must have no private store to clean up.
+    pub struct PendingFolder {
+        fresh: PathBuf,
+        parent: std::fs::File,
+    }
+
+    impl PendingFolder {
+        pub fn inspect(fresh: PathBuf) -> Result<Self, &'static str> {
+            let parent = fresh.parent().ok_or("Missing session parent")?;
+            let parent = std::fs::File::open(parent).map_err(|_| "Cannot hold the chosen folder")?;
+            Ok(Self { fresh, parent })
+        }
+
+        /// Only a document task admitted by Studio may acquire these paths.
+        /// Keep the original handle alive through the existing private-path checks.
+        pub fn reserve(self) -> Result<(PathBuf, developer::Paths), &'static str> {
+            use std::os::unix::fs::MetadataExt;
+            const CHANGED: &str = "Choose the session folder again";
+            let held = self.parent.metadata().map_err(|_| CHANGED)?;
+            let named = self.fresh.parent().ok_or(CHANGED)?.symlink_metadata().map_err(|_| CHANGED)?;
+            if !named.is_dir() || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+                return Err(CHANGED);
+            }
+            let paths = developer::reserve(&self.fresh)?;
+            Ok((self.fresh, paths))
+        }
+    }
+
     fn exact(path: &Path) -> bool {
         path.is_absolute()
             && path.to_str().is_some()
@@ -1054,6 +1083,40 @@ pub mod launch {
         }
 
         #[test]
+        fn unclaimed_and_replaced_folders_never_receive_a_session() -> Result<(), Box<dyn std::error::Error>> {
+            let root = std::env::temp_dir().canonicalize()?.join(format!("studio-pick-{}", std::process::id()));
+            let chosen = root.join("private");
+            let original = root.join("held");
+            let create = |p: &Path| fs::DirBuilder::new().mode(0o700).create(p);
+            create(&root)?;
+            create(&chosen)?;
+            let pick = || -> Result<PendingFolder, &'static str> {
+                let Selection::Document { fresh, .. } = selected(Action::New, vec![chosen.clone()], None)? else {
+                    return Err("missing selection");
+                };
+                PendingFolder::inspect(fresh)
+            };
+            drop(pick()?);
+            assert_eq!(fs::read_dir(&chosen)?.count(), 0);
+            let delayed = pick()?;
+            fs::rename(&chosen, &original)?;
+            create(&chosen)?;
+            assert!(delayed.reserve().is_err());
+            assert_eq!(fs::read_dir(&chosen)?.count(), 0);
+            assert_eq!(fs::read_dir(&original)?.count(), 0);
+            let (fresh, paths) = pick()?.reserve()?;
+            assert_eq!(fresh.parent(), Some(chosen.as_path()));
+            assert!(paths.locks.is_dir() && Path::new(&paths.gallery).is_dir());
+            fs::remove_dir(paths.locks)?;
+            fs::remove_dir(paths.gallery)?;
+            fs::remove_dir(fresh)?;
+            fs::remove_dir(original)?;
+            fs::remove_dir(chosen)?;
+            fs::remove_dir(root)?;
+            Ok(())
+        }
+
+        #[test]
         fn explicit_paths_are_read_only_until_private_session_reservation() -> Result<(), Box<dyn std::error::Error>> {
             let root = std::env::temp_dir().canonicalize()?.join(format!("menrva-launch-{}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&root)?;
@@ -1077,6 +1140,8 @@ pub mod launch {
             };
             assert_eq!(chosen, source);
             assert_eq!(fresh.parent(), Some(root.as_path()));
+            drop(PendingFolder::inspect(fresh.clone())?);
+            assert_eq!(fs::read(&source)?, b"source retained");
             assert_eq!(fs::read_dir(&root)?.count(), 2);
             let paths = developer::reserve(&fresh)?;
             assert!(Path::new(&paths.gallery).is_dir() && paths.locks.is_dir());
