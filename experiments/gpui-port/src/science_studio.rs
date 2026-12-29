@@ -105,6 +105,30 @@ mod evidence {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PalettePart {
+        A,
+        B,
+    }
+
+    impl PalettePart {
+        pub(super) fn options(
+            self,
+            areas: Areas,
+            ground: Ground,
+            [w, h]: [u32; 2],
+        ) -> Result<AnalysisOptions, AnalysisError> {
+            let (a, b) = areas.regions(w, h)?;
+            let roi = match self {
+                Self::A => a,
+                Self::B => b.ok_or(AnalysisError::InvalidRegion)?,
+            };
+            let mut options = AnalysisOptions::new(roi);
+            options.alpha = ground.policy();
+            Ok(options)
+        }
+    }
+
     #[derive(Clone, Debug, PartialEq)]
     pub struct Regional {
         pub pixels: [u32; 2],
@@ -414,7 +438,7 @@ mod evidence {
 // BEGIN HOST
 use crate::{colour_panel::ColourPanel, dispatch::SessionToken};
 use evidence::Edition;
-pub use evidence::{Areas, Atlas, Ground, Material, OpticalReturn, Regional, Slot, SourceBasis};
+pub use evidence::{Areas, Atlas, Ground, Material, OpticalReturn, PalettePart, Regional, Slot, SourceBasis};
 use menrva_core::{
     CanvasSession, NativeAtlasTarget, ScientificSnapshotError, ScientificSource, ScientificStamp,
     material_status::{MaterialCustodyStatus, MaterialOwnerKind},
@@ -502,12 +526,27 @@ impl Available {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Study {
     Regions { source: ScientificSource, areas: Areas, ground: Ground },
+    Palette { source: ScientificSource, areas: Areas, ground: Ground, part: PalettePart },
     Cell([u32; 2]),
 }
 
 #[derive(Clone, Debug)]
 pub enum Reading {
-    Regions { stamp: ScientificStamp, source_dimensions: [u32; 2], sample: Box<Regional> },
+    Regions {
+        stamp: ScientificStamp,
+        source_dimensions: [u32; 2],
+        sample: Box<Regional>,
+    },
+    Palette {
+        stamp: ScientificStamp,
+        source_dimensions: [u32; 2],
+        pixels: [u32; 2],
+        part: PalettePart,
+        roi: Region,
+        alpha: AlphaPolicy,
+        encoding: Encoding,
+        entries: Box<[RegionSwatch]>,
+    },
     Cell(Box<Material>),
 }
 
@@ -643,9 +682,14 @@ impl Host {
         self.publish(input, Some(result), capture).map(Some)
     }
 
-    fn measure(&self, s: &CanvasSession, study: Study, capture: &mut Option<CapturedCell>) -> Result<Reading, String> {
+    fn measure(
+        &self,
+        s: &Arc<CanvasSession>,
+        study: Study,
+        capture: &mut Option<CapturedCell>,
+    ) -> Result<Reading, String> {
         match study {
-            Study::Regions { source, areas, ground } => {
+            Study::Regions { source, areas, ground } | Study::Palette { source, areas, ground, .. } => {
                 let expected = self
                     .available
                     .sources
@@ -655,11 +699,39 @@ impl Host {
                     .stamp
                     .as_ref()
                     .map_err(|e| e.to_string())?;
+                if matches!(study, Study::Palette { .. }) && palette_source(source, expected.route).is_none() {
+                    return Err("Only stored references and unlit model albedo support region palettes.".into());
+                }
                 let snapshot = s.scientific_snapshot(source).map_err(|e| e.to_string())?;
                 if snapshot.stamp != *expected {
                     return Err("The source changed during capture.".into());
                 }
                 let p = &snapshot.pixels;
+                if let Study::Palette { part, .. } = study {
+                    let options = part.options(areas, ground, [p.width, p.height]).map_err(|e| e.to_string())?;
+                    if Some(snapshot.encoding) != palette_source(source, snapshot.stamp.route) {
+                        return Err("The palette source encoding changed.".into());
+                    }
+                    let prepared = s.prepare_scientific_region_palette(&snapshot, &options)?;
+                    let entries = prepared.entries();
+                    if prepared.source_encoding() != snapshot.encoding
+                        || prepared.alpha_policy() != options.alpha
+                        || !(1..=8).contains(&entries.len())
+                        || entries.iter().any(|e| palette_chip(e).is_none())
+                    {
+                        return Err("The prepared palette has no complete display receipt.".into());
+                    }
+                    return Ok(Reading::Palette {
+                        stamp: snapshot.stamp,
+                        source_dimensions: snapshot.source_dimensions,
+                        pixels: [p.width, p.height],
+                        part,
+                        roi: options.roi,
+                        alpha: prepared.alpha_policy(),
+                        encoding: prepared.source_encoding(),
+                        entries: entries.into(),
+                    });
+                }
                 let sample = Regional::read([p.width, p.height], &p.rgba, snapshot.encoding, areas, ground)
                     .map_err(|e| e.to_string())?;
                 Ok(Reading::Regions {
@@ -734,7 +806,7 @@ use crate::panel_chrome::PanelTokens;
 use crate::view_study_reference::REFERENCE_PAIR_BASIS;
 use gpui::{Div, Role, ScrollHandle, Stateful, Window, div, prelude::*, rgb};
 use menrva_core::ViewStudy;
-use menrva_core::scientific_analysis::{Encoding, Region, RegionSummary};
+use menrva_core::scientific_analysis::{AlphaPolicy, Encoding, Region, RegionSummary, RegionSwatch};
 use reference::ReferenceStudy;
 
 /// The desktop study's independent starting pair. Mounted paint controls
@@ -987,6 +1059,69 @@ fn regional_route(route: menrva_core::ScientificRoute) -> &'static str {
     }
 }
 
+/// The flat canvas cache cannot yet attest that the presented composite
+/// is fresh. Admit only the two independently captured study sources.
+fn palette_source(source: ScientificSource, route: menrva_core::ScientificRoute) -> Option<Encoding> {
+    use menrva_core::ScientificRoute;
+    match (source, route) {
+        (ScientificSource::Reference(_), ScientificRoute::ReferenceProxySrgb) => Some(Encoding::SrgbStraightRgba8),
+        (ScientificSource::ModelAlbedo, ScientificRoute::ModelAlbedoSrgb) => Some(Encoding::SrgbPremultipliedRgba8),
+        _ => None,
+    }
+}
+
+fn palette_chip(entry: &RegionSwatch) -> Option<&'static menrva_core::munsell::MunsellChip> {
+    menrva_core::munsell::chips().get(entry.nearest).filter(|chip| chip.in_gamut)
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+    use menrva_core::ScientificRoute;
+
+    #[test]
+    fn palette_admission_excludes_flat_canvas_and_mismatched_routes() {
+        use ScientificRoute::*;
+        for route in [BuiltinSrgb, PressProofP3ToSrgb, ModelAlbedoSrgb, P3ToSrgb, ReferenceProxySrgb] {
+            assert_eq!(palette_source(ScientificSource::Canvas, route), None);
+            assert_eq!(
+                palette_source(ScientificSource::Reference(0), route),
+                (route == ReferenceProxySrgb).then_some(Encoding::SrgbStraightRgba8)
+            );
+            assert_eq!(
+                palette_source(ScientificSource::ModelAlbedo, route),
+                (route == ModelAlbedoSrgb).then_some(Encoding::SrgbPremultipliedRgba8)
+            );
+        }
+    }
+
+    #[test]
+    fn palette_options_keep_the_reviewed_side_and_ground() -> Result<(), String> {
+        use menrva_core::scientific_analysis::region_swatches;
+        let options = PalettePart::B.options(Areas::LeftRight, Ground::Coverage, [3, 1]).map_err(|e| e.to_string())?;
+        assert_eq!(options.roi, Region { x: 1, y: 0, width: 2, height: 1 });
+        assert_eq!(options.alpha, AlphaPolicy::ExcludeTransparent);
+        assert!(PalettePart::B.options(Areas::Centre, Ground::Coverage, [3, 1]).is_err());
+        let pixels = [0, 255, 0, 255, 121, 121, 121, 128, 255, 0, 0, 0];
+        let read = |options| {
+            region_swatches(3, 1, &pixels, Encoding::SrgbStraightRgba8, options, 8).map_err(|e| e.to_string())
+        };
+        let rows = read(&options)?;
+        let row = rows.first().ok_or("empty coverage")?;
+        assert_eq!((rows.len(), row.rgb, row.count, row.weight), (1, 0x797979, 1, 128));
+        let chip = palette_chip(row).ok_or("missing display match")?;
+        assert_eq!(menrva_core::munsell::notation(chip), "N 5/");
+        assert_eq!((chip.rgb, row.delta_e00), (0x797979, 0.));
+        let composite = PalettePart::B.options(Areas::LeftRight, Ground::White, [3, 1]).map_err(|e| e.to_string())?;
+        assert_eq!(composite.alpha, AlphaPolicy::CompositeOnNeutral(255));
+        let opaque = read(&composite)?;
+        assert_eq!(opaque.len(), 2);
+        assert!(opaque.iter().all(|e| e.weight == 255));
+        assert!(opaque.iter().any(|e| e.rgb == 0xffffff));
+        Ok(())
+    }
+}
+
 fn source_name(source: ScientificSource) -> String {
     match source {
         ScientificSource::Canvas => "Canvas".into(),
@@ -1210,16 +1345,102 @@ impl ScienceStudio {
             pane = match &input.stamp {
                 Ok(stamp) => {
                     let study = Study::Regions { source: input.source, areas: self.areas, ground: self.ground };
-                    pane.child(self.note(regional_route(stamp.route))).child(self.button(
+                    let mut block = column().child(self.note(regional_route(stamp.route))).child(self.button(
                         name.clone(),
                         format!("Study {name}"),
                         Action::Read(study),
                         false,
                         cx,
-                    ))
+                    ));
+                    if palette_source(input.source, stamp.route).is_some() {
+                        let mut picks = row();
+                        for part in [PalettePart::A, PalettePart::B] {
+                            if part == PalettePart::B && !matches!(self.areas, Areas::LeftRight | Areas::TopBottom) {
+                                continue;
+                            }
+                            let request =
+                                Study::Palette { source: input.source, areas: self.areas, ground: self.ground, part };
+                            let label = format!("Prepare {name} palette · {part:?}");
+                            picks = picks.child(self.button(label.clone(), label, Action::Read(request), false, cx));
+                        }
+                        block = block.child(picks);
+                    } else {
+                        block = block.child(self.note("Region palette unavailable · source freshness unverified."));
+                    }
+                    block
                 }
                 Err(e) => pane.child(self.note(format!("{name} unavailable · {e}"))),
             };
+        }
+        if let Some(Ok(Reading::Palette {
+            stamp,
+            source_dimensions: [sw, sh],
+            pixels: [w, h],
+            part,
+            roi,
+            alpha,
+            encoding,
+            entries,
+        })) = self.port.published.result()
+        {
+            let interpretation = match alpha {
+                AlphaPolicy::ExcludeTransparent => "Alpha weighted · transparent pixels excluded".into(),
+                AlphaPolicy::CompositeOnNeutral(y) => format!("Linear-light composite · sRGB neutral {y}"),
+            };
+            let encoding = match encoding {
+                Encoding::SrgbStraightRgba8 => "straight sRGB8",
+                Encoding::SrgbPremultipliedRgba8 => "premultiplied sRGB8",
+                _ => return pane.child(self.note("Unknown palette encoding.")),
+            };
+            pane = pane
+                .child("Last prepared region · read-only")
+                .child(self.note(format!(
+                    "{} · {}\n{sw} × {sh} → {w} × {h} · {encoding}\n{part:?} · x {} y {} · {} × {} px",
+                    source_name(stamp.source),
+                    regional_route(stamp.route),
+                    roi.x,
+                    roi.y,
+                    roi.width,
+                    roi.height
+                )))
+                .child(self.note(interpretation));
+            if let Some(set) = stamp.model_texture_set() {
+                pane = pane.child(
+                    self.note(format!("Texture set {set} · edits {} · composite {}", stamp.edits, stamp.composite)),
+                );
+            }
+            pane = pane
+                .child(self.note("Coverage-ranked sRGB8. Weight sums alpha bytes. Each composited pixel weighs 255."))
+                .child(
+                    self.note(
+                        "Nearest in-gamut Munsell display HEX by CIEDE2000. No pigment or paint match is implied.",
+                    ),
+                );
+            for entry in entries {
+                let Some(chip) = palette_chip(entry) else {
+                    return pane.child(self.note("Atlas display row unavailable."));
+                };
+                let swatch = |code| {
+                    div()
+                        .w(gpui::px(20.))
+                        .h(gpui::px(20.))
+                        .border_1()
+                        .border_color(rgb(self.colors.divider))
+                        .bg(rgb(code))
+                };
+                pane = pane
+                    .child(
+                        row()
+                            .child(swatch(entry.rgb))
+                            .child(format!("#{:06X} · {} px · weight {}", entry.rgb, entry.count, entry.weight)),
+                    )
+                    .child(row().child(swatch(chip.rgb)).child(self.note(format!(
+                        "{} · #{:06X} · Display ΔE00 {:.3}",
+                        menrva_core::munsell::notation(chip),
+                        chip.rgb,
+                        entry.delta_e00
+                    ))));
+            }
         }
         if let Some(Ok(Reading::Regions { stamp, source_dimensions: [sw, sh], sample })) = self.port.published.result()
         {
@@ -1690,8 +1911,29 @@ mod session_tests {
         assert_eq!((sample.pixels, sample.a.1.included), ([3, 1], 1));
         assert!(port.acknowledge(next));
         assert_eq!(before, (session.color(), session.edits(), session.reference_picture()));
+        let palette = Study::Palette {
+            source: ScientificSource::Reference(0),
+            areas: Areas::LeftRight,
+            ground: Ground::Coverage,
+            part: PalettePart::B,
+        };
+        port.request(palette)?;
+        let prepared = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("no palette result")?;
+        let Some(Ok(Reading::Palette { roi, alpha, encoding, entries, .. })) = prepared.result() else {
+            return Err("expected a stored reference palette".into());
+        };
+        assert_eq!(*roi, Region { x: 1, y: 0, width: 2, height: 1 });
+        assert_eq!((*alpha, *encoding), (AlphaPolicy::ExcludeTransparent, Encoding::SrgbStraightRgba8));
+        let row = entries.first().ok_or("empty palette")?;
+        assert_eq!((entries.len(), row.rgb, row.count, row.weight), (1, 0xc8c8c8, 2, 510));
+        assert_eq!(palette_chip(row).map(menrva_core::munsell::notation).as_deref(), Some("N 8/"));
+        assert!(port.acknowledge(prepared));
+        assert_eq!(before, (session.color(), session.edits(), session.reference_picture()));
+        port.request(palette)?;
         set(201)?;
         assert!(!host.current(input, port.published()));
+        let refused = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("missing refusal")?;
+        assert!(matches!(refused.result(), Some(Err(_))));
         Ok(())
     }
 }
