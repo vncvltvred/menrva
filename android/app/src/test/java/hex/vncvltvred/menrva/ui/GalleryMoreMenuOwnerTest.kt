@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
@@ -58,6 +59,7 @@ class GalleryMoreMenuOwnerTest {
     private var backgroundTaps = 0
     private var imports = 0
     private var photos = 0
+    private var closingVisualAlpha: Float? = null
 
     private fun show() = compose.setContent {
         val at = route.value
@@ -72,6 +74,12 @@ class GalleryMoreMenuOwnerTest {
                 }
             }
             GalleryMoreMenu(menu, current(), ::current, Modifier.offset(x = 40.dp, y = 60.dp), 190.dp) {
+                // This block is inside MenuPresence's actual visual tree. Record a committed,
+                // visible closing frame rather than assuming that advancing a clock starts one.
+                val closing = menu.request == null
+                val alpha = LocalPanelLook.current.alpha
+                DisposableEffect(Unit) { onDispose { closingVisualAlpha = null } }
+                SideEffect { closingVisualAlpha = if (closing) alpha else null }
                 at.actions.map {
                     when (it) {
                         GalleryAction.IMPORT -> MoreRow("Import", true) { imports++ }
@@ -200,11 +208,23 @@ class GalleryMoreMenuOwnerTest {
         try {
             compose.onNodeWithText("Import").performTouchInput { click() }
             compose.mainClock.advanceTimeByFrame()
-            compose.runOnIdle { assertEquals(1, imports) }
-            // During the visual close, the same position is already the Gallery's again.
-            compose.onRoot().performTouchInput { click(at) }
+            compose.runOnIdle {
+                assertEquals(1, imports)
+                assertEquals(0, backgroundTaps)
+                assertNull(owner.request)
+                assertTrue("the first committed closing frame still draws the card", closingVisualAlpha?.let { it > 0f } == true)
+            }
+            compose.onNodeWithText("Import").assertDoesNotExist()
+            // Click at the same physical position via the Gallery node's local coordinates.
+            // performTouchInput adds the selected node's boundsInRoot origin, so a raw
+            // root coordinate is only a local coordinate when that origin happens to be zero.
+            val gallery = compose.onNodeWithTag("gallery")
+            val galleryBounds = gallery.fetchSemanticsNode().boundsInRoot
+            assertTrue("the former row is over the Gallery", galleryBounds.contains(at))
+            gallery.performTouchInput { click(at - galleryBounds.topLeft) }
             compose.mainClock.advanceTimeByFrame()
             compose.runOnIdle {
+                assertTrue("the card is still drawing its close fade after the tap", closingVisualAlpha?.let { it > 0f } == true)
                 assertEquals(1, backgroundTaps)
                 assertEquals(1, imports)
                 owner.toggle(true)
