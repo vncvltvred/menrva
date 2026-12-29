@@ -110,12 +110,20 @@ pub struct NativeInput {
     router: CaptureRouter,
     serial: u64,
     live: Vec<Capture>,
+    mouse_release_pending: Option<Epoch>,
     _window_thread: PhantomData<Rc<()>>,
 }
 
 impl NativeInput {
     pub fn new(route: Route) -> Result<Self, Exhausted> {
-        Ok(Self { route, router: CaptureRouter::new()?, serial: 0, live: Vec::new(), _window_thread: PhantomData })
+        Ok(Self {
+            route,
+            router: CaptureRouter::new()?,
+            serial: 0,
+            live: Vec::new(),
+            mouse_release_pending: None,
+            _window_thread: PhantomData,
+        })
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -255,17 +263,29 @@ impl NativeInput {
 
     /// Synchronous GPUI callback path. The mouse-only seat is logical, with
     /// no hardware ID. Its serial is renewed for each admitted primary press.
+    /// An overlapping primary down returns a cancellation for the old press.
+    /// Do not admit another until primary up or an epoch change.
     pub fn mouse(&mut self, epoch: Epoch, event: Mouse, hit: Hit) -> Result<Command, Reject> {
         self.check(epoch, Route::GpuiMouseOnly)?;
         let seat = Device { slot: ContactKey { device: 0, contact: 0 }, tool: Tool::PrimaryMouse };
         let primary = self.live.first().copied().ok_or(Reject::Admission(Rejection::NoCapture));
         match event {
             Mouse::Down { at, first_mouse } => {
+                if self.mouse_release_pending == Some(epoch) {
+                    return Err(Reject::Admission(Rejection::DuplicateContact));
+                }
+                if let Ok(cap) = primary {
+                    // GPUI cannot tell which press a subsequent release belongs to.
+                    let cancel = self.finish(cap, None)?;
+                    self.mouse_release_pending = Some(epoch);
+                    return Ok(cancel);
+                }
                 let hit = if first_mouse { Hit::FocusOnly } else { hit };
                 self.begin(seat, hit, at).map(|(_, cmd)| cmd)
             }
             Mouse::Drag(at) => command(self.router.moved(primary?.event, seat.tool.sample(at))),
             Mouse::Up(at) => {
+                self.mouse_release_pending = None;
                 let cap = primary?;
                 self.finish(cap, Some((cap.event, Some(seat.tool.sample(at)))))
             }
@@ -481,6 +501,56 @@ mod tests {
             input.down(other.epoch(), ink(0, 5), Hit::Canvas, at(0)),
             Err(Reject::Admission(Rejection::StaleEpoch))
         );
+    }
+
+    #[test]
+    fn overlapping_mouse_press_cancels_once_and_cannot_commit_the_older_stroke() {
+        let mut input = window(Route::GpuiMouseOnly);
+        let epoch = input.epoch();
+        let down = Mouse::Down { at: at(0), first_mouse: false };
+        let other = Point { x: 125., y: 90., ..at(5000) };
+        let second = Mouse::Down { at: other, first_mouse: false };
+        let Command::Down { id, .. } = input.mouse(epoch, down, Hit::Canvas).unwrap() else { panic!() };
+        assert_eq!(input.mouse(epoch, second, Hit::Interface), Ok(Command::CancelOne { id }));
+        assert_eq!(input.count(), 0);
+        assert_eq!(input.mouse(epoch, second, Hit::Canvas), Err(Reject::Admission(Rejection::DuplicateContact)));
+        for event in [Mouse::Drag(other), Mouse::Lost, Mouse::Up(other)] {
+            assert_eq!(input.mouse(epoch, event, Hit::Canvas), Err(Reject::Admission(Rejection::NoCapture)));
+        }
+        let Command::Down { id: next, kind: Kind::Mouse, sample, tilt_known } =
+            input.mouse(epoch, second, Hit::Canvas).unwrap()
+        else {
+            panic!()
+        };
+        assert_ne!(next, id);
+        assert_eq!(
+            (sample.pressure, sample.lean, sample.roll, tilt_known),
+            (Pressure::MouseConvention, None, None, false)
+        );
+        assert_eq!(
+            input.mouse(epoch, Mouse::Up(other), Hit::Interface),
+            Ok(Command::Up { id: next, sample: Some(sample) })
+        );
+    }
+
+    #[test]
+    fn overlapping_mouse_release_is_scoped_to_the_current_epoch() {
+        let mut input = window(Route::GpuiMouseOnly);
+        let down = Mouse::Down { at: at(1), first_mouse: false };
+        let old = input.epoch();
+        for scale in [2., 1.] {
+            let epoch = input.epoch();
+            let Command::Down { id, .. } = input.mouse(epoch, down, Hit::Canvas).unwrap() else { panic!() };
+            assert_eq!(input.mouse(epoch, down, Hit::Canvas), Ok(Command::CancelOne { id }));
+            if old != epoch {
+                assert_eq!(
+                    input.mouse(old, Mouse::Up(at(2)), Hit::Canvas),
+                    Err(Reject::Admission(Rejection::StaleEpoch))
+                );
+                assert_eq!(input.mouse(epoch, down, Hit::Canvas), Err(Reject::Admission(Rejection::DuplicateContact)));
+            }
+            assert_eq!(input.set_geometry(Some(geometry(scale))).unwrap(), None);
+        }
     }
 
     #[test]
