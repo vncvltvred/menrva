@@ -23,3 +23,5 @@ pub mod workspace_prefs;
 pub mod layers_panel;
 
 pub mod focus_accessibility;
+
+pub mod parity_contract;
