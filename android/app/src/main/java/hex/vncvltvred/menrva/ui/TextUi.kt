@@ -143,6 +143,10 @@ fun BoxScope.TextEditor(vm: CanvasViewModel) {
             override fun move(from: Offset, to: Offset) = vm.moveText(from, to)
             override fun touched() = showKeyboard()
             override fun tap(at: Offset, taps: Int) = vm.tapText(at, taps)
+            override fun navigate(pivot: Offset, pan: Offset, zoom: Float) {
+                vm.session?.viewGesture(pivot.x, pivot.y, pan.x, pan.y, zoom, 0f)
+                vm.refreshView()
+            }
             override fun end() = vm.endText(true)
             override fun undo() = vm.undoByPerson()
             override fun redo() = vm.redoByPerson()

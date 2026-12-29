@@ -164,6 +164,10 @@ fun TextEditLayer(vm: PocketViewModel) {
             override fun move(from: Offset, to: Offset) = t.move(from, to, matrix)
             override fun touched() = showKeyboard()
             override fun tap(at: Offset, taps: Int) = t.tap(at, taps, matrix)
+            override fun navigate(pivot: Offset, pan: Offset, zoom: Float) {
+                vm.session?.viewGesture(pivot.x, pivot.y, pan.x, pan.y, zoom, 0f)
+                vm.refreshView()
+            }
             override fun end() = t.end(true)
             override fun undo() = vm.undo()
             override fun redo() = vm.redo()

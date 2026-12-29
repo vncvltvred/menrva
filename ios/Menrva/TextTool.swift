@@ -759,7 +759,25 @@ struct TextEditing: View {
                 last = drag.location
             }
         case .outside:
-            break
+            // A drag on the background navigates the canvas; only a tap commits.
+            // Multi-finger taps remain the responsibility of FingerCounter.
+            guard fingers.most <= 1 else { return }
+            if !moving, hypot(drag.translation.width, drag.translation.height) > editTapSlop {
+                moving = true
+            }
+            if moving {
+                let pixels = model.pixels
+                let dx = (drag.location.x - last.x) * pixels
+                let dy = (drag.location.y - last.y) * pixels
+                if dx != 0 || dy != 0 {
+                    model.session.viewGesture(
+                        pivotX: Float(last.x * pixels), pivotY: Float(last.y * pixels),
+                        panX: Float(dx), panY: Float(dy), scale: 1, rotation: 0
+                    )
+                    model.refreshView()
+                }
+                last = drag.location
+            }
         }
     }
 
@@ -792,8 +810,8 @@ struct TextEditing: View {
                 tappedText(tool)
             }
         case .outside:
-            // one finger there ends the edit, keeping it
-            if fingers.most <= 1 {
+            // A stationary, quick tap commits; a background drag keeps editing.
+            if fingers.most <= 1, !moving, Date().timeIntervalSince(downAt) <= editTapSeconds {
                 tool.end(keep: true)
             }
         }

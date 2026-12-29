@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.Density
 import hex.vncvltvred.menrva.core.TextHandle
 import hex.vncvltvred.menrva.core.TextSide
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.RuleChain
@@ -45,6 +46,7 @@ class TextHandleTouchTest {
     /** What the touches did, each once however many moves it took. */
     private val did = mutableListOf<String>()
     private var draggedTo = Offset.Zero
+    private var navigationZoom = 1f
 
     private val text = object : TouchedText {
         fun did(what: String) {
@@ -77,6 +79,10 @@ class TextHandleTouchTest {
         override fun move(from: Offset, to: Offset) = did("moved")
         override fun touched() = did("touched")
         override fun tap(at: Offset, taps: Int) = did("tap $taps")
+        override fun navigate(pivot: Offset, pan: Offset, zoom: Float) {
+            did("navigated")
+            navigationZoom *= zoom
+        }
         override fun end() = did("ended")
         override fun undo() = did("undo")
         override fun redo() = did("redo")
@@ -117,6 +123,37 @@ class TextHandleTouchTest {
     fun aHandleIsNoSmallerForAFingerInASmallerInterface() {
         show(size = 0.5f)
         assertEquals(listOf("handle END from 330,340", "dragged"), drag(end + Offset(0f, 40f), Offset(80f, 0f)))
+    }
+
+    @Test
+    fun draggingOutsideMovesTheViewWithoutEndingText() {
+        show()
+        assertEquals(listOf("navigated"), drag(Offset(300f, 500f), Offset(80f, 30f)))
+        assertEquals(listOf("ended"), drag(Offset(300f, 500f), Offset.Zero))
+    }
+
+    @Test
+    fun pinchingOutsideZoomsAndStationaryMultiFingerTapsStillUndoAndRedo() {
+        show()
+        fun touch(count: Int, spread: Boolean): List<String> {
+            did.clear()
+            navigationZoom = 1f
+            compose.onNodeWithTag("text").performTouchInput {
+                repeat(count) { down(it, Offset(180f + it * 70f, 450f)) }
+                if (spread) {
+                    updatePointerTo(0, Offset(130f, 450f))
+                    updatePointerTo(1, Offset(300f, 450f))
+                    move()
+                }
+                repeat(count) { up(count - 1 - it) }
+            }
+            compose.waitForIdle()
+            return did.toList()
+        }
+        assertEquals(listOf("navigated"), touch(2, true))
+        assertTrue(navigationZoom > 1f)
+        assertEquals(listOf("undo"), touch(2, false))
+        assertEquals(listOf("redo"), touch(3, false))
     }
 
     @Test

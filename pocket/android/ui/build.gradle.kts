@@ -95,6 +95,7 @@ val sharedFromApp = listOf(
     "hex/vncvltvred/menrva/canvas/SoundDecode.kt",
     // the touches on a text being edited
     "hex/vncvltvred/menrva/ui/TextTouches.kt",
+    "hex/vncvltvred/menrva/ui/TextNavigation.kt",
     // what a selection being made and a transform's nodes show over the canvas
     "hex/vncvltvred/menrva/ui/SelectionMarks.kt",
 )
