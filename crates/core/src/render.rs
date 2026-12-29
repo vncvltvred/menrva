@@ -7,8 +7,8 @@ use menrva_engine::profile::Profile;
 use menrva_gpu::{Gpu, wgpu};
 
 use crate::Shared;
-use crate::frame::{configure, configure_with, screen_profile};
-use crate::frame_loop::Acquired;
+use crate::frame::{apply_surface_configuration, configure, screen_profile, surface_configuration};
+use crate::frame_loop::{Acquired, PresentationReceipt};
 
 /// The window drawn into: Android's native window, or the iPad app's `CAMetalLayer`.
 #[cfg(target_os = "android")]
@@ -26,6 +26,14 @@ pub(crate) fn run(shared: Arc<Shared>, window: Window) {
             Ended::Stopped => break,
             Ended::Lost => crate::device::recover(&shared),
             Ended::Failed(e) => crate::device::canvas_failed(&shared, &e) || told(&shared, &e),
+            Ended::Preserve(reason) => {
+                // The device was not proved lost. Do not discard/reopen the canvas or record an
+                // unsupported presentation as a backend crash. Let the user leave/save as usual.
+                log::warn!("render thread: {reason}");
+                shared.lock().error = Some(reason.to_owned());
+                shared.set_frames_take_pen(false);
+                false
+            }
         };
         if !again {
             // nothing it held draws again: there is only the window's stop to wait for, the app
@@ -54,6 +62,8 @@ enum Ended {
     /// The canvas couldn't be made on the device (as the error says), and the app isn't told yet:
     /// Vulkan's, made on OpenGL ES instead where it can be (see `device::lost::canvas_failed`).
     Failed(menrva_gpu::GpuError),
+    /// The compatibility policy could not qualify this surface; preserve the existing canvas.
+    Preserve(&'static str),
 }
 
 impl From<crate::frame_loop::Ended> for Ended {
@@ -63,6 +73,12 @@ impl From<crate::frame_loop::Ended> for Ended {
             crate::frame_loop::Ended::Lost => Ended::Lost,
             crate::frame_loop::Ended::Unshown => {
                 Ended::Failed(menrva_gpu::GpuError::Failed(crate::frame_loop::UNSHOWN.to_owned()))
+            }
+            crate::frame_loop::Ended::UnsupportedConfiguration => {
+                Ended::Preserve("the compatibility profile requires a supported 8-bit sRGB FIFO surface")
+            }
+            crate::frame_loop::Ended::PresentationUnconfirmed => {
+                Ended::Preserve("the compatibility profile could not confirm the first surface submission")
             }
         }
     }
@@ -220,12 +236,24 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
     let Some((queue, gpu)) = queue else { return Ended::Stopped };
 
     let overlap = crate::frame_loop::overlaps(gpu.is_gl(), gpu.is_weak());
+    let conservative = gpu.conservative_graphics_compatibility();
+    if conservative {
+        log::info!(
+            "compatibility profile: qualifying first window presentation on {:?} ({:?})",
+            gpu.backend(),
+            gpu.adapter.get_info().name
+        );
+    }
     let mut screen = WindowScreen {
         surface,
         queue,
         gpu,
         caps: None,
         config: None,
+        conservative,
+        unsupported_configuration: false,
+        first_confirmed: false,
+        first_receipt: None,
         in_flight: crate::frame_loop::InFlight::new(overlap),
         #[cfg(target_os = "android")]
         refreshes: crate::window::Refreshes::start(),
@@ -234,6 +262,17 @@ fn draw_into(shared: &Arc<Shared>, window: &Window, reopening: bool) -> Ended {
     };
     let mut pipelines_kept = false;
     let ended = crate::frame_loop::draw_loop(shared, &mut screen, || {
+        if conservative {
+            let st = shared.lock();
+            if st.canvas_failed
+                || st.canvas.as_ref().is_none_or(|canvas| canvas.display_blank())
+                || st.gpu.as_ref().is_none_or(Gpu::is_lost)
+            {
+                // A cleared/blank image is not evidence that the canvas works. Leave the
+                // attempt unqualified and do not start optional pipeline checks.
+                return;
+            }
+        }
         showing.shown();
         if !std::mem::replace(&mut pipelines_kept, true) {
             keep_pipelines(shared);
@@ -253,6 +292,10 @@ struct WindowScreen {
     gpu: Gpu,
     caps: Option<wgpu::SurfaceCapabilities>,
     config: Option<wgpu::SurfaceConfiguration>,
+    conservative: bool,
+    unsupported_configuration: bool,
+    first_confirmed: bool,
+    first_receipt: Option<menrva_gpu::Sent>,
     /// The work sent up to the frames shown, until the GPU is through it (see
     /// [`crate::frame_loop::Screen::behind`]): on OpenGL ES, and on weak GPUs, a frame is drawn while
     /// the GPU is still at the last one, where that laid light work (see [`crate::frame_loop::InFlight`]).
@@ -269,8 +312,25 @@ impl crate::frame_loop::Screen for WindowScreen {
 
     fn configure(&mut self, gpu: &Gpu, size: (u32, u32), wide: bool) -> Option<(wgpu::TextureFormat, Profile)> {
         let caps = self.caps.get_or_insert_with(|| self.surface.get_capabilities(&gpu.adapter));
-        self.config = configure_with(gpu, &self.surface, caps, size, wide);
+        let proposed = surface_configuration(caps, size, wide, self.conservative);
+        self.unsupported_configuration = self.conservative && proposed.is_none();
+        if self.conservative
+            && !self.first_confirmed
+            && let Some(config) = &proposed
+        {
+            log::info!(
+                "compatibility profile: configuring first surface {:?} {:?} {:?}",
+                config.format,
+                config.present_mode,
+                config.color_space
+            );
+        }
+        self.config = proposed.and_then(|config| apply_surface_configuration(gpu, &self.surface, config));
         self.config.as_ref().map(|c| (c.format, screen_profile(c)))
+    }
+
+    fn unsupported_configuration(&self) -> bool {
+        self.unsupported_configuration
     }
 
     fn acquire(&mut self) -> Acquired<wgpu::SurfaceTexture> {
@@ -289,8 +349,45 @@ impl crate::frame_loop::Screen for WindowScreen {
     }
 
     fn present(&mut self, image: wgpu::SurfaceTexture) {
+        if self.conservative && !self.first_confirmed {
+            log::info!("compatibility profile: handing over first surface image");
+        }
         self.queue.present(image);
-        self.in_flight.shown(self.gpu.sent());
+        let sent = self.gpu.sent();
+        if self.conservative && !self.first_confirmed {
+            self.first_receipt = Some(sent.clone());
+        }
+        self.in_flight.shown(sent);
+    }
+
+    fn confirm_first_presentation(&mut self, shared: &Shared) -> Result<(), crate::frame_loop::Ended> {
+        if !self.conservative || self.first_confirmed {
+            return Ok(());
+        }
+        let Some(sent) = self.first_receipt.take() else {
+            return Err(crate::frame_loop::Ended::PresentationUnconfirmed);
+        };
+        crate::frame_loop::wait_for_first_presentation(
+            || shared.lock().stop,
+            || {
+                if self.gpu.is_lost() {
+                    return PresentationReceipt::Lost;
+                }
+                let finished = self.gpu.finished(&sent);
+                if self.gpu.is_lost() {
+                    PresentationReceipt::Lost
+                } else if finished {
+                    PresentationReceipt::Complete
+                } else {
+                    PresentationReceipt::Waiting
+                }
+            },
+            std::time::Instant::now,
+            std::thread::sleep,
+        )?;
+        self.first_confirmed = true;
+        log::info!("compatibility profile: first surface submission completed");
+        Ok(())
     }
 
     fn laid(&mut self, load: crate::frame_loop::Load) {

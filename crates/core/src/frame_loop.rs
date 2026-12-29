@@ -26,11 +26,23 @@ pub(crate) trait Screen {
     /// The next image to draw into (waiting for one, if the window has none free).
     fn acquire(&mut self) -> Acquired<Self::Image>;
 
+    /// The selected conservative profile was not offered a compatible surface configuration.
+    /// Different from transient configuration refusal, an unavailable image or device loss.
+    fn unsupported_configuration(&self) -> bool {
+        false
+    }
+
     /// Where `image` is drawn.
     fn view(&self, image: &Self::Image) -> wgpu::TextureView;
 
     /// Shows `image`.
     fn present(&mut self, image: Self::Image);
+
+    /// A conservative screen confirms its first submission before the backend is recorded as
+    /// drawing. On other screens, presenting retains its original meaning.
+    fn confirm_first_presentation(&mut self, _shared: &Shared) -> Result<(), Ended> {
+        Ok(())
+    }
 
     /// The screen's refreshes as last told, where the system tells them (see [`crate::pacing`]), fresh
     /// or not; `drawing`: frames are being drawn, so they are to be kept told.
@@ -297,6 +309,57 @@ pub(crate) enum Ended {
     /// [`menrva_gpu::Canvas::check_display`]): the render thread shows it on OpenGL ES instead,
     /// as where Vulkan couldn't make the canvas (see `device::lost::canvas_failed`).
     Unshown,
+    /// The selected compatibility surface policy could not be satisfied by the advertised caps.
+    UnsupportedConfiguration,
+    /// The first submitted surface work did not complete within the qualification interval.
+    /// A timeout is not evidence of device loss or driver failure.
+    PresentationUnconfirmed,
+}
+
+/// The submitted work receipt, not a proof that the compositor displayed the pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentationReceipt {
+    Waiting,
+    Complete,
+    Lost,
+}
+
+const FIRST_PRESENT_MOST: Duration = Duration::from_secs(3);
+const FIRST_PRESENT_LOOK: Duration = Duration::from_millis(5);
+
+/// A bounded, cancellation-aware handshake. Polling the real driver's non-blocking API may
+/// itself stall or crash; no in-process handshake can contain a fatal native signal.
+pub(crate) fn wait_for_first_presentation(
+    mut stopped: impl FnMut() -> bool,
+    mut observe: impl FnMut() -> PresentationReceipt,
+    mut clock: impl FnMut() -> Instant,
+    mut pause: impl FnMut(Duration),
+) -> Result<(), Ended> {
+    let until = clock() + FIRST_PRESENT_MOST;
+    loop {
+        if stopped() {
+            return Err(Ended::Stopped);
+        }
+        if clock() >= until {
+            return Err(Ended::PresentationUnconfirmed);
+        }
+        let receipt = observe();
+        // A stop or a loss observed while polling wins over an apparently completed receipt.
+        if stopped() {
+            return Err(Ended::Stopped);
+        }
+        if receipt == PresentationReceipt::Lost {
+            return Err(Ended::Lost);
+        }
+        let left = until.saturating_duration_since(clock());
+        if left.is_zero() {
+            return Err(Ended::PresentationUnconfirmed);
+        }
+        if receipt == PresentationReceipt::Complete {
+            return Ok(());
+        }
+        pause(left.min(FIRST_PRESENT_LOOK));
+    }
 }
 
 /// What the run is told where the canvas's display drew nothing (see [`Ended::Unshown`]).
@@ -464,6 +527,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             wide = wants_wide;
         }
         let Some((format, profile)) = configured else {
+            if screen.unsupported_configuration() {
+                return Ended::UnsupportedConfiguration;
+            }
             retry(shared, &mut failures);
             continue;
         };
@@ -623,6 +689,9 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             parking_lot::MutexGuard::unlock_fair(guard);
         }
         let drawn = Instant::now();
+        // The acquired image is consumed by present, and the encoder's view is no longer
+        // necessary. Neither window image nor the canvas-state lock survives the receipt wait.
+        drop(view);
         screen.laid(load);
         screen.present(image);
         crate::log_notes::frame_shown(inked);
@@ -648,6 +717,12 @@ pub(crate) fn draw_loop<S: Screen>(shared: &Shared, screen: &mut S, mut presente
             None => pacer.sent_untimed(Instant::now()),
         }
         Counts::add(&shared.counts.frames);
+        // The canvas was drawn and may contain edits even if presentation fails. Do not lose its
+        // save nudge. The receipt wait owns neither the shared state lock nor a window image.
+        if let Err(ended) = screen.confirm_first_presentation(shared) {
+            shared.nudge.nudge();
+            return ended;
+        }
         // (a GPU far behind what frames send it is let catch up here, nothing held)
         if let Some(gpu) = sent_to {
             gpu.queue.within_most();
@@ -780,6 +855,74 @@ pub(crate) mod holds {
 mod tests {
     use super::{Load, slow_frame_line};
     use std::time::Duration;
+
+    #[test]
+    fn first_presentation_receipt_has_bounded_success_loss_stop_and_expiry() {
+        use super::{Ended, FIRST_PRESENT_LOOK, FIRST_PRESENT_MOST, PresentationReceipt, wait_for_first_presentation};
+        use std::{cell::Cell, time::Instant};
+        let began = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let calls = Cell::new(0);
+        let stopped = Cell::new(false);
+        let result = |mut observation: Box<dyn FnMut() -> PresentationReceipt + '_>| {
+            elapsed.set(Duration::ZERO);
+            calls.set(0);
+            stopped.set(false);
+            wait_for_first_presentation(
+                || stopped.get(),
+                || {
+                    calls.set(calls.get() + 1);
+                    observation()
+                },
+                || began + elapsed.get(),
+                |duration| {
+                    assert!(duration <= FIRST_PRESENT_LOOK);
+                    elapsed.set(elapsed.get() + duration);
+                },
+            )
+        };
+        assert_eq!(result(Box::new(|| PresentationReceipt::Complete)), Ok(()));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            result(Box::new(|| {
+                if calls.get() == 3 { PresentationReceipt::Complete } else { PresentationReceipt::Waiting }
+            })),
+            Ok(())
+        );
+        assert_eq!((calls.get(), elapsed.get()), (3, 2 * FIRST_PRESENT_LOOK));
+        assert_eq!(result(Box::new(|| PresentationReceipt::Lost)), Err(Ended::Lost));
+        assert_eq!(
+            result(Box::new(|| {
+                stopped.set(true);
+                PresentationReceipt::Complete
+            })),
+            Err(Ended::Stopped)
+        );
+        assert_eq!(result(Box::new(|| PresentationReceipt::Waiting)), Err(Ended::PresentationUnconfirmed));
+        assert_eq!(elapsed.get(), FIRST_PRESENT_MOST);
+        assert_eq!(calls.get(), 600);
+        // A poll that returns a receipt after the deadline is not proof of timely completion.
+        assert_eq!(
+            result(Box::new(|| {
+                elapsed.set(FIRST_PRESENT_MOST + Duration::from_millis(1));
+                PresentationReceipt::Complete
+            })),
+            Err(Ended::PresentationUnconfirmed)
+        );
+        assert_eq!(
+            wait_for_first_presentation(
+                || true,
+                || {
+                    calls.set(calls.get() + 1);
+                    PresentationReceipt::Lost
+                },
+                || began,
+                |_| {},
+            ),
+            Err(Ended::Stopped)
+        );
+        assert_eq!(calls.get(), 1, "a cancelled window must not poll");
+    }
 
     /// Frames as the GPU gets through them, frame k `cpu` ms of the processor's and `gpu(k)` ms of
     /// the GPU's (begun once it is shown and the GPU is through the one before), light where its
