@@ -20,10 +20,16 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HERE="$ROOT/packaging/linux"
 SKIP_BUILD=0
 FORMATS="appimage deb tar"
+formats_seen=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1; shift ;;
-    --formats) FORMATS="$2"; shift 2 ;;
+    --formats)
+      (( formats_seen == 0 )) || { echo "duplicate --formats option" >&2; exit 2; }
+      (( $# >= 2 )) || { echo "missing --formats list" >&2; exit 2; }
+      formats_seen=1
+      FORMATS="$2"
+      shift 2 ;;
     -h | --help) sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac

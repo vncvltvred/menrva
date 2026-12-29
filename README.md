@@ -447,13 +447,15 @@ Menrva is in beta. The repository's release workflow defines the following packa
 | Platform               | Package when published                               | Notes                                                                                                                                                               |
 | ---------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Android tablets        | `menrva-<version>-android-arm64.apk`                 | Legacy armeabi-v7a for older 32-bit hardware and x86_64 for compatible Intel/AMD devices; choose the correct architecture.                                          |
-| Android phones         | `menrva-mini-<version>-android-arm64.apk`            | Separate Mini application and phone UI. Other ABI variants are defined.                                                                                             |
+| Android phones         | `menrva-mini-<mini-version>-android-arm64.apk`       | Separate Mini application and phone UI. Other ABI variants are defined.                                                                                             |
 | Windows x64            | `menrva-<version>-windows-x64.msi` or portable ZIP   | The ARM64 variant is only for compatible Windows on ARM devices.                                                                                                    |
 | Windows ARM64          | `menrva-<version>-windows-arm64.msi` or portable ZIP | Not interchangeable with the x64 installer.                                                                                                                         |
 | Linux x86_64 / aarch64 | architecture-specific AppImage, DEB or TAR.GZ        | Video and PDF workflows on Linux use system FFmpeg and Poppler utilities. AppImage zsync companions are produced for qualifying public release tags.                |
 | macOS                  | `menrva-<version>-macos-universal.dmg`               | Native macOS source and release job exist; availability depends on the actual Apple build and publication. Signing/notarization require the associated credentials. |
 | iPad                   | `menrva-<version>-ipados-unsigned.ipa`               | Unsigned sideloading route, subject to actual artifact publication and device qualification.                                                                        |
-| iPhone                 | `menrva-mini-<version>-iphoneos-unsigned.ipa`        | Distinct native compact Mini source and bundle identity; simulator/device qualification remains separate.                                                           |
+| iPhone                 | `menrva-mini-<mini-version>-iphoneos-unsigned.ipa`   | Distinct native compact Mini source and bundle identity; simulator/device qualification remains separate.                                                           |
+
+Both Mini downloads use the version in [Mini’s version file](mini/android/version.properties). A [nightly build](docs/getting-started.md#release-workflow) adds the same date and build number to the Full and Mini versions.
 
 Android users can also follow the fork's GitHub releases through [Obtainium](https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/vncvltvred/menrva). The [upstream ProCraft community](https://discord.gg/AbYsjXU8rj) is an upstream community, not an official claim of Menrva support or endorsement.
 
@@ -513,10 +515,10 @@ On a Mac with Xcode and XcodeGen, the checked-in scripts generate the supported 
 ```sh
 ios/build-ipa.sh --edition ipad
 ios/build-ipa.sh --edition mini
-ios/test-mini.sh
+bash ios/test-mini.sh
 ```
 
-The last command runs the hosted and UI test routes on a supported iPhone simulator. Source/build scripts alone are not confirmation that the actual target device passed. Review Apple's toolchain and signing requirements before attempting distribution.
+The last command requires an Apple silicon Mac and runs the hosted and UI tests on an available iPhone simulator with iOS 17 or later. Source/build scripts alone are not confirmation that the actual target device passed. Review Apple's toolchain and signing requirements before attempting distribution.
 
 ### Repository map
 

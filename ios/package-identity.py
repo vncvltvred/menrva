@@ -79,7 +79,7 @@ def verify(kind,path,edition,version,build):
         verify_info(info.read_bytes(),edition,version,build)
         with exe.open('rb') as stream:
             verify_device_executable(stream,exe.stat().st_size)
-    elif kind=='ipa':
+    elif kind in ('ipa','unsigned-ipa'):
         require(path.is_file() and not path.is_symlink() and path.stat().st_size>0,'missing/empty IPA')
         with zipfile.ZipFile(path) as z:
             names=z.namelist(); prefix='Payload/'+directory+'/'
@@ -90,12 +90,19 @@ def verify(kind,path,edition,version,build):
                 parts=PurePosixPath(name).parts
                 require(name=='Payload/' or (name.startswith(prefix) and '\\' not in name and not name.startswith('/') and '..' not in parts), 'foreign or unsafe IPA member')
                 if edition=='mini':require(not any(p.endswith('.appex') for p in parts),'Mini IPA contains extension')
+                if kind == 'unsigned-ipa':
+                    # Check the final ZIP, including the optional iPad widget.
+                    # The tester signer verifies its own output with the ordinary ipa mode.
+                    for parent, child in zip(parts, parts[1:]):
+                        if parent.endswith(('.app', '.appex')):
+                            require(child not in ('embedded.mobileprovision', '_CodeSignature'),
+                                    'signing material in unsigned IPA')
             info=z.getinfo(prefix+'Info.plist'); exe=z.getinfo(prefix+product)
             require(info.file_size<=1024*1024 and exe.file_size>0 and not exe.is_dir(),'missing/empty IPA owner')
             verify_info(z.read(info),edition,version,build)
             with z.open(exe) as stream:
                 verify_device_executable(stream,exe.file_size)
-    else: raise ValueError('expected app|ipa')
+    else: raise ValueError('expected app|ipa|unsigned-ipa')
     print(f'{edition}: {product}, {EDITIONS[edition][1]}, family {EDITIONS[edition][2]}, version {version} build {build}, arm64 iOS device executable verified')
 
 def verify_profile(path, edition, group_required, team):

@@ -66,7 +66,9 @@ class Fixture:
         self.bin = root / "bin"
         for folder in (self.bin, root / "ios", root / "android", root / "tmp"):
             folder.mkdir(parents=True, exist_ok=True)
-        for file in ("ios/check-ipad-build.sh", "ios/release-edition.sh", "android/gradle.properties"):
+        for file in ("ios/check-ipad-build.sh", "ios/release-edition.sh", "android/gradle.properties",
+                     "packaging/release-name.sh"):
+            (root / file).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / file, root / file)
         props = dict(line.split("=", 1) for line in (root / "android/gradle.properties").read_text().splitlines()
                      if line and not line.startswith("#") and "=" in line)
@@ -150,6 +152,13 @@ with tempfile.TemporaryDirectory(prefix="menrva-mobile-ci-split-") as temporary:
                          "core YES", "xcodegen YES", "xcodebuild YES"]
     f.run(APP, success=False, no_calls=True)
     f.run(WIDGET, success=False, no_calls=True)
+
+    f = Fixture(root / "wrong-build")
+    wrong = f.run(APP, success=False, env={"VERSION": "1.2.3", "BUILD": "101"}, no_calls=True)
+    assert "disagrees with the canonical release resolver" in wrong.stderr
+    invalid = f.run(APP, success=False, env={"VERSION": "1.2.3-nightly.20270229.1", "BUILD": "1020399"},
+                    no_calls=True)
+    assert "Gregorian" in invalid.stderr
 
     f = Fixture(root / "widget-first")
     f.run(WIDGET, success=False, no_calls=True)

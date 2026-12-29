@@ -22,5 +22,8 @@ resolve_tag "$base"
 version="$base"
 case "$full" in *-nightly.*) version="$base-nightly.${full##*-nightly.}" ;; esac
 resolve_tag "$version"
-[ "$(sed -n 's/^version=//p' "$a")" = "$version" ] && [ "$(sed -n 's/^build=//p' "$a")" = "$build" ]
+if [ "$(sed -n 's/^version=//p' "$a")" != "$version" ] || [ "$(sed -n 's/^build=//p' "$a")" != "$build" ]; then
+  echo 'Mini version/build disagrees with the canonical release resolver' >&2
+  exit 1
+fi
 printf 'mini_version=%s\nmini_build=%s\n' "$version" "$build"
