@@ -297,17 +297,27 @@ mod tests {
     use super::*;
     use crate::viewport::{Geometry, LogicalRect, TargetLimits, Viewport};
 
-    fn viewport(format: TargetFormat, route: Route) -> Viewport<(), CpuFrame> {
-        let mut v = Viewport::new(Presentation { format, route }).unwrap();
-        v.attach(Some(Arc::new(()))).unwrap();
+    type Check<T = ()> = Result<T, String>;
+
+    fn detail(error: impl std::fmt::Debug) -> String {
+        format!("{error:?}")
+    }
+
+    fn viewport(format: TargetFormat, route: Route) -> Check<Viewport<(), CpuFrame>> {
+        let mut v = Viewport::new(Presentation { format, route }).map_err(detail)?;
+        v.attach(Some(Arc::new(()))).map_err(detail)?;
         let g = Geometry::new(
             LogicalRect { left: 0.0, top: 0.0, width: 2.0, height: 2.0 },
             1.0,
             TargetLimits { max_edge: 16, max_bytes: 1024 },
         )
-        .unwrap();
-        v.set_geometry(Some(g)).unwrap();
-        v
+        .map_err(detail)?;
+        v.set_geometry(Some(g)).map_err(detail)?;
+        Ok(v)
+    }
+
+    fn begin(v: &mut Viewport<(), CpuFrame>) -> Check<FrameRequest<()>> {
+        v.begin().map_err(detail)?.ok_or_else(|| "expected a frame request".into())
     }
 
     fn layout(format: TargetFormat, stride: usize) -> ReadbackLayout {
@@ -334,38 +344,40 @@ mod tests {
     const BGRA: TargetFormat = TargetFormat::Bgra8UnormSrgb;
 
     #[test]
-    fn padded_rgba_compacts_and_swizzles_exactly() {
-        let mut viewport = viewport(RGBA, Route::StagedReadback);
-        let request = viewport.begin().unwrap().unwrap();
+    fn padded_rgba_compacts_and_swizzles_exactly() -> Check {
+        let mut viewport = viewport(RGBA, Route::StagedReadback)?;
+        let request = begin(&mut viewport)?;
         let pool = StagingPool::new(2, 24);
-        let job = pool.begin(&request, layout(RGBA, 12)).unwrap();
-        let mut source = job.allocate().unwrap();
+        let job = pool.begin(&request, layout(RGBA, 12)).map_err(detail)?;
+        let mut source = job.allocate().map_err(detail)?;
         source.pixels_mut().copy_from_slice(&[
             255, 0, 0, 255, 0, 255, 0, 255, 9, 8, 7, 0, 0, 0, 255, 255, 17, 33, 97, 255, 6, 5, 4, 0,
         ]);
-        let answer = source.finish(receipt(&request)).unwrap();
+        let answer = source.finish(receipt(&request)).map_err(detail)?;
         assert_eq!(answer.payload.bgra(), [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 97, 33, 17, 255],);
         assert_eq!(answer.payload.extent(), Extent { width: 2, height: 2 });
         assert_eq!(pool.in_use(), InUse { frames: 1, bytes: 24 });
         drop(answer);
         assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        Ok(())
     }
 
     #[test]
-    fn tight_bgra_preserves_all_nonalpha_values() {
-        let mut viewport = viewport(BGRA, Route::StagedReadback);
-        let request = viewport.begin().unwrap().unwrap();
+    fn tight_bgra_preserves_all_nonalpha_values() -> Check {
+        let mut viewport = viewport(BGRA, Route::StagedReadback)?;
+        let request = begin(&mut viewport)?;
         let pool = StagingPool::new(1, 16);
-        let job = pool.begin(&request, layout(BGRA, 8)).unwrap();
+        let job = pool.begin(&request, layout(BGRA, 8)).map_err(detail)?;
         let input = vec![12, 16, 24, 255, 32, 64, 96, 255, 128, 192, 224, 255, 1, 2, 3, 255];
-        let answer = job.finish(input.clone(), receipt(&request)).unwrap();
+        let answer = job.finish(input.clone(), receipt(&request)).map_err(detail)?;
         assert_eq!(answer.payload.bgra(), input);
+        Ok(())
     }
 
     #[test]
-    fn refuses_wrong_profile_format_order_size_and_stride() {
-        let mut viewport = viewport(RGBA, Route::StagedReadback);
-        let request = viewport.begin().unwrap().unwrap();
+    fn refuses_wrong_profile_format_order_size_and_stride() -> Check {
+        let mut viewport = viewport(RGBA, Route::StagedReadback)?;
+        let request = begin(&mut viewport)?;
         let pool = StagingPool::new(1, 1024);
         let valid = layout(RGBA, 8);
         for invalid in [
@@ -381,12 +393,13 @@ mod tests {
             assert!(matches!(pool.begin(&request, layout(RGBA, stride)), Err(StageError::BadStride)));
         }
         assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        Ok(())
     }
 
     #[test]
-    fn rejects_incomplete_and_unproved_frames_without_leaking_budget() {
-        let mut viewport = viewport(RGBA, Route::StagedReadback);
-        let request = viewport.begin().unwrap().unwrap();
+    fn rejects_incomplete_and_unproved_frames_without_leaking_budget() -> Check {
+        let mut viewport = viewport(RGBA, Route::StagedReadback)?;
+        let request = begin(&mut viewport)?;
         let pool = StagingPool::new(1, 16);
         let valid = receipt(&request);
         for invalid in [
@@ -395,30 +408,31 @@ mod tests {
             RenderReceipt { frames_after: valid.frames_before, ..valid },
             RenderReceipt { device_lost: true, ..valid },
         ] {
-            let job = pool.begin(&request, layout(RGBA, 8)).unwrap();
+            let job = pool.begin(&request, layout(RGBA, 8)).map_err(detail)?;
             assert!(matches!(job.finish(vec![255; 16], invalid), Err(StageError::StaleOrUnproved)));
         }
-        let job = pool.begin(&request, layout(RGBA, 8)).unwrap();
+        let job = pool.begin(&request, layout(RGBA, 8)).map_err(detail)?;
         assert!(matches!(job.finish(vec![255; 15], valid), Err(StageError::BadLength)));
-        let job = pool.begin(&request, layout(RGBA, 8)).unwrap();
+        let job = pool.begin(&request, layout(RGBA, 8)).map_err(detail)?;
         assert!(matches!(job.finish(vec![0; 16], valid), Err(StageError::NonOpaque)));
-        let job = pool.begin(&request, layout(RGBA, 8)).unwrap();
+        let job = pool.begin(&request, layout(RGBA, 8)).map_err(detail)?;
         let mut excessive = Vec::with_capacity(64);
         excessive.resize(16, 255);
         assert!(matches!(job.finish(excessive, valid), Err(StageError::Capacity)));
         assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        Ok(())
     }
 
     #[test]
-    fn pool_blocks_new_readback_until_last_consumer_lease_retires() {
-        let mut viewport = viewport(BGRA, Route::StagedReadback);
-        let request = viewport.begin().unwrap().unwrap();
+    fn pool_blocks_new_readback_until_last_consumer_lease_retires() -> Check {
+        let mut viewport = viewport(BGRA, Route::StagedReadback)?;
+        let request = begin(&mut viewport)?;
         let pool = StagingPool::new(2, 32);
-        let job = pool.begin(&request, layout(BGRA, 8)).unwrap();
-        let ready = job.finish(vec![255; 16], receipt(&request)).unwrap();
-        let lease = Arc::new(ready.payload.into_presentation(|bytes, _| Ok::<_, ()>(bytes)).unwrap());
+        let job = pool.begin(&request, layout(BGRA, 8)).map_err(detail)?;
+        let ready = job.finish(vec![255; 16], receipt(&request)).map_err(detail)?;
+        let lease = Arc::new(ready.payload.into_presentation(|bytes, _| Ok::<_, ()>(bytes)).map_err(detail)?);
         let display = Arc::clone(&lease);
-        let pending = pool.begin(&request, layout(BGRA, 8)).unwrap();
+        let pending = pool.begin(&request, layout(BGRA, 8)).map_err(detail)?;
         assert!(matches!(pool.begin(&request, layout(BGRA, 8)), Err(StageError::BudgetExhausted)));
         drop(lease);
         assert_eq!(display.payload().len(), 16);
@@ -428,33 +442,36 @@ mod tests {
         assert_eq!(pool.in_use(), InUse { frames: 1, bytes: 16 });
         drop(display);
         assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        Ok(())
     }
 
     #[test]
-    fn rejected_consumer_construction_and_wrong_route_release_resources() {
-        let mut viewport = viewport(RGBA, Route::NativeInterop);
-        let request = viewport.begin().unwrap().unwrap();
+    fn rejected_consumer_construction_and_wrong_route_release_resources() -> Check {
+        let mut viewport = viewport(RGBA, Route::NativeInterop)?;
+        let request = begin(&mut viewport)?;
         let pool = StagingPool::new(1, 16);
         assert!(matches!(pool.begin(&request, layout(RGBA, 8)), Err(StageError::WrongRoute)));
-        viewport.reset_presentation(Presentation { format: RGBA, route: Route::StagedReadback }).unwrap();
+        viewport.reset_presentation(Presentation { format: RGBA, route: Route::StagedReadback }).map_err(detail)?;
         viewport.fail(request.ticket());
-        let request = viewport.begin().unwrap().unwrap();
-        let job = pool.begin(&request, layout(RGBA, 8)).unwrap();
-        let cpuframe = job.finish(vec![255; 16], receipt(&request)).unwrap().payload;
+        let request = begin(&mut viewport)?;
+        let job = pool.begin(&request, layout(RGBA, 8)).map_err(detail)?;
+        let cpuframe = job.finish(vec![255; 16], receipt(&request)).map_err(detail)?.payload;
         let result = cpuframe.into_presentation::<(), _>(|_, _| Err("image refused"));
         assert!(matches!(result, Err("image refused")));
         assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        Ok(())
     }
 
     #[test]
-    fn receipt_from_another_viewport_is_not_accepted() {
-        let mut a = viewport(BGRA, Route::StagedReadback);
-        let mut b = viewport(BGRA, Route::StagedReadback);
-        let req_a = a.begin().unwrap().unwrap();
-        let req_b = b.begin().unwrap().unwrap();
+    fn receipt_from_another_viewport_is_not_accepted() -> Check {
+        let mut a = viewport(BGRA, Route::StagedReadback)?;
+        let mut b = viewport(BGRA, Route::StagedReadback)?;
+        let req_a = begin(&mut a)?;
+        let req_b = begin(&mut b)?;
         let pool = StagingPool::new(1, 16);
-        let job = pool.begin(&req_a, layout(BGRA, 8)).unwrap();
+        let job = pool.begin(&req_a, layout(BGRA, 8)).map_err(detail)?;
         assert!(matches!(job.finish(vec![255; 16], receipt(&req_b)), Err(StageError::StaleOrUnproved)));
         assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        Ok(())
     }
 }
