@@ -2,9 +2,9 @@
 //! capture and PNG decoding run on background workers, admission on the entity.
 //! No disk cache or canvas session is owned here.
 
-#[cfg(unix)]
-use crate::gallery_model::Stamp;
 use crate::gallery_model::{ArtworkId, Entry, Failure, Filter, GalleryModel, Listing, OpenRequest, Scan, State};
+#[cfg(unix)]
+use crate::gallery_model::{BrowseOrigin, Stamp};
 use menrva_core::GalleryArtworkReceipt;
 use std::sync::{
     Arc, Weak,
@@ -83,6 +83,11 @@ pub struct GalleryView {
 }
 
 impl GalleryView {
+    #[cfg(unix)]
+    pub(crate) fn browse(origin: BrowseOrigin) -> Self {
+        Self::from_model(GalleryModel::browse(origin))
+    }
+
     pub fn new(root: String) -> Self {
         Self::from_model(GalleryModel::new(root))
     }
@@ -338,6 +343,10 @@ impl GalleryView {
             State::Idle => "Refresh to load saved artwork.",
             State::Empty => "No saved artwork to show.",
             State::NoMatches => "No matching artwork. Reset the filters to see all artwork.",
+            #[cfg(unix)]
+            State::Failed(Failure::FolderChanged) => {
+                "The Gallery folder changed or is unavailable. Go Back, then choose Browse Gallery again."
+            }
             State::Failed(Failure::Cancelled) if reading => "Cancelling the gallery scan…",
             State::Failed(Failure::Cancelled) => "Gallery scan cancelled. Refresh to try again.",
             #[cfg(windows)]
@@ -720,7 +729,10 @@ pub mod browse {
             action: Action::Scope(next_scope),
         };
         let reset = (filter != &Filter::default()).then_some(button("gallery-clear", "Reset filters", Action::Reset));
-        [scan, Some(sort), Some(scope), reset].into_iter().flatten()
+        let buttons = [scan, Some(sort), Some(scope), reset];
+        #[cfg(unix)]
+        let buttons = if view.state() == State::Failed(Failure::FolderChanged) { [None; 4] } else { buttons };
+        buttons.into_iter().flatten()
     }
 
     pub(super) fn pager(view: &GalleryView) -> impl Iterator<Item = BrowseButton> + use<> {
@@ -794,11 +806,21 @@ pub mod native {
     }
 
     impl GalleryPane {
+        /// Consume the original chooser receipt. This route has no native opener.
+        #[cfg(unix)]
+        pub fn browse(origin: BrowseOrigin, cx: &mut Context<Self>) -> Self {
+            Self::mount(GalleryView::browse(origin), None, cx)
+        }
+
         pub fn new(root: String, open: Option<OpenHandoff>, cx: &mut Context<Self>) -> Self {
+            Self::mount(GalleryView::new(root), open, cx)
+        }
+
+        fn mount(view: GalleryView, open: Option<OpenHandoff>, cx: &mut Context<Self>) -> Self {
             cx.on_release(|pane, app| pane.release_images(app)).detach();
             let mut pane = Self {
                 theme: Theme::NeutralDark,
-                view: GalleryView::new(root),
+                view,
                 flow: true,
                 list_scroll: ScrollHandle::new(),
                 reveal: None,
@@ -826,6 +848,10 @@ pub mod native {
         }
 
         pub fn refresh(&mut self, cx: &mut Context<Self>) {
+            #[cfg(unix)]
+            if self.view.state() == State::Failed(Failure::FolderChanged) {
+                return;
+            }
             if self.reading {
                 return;
             }
@@ -1249,6 +1275,162 @@ mod tests {
             writer.write_image_data(&[r, 45, 67, 255])?;
         }
         fs::write(path.join("thumbnail.png"), bytes)
+    }
+
+    #[test]
+    fn browse_rejects_aliases_and_missing_or_non_directory_choices() -> io::Result<()> {
+        let root = Root::new()?;
+        let gallery = root.0.canonicalize()?.join("gallery");
+        let alias = root.0.join("alias");
+        let member = root.art("gallery/item", "Sketch")?;
+        symlink(&gallery, &alias)?;
+        for path in [
+            alias.clone(),
+            alias.join("item"),
+            member.join("artwork.json"),
+            root.0.join("missing"),
+            PathBuf::from("relative"),
+        ] {
+            assert!(matches!(BrowseOrigin::accept(&path), Err(Failure::FolderChanged)));
+        }
+        assert!(!root.0.join("missing").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn browse_identity_survives_cancel_and_refresh_without_rebinding() -> io::Result<()> {
+        let root = Root::new()?;
+        let gallery = root.0.canonicalize()?.join("gallery");
+        root.art("gallery/item", "Sketch")?;
+        let origin = BrowseOrigin::accept(&gallery).map_err(|_| io::Error::other("choice"))?;
+        let mut view = GalleryView::browse(origin);
+        let cancelled = view.refresh();
+        view.cancel_refresh();
+        assert!(!view.publish(cancelled.read()));
+        assert_eq!(view.state(), State::Failed(Failure::Cancelled));
+        // Ordinary changes inside the accepted directory remain visible.
+        root.art("gallery/new", "Sketch")?;
+        refresh(&mut view);
+        assert_eq!(view.count(), 2);
+        let stale = token(&view, 0)?;
+        assert!(view.select(&stale));
+        let pending = next(&mut view)?;
+        fs::rename(&gallery, root.0.join("original"))?;
+        root.art("gallery/item", "Sketch")?;
+        root.art("gallery/new", "Sketch")?;
+        assert!(!view.publish_thumbnail(pending.read()));
+        assert!(view.take_open(&stale).is_err());
+        refresh(&mut view);
+        assert_eq!(view.state(), State::Failed(Failure::FolderChanged));
+        assert!(view.rows().next().is_none() && !view.select(&stale));
+        assert!(view.status_message(false).contains("Browse Gallery again"));
+        // An independently accepted choice may browse the new directory.
+        let fresh = BrowseOrigin::accept(&gallery).map_err(|_| io::Error::other("fresh choice"))?;
+        let mut other = GalleryView::browse(fresh);
+        refresh(&mut other);
+        assert_eq!(other.count(), 2);
+        assert!(!other.select(&stale));
+        Ok(())
+    }
+
+    #[test]
+    fn browse_rechecks_even_an_empty_scan_at_publication() -> io::Result<()> {
+        let root = Root::new()?;
+        let gallery = root.0.canonicalize()?.join("gallery");
+        fs::create_dir(&gallery)?;
+        let origin = BrowseOrigin::accept(&gallery).map_err(|_| io::Error::other("choice"))?;
+        let mut view = GalleryView::browse(origin);
+        let listing = view.refresh().read();
+        fs::rename(&gallery, root.0.join("original"))?;
+        fs::create_dir(&gallery)?;
+        assert!(view.publish(listing));
+        assert_eq!(view.state(), State::Failed(Failure::FolderChanged));
+        assert_eq!(view.count(), 0);
+        assert!(view.next_thumbnail().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn browse_rejects_ancestor_alias_to_the_same_held_directory() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = Root::new()?;
+        root.art("parent/gallery/drawing", "Ink")?;
+        let parent = root.0.canonicalize()?.join("parent");
+        let moved = parent.with_file_name("moved");
+        let gallery = parent.join("gallery");
+        let original = fs::metadata(&gallery)?;
+        let browse = || BrowseOrigin::accept(&gallery).map(GalleryView::browse).map_err(|_| io::Error::other("choice"));
+        let mut queued = browse()?;
+        let listing = queued.refresh().read();
+        let mut reviewing = browse()?;
+        refresh(&mut reviewing);
+        let pending = next(&mut reviewing)?;
+        let mut ready = browse()?;
+        refresh(&mut ready);
+        let reply = next(&mut ready)?.read();
+        assert!(ready.publish_thumbnail(reply));
+        let row = token(&ready, 0)?;
+        assert!(ready.select(&row));
+        fs::rename(&parent, &moved)?;
+        symlink(&moved, &parent)?;
+        let now = fs::metadata(&gallery)?;
+        assert_eq!((original.dev(), original.ino()), (now.dev(), now.ino()));
+        assert!(queued.publish(listing));
+        let visible = queued.count();
+        let reviewed = pending.read().content.is_some();
+        let open = ready.take_open(&row).is_ok();
+        assert_eq!((visible, reviewed, open), (0, false, false));
+        assert_eq!(queued.state(), State::Failed(Failure::FolderChanged));
+        assert!(!ready.rows().any(|current| current.can_open));
+        Ok(())
+    }
+
+    #[test]
+    fn browse_revokes_selection_and_tools_for_both_folder_failure_paths() -> io::Result<()> {
+        use super::browse::{BrowseKey, BrowseRoster};
+        for error_at_scan in [false, true] {
+            let root = Root::new()?;
+            root.art("gallery/item", "Ink")?;
+            let gallery = root.0.canonicalize()?.join("gallery");
+            let old = gallery.with_file_name("old");
+            let mut view =
+                BrowseOrigin::accept(&gallery).map(GalleryView::browse).map_err(|_| io::Error::other("choice"))?;
+            let roster = |v: &GalleryView| {
+                BrowseRoster::capture(v, false, false, false).ok_or_else(|| io::Error::other("roster"))
+            };
+            refresh(&mut view);
+            assert!(view.select(&token(&view, 0)?));
+            let id = view.selected().cloned().ok_or_else(|| io::Error::other("selection"))?;
+            let cancelled = view.refresh();
+            view.cancel_refresh();
+            assert!(!view.publish(cancelled.read()));
+            assert_eq!(view.selected(), Some(&id));
+            assert!(!roster(&view)?.tools().is_empty());
+            refresh(&mut view);
+            assert_eq!(view.selected(), Some(&id));
+            let old_roster = roster(&view)?;
+            let token = token(&view, 0)?;
+            let scan = view.refresh();
+            let listing = if error_at_scan {
+                fs::rename(&gallery, &old)?;
+                let listing = scan.read();
+                fs::rename(&old, &gallery)?;
+                listing
+            } else {
+                let listing = scan.read();
+                fs::rename(&gallery, &old)?;
+                listing
+            };
+            assert!(view.publish(listing));
+            assert_eq!(view.state(), State::Failed(Failure::FolderChanged));
+            assert!(view.selected().is_none() && view.model.retained(&id).is_none());
+            let revoked = roster(&view)?;
+            assert!(revoked.rows().is_empty() && revoked.tools().is_empty() && revoked.pager().is_empty());
+            assert!(revoked.status_label().is_some_and(|s| s.contains("Back") && s.contains("Browse Gallery again")));
+            assert!(old_roster.resolve(&revoked, &BrowseKey::Artwork(id)).is_none());
+            assert!(!view.select(&token) && view.take_open(&token).is_err());
+        }
+        Ok(())
     }
 
     #[test]

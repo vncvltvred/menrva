@@ -42,6 +42,8 @@ pub struct Filter {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
+    #[cfg(unix)]
+    FolderChanged,
     #[cfg(windows)]
     RootUnavailable,
     Incomplete,
@@ -103,6 +105,53 @@ fn directory(path: &Path) -> Option<Directory> {
     (m.is_dir() && m.ino() != 0).then(|| Directory(m.dev(), m.ino()))
 }
 
+/// A single read-only Browse mount. Capture during application acceptance,
+/// before the chooser returns an accepted selection to the shell. A path
+/// received by a later mount cannot attest to an earlier directory.
+#[cfg(unix)]
+pub struct BrowseOrigin {
+    path: String,
+    identity: Directory,
+    // Prevent inode reuse while the model, scan or an outstanding row lives.
+    _held: fs::File,
+}
+
+#[cfg(unix)]
+impl BrowseOrigin {
+    pub fn accept(path: &Path) -> Result<Self, Failure> {
+        use rustix::fs::{Mode, OFlags, open};
+        if !path.is_absolute() {
+            return Err(Failure::FolderChanged);
+        }
+        let name = path.to_str().ok_or(Failure::FolderChanged)?;
+        let before = directory(path).ok_or(Failure::FolderChanged)?;
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let held = fs::File::from(open(path, flags, Mode::empty()).map_err(|_| Failure::FolderChanged)?);
+        let meta = held.metadata().map_err(|_| Failure::FolderChanged)?;
+        if !meta.is_dir() || Directory(meta.dev(), meta.ino()) != before {
+            return Err(Failure::FolderChanged);
+        }
+        let origin = Self { path: name.to_owned(), identity: before, _held: held };
+        origin.check()?;
+        Ok(origin)
+    }
+
+    /// Compare the exact accepted spelling when transferring a chooser result.
+    pub fn path(&self) -> &Path {
+        Path::new(&self.path)
+    }
+
+    fn check(&self) -> Result<(), Failure> {
+        let path = self.path();
+        if !path.canonicalize().is_ok_and(|exact| exact.as_os_str() == path.as_os_str())
+            || directory(path) != Some(self.identity)
+        {
+            return Err(Failure::FolderChanged);
+        }
+        Ok(())
+    }
+}
+
 /// Unix tracks the directory through a rename of its displayed title. In
 /// reviewed-only mode a fresh offer gets a new key unless its selected receipt survived.
 /// It is never sufficient authority to open the artwork.
@@ -155,6 +204,8 @@ impl Stamp {
 }
 
 pub struct Entry {
+    #[cfg(unix)]
+    origin: Option<Arc<BrowseOrigin>>,
     id: ArtworkId,
     shown: GalleryArtwork,
     #[cfg(unix)]
@@ -210,9 +261,15 @@ impl Entry {
     #[cfg(unix)]
     fn current(&self, root: &str) -> bool {
         let path = Path::new(&self.shown.dir);
-        directory(Path::new(root)) == Some(self.id.root)
-            && directory(path) == Some(self.id.member)
-            && Stamp::document(path) == Some(self.stamp)
+        let same_root = match &self.origin {
+            Some(origin) => {
+                origin.path().as_os_str() == Path::new(root).as_os_str()
+                    && origin.identity == self.id.root
+                    && origin.check().is_ok()
+            }
+            None => directory(Path::new(root)) == Some(self.id.root),
+        };
+        same_root && directory(path) == Some(self.id.member) && Stamp::document(path) == Some(self.stamp)
     }
 
     /// Worker-side review of the exact published Gallery entry. A changed name,
@@ -278,6 +335,8 @@ struct Retained {
 
 /// Single-use worker scan. Cancellation fences publication during listing.
 pub struct Scan {
+    #[cfg(unix)]
+    origin: Option<Arc<BrowseOrigin>>,
     reviewed_only: bool,
     selected: Option<Retained>,
     token: Arc<AtomicBool>,
@@ -303,7 +362,12 @@ impl Scan {
             return Err(Failure::Incomplete);
         }
         #[cfg(unix)]
-        let owner = directory(root).ok_or(Failure::Incomplete)?;
+        let owner = if let Some(origin) = &self.origin {
+            origin.check()?;
+            origin.identity
+        } else {
+            directory(root).ok_or(Failure::Incomplete)?
+        };
         #[cfg(windows)]
         let _held_root = hold_root(root).ok_or(Failure::RootUnavailable)?;
         let store = ArtworkStore::for_reading(self.root.to_string());
@@ -346,6 +410,8 @@ impl Scan {
             let folded = title.to_lowercase();
             let alias = (shown.name != title).then(|| shown.name.to_lowercase());
             entries.push(Arc::new(Entry {
+                #[cfg(unix)]
+                origin: self.origin.clone(),
                 id,
                 shown,
                 #[cfg(unix)]
@@ -370,7 +436,9 @@ impl Scan {
         }
         active()?;
         #[cfg(unix)]
-        if directory(root) != Some(owner) {
+        if let Some(origin) = &self.origin {
+            origin.check()?;
+        } else if directory(root) != Some(owner) {
             return Err(Failure::Changed);
         }
         Ok(entries)
@@ -378,6 +446,8 @@ impl Scan {
 }
 
 pub struct GalleryModel {
+    #[cfg(unix)]
+    origin: Option<Arc<BrowseOrigin>>,
     reviewed_only: bool,
     retained: Option<Retained>,
     root: Arc<str>,
@@ -390,6 +460,13 @@ pub struct GalleryModel {
 }
 
 impl GalleryModel {
+    #[cfg(unix)]
+    pub(crate) fn browse(origin: BrowseOrigin) -> Self {
+        let mut model = Self::new(origin.path.clone());
+        model.origin = Some(Arc::new(origin));
+        model
+    }
+
     pub fn new(root: String) -> Self {
         Self::with_policy(root, false)
     }
@@ -398,6 +475,8 @@ impl GalleryModel {
     /// Unix can also use this mode to skip optional previews.
     pub(crate) fn with_policy(root: String, reviewed_only: bool) -> Self {
         Self {
+            #[cfg(unix)]
+            origin: None,
             reviewed_only: reviewed_only || cfg!(windows),
             retained: None,
             root: root.into(),
@@ -476,7 +555,14 @@ impl GalleryModel {
         self.entries.clear();
         let token = Arc::new(AtomicBool::new(false));
         self.pending = Some(token.clone());
-        Scan { token, root: self.root.clone(), reviewed_only: self.reviewed_only, selected: self.retained.clone() }
+        Scan {
+            #[cfg(unix)]
+            origin: self.origin.clone(),
+            token,
+            root: self.root.clone(),
+            reviewed_only: self.reviewed_only,
+            selected: self.retained.clone(),
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -491,7 +577,15 @@ impl GalleryModel {
             return false;
         }
         self.pending = None;
-        match listing.result {
+        // A successful scan may have waited in the UI queue. Verify the
+        // accepted identity again before exposing even the first title.
+        let result = listing.result;
+        #[cfg(unix)]
+        let result = match &self.origin {
+            Some(origin) => origin.check().and(result),
+            None => result,
+        };
+        match result {
             Ok(entries) => {
                 self.entries = entries;
                 if self.selected.as_ref().is_some_and(|id| !self.entries.iter().any(|row| row.id() == id)) {
@@ -499,6 +593,12 @@ impl GalleryModel {
                     self.retained = None;
                 }
                 self.rebuild();
+            }
+            #[cfg(unix)]
+            Err(Failure::FolderChanged) => {
+                self.selected = None;
+                self.retained = None;
+                self.state = State::Failed(Failure::FolderChanged);
             }
             Err(error) => self.state = State::Failed(error),
         }
