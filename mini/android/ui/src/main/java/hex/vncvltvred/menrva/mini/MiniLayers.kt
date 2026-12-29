@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -56,6 +57,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -364,6 +368,11 @@ fun LayersSheet(vm: MiniViewModel, session: CanvasSession) {
     var dragged by remember { mutableFloatStateOf(0f) }
     // Back: the blend modes give the list back, a swiped row closes, then the sheet goes
     InnerBack(blend != null || swiped != null, vm) { if (blend != null) blend = null else swiped = null }
+    val scroll = rememberScrollState()
+    vm.backgroundPick?.let { pick ->
+        BackgroundSheet(vm, pick)
+        return
+    }
     val rev = vm.revision
     val layers = remember(rev) { session.layers() }
     val lines = remember(layers) { layerLines(layers, { it.id }, { it.parent }, { it.collapsed }) }
@@ -407,7 +416,7 @@ fun LayersSheet(vm: MiniViewModel, session: CanvasSession) {
             }
         }
         val b = blend?.let { id -> layers.firstOrNull { it.id == id } }
-        Column(Modifier.verticalScroll(rememberScrollState(), enabled = dragging == null).padding(start = MiniSize.LayerRowsX - MiniSize.SheetInset, end = 20.dp)) {
+        Column(Modifier.verticalScroll(scroll, enabled = dragging == null).padding(start = MiniSize.LayerRowsX - MiniSize.SheetInset, end = 20.dp)) {
             if (b != null) {
                 BlendList(session, b, modes) { changed() }
             } else {
@@ -525,7 +534,7 @@ fun LayersSheet(vm: MiniViewModel, session: CanvasSession) {
                         },
                     )
                 }
-                BackgroundRow(session, rev) { changed() }
+                BackgroundRow(session, rev, { vm.pickBackground(session) }) { changed() }
             }
         }
     }
@@ -765,8 +774,9 @@ private fun NameField(name: String, ink: Color, onDone: (String?) -> Unit) {
 }
 
 @Composable
-private fun CheckBox(on: Boolean, ink: Color, onTap: () -> Unit) {
-    Box(Modifier.size(MiniSize.LayerTouchWidth, MiniSize.LayerTouchHeight).clickable(onClick = onTap), contentAlignment = Alignment.Center) {
+private fun CheckBox(on: Boolean, ink: Color, onTap: () -> Unit, modifier: Modifier = Modifier) {
+    Box(modifier.size(MiniSize.LayerTouchWidth, MiniSize.LayerTouchHeight)
+        .toggleable(on, role = Role.Checkbox) { onTap() }, contentAlignment = Alignment.Center) {
         Box(Modifier.size(22.dp).clip(SmoothCornerShape(6.dp)).background(if (on) ink else Color.Transparent).border(1.5.dp, ink, SmoothCornerShape(6.dp)), contentAlignment = Alignment.Center) {
             if (on) Icon(PcIcons.Tick, null, Modifier.size(18.dp), tint = if (ink == Color.White) Color(0xFF0A8BFD) else Color.White)
         }
@@ -774,16 +784,21 @@ private fun CheckBox(on: Boolean, ink: Color, onTap: () -> Unit) {
 }
 
 @Composable
-private fun BackgroundRow(session: CanvasSession, rev: Int, changed: () -> Unit) {
+private fun BackgroundRow(session: CanvasSession, rev: Int, pick: () -> Unit, changed: () -> Unit) {
     val c = LocalMiniColors.current
     val bg = remember(rev) { session.background() }
     Row(
         Modifier.fillMaxWidth().height(MiniSize.BackgroundRowHeight).clip(SmoothCornerShape(12.dp)).background(c.layerRow),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.padding(start = 8.dp).size(MiniSize.LayerThumbWidth - 8.dp, 34.dp).clip(SmoothCornerShape(8.dp)).background(Color(bg.r, bg.g, bg.b)))
-        Spacer(Modifier.width(12.dp))
-        Text(tr("Background color"), Modifier.weight(1f), color = c.rowText, fontSize = 17.sp)
-        CheckBox(bg.visible, c.rowText) { session.setBackgroundVisible(!bg.visible); changed() }
+        val label = tr("Background color")
+        Row(Modifier.weight(1f).fillMaxHeight().clickable(role = Role.Button, onClick = pick),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.padding(start = 8.dp).size(MiniSize.LayerThumbWidth - 8.dp, 34.dp).clip(SmoothCornerShape(8.dp)).background(Color(bg.r, bg.g, bg.b)))
+            Spacer(Modifier.width(12.dp))
+            Text(label, color = c.rowText, fontSize = 17.sp)
+        }
+        CheckBox(bg.visible, c.rowText, { if (session.setBackgroundVisible(!bg.visible)) changed() },
+            Modifier.semantics { contentDescription = label })
     }
 }

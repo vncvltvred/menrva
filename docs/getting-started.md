@@ -68,6 +68,12 @@ Brushes are known by where they came from, so the update changes nothing about t
 
 The ordinary editor retains its raster, layer, history and text owners. These controls add more specific choices without changing native file or plugin formats.
 
+### Fill an area or change the background in Menrva Mini on Android
+
+Tap **More** to expand the tools. Tap the colour circle to choose a paint colour, then drag the circle from the tools onto the area you want to fill. Lift to apply **ColorDrop**. For finer control, pause over the area until the threshold appears and slide left or right before lifting. Lift outside the artwork to cancel.
+
+To change the canvas background, open **Layers** and tap the swatch or the **Background color** label. Choose a colour and tap **Done** to return to Layers. The checkbox controls visibility separately. Your brush keeps its colour.
+
 <a name="selection-and-typography--close-small-gaps-in-automatic-selection"></a>
 
 ### Close small gaps in automatic selection

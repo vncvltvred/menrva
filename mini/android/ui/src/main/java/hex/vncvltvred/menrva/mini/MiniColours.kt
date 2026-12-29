@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.CanvasSession
+import hex.vncvltvred.menrva.core.CanvasSessionInterface
 import hex.vncvltvred.menrva.core.ColourModel
 import hex.vncvltvred.menrva.core.colourModelDiscPick
 import hex.vncvltvred.menrva.core.colourModelDiscPicture
@@ -247,6 +248,59 @@ fun ColoursSheet(vm: MiniViewModel, session: CanvasSession) {
         ColourTabs(tab) {
             if (tab == ColourTab.Palettes && it != tab) vm.palettes.finishActiveRename()
             tab = it
+        }
+    }
+}
+
+/** Live edits belong only to this artwork. The last accepted value ends the native undo step once. */
+internal class BackgroundPick(private val owner: CanvasSessionInterface, initial: Int) {
+    var tab by mutableStateOf(ColourTab.Disc)
+    var rgb by mutableStateOf(initial)
+        private set
+    private var changed = false
+    private var closed = false
+
+    private fun write(value: Int, done: Boolean) = owner.setBackgroundColor(
+        ((value shr 16) and 255) / 255f, ((value shr 8) and 255) / 255f, (value and 255) / 255f, done,
+    )
+
+    fun move(current: CanvasSessionInterface?, value: Int) {
+        if (closed || current !== owner || value == rgb || !write(value, false)) return
+        changed = true
+        rgb = value
+    }
+
+    fun finish(current: CanvasSessionInterface?): Boolean {
+        if (closed) return false
+        closed = true
+        return changed && current === owner && write(rgb, true)
+    }
+}
+
+@Composable
+internal fun BackgroundSheet(vm: MiniViewModel, pick: BackgroundPick) {
+    val c = LocalMiniColors.current
+    val tab = pick.tab
+    fun close() = vm.endBackgroundPick(pick)
+    InnerBack(true, vm) { close() }
+    // Keep the canvas at its real brightness. The first tap outside returns to Layers.
+    Box(Modifier.fillMaxSize().pointerInput(pick) { detectTapGestures { close() } })
+    val renaming = tab == ColourTab.Palettes && vm.palettes.renaming != null
+    val detent = palettesDetent(renaming, false)
+    MiniSheet(
+        detent, {}, ::close, fill = c.coloursSheet, detents = listOf(detent),
+        height = if (renaming) null else tab.sheetHeight, cardWidth = MiniSize.ColourCardWidth,
+    ) {
+        SheetHeader(tr("Background color")) {
+            Box(Modifier.size(24.dp).clip(CircleShape).background(rgbColour(pick.rgb)))
+            RoundButton(PcIcons.Tick, tr("Done"), fill = c.accent, tint = c.onAccent, onClick = ::close)
+        }
+        OwnColourPickers(vm, pick.rgb, tab, Modifier.weight(1f).fillMaxWidth().padding(horizontal = pickerSideInset(tab))) {
+            if (vm.backgroundPick === pick) pick.move(vm.session, it)
+        }
+        ColourTabs(tab) {
+            if (tab == ColourTab.Palettes && it != tab) vm.palettes.finishActiveRename()
+            pick.tab = it
         }
     }
 }
