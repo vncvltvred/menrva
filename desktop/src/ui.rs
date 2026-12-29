@@ -4989,9 +4989,12 @@ impl Interface {
                 "o" => self.actions.push(Action::Open),
                 "=" | "plus" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, menrva_core::KEY_ZOOM, 0.0),
                 "-" => session.view_gesture(middle.x, middle.y, 0.0, 0.0, 1.0 / menrva_core::KEY_ZOOM, 0.0),
-                "0" | ")" if press.shift && !press.alt && !self.model => {
-                    session.turn_view_to(0.0);
-                    ctx.request_repaint();
+                "0" | ")" if press.shift && !press.alt => {
+                    // Both spellings of reset are reserved even where rotation is unavailable.
+                    if !self.model {
+                        session.turn_view_to(0.0);
+                        ctx.request_repaint();
+                    }
                 }
                 "0" => session.settle_to_fit(),
                 _ => {
@@ -9005,6 +9008,35 @@ mod tests {
             w.frame();
             assert!(w.painted() > 0, "it filled");
             assert_eq!(w.ui.drop.filling(), held);
+        }
+    }
+
+    #[test]
+    fn reset_rotation_never_falls_through_to_fit_on_models() {
+        let ctx = egui::Context::default();
+        let mut ui = Interface::with_prefs(Default::default());
+        let session = CanvasSession::new(400, 300);
+        session.set_display_scale(1.0);
+        session.show_in(800, 600);
+        session.view_gesture(400., 300., 47., -31., 1.5, 0.4);
+        let press = |ui: &mut Interface, key: &str, shift| {
+            let combo = KeyCombo { key: key.into(), command: true, shift, alt: false };
+            assert!(ui.press(&ctx, &session, &session.info(), &combo));
+        };
+        // Use the desktop model gate with a nontrivial 2D view so a stray fit is observable.
+        ui.model = true;
+        for key in ["0", ")"] {
+            press(&mut ui, key, true);
+            assert!((session.view_turn() - 0.4).abs() < 1e-5);
+        }
+        press(&mut ui, "0", false);
+        assert!(session.view_turn().abs() < 1e-5);
+        ui.model = false;
+        for key in ["0", ")"] {
+            session.view_gesture(400., 300., 0., 0., 1., 0.1);
+            assert!(session.view_turn().abs() > 0.05);
+            press(&mut ui, key, true);
+            assert!(session.view_turn().abs() < 1e-5);
         }
     }
 }
