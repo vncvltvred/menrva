@@ -763,10 +763,9 @@ private fun Classic(c: ColorPick, compact: Boolean = false, square: Dp = 344.dp,
         return
     }
     Column(Modifier.padding(horizontal = 20.dp)) {
-        val pure = hsvColor(c.hue, 1f, 1f)
         if (!ringed) SliderRow(huePosition(HueControl.SLIDER, c.hue), SliderHues.map { hsvColor(it / 360f, 1f, 1f) }, 1f / 360f) { c.setHsv(hueAt(HueControl.SLIDER, it), c.saturation, c.brightness) }
-        SliderRow(c.saturation, listOf(Pc.SaturationGrey, pure)) { c.setHsv(c.hue, it, c.brightness) }
-        SliderRow(c.brightness, BrightnessTrack) { c.setHsv(c.hue, c.saturation, it) }
+        SliderRow(c.saturation, hsbSaturationTrack(c.hue, c.brightness)) { c.setHsv(c.hue, it, c.brightness) }
+        SliderRow(c.brightness, hsbBrightnessTrack(c.hue, c.saturation)) { c.setHsv(c.hue, c.saturation, it) }
     }
 }
 
@@ -1330,7 +1329,14 @@ private fun ColourTriangle(c: ColorPick, compact: Boolean, height: Dp) {
     }
 }
 
-/** A brightness slider runs from black to white whatever the colour, its knob grey at the value. */
+/** HSB tracks keep the other channels fixed, exactly as their drag handlers do. */
+private fun hsbSaturationTrack(hue: Float, value: Float) =
+    listOf(hsvColor(hue, 0f, value), hsvColor(hue, 1f, value))
+
+private fun hsbBrightnessTrack(hue: Float, saturation: Float) =
+    listOf(Color.Black, hsvColor(hue, saturation, 1f))
+
+/** Harmony's Display P3 wheel retains its neutral value guide. */
 private val BrightnessTrack = listOf(Color.Black, Color.White)
 
 /**
@@ -1713,10 +1719,10 @@ private fun ModelRows(c: ColorPick, m: ModelColor?) {
         ValueRow("H", huePosition(HueControl.SLIDER, c.hue), SliderHues.map { hsvColor(it / 360f, 1f, 1f) }, "${(c.hue * 360f).roundToInt()}°", 1f / 360f) {
             c.setHsv(hueAt(HueControl.SLIDER, it), c.saturation, c.brightness)
         }
-        ValueRow("S", c.saturation, listOf(Pc.SaturationGrey, hsvColor(c.hue, 1f, 1f)), "${(c.saturation * 100f).roundToInt()}%") {
+        ValueRow("S", c.saturation, hsbSaturationTrack(c.hue, c.brightness), "${(c.saturation * 100f).roundToInt()}%") {
             c.setHsv(c.hue, it, c.brightness)
         }
-        ValueRow("B", c.brightness, BrightnessTrack, "${(c.brightness * 100f).roundToInt()}%") {
+        ValueRow("B", c.brightness, hsbBrightnessTrack(c.hue, c.saturation), "${(c.brightness * 100f).roundToInt()}%") {
             c.setHsv(c.hue, c.saturation, it)
         }
         return
@@ -1805,10 +1811,10 @@ private fun CompactValue(c: ColorPick, group: Color = CompactGroup, field: Color
                 CompactValueRow("H", huePosition(HueControl.SLIDER, c.hue), SliderHues.map { hsvColor(it / 360f, 1f, 1f) }, "${(c.hue * 360f).roundToInt()}°") {
                     c.setHsv(hueAt(HueControl.SLIDER, it), c.saturation, c.brightness)
                 }
-                CompactValueRow("S", c.saturation, listOf(Pc.SaturationGrey, hsvColor(c.hue, 1f, 1f)), "${(c.saturation * 100f).roundToInt()}%") {
+                CompactValueRow("S", c.saturation, hsbSaturationTrack(c.hue, c.brightness), "${(c.saturation * 100f).roundToInt()}%") {
                     c.setHsv(c.hue, it, c.brightness)
                 }
-                CompactValueRow("B", c.brightness, BrightnessTrack, "${(c.brightness * 100f).roundToInt()}%") {
+                CompactValueRow("B", c.brightness, hsbBrightnessTrack(c.hue, c.saturation), "${(c.brightness * 100f).roundToInt()}%") {
                     c.setHsv(c.hue, c.saturation, it)
                 }
             }

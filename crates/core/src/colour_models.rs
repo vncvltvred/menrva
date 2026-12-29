@@ -31,9 +31,6 @@ pub enum ColourModel {
 /// Rec. 709 luma weights, as Krita's HSY′ takes them.
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
-/// The grey HSB's saturation slider runs from (to the pure hue).
-const SATURATION_GREY: u32 = 0x7F_7F7F;
-
 /// The most pixels across Classic's square has in a model: see [`ColourModel::square_picture`].
 pub const MODEL_SQUARE: u32 = 256;
 
@@ -221,8 +218,10 @@ impl ColourModel {
         if self == ColourModel::Hsb {
             return [
                 hue,
-                ColourTrack { place: s, colours: vec![SATURATION_GREY, hex(hsv_to_rgb([h, 1.0, 1.0]))] },
-                ColourTrack { place: t, colours: vec![0x00_0000, 0xFF_FFFF] },
+                // At fixed H/V or H/S, encoded HSV is affine along these axes.
+                // The track must show what dragging actually selects, not a decorative ramp.
+                ColourTrack { place: s, colours: self.along(coords, 1, 1) },
+                ColourTrack { place: t, colours: self.along(coords, 2, 1) },
             ];
         }
         [
@@ -1088,14 +1087,33 @@ mod tests {
     }
 
     #[test]
-    fn hsb_s_sliders_are_as_they_were_and_another_model_s_follow_it() {
+    fn hsb_tracks_keep_fixed_channels_at_every_endpoint() {
+        for h in [0.0, 0.13, 0.5, 0.99] {
+            for s in [0.0, 0.4, 1.0] {
+                for v in [0.0, 0.25, 0.5, 1.0] {
+                    let [_, saturation, brightness] = ColourModel::Hsb.tracks([h, s, v]);
+                    assert_eq!(
+                        saturation.colours,
+                        vec![hex(hsv_to_rgb([h, 0.0, v])), hex(hsv_to_rgb([h, 1.0, v]))]
+                    );
+                    assert_eq!(brightness.colours, vec![0, hex(hsv_to_rgb([h, s, 1.0]))]);
+                    let [_, _, lightness] = ColourModel::Hls.tracks([h, s, v]);
+                    assert_eq!(lightness.colours.first(), Some(&0));
+                    assert_eq!(lightness.colours.last(), Some(&0xFF_FFFF));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hsb_sliders_show_selected_axis_and_other_models_follow_it() {
         let [hue, saturation, brightness] = ColourModel::Hsb.tracks([0.3, 0.4, 0.5]);
         assert_eq!(hue.place, hue_position(HueControl::Slider, 0.3));
         let slider: Vec<u32> = SLIDER_HUES.iter().map(|h| hex(hsv_to_rgb([h / 360.0, 1.0, 1.0]))).collect();
         assert_eq!(hue.colours, slider);
-        assert_eq!(saturation.colours, vec![0x7F_7F7F, hex(hsv_to_rgb([0.3, 1.0, 1.0]))]);
+        assert_eq!(saturation.colours, vec![hex(hsv_to_rgb([0.3, 0.0, 0.5])), hex(hsv_to_rgb([0.3, 1.0, 0.5]))]);
         assert_eq!((saturation.place, brightness.place), (0.4, 0.5));
-        assert_eq!(brightness.colours, vec![0x00_0000, 0xFF_FFFF]);
+        assert_eq!(brightness.colours, vec![0x00_0000, hex(hsv_to_rgb([0.3, 0.4, 1.0]))]);
         // OKLab's hue runs evenly along its slider; its lightness runs black to white
         let coords = ColourModel::Oklab.of_rgb([0.8, 0.2, 0.1], 0.0);
         let [hue, saturation, lightness] = ColourModel::Oklab.tracks(coords);

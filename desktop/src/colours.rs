@@ -47,7 +47,6 @@ const HISTORY_SHOWN: usize = 10;
 const SQUARE: f32 = 344.0;
 const HARMONY_RADIUS: f32 = 149.0;
 const SLIDER_ROW: f32 = 36.0;
-pub(crate) const SATURATION_GREY: u32 = 0xFF7F7F7F;
 /// Value's groups of sliders and its hex row.
 const VALUE_GROUP: Themed = Themed(0xFF434343, 0xFFD5D5D5);
 const VALUE_GROUP_HEIGHT: f32 = 167.0;
@@ -4076,13 +4075,13 @@ mod tests {
     }
 
     #[test]
-    fn classic_s_sliders_are_hsb_s_as_they_were_and_follow_another_model() {
+    fn classic_sliders_show_hsb_axis_colours_and_follow_another_model() {
         let [hue, saturation, brightness] = classic_tracks(ColourModel::Hsb, [0.3, 0.4, 0.5]);
         assert_eq!(hue.0, hue_position(HueControl::Slider, 0.3));
         let slider: Vec<Color32> = SLIDER_HUES.iter().map(|h| srgb(hsv_to_rgb([h / 360.0, 1.0, 1.0]))).collect();
         assert_eq!(hue.1, slider);
-        assert_eq!(saturation, (0.4, vec![argb(SATURATION_GREY), srgb(hsv_to_rgb([0.3, 1.0, 1.0]))]));
-        assert_eq!(brightness, (0.5, vec![Color32::BLACK, Color32::WHITE]));
+        assert_eq!(saturation, (0.4, vec![srgb(hsv_to_rgb([0.3, 0.0, 0.5])), srgb(hsv_to_rgb([0.3, 1.0, 0.5]))]));
+        assert_eq!(brightness, (0.5, vec![Color32::BLACK, srgb(hsv_to_rgb([0.3, 0.4, 1.0]))]));
         // the same colour stands elsewhere in OKLab, its hue evenly along the slider
         let coords = ColourModel::Oklab.of_rgb([0.8, 0.2, 0.1], 0.0);
         let [hue, saturation, lightness] = classic_tracks(ColourModel::Oklab, coords);

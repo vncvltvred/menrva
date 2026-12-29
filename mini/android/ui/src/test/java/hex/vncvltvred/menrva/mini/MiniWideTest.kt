@@ -144,16 +144,18 @@ class MiniWideTest {
     }
 
     @Test
-    fun valueTracksRunAsMeasured() {
+    fun valueTracksShowActualFixedChannelEndpoints() {
         // #0077FF: red from none to all, green and blue the same
         val rgb = 0x0077FF
-        assertEquals(listOf(0x0077FF, 0xFF77FF), valueTrack(ValueLine.Red, rgb, rgb))
-        assertEquals(listOf(0x0000FF, 0x00FFFF), valueTrack(ValueLine.Green, rgb, rgb))
-        assertEquals(listOf(0x007700, 0x0077FF), valueTrack(ValueLine.Blue, rgb, rgb))
-        assertEquals(listOf(0x808080, rgb), valueTrack(ValueLine.Saturation, rgb, rgb))
-        assertEquals(listOf(0x000000, 0xFFFFFF), valueTrack(ValueLine.Brightness, rgb, rgb))
+        assertEquals(listOf(0x0077FF, 0xFF77FF), valueTrack(ValueLine.Red, rgb, rgb, rgb))
+        assertEquals(listOf(0x0000FF, 0x00FFFF), valueTrack(ValueLine.Green, rgb, rgb, rgb))
+        assertEquals(listOf(0x007700, 0x0077FF), valueTrack(ValueLine.Blue, rgb, rgb, rgb))
+        assertEquals(listOf(0xFFFFFF, rgb), valueTrack(ValueLine.Saturation, rgb, rgb, rgb))
+        assertEquals(listOf(0x808080, 0x003B80), valueTrack(ValueLine.Saturation, 0x003B80, 0x003B80, rgb))
+        assertEquals(listOf(0x000000, rgb), valueTrack(ValueLine.Brightness, rgb, rgb, rgb))
+        assertEquals(listOf(0x000000, rgb), valueTrack(ValueLine.Brightness, 0, 0, rgb))
         // a thumb takes the track's colour where it stands: red at none is the colour itself
-        assertEquals(rgb, trackColourAt(valueTrack(ValueLine.Red, rgb, rgb), 0f))
+        assertEquals(rgb, trackColourAt(valueTrack(ValueLine.Red, rgb, rgb, rgb), 0f))
         assertEquals(0x808080, trackColourAt(listOf(0x000000, 0xFFFFFF), 0.5f))
         assertEquals(0xFFFFFF, trackColourAt(listOf(0x000000, 0xFFFFFF), 1f))
         assertEquals(0x00FF00, trackColourAt(listOf(0xFF0000, 0x00FF00, 0x0000FF), 0.5f))

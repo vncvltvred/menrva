@@ -734,17 +734,22 @@ enum class ValueLine { Saturation, Brightness, Red, Green, Blue }
 
 /**
  * The colours a Value line's track runs through for the colour [rgb] at hue [h], saturation [s] and
- * brightness [v], as measured: saturation from a mid grey to the colour at full saturation,
- * brightness from black to white, red, green and blue each from none of it to all, the other two
- * kept. (The hue line runs round the hues, as the ring.)
+ * brightness: saturation from the selected value's neutral to full saturation at that value;
+ * brightness from black to the selected hue/saturation at full value. The RGB lines keep the
+ * other two channels fixed. (The hue line runs round the hues, as the ring.)
  */
-fun valueTrack(line: ValueLine, rgb: Int, full: Int): List<Int> {
+fun valueTrack(line: ValueLine, rgb: Int, full: Int, bright: Int): List<Int> {
     val r = (rgb shr 16) and 0xFF
     val g = (rgb shr 8) and 0xFF
     val b = rgb and 0xFF
     return when (line) {
-        ValueLine.Saturation -> listOf(0x808080, full)
-        ValueLine.Brightness -> listOf(0x000000, 0xFFFFFF)
+        ValueLine.Saturation -> {
+            // The full-saturation endpoint was computed using the held value, even
+            // when the current RGB came from a different quantized representation.
+            val value = maxOf((full shr 16) and 0xFF, (full shr 8) and 0xFF, full and 0xFF)
+            listOf(value * 0x010101, full)
+        }
+        ValueLine.Brightness -> listOf(0x000000, bright)
         ValueLine.Red -> listOf((g shl 8) or b, 0xFF0000 or (g shl 8) or b)
         ValueLine.Green -> listOf((r shl 16) or b, (r shl 16) or 0x00FF00 or b)
         ValueLine.Blue -> listOf((r shl 16) or (g shl 8), (r shl 16) or (g shl 8) or 0xFF)
@@ -782,19 +787,20 @@ private fun ValuePicker(rgb: Int, h: Float, s: Float, v: Float, steps: Boolean, 
     val b = rgb and 0xFF
     val hues = remember { colourModelRing(ColourModel.HSB, 61u).map { it.toInt() } }
     val full = colourModelRgb(ColourModel.HSB, h, 1f, v).toInt()
+    val bright = colourModelRgb(ColourModel.HSB, h, s, 1f).toInt()
     Box {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             ValueCard {
                 // rounded, so a step a plugin has a tap take always shows
                 ValueLineRow(0, "H", h, "${(h * 360).roundToInt()}°", hues, HUE_STEP, steps) { pick(it, s, v) }
-                ValueLineRow(1, "S", s, "${(s * 100).roundToInt()}%", valueTrack(ValueLine.Saturation, rgb, full), PERCENT_STEP, steps) { pick(h, it, v) }
-                ValueLineRow(2, "B", v, "${(v * 100).roundToInt()}%", valueTrack(ValueLine.Brightness, rgb, full), PERCENT_STEP, steps) { pick(h, s, it) }
+                ValueLineRow(1, "S", s, "${(s * 100).roundToInt()}%", valueTrack(ValueLine.Saturation, rgb, full, bright), PERCENT_STEP, steps) { pick(h, it, v) }
+                ValueLineRow(2, "B", v, "${(v * 100).roundToInt()}%", valueTrack(ValueLine.Brightness, rgb, full, bright), PERCENT_STEP, steps) { pick(h, s, it) }
             }
             Spacer(Modifier.height(ValueSize.CardGap))
             ValueCard {
-                ValueLineRow(0, "R", r / 255f, "$r", valueTrack(ValueLine.Red, rgb, full), LEVEL_STEP, steps) { fromRgb((it * 255f).roundToInt(), g, b) }
-                ValueLineRow(1, "G", g / 255f, "$g", valueTrack(ValueLine.Green, rgb, full), LEVEL_STEP, steps) { fromRgb(r, (it * 255f).roundToInt(), b) }
-                ValueLineRow(2, "B", b / 255f, "$b", valueTrack(ValueLine.Blue, rgb, full), LEVEL_STEP, steps) { fromRgb(r, g, (it * 255f).roundToInt()) }
+                ValueLineRow(0, "R", r / 255f, "$r", valueTrack(ValueLine.Red, rgb, full, bright), LEVEL_STEP, steps) { fromRgb((it * 255f).roundToInt(), g, b) }
+                ValueLineRow(1, "G", g / 255f, "$g", valueTrack(ValueLine.Green, rgb, full, bright), LEVEL_STEP, steps) { fromRgb(r, (it * 255f).roundToInt(), b) }
+                ValueLineRow(2, "B", b / 255f, "$b", valueTrack(ValueLine.Blue, rgb, full, bright), LEVEL_STEP, steps) { fromRgb(r, g, (it * 255f).roundToInt()) }
             }
             Spacer(Modifier.height(ValueSize.CardGap))
             Box(

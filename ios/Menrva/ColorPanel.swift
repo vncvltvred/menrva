@@ -13,7 +13,17 @@ private let ringOuter: CGFloat = 182
 private let ringInner: CGFloat = 124
 private let discRadius: CGFloat = 105
 private let harmonyRadius: CGFloat = 149
-/// A brightness slider runs from black to white whatever the colour.
+/// The HSB track endpoints are the same colors its fixed-channel drag selects.
+private func hsbSaturationTrack(_ hue: Float, _ value: Float) -> [UInt32] {
+    [CanvasModel.rgb(hue: hue, saturation: 0, brightness: value),
+     CanvasModel.rgb(hue: hue, saturation: 1, brightness: value)]
+}
+
+private func hsbBrightnessTrack(_ hue: Float, _ saturation: Float) -> [UInt32] {
+    [0x000000, CanvasModel.rgb(hue: hue, saturation: saturation, brightness: 1)]
+}
+
+/// Harmony's Display P3 wheel retains its neutral value guide.
 private let brightnessTrack: [UInt32] = [0x000000, 0xFFFFFF]
 /// The space the panel's rows and the menus they open are placed in.
 private let colorsSpace = "colors"
@@ -582,8 +592,8 @@ private struct ClassicPicker: View {
                             c.setHsv(hueAt(control: .slider, position: $0), c.saturation, c.brightness)
                         }
                     }
-                    SliderRow(value: c.saturation, colours: [0x7F7F7F, pure]) { c.setHsv(hue, $0, c.brightness) }
-                    SliderRow(value: c.brightness, colours: brightnessTrack) { c.setHsv(hue, c.saturation, $0) }
+                    SliderRow(value: c.saturation, colours: hsbSaturationTrack(hue, c.brightness)) { c.setHsv(hue, $0, c.brightness) }
+                    SliderRow(value: c.brightness, colours: hsbBrightnessTrack(hue, c.saturation)) { c.setHsv(hue, c.saturation, $0) }
                 }
                 .padding(.horizontal, 20)
             }
@@ -1102,10 +1112,10 @@ private struct ModelValueRows: View {
             ValueRow(letter: "H", value: huePosition(control: .slider, hue: hue), colours: sliderHues, shown: degreesShown(hue), unit: 1 / 360) {
                 c.setHsv(hueAt(control: .slider, position: $0), c.saturation, c.brightness)
             }
-            ValueRow(letter: "S", value: c.saturation, colours: [0x7F7F7F, CanvasModel.rgb(hue: hue, saturation: 1, brightness: 1)], shown: percentShown(c.saturation)) {
+            ValueRow(letter: "S", value: c.saturation, colours: hsbSaturationTrack(hue, c.brightness), shown: percentShown(c.saturation)) {
                 c.setHsv(hue, $0, c.brightness)
             }
-            ValueRow(letter: "B", value: c.brightness, colours: brightnessTrack, shown: percentShown(c.brightness)) {
+            ValueRow(letter: "B", value: c.brightness, colours: hsbBrightnessTrack(hue, c.saturation), shown: percentShown(c.brightness)) {
                 c.setHsv(hue, c.saturation, $0)
             }
         }
@@ -2965,10 +2975,10 @@ private struct CompactValue: View {
                     CompactValueRow(letter: "H", value: huePosition(control: .slider, hue: hue), colours: sliderHues, shown: "\(wholeNumber(hue * 360))°") {
                         c.setHsv(hueAt(control: .slider, position: $0), c.saturation, c.brightness)
                     }
-                    CompactValueRow(letter: "S", value: c.saturation, colours: [0x7F7F7F, CanvasModel.rgb(hue: hue, saturation: 1, brightness: 1)], shown: "\(wholeNumber(c.saturation * 100))%") {
+                    CompactValueRow(letter: "S", value: c.saturation, colours: hsbSaturationTrack(hue, c.brightness), shown: "\(wholeNumber(c.saturation * 100))%") {
                         c.setHsv(hue, $0, c.brightness)
                     }
-                    CompactValueRow(letter: "B", value: c.brightness, colours: brightnessTrack, shown: "\(wholeNumber(c.brightness * 100))%") {
+                    CompactValueRow(letter: "B", value: c.brightness, colours: hsbBrightnessTrack(hue, c.saturation), shown: "\(wholeNumber(c.brightness * 100))%") {
                         c.setHsv(hue, c.saturation, $0)
                     }
                 }

@@ -10,7 +10,7 @@ use egui::{Align2, Color32, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
 use menrva_core::{HueControl, Palettes, SLIDER_HUES, hue_at, hue_position};
 
 use crate::colours::{
-    self, EMPTY_SLOT, HarmonyKind, Mode, Pickers, SATURATION_GREY, SWATCH_EDGE, hex_pad, hex_row, hsv_to_rgb,
+    self, EMPTY_SLOT, HarmonyKind, Mode, Pickers, SWATCH_EDGE, hex_pad, hex_row, hsv_to_rgb,
     hue_slider, of_hex, paint_fixed_row, rgb_of, set, slider_row, srgb, take_rgb, to_hex,
 };
 use crate::look::{Look, Weight, argb, pc, text};
@@ -400,12 +400,15 @@ pub(crate) fn value_view(
             (false, 1) => (
                 "S",
                 now[1],
-                vec![argb(SATURATION_GREY), srgb(hsv_to_rgb([now[0], 1.0, 1.0]))],
+                vec![srgb(hsv_to_rgb([now[0], 0.0, now[2]])), srgb(hsv_to_rgb([now[0], 1.0, now[2]]))],
                 format!("{}%", (now[1] * 100.0).round() as i32),
             ),
-            (false, _) => {
-                ("B", now[2], vec![Color32::BLACK, Color32::WHITE], format!("{}%", (now[2] * 100.0).round() as i32))
-            }
+            (false, _) => (
+                "B",
+                now[2],
+                vec![Color32::BLACK, srgb(hsv_to_rgb([now[0], now[1], 1.0]))],
+                format!("{}%", (now[2] * 100.0).round() as i32),
+            ),
             (true, 0) => ("R", r as f32 / 255.0, vec![rgb_of(0, g, b), rgb_of(255, g, b)], r.to_string()),
             (true, 1) => ("G", g as f32 / 255.0, vec![rgb_of(r, 0, b), rgb_of(r, 255, b)], g.to_string()),
             _ => ("B", b as f32 / 255.0, vec![rgb_of(r, g, 0), rgb_of(r, g, 255)], b.to_string()),
