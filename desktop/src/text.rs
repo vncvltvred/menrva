@@ -57,6 +57,17 @@ const WIDE_SHEET: f32 = 900.0;
 const TEXT_BAR: f32 = 44.0;
 const SHEET_WIDE: f32 = 521.0;
 const SHEET_NARROW: f32 = 561.0;
+/// The typography inspector uses a bounded share of the actual window, just as mobile does.
+fn inspector_height(width: f32, height: f32, expanded: bool) -> f32 {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return 0.0;
+    }
+    let ceiling = if width >= WIDE_SHEET { SHEET_WIDE } else { SHEET_NARROW };
+    let room = (height - 96.0_f32.min(height * 0.28)).max(0.0);
+    let desired = if expanded { ceiling.min(height * 0.78) } else { 340.0_f32.min(height * 0.46) };
+    desired.max(220.0_f32.min(room)).min(room)
+}
+
 /// The names in the font and style lists (points).
 const CELL_TEXT: f32 = 15.0;
 
@@ -227,6 +238,7 @@ pub struct TextEditor {
     choose_all: bool,
     /// The style sheet is open in the bar's place; and which of its pages shows when they don't all fit.
     style_open: bool,
+    style_expanded: bool,
     page: usize,
     drawer: Drawer,
     geometry: Option<Geometry>,
@@ -382,6 +394,7 @@ impl TextEditor {
         self.told = self.chosen;
         self.choose_all = true;
         self.style_open = false;
+        self.style_expanded = false;
         self.dragging = None;
         self.background = None;
         self.clicked = None;
@@ -546,10 +559,10 @@ impl TextEditor {
         }
         let screen = ctx.content_rect();
         // placed where it begins, so that it covers only itself
-        let tall = match (self.style_open, screen.width() >= WIDE_SHEET) {
-            (false, _) => TEXT_BAR,
-            (true, true) => SHEET_WIDE,
-            (true, false) => SHEET_NARROW,
+        let tall = if self.style_open {
+            inspector_height(screen.width(), screen.height(), self.style_expanded)
+        } else {
+            TEXT_BAR
         };
         let asked = egui::Area::new(Id::unique("text style"))
             .fixed_pos(pos2(screen.left(), screen.bottom() - tall))
@@ -875,6 +888,7 @@ impl TextEditor {
         if ui.interact(words.expand(8.0), ui.scope_id().with("edit style"), Sense::click()).clicked() {
             if session.text_style_begin() {
                 self.style_open = true;
+                self.style_expanded = false;
             }
         }
         None
@@ -892,7 +906,10 @@ impl TextEditor {
     ) -> Option<Said> {
         let wide = screen.width() >= WIDE_SHEET;
         let sheet = Rect::from_min_max(
-            pos2(screen.left(), screen.bottom() - if wide { SHEET_WIDE } else { SHEET_NARROW }),
+            pos2(
+                screen.left(),
+                screen.bottom() - inspector_height(screen.width(), screen.height(), self.style_expanded),
+            ),
             screen.max,
         );
         // a press on the sheet between its controls stays in it
@@ -900,65 +917,97 @@ impl TextEditor {
         let ctx = ui.ctx().clone();
         let painter = ui.painter().clone();
         painter.rect_filled(sheet, 0, argb(SHEET_FILL));
-        let bar = Rect::from_min_size(sheet.min, vec2(sheet.width(), 62.0));
+        let bar = Rect::from_min_size(sheet.min, vec2(sheet.width(), 52.0));
         painter.rect_filled(bar, 0, argb(SHEET_BAR));
         let cy = bar.center().y;
         let ink = argb(CAPSULE_INK);
         let tapped = |ui: &egui::Ui, r: Rect, name: &str| {
             ui.interact(r, ui.scope_id().with(("sheet", name)), Sense::click()).clicked()
         };
-        // the keyboard back
-        let keyboard = Rect::from_center_size(pos2(bar.left() + 8.0 + 22.0, cy), vec2(44.0, 44.0));
+        // Keyboard, Cancel, Expand/Collapse and Done have fixed positions. The tools
+        // between them scroll instead of overlapping at narrow window widths.
+        let keyboard = Rect::from_center_size(pos2(bar.left() + 6.0 + 22.0, cy), vec2(44.0, 44.0));
         painter.circle_filled(keyboard.center(), 22.0, argb(KEYBOARD_DISC));
         look.icon(ui, &icons::KEYBOARD, keyboard.center(), 40.0, ink);
         if tapped(ui, keyboard, "keyboard") {
             let _ = session.text_style_end(true);
             self.style_open = false;
         }
-        // cut, copy and paste
-        let capsule = Rect::from_min_size(pos2(keyboard.right() + 13.0, cy - 20.0), vec2(41.0 * 3.0 + 14.0, 40.0));
-        painter.rect_filled(capsule, 12, argb(SHEET_CAPSULE));
-        let edits: [(&Icon, &str); 3] =
-            [(&icons::TEXT_CUT, "cut"), (&icons::TEXT_COPY, "copy"), (&icons::TEXT_PASTE, "paste")];
-        for (k, (icon, name)) in edits.into_iter().enumerate() {
-            let cell = Rect::from_min_size(pos2(capsule.left() + 48.0 * k as f32, capsule.top()), vec2(41.0, 40.0));
-            look.icon(ui, icon, cell.center(), 40.0, ink);
-            if tapped(ui, cell, name) {
-                match name {
-                    "paste" => self.paste(&ctx, session),
-                    _ => self.copy(&ctx, session, name == "cut"),
-                }
-            }
-        }
-        // Done, then Import and Cancel in a capsule left of it
-        let done = Rect::from_center_size(pos2(bar.right() - 8.0 - 22.0, cy), vec2(44.0, 45.0));
+        let done = Rect::from_center_size(pos2(bar.right() - 6.0 - 22.0, cy), vec2(44.0, 44.0));
         painter.rect_filled(done, 22, argb(DONE_BLUE));
         look.icon(ui, &icons::DONE_TICK, done.center(), 40.0, Color32::WHITE);
-        let behind = painter.add(Shape::Noop);
-        let cancel = text(
-            &painter,
-            pos2(done.left() - 13.0 - 14.0, cy),
-            Align2::RIGHT_CENTER,
-            tr("Cancel"),
-            15.0,
-            Weight::Regular,
-            ink,
-        );
-        let cancel = Rect::from_min_max(pos2(cancel.left() - 14.0, cy - 21.5), pos2(cancel.right() + 14.0, cy + 21.5));
-        let import = text(
-            &painter,
-            pos2(cancel.left() - 14.0, cy),
-            Align2::RIGHT_CENTER,
-            tr("Import"),
-            15.0,
-            Weight::Regular,
-            ink,
-        );
-        let import = Rect::from_min_max(pos2(import.left() - 14.0, cy - 21.5), pos2(import.right() + 14.0, cy + 21.5));
-        painter.set(behind, Shape::rect_filled(import.union(cancel), 21.5, argb(SHEET_CAPSULE)));
+        let expand = done.translate(vec2(-46.0, 0.0));
+        let cancel = expand.translate(vec2(-46.0, 0.0));
+        look.icon(ui, &icons::CROSS, cancel.center(), 24.0, ink);
+        let centre = expand.center();
+        let direction = if self.style_expanded { 1.0 } else { -1.0 };
+        painter.add(Shape::line(
+            vec![
+                centre + vec2(-6.0, -3.0 * direction),
+                centre + vec2(0.0, 3.0 * direction),
+                centre + vec2(6.0, -3.0 * direction),
+            ],
+            Stroke::new(2.0, ink),
+        ));
+        let expand_response = ui.interact(expand, ui.scope_id().with(("sheet", "expand")), Sense::click());
+        if expand_response.on_hover_text(if self.style_expanded { tr("Collapse") } else { tr("Expand") }).clicked() {
+            self.style_expanded = !self.style_expanded;
+            ui.ctx().request_repaint();
+        }
         let mut said = None;
-        if tapped(ui, import, "import") {
-            said = self.import_font(session);
+        if cancel.left() > keyboard.right() + 8.0 {
+            let strip =
+                Rect::from_min_max(pos2(keyboard.right() + 4.0, bar.top()), pos2(cancel.left() - 4.0, bar.bottom()));
+            let mut child = ui.new_child(UiBuilder::new().max_rect(strip));
+            child.set_clip_rect(strip.intersect(ui.clip_rect()));
+            ScrollArea::horizontal()
+                .id_salt("text style action strip")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .auto_shrink([false, false])
+                .show(&mut child, |ui| {
+                    let import_label = tr("Import");
+                    let width = ui
+                        .painter()
+                        .layout_no_wrap(import_label.to_owned(), egui::FontId::proportional(15.0), ink)
+                        .size()
+                        .x
+                        + 28.0;
+                    let (row, _) = ui.allocate_exact_size(vec2(152.0 + width, 44.0), Sense::hover());
+                    let cy = row.center().y;
+                    let capsule = Rect::from_min_size(pos2(row.left(), cy - 20.0), vec2(137.0, 40.0));
+                    ui.painter().rect_filled(capsule, 12, argb(SHEET_CAPSULE));
+                    for (k, (name, icon)) in
+                        [("cut", &icons::TEXT_CUT), ("copy", &icons::TEXT_COPY), ("paste", &icons::TEXT_PASTE)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let cell = Rect::from_min_size(
+                            pos2(capsule.left() + 48.0 * k as f32, capsule.top()),
+                            vec2(41.0, 40.0),
+                        );
+                        look.icon(ui, icon, cell.center(), 40.0, ink);
+                        if tapped(ui, cell, name) {
+                            match name {
+                                "paste" => self.paste(&ctx, session),
+                                _ => self.copy(&ctx, session, name == "cut"),
+                            }
+                        }
+                    }
+                    let import = Rect::from_center_size(pos2(row.left() + 152.0 + width * 0.5, cy), vec2(width, 40.0));
+                    ui.painter().rect_filled(import, 20, argb(SHEET_CAPSULE));
+                    text(
+                        ui.painter(),
+                        import.center(),
+                        Align2::CENTER_CENTER,
+                        import_label,
+                        15.0,
+                        Weight::Regular,
+                        ink,
+                    );
+                    if tapped(ui, import, "import") {
+                        said = self.import_font(session);
+                    }
+                });
         }
         if tapped(ui, cancel, "cancel") {
             if let Some(restored) = session.text_style_end(false) {
@@ -971,13 +1020,49 @@ impl TextEditor {
             self.end(session, true);
             return said;
         }
+        // Character scope is independent of paragraph controls.
+        let count = self.typed.chars().count();
+        let (a, b) = (self.chosen.0.min(self.chosen.1).min(count), self.chosen.0.max(self.chosen.1).min(count));
+        let whole = count == 0 || (a == 0 && b == count);
+        let label = if whole {
+            tr("Whole text")
+        } else if a == b {
+            tr("Next typed characters")
+        } else {
+            tr("Selected characters")
+        };
+        let scope = Rect::from_min_size(pos2(sheet.left(), bar.bottom()), vec2(sheet.width(), 34.0));
+        let select = text(
+            &painter,
+            pos2(scope.right() - 16.0, scope.center().y),
+            Align2::RIGHT_CENTER,
+            tr("Select All"),
+            13.0,
+            Weight::Regular,
+            if whole { ink.gamma_multiply(0.55) } else { ink },
+        );
+        let label_clip = Rect::from_min_max(scope.min + vec2(8.0, 0.0), pos2(select.left() - 8.0, scope.bottom()));
+        text(
+            &painter.with_clip_rect(label_clip),
+            pos2(scope.left() + 10.0, scope.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            13.0,
+            Weight::Regular,
+            ink,
+        );
+        if !whole && tapped(ui, select.expand(8.0), "select all") {
+            let end = count.min(u32::MAX as usize) as u32;
+            session.text_select(0, end);
+            self.take_chosen(Some(vec![0, end]));
+        }
         let Some(info) = self.info.clone() else { return said };
         // the letters chosen's look (what is typed next, with none chosen)
         let chosen = self.chosen_look(session, &info);
         // the cards: wide, the four side by side; narrow, Typeface or Design
         let cards = Rect::from_min_max(
-            pos2(sheet.left() + 10.0, bar.bottom()),
-            pos2(sheet.right() - 10.0, sheet.bottom() - if wide { 33.0 } else { 81.0 }),
+            pos2(sheet.left() + 10.0, scope.bottom()),
+            pos2(sheet.right() - 10.0, (sheet.bottom() - if wide { 8.0 } else { 45.0 }).max(scope.bottom())),
         );
         let lay = |parts: &[(f32, f32)]| {
             let gaps: f32 = parts.iter().map(|(_, gap)| gap).sum();
@@ -1009,25 +1094,38 @@ impl TextEditor {
                 self.font_card(ui, session, &chosen, font, font_corners);
                 self.style_card(ui, session, &chosen, style, style_corners);
             }
-        } else if let [design, attributes] = lay(&[(584.0, 5.0), (135.0, 0.0)])[..] {
-            self.design_card(ui, session, &info, &chosen, design);
-            self.attributes_card(ui, look, session, &info, &chosen, attributes, false);
+        } else if self.page == 1 {
+            self.design_card(ui, session, &info, &chosen, cards);
+        } else {
+            self.attributes_card(ui, look, session, &info, &chosen, cards, cards.width() >= 320.0);
         }
-        // Typeface | Design, when the cards don't all fit
+        // Flexible Typeface | Design | Attributes tabs when the cards don't all fit.
         if !wide {
-            let track = Rect::from_min_size(pos2(sheet.center().x - 164.0, cards.bottom() + 11.0), vec2(328.0, 34.0));
+            let track = Rect::from_min_size(
+                pos2(sheet.left() + 8.0, cards.bottom() + 4.0),
+                vec2((sheet.width() - 16.0).max(0.0), 34.0),
+            );
             painter.rect_filled(track, 17, argb(SEGMENT_TRACK));
-            for (i, label) in ["Typeface", "Design"].into_iter().enumerate() {
+            for (i, label) in [tr("Typeface"), tr("Design"), tr("Attributes")].into_iter().enumerate() {
+                let width = (track.width() - 4.0).max(0.0) / 3.0;
                 let r = Rect::from_min_size(
-                    pos2(track.left() + 2.0 + 168.0 * i as f32, track.top() + 2.0),
-                    vec2(156.0, 30.0),
+                    pos2(track.left() + 2.0 + width * i as f32, track.top() + 2.0),
+                    vec2(width, 30.0),
                 );
                 let on = i == self.page;
                 if on {
                     painter.rect_filled(r, 15, argb(pc::ACCENT));
                 }
                 let colour = if on { Color32::WHITE } else { ink };
-                text(&painter, r.center(), Align2::CENTER_CENTER, label, 13.0, Weight::Regular, colour);
+                text(
+                    &painter.with_clip_rect(r),
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    13.0,
+                    Weight::Regular,
+                    colour,
+                );
                 if tapped(ui, r, label) {
                     self.page = i;
                 }
@@ -1206,65 +1304,93 @@ impl TextEditor {
         rect: Rect,
     ) {
         let inside = Self::card(ui, rect, "Design", CornerRadius::same(CARD_CORNER));
-        let dpi = session.info().dpi.max(1.0);
-        let pt = |px: f32| px * 72.0 / dpi;
-        let rows: [(&str, f32, String, bool); 6] = [
-            ("Size", ((chosen.size - 1.0) / 1999.0).clamp(0.0, 1.0).sqrt(), format!("{:.1}pt", pt(chosen.size)), false),
-            ("Kerning", chosen.kerning / 2.0 + 0.5, format!("{:.1}%", chosen.kerning * 100.0), true),
-            ("Tracking", chosen.tracking / 2.0 + 0.5, format!("{:.1}%", chosen.tracking * 100.0), true),
-            (tr("Leading"), info.leading / 2.0 + 0.5, format!("{}pt", pt(info.leading * info.size).round()), true),
-            ("Baseline", chosen.baseline / 2.0 + 0.5, format!("{}pt", pt(chosen.baseline * chosen.size).round()), true),
-            ("Opacity", chosen.opacity, format!("{:.1}%", chosen.opacity * 100.0), false),
-        ];
-        let (x0, x1) = (inside.left() + 4.0 + 16.0, inside.right() - 4.0 - 16.0);
-        let ink = argb(SHEET_INK);
-        for (k, (label, value, shown, from_middle)) in rows.into_iter().enumerate() {
-            let top = inside.top() + 58.5 * k as f32 + 1.5;
-            let cy = top + 12.0;
-            let painter = ui.painter();
-            text(painter, pos2(x0, cy), Align2::LEFT_CENTER, label, 15.0, Weight::Regular, ink);
-            let behind = painter.add(Shape::Noop);
-            let words = text(painter, pos2(x1 - 10.0, cy), Align2::RIGHT_CENTER, &shown, 13.0, Weight::Regular, ink);
-            let pill = Rect::from_min_max(pos2(words.left() - 10.0, cy - 12.0), pos2(x1, cy + 12.0));
-            painter.set(behind, Shape::rect_filled(pill, 12.0, argb(BUTTON_FILL)));
-            // the bar: filled from the left, or a tick in its middle
-            let slider = Rect::from_min_max(pos2(x0, top + 24.0), pos2(x1, top + 44.0));
-            let y = slider.center().y;
-            let v = value.clamp(0.0, 1.0);
-            let track = Rect::from_min_max(pos2(x0, y - 1.0), pos2(x1, y + 1.0));
-            painter.rect_filled(track, 1.0, argb(DESIGN_TRACK));
-            if from_middle {
-                let x = slider.center().x;
-                painter.line_segment([pos2(x, y - 5.0), pos2(x, y + 5.0)], Stroke::new(1.0, argb(DESIGN_TICK)));
-            } else {
-                painter.rect_filled(
-                    Rect::from_min_max(track.min, pos2(x0 + track.width() * v, track.bottom())),
-                    1.0,
-                    argb(pc::ACCENT),
-                );
-            }
-            // (never a panic for a bar narrower than the knob: it then stays at the bar's left)
-            let x = (x0 + track.width() * v).min(x1 - 8.0).max(x0 + 8.0);
-            painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0)), 5.0, Color32::WHITE);
-            let response = ui.interact(slider, ui.scope_id().with(("design", label)), Sense::click_and_drag());
-            if response.is_pointer_button_down_on()
-                && let Some(p) = response.interact_pointer_pos()
-            {
-                let v = ((p.x - x0) / track.width()).clamp(0.0, 1.0);
-                let change = match label {
-                    "Size" => TextStyleChange::Size { size: 1.0 + 1999.0 * v * v },
-                    "Kerning" => TextStyleChange::Kerning { value: v * 2.0 - 1.0 },
-                    "Tracking" => TextStyleChange::Tracking { value: v * 2.0 - 1.0 },
-                    "Baseline" => TextStyleChange::Baseline { value: v * 2.0 - 1.0 },
-                    "Opacity" => TextStyleChange::Opacity { value: v },
-                    _ => {
-                        self.change(session, |t| t.leading = v * 2.0 - 1.0);
-                        continue;
-                    }
-                };
-                self.restyle(session, change);
-            }
+        if inside.width() <= 48.0 || inside.height() <= 0.0 {
+            return;
         }
+        let mut child = ui.new_child(UiBuilder::new().max_rect(inside));
+        child.set_clip_rect(inside.intersect(ui.clip_rect()));
+        ScrollArea::vertical()
+            .id_salt(("text inspector", "design_card"))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                let (inside, _) = ui.allocate_exact_size(vec2(ui.available_width().max(0.0), 351.0), Sense::hover());
+                let dpi = session.info().dpi.max(1.0);
+                let pt = |px: f32| px * 72.0 / dpi;
+                let rows: [(&str, f32, String, bool); 6] = [
+                    (
+                        "Size",
+                        ((chosen.size - 1.0) / 1999.0).clamp(0.0, 1.0).sqrt(),
+                        format!("{:.1}pt", pt(chosen.size)),
+                        false,
+                    ),
+                    ("Kerning", chosen.kerning / 2.0 + 0.5, format!("{:.1}%", chosen.kerning * 100.0), true),
+                    ("Tracking", chosen.tracking / 2.0 + 0.5, format!("{:.1}%", chosen.tracking * 100.0), true),
+                    (
+                        tr("Leading"),
+                        info.leading / 2.0 + 0.5,
+                        format!("{}pt", pt(info.leading * info.size).round()),
+                        true,
+                    ),
+                    (
+                        "Baseline",
+                        chosen.baseline / 2.0 + 0.5,
+                        format!("{}pt", pt(chosen.baseline * chosen.size).round()),
+                        true,
+                    ),
+                    ("Opacity", chosen.opacity, format!("{:.1}%", chosen.opacity * 100.0), false),
+                ];
+                let (x0, x1) = (inside.left() + 4.0 + 16.0, inside.right() - 4.0 - 16.0);
+                let ink = argb(SHEET_INK);
+                for (k, (label, value, shown, from_middle)) in rows.into_iter().enumerate() {
+                    let top = inside.top() + 58.5 * k as f32 + 1.5;
+                    let cy = top + 12.0;
+                    let painter = ui.painter();
+                    text(painter, pos2(x0, cy), Align2::LEFT_CENTER, label, 15.0, Weight::Regular, ink);
+                    let behind = painter.add(Shape::Noop);
+                    let words =
+                        text(painter, pos2(x1 - 10.0, cy), Align2::RIGHT_CENTER, &shown, 13.0, Weight::Regular, ink);
+                    let pill = Rect::from_min_max(pos2(words.left() - 10.0, cy - 12.0), pos2(x1, cy + 12.0));
+                    painter.set(behind, Shape::rect_filled(pill, 12.0, argb(BUTTON_FILL)));
+                    // the bar: filled from the left, or a tick in its middle
+                    let slider = Rect::from_min_max(pos2(x0, top + 24.0), pos2(x1, top + 44.0));
+                    let y = slider.center().y;
+                    let v = value.clamp(0.0, 1.0);
+                    let track = Rect::from_min_max(pos2(x0, y - 1.0), pos2(x1, y + 1.0));
+                    painter.rect_filled(track, 1.0, argb(DESIGN_TRACK));
+                    if from_middle {
+                        let x = slider.center().x;
+                        painter.line_segment([pos2(x, y - 5.0), pos2(x, y + 5.0)], Stroke::new(1.0, argb(DESIGN_TICK)));
+                    } else {
+                        painter.rect_filled(
+                            Rect::from_min_max(track.min, pos2(x0 + track.width() * v, track.bottom())),
+                            1.0,
+                            argb(pc::ACCENT),
+                        );
+                    }
+                    // (never a panic for a bar narrower than the knob: it then stays at the bar's left)
+                    let x = (x0 + track.width() * v).min(x1 - 8.0).max(x0 + 8.0);
+                    painter.rect_filled(Rect::from_center_size(pos2(x, y), vec2(16.0, 10.0)), 5.0, Color32::WHITE);
+                    let response = ui.interact(slider, ui.scope_id().with(("design", label)), Sense::click_and_drag());
+                    if response.is_pointer_button_down_on()
+                        && let Some(p) = response.interact_pointer_pos()
+                    {
+                        let v = ((p.x - x0) / track.width()).clamp(0.0, 1.0);
+                        let change = match label {
+                            "Size" => TextStyleChange::Size { size: 1.0 + 1999.0 * v * v },
+                            "Kerning" => TextStyleChange::Kerning { value: v * 2.0 - 1.0 },
+                            "Tracking" => TextStyleChange::Tracking { value: v * 2.0 - 1.0 },
+                            "Baseline" => TextStyleChange::Baseline { value: v * 2.0 - 1.0 },
+                            "Opacity" => TextStyleChange::Opacity { value: v },
+                            _ => {
+                                self.change(session, |t| t.leading = v * 2.0 - 1.0);
+                                continue;
+                            }
+                        };
+                        self.restyle(session, change);
+                    }
+                }
+            });
     }
 
     /// Alignment, underline, outline, vertical and all caps: wide, the four alignments in a row
@@ -1282,84 +1408,99 @@ impl TextEditor {
         wide: bool,
     ) {
         let inside = Self::card(ui, rect, "Attributes", CornerRadius::same(CARD_CORNER));
-        let pad = if wide { 10.0 } else { 6.5 };
-        let (x0, x1) = (inside.left() + pad, inside.right() - pad);
-        let mut y = inside.top() + if wide { 6.0 } else { 7.0 };
-        let gap = if wide { 20.0 } else { 4.0 };
-        let mut toggled: Option<&str> = None;
-        let mut aligned = None;
-        let aligns = [
-            (TextAlignment::Left, &icons::ALIGN_LEFT),
-            (TextAlignment::Center, &icons::ALIGN_CENTER),
-            (TextAlignment::Right, &icons::ALIGN_RIGHT),
-            (TextAlignment::Justify, &icons::ALIGN_JUSTIFY),
-        ];
-        // the buttons 36 tall, but the alignments 35 when two by two
-        let per_row = if wide { 4 } else { 2 };
-        let tall = if wide { 36.0 } else { 35.0 };
-        for row in aligns.chunks(per_row) {
-            let w = (x1 - x0 - 4.0 * (per_row - 1) as f32) / per_row as f32;
-            for (k, (a, icon)) in row.iter().enumerate() {
-                let r = Rect::from_min_size(pos2(x0 + (w + 4.0) * k as f32, y), vec2(w, tall));
-                if attribute(ui, look, r, icon, 32.0, info.align == *a, &format!("{a:?}")) {
-                    aligned = Some(*a);
+        if inside.width() <= 48.0 || inside.height() <= 0.0 {
+            return;
+        }
+        let mut child = ui.new_child(UiBuilder::new().max_rect(inside));
+        child.set_clip_rect(inside.intersect(ui.clip_rect()));
+        ScrollArea::vertical()
+            .id_salt(("text inspector", "attributes_card"))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                let (inside, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width().max(0.0), if wide { 180.0 } else { 290.0 }),
+                    Sense::hover(),
+                );
+                let pad = if wide { 10.0 } else { 6.5 };
+                let (x0, x1) = (inside.left() + pad, inside.right() - pad);
+                let mut y = inside.top() + if wide { 6.0 } else { 7.0 };
+                let gap = if wide { 20.0 } else { 4.0 };
+                let mut toggled: Option<&str> = None;
+                let mut aligned = None;
+                let aligns = [
+                    (TextAlignment::Left, &icons::ALIGN_LEFT),
+                    (TextAlignment::Center, &icons::ALIGN_CENTER),
+                    (TextAlignment::Right, &icons::ALIGN_RIGHT),
+                    (TextAlignment::Justify, &icons::ALIGN_JUSTIFY),
+                ];
+                // the buttons 36 tall, but the alignments 35 when two by two
+                let per_row = if wide { 4 } else { 2 };
+                let tall = if wide { 36.0 } else { 35.0 };
+                for row in aligns.chunks(per_row) {
+                    let w = (x1 - x0 - 4.0 * (per_row - 1) as f32) / per_row as f32;
+                    for (k, (a, icon)) in row.iter().enumerate() {
+                        let r = Rect::from_min_size(pos2(x0 + (w + 4.0) * k as f32, y), vec2(w, tall));
+                        if attribute(ui, look, r, icon, 32.0, info.align == *a, &format!("{a:?}")) {
+                            aligned = Some(*a);
+                        }
+                    }
+                    y += tall + gap;
                 }
-            }
-            y += tall + gap;
-        }
-        if !wide {
-            y += 13.0 + gap;
-        }
-        let looks: [(&str, &Icon, f32, bool, f32); 3] = [
-            ("underline", &icons::TEXT_UNDERLINE, 38.0, chosen.underline, 94.0),
-            ("outline", &icons::TEXT_OUTLINE, 38.0, chosen.outline, 94.0),
-            ("vertical", &icons::TEXT_VERTICAL, 41.0, info.vertical, 111.0),
-        ];
-        if wide {
-            let mut x = x0;
-            let share = (x1 - x0 - 8.0) / 299.0;
-            for (name, icon, size, on, weight) in looks {
-                let r = Rect::from_min_size(pos2(x, y), vec2(weight * share, 36.0));
-                if attribute(ui, look, r, icon, size, on, name) {
-                    toggled = Some(name);
+                if !wide {
+                    y += 13.0 + gap;
                 }
-                x += weight * share + 4.0;
-            }
-            y += 36.0 + gap + 4.0;
-        } else {
-            for (name, icon, size, on, _) in looks {
-                let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 36.0));
-                if attribute(ui, look, r, icon, size, on, name) {
-                    toggled = Some(name);
+                let looks: [(&str, &Icon, f32, bool, f32); 3] = [
+                    ("underline", &icons::TEXT_UNDERLINE, 38.0, chosen.underline, 94.0),
+                    ("outline", &icons::TEXT_OUTLINE, 38.0, chosen.outline, 94.0),
+                    ("vertical", &icons::TEXT_VERTICAL, 41.0, info.vertical, 111.0),
+                ];
+                if wide {
+                    let mut x = x0;
+                    let share = (x1 - x0 - 8.0) / 299.0;
+                    for (name, icon, size, on, weight) in looks {
+                        let r = Rect::from_min_size(pos2(x, y), vec2(weight * share, 36.0));
+                        if attribute(ui, look, r, icon, size, on, name) {
+                            toggled = Some(name);
+                        }
+                        x += weight * share + 4.0;
+                    }
+                    y += 36.0 + gap + 4.0;
+                } else {
+                    for (name, icon, size, on, _) in looks {
+                        let r = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 36.0));
+                        if attribute(ui, look, r, icon, size, on, name) {
+                            toggled = Some(name);
+                        }
+                        y += 36.0 + gap;
+                    }
+                    y += 16.0 + gap;
                 }
-                y += 36.0 + gap;
-            }
-            y += 16.0 + gap;
-        }
-        // all caps: two serif capitals all but touching, then its switch
-        let row = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 31.0));
-        let ink = argb(SHEET_INK);
-        if let Some((texture, size)) = self.face(ui.ctx(), "TT", "serif", "Regular", 26.5, -0.5 / 26.5) {
-            let at = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - size.y / 2.0), size);
-            ui.painter().image(texture, at, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), ink);
-        }
-        let switch_x = if wide { row.right() - 63.0 } else { row.left() + 10.0 + 50.5 };
-        crate::transform::switch(ui, pos2(switch_x, row.center().y - 14.0), info.all_caps, "all caps");
-        if ui.interact(row, ui.scope_id().with("all caps"), Sense::click()).clicked() {
-            toggled = Some("caps");
-        }
-        if let Some(a) = aligned {
-            self.change(session, |t| t.align = a);
-        }
-        // underline and outline the letters chosen's (on for all of them unless all have it already);
-        // vertical and all caps the whole text's
-        match toggled {
-            Some("underline") => self.restyle(session, TextStyleChange::Underline { on: !chosen.underline }),
-            Some("outline") => self.restyle(session, TextStyleChange::Outline { on: !chosen.outline }),
-            Some("vertical") => self.change(session, |t| t.vertical = !t.vertical),
-            Some(_) => self.change(session, |t| t.all_caps = !t.all_caps),
-            None => {}
-        }
+                // all caps: two serif capitals all but touching, then its switch
+                let row = Rect::from_min_max(pos2(x0, y), pos2(x1, y + 31.0));
+                let ink = argb(SHEET_INK);
+                if let Some((texture, size)) = self.face(ui.ctx(), "TT", "serif", "Regular", 26.5, -0.5 / 26.5) {
+                    let at = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - size.y / 2.0), size);
+                    ui.painter().image(texture, at, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), ink);
+                }
+                let switch_x = if wide { row.right() - 63.0 } else { row.left() + 10.0 + 50.5 };
+                crate::transform::switch(ui, pos2(switch_x, row.center().y - 14.0), info.all_caps, "all caps");
+                if ui.interact(row, ui.scope_id().with("all caps"), Sense::click()).clicked() {
+                    toggled = Some("caps");
+                }
+                if let Some(a) = aligned {
+                    self.change(session, |t| t.align = a);
+                }
+                // underline and outline the letters chosen's (on for all of them unless all have it already);
+                // vertical and all caps the whole text's
+                match toggled {
+                    Some("underline") => self.restyle(session, TextStyleChange::Underline { on: !chosen.underline }),
+                    Some("outline") => self.restyle(session, TextStyleChange::Outline { on: !chosen.outline }),
+                    Some("vertical") => self.change(session, |t| t.vertical = !t.vertical),
+                    Some(_) => self.change(session, |t| t.all_caps = !t.all_caps),
+                    None => {}
+                }
+            });
     }
 
     /// Copies the letters chosen (all of them if none are), and with `cut` takes them out.
@@ -1417,4 +1558,28 @@ fn attribute(ui: &egui::Ui, look: &mut Look, r: Rect, icon: &Icon, size: f32, on
     ui.painter().rect_filled(r, 8, if on { argb(pc::ACCENT) } else { argb(BUTTON_FILL) });
     look.icon(ui, icon, r.center(), size, if on { Color32::WHITE } else { argb(SHEET_INK) });
     ui.interact(r, ui.scope_id().with(("attribute", name)), Sense::click()).clicked()
+}
+
+#[cfg(test)]
+mod inspector_layout_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_inspector_height_preserves_canvas_and_grows_on_demand() {
+        for width in [200.0, 320.0, 393.0, 899.0, 900.0, 1400.0, 2400.0] {
+            let mut last = 0.0;
+            for h in 1..3000 {
+                let height = h as f32;
+                let compact = inspector_height(width, height, false);
+                let expanded = inspector_height(width, height, true);
+                assert!(compact > 0.0 && compact >= last && compact <= expanded);
+                assert!(expanded <= height - 96.0_f32.min(height * 0.28));
+                assert!(compact <= 340.0 && expanded <= if width >= 900.0 { 521.0 } else { 561.0 });
+                last = compact;
+            }
+        }
+        assert_eq!(inspector_height(393.0, 852.0, false), 340.0);
+        assert_eq!(inspector_height(393.0, 852.0, true), 561.0);
+        assert_eq!(inspector_height(f32::NAN, 400.0, false), 0.0);
+    }
 }
