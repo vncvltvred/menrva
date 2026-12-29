@@ -2554,6 +2554,63 @@ mod tests {
     }
 
     #[test]
+    fn paging_releases_ready_rows_and_reads_each_thumbnail_again() -> io::Result<()> {
+        use browse::{Action, BrowseKey, BrowseRoster, Request};
+
+        let root = Root::new()?;
+        let order = (0..=PAGE_ROWS).map(|i| i.to_string()).collect::<Vec<_>>();
+        for (at, leaf) in order.iter().enumerate() {
+            preview(&root.art(leaf, "Ink")?, u8::try_from(at).map_err(io::Error::other)?)?;
+        }
+        fs::write(root.0.join("order.txt"), order.join("\n"))?;
+        let origin = BrowseOrigin::accept(&root.0.canonicalize()?).map_err(|_| io::Error::other("choice"))?;
+        let mut view = GalleryView::browse(origin);
+        refresh(&mut view);
+        let ids = (0..view.count()).filter_map(|at| view.model.entry(at).map(|e| e.id().clone())).collect::<Vec<_>>();
+        assert_eq!(ids.len(), PAGE_ROWS + 1);
+        assert_ne!(ids.first(), ids.last());
+
+        for (turn, page) in [0, 1, 0, 1].into_iter().enumerate() {
+            if turn == 2 {
+                // Replace only the offscreen fixture PNG. All artwork markers remain current.
+                let dir = root.0.join("0");
+                fs::rename(dir.join("thumbnail.png"), dir.join("previous.png"))?;
+                preview(&dir, 173)?;
+            }
+            if turn > 0 {
+                let roster =
+                    BrowseRoster::capture(&view, false, false, false).ok_or_else(|| io::Error::other("roster"))?;
+                let key = BrowseKey::Control(if page == 1 { "gallery-next" } else { "gallery-prev" });
+                let Some(Request::Button(Action::Page(target))) = roster.resolve(&roster, &key) else {
+                    return Err(io::Error::other("page unavailable"));
+                };
+                assert_eq!(target, page);
+                assert!(view.show_page(target));
+            }
+            assert_eq!(view.first(), page * PAGE_ROWS);
+            assert_eq!(view.cells.len(), if page == 0 { PAGE_ROWS } else { 1 });
+            assert!(view.cells.iter().all(|c| matches!(c.preview, Preview::Pending) && c.review.is_none()));
+            for (at, id) in ids.iter().enumerate() {
+                if at / PAGE_ROWS != page {
+                    // With no job outstanding only the listing may still own this entry.
+                    let entry = view.model.entry(at).ok_or_else(|| io::Error::other("lost entry"))?;
+                    assert_eq!(Arc::strong_count(entry), 1, "offscreen row {at}");
+                    continue;
+                }
+                let job = next(&mut view)?;
+                assert_eq!(job.row.id(), id);
+                assert!(view.publish_thumbnail(job.read()));
+                let cell = view.cells.get(at % PAGE_ROWS).ok_or_else(|| io::Error::other("missing cell"))?;
+                assert_eq!(cell.review.as_ref().map(OpenRequest::id), Some(id));
+                let red = if turn == 2 && at == 0 { 173 } else { u8::try_from(at).map_err(io::Error::other)? };
+                assert!(matches!(&cell.preview, Preview::Ready(p) if p.rgba == [red, 45, 67, 255]));
+            }
+            assert!(view.next_thumbnail().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn page_limit_abandoned_work_and_stale_messages() -> io::Result<()> {
         let root = Root::new()?;
         for n in 0..PAGE_ROWS + 2 {
