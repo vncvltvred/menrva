@@ -77,6 +77,81 @@ pub fn material_source(gpu: &Gpu, side: u32, pixels: &[u8]) -> Option<wgpu::Text
     (side > 0 && pixels.len() == (side as usize) * (side as usize)).then(|| grey_view(gpu, side, pixels))
 }
 
+/// Admit the exact bounded brush material image once, at a changed
+/// source owner's stroke start. The CPU-mapped upload, actual R8 texture
+/// copy, exact readback and mandatory marker belong to one submission.
+/// No later successful unrelated queue command can certify these bytes.
+/// The ordinary cached draw path does not call this or read pixels.
+pub fn material_source_proved(gpu: &Gpu, side: u32, pixels: &[u8]) -> Result<wgpu::TextureView, crate::GpuError> {
+    let count = u64::from(side) * u64::from(side);
+    if side == 0
+        || side > menrva_engine::textures::TEXTURE_SIZE as u32
+        || side > gpu.max_texture_size()
+        || usize::try_from(count).ok() != Some(pixels.len())
+    {
+        return Err(crate::GpuError::Readback("invalid linked material source extent".into())); // i18n: literal
+    }
+    let row = side.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let bytes = u64::from(row) * u64::from(side);
+    if gpu.marked_size(bytes) == bytes || bytes > gpu.device.limits().max_buffer_size {
+        return Err(crate::GpuError::Readback("no room for linked material source proof".into())); // i18n: literal
+    }
+    gpu.checked(|| -> Result<_, crate::GpuError> {
+        let size = wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 };
+        let texture = gpu.texture(&wgpu::TextureDescriptor {
+            label: Some("proved material source"), // i18n: literal
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let upload = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material source upload"), // i18n: literal
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped =
+                upload.slice(..).get_mapped_range_mut().map_err(|e| crate::GpuError::Readback(e.to_string()))?;
+            for (y, src) in pixels.chunks_exact(side as usize).enumerate() {
+                let at = y * row as usize;
+                mapped.slice(at..at + side as usize).copy_from_slice(src);
+            }
+        }
+        upload.unmap();
+        let read = gpu.readback_buffer(bytes);
+        let mut encoder =
+            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("exact material source") }); // i18n: literal
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(side) };
+        gpu.copy_buffer_to_texture(
+            &mut encoder,
+            wgpu::TexelCopyBufferInfo { buffer: &upload, layout },
+            texture.as_image_copy(),
+            size,
+        );
+        gpu.copy_texture_to_buffer(
+            &mut encoder,
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo { buffer: &read, layout },
+            size,
+        );
+        let mark = gpu
+            .mark(&mut encoder, &read, bytes)
+            .ok_or_else(|| crate::GpuError::Readback("no room for linked material source proof".into()))?; // i18n: literal
+        gpu.queue.submit([encoder.finish()]);
+        let actual =
+            crate::canvas::Readback::started(gpu, read, bytes, side as usize, row as usize, Some(mark)).pixels()?;
+        if actual.as_slice() != pixels {
+            return Err(crate::GpuError::Readback("linked material source pixels did not match".into())); // i18n: literal
+        }
+        Ok(texture.create_view(&Default::default()))
+    })?
+}
+
 /// `side` square grey `pixels` as a texture.
 fn grey_view(gpu: &Gpu, side: u32, pixels: &[u8]) -> wgpu::TextureView {
     let texture = gpu.texture_with_data(
@@ -8216,6 +8291,64 @@ mod tests {
         assert_eq!(view.seen_depth_work, (before.0 + 1, before.1 + 1));
         project(&mut view, 1, 1, false);
         paired(&mut view, 0, 0, &[0], true); // existing normalized extent
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_material_source_proof_reads_exact_r8_bytes_and_refuses_own_upload() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE EXACT SOURCE UPLOAD");
+        };
+        let read = |view: &wgpu::TextureView| {
+            let tex = view.texture();
+            let side = tex.width();
+            assert_eq!((tex.height(), tex.format()), (side, wgpu::TextureFormat::R8Unorm));
+            let row = side.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let bytes = u64::from(row) * u64::from(side);
+            let buffer = gpu.readback_buffer(bytes);
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("actual retained material source read"),
+            });
+            gpu.copy_texture_to_buffer(
+                &mut e,
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: Some(side),
+                    },
+                },
+                wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            );
+            let mark = gpu.mark(&mut e, &buffer, bytes).unwrap();
+            gpu.queue.submit([e.finish()]);
+            crate::canvas::Readback::started(&gpu, buffer, bytes, side as usize, row as usize, Some(mark))
+                .pixels()
+                .unwrap()
+        };
+        for side in [5, 8, 256] {
+            let a: Vec<u8> =
+                (0..side * side).map(|k| if k % side < side / 2 { 0 } else { ((k * 17 + 7) % 256) as u8 }).collect();
+            let b: Vec<u8> = a.iter().map(|v| 255 - *v).collect();
+            gpu.emulate_whole_row_copies(side == 8);
+            let first = material_source_proved(&gpu, side, &a).unwrap();
+            assert_eq!(read(&first), a);
+            gpu.refuse_work(true);
+            let refused = material_source_proved(&gpu, side, &b);
+            gpu.refuse_work(false);
+            assert!(refused.is_err(), "a successful later command is not proof of this source upload");
+            assert_eq!(read(&first), a, "a failed changed source never overwrites the admitted texture");
+            let second = material_source_proved(&gpu, side, &b).unwrap();
+            assert_ne!(first, second);
+            assert_eq!(read(&second), b);
+            assert_eq!(read(&first), a);
+        }
+        gpu.emulate_whole_row_copies(false);
+        assert!(material_source_proved(&gpu, 0, &[]).is_err());
+        assert!(material_source_proved(&gpu, 5, &[0; 24]).is_err());
+        assert!(material_source_proved(&gpu, 257, &vec![0; 257 * 257]).is_err());
         assert_eq!(gpu.errors(), 0);
     }
 

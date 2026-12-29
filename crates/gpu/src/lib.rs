@@ -86,7 +86,7 @@ pub use lighting::Lighting;
 pub use proof::{PendingProduction, ProductionPoll};
 pub use scene::{
     GrainLook, Light, MOST_LIGHTS, MaterialLook, MeshView, Orbit, ProjectedCarry, ShownSelection, StrokeCarry,
-    SurfaceMap, material_source,
+    SurfaceMap, material_source, material_source_proved,
 };
 pub use sent::{Queue, WaitsForNone, waits_for_none, work_sent_here};
 pub use sphere::{SphereLook, SpherePreview, preview_environment};

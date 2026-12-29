@@ -1223,7 +1223,10 @@ pub(crate) struct Scene {
     #[cfg(test)]
     defer_preview_material_poll: bool,
     /// The brush's roughness and metalness sources as textures, with their keys.
-    material_sources: [Option<(u64, wgpu::TextureView)>; 2],
+    material_sources: [Option<ModelMaterialSource>; 2],
+    material_source_serial: u64,
+    #[cfg(test)]
+    refuse_material_source: Option<usize>,
     /// Strokes that painted the colour, roughness and metalness together, indexed by texture
     /// part. Each record names the exact canvas and step of its channels; it stays while any
     /// of those owners still keeps its step, independently of paint on other parts.
@@ -1272,6 +1275,13 @@ fn carry_material_preview(
 ) -> MaterialPreviewStatus {
     use MaterialPreviewStatus as S;
     let Some(paint) = scene.material_paint else { return S::Done };
+    if paint
+        .iter()
+        .enumerate()
+        .any(|(k, p)| linked_material_source(scene.material_sources[k].as_ref(), p.source).is_none())
+    {
+        return S::LostOwner;
+    }
     let part = scene.current;
     let Some(checkpoint) = scene.carried_at else { return S::LostOwner };
     if scene.channel != 0 || !color.has_stroke() {
@@ -1375,12 +1385,11 @@ fn carry_material_preview(
             }
         }
         let material = paint[k];
-        let source = scene
-            .material_sources
-            .get(k)
-            .and_then(Option::as_ref)
-            .filter(|(key, _)| Some(*key) == material.source)
-            .map(|(_, view)| view);
+        let Some(source) =
+            linked_material_source(scene.material_sources.get(k).and_then(Option::as_ref), material.source)
+        else {
+            return S::LostOwner;
+        };
         let look = menrva_gpu::MaterialLook {
             amount: material.amount,
             source,
@@ -1449,6 +1458,9 @@ fn carry_material_preview(
 /// role needs no extra texture. Neither output is resampled or copied.
 fn prove_final_materials(gpu: &Gpu, scene: &mut Scene, color: &Canvas, layer: LayerId) -> Option<Option<SharedStroke>> {
     let Some(paint) = scene.material_paint else { return Some(None) };
+    for (k, p) in paint.iter().enumerate() {
+        linked_material_source(scene.material_sources[k].as_ref(), p.source)?;
+    }
     let part = scene.current;
     if scene.channel != 0 || !color.has_stroke() {
         return None;
@@ -1496,12 +1508,7 @@ fn prove_final_materials(gpu: &Gpu, scene: &mut Scene, color: &Canvas, layer: La
         if set.is_none() {
             continue;
         }
-        let source = scene
-            .material_sources
-            .get(k)
-            .and_then(Option::as_ref)
-            .filter(|(key, _)| Some(*key) == look.source)
-            .map(|(_, view)| view);
+        let source = linked_material_source(scene.material_sources.get(k).and_then(Option::as_ref), look.source)?;
         let look = menrva_gpu::MaterialLook {
             amount: look.amount,
             source,
@@ -1552,6 +1559,48 @@ fn prove_final_materials(gpu: &Gpu, scene: &mut Scene, color: &Canvas, layer: La
     }
 }
 
+/// Key and unique publication of an actual proved immutable source. The
+/// brush's established hash alone cannot authorize a different source
+/// allocation (including a generated same-key stand-in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaterialSourceReceipt {
+    key: u64,
+    serial: u64,
+}
+enum MaterialImageOwner {
+    Stock(u32),
+    Custom(menrva_engine::brush::WeakPixels),
+}
+struct ModelMaterialSource {
+    receipt: MaterialSourceReceipt,
+    owner: MaterialImageOwner,
+    view: wgpu::TextureView,
+}
+impl ModelMaterialSource {
+    fn matches(&self, source: &menrva_engine::brush::MaterialSource, key: u64) -> bool {
+        self.receipt.key == key
+            && match (&self.owner, source.source.as_ref(), source.image) {
+                (MaterialImageOwner::Custom(owner), Some(source), _) => {
+                    owner.upgrade().is_some_and(|old| menrva_engine::brush::Pixels::same(&old, &source.pixels))
+                }
+                (MaterialImageOwner::Stock(old), None, Some(index)) => *old == index,
+                _ => false,
+            }
+    }
+}
+
+/// Source-bearing roles cannot fall back to a plain or former texture.
+/// The pinned receipt identifies the exact proved cache publication.
+fn linked_material_source(
+    slot: Option<&ModelMaterialSource>,
+    expected: Option<MaterialSourceReceipt>,
+) -> Option<Option<&wgpu::TextureView>> {
+    match expected {
+        None => Some(None),
+        Some(receipt) => slot.filter(|s| s.receipt == receipt).map(|s| Some(&s.view)),
+    }
+}
+
 /// What a stroke on a part's colour lays down in its roughness or metalness: the brush's amount
 /// (0..1), one tile of its source every so many canvas pixels, and the source's key (none: the
 /// amount all over).
@@ -1562,7 +1611,7 @@ struct MaterialPaint {
     owner: Option<u64>,
     amount: f32,
     tile: f32,
-    source: Option<u64>,
+    source: Option<MaterialSourceReceipt>,
     /// The source is read about the camera, as the brush's grain is, not fixed to the model.
     follows_camera: bool,
 }
@@ -2031,6 +2080,9 @@ impl Scene {
             #[cfg(test)]
             defer_preview_material_poll: false,
             material_sources: [None, None],
+            material_source_serial: 0,
+            #[cfg(test)]
+            refuse_material_source: None,
             joint_steps: HashMap::new(),
             grain_source: None,
             strokes: [None, None],
@@ -5993,12 +6045,9 @@ impl State {
             {
                 let Some(set) = set.as_mut() else { continue };
                 let Some(target) = set.canvas.as_mut() else { continue };
-                let source = scene
-                    .material_sources
-                    .get(k)
-                    .and_then(Option::as_ref)
-                    .filter(|(key, _)| Some(*key) == look.source)
-                    .map(|(_, view)| view);
+                let source =
+                    linked_material_source(scene.material_sources.get(k).and_then(Option::as_ref), look.source)
+                        .flatten();
                 let look = menrva_gpu::MaterialLook {
                     amount: look.amount,
                     source,
@@ -6350,6 +6399,7 @@ fn prepare_material_strokes(
     let (part, side) = (scene.current, scene.texture_size);
     let values = [scene.channel_value(part, 1), scene.channel_value(part, 2)];
     let sources = [&brush.roughness, &brush.metallic];
+    let keys = sources.map(crate::studio::source_key);
     let amounts = [brush.setting("roughness_amount"), brush.setting("metallic_amount")].map(|v| v.clamp(0.0, 1.0));
     let scales = [brush.setting("roughness_scale"), brush.setting("metallic_scale")];
     let follows_camera = brush.setting("grain_follows_camera") >= 0.5;
@@ -6357,7 +6407,7 @@ fn prepare_material_strokes(
         owner: None,
         amount: amounts[k],
         tile: (scales[k] * MAX_GRAIN_SCALE).max(4.0),
-        source: crate::studio::source_key(sources[k]),
+        source: None,
         follows_camera,
     });
     // Retain the former lazy channel-table initialization, even where
@@ -6369,10 +6419,7 @@ fn prepare_material_strokes(
     let into_base = layer == base_layer() && structure.layer(layer).is_some();
     let wanted = std::array::from_fn::<_, 2, _>(|k| {
         channels[k].is_some()
-            || !(into_base
-                && paint[k].source.is_none()
-                && style.tool == StrokeTool::Paint
-                && same_texel(amounts[k], values[k]))
+            || !(into_base && keys[k].is_none() && style.tool == StrokeTool::Paint && same_texel(amounts[k], values[k]))
     });
     if !wanted.iter().any(|v| *v) {
         scene.material_paint = Some(paint);
@@ -6383,6 +6430,48 @@ fn prepare_material_strokes(
     // loading path settle it; the user's next stroke can retry.
     if channels.iter().flatten().any(|s| s.canvas.is_none()) {
         return false;
+    }
+    let mut staged_sources: [Option<ModelMaterialSource>; 2] = [None, None];
+    let mut serial = scene.material_source_serial;
+    for k in 0..2 {
+        let Some(key) = keys[k].filter(|_| wanted[k]) else { continue };
+        let source = sources[k];
+        if let Some(cached) = scene.material_sources[k].as_ref().filter(|s| s.matches(source, key)) {
+            paint[k].source = Some(cached.receipt);
+            continue;
+        }
+        let Some(next) = serial.checked_add(1) else { return false };
+        let stock;
+        let (owner, pixels): (MaterialImageOwner, &[u8]) = if let Some(image) = source.source.as_ref() {
+            // Existing immutable custom pixels may be borrowed, rather
+            // than materializing another Vec on this cold path.
+            (MaterialImageOwner::Custom(image.pixels.downgrade()), image.pixels.as_slice())
+        } else {
+            let Some(index) = source.image else { return false };
+            let Some(image) = menrva_engine::textures::grain_image(index) else { return false };
+            stock = image.pixels;
+            (MaterialImageOwner::Stock(index), stock.as_slice())
+        };
+        #[cfg(test)]
+        if scene.refuse_material_source == Some(k) {
+            gpu.refuse_work(true);
+        }
+        let result = menrva_gpu::material_source_proved(gpu, menrva_engine::textures::TEXTURE_SIZE as u32, pixels);
+        #[cfg(test)]
+        if scene.refuse_material_source == Some(k) {
+            gpu.refuse_work(false);
+        }
+        let view = match result {
+            Ok(view) => view,
+            Err(e) => {
+                log::warn!("linked material source {k}: {e}");
+                return false;
+            }
+        };
+        serial = next;
+        let receipt = MaterialSourceReceipt { key, serial };
+        paint[k].source = Some(receipt);
+        staged_sources[k] = Some(ModelMaterialSource { receipt, owner, view });
     }
     let shared = match &scene.strokes[1] {
         Some(stroke) => stroke.clone(),
@@ -6432,6 +6521,12 @@ fn prepare_material_strokes(
     // role. Only now may any layer topology follow or a new role become
     // a member of the model. No subsequent allocation refusal can leave
     // the first material stroke open by itself.
+    scene.material_source_serial = serial;
+    for (k, candidate) in staged_sources.into_iter().enumerate() {
+        if let Some(source) = candidate {
+            scene.material_sources[k] = Some(source);
+        }
+    }
     scene.strokes[1] = Some(shared);
     for (k, candidate) in staged.into_iter().enumerate() {
         if let Some(set) = candidate {
@@ -6445,16 +6540,6 @@ fn prepare_material_strokes(
         let plain =
             StrokeStyle { color: [amounts[k]; 3], blend: 0, burnt_edges: 0.0, grain: None, wet_pull: None, ..style };
         c.begin_drawn_stroke(layer, plain);
-        let key = paint[k].source;
-        let cached = scene.material_sources.get(k).and_then(|c| c.as_ref()).map(|(key, _)| *key);
-        if key.is_some() && cached != key {
-            let made = crate::brush_files::material_pixels(sources[k]).and_then(|pixels| {
-                menrva_gpu::material_source(gpu, menrva_engine::textures::TEXTURE_SIZE as u32, &pixels)
-            });
-            if let Some(slot) = scene.material_sources.get_mut(k) {
-                *slot = key.zip(made);
-            }
-        }
     }
     scene.material_paint = Some(paint);
     true
@@ -11325,6 +11410,198 @@ mod tests {
         let (same, with_frame) = run(true, false, true);
         assert_eq!(same, initial);
         assert_eq!(with_frame, clean, "an intervening frame cannot change B");
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_linked_material_source_refusal_preserves_both_proved_owners_and_exact_retry() {
+        use menrva_engine::brush::{MaterialSource, Source};
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE LINKED MATERIAL SOURCE CUSTODY");
+        };
+        let setup = || {
+            let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Cube".into(), 64).unwrap();
+            {
+                let mut st = s.shared.lock();
+                st.window_size = (200, 200);
+                st.gpu = Some(gpu.clone());
+                st.ensure_canvas();
+            }
+            s.set_model_channel(1);
+            s.set_model_channel(2);
+            s.set_model_channel(0);
+            frame(&s, 200);
+            {
+                let mut st = s.shared.lock();
+                st.strokes = 100;
+                st.color = [0.15, 0.25, 0.9];
+                let (set, index) = st.brush_ref(st.tool);
+                let b = &mut st.library[set].brushes[index];
+                b.set_setting("roughness_amount", 0.2);
+                b.set_setting("metallic_amount", 0.8);
+            }
+            s
+        };
+        let install = |s: &CanvasSession, changed: bool| {
+            let n = menrva_engine::textures::TEXTURE_SIZE;
+            let material = |k| {
+                let a: Vec<u8> = (0..n * n)
+                    .map(|i| {
+                        let p = if k == 0 { i % n } else { i / n };
+                        if p < n / 2 { 0 } else { 255 }
+                    })
+                    .collect();
+                let old = Source::new(a.clone()).unwrap();
+                let new = if changed {
+                    let mut b = Source::new(a.iter().map(|v| 255 - *v).collect()).unwrap();
+                    // Deliberate test-only hash/stand-in key collision;
+                    // the actual immutable pixel owner is different.
+                    b.id = old.id;
+                    b
+                } else {
+                    old
+                };
+                MaterialSource { image: None, source: Some(new) }
+            };
+            let mut st = s.shared.lock();
+            let (set, index) = st.brush_ref(st.tool);
+            let b = &mut st.library[set].brushes[index];
+            b.roughness = material(0);
+            b.metallic = material(1);
+        };
+        let cache = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            (
+                sc.material_source_serial,
+                sc.material_sources.each_ref().map(|s| s.as_ref().map(|s| (s.receipt, s.view.clone()))),
+            )
+        };
+        let capture = |s: &CanvasSession| {
+            let st = s.shared.lock();
+            let sc = st.scene.as_ref().unwrap();
+            let pair = &sc.channels[sc.current];
+            let c = [
+                st.canvas.as_ref().unwrap().as_ref(),
+                pair[0].as_ref().unwrap().canvas.as_ref().unwrap().as_ref(),
+                pair[1].as_ref().unwrap().canvas.as_ref().unwrap().as_ref(),
+            ];
+            let layers =
+                [st.doc.current(), pair[0].as_ref().unwrap().doc.current(), pair[1].as_ref().unwrap().doc.current()];
+            let raw = std::array::from_fn::<_, 3, _>(|k| c[k].read_layer(&gpu, layers[k]).unwrap());
+            let histories = c.map(|c| (c.id(), c.steps_made(), c.undo_step(), c.redo_step(), c.strokes_ended()));
+            (raw, histories, st.strokes, st.info.strokes)
+        };
+        let begin = |s: &CanvasSession, refuse: Option<usize>| {
+            let mut st = s.shared.lock();
+            st.scene.as_mut().unwrap().refuse_material_source = refuse;
+            st.scene_stroke_begin(PointerKind::Stylus, &[sample(65.0, 80.0, 1000.0)]);
+            st.scene.as_mut().unwrap().refuse_material_source = None;
+        };
+        let cancel = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            st.scene_stroke_cancel();
+            st.strokes = 100;
+        };
+        let warm = |s: &CanvasSession| {
+            install(s, false);
+            begin(s, None);
+            let a = cache(s);
+            assert!(a.1.iter().all(Option::is_some));
+            cancel(s);
+            // Same immutable owners are a warm hit, not another upload.
+            begin(s, None);
+            assert_eq!(cache(s), a);
+            cancel(s);
+            a
+        };
+        let finish = |s: &CanvasSession| {
+            let mut st = s.shared.lock();
+            st.scene_stroke_add(&[sample(95.0, 100.0, 1050.0), sample(140.0, 120.0, 1100.0)], true);
+        };
+        let clean = setup();
+        let a = warm(&clean);
+        install(&clean, true);
+        begin(&clean, None);
+        let b = cache(&clean);
+        assert_eq!(b.0, a.0 + 2);
+        for k in 0..2 {
+            let a = a.1[k].as_ref().unwrap();
+            let b = b.1[k].as_ref().unwrap();
+            assert_eq!(a.0.key, b.0.key);
+            assert_ne!(a.0.serial, b.0.serial);
+            assert_ne!(a.1, b.1);
+        }
+        finish(&clean);
+        let expected = capture(&clean).0;
+
+        let old = setup();
+        warm(&old);
+        begin(&old, None);
+        finish(&old);
+        let old_pixels = capture(&old).0;
+        assert_eq!(old_pixels[0], expected[0]);
+        assert_ne!(old_pixels[1], expected[1]);
+        assert_ne!(old_pixels[2], expected[2]);
+
+        for role in 0..2 {
+            let s = setup();
+            let a = warm(&s);
+            install(&s, true);
+            let before = capture(&s);
+            begin(&s, Some(role));
+            {
+                let st = s.shared.lock();
+                let sc = st.scene.as_ref().unwrap();
+                assert!(!sc.stroking && sc.material_paint.is_none() && st.stroke.is_none());
+                assert!(!st.canvas.as_ref().unwrap().has_stroke());
+                for set in sc.channels[sc.current].iter().flatten() {
+                    assert!(!set.canvas.as_ref().unwrap().has_stroke());
+                }
+            }
+            assert_eq!(cache(&s), a, "failed second source must not publish an earlier candidate either");
+            finish(&s);
+            assert_eq!(capture(&s), before, "failed source role {role} accepts zero paint or history");
+            assert!(s.take_failure().is_some());
+            begin(&s, None);
+            finish(&s);
+            assert_eq!(capture(&s).0, expected);
+            assert!(s.undo().is_some());
+            assert_eq!(capture(&s).0, before.0);
+            assert!(s.redo().is_some());
+            assert_eq!(capture(&s).0, expected);
+        }
+
+        let absent = setup();
+        let a = warm(&absent);
+        let before = capture(&absent);
+        {
+            let mut st = absent.shared.lock();
+            let (set, index) = st.brush_ref(st.tool);
+            st.library[set].brushes[index].metallic = MaterialSource { source: None, image: Some(u32::MAX) };
+        }
+        begin(&absent, None);
+        assert_eq!(cache(&absent), a);
+        assert_eq!(capture(&absent), before);
+        assert!(absent.take_failure().is_some());
+
+        // A changed retained cache receipt while an exact stroke is
+        // open cannot be treated as not having an explicit source.
+        let stale = setup();
+        warm(&stale);
+        install(&stale, true);
+        let before = capture(&stale);
+        begin(&stale, None);
+        {
+            let mut st = stale.shared.lock();
+            let sc = st.scene.as_mut().unwrap();
+            assert!(sc.stroking);
+            sc.material_sources.swap(0, 1);
+        }
+        finish(&stale);
+        assert_eq!(capture(&stale).0, before.0);
+        assert_eq!(capture(&stale).1, before.1);
+        assert!(stale.take_failure().is_some());
         assert_eq!(gpu.errors(), 0);
     }
 
