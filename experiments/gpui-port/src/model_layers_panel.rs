@@ -732,7 +732,7 @@ pub struct Inspector<S: ModelSource> {
     source: Weak<S>,
     owner: u64,
     epoch: u64,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     _thread_affinity: PhantomData<Rc<()>>,
 }
 
@@ -753,7 +753,15 @@ impl<S: ModelSource> Inspector<S> {
     }
 
     pub fn snapshot(&self) -> Option<&Snapshot> {
-        self.snapshot.as_ref()
+        self.snapshot.as_deref()
+    }
+
+    /// Immutable presentation receipt only. The scoped model source, its
+    /// thread-affine Inspector and execution authority stay on the document
+    /// owner. A request issued from this receipt still needs the original
+    /// inspector's exact epoch and fresh scope/readback.
+    pub fn shared_snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot.clone()
     }
 
     pub fn refresh(&mut self, context: Context) -> Result<&Snapshot, Refusal> {
@@ -768,9 +776,10 @@ impl<S: ModelSource> Inspector<S> {
         if self.snapshot.as_ref().is_none_or(|snap| snap.state != state || snap.context != context) {
             self.invalidate();
             self.epoch = self.epoch.checked_add(1).ok_or(Refusal::Exhausted)?;
-            self.snapshot = Some(Snapshot::new(Stamp { owner: self.owner, epoch: self.epoch }, state, context)?);
+            self.snapshot =
+                Some(Arc::new(Snapshot::new(Stamp { owner: self.owner, epoch: self.epoch }, state, context)?));
         }
-        self.snapshot.as_ref().ok_or(Refusal::Stale)
+        self.snapshot.as_deref().ok_or(Refusal::Stale)
     }
 
     pub fn execute(&mut self, request: Request, context: Context) -> Outcome {
@@ -1077,6 +1086,78 @@ mod tests {
     }
 
     #[test]
+    fn shared_model_receipt_transports_only_immutable_snapshot_and_original_request() {
+        fn send<T: Send>() {}
+        fn send_sync<T: Send + Sync>() {}
+        send::<Request>();
+        send_sync::<Snapshot>();
+
+        let src = Spy::new();
+        let mut owner = Inspector::new(&src).unwrap();
+        owner.refresh(Context::Ready).unwrap();
+        let published = owner.shared_snapshot().unwrap();
+        owner.refresh(Context::Ready).unwrap();
+        assert!(Arc::ptr_eq(&published, &owner.shared_snapshot().unwrap()));
+
+        // A separate presentation thread sees the exact originally issued
+        // immutable scope, not the source or a freshly resolved row/mesh.
+        let receipt = Arc::clone(&published);
+        let (request, duplicate) = std::thread::spawn(move || {
+            assert_eq!(receipt.scope(), Scope { part: 0, channel: Channel::Color });
+            let key = mesh(&receipt, 0, 2);
+            (
+                receipt.mesh_request(key, MeshAction::PickMore).unwrap(),
+                receipt.mesh_request(key, MeshAction::PickMore).unwrap(),
+            )
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(owner.execute(request, Context::Ready), Outcome::Applied);
+        assert!(owner.shared_snapshot().is_none());
+        assert_eq!(owner.execute(duplicate, Context::Ready), Outcome::Refused(Refusal::Stale));
+        assert_eq!(published.active_meshes(), &[0]);
+        owner.refresh(Context::Ready).unwrap();
+        let fresh = owner.shared_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&published, &fresh));
+        assert_eq!(fresh.active_meshes(), &[0, 2]);
+        assert_eq!(src.calls.lock().unwrap().as_slice(), &[ModelCall::PickMore(2)]);
+    }
+
+    #[test]
+    fn detached_model_receipt_cannot_reauthorize_after_changed_scope_or_explicit_invalidation() {
+        let src = Spy::new();
+        let mut owner = Inspector::new(&src).unwrap();
+        owner.refresh(Context::Ready).unwrap();
+        let old = owner.shared_snapshot().unwrap();
+        let request = std::thread::spawn({
+            let receipt = Arc::clone(&old);
+            move || receipt.row_request(row(&receipt, 1), RowAction::Rename("old channel".into())).unwrap()
+        })
+        .join()
+        .unwrap();
+        // Real channel changes can keep local layer IDs and revision intact.
+        src.model.lock().unwrap().scope.channel = Channel::Roughness;
+        assert_eq!(owner.execute(request, Context::Ready), Outcome::Refused(Refusal::Stale));
+        assert!(owner.shared_snapshot().is_none());
+        assert_eq!(old.scope().channel, Channel::Color);
+        owner.refresh(Context::Ready).unwrap();
+        let current = owner.shared_snapshot().unwrap();
+        assert_eq!(current.scope().channel, Channel::Roughness);
+        assert_ne!(row(&old, 1), row(&current, 1));
+
+        // Even with no further metadata change a revoked publication's
+        // delayed return is not authority for the freshly issued epoch.
+        owner.invalidate();
+        owner.refresh(Context::Ready).unwrap();
+        let fresh = owner.shared_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&current, &fresh));
+        let delayed = current.row_request(row(&current, 1), RowAction::Opacity(0.4)).unwrap();
+        assert_eq!(owner.execute(delayed, Context::Ready), Outcome::Refused(Refusal::Stale));
+        assert!(src.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn duplicate_labels_and_shared_material_keep_real_mesh_indices_one_stack_and_semantic_owners() {
         let src = Spy::new();
         let mut panel = Inspector::new(&src).unwrap();
@@ -1304,12 +1385,21 @@ fn actual_model_same_numeric_row_is_not_same_material_or_channel() {
         CanvasSession::open_model(obj.to_vec(), "owners.obj".into(), Vec::new(), "Owners".into(), 64).unwrap();
     session.pick_submesh(0);
     let mut inspector = Inspector::new(&session).unwrap();
-    let snap = inspector.refresh(Context::Ready).unwrap();
-    assert_eq!(snap.scope(), Scope { part: 0, channel: Channel::Color });
-    let part = snap.materials().find(|m| m.active).unwrap().key;
-    let other_mesh = snap.meshes(part).unwrap().find(|m| m.key.index() == 1).unwrap().key;
-    let more = snap.mesh_request(other_mesh, MeshAction::PickMore).unwrap();
+    inspector.refresh(Context::Ready).unwrap();
+    let receipt = inspector.shared_snapshot().unwrap();
+    assert_eq!(receipt.scope(), Scope { part: 0, channel: Channel::Color });
+    let part = receipt.materials().find(|m| m.active).unwrap().key;
+    let more = std::thread::spawn({
+        let receipt = Arc::clone(&receipt);
+        move || {
+            let other_mesh = receipt.meshes(part).unwrap().find(|m| m.key.index() == 1).unwrap().key;
+            receipt.mesh_request(other_mesh, MeshAction::PickMore).unwrap()
+        }
+    })
+    .join()
+    .unwrap();
     assert_eq!(inspector.execute(more, Context::Ready), Outcome::Applied);
+    assert_eq!(receipt.active_meshes(), &[0]);
     assert_eq!(session.active_submeshes(), [0, 1]);
     let snap = inspector.refresh(Context::Ready).unwrap();
     let first = snap.rows(part).unwrap().find(|r| r.layer.current).unwrap().key;
