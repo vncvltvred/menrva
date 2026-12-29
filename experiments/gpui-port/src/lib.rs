@@ -52,3 +52,5 @@ pub mod platform_services;
 pub mod document_session;
 
 pub mod layer_inspector_view;
+
+pub mod command_palette_view;
