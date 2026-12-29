@@ -221,6 +221,47 @@ struct Only<'a> {
     afresh: bool,
 }
 
+/// The existing ordered draw regions, or their one inline union at the
+/// former triangle-work limit. Never copy a region list on the native
+/// production path.
+enum DrawnParts<'a> {
+    Borrowed(&'a [IRect]),
+    Union([IRect; 1]),
+    #[cfg(test)]
+    Former(Vec<IRect>),
+}
+impl<'a> DrawnParts<'a> {
+    fn choose(parts: &'a [IRect], painted: &[std::ops::Range<u32>], _former: bool) -> Self {
+        let triangles: usize = painted.iter().map(|r| r.len() / 3).sum();
+        let collapse = parts.len() > 1 && triangles.saturating_mul(parts.len()) > CARRY_TRIANGLES;
+        let union = || parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part));
+        #[cfg(test)]
+        if _former {
+            return Self::Former(if collapse { vec![union()] } else { parts.to_vec() });
+        }
+        if collapse { Self::Union([union()]) } else { Self::Borrowed(parts) }
+    }
+}
+impl std::ops::Deref for DrawnParts<'_> {
+    type Target = [IRect];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(parts) => parts,
+            Self::Union(parts) => parts,
+            #[cfg(test)]
+            Self::Former(parts) => parts,
+        }
+    }
+}
+
+/// The former dilation margin for one ordered region, clipped to the
+/// same admitted texture. Round twice rather than retaining a vector:
+/// all scratch clears must precede every indexed draw.
+fn expanded_draw_part(r: &IRect, full: IRect) -> IRect {
+    IRect::new(r.x0 - DILATE, r.y0 - DILATE, r.x1 + DILATE, r.y1 + DILATE).intersect(full)
+}
+
 /// What a camera makes of a model's points: clip space from the model's.
 type Seen = [[f32; 4]; 4];
 /// Vertices as a camera sees them, and runs of indices, with that camera.
@@ -684,6 +725,8 @@ pub struct MeshView {
     former_projection_ranges: bool,
     #[cfg(test)]
     former_seen_hiding_ranges: bool,
+    #[cfg(test)]
+    former_draw_region_vectors: bool,
     #[cfg(test)]
     projection_range_work: ProjectionRangeWork,
     /// Strokes are carried on whole each time, and an albedo's levels all made again: for tests
@@ -1391,6 +1434,8 @@ impl MeshView {
             former_projection_ranges: false,
             #[cfg(test)]
             former_seen_hiding_ranges: false,
+            #[cfg(test)]
+            former_draw_region_vectors: false,
             #[cfg(test)]
             projection_range_work: ProjectionRangeWork::default(),
             carries_whole: false,
@@ -3385,7 +3430,7 @@ impl MeshView {
             pass.set_bind_group(0, &bind, &[]);
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            projector.draw_in_parts(&mut pass, carry, &painted, drawn.as_deref(), self.texture_size);
+            projector.draw_in_parts(&mut pass, carry, &painted, drawn.as_ref(), self.texture_size);
         }
         // grown past the islands' edges into the target, inside what may be reached
         {
@@ -3419,12 +3464,12 @@ impl MeshView {
 
     /// `parts` of a texture to draw a part's triangles (its runs of indices `painted`) into, each
     /// once for each of `parts`: or the rectangle about them, once, where that is too many.
-    fn drawn_parts(&self, parts: &[IRect], painted: &[std::ops::Range<u32>]) -> Vec<IRect> {
-        let triangles: usize = painted.iter().map(|r| r.len() / 3).sum();
-        if parts.len() > 1 && triangles.saturating_mul(parts.len()) > CARRY_TRIANGLES {
-            return vec![parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part))];
-        }
-        parts.to_vec()
+    fn drawn_parts<'a>(&self, parts: &'a [IRect], painted: &[std::ops::Range<u32>]) -> DrawnParts<'a> {
+        #[cfg(test)]
+        let former = self.former_draw_region_vectors;
+        #[cfg(not(test))]
+        let former = false;
+        DrawnParts::choose(parts, painted, former)
     }
 
     /// Carries the coverage of a stroke projected onto part `part` (`coverage`: as
@@ -3558,7 +3603,7 @@ impl MeshView {
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
             let carry = &projector.material_pipeline;
-            projector.draw_in_parts(&mut pass, carry, &shown, drawn.as_deref(), self.texture_size);
+            projector.draw_in_parts(&mut pass, carry, &shown, drawn.as_ref(), self.texture_size);
         }
         // Grow the scalar at the same nearest island as Color. On a
         // selected stroke binding 3 is the actual destination Color
@@ -4845,7 +4890,7 @@ impl Projector {
         pass: &mut wgpu::RenderPass<'_>,
         carry: &wgpu::RenderPipeline,
         runs: &[std::ops::Range<u32>],
-        parts: Option<&[IRect]>,
+        parts: Option<&DrawnParts<'_>>,
         side: u32,
     ) {
         let draw = |pass: &mut wgpu::RenderPass<'_>| {
@@ -4858,13 +4903,27 @@ impl Projector {
             return draw(pass);
         };
         let full = IRect::from_size(side, side);
-        let round = |r: &IRect| IRect::new(r.x0 - DILATE, r.y0 - DILATE, r.x1 + DILATE, r.y1 + DILATE).intersect(full);
-        let round: Vec<IRect> = parts.iter().map(round).collect();
+        let round = |r: &IRect| expanded_draw_part(r, full);
+        #[cfg(test)]
+        if matches!(parts, DrawnParts::Former(_)) {
+            let rounds: Vec<_> = parts.iter().map(round).collect();
+            pass.set_pipeline(&self.clear_pipeline);
+            draw_within(pass, &rounds);
+            pass.set_pipeline(carry);
+            for part in rounds {
+                scissor(pass, part);
+                draw(pass);
+            }
+            return;
+        }
         pass.set_pipeline(&self.clear_pipeline);
-        draw_within(pass, &round);
+        for part in parts.iter().map(round) {
+            scissor(pass, part);
+            pass.draw(0..3, 0..1);
+        }
         // (where two meet it is drawn twice, keeping the most of the same)
         pass.set_pipeline(carry);
-        for part in round {
+        for part in parts.iter().map(round) {
             scissor(pass, part);
             draw(pass);
         }
@@ -7629,6 +7688,150 @@ mod tests {
     }
 
     #[test]
+    fn native_projected_draw_region_stream_keeps_color_material_dilation_and_history() {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::stroke::Stamp;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROJECTED DRAW REGION STREAM");
+        };
+        const SIDE: u32 = 64;
+        const SCREEN: u32 = 96;
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -2 -1 0\nv 2 -1 0\nv 2 1 0\nv -2 1 0\n\
+             vt 0.08 0.08\nvt 0.92 0.08\nvt 0.92 0.92\nvt 0.08 0.92\n\
+             f 1/1 2/2 3/3 4/4\n",
+            None,
+        )
+        .unwrap();
+        let selection = material_source(
+            &gpu,
+            SIDE,
+            &(0..SIDE * SIDE).map(|k| [0, 128, 255][(k as usize % SIDE as usize) / 22]).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let pattern =
+            material_source(&gpu, 4, &[11, 95, 42, 230, 160, 52, 240, 77, 250, 81, 133, 34, 65, 210, 99, 188]).unwrap();
+        // Nonintersecting destination regions whose actual dilation
+        // margins intersect. Clearing each as it is drawn would erase
+        // part of an earlier draw in the overlap.
+        let strips = [IRect::new(6, 10, 27, 36), IRect::new(29, 10, 52, 36), IRect::new(15, 38, 50, 55)];
+        let run = |former: bool| {
+            let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+            view.former_draw_region_vectors = former;
+            view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+            view.within = Some(selection.clone());
+            let mut screen_doc = Document::new(SCREEN, SCREEN);
+            let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
+            screen.begin_stroke(screen_doc.current(), StrokeStyle::new(StrokeTool::Paint, [0.6, 0.3, 0.2], 1.0));
+            let target = |amount| {
+                let mut doc = Document::new(SIDE, SIDE);
+                doc.background_visible = false;
+                let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+                canvas.begin_drawn_stroke(doc.current(), StrokeStyle::new(StrokeTool::Paint, [amount; 3], 1.0));
+                (doc, canvas)
+            };
+            let (mut color_doc, mut color) = target(0.6);
+            let (mut rough_doc, mut rough) = target(0.2);
+            let (mut metal_doc, mut metal) = target(0.8);
+            let raw_stroke = |canvas: &Canvas| {
+                if canvas.stroke_format() == wgpu::TextureFormat::Rgba8Unorm {
+                    read_texture(&gpu, canvas.stroke_view().texture(), SIDE, SIDE).unwrap()
+                } else {
+                    canvas
+                        .stroke_floats(&gpu)
+                        .unwrap()
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|v| v.to_bits().to_le_bytes())
+                        .collect()
+                }
+            };
+            let full = IRect::from_size(SIDE, SIDE);
+            let mut receipts = Vec::new();
+            for phase in 0..3 {
+                screen.add_stamps(&[Stamp::round(Vec2::new(30.0 + phase as f32 * 14.0, 48.0), 24.0, 0.8)]);
+                screen.render(&gpu, &mut screen_doc, None);
+                let only = match phase {
+                    0 => None,
+                    1 => Some(Only { parts: &strips[..2], afresh: false }),
+                    _ => Some(Only { parts: &strips, afresh: true }),
+                };
+                let draw = only.map_or(std::slice::from_ref(&full), |o| o.parts);
+                let area = draw.iter().map(|r| r.area()).sum::<u64>();
+                let before = view.texels_drawn();
+                let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("native streamed Color regions"),
+                });
+                assert!(view.project_into(
+                    &gpu,
+                    &mut e,
+                    0,
+                    screen.stroke_view(),
+                    (SCREEN, SCREEN),
+                    color.stroke_target(),
+                    Carried::Stroke,
+                    only
+                ));
+                gpu.submit_proved(e).unwrap();
+                let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("native streamed material regions"),
+                });
+                for (slot, (canvas, amount, source)) in
+                    [(&rough, 0.2, None), (&metal, 0.8, Some(&pattern))].into_iter().enumerate()
+                {
+                    let look = MaterialLook { amount, source, tile: 84.0, follows_camera: slot == 1 };
+                    assert!(view.material_into(
+                        &gpu,
+                        &mut e,
+                        0,
+                        slot,
+                        color.stroke_view(),
+                        &look,
+                        canvas.stroke_target(),
+                        only
+                    ));
+                }
+                gpu.submit_proved(e).unwrap();
+                assert_eq!(view.texels_drawn() - before, area * 3);
+                for canvas in [&mut color, &mut rough, &mut metal] {
+                    canvas.stroke_drawn_in(draw);
+                }
+                receipts.push((raw_stroke(&color), raw_stroke(&rough), raw_stroke(&metal), view.texels_drawn()));
+            }
+            assert_ne!(receipts[0].0, receipts[1].0);
+            assert_ne!(receipts[1].0, receipts[2].0);
+            let footprint = view.footprint(&gpu, color.stroke_view(), full).unwrap();
+            assert!(!footprint.is_empty());
+            let finish = |canvas: &mut Canvas, doc: &mut Document| {
+                canvas.end_stroke_within(footprint.clone());
+                canvas.render(&gpu, doc, None);
+                let bytes = canvas.read_layer(&gpu, doc.current()).unwrap();
+                assert!(bytes.chunks_exact(4).any(|p| p[3] > 0));
+                canvas.undo();
+                canvas.render(&gpu, doc, None);
+                assert!(canvas.read_layer(&gpu, doc.current()).unwrap().iter().all(|&v| v == 0));
+                canvas.redo();
+                canvas.render(&gpu, doc, None);
+                assert_eq!(canvas.read_layer(&gpu, doc.current()).unwrap(), bytes);
+                bytes
+            };
+            let cp = finish(&mut color, &mut color_doc);
+            let rp = finish(&mut rough, &mut rough_doc);
+            let mp = finish(&mut metal, &mut metal_doc);
+            assert_ne!(rp, mp);
+            view.set_albedo_view(&gpu, 0, color.composite_view());
+            view.set_channel_view(&gpu, 0, 1, Some(rough.composite_view()));
+            view.set_channel_view(&gpu, 0, 2, Some(metal.composite_view()));
+            let picture = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
+            (receipts, footprint, cp, rp, mp, picture)
+        };
+        assert_eq!(run(true), run(false), "actual full/partial RGBA, alpha, material, texel count and ordered history");
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn native_hidden_range_sweep_keeps_seen_occlusion_and_laid_smudge_bytes() {
         use crate::{Canvas, StrokeStyle, StrokeTool};
         use menrva_engine::document::Document;
@@ -9952,6 +10155,52 @@ mod tests {
         assert_eq!(ends(without(0..10, std::slice::from_ref(&whole))), []);
         assert_eq!(ends(without(0..10, &[6..8, 2..4])), [(0, 2), (4, 6), (8, 10)]);
         assert_eq!(ends(without(0..10, std::slice::from_ref(&apart))), [(0, 10)]);
+    }
+
+    #[test]
+    fn projected_draw_region_borrows_or_uses_the_exact_inline_union_at_former_cutoff() {
+        let parts: Vec<_> = (0..16).map(|k| IRect::new(k * 3 - 1, k % 4 * 6, k * 3 + 3, k % 4 * 6 + 7)).collect();
+        let old = |parts: &[IRect], runs: &[std::ops::Range<u32>]| {
+            let triangles: usize = runs.iter().map(|r| r.len() / 3).sum();
+            if parts.len() > 1 && triangles.saturating_mul(parts.len()) > 400_000 {
+                vec![parts.iter().fold(IRect::EMPTY, |all, part| all.union(*part))]
+            } else {
+                parts.to_vec()
+            }
+        };
+        let separate = DrawnParts::choose(&parts, &[0..75_000], false);
+        assert!(matches!(separate, DrawnParts::Borrowed(_)));
+        assert_eq!(separate.as_ptr(), parts.as_ptr());
+        assert_eq!(&*separate, parts.as_slice());
+        let collapsed = DrawnParts::choose(&parts, &[0..75_003], false);
+        assert!(matches!(collapsed, DrawnParts::Union(_)));
+        assert_eq!(collapsed.len(), 1);
+        assert_eq!(&*collapsed, old(&parts, &[0..75_003]).as_slice());
+        let full = IRect::from_size(40, 21);
+        for n in 0..=parts.len() {
+            for runs in [vec![], vec![0..75_000], vec![0..75_003], vec![2..500, 600..200_000]] {
+                let selected = DrawnParts::choose(&parts[..n], &runs, false);
+                let expected = old(&parts[..n], &runs);
+                assert_eq!(&*selected, expected.as_slice());
+                // Independent former expansion, including clipping and
+                // overlapping margins. All clears then all identical
+                // repeated indexed draws, not a reordered interleave.
+                let former_rounds = expected
+                    .iter()
+                    .map(|r| IRect::new(r.x0 - 2, r.y0 - 2, r.x1 + 2, r.y1 + 2).intersect(full))
+                    .collect::<Vec<_>>();
+                let clears: Vec<_> = selected.iter().map(|r| expanded_draw_part(r, full)).collect();
+                let draws: Vec<_> = selected.iter().map(|r| expanded_draw_part(r, full)).collect();
+                assert_eq!(clears, former_rounds);
+                assert_eq!(draws, former_rounds);
+                assert_eq!(
+                    selected.iter().map(|r| r.area()).sum::<u64>(),
+                    expected.iter().map(|r| r.area()).sum::<u64>()
+                );
+            }
+        }
+        assert!(matches!(DrawnParts::choose(&[], &[0..75_003], false), DrawnParts::Borrowed(_)));
+        assert!(matches!(DrawnParts::choose(&parts[..1], &[0..1_200_003], false), DrawnParts::Borrowed(_)));
     }
 
     #[test]
