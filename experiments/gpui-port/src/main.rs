@@ -47,6 +47,7 @@ pub struct Studio {
     epoch: NonZeroU64,
     scroll: ScrollHandle,
     tools: Vec<ToolbarRow>,
+    toolbar_admission: Option<menrva_gpui_experiment::studio_toolbar::Admission>,
     header_scroll: focus::DirectListReveal,
     header_content: studio_shell::HeaderContent,
     inspector_scroll: focus::DirectListReveal,
@@ -117,6 +118,7 @@ impl Studio {
             epoch: NonZeroU64::MIN,
             scroll: ScrollHandle::new(),
             tools: Vec::new(),
+            toolbar_admission: None,
             header_scroll: focus::DirectListReveal::default(),
             header_content: studio_shell::HeaderContent::default(),
             inspector_scroll: focus::DirectListReveal::default(),
@@ -428,6 +430,11 @@ impl Studio {
         cx: &Context<Self>,
     ) -> AnyElement {
         let Some(binding) = self.focus.binding(id) else { return div().into_any_element() };
+        let tool = self.tools.iter().find(|row| tool_id(self.owner, row.action) == id);
+        let selected = match tool {
+            Some(row) => studio_shell::mode_toggle(self.toolbar_admission, row),
+            None => selected,
+        };
         let target = px(ChromeMetrics::STANDARD.target_min as f32);
         let mut base = div()
             .min_w(target)
@@ -443,8 +450,25 @@ impl Studio {
             }))
             .text_sm()
             .px_2()
-            .py_1()
-            .child(text.into());
+            .py_1();
+        let inspector = Inspector::ALL.into_iter().any(|tab| inspector_id(self.owner, tab) == id);
+        let mode = tool.is_some_and(|row| {
+            use menrva_gpui_experiment::studio_toolbar::ToolbarAction::*;
+            matches!(row.action, Paint | Erase | Smudge)
+        });
+        if inspector || mode {
+            // Reserve the same space in both states so changing selection
+            // cannot move the focused sibling out of its measured bounds.
+            let mut marker = div()
+                .flex_shrink_0()
+                .w(px(ChromeMetrics::STANDARD.selected_marker as f32))
+                .h(px(ChromeMetrics::STANDARD.title_text as f32));
+            if selected == Some(true) {
+                marker = marker.bg(rgb(self.settings.theme.tokens().edge(EdgeRole::Selected).hex()));
+            }
+            base = base.gap_1().child(marker);
+        }
+        base = base.child(text.into());
         if binding.handle.is_some() {
             let hover = self.settings.theme.tokens().hover_surface(selected == Some(true)).hex();
             base = base.cursor_pointer().hover(move |style| style.bg(rgb(hover)));
@@ -466,7 +490,13 @@ impl Studio {
                 focused_edge: self.settings.theme.tokens().edge(EdgeRole::Focus).hex(),
             },
         };
-        focus::control(base, &binding, presentation, Self::access, Rc::new(Self::dispatch), cx).into_any_element()
+        let mut control = focus::control(base, &binding, presentation, Self::access, Rc::new(Self::dispatch), cx);
+        if mode && let Some(active) = selected {
+            control = control.aria_toggled(if active { gpui::Toggled::True } else { gpui::Toggled::False });
+        } else if inspector && selected == Some(true) {
+            control = control.aria_description("Current inspector");
+        }
+        control.into_any_element()
     }
 
     fn chooser(
@@ -808,7 +838,7 @@ impl Studio {
         }
         // A new alert starts at its leading edge. Elapsed ticks alone never
         // reset the user's scroll position.
-        let id = format!("studio-status-{}-{}-{:?}", status.label(), seconds.is_some(), self.feedback);
+        let id = format!("studio-status-{status:?}-{}-{:?}-{:?}", seconds.is_some(), self.feedback, self.message);
         div()
             .id(id)
             .accessibility_id("studio-status")
@@ -884,7 +914,7 @@ impl Studio {
                 if reason.is_some() {
                     text.push_str(" · Unavailable");
                 }
-                button(id, text, Some(tool.selected), reason);
+                button(id, text, None, reason);
             }
         }
         let (content, elements): (Vec<_>, Vec<_>) = items.into_iter().unzip();
@@ -2118,6 +2148,7 @@ pub mod native {
                 self.inspector = Default::default();
             }
             self.tools.clear();
+            self.toolbar_admission = None;
             self.message = None;
         }
 
@@ -2135,6 +2166,7 @@ pub mod native {
         }
 
         pub(super) fn refresh_tools(&mut self, window: &Window) {
+            self.toolbar_admission = None;
             let Some(link) = &self.canvas else {
                 self.tools.clear();
                 return;
@@ -2153,6 +2185,7 @@ pub mod native {
             if self.tools != next {
                 self.focus.cancel();
             }
+            self.toolbar_admission = Some(admission);
             self.tools = next;
         }
 

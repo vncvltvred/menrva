@@ -1923,3 +1923,94 @@ mod layer_key_tests {
         }
     }
 }
+
+/// Only an admitted observation from the same projection can distinguish
+/// an inactive tool from a tool whose current state is unknown.
+pub fn mode_toggle(
+    admission: Option<menrva_gpui_experiment::studio_toolbar::Admission>,
+    row: &ToolbarRow,
+) -> Option<bool> {
+    use menrva_gpui_experiment::studio_status::Tool;
+    let admission = admission?;
+    let current = admission.observed?;
+    let intent = row.availability.ok()?;
+    if !admission.ready
+        || admission.expected != Some(current.stamp)
+        || intent.stamp != current.stamp
+        || intent.action != row.action
+        || !matches!(row.action, ToolbarAction::Paint | ToolbarAction::Erase | ToolbarAction::Smudge)
+        || !matches!(current.tool, Some(Tool::Paint | Tool::Erase | Tool::Smudge))
+    {
+        return None;
+    }
+    let active = row.action.selected(current.tool);
+    (row.selected == active).then_some(active)
+}
+
+#[cfg(test)]
+mod toolbar_observations {
+    use super::{ToolbarAction, mode_toggle};
+    use menrva_gpui_experiment::{
+        command_palette_model as palette,
+        studio_status::{StatusStamp, Tool},
+        studio_toolbar::{Admission, ToolbarHost, ToolbarObservation},
+    };
+
+    struct Availability(bool);
+    impl palette::Host<u8> for Availability {
+        fn context(&self, _: u8) -> palette::Context {
+            palette::Context { can_undo: true, can_redo: true, ..Default::default() }
+        }
+        fn supports(&self, _: u8, _: palette::Target) -> bool {
+            self.0
+        }
+        fn invoke(&mut self, _: u8, _: palette::Target) -> palette::Receipt {
+            palette::Receipt::Refused
+        }
+    }
+    impl ToolbarHost<u8> for Availability {
+        fn supports_smudge(&self, _: u8) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn only_matching_ready_observations_distinguish_on_off_and_unknown() {
+        let stamp = StatusStamp { generation: 1, sequence: 8 };
+        let sample =
+            |tool| Admission { expected: Some(stamp), observed: Some(ToolbarObservation { stamp, tool }), ready: true };
+        let live = sample(Some(Tool::Erase));
+        let missing = Admission { expected: None, observed: None, ready: false };
+        let stale = StatusStamp { sequence: 9, ..stamp };
+        for row in live.rows(1, &Availability(true)) {
+            let expected = match row.action {
+                ToolbarAction::Erase => Some(true),
+                ToolbarAction::Paint | ToolbarAction::Smudge => Some(false),
+                _ => None,
+            };
+            assert_eq!(mode_toggle(Some(live), &row), expected);
+            assert_eq!(mode_toggle(None, &row), None);
+            assert_eq!(mode_toggle(Some(live), &live.row(row.action, 1, &Availability(false))), None);
+            for admission in [
+                missing,
+                Admission { expected: None, ..live },
+                Admission { observed: None, ..live },
+                Admission { expected: Some(stale), ..live },
+                Admission { ready: false, ..live },
+                sample(None),
+                sample(Some(Tool::HostMode("Other"))),
+            ] {
+                assert_eq!(mode_toggle(Some(admission), &row), None);
+                let projected = admission.row(row.action, 1, &Availability(true));
+                assert_eq!(mode_toggle(Some(admission), &projected), None);
+            }
+        }
+        let paint = live.row(ToolbarAction::Paint, 1, &Availability(true));
+        let newer = Admission {
+            expected: Some(stale),
+            observed: Some(ToolbarObservation { stamp: stale, tool: Some(Tool::Erase) }),
+            ready: true,
+        };
+        assert_eq!(mode_toggle(Some(newer), &paint), None);
+    }
+}
