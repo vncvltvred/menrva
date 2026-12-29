@@ -36,6 +36,11 @@ jobs:
     name: Rust (format, clippy, tests)
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
+    env:
+      WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
+      # Bound concurrent software-device creation without dropping any tests.
+      RUST_TEST_THREADS: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -73,10 +78,18 @@ jobs:
       - name: Linux desktop integration (isolated XDG, real GLib)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils appstream python3-yaml
+          sudo apt-get install -y --no-install-recommends libglib2.0-bin shared-mime-info desktop-file-utils appstream python3-yaml mesa-vulkan-drivers libvulkan1
           python3 packaging/linux/desktop-integration-test.py
           python3 -B packaging/linux/appstream-test.py --native
           /usr/bin/python3 -B packaging/linux/snap/output-test.py
+      # Mesa's CPU Vulkan driver is required by actual native canvas tests; keep
+      # the runtime directory private and never treat a missing device as success.
+      - name: Prepare isolated headless graphics runtime
+        run: |
+          set -euo pipefail
+          runtime="$(mktemp -d "${RUNNER_TEMP}/menrva-xdg.XXXXXX")"
+          chmod 0700 "$runtime"
+          printf 'XDG_RUNTIME_DIR=%s\n' "$runtime" >> "$GITHUB_ENV"
       # Keep WebKitGTK's graphics dependencies off the workspace test runner.
       - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
       - name: Report headless graphics adapter
@@ -116,6 +129,7 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       WGPU_BACKEND: vulkan
+      PROCRAFT_REQUIRE_SOFTWARE_VULKAN: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
