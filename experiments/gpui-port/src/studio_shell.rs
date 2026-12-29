@@ -1,0 +1,676 @@
+//! Shell navigation and presentation custody. No document model or paint simulation.
+
+use menrva_gpui_experiment::{
+    focus_accessibility::{Control, FocusId, OwnerEpoch, Role, Scope},
+    input_bridge::Focus,
+    native_focus::{workspace_choices, workspace_triggers},
+    studio_toolbar::{ToolbarAction, ToolbarRow},
+    viewport::{FrameTicket, Geometry, GeometryError},
+};
+use menrva_gpui_experiment::{
+    layout::{Inspector, Layout, LayoutPlan, Panel, ShellLayout},
+    workspace_controls::{Availability, Choice, ControlGeometry, ControlIntent, WorkspaceChooser},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Work,
+    Chooser,
+    Drawer(Panel),
+}
+
+pub fn inspector_id(owner: OwnerEpoch, inspector: Inspector) -> FocusId {
+    let control = match inspector {
+        Inspector::Layers => 10,
+        Inspector::Colour => 11,
+        Inspector::Brush => 12,
+    };
+    FocusId { owner, control }
+}
+
+pub fn back(owner: OwnerEpoch) -> FocusId {
+    FocusId { owner, control: 20 }
+}
+pub fn canvas(owner: OwnerEpoch) -> FocusId {
+    FocusId { owner, control: 30 }
+}
+pub fn tool_id(owner: OwnerEpoch, action: ToolbarAction) -> FocusId {
+    use ToolbarAction::*;
+    let control = match action {
+        Paint => 40,
+        Erase => 41,
+        Smudge => 42,
+        Undo => 43,
+        Redo => 44,
+        Fit => 45,
+        Selection => 46,
+        Transform => 47,
+    };
+    FocusId { owner, control }
+}
+
+fn button(id: FocusId, scope: Scope, name: &'static str, tab_order: u32) -> Control {
+    Control {
+        id,
+        scope,
+        role: Role::Button,
+        label_key: name,
+        label: name.to_owned(),
+        tab_order,
+        visible: true,
+        enabled: true,
+    }
+}
+
+impl Navigation {
+    /// Background registrations retain launcher identity while only the modal
+    /// subtree is rendered. Disabled choices remain labelled, without a handle.
+    pub fn controls(
+        &self,
+        owner: OwnerEpoch,
+        scope: Scope,
+        plan: LayoutPlan,
+        live: bool,
+        tools: &[ToolbarRow],
+        availability: impl Fn(Panel) -> Availability,
+    ) -> Vec<Control> {
+        let mut rows =
+            workspace_triggers(owner, format!("Workspace · {}", self.layout.layout.label()), "Features".into(), 0)
+                .to_vec();
+        if self.feature.is_some() {
+            rows.push(button(back(owner), Scope::Workspace, "Back", 2));
+        } else {
+            for tool in tools {
+                let mut row = button(tool_id(owner, tool.action), Scope::Workspace, tool.action.label(), 3);
+                row.enabled = tool.availability.is_ok();
+                rows.push(row);
+            }
+            if live {
+                let mut view = button(canvas(owner), Scope::Workspace, "Canvas", 4);
+                view.role = Role::Canvas;
+                rows.push(view);
+            }
+            if self.layout.layout == Layout::Studio && plan.right.is_some() {
+                for inspector in Inspector::ALL {
+                    rows.push(button(inspector_id(owner, inspector), Scope::Workspace, inspector.label(), 5));
+                }
+            }
+        }
+        if let Scope::Modal(modal) = scope {
+            rows.extend(workspace_choices(modal, self.chooser, str::to_owned, availability));
+            rows.push(button(back(modal), scope, "Close", 100));
+        }
+        rows
+    }
+}
+
+#[derive(Default)]
+pub struct Navigation {
+    pub layout: ShellLayout,
+    pub chooser: WorkspaceChooser,
+    pub feature: Option<Panel>,
+}
+
+impl Navigation {
+    pub fn new(layout: ShellLayout) -> Self {
+        Self { layout, ..Self::default() }
+    }
+
+    pub fn page(&self) -> Page {
+        if self.chooser.cursor.is_some() { Page::Chooser } else { self.feature.map_or(Page::Work, Page::Drawer) }
+    }
+
+    /// Revalidate even pointer intents captured by a previously painted row.
+    pub fn apply(&mut self, intent: ControlIntent, availability: impl Fn(Panel) -> Availability) -> bool {
+        use ControlIntent::*;
+        match intent {
+            OpenPresets => self.chooser.open_presets(self.layout.layout),
+            OpenFeatures => self.chooser.open_features(self.feature),
+            Dismiss if self.chooser.cursor.is_some() => self.chooser.dismiss(),
+            Dismiss if self.feature.is_some() => self.feature = None,
+            SelectPreset(preset) if matches!(self.chooser.cursor, Some(Choice::Preset(_))) => {
+                self.layout.set_layout(preset);
+                self.chooser.dismiss();
+                self.feature = None;
+            }
+            RevealFeature(panel)
+                if matches!(self.chooser.cursor, Some(Choice::Feature(_)))
+                    && availability(panel) == Availability::Available =>
+            {
+                self.feature = Some(panel);
+                self.chooser.dismiss();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Dismiss stale gallery and chooser state when the owner changes. Never
+    /// carry a previous document's transient destination into its replacement.
+    pub fn reset_transient(&mut self) {
+        self.chooser.dismiss();
+        self.feature = None;
+    }
+
+    pub fn inspect(&mut self, inspector: Inspector) -> bool {
+        if self.page() != Page::Work || self.layout.layout != Layout::Studio {
+            return false;
+        }
+        self.layout.set_inspector(inspector);
+        true
+    }
+
+    pub fn plan(&self, width: f32, height: f32) -> (LayoutPlan, ControlGeometry) {
+        let points = |n: f32| if n.is_finite() { n.floor() as u32 } else { 0 };
+        let (width, height) = (points(width), points(height));
+        (self.layout.plan(width, height), ControlGeometry::for_body(width, height))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Disconnected,
+    Waiting,
+    Connected,
+    Unavailable(GeometryError),
+    Blocked(&'static str),
+    Closing,
+    Fatal(&'static str),
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "Disconnected · no artwork",
+            Self::Waiting => "Waiting for a canvas frame",
+            Self::Connected => "Canvas connected",
+            Self::Unavailable(GeometryError::Invalid) => "Canvas area unavailable",
+            Self::Unavailable(GeometryError::TooLarge) => "Canvas exceeds the renderer limit",
+            Self::Blocked(_) => "Input paused",
+            Self::Closing => "Closing artwork",
+            Self::Fatal(_) => "Canvas stopped",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Disconnected => "No renderer or pen input is attached.",
+            Self::Waiting => "The renderer has not supplied a current frame.",
+            Self::Connected => "A current frame was queued into the GPUI scene.",
+            Self::Unavailable(_) => "Resize the window to request another frame.",
+            Self::Blocked(reason) | Self::Fatal(reason) => reason,
+            Self::Closing => "Waiting for the document owner to finish.",
+        }
+    }
+}
+
+/// Admission state for the one native input host. Never infer pen provenance from GPUI mouse events.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Admission {
+    pub geometry: Option<Geometry>,
+    pub focus: Focus,
+}
+
+impl Admission {
+    /// Both setters synchronously invalidate old captures. At most the first
+    /// changed field can have contacts, so there is at most one cancellation.
+    pub fn install(
+        self,
+        input: &mut menrva_gpui_experiment::native_input::NativeInput,
+    ) -> Result<Option<menrva_gpui_experiment::input_bridge::Command>, menrva_gpui_experiment::input_bridge::Exhausted>
+    {
+        let geometry = input.set_geometry(self.geometry)?;
+        let focus = input.set_focus(self.focus)?;
+        Ok(geometry.or(focus))
+    }
+}
+
+/// Presentation and shutdown admission. The publisher retains all payloads.
+/// A token change must follow the worker's cancellation and quiescence barrier.
+#[derive(Default)]
+pub struct Gate {
+    geometry: Option<Geometry>,
+    geometry_error: Option<GeometryError>,
+    shown: bool,
+    pending: Option<FrameTicket>,
+    resuming: bool,
+    closing: bool,
+    blocked: Option<&'static str>,
+    failure: Option<&'static str>,
+}
+
+impl Gate {
+    pub fn status(&self) -> Status {
+        if let Some(reason) = self.failure {
+            Status::Fatal(reason)
+        } else if self.closing {
+            Status::Closing
+        } else if let Some(name) = self.blocked {
+            Status::Blocked(name)
+        } else if let Some(error) = self.geometry_error {
+            Status::Unavailable(error)
+        } else if self.shown {
+            Status::Connected
+        } else {
+            Status::Waiting
+        }
+    }
+
+    pub fn admission(&self, active: bool, canvas_focused: bool) -> Admission {
+        if self.status() != Status::Connected {
+            return Admission { geometry: None, focus: Focus::Inactive };
+        }
+        let focus = match (active, canvas_focused) {
+            (false, _) => Focus::Inactive,
+            (true, true) => Focus::Canvas,
+            (true, false) => Focus::Interface,
+        };
+        Admission { geometry: self.geometry, focus }
+    }
+
+    pub fn stop(&mut self, reason: &'static str) {
+        self.failure.get_or_insert(reason);
+    }
+
+    pub fn block(&mut self, action: Option<&'static str>) {
+        self.blocked = action;
+    }
+
+    /// Return true exactly once if an old editable geometry needs cancellation.
+    pub fn invalidate(&mut self) -> bool {
+        let cancel = self.shown && !self.closing && !self.resuming && self.failure.is_none();
+        self.shown = false;
+        self.geometry = None;
+        self.geometry_error = None;
+        self.resuming |= cancel;
+        cancel
+    }
+
+    pub fn resumed(&mut self) -> bool {
+        std::mem::take(&mut self.resuming)
+    }
+
+    pub fn may_measure(&self) -> bool {
+        !self.resuming && !self.closing && self.failure.is_none()
+    }
+
+    pub fn measured(&mut self, geometry: Result<Option<Geometry>, GeometryError>) {
+        if !self.may_measure() {
+            return;
+        }
+        self.geometry_error = geometry.as_ref().err().copied();
+        self.geometry = geometry.ok().flatten();
+    }
+
+    pub fn can_paint(&self) -> bool {
+        self.may_measure() && self.geometry.is_some()
+    }
+
+    pub fn can_begin(&self) -> bool {
+        self.can_paint() && self.pending.is_none() && self.blocked.is_none()
+    }
+
+    pub fn submitted(&mut self, ticket: FrameTicket) {
+        self.pending = Some(ticket);
+    }
+
+    pub fn returned(&mut self, ticket: FrameTicket) -> bool {
+        if self.pending != Some(ticket) {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+
+    /// Only the successful scene callback can transition to connected.
+    pub fn painted(&mut self) -> bool {
+        if !self.can_paint() || self.shown {
+            return false;
+        }
+        self.shown = true;
+        true
+    }
+
+    pub fn resume_editing(&mut self) {
+        self.closing = false;
+        self.shown = false;
+        self.geometry = None;
+        self.geometry_error = None;
+    }
+
+    pub fn start_close(&mut self) -> bool {
+        let first = !self.closing;
+        self.closing = true;
+        first && !self.resuming
+    }
+
+    pub fn closing(&self) -> bool {
+        self.closing
+    }
+
+    pub fn has_job(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn can_detach(&self) -> bool {
+        self.pending.is_none() && !self.resuming
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use menrva_gpui_experiment::{
+        frame_publisher::{FramePublisher, PublishError},
+        input_bridge::{
+            CaptureRouter, Command, ContactEvent, ContactKey, EventResult, Hit, Kind, Lean, NativeSample, Pressure,
+            Rejection, Source,
+        },
+        viewport::{Completion, LogicalRect, TargetLimits},
+    };
+    use std::sync::Arc;
+
+    type Check = Result<(), &'static str>;
+    const BOUNDS: LogicalRect = LogicalRect { left: 40., top: 52., width: 200., height: 160. };
+
+    #[test]
+    fn exact_modal_ids_and_availability_survive_rerender() {
+        use menrva_gpui_experiment::native_focus::{workspace_choice_id, workspace_intent, workspace_trigger_id};
+        use std::num::NonZeroU64;
+        let mut nav = Navigation::default();
+        let workspace = OwnerEpoch(NonZeroU64::MIN);
+        let modal = OwnerEpoch(workspace.0.saturating_add(1));
+        let id = workspace_trigger_id(workspace, false);
+        let available = |_: Panel| Availability::Available;
+        let missing = |_: Panel| Availability::Unavailable("offline");
+        assert_eq!(workspace_intent(id, workspace, None, nav.chooser, available), Some(ControlIntent::OpenFeatures));
+        nav.apply(ControlIntent::OpenFeatures, available);
+        let choice = workspace_choice_id(modal, Choice::Feature(Panel::Files));
+        let plan = nav.plan(1280., 800.).0;
+        let rows = nav.controls(workspace, Scope::Modal(modal), plan, true, &[], missing);
+        assert!(rows.iter().any(|c| c.id == choice && !c.enabled));
+        assert!(rows.iter().any(|c| c.id == id && c.scope == Scope::Workspace));
+        assert_eq!(workspace_intent(choice, workspace, Some(modal), nav.chooser, missing), None);
+        assert_eq!(workspace_intent(choice, workspace, Some(workspace), nav.chooser, available), None);
+        assert_eq!(
+            workspace_intent(choice, workspace, Some(modal), nav.chooser, available),
+            Some(ControlIntent::RevealFeature(Panel::Files))
+        );
+        nav.reset_transient();
+        assert_eq!(workspace_intent(choice, workspace, Some(modal), nav.chooser, available), None);
+    }
+
+    #[test]
+    fn collapsed_inspector_and_disconnected_canvas_are_not_focus_targets() {
+        use std::num::NonZeroU64;
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let nav = Navigation::default();
+        let rows = |width, live| {
+            nav.controls(owner, Scope::Workspace, nav.plan(width, 800.).0, live, &[], |_| Availability::Available)
+        };
+        assert_eq!(rows(300., false).len(), 2);
+        let wide = rows(1380., true);
+        assert!(wide.iter().any(|c| c.id == canvas(owner) && c.role == Role::Canvas));
+        for item in Inspector::ALL {
+            assert!(wide.iter().any(|c| c.id == inspector_id(owner, item)));
+        }
+        assert_eq!(wide.len(), 6);
+    }
+
+    #[test]
+    fn connecting_from_gallery_retires_old_feature_intents_without_resetting_workspace() {
+        let mut nav = Navigation::new(ShellLayout { layout: Layout::Animation, inspector: Inspector::Brush });
+        let available = |_: Panel| Availability::Available;
+        nav.apply(ControlIntent::OpenFeatures, available);
+        nav.apply(ControlIntent::RevealFeature(Panel::Files), available);
+        assert_eq!(nav.page(), Page::Drawer(Panel::Files));
+        nav.apply(ControlIntent::OpenFeatures, available);
+        nav.reset_transient();
+        assert_eq!(nav.page(), Page::Work);
+        assert!(!nav.apply(ControlIntent::RevealFeature(Panel::Files), available));
+        assert_eq!(nav.layout.layout, Layout::Animation);
+        assert_eq!(nav.layout.inspector, Inspector::Brush);
+    }
+
+    #[test]
+    fn explicit_layout_commit_retains_the_shared_inspector() {
+        use ControlIntent::*;
+        let mut nav = Navigation::new(ShellLayout { layout: Layout::Studio, inspector: Inspector::Colour });
+        let available = |_: Panel| Availability::Available;
+        for choice in Layout::ALL {
+            let prior = nav.layout;
+            assert!(nav.apply(OpenPresets, available));
+            nav.chooser.step(false);
+            assert_eq!(nav.layout, prior);
+            assert!(nav.apply(Dismiss, available));
+            assert!(!nav.apply(SelectPreset(choice), available));
+            assert_eq!(nav.layout, prior);
+            assert!(nav.apply(OpenPresets, available));
+            assert!(nav.apply(SelectPreset(choice), available));
+            assert_eq!(nav.layout.layout, choice);
+            assert_eq!(nav.layout.inspector, Inspector::Colour);
+            assert_eq!(nav.page(), Page::Work);
+        }
+    }
+
+    #[test]
+    fn canvas_directory_rechecks_every_feature_and_refuses_stale_activation() -> Check {
+        use ControlIntent::*;
+        let mut nav = Navigation::default();
+        let available = |_: Panel| Availability::Available;
+        let missing = |_: Panel| Availability::Unavailable("no owner");
+        nav.apply(OpenPresets, available);
+        nav.apply(SelectPreset(Layout::Canvas), available);
+        for panel in Panel::ALL {
+            assert!(nav.apply(OpenFeatures, available));
+            assert!(nav.chooser.choices().contains(&Choice::Feature(panel)));
+            nav.chooser.cursor = Some(Choice::Feature(panel));
+            let intent = nav.chooser.activate(available).ok_or("feature unavailable")?;
+            assert!(!nav.apply(intent, missing));
+            assert_eq!(nav.page(), Page::Chooser);
+            assert!(nav.apply(intent, available));
+            assert_eq!(nav.page(), Page::Drawer(panel));
+            assert!(nav.apply(Dismiss, available));
+            assert!(!nav.apply(intent, available));
+            assert_eq!(nav.page(), Page::Work);
+            assert!(!nav.layout.panels_visible());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn use_logical_size_once_at_dock_thresholds() {
+        let mut nav = Navigation::new(ShellLayout { layout: Layout::LayersComposite, ..Default::default() });
+        assert!(nav.plan(1335.99, 400.).0.left.is_none());
+        assert!(nav.plan(1336., 400.).0.left.is_some());
+        assert_eq!(nav.plan(1336., 400.).0.canvas_width, 600);
+        assert_eq!(nav.plan(f32::INFINITY, -2.).0.canvas_width, 0);
+        assert_eq!(nav.plan(24., f32::NAN).1.drawer_height, 0);
+        assert!(!nav.inspect(Inspector::Brush));
+        nav.layout.set_layout(Layout::Studio);
+        assert!(nav.inspect(Inspector::Brush));
+        assert_eq!(nav.plan(1280., 800.).0.right.map(|d| d.panel), Some(Panel::Brush));
+    }
+
+    fn bounds() -> Result<Geometry, &'static str> {
+        Geometry::new(BOUNDS, 1.5, TargetLimits { max_edge: 1024, max_bytes: 4 * 1024 * 1024 }).map_err(|_| "geometry")
+    }
+
+    #[test]
+    fn real_publisher_rejects_cancelled_old_job_without_constructing_an_image() -> Check {
+        let mut publisher = FramePublisher::<(), ()>::new().map_err(|_| "publisher")?;
+        publisher.attach(Some(Arc::new(()))).map_err(|_| "attachment")?;
+        publisher.set_geometry(Some(bounds()?)).map_err(|_| "geometry")?;
+        let old = publisher.begin().map_err(|_| "begin")?.ok_or("old job")?;
+        let mut gate = Gate::default();
+        gate.measured(Ok(Some(bounds()?)));
+        gate.submitted(old.ticket());
+        assert!(!gate.can_detach());
+        assert!(!gate.invalidate());
+        publisher.set_geometry(None).map_err(|_| "invalidate")?;
+        publisher.set_geometry(Some(bounds()?)).map_err(|_| "restore")?;
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(publisher.begin().map_err(|_| "busy")?.is_none());
+        let ticket = old.ticket();
+        assert!(gate.returned(ticket));
+        let status = publisher.publish(old.cancel("cancelled"), |_, _| Err("must never convert"));
+        assert_eq!(status, Ok(Completion::Stale));
+        let current = publisher.begin().map_err(|_| "begin")?.ok_or("current job")?;
+        gate.submitted(current.ticket());
+        assert!(!gate.returned(ticket) && !gate.can_detach());
+        assert!(gate.returned(current.ticket()));
+        assert!(gate.can_detach());
+        let result = publisher.publish(current.cancel("refused"), |_, _| Err("must never convert"));
+        assert_eq!(result, Err(PublishError::Producer("refused")));
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_or_fatal_actions_never_enable_admission() -> Check {
+        let mut gate = Gate::default();
+        gate.measured(Err(GeometryError::TooLarge));
+        assert_eq!(gate.status(), Status::Unavailable(GeometryError::TooLarge));
+        assert!(!gate.can_begin());
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted());
+        gate.block(Some("ShowColours"));
+        assert!(!gate.can_begin());
+        assert_eq!(gate.admission(true, true).focus, Focus::Inactive);
+        gate.block(None);
+        assert!(gate.can_begin());
+        gate.stop("Device lost");
+        gate.block(None);
+        assert_eq!(gate.status(), Status::Fatal("Device lost"));
+        assert!(!gate.can_paint());
+        assert_eq!(gate.admission(true, true).focus, Focus::Inactive);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_resizes_and_close_do_not_overtake_resumption() -> Check {
+        let mut gate = Gate::default();
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted() && !gate.painted());
+        assert!(gate.invalidate() && !gate.invalidate());
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(!gate.can_begin() && !gate.can_detach());
+        assert!(!gate.start_close() && !gate.start_close());
+        assert!(gate.resumed() && !gate.resumed());
+        assert!(gate.closing() && gate.can_detach() && !gate.can_begin());
+        Ok(())
+    }
+
+    #[test]
+    fn resume_requires_fresh_bounds_and_scene_receipt() -> Check {
+        let mut gate = Gate::default();
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted());
+        assert!(gate.invalidate() && gate.resumed());
+        assert!(!gate.painted());
+        gate.measured(Ok(Some(bounds()?)));
+        assert_eq!(gate.status(), Status::Waiting);
+        assert!(gate.painted());
+        assert_eq!(gate.status(), Status::Connected);
+        assert!(gate.start_close() && !gate.start_close());
+        Ok(())
+    }
+
+    #[test]
+    fn focus_gates_contacts_and_preserves_eraser_axes_without_promoted_mouse() -> Check {
+        let mut link = Gate::default();
+        link.measured(Ok(Some(bounds()?)));
+        assert_eq!(link.admission(true, true).focus, Focus::Inactive);
+        assert!(link.painted());
+        assert_eq!(link.admission(true, false).focus, Focus::Interface);
+        let current = link.admission(true, true);
+        let mut router = CaptureRouter::new().map_err(|_| "router exhausted")?;
+        router.set_geometry(current.geometry).map_err(|_| "geometry")?;
+        router.set_focus(current.focus).map_err(|_| "focus")?;
+        let event = ContactEvent {
+            epoch: router.epoch(),
+            key: ContactKey { device: 7, contact: 5 },
+            source: Source::Native(Kind::StylusEraser),
+        };
+        let lean = Lean { tilt: 0.45, orientation: 1.25 };
+        let input =
+            NativeSample { x: 52., y: 60., time_ms: 1., pressure: Some(0.375), lean: Some(lean), roll: Some(0.2) };
+        let EventResult::Dispatch(Command::Down { kind, sample, tilt_known, .. }) =
+            router.down(event, Hit::Canvas, input)
+        else {
+            return Err("eraser refused");
+        };
+        assert!(tilt_known);
+        assert_eq!(kind, Kind::StylusEraser);
+        assert_eq!((sample.x, sample.y), (18., 12.));
+        assert_eq!((sample.pressure, sample.lean, sample.roll), (Pressure::Measured(0.375), Some(lean), Some(0.2)));
+        let mouse = ContactEvent { source: Source::CompatibilityMouse, ..event };
+        assert_eq!(router.down(mouse, Hit::Canvas, input), EventResult::Rejected(Rejection::CompatibilityMouse));
+        assert_eq!(router.count(), 1);
+        let lost = link.admission(false, true);
+        assert_eq!(router.set_focus(lost.focus), Ok(Some(Command::CancelAll)));
+        assert_eq!(router.moved(event, input), EventResult::Rejected(Rejection::StaleEpoch));
+        Ok(())
+    }
+    #[test]
+    fn native_owner_retires_exactly_one_contact_across_cancelled_close() -> Check {
+        use menrva_gpui_experiment::native_input::{
+            Device, NativeInput, Point, Reject, Route, Tool, platform_pen::Pen,
+        };
+        use std::time::Duration;
+        let mut gate = Gate::default();
+        let mut input = NativeInput::new(Route::NativeOnly).map_err(|_| "input")?;
+        let slot = ContactKey { device: 7, contact: 5 };
+        let pen = Device {
+            slot,
+            tool: Tool::Pen(Pen {
+                eraser: true,
+                pressure: Some(0.375),
+                lean: Some(Lean { tilt: 0.45, orientation: 1.25 }),
+                roll: None,
+            }),
+        };
+        let at = Point { x: 52., y: 60., time: Duration::from_millis(10) };
+        gate.measured(Ok(Some(bounds()?)));
+        assert_eq!(gate.admission(true, true).install(&mut input), Ok(None));
+        assert!(input.down(input.epoch(), pen, Hit::Canvas, at).is_err());
+        assert!(gate.painted());
+        assert_eq!(gate.admission(true, true).install(&mut input), Ok(None));
+        let (capture, command) = input.down(input.epoch(), pen, Hit::Canvas, at).map_err(|_| "pen down")?;
+        assert!(matches!(command, Command::Down { kind: Kind::StylusEraser, tilt_known: true, .. }));
+        let mouse = Device { slot: ContactKey { device: 8, contact: 1 }, tool: Tool::PromotedMouse };
+        assert!(matches!(
+            input.down(input.epoch(), mouse, Hit::Canvas, at),
+            Err(Reject::Admission(Rejection::CompatibilityMouse))
+        ));
+        assert_eq!(input.count(), 1);
+        assert!(gate.start_close());
+        assert_eq!(gate.admission(false, false).install(&mut input), Ok(Some(Command::CancelAll)));
+        assert_eq!(gate.admission(false, false).install(&mut input), Ok(None));
+        assert_eq!(input.count(), 0);
+        gate.resume_editing();
+        assert_eq!(gate.status(), Status::Waiting);
+        assert!(!gate.can_paint());
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted());
+        assert_eq!(gate.admission(true, true).install(&mut input), Ok(None));
+        assert!(matches!(input.moved(capture, pen, at), Err(Reject::Admission(Rejection::StaleEpoch))));
+        assert_eq!(input.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn all_disabled_features_leave_close_focusable() {
+        use std::num::NonZeroU64;
+        let mut nav = Navigation::default();
+        nav.chooser.open_features(None);
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let modal = OwnerEpoch(owner.0.saturating_add(1));
+        let rows = nav.controls(owner, Scope::Modal(modal), nav.plan(320., 200.).0, false, &[], |_| {
+            Availability::Unavailable("offline")
+        });
+        assert_eq!(rows.iter().filter(|c| c.scope == Scope::Modal(modal) && !c.enabled).count(), Panel::ALL.len());
+        let enabled: Vec<_> =
+            rows.iter().filter(|c| c.scope == Scope::Modal(modal) && c.enabled).map(|c| c.id).collect();
+        assert_eq!(enabled, vec![back(modal)]);
+    }
+}
