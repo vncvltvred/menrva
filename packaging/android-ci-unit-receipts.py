@@ -52,6 +52,7 @@ MINI_UI = {
     )),
     MINI + "MiniCanvasTabTest": Required((
         "thePagesReadAsThePhoneShowsThem",
+        "everyRailCellFitsInsideTheScrollableContentAtFractionalDensities",
     )),
     MINI + "MiniActionsAddTest": Required((
         "eachCameraRequestUsesItsOwnFileOutsideTheShareFolder",
@@ -119,6 +120,76 @@ APP = {
     MINI + "MiniCanvasInfoReachTest": Required((
         "shortWindowCanScrollEveryTabAndThePageIndependently",
         "selectedTabRemainsReachableAsKeyboardInsetsShrinkAndReturn",
+    ), sdk=35),
+    # Preserve all previously affected compilation classes and the newly
+    # reported runtime failures in both real app variants.
+    CANVAS + "UprightTest": Required((
+        "a photo's turn is read from its file, none where it says none",
+        "each of the eight ways turns the pixels as EXIF says",
+    ), sdk=36),
+    "hex.vncvltvred.menrva.gallery.DragExportFileTest": Required((
+        "retainedDescriptorReadsItsOwnBytesAndReplacementLeafIsNotOpenedOrDeleted",
+    ), sdk=35),
+    MINI + "MiniKeptTest": Required((
+        "whatChangesTheLibraryKeepsIt",
+    ), sdk=35),
+    UI + "TextHandleTouchTest": Required((
+        "aFingerOnAHandleDragsItAndTheTextStays",
+        "aHandleIsNoSmallerForAFingerInASmallerInterface",
+        "draggingOutsideMovesTheViewWithoutEndingText",
+        "pinchingOutsideZoomsAndStationaryMultiFingerTapsStillUndoAndRedo",
+        "secondFingerBeforeManipulationNavigatesEvenOverTheTextOrHandle",
+        "secondFingerAfterSideManipulationFinishesSideWithoutRetargeting",
+        "elsewhereTheTextMovesItsSideIsDraggedAndATapOutsideEndsIt",
+    ), sdk=35),
+    UI + "GalleryMoreMenuOwnerTest": Required((
+        "resizedHeaderWithoutMoreCannotLeaveAnInvisibleInterceptorOrReopenOnReturn",
+        "anotherStackOrForegroundVisitRetiresOldMenuAndCurrentDismissDoesNotPassItsTapThrough",
+        "aHeldRowRetiredByNavigationCannotDispatchUponItsLateUp",
+        "ordinaryCloseFadeHasNoTouchableRowsOrBodyAndOldCallbacksCannotConsumeNewRequest",
+        "nativeHeaderAndGalleryRoutesUseOneExactOverflowOwner",
+    ), sdk=35),
+    UI + "GallerySelectionOwnerTest": Required((
+        "equalLookingReplacementCannotInheritTheOriginalPickOrLateRowTap",
+        "aNewStackMemberCannotBeAddedToAnOldMultiselectionOrConfirmation",
+        "sameListingRetainsOrderButOldSelectionAndVisitCannotExecuteAfterExplicitChanges",
+        "controlledComposeListingReplacementRequiresFreshVisiblePickBeforeAction",
+        "actualFullGalleryPublicationAndAllSelectedActionRoutesUseTheSameExactOwner",
+    ), sdk=35),
+    UI + "DiscSnapTest": Required((
+        "firstTapMustBeShortStationaryAndActuallyLifted",
+        "gapDistanceAndPlatformMinimumAllMatter",
+        "secondTouchUnlocksOnlyWhenItBecomesADragAndCannotArmAnotherSnap",
+        "deliberateDoubleTapSnapsButPenDropoutsAndContinuedDragFollowThePointer",
+        "coalescedOutAndBackMotionIsNotATapAndReleasesAnAlreadySnappedDrag",
+        "consumedUpAndPinchRemainDisarmedBeforeANewTouch",
+        "bothColourDiscOwnersUseTheSameActualSnapAndDragPath",
+    ), sdk=35),
+    UI + "LibraryCardPinchTest": Required((
+        "insertedDuplicateDoesNotTakeThePinchedCardsOriginalPosition",
+        "disappearedCardOrRetiredVisitCannotOpenTheNewOccupant",
+        "emptyStartAndCanceledPinchCannotAcquireAnotherCard",
+        "thresholdIsStrictAndCurrentIdentityRemainsRequired",
+        "actualGridAndViewModelUseStableCardAndVisitRatherThanNumericalSlot",
+    ), sdk=35),
+    UI + "ReferencePictureGestureTest": Required((
+        "bothEditionRoutesFitOnlyOnTheSecondGenuineReleaseNotCancelOrConsumedUp",
+        "bothEditionRoutesKeepSingleTapAndAllowSecondDragOrPinchInsteadOfFit",
+        "completedCandidateRequiresPlatformGapNearbyContactAndSamePointerKind",
+        "actualFullAndMiniReferenceOwnersDispatchTheSharedRecognizer",
+    ), sdk=35),
+    UI + "GalleryThumbnailOwnerTest": Required((
+        "actualOpenedPngRejectsEqualMtimeReplacementAndMalformedLatestSource",
+    ), sdk=35),
+    UI + "Issue659CatalogRoutingTest": Required((
+        "actualLabelsFollowCatalogOnSecondLanguageWithoutChangingEnumsOrSources",
+        "translatedSwipeShareStillCapturesItsActualWindowAnchorAndEachDistinctAction",
+    ), sdk=35),
+    UI + "LightingStudioDragTouchTest": Required((
+        "actualGestureRetainsFineBatchedAndReleaseOnlyDisplacement",
+    ), sdk=35),
+    UI + "PaletteRenameTest": Required((
+        "bothViewsShareTheHeaderAndTranslateCompactAndCards",
     ), sdk=35),
 }
 
