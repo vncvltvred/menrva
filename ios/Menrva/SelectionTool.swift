@@ -412,6 +412,7 @@ struct SelectionToolbar: View {
         let removable = joins && has
         FloatingToolbar(
             layout: ToolbarLayout(screenWidth: screenWidth, count: 8, roomy: buttonRoomy, narrow: buttonNarrow),
+            menuOpen: tool.popup != .none,
             onBackground: { tool.setPopup(.none) }
         ) {
             ForEach(SelectionKind.allCases, id: \.self) { kind in
@@ -536,6 +537,7 @@ private let savedDelete = Color(argb: 0xFFEE_4246)
 
 private struct SavedSelections: View {
     let tool: SelectionTool
+    @Environment(\.toolbarSurface) private var surface
     /// The row slid open, if one is.
     @State private var open: Int?
 
@@ -545,10 +547,10 @@ private struct SavedSelections: View {
             Text(verbatim: tr("Selections"))
                 .font(.system(size: 24, weight: .bold))
                 .tracking(-0.015 * 24)
-                .foregroundStyle(ToolbarInk.menuText)
+                .foregroundStyle(surface.menuText)
                 .lineLimit(1)
             Spacer(minLength: 0)
-            PcIconView(PcIcons.add, size: 40, color: ToolbarInk.menuText)
+            PcIconView(PcIcons.add, size: 40, color: surface.menuText)
                 .frame(width: 40, height: 36)
                 .contentShape(Rectangle())
                 .onTapGesture { tool.save() }

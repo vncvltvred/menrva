@@ -23,6 +23,7 @@ private let lineHeight: CGFloat = 1.193
 enum ToolbarInk {
     static var top: Color { themed(0xF721_2121, 0xF7F2_F2F2) }
     static var fill: Color { themed(0xF71E_1E1E, 0xF7F2_F2F2) }
+    static var opaque: Color { themed(0xFF1E_1E1E, 0xFFF2_F2F2) }
     static var segmentTrack: Color { themed(0xFF53_5353, 0xFFFF_FFFF) }
     static var segmentEdge: Color { themed(0xFF7E_7E7E, 0xFFEB_EBEB) }
     static var segmentText: Color { themed(0xFFC1_C1C1, 0xFF3B_3B3B) }
@@ -32,6 +33,60 @@ enum ToolbarInk {
     static var menuGroup: Color { themed(0xFF31_3131, 0xFFFF_FFFF) }
     static var menuLine: Color { themed(0xFF37_3737, 0xFFE2_E2E2) }
     static var menuText: Color { themed(0xFFC5_C5C5, 0xFF39_3939) }
+}
+
+/// Toolbar menus overlap the segment strip. Only the front surface should sample the canvas.
+enum ToolbarSurface: Equatable, EnvironmentKey {
+    case legacy, opaque, glass
+
+    static let defaultValue = ToolbarSurface.legacy
+
+    static var glassAvailable: Bool {
+#if compiler(>=6.2) && os(iOS) && !targetEnvironment(macCatalyst)
+        if #available(iOS 26.0, *) { return true }
+#endif
+        return false
+    }
+
+    static func resolve(
+        supportsGlass: Bool = ToolbarSurface.glassAvailable, reduceTransparency: Bool,
+        panelsSolid: Bool, behindMenu: Bool = false
+    ) -> ToolbarSurface {
+        if reduceTransparency || panelsSolid { return .opaque }
+        guard supportsGlass else { return .legacy }
+        return behindMenu ? .opaque : .glass
+    }
+
+    var menuText: Color { self == .glass ? .primary : ToolbarInk.menuText }
+}
+
+extension EnvironmentValues {
+    var toolbarSurface: ToolbarSurface {
+        get { self[ToolbarSurface.self] }
+        set { self[ToolbarSurface.self] = newValue }
+    }
+}
+
+/// One effect on the fitted shell. Keep the controls mounted when a menu opens or accessibility changes.
+private struct ToolbarGlass<S: Shape>: ViewModifier {
+    let surface: ToolbarSurface
+    let shape: S
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+#if compiler(>=6.2) && os(iOS) && !targetEnvironment(macCatalyst)
+        if #available(iOS 26.0, *) {
+            content
+                .glassEffect(surface == .glass ? .regular : .identity, in: shape)
+                .environment(\.toolbarSurface, surface)
+                .environment(\.colorScheme, Look.shared.light ? .light : .dark)
+        } else {
+            content
+        }
+#else
+        content
+#endif
+    }
 }
 
 /// A popover's width, and its groups' corners.
@@ -80,11 +135,17 @@ struct ToolbarLayout {
 /// `onBackground`.
 struct FloatingToolbar<Segments: View, Buttons: View>: View {
     let layout: ToolbarLayout
+    let menuOpen: Bool
     let onBackground: () -> Void
     @ViewBuilder let segments: () -> Segments
     @ViewBuilder let buttons: (CGFloat) -> Buttons
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.panelsSolid) private var panelsSolid
 
     var body: some View {
+        let surface = ToolbarSurface.resolve(
+            reduceTransparency: reduceTransparency, panelsSolid: panelsSolid, behindMenu: menuOpen
+        )
         let shape = RoundedRectangle(cornerRadius: toolbarCorner, style: .circular)
         VStack(spacing: 0) {
             HStack(spacing: segmentGap) {
@@ -101,18 +162,24 @@ struct FloatingToolbar<Segments: View, Buttons: View>: View {
         }
         .padding(16)
         .frame(width: layout.width, height: toolbarHeight)
-        .background(
-            shape.fill(
-                LinearGradient(
+        .background {
+            switch surface {
+            case .glass:
+                EmptyView()
+            case .opaque:
+                shape.fill(ToolbarInk.opaque)
+            case .legacy:
+                shape.fill(LinearGradient(
                     stops: [
                         .init(color: ToolbarInk.top, location: 0),
                         .init(color: ToolbarInk.fill, location: 0.12),
                     ],
                     startPoint: .top, endPoint: .bottom
-                )
-            )
-        )
+                ))
+            }
+        }
         .clipShape(shape)
+        .modifier(ToolbarGlass(surface: surface, shape: shape))
         .contentShape(shape)
         .onTapGesture(perform: onBackground)
         .offset(y: -toolbarBottom)
@@ -159,9 +226,12 @@ struct ToolbarButton: View {
     /// Held, it does this, and is not tapped.
     var onHold: (() -> Void)?
     let action: () -> Void
+    @Environment(\.toolbarSurface) private var surface
 
     var body: some View {
-        let tint = !enabled ? ToolbarInk.buttonDimmed : active ? Pc.accent : ToolbarInk.buttonText
+        let normal = surface == .glass ? Color.primary : ToolbarInk.buttonText
+        let dimmed = surface == .glass ? Color.secondary : ToolbarInk.buttonDimmed
+        let tint = !enabled ? dimmed : active ? Pc.accent : normal
         // icons centred 30 below the top, labels' capitals 50 below it; a name too long for the
         // button is made smaller to fit it, about its own middle
         ZStack(alignment: .top) {
@@ -169,7 +239,7 @@ struct ToolbarButton: View {
                 .offset(y: 30 - iconSize / 2)
             Text(verbatim: label)
                 .font(.system(size: labelSize))
-                .foregroundStyle(enabled ? ToolbarInk.buttonText : ToolbarInk.buttonDimmed)
+                .foregroundStyle(enabled ? normal : dimmed)
                 .lineLimit(1)
                 .minimumScaleFactor(0.5)
                 .frame(width: width - 1.5, height: labelSize * lineHeight)
@@ -208,15 +278,23 @@ struct ToolbarPopover<Content: View>: View {
     var width: CGFloat = toolbarMenuWidth
     let screenWidth: CGFloat
     @ViewBuilder let content: () -> Content
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.panelsSolid) private var panelsSolid
 
     var body: some View {
-        // frosted as the panels are: lighter over the white canvas, darker over the toolbar
-        Popover(width: width, arrowX: arrowX, fill: Look.shared.light ? ToolbarInk.menuFill : nil, corner: 26, side: .bottom) {
+        let surface = ToolbarSurface.resolve(reduceTransparency: reduceTransparency, panelsSolid: panelsSolid)
+        let shape = PopoverShape(side: .bottom, arrowX: arrowX, corner: 26)
+        let legacyFill: Color? = Look.shared.light ? ToolbarInk.menuFill : nil
+        Popover(
+            width: width, arrowX: shape.arrowX, fill: surface == .opaque ? Pc.popoverSolid : legacyFill,
+            corner: shape.corner, side: shape.side, drawsBackground: surface != .glass
+        ) {
             VStack(alignment: .leading, spacing: 0) {
                 content()
             }
             .padding(10)
         }
+        .modifier(ToolbarGlass(surface: surface, shape: shape))
         .contentShape(Rectangle())
         .onTapGesture {}
         .frame(width: screenWidth, height: bottom, alignment: .bottomLeading)
@@ -226,12 +304,13 @@ struct ToolbarPopover<Content: View>: View {
 
 struct ToolbarMenuTitle: View {
     let text: String
+    @Environment(\.toolbarSurface) private var surface
 
     var body: some View {
         Text(verbatim: text)
             .font(.system(size: 24, weight: .bold))
             .tracking(-0.015 * 24)
-            .foregroundStyle(ToolbarInk.menuText)
+            .foregroundStyle(surface.menuText)
             .lineLimit(1)
             .padding(.leading, 12)
             .frame(maxWidth: .infinity, minHeight: 40, maxHeight: 40, alignment: .leading)
@@ -242,11 +321,12 @@ struct ToolbarMenuTitle: View {
 struct ToolbarMenuLabel: View {
     let text: String
     var color: Color?
+    @Environment(\.toolbarSurface) private var surface
 
     var body: some View {
         Text(verbatim: text)
             .font(.system(size: 16))
-            .foregroundStyle(color ?? ToolbarInk.menuText)
+            .foregroundStyle(color ?? surface.menuText)
             .lineLimit(1)
     }
 }
