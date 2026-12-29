@@ -1,7 +1,9 @@
-//! Shell-facing composition of the actual mounted layer, selection and plugin
-//! controllers. The window owns one Frame/NativeFocus. Controllers retain
-//! their original serialized worker/gate ownership and terminal receipts.
+//! Shell-facing composition of the actual mounted layer, selection, plugin,
+//! and read-only paint/study controllers. The window owns one Frame/NativeFocus.
+//! Controllers retain their original serialized worker/gate ownership and receipts.
 
+#[cfg(feature = "native-viewport")]
+use crate::paint_controls::study_view::{Presentation as PaintPresentation, focus as paint};
 use crate::{
     focus_accessibility::{Control, EventStamp, FocusId, Origin, Scope},
     layer_focus_bridge::{self as layer_focus, LayerActivation, LayerMount, OpacityKey},
@@ -15,6 +17,11 @@ use crate::{
     selection_tool_focus, selection_tool_view as selection,
 };
 use std::{num::NonZeroU64, rc::Rc};
+
+#[cfg(feature = "native-viewport")]
+fn is_paint_panel(panel: Panel) -> bool {
+    matches!(panel, Panel::Colour | Panel::Brush | Panel::ScientificStudy)
+}
 
 /// The existing shell's measured work layout or explicit drawer. A covered
 /// modal retains only these logically mounted workspace controllers; it does
@@ -39,6 +46,8 @@ pub enum Action<S, P> {
     Selection(selection::Captured<S>),
     Layer(LayerActivation),
     Plugin(PluginActivation<P>),
+    #[cfg(feature = "native-viewport")]
+    Paint(paint::PaintActivation),
 }
 
 /// Holds the exact presentation-bound plugin request as a private witness.
@@ -64,6 +73,8 @@ pub enum Routed<S, P> {
     Selection(Activated<selection::Captured<S>>),
     Layer(Activated<LayerActivation>),
     Plugin(Activated<PluginActivation<P>>),
+    #[cfg(feature = "native-viewport")]
+    Paint(Activated<paint::PaintActivation>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,15 +114,41 @@ impl From<layer_focus::Error> for Error {
 /// Selection/plugin contributions are prepared once from a new actual View.
 pub enum Update<S, P> {
     Retain(Panel),
-    Selection { view: Rc<selection::View<S>>, tab_base: u32 },
-    Layers { mount: Rc<LayerMount>, contribution: Option<Contribution<LayerActivation>> },
-    Plugins { view: Rc<plugin::View<P>>, tab_base: u32 },
+    Selection {
+        view: Rc<selection::View<S>>,
+        tab_base: u32,
+    },
+    Layers {
+        mount: Rc<LayerMount>,
+        contribution: Option<Contribution<LayerActivation>>,
+    },
+    Plugins {
+        view: Rc<plugin::View<P>>,
+        tab_base: u32,
+    },
+    #[cfg(feature = "native-viewport")]
+    Paint(paint::Mounted),
 }
 
 enum Visual<S, P> {
-    Selection { stamp: PanelStamp, view: Rc<selection::View<S>> },
-    Layers { mount: Rc<LayerMount>, contributed: bool },
-    Plugins { stamp: PanelStamp, view: Rc<plugin::View<P>>, editor: Option<EditorPermit>, query_revision: u64 },
+    Selection {
+        stamp: PanelStamp,
+        view: Rc<selection::View<S>>,
+    },
+    Layers {
+        mount: Rc<LayerMount>,
+        contributed: bool,
+    },
+    Plugins {
+        stamp: PanelStamp,
+        view: Rc<plugin::View<P>>,
+        editor: Option<EditorPermit>,
+        query_revision: u64,
+    },
+    #[cfg(feature = "native-viewport")]
+    Paint {
+        view: Rc<paint::View>,
+    },
 }
 impl<S, P> Visual<S, P> {
     fn panel(&self) -> Panel {
@@ -119,12 +156,16 @@ impl<S, P> Visual<S, P> {
             Self::Selection { .. } => Panel::Tools,
             Self::Layers { .. } => Panel::Layers,
             Self::Plugins { .. } => Panel::Actions,
+            #[cfg(feature = "native-viewport")]
+            Self::Paint { view } => view.panel(),
         }
     }
     fn stamp(&self) -> PanelStamp {
         match self {
             Self::Selection { stamp, .. } | Self::Plugins { stamp, .. } => *stamp,
             Self::Layers { mount, .. } => mount.stamp(),
+            #[cfg(feature = "native-viewport")]
+            Self::Paint { view } => view.stamp(),
         }
     }
     fn contributed(&self) -> bool {
@@ -139,6 +180,8 @@ impl<S, P> Visual<S, P> {
         match self {
             Self::Layers { mount, .. } => mount.retire(),
             Self::Plugins { editor: Some(editor), .. } if !preserve_editor => editor.revoke(),
+            #[cfg(feature = "native-viewport")]
+            Self::Paint { view } => view.retire(),
             _ => {}
         }
     }
@@ -220,6 +263,41 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
         shell: Vec<Control>,
         updates: Vec<Update<S, P>>,
     ) -> Result<Retirement, Error> {
+        self.reconcile_inner(
+            surface,
+            scope,
+            shell,
+            updates,
+            #[cfg(feature = "native-viewport")]
+            None,
+        )
+    }
+
+    /// Read-only paint and study panels share one source Presentation. Unlike
+    /// a label/tab comparison, the exact retained source can establish that a
+    /// view has not been retired by a local action, new publication, or worker
+    /// state change. Call after the actual host has validated this source.
+    /// The renderer and activation still perform their own fresh Host checks.
+    #[cfg(feature = "native-viewport")]
+    pub fn reconcile_with_paint(
+        &mut self,
+        surface: Surface,
+        scope: Scope,
+        shell: Vec<Control>,
+        updates: Vec<Update<S, P>>,
+        presentation: &PaintPresentation,
+    ) -> Result<Retirement, Error> {
+        self.reconcile_inner(surface, scope, shell, updates, Some(presentation))
+    }
+
+    fn reconcile_inner(
+        &mut self,
+        surface: Surface,
+        scope: Scope,
+        shell: Vec<Control>,
+        updates: Vec<Update<S, P>>,
+        #[cfg(feature = "native-viewport")] paint_source: Option<&PaintPresentation>,
+    ) -> Result<Retirement, Error> {
         self.valid = false;
         // Fail closed immediately for old local gestures if layout or panel
         // admission changes. A mere retain-only workspace repaint preserves
@@ -234,6 +312,13 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
             .iter()
             .filter_map(|update| if let Update::Layers { mount, .. } = update { Some(Rc::clone(mount)) } else { None })
             .collect();
+        #[cfg(feature = "native-viewport")]
+        let incoming_paint: Vec<_> = updates
+            .iter()
+            .filter_map(
+                |update| if let Update::Paint(mounted) = update { Some(Rc::clone(&mounted.view)) } else { None },
+            )
+            .collect();
         let mut plans = Vec::new();
         let mut mounts = Vec::new();
         let mut seen = Vec::new();
@@ -244,6 +329,8 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
                     Update::Selection { .. } => Panel::Tools,
                     Update::Layers { .. } => Panel::Layers,
                     Update::Plugins { .. } => Panel::Actions,
+                    #[cfg(feature = "native-viewport")]
+                    Update::Paint(mounted) => mounted.view.panel(),
                 };
                 if !surface.contains(panel) {
                     return Err(Error::Hidden(panel));
@@ -264,6 +351,10 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
                                 return Err(Error::Replaced(panel));
                             }
                             Visual::Plugins { editor: Some(permit), .. } if !permit.is_live() => {
+                                return Err(Error::Replaced(panel));
+                            }
+                            #[cfg(feature = "native-viewport")]
+                            Visual::Paint { view } if !paint_source.is_some_and(|p| view.current(p)) => {
                                 return Err(Error::Replaced(panel));
                             }
                             _ => {}
@@ -353,6 +444,26 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
                         mounts.push(Mount::Publish(c));
                         plans.push(Plan::Publish(Visual::Plugins { stamp, view, editor, query_revision }));
                     }
+                    #[cfg(feature = "native-viewport")]
+                    Update::Paint(paint::Mounted { view, contribution }) => {
+                        let stamp = view.stamp();
+                        if !is_paint_panel(panel) || !paint_source.is_some_and(|p| view.current(p)) {
+                            return Err(Error::Replaced(panel));
+                        }
+                        if self.visual(panel).is_some_and(|v| v.stamp() == stamp) {
+                            return Err(Error::Replaced(panel));
+                        }
+                        if contribution.panel() != panel || contribution.stamp() != stamp {
+                            return Err(Error::MissingContribution);
+                        }
+                        if contribution.scope() != Scope::Workspace {
+                            return Err(Error::WrongScope(panel));
+                        }
+                        // Transfer the original non-cloneable PaintActivation
+                        // once; no reprojecting the button from its display ID.
+                        mounts.push(Mount::Publish(contribution.map_activation(Action::Paint)));
+                        plans.push(Plan::Publish(Visual::Paint { view }));
+                    }
                 }
             }
             self.frame.reconcile(scope, shell, mounts)?;
@@ -369,6 +480,10 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
             }
             for mount in incoming_layers {
                 mount.retire();
+            }
+            #[cfg(feature = "native-viewport")]
+            for view in incoming_paint {
+                view.retire();
             }
             self.fail_closed();
             return Err(error);
@@ -425,6 +540,16 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
         }
         if let Some(Visual::Plugins { view, .. }) = self.visual(Panel::Actions) { Some(view) } else { None }
     }
+    /// Only the active, reconciled native paint/study view may be rendered.
+    /// A caller still supplies the matching Host and installed BoundPanel.
+    #[cfg(feature = "native-viewport")]
+    pub fn paint(&self, panel: Panel) -> Option<Rc<paint::View>> {
+        if !self.exposed() {
+            return None;
+        }
+        if let Some(Visual::Paint { view }) = self.visual(panel) { Some(Rc::clone(view)) } else { None }
+    }
+
     pub fn plugin_editor(&self) -> Option<EditorPermit> {
         if !self.exposed() {
             return None;
@@ -482,6 +607,10 @@ impl<S: Copy + Eq, P: Copy + Eq> MountedPanels<S, P> {
             }
             Action::Plugin(action) if panel == Panel::Actions => {
                 Ok(Routed::Plugin(Activated { panel, stamp, control, action }))
+            }
+            #[cfg(feature = "native-viewport")]
+            Action::Paint(action) if is_paint_panel(panel) => {
+                Ok(Routed::Paint(Activated { panel, stamp, control, action }))
             }
             _ => Err(Error::Replaced(panel)),
         }
