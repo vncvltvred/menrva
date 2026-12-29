@@ -453,11 +453,13 @@ normal app is working, Graphics Recovery is also available in Advanced settings.
    for diagnosis.
 2. Turn on **Defer GPU warm-up** if the app fails before an artwork is opened.
 3. If the driver still crashes, try the opt-in **GPU compatibility profile
-   (conservative rendering)**. It avoids some compute-heavy GPU paths using
-   simpler rendering paths where available; some features may be unavailable and
-   drawing or display may be slower. This is not a CPU-only renderer, nor a
-   guarantee that every graphics driver will work. The recovery screen may
-   suggest trying the profile after repeated recorded driver crashes on the
+   (conservative rendering)**. It disables the storage-buffer compute paths used
+   by some brushes and canvas operations, using existing simpler GPU rendering
+   paths where supported. Graphics capabilities are reduced and GPU-compute
+   plugins are unavailable. Presentation falls back to standard sRGB and FIFO
+   display pacing; drawing or display may be slower. This is not a CPU-only
+   renderer, nor a guarantee that every graphics driver will work. The recovery
+   screen may suggest trying the profile after repeated recorded driver crashes on the
    current system; only you can enable it.
 4. Save recovery settings. Save and close any open artwork first if the normal
    app is still running. From App info, force stop the app and reopen its usual
