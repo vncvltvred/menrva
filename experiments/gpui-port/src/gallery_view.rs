@@ -2256,6 +2256,82 @@ mod tests {
     }
 
     #[test]
+    fn same_folder_browse_rejects_foreign_readback_without_spending_its_permit() -> io::Result<()> {
+        use browse::{BrowseKey, BrowseRoster};
+
+        let root = Root::new()?;
+        let dir = root.0.canonicalize()?;
+        let member = root.art("ink", "Ink")?;
+        preview(&member, 135)?;
+        let browse = || BrowseOrigin::accept(&dir).map(GalleryView::browse).map_err(|_| io::Error::other("choice"));
+        let snapshot = |name: &str| -> io::Result<_> {
+            let path = member.join(name);
+            Ok((Stamp::file(fs::symlink_metadata(&path)?), fs::read(path)?))
+        };
+        let marker = snapshot("artwork.json")?;
+        let png = snapshot("thumbnail.png")?;
+
+        for retire_first in [false, true] {
+            let mut original = browse()?;
+            let mut replacement = browse()?;
+            // Both scans finished against the same folder. The foreign result
+            // must leave the original pending scan on the replacement intact.
+            let foreign = original.refresh().read();
+            let local = replacement.refresh().read();
+            assert!(!replacement.publish(foreign));
+            assert_eq!(replacement.state(), State::Loading);
+            assert_eq!(replacement.count(), 0);
+            assert!(replacement.publish(local));
+            assert_eq!(replacement.state(), State::Ready);
+            assert_eq!(replacement.count(), 1);
+            refresh(&mut original);
+
+            let stale = next(&mut original)?.read();
+            let current = next(&mut replacement)?;
+            assert_ne!(stale.token, current.token);
+            assert!(matches!(
+                &stale.content,
+                Some((review, Observation::File(_), Preview::Ready(pixels)))
+                    if review.id() == current.row.id() && pixels.rgba == [135, 45, 67, 255]
+            ));
+            let old_permit = original.busy.clone();
+            let permit = Arc::downgrade(&current.permit);
+            assert!(!stale.token.page.load(Ordering::Acquire));
+            if retire_first {
+                drop(original);
+            }
+            assert_eq!(stale.token.page.load(Ordering::Acquire), retire_first);
+            assert!(!replacement.publish_thumbnail(stale));
+            assert!(old_permit.upgrade().is_none());
+            assert!(!current.cancelled());
+            assert!(replacement.busy.ptr_eq(&permit));
+            assert!(replacement.next_thumbnail().is_none());
+            assert!(
+                replacement.cells.first().is_some_and(|c| matches!(c.preview, Preview::Pending) && c.review.is_none())
+            );
+
+            let reply = current.read();
+            assert!(replacement.next_thumbnail().is_none());
+            assert!(replacement.publish_thumbnail(reply));
+            assert!(permit.upgrade().is_none());
+            assert!(replacement.next_thumbnail().is_none());
+            let row = replacement.rows().next().ok_or_else(|| io::Error::other("row missing"))?;
+            assert!(matches!(row.preview, Preview::Ready(p)
+                if (p.width, p.height) == (1, 1) && p.rgba == [135, 45, 67, 255]));
+            assert!(!row.selected && !row.can_open);
+            let roster =
+                BrowseRoster::capture(&replacement, false, false, false).ok_or_else(|| io::Error::other("roster"))?;
+            assert!(roster.resolve(&roster, &BrowseKey::Control("gallery-open")).is_none());
+        }
+
+        assert_eq!(snapshot("artwork.json")?, marker);
+        assert_eq!(snapshot("thumbnail.png")?, png);
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(fs::read_dir(&member)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn scan_generation_cancel_failure_and_read_only_source() -> io::Result<()> {
         let root = Root::new()?;
         let mut view = root.view();
