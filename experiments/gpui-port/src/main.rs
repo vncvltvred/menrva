@@ -972,6 +972,40 @@ impl Studio {
             Err(_) => div().id("dock-error").role(Role::Alert).child("Workspace unavailable").into_any_element(),
         }
     }
+    fn install_frame(
+        &mut self,
+        status: Status,
+        dock: &DockPlan,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (bool, Vec<settings::Row>) {
+        let plan = dock.layout_plan();
+        let live = matches!(status, Status::Connected);
+        #[cfg(feature = "native-viewport")]
+        self.refresh_tools(_window);
+        let mut entries = self
+            .nav
+            .controls(self.owner, self.focus.scope(), plan, live, &self.tools, |panel| self.availability(panel));
+        let settings_rows =
+            if self.nav.feature == Some(Panel::Settings) { self.settings.rows(self.owner, dock) } else { Vec::new() };
+        entries.extend(settings_rows.iter().map(|r| r.control.clone()));
+        #[cfg(all(feature = "native-viewport", unix))]
+        if status == Status::Disconnected && self.nav.feature.is_none() {
+            entries.extend(studio_shell::launch::Action::ALL.map(|action| action.control(self.owner)));
+        }
+        #[cfg(feature = "native-viewport")]
+        self.register_panels(dock, &mut entries);
+        self.frame = self.frame.saturating_add(1);
+        #[cfg(feature = "native-viewport")]
+        self.project_menu(_window, &mut entries);
+        #[cfg(feature = "native-viewport")]
+        self.project_search(_window, &mut entries);
+        #[cfg(all(feature = "native-viewport", unix))]
+        let installed = self.install_panels(dock, entries, _window, cx);
+        #[cfg(not(all(feature = "native-viewport", unix)))]
+        let installed = self.focus.replace_frame(self.frame, entries, cx).is_ok();
+        (installed, settings_rows)
+    }
 }
 
 impl Render for Studio {
@@ -997,35 +1031,36 @@ impl Render for Studio {
         };
         let plan = dock.layout_plan();
         let geometry = ControlGeometry::for_body(dock.context().width, dock.context().height);
-        let status = self.status();
-        let live = matches!(status, Status::Connected);
-        #[cfg(feature = "native-viewport")]
-        self.refresh_tools(window);
-        let mut entries = self
-            .nav
-            .controls(self.owner, self.focus.scope(), plan, live, &self.tools, |panel| self.availability(panel));
-        let settings_rows =
-            if self.nav.feature == Some(Panel::Settings) { self.settings.rows(self.owner, &dock) } else { Vec::new() };
-        entries.extend(settings_rows.iter().map(|r| r.control.clone()));
-        #[cfg(all(feature = "native-viewport", unix))]
-        if status == Status::Disconnected && self.nav.feature.is_none() {
-            entries.extend(studio_shell::launch::Action::ALL.map(|action| action.control(self.owner)));
-        }
-        #[cfg(feature = "native-viewport")]
-        self.register_panels(&dock, &mut entries);
         let before = self.focus.focused();
-        self.frame = self.frame.saturating_add(1);
-        #[cfg(feature = "native-viewport")]
-        self.project_menu(window, &mut entries);
-        #[cfg(feature = "native-viewport")]
-        self.project_search(window, &mut entries);
+        let status = self.status();
+        let (installed, settings_rows) = self.install_frame(status, &dock, window, cx);
         #[cfg(all(feature = "native-viewport", unix))]
-        let installed = self.install_panels(&dock, entries, window, cx);
-        #[cfg(not(all(feature = "native-viewport", unix)))]
-        let installed = self.focus.replace_frame(self.frame, entries, cx).is_ok();
+        let (status, installed, settings_rows) = {
+            // Layer or Study validation can synchronously revoke the device
+            // while installing the frame. Invalidate its focus stamp before
+            // exposing any controls. A stopped link admits no further reads.
+            let current = self.status();
+            if current != status {
+                self.focus.cancel();
+                self.canvas_observers = None;
+                let (ok, rows) = self.install_frame(current, &dock, window, cx);
+                cx.notify();
+                (current, ok, rows)
+            } else {
+                (status, installed, settings_rows)
+            }
+        };
         if !installed {
             self.deactivate();
-            return div().id("focus-error").role(Role::Alert).child("Studio focus unavailable").into_any_element();
+            return div()
+                .id("focus-error")
+                .role(Role::Alert)
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().child("Studio focus unavailable"))
+                .child(self.footer(status, width, window))
+                .into_any_element();
         }
         if self.focus.scope() != Scope::Workspace {
             self.unmount_lists();

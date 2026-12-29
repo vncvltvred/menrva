@@ -702,6 +702,41 @@ mod tests {
     }
 
     #[test]
+    fn panel_device_loss_replaces_the_canvas_binding_and_status_together() -> Check {
+        use crate::registry::{Registry, Route};
+        use menrva_gpui_experiment::focus_accessibility::Origin;
+        let owner = OwnerEpoch(std::num::NonZeroU64::MIN);
+        let nav = Navigation::default();
+        let plan = nav.plan(1400., 800.).0;
+        let rows = |status| {
+            nav.controls(owner, Scope::Workspace, plan, status == Status::Connected, &[], |_| Availability::Available)
+        };
+        let mut gate = Gate::default();
+        gate.measured(Ok(Some(bounds()?)));
+        assert!(gate.painted());
+        let projected = gate.status();
+        let mut focus = Registry::default();
+        focus.set_active(true);
+        focus.replace_frame(1, rows(projected), |c| c.id).map_err(|_| "connected")?;
+        let old = focus.stamp();
+        let canvas = canvas(owner);
+        assert!(matches!(focus.request_focus(old, canvas, Origin::Pointer), Route::Focus(_)));
+        gate.stop("Layer renderer lost");
+        let current = gate.status();
+        assert_ne!(projected, current);
+        focus.cancel();
+        focus.replace_frame(2, rows(current), |c| c.id).map_err(|_| "stopped")?;
+        assert!(focus.binding(canvas).is_none());
+        assert_ne!(focus.focused(), Some(canvas));
+        assert!(!focus.current(old));
+        let footer = StatusText::new(current, None, None, None, true);
+        assert_eq!(footer.leading, "Canvas stopped");
+        assert!(footer.description.contains("Layer renderer lost"));
+        assert_eq!(gate.admission(true, true).focus, Focus::Inactive);
+        Ok(())
+    }
+
+    #[test]
     fn blocked_or_fatal_actions_never_enable_admission() -> Check {
         let mut gate = Gate::default();
         gate.measured(Err(GeometryError::TooLarge));
