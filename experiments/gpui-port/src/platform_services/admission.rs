@@ -112,9 +112,11 @@ pub struct Stale;
 /// admission. Dropping the owning window revokes even queued completions.
 #[must_use]
 pub struct Held<K, T> {
+    // Rust drops fields in declaration order. Keep the reservation alive
+    // throughout payload cleanup, including rejected or cancelled stages.
+    value: T,
     revision: Revision<K>,
     cancelled: Arc<AtomicBool>,
-    value: T,
 }
 
 impl<K, T> Held<K, T> {
