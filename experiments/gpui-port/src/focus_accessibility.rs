@@ -318,6 +318,22 @@ impl FocusModel {
         self.move_focus(Some(id), origin)
     }
 
+    /// The registry has just mounted the first complete frame of this exact
+    /// modal. Preserve its already-chosen logical initial target even if the
+    /// OS window deactivated before that frame. This is lifecycle state only:
+    /// native request/activation/key admission still requires an active window.
+    pub(crate) fn mount_modal_initial(&mut self, stamp: EventStamp, owner: OwnerEpoch, id: FocusId) -> Decision {
+        if self.boundary == u64::MAX
+            || self.stamp() != stamp
+            || self.scope() != Scope::Modal(owner)
+            || id.owner != owner
+            || self.eligible(id).is_none()
+        {
+            return Decision::Handled;
+        }
+        self.move_focus(Some(id), Origin::Keyboard)
+    }
+
     /// An OS blur interrupts held keys, including a down/up pair that straddles refocus.
     /// The logical target is retained for native restoration, but cannot receive input while inactive.
     pub fn set_window_active(&mut self, active: bool) {
@@ -538,6 +554,33 @@ mod tests {
             shortcut: Some(Shortcut { scope, repeatable }),
             ..down(Key::Other)
         }
+    }
+
+    #[test]
+    fn inactive_modal_initial_lifecycle_does_not_weaken_native_input_admission() {
+        let mut focus = model();
+        let mut controls = nodes();
+        let foreign = id(WORKSPACE, 42);
+        controls.push(control(foreign, Scope::Modal(MODAL), Role::Button, "Foreign owner", 40));
+        assert_eq!(focus.replace_controls(2, controls), Ok(Decision::Focus(Some(LAYOUT))));
+        assert_eq!(focus.open_modal(MODAL, None), Decision::Focus(Some(SEARCH)));
+        let active = focus.stamp();
+        focus.set_window_active(false);
+        let stamp = focus.stamp();
+        assert_eq!(focus.mount_modal_initial(active, MODAL, APPLY), Decision::Handled);
+        assert_eq!(focus.mount_modal_initial(stamp, NESTED, INNER), Decision::Handled);
+        assert_eq!(focus.mount_modal_initial(stamp, MODAL, foreign), Decision::Handled);
+        assert_eq!(focus.mount_modal_initial(stamp, MODAL, APPLY), Decision::Focus(Some(APPLY)));
+        assert!(!focus.focus_visible(APPLY));
+        assert_eq!(focus.request_focus(stamp, SEARCH, Origin::Assistive), Decision::Handled);
+        assert_eq!(focus.activate(stamp, APPLY, Origin::Assistive), Decision::Handled);
+        assert_eq!(focus.key_down(down(Key::Enter), true), Decision::Handled);
+        assert_eq!(focus.key_up(Key::Enter, Modifiers::default()), Decision::Handled);
+        focus.set_window_active(true);
+        assert_eq!(focus.focused(), Some(APPLY));
+        assert!(focus.focus_visible(APPLY));
+        assert_eq!(focus.mount_modal_initial(stamp, MODAL, SEARCH), Decision::Handled);
+        assert_eq!(focus.close_modal(MODAL), Decision::Focus(Some(LAYOUT)));
     }
 
     #[test]

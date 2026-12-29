@@ -256,14 +256,18 @@ impl<H: Clone + Eq> Registry<H> {
         if previous_target != self.focused() || previous_handle.as_ref() != self.focused_handle() {
             self.pressed.clear();
         }
-        // A modal may open before its subtree mounts. Admit its requested initial
-        // control on the first complete frame, never later if unavailable.
+        // A modal may open before its subtree mounts. Install its logical
+        // initial target on the first complete frame, including while inactive,
+        // so the host cursor and later native restoration agree. Never retry
+        // a target that was unavailable on that first frame.
         if let Some((owner, id)) = self.initial_focus.take()
             && self.scope() == Scope::Modal(owner)
             && self.binding(id).is_some_and(|b| b.handle.is_some())
         {
-            let decision = self.model.request_focus(self.stamp(), id, Origin::Keyboard);
-            return Ok(self.route(decision));
+            let initial = self.model.mount_modal_initial(self.stamp(), owner, id);
+            if matches!(initial, Decision::Focus(_)) {
+                return Ok(self.route(initial));
+            }
         }
         Ok(self.route(decision))
     }
@@ -808,6 +812,86 @@ mod tests {
         assert_eq!(registry.close_modal(registry.stamp(), MODAL), Route::Consume);
         assert_eq!(registry.close_modal(registry.stamp(), INNER), Route::Focus(Some(APPLY)));
         assert_eq!(registry.close_modal(registry.stamp(), MODAL), Route::Focus(Some(FIRST)));
+    }
+
+    #[test]
+    fn inactive_first_frame_keeps_modal_initial_target_and_exact_covered_focus_restoration() {
+        let mut registry = Registry::default();
+        let controls = nodes().into_iter().filter(|c| c.scope == Scope::Workspace).collect();
+        assert_eq!(registry.replace_frame(1, controls, handle), Ok(Route::Focus(Some(FIRST))));
+        let workspace_stamp = registry.stamp();
+        assert_eq!(registry.request_focus(workspace_stamp, CANVAS, Origin::Keyboard), Route::Focus(Some(CANVAS)));
+        assert_eq!(
+            registry.key_down(workspace_stamp, Some(&102), "space", down(Key::Space), true),
+            Route::Owner(CANVAS)
+        );
+        assert_eq!(registry.open_modal(workspace_stamp, MODAL, Some(APPLY)), Route::Focus(None));
+        let opened = registry.stamp();
+        registry.set_active(false);
+        assert_eq!(registry.replace_frame(2, nodes(), handle), Ok(Route::Focus(Some(APPLY))));
+        let inactive = registry.stamp();
+        assert_eq!(registry.focused(), Some(APPLY));
+        assert_eq!(registry.focused_handle(), Some(&202));
+        assert!(!registry.active());
+        assert!(registry.binding(APPLY).is_some_and(|b| !b.focus_visible));
+        assert!(registry.binding(CANVAS).is_none());
+        assert_eq!(registry.request_focus(inactive, SEARCH, Origin::Assistive), Route::Consume);
+        assert_eq!(registry.pointer_or_assistive(inactive, APPLY, Origin::Assistive), Route::Consume);
+        assert_eq!(registry.key_down(inactive, Some(&202), "enter", down(Key::Enter), true), Route::Consume);
+        assert_eq!(registry.key_up(inactive, Some(&202), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.close_modal(inactive, MODAL), Route::Consume);
+
+        registry.set_active(true);
+        let active = registry.stamp();
+        assert_eq!(registry.focused(), Some(APPLY));
+        assert_eq!(registry.focused_handle(), Some(&202));
+        assert!(registry.binding(APPLY).is_some_and(|b| b.focus_visible));
+        assert_eq!(registry.pointer_or_assistive(opened, APPLY, Origin::Assistive), Route::Consume);
+        assert_eq!(registry.pointer_or_assistive(inactive, APPLY, Origin::Assistive), Route::Consume);
+        assert_eq!(registry.key_up(active, Some(&202), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.close_modal(active, MODAL), Route::Focus(Some(CANVAS)));
+        let returned = registry.stamp();
+        assert_eq!(registry.focused_handle(), Some(&102));
+        assert_eq!(registry.key_up(returned, Some(&102), "space", Key::Space, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.pointer_or_assistive(workspace_stamp, CANVAS, Origin::Assistive), Route::Consume);
+    }
+
+    #[test]
+    fn inactive_first_frame_initial_never_retries_after_unavailable_or_retired_target() {
+        for first_available in [true, false] {
+            let mut registry = Registry::default();
+            let controls = nodes().into_iter().filter(|c| c.scope == Scope::Workspace).collect();
+            assert_eq!(registry.replace_frame(1, controls, handle), Ok(Route::Focus(Some(FIRST))));
+            assert_eq!(registry.open_modal(registry.stamp(), MODAL, Some(APPLY)), Route::Focus(None));
+            registry.set_active(false);
+            let mut controls = nodes();
+            if !first_available {
+                for c in &mut controls {
+                    if c.id == APPLY {
+                        c.enabled = false;
+                    }
+                }
+            }
+            assert_eq!(
+                registry.replace_frame(2, controls, handle),
+                Ok(Route::Focus(Some(if first_available { APPLY } else { SEARCH })))
+            );
+            assert_eq!(
+                registry.replace_frame(3, nodes().into_iter().filter(|c| c.id != APPLY).collect(), handle),
+                Ok(Route::Focus(Some(SEARCH)))
+            );
+            // The original native handle was retired; a new handle under the
+            // same still-mounted logical modal cannot steal initial focus.
+            assert_eq!(registry.replace_frame(4, nodes(), |c| handle(c) + 1000), Ok(Route::Focus(Some(SEARCH))));
+            assert!(registry.binding(APPLY).is_some_and(|b| b.handle == Some(1202)));
+            registry.set_active(true);
+            let stamp = registry.stamp();
+            assert_eq!(registry.focused(), Some(SEARCH));
+            assert_eq!(registry.focused_handle(), Some(&201));
+            assert_eq!(registry.key_up(stamp, Some(&202), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+            assert_eq!(registry.focused(), Some(SEARCH));
+            assert_eq!(registry.close_modal(stamp, MODAL), Route::Focus(Some(FIRST)));
+        }
     }
 
     #[test]
