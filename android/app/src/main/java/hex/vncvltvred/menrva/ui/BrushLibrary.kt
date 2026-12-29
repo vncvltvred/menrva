@@ -488,7 +488,7 @@ fun BrushLibrary(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier,
             Modifier.weight(1f).clipToBounds().nestedScroll(searchScroll)
                 .onGloballyPositioned { listsOrigin = it.positionInWindow() }
                 .pointerInput(Unit) {
-                    awaitLibraryPinch({ listsOrigin }, { zoom, _ -> pinched = zoom }) { zoom, _ ->
+                    awaitLibraryPinch({ listsOrigin }, { zoom, _, _ -> pinched = zoom }, onRetire = { pinched = null }) { zoom, _ ->
                         pinched = null
                         if (zoom <= PINCH_TO_LIBRARIES) {
                             brushMenu = null
@@ -1423,37 +1423,70 @@ private const val PINCH_SHOWN_MOST = 1.05f
  */
 private suspend fun PointerInputScope.awaitLibraryPinch(
     origin: () -> Offset,
-    onPinch: (Float, Offset) -> Unit,
+    onPinch: (Float, Offset, Boolean) -> Unit,
+    onRetire: () -> Unit = {},
     onLet: (Float, Offset) -> Unit,
 ) {
     awaitEachGesture {
         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         var zoom = 1f
         var at: Offset? = null
-        while (true) {
-            val event = awaitPointerEvent(PointerEventPass.Initial)
-            val down = event.changes.count { it.pressed }
-            val pinching = at
-            if (down >= 2) {
-                zoom *= event.calculateZoom()
-                val centre = event.calculateCentroid(useCurrent = true)
-                val now = if (centre.isSpecified) origin() + centre else pinching ?: origin()
-                at = now
-                onPinch(zoom, now)
-                event.changes.forEach { it.consume() }
-            } else if (pinching != null) {
-                event.changes.forEach { it.consume() }
-                onLet(zoom, pinching)
-                var rest = event
-                while (rest.changes.any { it.pressed }) {
-                    rest = awaitPointerEvent(PointerEventPass.Initial)
-                    rest.changes.forEach { it.consume() }
+        try {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Initial)
+                val down = event.changes.count { it.pressed }
+                val pinching = at
+                if (down >= 2) {
+                    if (event.changes.any { it.isConsumed }) break
+                    zoom *= event.calculateZoom()
+                    val centre = event.calculateCentroid(useCurrent = true)
+                    val now = if (centre.isSpecified) origin() + centre else pinching ?: origin()
+                    at = now
+                    onPinch(zoom, now, pinching == null)
+                    event.changes.forEach { it.consume() }
+                } else if (pinching != null) {
+                    // A platform cancel can arrive as an already consumed lift.
+                    // It retires the gesture, never opens a library.
+                    val released = event.changes.none { !it.pressed && it.isConsumed }
+                    event.changes.forEach { it.consume() }
+                    if (released) onLet(zoom, pinching)
+                    var rest = event
+                    while (rest.changes.any { it.pressed }) {
+                        rest = awaitPointerEvent(PointerEventPass.Initial)
+                        rest.changes.forEach { it.consume() }
+                    }
+                    break
+                } else if (down == 0) {
+                    break
                 }
-                break
-            } else if (down == 0) {
-                break
             }
+        } finally {
+            onRetire()
         }
+    }
+}
+
+internal fun libraryCardPinchTarget(id: ULong?, zoom: Float, current: Boolean, exists: (ULong) -> Boolean): ULong? =
+    id?.takeIf { current && zoom > PINCH_TO_LIBRARY && exists(it) }
+
+/** Keep the first visible card's stable ID, never its current numerical position. */
+internal fun Modifier.libraryCardPinch(
+    visit: Any, origin: () -> Offset, owns: () -> Boolean,
+    cardAt: (Offset) -> ULong?, contains: (ULong) -> Boolean,
+    onShown: (ULong?, Float) -> Unit, onOpen: (ULong) -> Unit,
+): Modifier = pointerInput(visit) {
+    var card: ULong? = null
+    fun retire() {
+        card = null
+        onShown(null, 1f)
+    }
+    awaitLibraryPinch(origin, { zoom, at, first ->
+        if (first) card = if (owns()) cardAt(at) else null
+        if (owns()) onShown(card, zoom) else retire()
+    }, onRetire = ::retire) { zoom, _ ->
+        val target = libraryCardPinchTarget(card, zoom, owns(), contains)
+        retire()
+        target?.let(onOpen)
     }
 }
 
@@ -1473,19 +1506,26 @@ private val CardBrushRows = ((CardHeight - 47.dp) / (CardBrushHeight + 2.dp)).to
 @Composable
 private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, floating: FloatingFrame?) {
     val showing = vm.showingLibraries
+    val session = vm.session
+    val visit = vm.libraryCardsVisit
+    val libraries = vm.brushLibraries
+    val gestureHost = remember(session, visit) { Any() }
+    fun ownsCards(): Boolean = session != null && vm.session === session && vm.libraryCardsVisit === visit &&
+        vm.showingLibraries && if (floating == null) vm.panel == hex.vncvltvred.menrva.canvas.Panel.BRUSHES
+        else vm.floatingWindow(hex.vncvltvred.menrva.core.FloatingPanel.BRUSHES) != null
     var titleMenu by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
     var cardMenu by remember { mutableStateOf<ULong?>(null) }
     // what the cards' menus hang from, while each is in the grid; when the one opening was asked for
     // (uptime ms: its hold)
-    val cardAnchors = remember { mutableStateMapOf<Int, MenuAnchor>() }
+    val cardAnchors = remember(session, visit) { mutableStateMapOf<ULong, MenuAnchor>() }
     val cardAsked = remember { longArrayOf(0L) }
-    // the cards where they show and the grid's corner (window pixels); two fingers pinching out:
-    // the card they began on, and how far they have gone
-    val cardBounds = remember { mutableStateMapOf<Int, Rect>() }
-    var gridOrigin by remember { mutableStateOf(Offset.Zero) }
-    var pinchedCard by remember { mutableStateOf<Int?>(null) }
-    var cardZoom by remember { mutableFloatStateOf(1f) }
+    // Bounds and visual translation follow the identity of a composed card,
+    // with a placement owner so retirement cannot erase a replacement's bounds.
+    val cardBounds = remember(session, visit) { mutableStateMapOf<ULong, Pair<Any, Rect>>() }
+    var gridOrigin by remember(session, visit) { mutableStateOf(Offset.Zero) }
+    var pinchedCard by remember(session, visit) { mutableStateOf<ULong?>(null) }
+    var cardZoom by remember(session, visit) { mutableFloatStateOf(1f) }
     Popover(floating?.width ?: LibraryWidth, arrowX, modifier, side = if (floating != null) ArrowSide.NONE else ArrowSide.TOP) {
         floating?.let { FloatingTop(it) }
         val renaming = !showing && vm.renamingLibrary == vm.libraryInUse
@@ -1546,35 +1586,37 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
         if (showing) {
             LazyVerticalGrid(
                 GridCells.Fixed(2),
-                Modifier.weight(1f, fill = floating != null).onGloballyPositioned { gridOrigin = it.positionInWindow() }.pointerInput(Unit) {
-                    // two fingers pinched out on a card: it grows with them, and let go far enough apart it opens
-                    awaitLibraryPinch({ gridOrigin }, { zoom, at ->
-                        if (pinchedCard == null) pinchedCard = cardBounds.entries.firstOrNull { it.value.contains(at) }?.key
-                        cardZoom = zoom
-                    }) { zoom, _ ->
-                        val card = pinchedCard
-                        pinchedCard = null
-                        cardZoom = 1f
-                        if (zoom > PINCH_TO_LIBRARY && card != null) vm.brushLibraries.getOrNull(card)?.let { vm.openLibrary(it.id) }
-                    }
-                },
+                Modifier.weight(1f, fill = floating != null).onGloballyPositioned { gridOrigin = it.positionInWindow() }
+                    .libraryCardPinch(
+                        visit, { gridOrigin }, ::ownsCards,
+                        cardAt = { at -> cardBounds.entries.singleOrNull { it.value.second.contains(at) }?.key },
+                        contains = { id -> vm.brushLibraries.any { it.id == id } },
+                        onShown = { card, zoom -> pinchedCard = card; cardZoom = zoom },
+                        onOpen = vm::openLibrary,
+                    ),
                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(CardGap),
                 verticalArrangement = Arrangement.spacedBy(CardGap),
                 flingBehavior = rememberScrollFling(),
                 overscrollEffect = rememberScrollEdges(),
             ) {
-                items(vm.brushLibraries.size) { i ->
-                    val library = vm.brushLibraries[i]
-                    androidx.compose.runtime.DisposableEffect(i) { onDispose { cardBounds.remove(i) } }
-                    val anchor = remember { MenuAnchor() }
-                    androidx.compose.runtime.DisposableEffect(i, anchor) {
-                        cardAnchors[i] = anchor
-                        onDispose { if (cardAnchors[i] === anchor) cardAnchors.remove(i) }
+                items(libraries.size, key = { libraries[it].id.toString() }) { i ->
+                    val library = libraries[i]
+                    val id = library.id
+                    val placement = remember(session, visit, id) { Any() }
+                    androidx.compose.runtime.DisposableEffect(placement) {
+                        onDispose { if (cardBounds[id]?.first === placement) cardBounds.remove(id) }
+                    }
+                    val anchor = remember(session, visit, id) { MenuAnchor() }
+                    androidx.compose.runtime.DisposableEffect(id, anchor) {
+                        cardAnchors[id] = anchor
+                        onDispose { if (cardAnchors[id] === anchor) cardAnchors.remove(id) }
                     }
                     Box(
-                        Modifier.onGloballyPositioned { cardBounds[i] = it.boundsInWindow() }.graphicsLayer {
-                            val k = if (pinchedCard == i) cardZoom.coerceIn(1f, PINCH_TO_LIBRARY) else 1f
+                        Modifier.onGloballyPositioned {
+                            if (it.isAttached) cardBounds[id] = placement to it.boundsInWindow()
+                        }.graphicsLayer {
+                            val k = if (pinchedCard == id) cardZoom.coerceIn(1f, PINCH_TO_LIBRARY) else 1f
                             scaleX = k
                             scaleY = k
                         }.menuAnchor(anchor),
@@ -1610,7 +1652,7 @@ private fun LibrariesPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier, 
         lastCard[0]?.let { id ->
             androidx.compose.runtime.key(id) {
                 LibraryWindowMenu(
-                    cardMenu == id, cardAnchors[vm.brushLibraries.indexOfFirst { it.id == id }], androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
+                    cardMenu == id, cardAnchors[id], androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f),
                     MenuPlace { a, size -> IntOffset(a.left + (a.width - size.width) / 2, a.top + a.height / 4) },
                     onDismiss = { cardMenu = null }, askedAt = cardAsked[0],
                 ) {

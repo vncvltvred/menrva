@@ -1953,8 +1953,19 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     var barsHidden by mutableStateOf(false)
         private set
-    var panel by mutableStateOf(Panel.NONE)
+    // Changes to the card route retire a held library gesture synchronously,
+    // even if the old panel's fade-out is still composed.
+    internal var libraryCardsVisit by mutableStateOf<Any>(Any())
         private set
+    private var lastFloatingLibraryVisible = false
+    private var shownPanel by mutableStateOf(Panel.NONE)
+    var panel: Panel
+        get() = shownPanel
+        private set(value) {
+            if (shownPanel == value) return
+            if (shownPanel == Panel.BRUSHES || value == Panel.BRUSHES) libraryCardsVisit = Any()
+            shownPanel = value
+        }
 
     /** The colour panel floating, dragged out by its grabber: its window's top-left (window pixels). */
     var floatingColorsAt by mutableStateOf<androidx.compose.ui.geometry.Offset?>(null)
@@ -2016,6 +2027,11 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The layout changed: shown again, and what docked panels take from the drawing area told to the canvas. */
     private fun layoutChanged() {
         layoutChanges++
+        val floatingLibraryVisible = panelLayout.shown(hex.vncvltvred.menrva.core.LayoutPiece.BRUSHES) != null
+        if (floatingLibraryVisible != lastFloatingLibraryVisible) {
+            lastFloatingLibraryVisible = floatingLibraryVisible
+            libraryCardsVisit = Any()
+        }
         val insets = panelLayout.canvasInsets()
         session?.setRoomInsets(insets.left * density, insets.top * density, insets.right * density, insets.bottom * density)
         // the colour panel floating where the layout has it
@@ -2651,6 +2667,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
      * made again for the next. The pictures stay, so it opens again at once.
      */
     fun libraryClosed(scroll: hex.vncvltvred.menrva.core.LibraryScroll?) {
+        libraryCardsVisit = Any()
         val s = session ?: return
         scroll?.let { s.libraryClosed(it) }
         // in the log with the core's own (#526): whether the library's pictures were what the memory went to
@@ -8351,7 +8368,15 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     /** The library popover shows every library's card rather than the one in use. */
-    var showingLibraries by mutableStateOf(false)
+    private var libraryCardsShown by mutableStateOf(false)
+    var showingLibraries: Boolean
+        get() = libraryCardsShown
+        set(value) {
+            if (libraryCardsShown != value) {
+                libraryCardsShown = value
+                libraryCardsVisit = Any()
+            }
+        }
 
     /** The library whose name is being edited (its number), if one is. */
     var renamingLibrary by mutableStateOf<ULong?>(null)
