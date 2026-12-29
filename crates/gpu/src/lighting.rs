@@ -139,6 +139,128 @@ fn upload_panorama(gpu: &Gpu, panorama: Equirect) -> wgpu::Texture {
     source
 }
 
+// Keep the cold explicit upload bounded even for an unusually shaped HDR.
+// A conventional 1024x512 panorama and its mip chain are under 6 MiB.
+const MAX_AUTHORED_STAGING: u64 = 64 * 1024 * 1024;
+
+fn encoded_rows(width: u32, height: u32, bytes_per_texel: u32) -> Option<(u32, u32, u64)> {
+    if width == 0 || height == 0 || bytes_per_texel == 0 {
+        return None;
+    }
+    let row = width.checked_mul(bytes_per_texel)?;
+    let aligned = row.checked_add(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT - 1)? / wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+        * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    Some((row, aligned, u64::from(aligned).checked_mul(u64::from(height))?))
+}
+
+/// Stage the exact original half words through mapped host memory, not a
+/// separate, independently refusable Queue::write_texture operation. All
+/// of these copies are in the command that proves the resulting lighting.
+fn encode_input_level(
+    gpu: &Gpu,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    level: u32,
+    width: u32,
+    height: u32,
+    words: &[u16],
+    bytes_per_texel: u32,
+) -> Result<(), crate::GpuError> {
+    let error = || crate::GpuError::Readback("invalid authored lighting source layout".into()); // i18n: literal
+    let (row, aligned, size) = encoded_rows(width, height, bytes_per_texel).ok_or_else(error)?;
+    let bytes = bytemuck::cast_slice::<u16, u8>(words);
+    if u64::try_from(bytes.len()).ok() != Some(u64::from(row) * u64::from(height))
+        || size > gpu.device.limits().max_buffer_size
+        || size > MAX_AUTHORED_STAGING
+    {
+        return Err(error());
+    }
+    let upload = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("authored lighting input"), // i18n: literal
+        size,
+        usage: wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped =
+            upload.slice(..).get_mapped_range_mut().map_err(|e| crate::GpuError::Readback(e.to_string()))?;
+        for (y, src) in bytes.chunks_exact(row as usize).enumerate() {
+            let start = y * aligned as usize;
+            mapped.slice(start..start + row as usize).copy_from_slice(src);
+        }
+    }
+    upload.unmap();
+    gpu.copy_buffer_to_texture(
+        encoder,
+        wgpu::TexelCopyBufferInfo {
+            buffer: &upload,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(aligned),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: target,
+            mip_level: level,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+    );
+    Ok(())
+}
+
+fn encode_panorama(
+    gpu: &Gpu,
+    encoder: &mut wgpu::CommandEncoder,
+    panorama: Equirect,
+) -> Result<wgpu::Texture, crate::GpuError> {
+    let limits = gpu.device.limits();
+    let levels = panorama_level_count(panorama.width, panorama.height);
+    let mut bytes = (TABLE_SIDE * TABLE_SIDE * 4) as u64;
+    for level in 0..levels {
+        let w = (panorama.width >> level).max(1);
+        let h = (panorama.height >> level).max(1);
+        let size = encoded_rows(w, h, 8).map(|(_, _, size)| size).unwrap_or(u64::MAX);
+        bytes = bytes.saturating_add(size);
+        if size > limits.max_buffer_size || bytes > MAX_AUTHORED_STAGING {
+            return Err(crate::GpuError::Readback("authored lighting exceeds bounded upload staging".into())); // i18n: literal
+        }
+    }
+    if panorama.width == 0
+        || panorama.height == 0
+        || panorama.width > limits.max_texture_dimension_2d
+        || panorama.height > limits.max_texture_dimension_2d
+    {
+        return Err(crate::GpuError::Readback("authored lighting exceeds texture dimensions".into())); // i18n: literal
+    }
+    let source = panorama_texture(gpu, panorama.width, panorama.height, levels);
+    let mut result = Ok(());
+    panorama_levels(panorama, |level, width, height, words| {
+        if result.is_ok() {
+            result = encode_input_level(gpu, encoder, &source, level, width, height, words, 8);
+        }
+    });
+    result.map(|()| source)
+}
+
+fn encode_brdf(gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) -> Result<wgpu::Texture, crate::GpuError> {
+    let side = TABLE_SIDE as u32;
+    let texture = gpu.texture(&wgpu::TextureDescriptor {
+        label: Some("authored lighting table"), // i18n: literal
+        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    encode_input_level(gpu, encoder, &texture, 0, side, side, brdf_half_table(), 4)?;
+    Ok(texture)
+}
+
 impl Lighting {
     /// The light of `panorama` (linear RGB).
     pub fn new(gpu: &Gpu, panorama: &Equirect) -> Lighting {
@@ -150,9 +272,10 @@ impl Lighting {
         panorama: &Equirect,
         upload: impl FnOnce(&Gpu, Equirect) -> wgpu::Texture,
     ) -> Lighting {
-        Self::with_panorama_producer(gpu, panorama, upload, |gpu, encoder| {
+        Self::with_panorama_producer(gpu, panorama, upload, false, |gpu, encoder| {
             gpu.queue.submit([encoder.finish()]);
         })
+        .expect("ordinary panorama production does not require checked staging")
         .0
     }
 
@@ -168,7 +291,8 @@ impl Lighting {
     /// Used under the checked scope that also creates the candidate's
     /// eventual mesh bind group.
     pub(crate) fn candidate_produced(gpu: &Gpu, panorama: &Equirect) -> Result<Lighting, crate::GpuError> {
-        let (candidate, proof) = Self::with_panorama_producer(gpu, panorama, upload_panorama, Gpu::submit_proved);
+        let (candidate, proof) =
+            Self::with_panorama_producer(gpu, panorama, upload_panorama, true, Gpu::submit_proved)?;
         proof.map(|()| candidate)
     }
 
@@ -176,8 +300,9 @@ impl Lighting {
         gpu: &Gpu,
         panorama: &Equirect,
         upload: impl FnOnce(&Gpu, Equirect) -> wgpu::Texture,
+        prove_inputs: bool,
         publish: impl FnOnce(&Gpu, wgpu::CommandEncoder) -> T,
-    ) -> (Lighting, T) {
+    ) -> Result<(Lighting, T), crate::GpuError> {
         let device = &gpu.device;
         let panorama = panorama.at_most(PANORAMA_WIDTH);
         let sh = panorama.irradiance_sh().map(|c| [c[0], c[1], c[2], 0.0]);
@@ -185,7 +310,8 @@ impl Lighting {
 
         // the panorama with its own smaller levels, for the prefilter to read coarser where a
         // sample stands for more of the sphere
-        let source = upload(gpu, panorama);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("prefilter") });
+        let source = if prove_inputs { encode_panorama(gpu, &mut encoder, panorama)? } else { upload(gpu, panorama) };
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("environment panorama"),
@@ -277,7 +403,6 @@ impl Lighting {
             multiview_mask: None,
             cache: None,
         });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("prefilter") });
         for level in 0..CUBE_LEVELS {
             let side = (CUBE_SIDE >> level).max(1);
             let roughness = level as f32 / (CUBE_LEVELS - 1) as f32;
@@ -327,6 +452,7 @@ impl Lighting {
                 pass.draw(0..3, 0..1);
             }
         }
+        let encoded_table = if prove_inputs { Some(encode_brdf(gpu, &mut encoder)?) } else { None };
         let production = publish(gpu, encoder);
         let cube_view = cube.create_view(&wgpu::TextureViewDescriptor {
             label: Some("environment radiance"),
@@ -335,9 +461,9 @@ impl Lighting {
         });
 
         // the split-sum table: scale and bias by n.v across and roughness down
-        let table = brdf_texture(gpu, brdf_half_table());
+        let table = encoded_table.unwrap_or_else(|| brdf_texture(gpu, brdf_half_table()));
         let table_view = table.create_view(&wgpu::TextureViewDescriptor::default());
-        (Lighting { cube_view, _cube: cube, table_view, _table: table, sh }, production)
+        Ok((Lighting { cube_view, _cube: cube, table_view, _table: table, sh }, production))
     }
 }
 
@@ -458,6 +584,82 @@ mod tests {
         panorama_levels(specials, |level, _, _, words| {
             assert_eq!(words, former_level_words(&expected[level as usize]).as_slice());
         });
+    }
+
+    #[test]
+    fn authored_input_rows_are_exact_and_bounded() {
+        for width in 1..=1024 {
+            for height in [1, 2, 19, 511, 512, 1024] {
+                for bytes_per_texel in [4, 8] {
+                    let (row, stride, total) = encoded_rows(width, height, bytes_per_texel).unwrap();
+                    assert_eq!(row, width * bytes_per_texel);
+                    assert_eq!(stride, ((row as u64 + 255) / 256 * 256) as u32);
+                    assert_eq!(total, u64::from(stride) * u64::from(height));
+                }
+            }
+        }
+        assert!(encoded_rows(0, 1, 8).is_none());
+        assert!(encoded_rows(1, 0, 8).is_none());
+        assert!(encoded_rows(u32::MAX, 1, 8).is_none());
+    }
+
+    #[test]
+    fn native_authored_input_level_uploads_exact_half_word_rows() {
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE AUTHORED LIGHTING INPUT COPIES GPU");
+        };
+        let check = |texture: &wgpu::Texture, level, width, height, words: &[u16], bytes_per_texel| {
+            let (row, stride, bytes) = encoded_rows(width, height, bytes_per_texel).unwrap();
+            let read = gpu.readback_buffer(bytes);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            encode_input_level(&gpu, &mut enc, texture, level, width, height, words, bytes_per_texel).unwrap();
+            let layout =
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride), rows_per_image: Some(height) };
+            gpu.copy_texture_to_buffer(
+                &mut enc,
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: level,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo { buffer: &read, layout },
+                wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            );
+            let mark = gpu.mark(&mut enc, &read, bytes).unwrap();
+            gpu.queue.submit([enc.finish()]);
+            let actual = crate::canvas::Readback::started(&gpu, read, bytes, row as usize, stride as usize, Some(mark))
+                .pixels()
+                .unwrap();
+            assert_eq!(actual.as_slice(), bytemuck::cast_slice::<u16, u8>(words));
+        };
+        let panorama = patterned_panorama(37, 19, 2);
+        let levels = panorama_level_count(panorama.width, panorama.height);
+        let texture = gpu.texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: panorama.width, height: panorama.height, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        panorama_levels(panorama, |level, width, height, words| check(&texture, level, width, height, words, 8));
+        let side = TABLE_SIDE as u32;
+        let table = gpu.texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg16Float,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        check(&table, 0, side, side, brdf_half_table(), 4);
+        assert_eq!(gpu.errors(), 0);
+        eprintln!("NATIVE AUTHORED INPUT LEVELS EXECUTED: exact odd-size mip and BRDF half words");
     }
 
     #[test]
