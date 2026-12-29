@@ -8831,12 +8831,30 @@ mod tests {
             let c = st.canvas.as_ref().unwrap();
             (c.id(), c.steps_made(), c.steps_ahead(), c.undo_step(), c.redo_step())
         };
+        let finish_history = || {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let gpu = st.gpu.as_ref().unwrap().clone();
+            st.canvas.as_mut().unwrap().render_finished(&gpu, &mut st.doc);
+        };
+        let before_colour = history();
         assert!(s.change_profile(Profile::DisplayP3.name().to_owned()));
+        finish_history();
         let colour_history = history();
+        assert_eq!(
+            colour_history,
+            (before_colour.0, before_colour.1 + 1, (before_colour.2.0 + 1, 0), Some(before_colour.1 + 1), None)
+        );
         s.set_model_channel(1);
         assert_eq!(s.profile(), Profile::Srgb.name());
+        let before_rough = history();
         assert!(s.change_profile(Profile::SrgbV4Appearance.name().to_owned()));
+        finish_history();
         let rough_history = history();
+        assert_eq!(
+            rough_history,
+            (before_rough.0, before_rough.1 + 1, (before_rough.2.0 + 1, 0), Some(before_rough.1 + 1), None)
+        );
         s.set_model_channel(2);
         assert_eq!(s.profile(), Profile::Srgb.name());
         let metal_history = history();
@@ -17756,9 +17774,15 @@ f 1/1 2/2",
         let changed = [62, 95, 120, 255].repeat(64 * 64);
         assert!(s.set_model_texture(0, 0, changed.clone()));
         assert!(!s.material_thumbnail_current(0, 0, id, returned, true));
+        // The queued replacement is not a rendered thumbnail. Draw it
+        // before requiring the next read, exactly as the UI's frame does.
+        frame(&s, 200);
         let after = s.mobile_active_model_layer_thumbnail(0, 0, id, 64).unwrap();
         assert_eq!(after.image.rgba, changed);
-        assert_ne!(after.version, returned);
+        assert_eq!(after.version.canvas, returned.canvas);
+        assert_ne!(after.version.pixels, returned.pixels);
+        assert!(s.material_thumbnail_current(0, 0, id, after.version, true));
+        assert!(!s.material_thumbnail_current(0, 0, id, returned, true));
         assert_eq!(s.shared.lock().gpu.as_ref().unwrap().errors(), 0);
     }
 
@@ -17896,13 +17920,22 @@ f 1/1 2/2",
         // bytes, retain their exact step identities, and export the adopted picture.
         for (i, (visible, opacity)) in [(false, 1.0), (true, 1.0), (true, 0.0), (true, 1.0)].into_iter().enumerate() {
             assert_eq!(s.model_channel(), 0);
+            let prior = history();
             if i < 2 {
                 assert!(s.set_layer_visible(base.0, visible));
             } else {
                 assert!(s.set_layer_opacity(base.0, opacity, true));
             }
-            let before = history();
             let shown = visible && opacity > 0.0;
+            // Count the explicit Color edit after its queued history
+            // production, before measuring the read-only channel switches.
+            read(0, if shown { &raw[0] } else { &clear }, visible, opacity);
+            let before = history();
+            assert_eq!(
+                before[0],
+                (prior[0].0, prior[0].1 + 1, prior[0].2, (prior[0].3.0 + 1, 0), Some(prior[0].1 + 1), None)
+            );
+            assert_eq!(before[1..], prior[1..]);
             for channel in [1, 2, 0] {
                 read(channel, if shown { &raw[channel] } else { &clear }, visible, opacity);
                 assert_eq!(history(), before, "switching with identical topology must keep actual history owners");
