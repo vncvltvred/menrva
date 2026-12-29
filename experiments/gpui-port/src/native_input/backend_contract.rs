@@ -372,7 +372,9 @@ pub mod x11 {
         /// XI2 physical id, eraser, paired tilt capability. Empty before
         /// attach and after detach. Does not claim hardware qualification.
         pub fn devices(&self) -> impl Iterator<Item = (u16, bool, bool)> + '_ {
-            self.source.iter().flat_map(|s| s.devices.iter().map(|(&id, a)| (id, a.eraser, a.tilt.is_some())))
+            self.source
+                .iter()
+                .flat_map(|s| s.devices.iter().map(|(&id, a)| (id, a.eraser, a.tilt_x.is_some() && a.tilt_y.is_some())))
         }
 
         /// Call on loss of focus, surface, capture, geometry or session,
@@ -484,7 +486,8 @@ pub mod x11 {
     struct Axes {
         eraser: bool,
         pressure: Channel,
-        tilt: Option<(Channel, Channel)>,
+        tilt_x: Option<Channel>,
+        tilt_y: Option<Channel>,
     }
 
     fn atom(conn: &RustConnection, id: u32) -> Result<Vec<u8>, Unavailable> {
@@ -531,7 +534,7 @@ pub mod x11 {
                 *dest = Some(Channel { number: v.number, min, max });
             }
             if let Some(pressure) = pressure {
-                devices.insert(id, Axes { eraser, pressure, tilt: x.zip(y) });
+                devices.insert(id, Axes { eraser, pressure, tilt_x: x, tilt_y: y });
             }
         }
         if devices.is_empty() {
@@ -585,8 +588,9 @@ pub mod x11 {
                 if count(&e.valuator_mask) != e.axisvalues.len() {
                     return Err(BadReport);
                 }
-                let tilt = axes.tilt.and_then(|(x, y)| x.get(&e).zip(y.get(&e)));
-                let pen = Pen::xinput(axes.eraser, axes.pressure.get(&e), tilt).map_err(|_| BadReport)?;
+                let x = axes.tilt_x.and_then(|c| c.get(&e));
+                let y = axes.tilt_y.and_then(|c| c.get(&e));
+                let pen = Pen::xinput_channels(axes.eraser, axes.pressure.get(&e), x, y).map_err(|_| BadReport)?;
                 let at = Point {
                     x: logical(e.event_x, self.request.scale),
                     y: logical(e.event_y, self.request.scale),

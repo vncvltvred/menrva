@@ -96,10 +96,24 @@ impl Pen {
     /// Only values from this physical device and report. Never pair the
     /// nearest pointer coordinate with an unrelated device's pen readings.
     pub fn xinput(eraser: bool, pressure: Option<Axis>, tilt: Option<(Axis, Axis)>) -> Result<Self, InvalidAxis> {
+        let (x, y) = tilt.unzip();
+        Self::xinput_channels(eraser, pressure, x, y)
+    }
+
+    // A sparse report can contain just one tilt axis. Check every supplied
+    // value before pairing so an invalid reading cannot look like an omission.
+    pub(super) fn xinput_channels(
+        eraser: bool,
+        pressure: Option<Axis>,
+        x: Option<Axis>,
+        y: Option<Axis>,
+    ) -> Result<Self, InvalidAxis> {
+        let x = x.map(Axis::degrees).transpose()?;
+        let y = y.map(Axis::degrees).transpose()?;
         Ok(Self {
             eraser,
             pressure: pressure.map(Axis::normalized).transpose()?,
-            lean: tilt.map(|(x, y)| lean((x.degrees()?, y.degrees()?))).transpose()?,
+            lean: x.zip(y).map(lean).transpose()?,
             roll: None,
         })
     }
@@ -400,6 +414,25 @@ impl WaylandTool {
 #[cfg(test)]
 mod tests {
     use super::{Axis, InvalidAxis, Pen};
+
+    #[test]
+    fn xi2_validates_lone_tilt_even_on_a_pressureless_lift() {
+        let pressure = Axis { value: 32768., min: 0., max: 65535. };
+        let tilt = |value| Axis { value, min: -64., max: 63. };
+        let step = 1. / 4_294_967_296.;
+        for force in [None, Some(pressure)] {
+            for x in [false, true] {
+                let read = |v| Pen::xinput_channels(true, force, x.then_some(tilt(v)), (!x).then_some(tilt(v)));
+                for v in [-64., 63.] {
+                    let p = read(v).unwrap();
+                    assert!(p.eraser && p.lean.is_none());
+                    assert_eq!(p.pressure, force.map(|_| 32768. / 65535.));
+                }
+                assert_eq!(read(-64. - step), Err(InvalidAxis));
+                assert_eq!(read(63. + step), Err(InvalidAxis));
+            }
+        }
+    }
 
     #[test]
     fn xi2_raw_tilt_keeps_direction_on_both_sides_of_upright() {
