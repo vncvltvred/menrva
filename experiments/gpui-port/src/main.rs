@@ -1034,6 +1034,13 @@ impl Studio {
         #[cfg(feature = "native-viewport")]
         self.register_panels(dock, &mut entries);
         self.frame = self.frame.saturating_add(1);
+        #[cfg(all(feature = "native-viewport", unix))]
+        if let Some(controls) = self.failure_controls(_window) {
+            // Keep covered launcher identities only for focus restoration.
+            // A stopped document has no panel, editor or canvas routes.
+            entries.extend(controls);
+            return (self.focus.replace_frame(self.frame, entries, cx).is_ok(), settings_rows);
+        }
         #[cfg(feature = "native-viewport")]
         self.project_menu(_window, &mut entries);
         #[cfg(feature = "native-viewport")]
@@ -1115,6 +1122,11 @@ impl Render for Studio {
             }
         }
         self.focus.sync_after_render(Self::access, window, cx);
+        #[cfg(all(feature = "native-viewport", unix))]
+        if let Some(dialog) = self.failure_surface(window, cx) {
+            // This modal owns the only key capture and accessibility subtree.
+            return dialog;
+        }
         if before != self.focus.focused()
             && let Scope::Modal(owner) = self.focus.scope()
         {
@@ -2623,39 +2635,118 @@ pub mod native {
             failed_bind: bool,
             _connection: Option<Connection>,
             consent: studio_shell::Abandonment,
-            prompt: Option<gpui::Task<()>>,
+            prompt: Option<FailureScope>,
+        }
+
+        use menrva_gpui_experiment::decision_dialog::{
+            Geometry as DecisionGeometry, Request as DecisionRequest, native as decisions,
+        };
+
+        struct FailureScope {
+            choice: studio_shell::failure::Decision,
+            scroll: decisions::DecisionScroll,
         }
 
         impl Studio {
+            fn failure_idle(&self, window: &Window) -> bool {
+                self.canvas.is_none()
+                    && self.save.is_none()
+                    && self.document_task.is_none()
+                    && self.selecting.is_none()
+                    && matches!(self.document_status, Some(Status::Fatal(_)))
+                    && self
+                        .lost
+                        .as_ref()
+                        .is_some_and(|lost| !self.services.busy() || lost._worker.bridge.ticket().is_err())
+                    && !window.has_active_prompt()
+                    && window.is_window_active()
+                    && window.is_visible()
+            }
+
             pub(crate) fn confirm_abandonment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-                let Some(lost) = &mut self.lost else { return };
-                let Some(ticket) = lost.consent.ask() else { return };
-                let reply = window.prompt(
-                    gpui::PromptLevel::Warning,
-                    if lost.failed_bind {"Abandon this canvas after the core refused close?"} else {"Close after document worker failure?"},
-                    Some(if lost.failed_bind {"Canvas initialization failed. Menrva could not close the document safely. Unsaved changes may be lost."} else {"Menrva could not verify that work finished. Any unsaved changes may be lost."}),
-                    &[
-                        gpui::PromptButton::cancel("Keep window open"),
-                        gpui::PromptButton::new("Close and abandon changes"),
-                    ],
-                    cx,
-                );
-                lost.prompt = Some(cx.spawn_in(window, async move |weak, app| {
-                    let response = reply.await.ok();
-                    let _ = weak.update_in(app, move |s, w, c| {
-                        let Some(lost) = &mut s.lost else { return };
-                        lost.prompt = None;
-                        let idle = s.canvas.is_none()
-                            && s.save.is_none()
-                            && (!s.services.busy() || lost._worker.bridge.ticket().is_err())
-                            && !w.has_active_prompt();
-                        if lost.consent.answer(&ticket, response, idle) {
-                            w.remove_window();
-                        } else {
-                            c.notify();
-                        }
-                    });
-                }));
+                if !self.failure_idle(window) || self.focus.scope() != Scope::Workspace {
+                    return;
+                }
+                let Some(lost) = self.lost.as_mut().filter(|lost| lost.prompt.is_none()) else { return };
+                let Some(epoch) = self.epoch.checked_add(1) else { return };
+                let owner = OwnerEpoch(epoch);
+                let Some(choice) = studio_shell::failure::Decision::open(&mut lost.consent, owner, lost.failed_bind)
+                else {
+                    return;
+                };
+                self.epoch = epoch;
+                self.focus.open_modal(self.focus.stamp(), owner, choice.view().initial_focus());
+                if self.focus.scope() != Scope::Modal(owner) {
+                    choice.revoke(&mut lost.consent);
+                    return;
+                }
+                lost.prompt = Some(FailureScope { choice, scroll: Default::default() });
+                self.focus.sync_focus(window, cx);
+                cx.notify();
+            }
+
+            fn failure_geometry(window: &Window) -> DecisionGeometry {
+                let size = window.viewport_size();
+                DecisionGeometry::for_viewport(f32::from(size.width) as u32, f32::from(size.height) as u32)
+            }
+
+            pub(crate) fn failure_controls(&self, window: &Window) -> Option<Vec<PanelControl>> {
+                let prompt = self.lost.as_ref()?.prompt.as_ref()?;
+                Some(prompt.choice.view().controls_for(Self::failure_geometry(window)))
+            }
+
+            fn failure_answer(&mut self, request: DecisionRequest, window: &mut Window, cx: &mut Context<Self>) {
+                let Scope::Modal(owner) = self.focus.scope() else { return };
+                let idle = self.failure_idle(window) && Self::failure_geometry(window).usable();
+                let Some(lost) = self.lost.as_mut() else { return };
+                let Some(prompt) = &mut lost.prompt else { return };
+                let Some(abandon) = prompt.choice.resolve(&mut lost.consent, owner, lost.failed_bind, request, idle)
+                else {
+                    return;
+                };
+                // Retire all callbacks before calling out to the window. The
+                // original failed worker is still retained even on Cancel.
+                lost.prompt = None;
+                self.focus.close_modal(self.focus.stamp(), owner);
+                if abandon {
+                    window.remove_window();
+                } else {
+                    self.focus.sync_focus(window, cx);
+                    cx.notify();
+                }
+            }
+
+            pub(crate) fn failure_surface(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
+                let prompt = self.lost.as_ref()?.prompt.as_ref()?;
+                let view = prompt.choice.view();
+                let tokens = self.settings.theme.tokens();
+                let style = decisions::Style {
+                    geometry: Self::failure_geometry(window),
+                    colours: decisions::Colours {
+                        backdrop: tokens.surface(SurfaceRole::Chrome).hex(),
+                        panel: tokens.surface(SurfaceRole::Panel).hex(),
+                        ink: tokens.text(TextRole::Primary).hex(),
+                        muted: tokens.text(TextRole::Secondary).hex(),
+                        edge: tokens.edge(EdgeRole::Control).hex(),
+                        focus_edge: tokens.edge(EdgeRole::Focus).hex(),
+                        button: tokens.surface(SurfaceRole::Recessed).hex(),
+                        destructive: tokens.surface(SurfaceRole::Selected).hex(),
+                        destructive_ink: tokens.text(TextRole::Error).hex(),
+                        disabled: tokens.surface(SurfaceRole::Recessed).hex(),
+                    },
+                    routing: decisions::Routing::CaptureHere,
+                };
+                let dispatch =
+                    decisions::scope_dispatch(view, Rc::new(Self::failure_answer), Rc::new(|_, _, _, c| c.notify()));
+                Some(match decisions::render(view, &self.focus, style, Self::access, dispatch, &prompt.scroll, cx) {
+                    Ok(root) => root.into_any_element(),
+                    Err(_) => div()
+                        .id("abandon-unavailable")
+                        .role(Role::Alert)
+                        .size_full()
+                        .child("Close decision unavailable. The window remains open.")
+                        .into_any_element(),
+                })
             }
 
             fn driver_failed(&mut self, worker: Owner, failed_bind: bool, window: &mut Window, cx: &mut Context<Self>) {

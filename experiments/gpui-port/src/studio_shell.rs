@@ -2190,3 +2190,239 @@ mod toolbar_observations {
         assert_eq!(mode_toggle(Some(newer), &paint), None);
     }
 }
+
+/// A decision about an already stopped driver. Its settled observation
+/// is the retained failure, never a successful document drain.
+pub mod failure {
+    use super::{Abandonment, OwnerEpoch};
+    use menrva_gpui_experiment::decision_dialog::{
+        ActionText, Availability, CallerActions, Choice, Dialog, Presentation, Request, Review, Specification, Text,
+    };
+    use std::rc::Rc;
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct Failure {
+        owner: OwnerEpoch,
+        refused_close: bool,
+    }
+
+    pub struct Decision {
+        original: Rc<()>,
+        dialog: Dialog<Failure>,
+        view: Presentation,
+    }
+
+    fn review(owner: OwnerEpoch, refused_close: bool) -> Review<Failure> {
+        Review { stamp: Failure { owner, refused_close }, dirty: false, settled: true }
+    }
+
+    impl Decision {
+        pub fn open(guard: &mut Abandonment, owner: OwnerEpoch, refused_close: bool) -> Option<Self> {
+            let (title, detail) = if refused_close {
+                (
+                    "Abandon this canvas after the core refused close?",
+                    "Canvas initialization failed. Menrva could not close the artwork safely. Unsaved changes may be lost.",
+                )
+            } else {
+                (
+                    "Close after document worker failure?",
+                    "Menrva could not verify that work finished. Unsaved changes may be lost.",
+                )
+            };
+            let spec = Specification::caller(
+                Text { title: title.into(), detail: detail.into(), pending: "Reviewing your choice".into() },
+                CallerActions {
+                    cancel: ActionText {
+                        label: "Keep window open".into(),
+                        detail: "Leave this session in place.".into(),
+                    },
+                    proceed: ActionText {
+                        label: "Close and abandon changes".into(),
+                        detail: "Unsaved work may be lost.".into(),
+                    },
+                    destructive: true,
+                },
+                Availability::Enabled,
+            )
+            .ok()?;
+            let mut dialog = Dialog::default();
+            dialog.open(owner, review(owner, refused_close), spec).ok()?;
+            let view = dialog.presentation()?;
+            let original = guard.ask()?;
+            Some(Self { original, dialog, view })
+        }
+
+        pub fn view(&self) -> &Presentation {
+            &self.view
+        }
+
+        pub fn revoke(self, guard: &mut Abandonment) {
+            guard.answer(&self.original, None, false);
+        }
+
+        /// None rejects stale callbacks without spending the current choice.
+        /// Only the original failure's explicit Continue can authorize exit.
+        pub fn resolve(
+            &mut self,
+            guard: &mut Abandonment,
+            owner: OwnerEpoch,
+            refused_close: bool,
+            request: Request,
+            idle: bool,
+        ) -> Option<bool> {
+            if !guard.pending.as_ref().is_some_and(|pending| Rc::ptr_eq(pending, &self.original)) {
+                return None;
+            }
+            let now = review(owner, refused_close);
+            let receipt = self.dialog.respond(request, &now).ok()?;
+            let (ticket, _, choice) = receipt.redeem(&now).ok()?.into_parts();
+            let answer = if ticket == self.view.ticket() && choice == Choice::Continue { 1 } else { 0 };
+            Some(guard.answer(&self.original, Some(answer), idle))
+        }
+    }
+}
+
+#[cfg(test)]
+mod failure_dialog_tests {
+    use super::{Abandonment, OwnerEpoch, failure::Decision};
+    use crate::registry::{Registry, Route};
+    use menrva_gpui_experiment::{
+        decision_dialog::{Choice, Input, Request},
+        focus_accessibility::{Key, KeyDown, Modifiers, Scope},
+    };
+    use std::num::NonZeroU64;
+    type Check = Result<(), &'static str>;
+
+    fn request(dialog: &Decision, choice: Choice) -> Result<Request, &'static str> {
+        let view = dialog.view();
+        let row = view.buttons().iter().find(|b| b.choice == choice).ok_or("no button")?;
+        Ok(view.request(Input::Activate(row.id)))
+    }
+
+    #[test]
+    fn refusal_requires_its_own_current_failure_and_a_single_fresh_answer() -> Check {
+        let first = OwnerEpoch(NonZeroU64::MIN);
+        let next = OwnerEpoch(NonZeroU64::MAX);
+        let mut guard = Abandonment::default();
+        let mut old = Decision::open(&mut guard, first, false).ok_or("initial")?;
+        let stale = request(&old, Choice::Continue)?;
+        assert!(Decision::open(&mut guard, next, true).is_none());
+        assert_eq!(old.resolve(&mut guard, first, false, request(&old, Choice::Cancel)?, true), Some(false));
+        let mut dialog = Decision::open(&mut guard, next, true).ok_or("reopen")?;
+        let action = request(&dialog, Choice::Continue)?;
+        assert_eq!(dialog.resolve(&mut guard, next, true, stale, true), None);
+        assert_eq!(dialog.resolve(&mut guard, first, true, action, true), None);
+        assert_eq!(dialog.resolve(&mut guard, next, false, action, true), None);
+        let mut other = Abandonment::default();
+        let unrelated = other.ask().ok_or("other")?;
+        assert_eq!(dialog.resolve(&mut other, next, true, action, true), None);
+        assert!(!other.answer(&unrelated, None, true));
+        assert_eq!(dialog.resolve(&mut guard, next, true, action, false), Some(false));
+        assert_eq!(dialog.resolve(&mut guard, next, true, action, true), None);
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_is_initial_tab_is_trapped_and_escape_keeps_the_session() -> Check {
+        let owner = OwnerEpoch(NonZeroU64::MAX);
+        let mut guard = Abandonment::default();
+        let mut dialog = Decision::open(&mut guard, owner, true).ok_or("open")?;
+        let view = dialog.view();
+        let keep = view.initial_focus().ok_or("missing Cancel")?;
+        let force = view.buttons().iter().find(|b| b.destructive).ok_or("force")?.id;
+        let mut registry = Registry::default();
+        let down =
+            |key| KeyDown { key, modifiers: Modifiers::default(), held: false, composing: false, shortcut: None };
+        registry.open_modal(registry.stamp(), owner, Some(keep));
+        registry.replace_frame(1, view.controls(), |c| c.id).map_err(|_| "frame")?;
+        assert_eq!(registry.scope(), Scope::Modal(owner));
+        assert_eq!(registry.focused(), Some(keep));
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_up(stamp, Some(&keep), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+        for (from, to) in [(keep, force), (force, keep)] {
+            assert_eq!(registry.key_down(stamp, Some(&from), "tab", down(Key::Tab), false), Route::Focus(Some(to)));
+        }
+        let reverse = KeyDown { modifiers: Modifiers { shift: true, other: false }, ..down(Key::Tab) };
+        assert_eq!(registry.key_down(stamp, Some(&keep), "tab", reverse, false), Route::Focus(Some(force)));
+        assert_eq!(registry.key_down(stamp, Some(&force), "enter", down(Key::Enter), false), Route::Consume);
+        registry.set_active(false);
+        registry.set_active(true);
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_up(stamp, Some(&force), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+        let Route::Dismiss(target) = registry.key_down(stamp, Some(&force), "escape", down(Key::Escape), false) else {
+            return Err("escape");
+        };
+        let request = view.request(Input::Dismiss(target));
+        assert_eq!(dialog.resolve(&mut guard, owner, true, request, true), Some(false));
+        registry.close_modal(registry.stamp(), target);
+        assert_eq!(registry.scope(), Scope::Workspace);
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_explicit_failure_action_is_the_only_exit_and_is_spent_before_return() -> Check {
+        for refused in [true, false] {
+            let owner = OwnerEpoch(NonZeroU64::MIN);
+            let mut guard = Abandonment::default();
+            let mut dialog = Decision::open(&mut guard, owner, refused).ok_or("open")?;
+            let view = dialog.view();
+            let button = view.buttons().iter().find(|b| b.destructive).ok_or("destructive action")?;
+            assert_eq!(button.choice, Choice::Continue);
+            let mut focus = Registry::default();
+            focus.open_modal(focus.stamp(), owner, view.initial_focus());
+            focus.replace_frame(1, view.controls(), |c| c.id).map_err(|_| "frame")?;
+            let stamp = focus.stamp();
+            let action = focus.pointer_or_assistive(
+                stamp,
+                button.id,
+                menrva_gpui_experiment::focus_accessibility::Origin::Assistive,
+            );
+            let Route::Activate(ticket) = action else { return Err("assistive activation") };
+            let id = focus.redeem_observed(ticket, Some(&button.id)).ok_or("missing focus")?;
+            assert!(focus.redeem_observed(ticket, Some(&button.id)).is_none());
+            let request = view.request(Input::Activate(id));
+            assert_eq!(dialog.resolve(&mut guard, owner, refused, request, true), Some(true));
+            assert_eq!(dialog.resolve(&mut guard, owner, refused, request, true), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_enter_cannot_cross_into_the_modal_and_fresh_enter_keeps_the_window() -> Check {
+        let shell = OwnerEpoch(NonZeroU64::MIN);
+        let owner = OwnerEpoch(NonZeroU64::MAX);
+        let launcher = super::button(super::back(shell), Scope::Workspace, "Back", 1);
+        let mut registry = Registry::default();
+        registry.replace_frame(1, vec![launcher.clone()], |c| c.id).map_err(|_| "workspace")?;
+        let enter =
+            KeyDown { key: Key::Enter, modifiers: Modifiers::default(), held: false, composing: false, shortcut: None };
+        let initial = registry.stamp();
+        assert_eq!(registry.key_down(initial, Some(&launcher.id), "enter", enter, false), Route::Consume);
+        let mut guard = Abandonment::default();
+        let mut dialog = Decision::open(&mut guard, owner, false).ok_or("open")?;
+        let view = dialog.view();
+        let keep = view.initial_focus().ok_or("no safe initial")?;
+        registry.open_modal(initial, owner, Some(keep));
+        let mut controls = view.controls();
+        controls.push(launcher.clone());
+        registry.replace_frame(2, controls, |c| c.id).map_err(|_| "modal")?;
+        assert!(registry.binding(launcher.id).is_none());
+        let stamp = registry.stamp();
+        assert_eq!(
+            registry.key_up(initial, Some(&launcher.id), "enter", Key::Enter, Modifiers::default()),
+            Route::Consume
+        );
+        assert_eq!(registry.key_up(stamp, Some(&keep), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+        assert_eq!(registry.key_down(stamp, Some(&keep), "enter", enter, false), Route::Consume);
+        let Route::Activate(ticket) = registry.key_up(stamp, Some(&keep), "enter", Key::Enter, Modifiers::default())
+        else {
+            return Err("no initial activation");
+        };
+        let id = registry.redeem_observed(ticket, Some(&keep)).ok_or("unfocused")?;
+        let request = view.request(Input::Activate(id));
+        assert_eq!(dialog.resolve(&mut guard, owner, false, request, true), Some(false));
+        registry.close_modal(registry.stamp(), owner);
+        assert_eq!(registry.focused(), Some(launcher.id));
+        Ok(())
+    }
+}
