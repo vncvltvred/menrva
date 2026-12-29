@@ -1909,14 +1909,38 @@ impl CanvasSession {
         {
             return self.merge_mask_held(st, layer, mask);
         }
-        let admitted = match between {
+        // A backdrop-sensitive pass-through group with a visible
+        // external/background stack is admitted only with exact raster
+        // proof. Read only an already settled owner, never finish input
+        // or change the selection to obtain this proof.
+        let admitted = |state: &crate::State, doc: &Document, base, uppers: &[LayerId]| match doc
+            .merge_pass_through_backdrop_proof(base, uppers)
+        {
+            Some(false) => true,
+            Some(true) => {
+                state.idle()
+                    && !self.shared.input_waiting()
+                    && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
+                    && state
+                        .canvas
+                        .as_deref()
+                        .zip(state.gpu.as_ref())
+                        .is_some_and(|(c, g)| c.proves_opaque_merge_backdrop(g, base))
+                    && !self.shared.input_waiting()
+                    && !self.shared.stroke_open.load(std::sync::atomic::Ordering::Acquire)
+            }
+            None => false,
+        };
+        let plan_admitted =
+            |doc: &Document| doc.merge_chosen_plan().is_some_and(|(base, uppers)| admitted(st, doc, base, &uppers));
+        let ok = match between {
             Some((a, b)) => {
                 let mut trial = st.doc.clone();
-                trial.choose_between(a, b) && trial.merge_chosen_plan().is_some()
+                trial.choose_between(a, b) && plan_admitted(&trial)
             }
-            None => st.doc.merge_chosen_plan().is_some(),
+            None => plan_admitted(&st.doc),
         };
-        if !admitted {
+        if !ok {
             return false;
         }
         st.finish_stroke();
@@ -1942,6 +1966,10 @@ impl CanvasSession {
             st.doc = chosen_before;
             return false;
         };
+        if !admitted(st, &st.doc, base, &uppers) {
+            st.doc = chosen_before;
+            return false;
+        }
         // Only the exact rasterized rows/descendants belong to this
         // transition, not unrelated wet owners or mere selection changes.
         let affected = std::iter::once(base)

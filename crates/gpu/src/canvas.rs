@@ -15236,6 +15236,25 @@ impl Canvas {
         into: LayerId,
     ) -> Option<()> {
         let settings = doc.layer(group)?;
+        if !settings.visible || settings.opacity <= 0.0 {
+            return Some(());
+        }
+        if settings.passes_through() {
+            // Seed the very same per-depth stack used by normal group
+            // compositing with the receiving raster, not transparency.
+            // The ordinary compositor then evaluates filters and blend
+            // modes against the real incoming pixels.
+            let target = self.layers.get(&into)?;
+            let (textures, views) = self.groups.get(doc.depth(group))?;
+            let inner = Stack::pair(textures, views);
+            let full = self.full();
+            let size = extent(self.width, self.height);
+            gpu.copy_texture_to_texture(encoder, copy_at(&target.texture, 0, 0), copy_at(&textures[0], 0, 0), size);
+            let at = self.composite_members(gpu, doc, encoder, uniforms, &[full], Some(group), &inner);
+            inner.settle(gpu, encoder, &[full], at);
+            gpu.copy_texture_to_texture(encoder, copy_at(&textures[0], 0, 0), copy_at(&target.texture, 0, 0), size);
+            return Some(());
+        }
         let view = self.composite_group(gpu, doc, encoder, uniforms, &[self.full()], group)?;
         let uniform = LayerUniform {
             opacity: if settings.visible { settings.opacity.clamp(0.0, 1.0) } else { 0.0 },
@@ -19583,6 +19602,45 @@ impl Canvas {
     /// [`Canvas::render_finished`], the picture as it is. Waits for the GPU.
     pub fn read_composite(&self, gpu: &Gpu) -> Result<Vec<u8>, GpuError> {
         read_texture(gpu, &self.composite, self.width, self.height)
+    }
+
+    /// A conservative nonmutating proof for a root pass-through merge:
+    /// the receiver is truly full-alpha and the settled visible output
+    /// is still full-alpha. The core proves the document's exact scope
+    /// (no omitted visible upper to hide alpha). Use bounded native
+    /// readback strips, never a thumbnail or a padded rectangle guess.
+    pub fn proves_opaque_merge_backdrop(&self, gpu: &Gpu, receiver: LayerId) -> bool {
+        if self.changes_queued() || self.wants_frame() {
+            return false;
+        }
+        let opaque = |rgba: &[u8], count: usize| {
+            rgba.len() == count.saturating_mul(4) && rgba.chunks_exact(4).all(|p| p[3] == 255)
+        };
+        let texture_opaque = |texture: &wgpu::Texture| {
+            let row = padded_row(self.width).max(1);
+            let rows = u32::try_from((4 * 1024 * 1024u64 / row).max(1)).unwrap_or(1);
+            (0..self.height).step_by(rows as usize).all(|y| {
+                let h = rows.min(self.height - y);
+                let rect = IRect::new(0, y as i32, self.width as i32, (y + h) as i32);
+                start_reading_part_in(gpu, texture, rect, None, true)
+                    .pixels()
+                    .is_ok_and(|p| opaque(&p, self.width as usize * h as usize))
+            })
+        };
+        let source = if let Some(layer) = self.layers.get(&receiver) {
+            texture_opaque(&layer.texture)
+        } else if let Some(parked) = self.parked.get(&receiver) {
+            // A parked partial rectangle cannot be opaque. Its current
+            // decoder works on the full packed rectangle; avoid admitting
+            // an unbounded extra allocation just to prove this merge.
+            let count = self.width as usize * self.height as usize;
+            parked.rect == Some(self.full())
+                && count <= 16 * 1024 * 1024
+                && parked.rows().is_some_and(|p| opaque(&p, count))
+        } else {
+            false
+        };
+        source && texture_opaque(&self.composite)
     }
 
     /// The composite's pixel at canvas pixel (`x`, `y`) as last rendered (premultiplied RGBA8);

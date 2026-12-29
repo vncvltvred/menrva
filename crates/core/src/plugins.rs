@@ -5729,6 +5729,118 @@ mod tests {
     }
 
     #[test]
+    fn actual_pass_through_group_merge_uses_visible_backdrop_and_refuses_missing_or_unproved_input() {
+        use crate::history_size_tests::{gpu, new_canvas};
+        use crate::selection::SelectionJoin;
+        use crate::{PenSample, PointerKind};
+        use menrva_engine::document::LayerId;
+        const INVERT: &str = "io.github.artcraftandroid.infinite-plugins.invert";
+        let dir = store("pass-through-group-backdrop-merge");
+        let plugins = app_at(&dir);
+        assert!(plugins.set_on(INFINITE.to_owned(), true));
+        assert!(plugins.set_switch(format!("{INFINITE}.filter_layers"), true));
+        let gpu = gpu().expect("native pass-through group merge requires GPU"); // i18n: literal
+        for case in 0..5 {
+            let s = new_canvas(&gpu, 32, 32);
+            s.use_plugins(Arc::clone(&plugins));
+            crate::tests::no_streamline(&s);
+            let receiver = s.shared.lock().doc.current();
+            s.set_color(1., 0., 0.);
+            if case == 3 {
+                s.select_shape(false, 16., 0., 32., 32., SelectionJoin::Add);
+            }
+            assert!(s.fill_layer(receiver.0));
+            if case == 3 {
+                s.select_none();
+            }
+            let omitted = if case == 4 { Some(LayerId(s.add_filter_layer(INVERT.to_owned()))) } else { None };
+            let child = LayerId(s.add_layer());
+            if case == 1 {
+                s.set_color(0., 0., 1.);
+                assert!(s.fill_layer(child.0));
+            }
+            let filter = LayerId(s.add_filter_layer(INVERT.to_owned()));
+            assert_ne!(filter.0, 0);
+            let group = LayerId(s.combine_down(filter.0).unwrap());
+            if case == 1 {
+                assert!(s.set_layer_opacity(group.0, 0.5, true));
+            }
+            if case == 2 {
+                assert!(s.set_layer_visible(group.0, false));
+            }
+            assert!(s.select_layer(receiver.0));
+            assert!(s.pick_layer(group.0));
+            let snap = || {
+                let mut st = s.shared.lock();
+                st.flush();
+                let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+                (
+                    st.doc.clone(),
+                    c.history_at(),
+                    st.revision,
+                    c.read_layer(g, receiver).unwrap(),
+                    c.read_composite(g).unwrap(),
+                )
+            };
+            let before = snap();
+            if case == 0 {
+                assert!(before.4.chunks_exact(4).all(|p| p == [0, 255, 255, 255]));
+            }
+            if case == 3 {
+                assert!(!s.merge_picked());
+                assert_eq!(snap(), before);
+                continue;
+            }
+            if let Some(omitted) = omitted {
+                assert!(!s.merge_picked());
+                assert_eq!(snap(), before);
+                let pen = |x, time| PenSample {
+                    x,
+                    y: 16.,
+                    pressure: 0.8,
+                    tilt: 0.3,
+                    orientation: 0.1,
+                    roll: 0.,
+                    time_ms: time,
+                };
+                s.set_color(0., 1., 0.);
+                s.set_brush_size(0.24);
+                s.stroke_begin(PointerKind::Stylus, vec![pen(7., 100.)]);
+                s.stroke_add(vec![pen(12., 110.)]);
+                assert!(!s.merge_picked());
+                {
+                    let st = s.shared.lock();
+                    assert!(st.stroke.is_some());
+                    assert_eq!(st.doc, before.0);
+                    assert_eq!(st.canvas.as_ref().unwrap().history_at(), before.1);
+                    assert_eq!(st.revision, before.2);
+                }
+                s.stroke_end(vec![pen(20., 120.)]);
+                assert!(s.undo().is_some());
+                assert!(s.pick_layer(omitted.0));
+            }
+            let before = snap();
+            assert!(s.merge_picked());
+            let merged = snap();
+            assert_eq!(merged.1.0, before.1.0 + 1);
+            assert_eq!(merged.3, before.4);
+            assert_eq!(merged.4, before.4);
+            assert!(merged.0.layer(group).is_none() && merged.0.layer(filter).is_none());
+            assert!(s.undo().is_some());
+            let restored = snap();
+            assert_eq!(restored.0, before.0);
+            assert_eq!((&restored.3, &restored.4), (&before.3, &before.4));
+            assert!(restored.0.layer(filter).unwrap().filter.is_some());
+            assert!(s.redo().is_some());
+            let redone = snap();
+            assert_eq!(redone.0, merged.0);
+            assert_eq!((&redone.3, &redone.4), (&merged.3, &merged.4));
+            assert_eq!(gpu.errors(), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn actual_clipped_filter_incomplete_merge_preserves_backdrop_and_complete_stack_still_merges() {
         use crate::history_size_tests::{gpu, new_canvas};
         use crate::selection::SelectionJoin;

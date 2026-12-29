@@ -1823,6 +1823,121 @@ impl Document {
         true
     }
 
+    /// Whether a visible pass-through group actually reads its arriving
+    /// backdrop. A clipped child with its own base is evaluated inside
+    /// its clipping stack; an isolated ordinary subgroup is likewise
+    /// independent unless its own blend reads the outer backdrop.
+    fn pass_through_reads_backdrop(&self, root: LayerId) -> bool {
+        if !self.layer(root).is_some_and(|g| g.visible && g.passes_through()) {
+            return false;
+        }
+        let mut open = vec![root];
+        let mut left = self.layers.len();
+        while let Some(group) = open.pop() {
+            if left == 0 {
+                return true;
+            }
+            left -= 1;
+            for id in self.members(Some(group)) {
+                let Some(layer) = self.layer(id) else { continue };
+                if !layer.visible || layer.opacity <= 0.0 {
+                    continue;
+                }
+                match layer.kind {
+                    LayerKind::Group if layer.passes_through() => open.push(id),
+                    LayerKind::Group if layer.blend != BlendMode::Normal => return true,
+                    LayerKind::Paint
+                        if self.clip_base(id).is_none()
+                            && (layer.filter.is_some() || layer.blend != BlendMode::Normal) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Admission for a pass-through group's incoming backdrop when
+    /// destructively combining selected roots. None: it cannot be
+    /// represented by this merge; Some(true): the core must additionally
+    /// prove opaque receiver and final composite pixels without changing
+    /// anything; Some(false): no external backdrop proof is needed.
+    pub fn merge_pass_through_backdrop_proof(&self, lower: LayerId, uppers: &[LayerId]) -> Option<bool> {
+        let selected: Vec<_> = std::iter::once(lower).chain(uppers.iter().copied()).collect();
+        let Some(last_sensitive) = selected.iter().rev().copied().find(|&id| self.pass_through_reads_backdrop(id))
+        else {
+            return Some(false);
+        };
+        if self.solo.is_some() || self.animation.is_some() || self.clip_base(lower).is_some() {
+            return None;
+        }
+        let parent = self.group_of(lower);
+        if selected.iter().any(|&id| self.layer(id).is_none() || self.group_of(id) != parent) {
+            return None;
+        }
+        let visible = |id: LayerId| self.layer(id).is_some_and(|l| l.visible && l.opacity > 0.0);
+        let siblings = self.members(parent);
+        let from = siblings.iter().position(|&id| id == lower)?;
+        let to = siblings.iter().position(|&id| id == last_sensitive)?;
+        // All visible siblings between the receiver and the sensitive
+        // group contribute in their actual order. No omitted live filter
+        // may be replaced by a convenient selected texture.
+        if siblings.get(from..=to)?.iter().any(|&id| visible(id) && !selected.contains(&id)) {
+            return None;
+        }
+        let mut outside = siblings.get(..from)?.iter().any(|&id| visible(id));
+        let mut at = parent;
+        let mut boundary = false;
+        for _ in 0..=self.layers.len() {
+            let Some(group) = at else {
+                outside |= self.background_visible;
+                boundary = true;
+                break;
+            };
+            let g = self.layer(group)?;
+            if !g.passes_through() {
+                // An isolated parent starts over transparency.
+                boundary = true;
+                break;
+            }
+            let next = self.group_of(group);
+            let others = self.members(next);
+            let group_index = others.iter().position(|&id| id == group)?;
+            outside |= others.get(..group_index)?.iter().any(|&id| visible(id));
+            at = next;
+        }
+        if !boundary {
+            return None;
+        }
+        if !outside {
+            return Some(false);
+        }
+        // Only the top-level ordinary receiver can prove both that it
+        // concealed all omitted lower/background pixels and that the
+        // final selected result is still opaque. An upper unselected
+        // visible row could hide transparency in that final result.
+        let receiver = self.layer(lower)?;
+        if parent.is_some()
+            || receiver.kind != LayerKind::Paint
+            || receiver.drawn_from_data()
+            || !receiver.visible
+            || receiver.opacity != 1.0
+            || receiver.blend != BlendMode::Normal
+            || self.mask_of(lower).is_some_and(visible)
+        {
+            return None;
+        }
+        let last = siblings.iter().rposition(|id| selected.contains(id))?;
+        if siblings.get(from..=last)?.iter().any(|&id| visible(id) && !selected.contains(&id))
+            || siblings.get(last + 1..)?.iter().any(|&id| visible(id))
+        {
+            return None;
+        }
+        Some(true)
+    }
+
     /// Merging what is chosen: its bottom item that holds paint, and what is chosen above that
     /// (layers and groups), bottom first, for the renderer to draw into it, each layer's mask (the
     /// bottom one's too) applied to it first. A chosen group goes whole, everything in it merged
@@ -1858,6 +1973,7 @@ impl Document {
             .filter(|id| self.layer(*id).is_some_and(|l| matches!(l.kind, LayerKind::Group | LayerKind::Paint)))
             .collect();
         if !self.merge_clipped_filter_inputs_present(lower, &uppers)
+            || self.merge_pass_through_backdrop_proof(lower, &uppers).is_none()
             || self.raster_merge_privacy(std::iter::once(lower).chain(uppers.iter().copied())).is_none()
         {
             return None;
@@ -1868,7 +1984,10 @@ impl Document {
     /// Removes `uppers` (each with everything in it) once they were drawn into `lower`, which
     /// becomes current; the picks are cleared.
     pub fn finish_merge_chosen(&mut self, lower: LayerId, uppers: &[LayerId]) -> bool {
-        if !self.merge_raster_receiver(lower) || !self.merge_clipped_filter_inputs_present(lower, uppers) {
+        if !self.merge_raster_receiver(lower)
+            || !self.merge_clipped_filter_inputs_present(lower, uppers)
+            || self.merge_pass_through_backdrop_proof(lower, uppers).is_none()
+        {
             return false;
         }
         let Some(private) = self.raster_merge_privacy(std::iter::once(lower).chain(uppers.iter().copied())) else {
@@ -3144,6 +3263,54 @@ mod tests {
         // purported baked merge into the filter's nonexistent paint.
         assert!(doc.delete_layer(filter_mask));
         assert!(doc.layer(filter).unwrap().filter.is_some());
+    }
+
+    #[test]
+    fn pass_through_group_merge_requires_actual_backdrop_or_explicit_opaque_proof() {
+        let mut doc = Document::new(16, 16);
+        let receiver = doc.current();
+        let intervening = doc.add_filter_layer(LayerFilter::new("org.example.invert", []), "Invert");
+        let blank = doc.add_layer();
+        let filter = doc.add_filter_layer(LayerFilter::new("org.example.invert", []), "Invert");
+        let group = doc.combine_down(filter).unwrap();
+        assert_eq!(doc.group_of(blank), Some(group));
+        assert!(doc.pass_through_reads_backdrop(group));
+        assert!(doc.set_current(group));
+        assert!(doc.toggle_pick(receiver));
+        let missing = doc.clone();
+        assert_eq!(doc.merge_chosen_plan(), None);
+        assert!(!doc.finish_merge_chosen(receiver, &[group]));
+        assert_eq!(doc, missing);
+        assert!(doc.toggle_pick(intervening));
+        assert_eq!(doc.merge_chosen_plan(), Some((receiver, vec![intervening, group])));
+        assert_eq!(doc.merge_pass_through_backdrop_proof(receiver, &[intervening, group]), Some(true));
+
+        // The transparent backdrop admits the complete local prefix
+        // without a full opacity proof; an isolated or hidden group
+        // does not read the receiving stack at all.
+        let mut transparent = doc.clone();
+        transparent.background_visible = false;
+        assert_eq!(transparent.merge_pass_through_backdrop_proof(receiver, &[intervening, group]), Some(false));
+        let mut isolated = missing.clone();
+        assert!(isolated.set_opacity(group, 0.5));
+        assert!(!isolated.pass_through_reads_backdrop(group));
+        assert_eq!(isolated.merge_chosen_plan(), Some((receiver, vec![group])));
+        let mut hidden = missing.clone();
+        assert!(hidden.set_visible(group, false));
+        assert_eq!(hidden.merge_chosen_plan(), Some((receiver, vec![group])));
+
+        // A visible unselected upper could conceal an alpha-changing
+        // filter's final output, so it cannot certify the merged pixels.
+        let mut above = doc.clone();
+        above.add_layer();
+        assert_eq!(above.merge_pass_through_backdrop_proof(receiver, &[intervening, group]), None);
+        assert!(above.set_visible(above.current(), false));
+        assert_eq!(above.merge_pass_through_backdrop_proof(receiver, &[intervening, group]), Some(true));
+        // A lower group with a live pass-through filter cannot silently
+        // flatten against transparency when it read a visible backdrop.
+        let mut lower_group = missing.clone();
+        lower_group.clear_picks();
+        assert_eq!(lower_group.merge_chosen_plan(), None);
     }
 
     #[test]

@@ -235,6 +235,93 @@ fn clipped_to_a_layer_a_filter_layer_changes_only_that_layer() {
 }
 
 #[test]
+fn pass_through_group_merge_uses_receiving_stack_and_checks_actual_opaque_pixels() {
+    let Some(gpu) = gpu() else { return };
+    const S: u32 = 16;
+    let count = (S * S) as usize;
+    let red = [255, 0, 0, 255];
+    let cyan = [0, 255, 255, 255];
+    let invert = "fn pixel(colour: vec4<f32>, at: vec2<f32>) -> vec4<f32> {
+        return vec4<f32>(vec3<f32>(1.0) - colour.rgb, colour.a);
+    }"; // i18n: literal — native WGSL fixture
+    let alpha = "fn pixel(colour: vec4<f32>, at: vec2<f32>) -> vec4<f32> {
+        return vec4<f32>(colour.rgb, colour.a * 0.5);
+    }"; // i18n: literal — native WGSL fixture
+    for case in 0..6 {
+        let mut doc = Document::new(S, S);
+        let receiver = doc.current();
+        let blank = doc.add_layer();
+        let filter = doc.add_filter_layer(LayerFilter::new("t.group-filter", []), "Fixture"); // i18n: literal
+        let group = doc.combine_down(filter).unwrap();
+        assert_eq!(doc.group_of(blank), Some(group));
+        if case == 1 {
+            assert!(doc.set_opacity(group, 0.5));
+        }
+        if case == 2 {
+            assert!(doc.set_visible(group, false));
+        }
+        if case == 5 {
+            doc.background_visible = false;
+        }
+        assert!(doc.set_current(group));
+        assert!(doc.toggle_pick(receiver));
+        let mut canvas = Canvas::new(&gpu, &doc).unwrap();
+        canvas.set_layer_filters(HashMap::from([(
+            "t.group-filter".to_owned(),
+            made(&gpu, if case == 4 { alpha } else { invert }, &[], FilterReach::Within(0.0)),
+        )]));
+        let source: Vec<u8> =
+            (0..S * S).flat_map(|i| if matches!(case, 3 | 5) && i % S < S / 2 { [0; 4] } else { red }).collect();
+        let child = if case == 1 { [0, 0, 255, 255].repeat(count) } else { vec![0; 4 * count] };
+        canvas.put_layer(receiver, source.clone());
+        canvas.put_layer(blank, child.clone());
+        canvas.render(&gpu, &mut doc, None);
+        let image = canvas.read_composite(&gpu).unwrap();
+        let before = doc.clone();
+        let history = canvas.history_at();
+        match case {
+            0 => assert_eq!(image, cyan.repeat(count)),
+            2 => assert_eq!(image, red.repeat(count)),
+            3 => assert_eq!(at(&image, S, 4, 8), [0, 0, 0, 255]),
+            4 => assert!((127..=128).contains(&at(&image, S, 4, 8)[3])),
+            5 => assert_eq!([at(&image, S, 4, 8), at(&image, S, 12, 8)], [[0; 4], cyan]),
+            _ => {}
+        }
+        assert_eq!(doc.merge_pass_through_backdrop_proof(receiver, &[group]), Some(matches!(case, 0 | 3 | 4)));
+        assert_eq!(canvas.proves_opaque_merge_backdrop(&gpu, receiver), matches!(case, 0 | 1 | 2));
+        if matches!(case, 3 | 4) {
+            // Exact source/final-output negative controls: neither the
+            // opaque background behind a transparent receiver nor an
+            // alpha-changing shader may stand in for an opaque result.
+            assert_eq!(canvas.history_at(), history);
+            assert_eq!(doc, before);
+            assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), source);
+            assert_eq!(canvas.read_layer(&gpu, blank).unwrap(), child);
+            assert_drew(&gpu);
+            continue;
+        }
+        canvas.merge_layers(vec![group], receiver, before.clone(), None);
+        assert!(doc.finish_merge_chosen(receiver, &[group]));
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.history_at().0, history.0 + 1);
+        assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), image);
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+        assert!(doc.layer(group).is_none() && doc.layer(filter).is_none());
+        canvas.undo();
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(doc, before);
+        assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), source);
+        assert_eq!(canvas.read_layer(&gpu, blank).unwrap(), child);
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+        canvas.redo();
+        canvas.render(&gpu, &mut doc, None);
+        assert_eq!(canvas.read_layer(&gpu, receiver).unwrap(), image);
+        assert_eq!(canvas.read_composite(&gpu).unwrap(), image);
+        assert_drew(&gpu);
+    }
+}
+
+#[test]
 fn merging_a_clipping_group_applies_live_filter_on_its_inner_stack_and_restores_editable_source() {
     let Some(gpu) = gpu() else { return };
     const S: u32 = 16;
