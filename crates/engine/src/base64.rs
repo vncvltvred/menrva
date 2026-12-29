@@ -31,6 +31,31 @@ const PLACES: [u8; 256] = {
     places
 };
 
+// Four lookup banks already incorporate their destination bit positions.
+// An invalid alphabet byte sets a bit outside the 24-bit result so the
+// same first-nonalphabet quad still enters the original scalar fallback.
+const INVALID_PACKED: u32 = 1 << 24;
+const fn packed_places(shift: u32) -> [u32; 256] {
+    let mut out = [INVALID_PACKED; 256];
+    let mut i = 0;
+    while i < 64 {
+        #[allow(clippy::indexing_slicing)] // const evaluation: i below 64, an alphabet byte below 256
+        {
+            out[ALPHABET[i] as usize] = (i as u32) << shift;
+        }
+        i += 1;
+    }
+    out
+}
+const PACKED_A: [u32; 256] = packed_places(18);
+const PACKED_B: [u32; 256] = packed_places(12);
+const PACKED_C: [u32; 256] = packed_places(6);
+const PACKED_D: [u32; 256] = packed_places(0);
+#[inline]
+fn packed_place(table: &[u32; 256], c: u8) -> u32 {
+    table.get(usize::from(c)).copied().unwrap_or(INVALID_PACKED)
+}
+
 /// The bytes in base64 `text` (spaces at either end ignored); none if it isn't base64.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
     let (quads, rest) = text.trim().as_bytes().as_chunks::<4>();
@@ -40,11 +65,14 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
     let mut out = vec![0u8; quads.len() * 3];
     let mut whole = 0;
     for (quad, to) in quads.iter().zip(out.as_chunks_mut::<3>().0) {
-        let [a, b, c, d] = quad.map(place);
-        if (a | b | c | d) >= 64 {
+        let [a, b, c, d] = *quad;
+        let n = packed_place(&PACKED_A, a)
+            | packed_place(&PACKED_B, b)
+            | packed_place(&PACKED_C, c)
+            | packed_place(&PACKED_D, d);
+        if n >= INVALID_PACKED {
             break;
         }
-        let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
         *to = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
         whole += 1;
     }
@@ -140,6 +168,34 @@ mod tests {
         );
         for text in &texts {
             assert_eq!(decode(text), decode_letter_by_letter(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn packed_quads_preserve_all_symbol_positions_and_historical_fallback() {
+        for offset in 0..8 {
+            for symbol in u8::MIN..=u8::MAX {
+                let mut text = *b"QUJDQUJD";
+                text[offset] = symbol;
+                let text = String::from_utf8_lossy(&text);
+                assert_eq!(decode(&text), decode_letter_by_letter(&text), "{text:?}");
+            }
+        }
+        let mut seed = 0xd9812983498u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+        for n in 0..100_000 {
+            let bytes: Vec<_> = (0..n % 33).map(|_| next()).collect();
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(decode(&text), decode_letter_by_letter(&text), "{text:?}");
+        }
+        for n in 0..2_000 {
+            let bytes: Vec<_> = (0..n).map(|_| next()).collect();
+            assert_eq!(decode(&encode(&bytes)), Some(bytes));
         }
     }
 
