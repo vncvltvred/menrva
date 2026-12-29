@@ -1683,6 +1683,9 @@ impl CanvasSession {
         // drawn on a canvas of the sample stroke's own, then fitted into the preview; what the GPU
         // couldn't do (no memory for it, the device lost meanwhile) costs this preview, never the
         // app: none is shown, the canvas goes, and the first such is said
+        // Keep the sample's readback buffers with its canvas, including when memory is
+        // short and the canvas goes after every stroke. The artwork keeps its own buffers.
+        let gpu = gpu.for_brush_preview(kept.as_ref().map(|(canvas, _)| canvas.as_ref()));
         let drawn = gpu.checked(|| {
             let (mut canvas, mut doc) = match kept {
                 Some(kept) => kept,

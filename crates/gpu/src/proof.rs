@@ -8,8 +8,8 @@
 //! there, the commands ran; not found, the readback fails.
 
 use crate::Gpu;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// How many words the marks are made of (two to a mark, so a buffer meets a mark again only after
 /// 16 million readbacks).
@@ -18,11 +18,17 @@ const WORDS: u32 = 1 << 12;
 /// How many bytes a mark takes behind what is read back.
 pub(crate) const MARK_BYTES: u64 = 8;
 
-/// A device's marks: the words, on the GPU once first asked for, and how many marks were given.
+/// The words belong to the readback pool. All pools on one device draw from one sequence.
 #[derive(Default)]
 pub(crate) struct Marks {
     words: OnceLock<wgpu::Buffer>,
-    given: AtomicU32,
+    given: Arc<AtomicU32>,
+}
+
+impl Marks {
+    pub(crate) fn for_preview(&self) -> Self {
+        Self { words: OnceLock::new(), given: Arc::clone(&self.given) }
+    }
 }
 
 /// The mark one readback should find at byte `at` of its buffer.
@@ -226,4 +232,48 @@ impl Gpu {
     pub fn refuse_work(&self, on: bool) {
         self.queue.refuse(on);
     }
+}
+
+#[test]
+fn preview_readbacks_follow_the_canvas_and_keep_the_device_proof_sequence() {
+    use menrva_engine::document::Document;
+    let gpu = Gpu::headless().expect("preview readback device");
+    // An unrelated readback already kept for the artwork must survive the sample.
+    gpu.takes_work().unwrap();
+    let artwork = gpu.readbacks.lock().unwrap().clone();
+    assert!(!artwork.is_empty());
+    let (pool, marks) = {
+        let preview = gpu.for_brush_preview(None);
+        assert!(gpu.same_device(&preview));
+        assert!(!Arc::ptr_eq(&gpu.readbacks, &preview.readbacks));
+        assert!(!Arc::ptr_eq(&gpu.marks, &preview.marks));
+        assert!(Arc::ptr_eq(&gpu.marks.given, &preview.marks.given));
+        assert!(preview.marks.words.get().is_none());
+        let mut doc = Document::new(16, 16);
+        let mut canvas = crate::Canvas::new(&preview, &doc).unwrap();
+        let red = [255, 0, 0, 255].repeat(16 * 16);
+        canvas.put_layer(doc.current(), red.clone());
+        canvas.render(&preview, &mut doc, None);
+        assert_eq!(canvas.read_composite(&preview).unwrap(), red);
+        assert!(preview.marks.words.get().is_some());
+        assert!(!preview.readbacks.lock().unwrap().is_empty());
+        let pool = Arc::downgrade(&preview.readbacks);
+        let marks = Arc::downgrade(&preview.marks);
+        drop(preview);
+        let next = gpu.for_brush_preview(Some(&canvas));
+        assert!(pool.ptr_eq(&Arc::downgrade(&next.readbacks)));
+        assert!(marks.ptr_eq(&Arc::downgrade(&next.marks)));
+        // The same pooled bytes from the previous draw cannot certify a refused copy.
+        gpu.refuse_work(true);
+        let refused = canvas.read_composite(&next);
+        gpu.refuse_work(false);
+        assert!(matches!(refused, Err(crate::GpuError::Readback(_))));
+        assert_eq!(canvas.read_composite(&next).unwrap(), red);
+        (pool, marks)
+    };
+    assert!(pool.upgrade().is_none());
+    assert!(marks.upgrade().is_none());
+    assert_eq!(*gpu.readbacks.lock().unwrap(), artwork);
+    gpu.takes_work().unwrap();
+    assert_eq!(gpu.errors(), 0);
 }

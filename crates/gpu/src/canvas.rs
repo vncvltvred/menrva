@@ -5937,6 +5937,22 @@ fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     })
 }
 
+impl Gpu {
+    /// The same device and queue with readback storage owned by the sample canvas.
+    /// A kept preview reuses its pool. A new one must not pin a block of temporary
+    /// allocations in the device's pool or in its lazily created proof buffer.
+    #[must_use]
+    pub fn for_brush_preview(&self, kept: Option<&Canvas>) -> Self {
+        if let Some(canvas) = kept
+            && self.same_device(&canvas.gpu)
+            && !Arc::ptr_eq(&self.readbacks, &canvas.gpu.readbacks)
+        {
+            return canvas.gpu.clone();
+        }
+        Self { readbacks: Arc::default(), marks: Arc::new(self.marks.for_preview()), ..self.clone() }
+    }
+}
+
 impl Canvas {
     pub fn new(gpu: &Gpu, doc: &Document) -> Result<Canvas, GpuError> {
         let mut canvas = Canvas::unfilled(gpu, doc)?;
