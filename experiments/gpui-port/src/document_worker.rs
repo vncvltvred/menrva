@@ -480,7 +480,14 @@ impl<H: WorkerHost> Owner<H> {
                 let drain = doc.drain(token, sink, budget)?;
                 Ok(Event::Drained { drain, blocked: sink.blocked() })
             }
-            Command::History(stamp, action) => Ok(Event::History(doc.ok_or(Reject::Detached)?.history(stamp, action)?)),
+            Command::History(stamp, action) => {
+                // Legacy editor history still owns its own steps. An installed
+                // host may be busy independently of the input queue.
+                if handoff(HostWork::Settled) == HostWork::Outstanding {
+                    return Err(Error::Busy);
+                }
+                Ok(Event::History(doc.ok_or(Reject::Detached)?.history(stamp, action)?))
+            }
             Command::Save(stamp, target, work) => {
                 Ok(Event::Saved(doc.ok_or(Reject::Detached)?.save(stamp, target, handoff(work))?))
             }
@@ -1444,6 +1451,35 @@ mod document_tests {
         };
         close(&mut worker, stamp)?;
         assert!(session.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn history_refuses_a_lost_action_host_before_querying_or_moving_history() -> Result<(), String> {
+        let (_scratch, config) = scratch_config()?;
+        let (factory, view) = crate::studio_action_host::channel();
+        let mut host = || factory.host();
+        let mut owner = Owner { doc: None, sink: None, retiring: None };
+        let mut issue = |command| owner.execute(&config, &mut host, command);
+        let Ok(Event::Opened(_)) = issue(Command::Open(Start::New { width: 24, height: 18 })) else {
+            return Err("open failed".into());
+        };
+        let Ok(Event::Snapshot(before)) = issue(Command::Snapshot) else {
+            return Err("missing snapshot".into());
+        };
+        let undo = || Command::History(before.stamp, History::Undo);
+        assert!(matches!(issue(undo()), Err(Error::HistoryUnavailable)));
+        // Drain binds the real action host even on an empty input stream.
+        assert!(matches!(issue(Command::Drain { budget: 1 }), Ok(Event::Drained { .. })));
+        assert!(matches!(issue(undo()), Err(Error::HistoryUnavailable)));
+        drop(view);
+        for action in [History::Undo, History::Redo] {
+            assert!(matches!(issue(Command::History(before.stamp, action)), Err(Error::Busy)));
+        }
+        let Ok(Event::Snapshot(after)) = issue(Command::Snapshot) else {
+            return Err("missing post-refusal snapshot".into());
+        };
+        assert_eq!(before.stamp, after.stamp);
         Ok(())
     }
 
