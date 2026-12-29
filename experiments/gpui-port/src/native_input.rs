@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{marker::PhantomData, rc::Rc, time::Duration};
 
+pub mod backend_contract;
 pub mod platform_pen;
 use platform_pen::Pen;
 
