@@ -2052,6 +2052,103 @@ mod study_dock_tests {
     }
 }
 
+/// A property render can supply one measurement. Missing, repeated or
+/// superseded readings must never move another frame's scroll position.
+pub struct PropertyReading<T>(std::cell::Cell<Option<Result<T, ()>>>);
+impl<T> Default for PropertyReading<T> {
+    fn default() -> Self {
+        Self(std::cell::Cell::new(None))
+    }
+}
+impl<T> PropertyReading<T> {
+    pub fn record(&self, value: T) {
+        let first = self.0.take().is_none();
+        self.0.set(Some(if first { Ok(value) } else { Err(()) }));
+    }
+    pub fn finish(&self) -> Option<T> {
+        self.0.replace(Some(Err(())))?.ok()
+    }
+}
+
+/// Rectangles are measured [top, height] in the same window coordinates.
+/// The focus target may be wholly outside the effective outer viewport.
+pub fn property_scroll_y([top, height]: [f32; 2], [row, extent]: [f32; 2], offset: f32, max: f32) -> Option<f32> {
+    let bottom = top + height;
+    let end = row + extent;
+    if ![top, height, bottom, row, extent, end, offset, max].into_iter().all(f32::is_finite)
+        || bottom <= top
+        || end <= row
+        || max < 0.
+        || !(-max..=0.).contains(&offset)
+    {
+        return None;
+    }
+    let delta = if row < top || extent > height {
+        top - row
+    } else if end > bottom {
+        bottom - end
+    } else {
+        return None;
+    };
+    let next = offset + delta;
+    if !next.is_finite() {
+        return None;
+    }
+    let next = next.clamp(-max, 0.);
+    (next != offset).then_some(next)
+}
+
+#[cfg(test)]
+mod property_reveal_tests {
+    use super::{PropertyReading, property_scroll_y as scroll};
+
+    #[test]
+    fn late_missing_and_duplicate_readings_cannot_move_a_later_frame() {
+        let old = PropertyReading::default();
+        assert_eq!(old.finish(), None);
+        old.record(4);
+        assert_eq!(old.finish(), None);
+        let current = PropertyReading::default();
+        current.record(5);
+        current.record(6);
+        current.record(7);
+        assert_eq!(current.finish(), None);
+        let next = PropertyReading::default();
+        next.record(8);
+        assert_eq!(next.finish(), Some(8));
+        assert_eq!(next.finish(), None);
+    }
+
+    #[test]
+    fn inner_choice_already_shifted_by_the_child_needs_only_outer_overflow() {
+        let view = [10., 160.];
+        assert_eq!(scroll(view, [296., 44.], -80., 300.), Some(-250.));
+        assert_eq!(scroll(view, [126., 44.], -250., 300.), None);
+        assert_eq!(scroll(view, [-10.5, 44.], -250., 300.), Some(-229.5));
+        assert_eq!(scroll(view, [10., 44.], -229.5, 300.), None);
+    }
+
+    #[test]
+    fn clipped_viewport_oversized_row_and_both_limits() {
+        assert_eq!(scroll([21., 24.], [40., 44.], -11., 60.), Some(-30.));
+        assert_eq!(scroll([21., 24.], [21., 44.], -30., 60.), None);
+        assert_eq!(scroll([21., 24.], [82., 20.], -11., 30.), Some(-30.));
+        assert_eq!(scroll([21., 24.], [82., 20.], -30., 30.), None);
+        assert_eq!(scroll([21., 24.], [-12., 20.], -11., 30.), Some(0.));
+    }
+
+    #[test]
+    fn invalid_measurements_and_stale_scroll_ranges_are_rejected() {
+        for value in [0., -1., f32::INFINITY, f32::NAN] {
+            assert_eq!(scroll([0., value], [100., 44.], 0., 50.), None);
+            assert_eq!(scroll([0., 70.], [100., value], 0., 50.), None);
+        }
+        assert_eq!(scroll([0., 70.], [100., 44.], -60., 50.), None);
+        assert_eq!(scroll([0., 70.], [100., 44.], 0., f32::NAN), None);
+        assert_eq!(scroll([0., 70.], [100., 44.], 0., -20.), None);
+    }
+}
+
 /// Only a native Composite holding this panel's current local admission
 /// can exercise these already-supported property navigation keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -225,7 +225,7 @@ impl Studio {
         #[cfg(all(feature = "native-viewport", unix))]
         {
             self.launch_scroll.unmount();
-            self.inspector.unmount_blend();
+            self.inspector.unmount_property_lists();
         }
     }
 
@@ -1125,6 +1125,10 @@ impl Render for Studio {
             }
         }
         self.focus.sync_after_render(Self::access, window, cx);
+        #[cfg(all(feature = "native-viewport", unix))]
+        if self.focus.scope() == Scope::Workspace {
+            self.prepare_properties(&dock, window, cx);
+        }
         #[cfg(all(feature = "native-viewport", unix))]
         if let Some(dialog) = self.failure_surface(window, cx) {
             // This modal owns the only key capture and accessibility subtree.
@@ -3155,6 +3159,7 @@ pub mod native {
             active: panels::MountedPanels<SessionToken, SessionToken>,
             bound: Option<BoundFrame<gpui::FocusHandle>>,
             blend: Option<BlendList>,
+            properties: Option<PropertyScroll>,
             study: Option<Study>,
             mounted_study: Option<StudyKey>,
             refused: Option<StudySite>,
@@ -3172,9 +3177,61 @@ pub mod native {
             handle: ScrollHandle,
         }
 
+        use menrva_gpui_experiment::layer_property_editor as property;
+
+        struct PropertyRead {
+            request: rows::PropertyMeasureRequest,
+            handle: gpui::FocusHandle,
+            reading: studio_shell::PropertyReading<rows::MeasuredProperty>,
+        }
+
+        // A pending Rc belongs to exactly one render and its two installed
+        // handles. The outer scroll survives ordinary repaints, the Rc does not.
+        struct PropertyScroll {
+            mount: std::rc::Weak<rows::LayerMount>,
+            placement: Placement,
+            viewport: gpui::Size<gpui::Pixels>,
+            scale: f32,
+            rem: gpui::Pixels,
+            outer: ScrollHandle,
+            target: Option<FocusId>,
+            pending: Option<Rc<PropertyRead>>,
+        }
+
+        impl PropertyScroll {
+            fn matches(&self, mount: &Rc<rows::LayerMount>, placement: Placement, w: &Window) -> bool {
+                self.mount.ptr_eq(&Rc::downgrade(mount))
+                    && self.placement == placement
+                    && self.viewport == w.viewport_size()
+                    && self.scale == w.scale_factor()
+                    && self.rem == w.rem_size()
+            }
+
+            fn route(&self) -> Option<rows::native::PropertyMeasureRoute<'_>> {
+                let read = self.pending.clone()?;
+                Some(rows::native::PropertyMeasureRoute {
+                    request: read.request,
+                    outer_scroll: &self.outer,
+                    record: Rc::new(move |measured| read.reading.record(measured)),
+                })
+            }
+        }
+
+        fn scroll_unchanged(handle: &ScrollHandle, recorded: property::ScrollGeometry) -> bool {
+            let bounds = handle.bounds();
+            let offset = handle.offset();
+            let max = handle.max_offset();
+            let rect = recorded.bounds;
+            [f32::from(bounds.origin.x), f32::from(bounds.origin.y)] == [rect.left, rect.top]
+                && [f32::from(bounds.size.width), f32::from(bounds.size.height)] == [rect.width, rect.height]
+                && [f32::from(offset.x), f32::from(offset.y)] == recorded.offset
+                && [f32::from(max.x), f32::from(max.y)] == recorded.max_offset
+        }
+
         impl InspectorHost {
-            pub(crate) fn unmount_blend(&mut self) {
+            pub(crate) fn unmount_property_lists(&mut self) {
                 self.blend = None;
+                self.properties = None;
             }
         }
 
@@ -3526,6 +3583,109 @@ pub mod native {
                 let handle = reveal.mounted(&self.focus, &children, [placement.layout, placement.bounds]);
                 Some(BlendList { mount, placement, rem, event: self.focus.stamp(), reveal, handle })
             }
+            pub(crate) fn prepare_properties(&mut self, dock: &DockPlan, w: &mut Window, cx: &Context<Self>) {
+                let previous = self.inspector.properties.take();
+                let Some(mount) = self.inspector.active.layers() else { return };
+                let Some(bound) = self.inspector.bound.as_ref().and_then(|f| f.panel(Panel::Layers)) else { return };
+                let Some(placement) = self.placement(dock, w) else { return };
+                if !mount.publication_live() || mount.stamp() != bound.stamp() {
+                    return;
+                }
+                let mut scroll =
+                    previous.filter(|p| p.matches(&mount, placement, w)).unwrap_or_else(|| PropertyScroll {
+                        mount: Rc::downgrade(&mount),
+                        placement,
+                        viewport: w.viewport_size(),
+                        scale: w.scale_factor(),
+                        rem: w.rem_size(),
+                        outer: ScrollHandle::new(),
+                        target: None,
+                        pending: None,
+                    });
+                // Only keyboard/assistive focus should move a partially
+                // visible control. Do not shift a pointer's opacity track.
+                let request = rows::native::property_measure_request(
+                    &mount,
+                    Some(bound),
+                    &self.focus,
+                    [placement.layout, placement.bounds],
+                )
+                .filter(|r| self.focus.binding(r.focus_id()).is_some_and(|b| b.focus_visible));
+                scroll.pending = None;
+                let target = request.map(|r| r.focus_id());
+                if target != scroll.target
+                    && let Some(request) = request
+                    && let Some(handle) = bound.handle(request.focus_id())
+                {
+                    let read = Rc::new(PropertyRead { request, handle: handle.clone(), reading: Default::default() });
+                    scroll.pending = Some(read.clone());
+                    // Queued after sync_after_render. Prepaint records only.
+                    cx.on_next_frame(w, move |studio, w, cx| studio.finish_property_read(read, w, cx));
+                }
+                scroll.target = target;
+                self.inspector.properties = Some(scroll);
+            }
+
+            fn finish_property_read(&mut self, read: Rc<PropertyRead>, w: &Window, cx: &mut Context<Self>) {
+                let Some(scroll) = self.inspector.properties.as_mut() else { return };
+                if scroll.pending.take_if(|pending| Rc::ptr_eq(pending, &read)).is_none() {
+                    return;
+                }
+                let Some(measured) = read.reading.finish() else { return };
+                if measured.request != read.request
+                    || self.selecting.is_some()
+                    || w.captured_hitbox().is_some()
+                    || !read.handle.is_rendered(w)
+                    || !read.handle.is_focused(w)
+                {
+                    return;
+                }
+                let Some(dock) = self.dock_plan(w) else { return };
+                let Some(placement) = self.placement(&dock, w) else { return };
+                let Some(scroll) = self.inspector.properties.as_ref() else { return };
+                let Some(mount) = self.inspector.active.layers() else { return };
+                let Some(bound) = self.inspector.bound.as_ref().and_then(|f| f.panel(Panel::Layers)) else { return };
+                let id = read.request.focus_id();
+                let current = rows::native::property_measure_request(
+                    &mount,
+                    Some(bound),
+                    &self.focus,
+                    [placement.layout, placement.bounds],
+                );
+                let g = measured.geometry;
+                if current != Some(read.request)
+                    || !scroll.matches(&mount, placement, w)
+                    || bound.handle(id) != Some(&read.handle)
+                    || !self.focus.binding(id).is_some_and(|b| b.focus_visible)
+                    || scroll.outer.children_count() != 1
+                    || !scroll_unchanged(&scroll.outer, g.outer)
+                {
+                    return;
+                }
+                if let Some(inner) = g.inner {
+                    let Some(list) = self.inspector.blend.as_ref() else { return };
+                    if list.event != read.request.event_stamp()
+                        || !list.mount.ptr_eq(&scroll.mount)
+                        || !scroll_unchanged(&list.handle, inner)
+                        || !rows::native::blend_reveal_roster(&mount, Some(bound), &self.focus).is_some_and(
+                            |children| children.len() == list.handle.children_count() && children.contains(&Some(id)),
+                        )
+                    {
+                        return;
+                    }
+                }
+                let mut offset = scroll.outer.offset();
+                if let Some(y) = studio_shell::property_scroll_y(
+                    [g.viewport.top, g.viewport.height],
+                    [g.target.top, g.target.height],
+                    f32::from(offset.y),
+                    f32::from(scroll.outer.max_offset().y),
+                ) {
+                    offset.y = px(y);
+                    scroll.outer.set_offset(offset);
+                    cx.notify();
+                }
+            }
             pub(crate) fn layer_rows(&self, cx: &Context<Self>) -> Option<AnyElement> {
                 let LayerPort(port) = self.canvas.as_ref()?.host.layer_port()?;
                 let Some(mount) = self.inspector.active.layers() else {
@@ -3564,12 +3724,15 @@ pub mod native {
                     .blend
                     .as_ref()
                     .filter(|list| list.event == self.focus.stamp() && list.mount.ptr_eq(&Rc::downgrade(&mount)));
-                let Some(properties) = rows::native::properties_with_blend_scroll(
+                let scroll =
+                    self.inspector.properties.as_ref().filter(|scroll| scroll.mount.ptr_eq(&Rc::downgrade(&mount)));
+                let Some(properties) = rows::native::properties_with_measurement(
                     &mount,
                     bound,
                     tokens,
                     None,
                     blend.map(|list| &list.handle),
+                    scroll.and_then(PropertyScroll::route),
                     Self::access,
                     dispatch,
                     validate,
@@ -3584,6 +3747,7 @@ pub mod native {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .when_some(scroll, |body, state| body.track_scroll(&state.outer))
                     .child(properties);
                 Some(
                     div()
