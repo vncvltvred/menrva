@@ -47,6 +47,7 @@ jobs:
       # the release workflow's tag check and a nightly's notes
       - run: bash packaging/release-test.sh
       - run: python3 -B packaging/linux/package-custody-test.py
+      - run: python3 -B packaging/linux/strip-candidate-test.py
       - run: python3 -B packaging/linux/tar-payload-test.py
       - run: python3 -B packaging/linux/appimage-root-test.py
       - run: python3 -B assets/app-icon/papirus/install-test.py

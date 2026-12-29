@@ -107,6 +107,7 @@ jobs:
         run: |
           bash packaging/release-test.sh
           python3 -B packaging/linux/package-custody-test.py
+          python3 -B packaging/linux/strip-candidate-test.py
           python3 -B packaging/linux/tar-payload-test.py
           python3 -B packaging/linux/appimage-root-test.py
           python3 -B assets/app-icon/papirus/install-test.py
