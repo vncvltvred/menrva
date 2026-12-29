@@ -390,6 +390,15 @@ fn flat_row(geometry: Geometry, namespace: &str, snap: &flat::Snapshot, row: fla
         ));
         block.controls.push(action("solo", "Solo", "Toggle solo visibility", flat::RowAction::HoldVisibility));
         if data.kind == flat::Kind::Paint {
+            // The real layer menu offers Alpha Lock only for ordinary
+            // raster paint, and only when the row is unlocked. The
+            // original snapshot already owns that exact predicate/ticket;
+            // no brush, guide, selection or preview state is changed here.
+            if !data.text && data.plugin_kind.is_none() && data.filter.is_none() {
+                let mut alpha = action("alpha-lock", "Alpha lock", "Toggle alpha lock", flat::RowAction::AlphaLock);
+                alpha.toggled = Some(data.alpha_lock);
+                block.controls.push(alpha);
+            }
             block.controls.push(action(
                 "mask",
                 "Add mask",
@@ -1204,6 +1213,184 @@ mod tests {
 
     fn move_controls(block: &Block) -> impl Iterator<Item = &Control> {
         block.controls.iter().filter(|control| control.id.ends_with("-move-up") || control.id.ends_with("-move-down"))
+    }
+
+    #[test]
+    fn alpha_lock_switch_is_original_current_raster_request_with_exact_toggle_state() {
+        use crate::{
+            focus_accessibility::{OwnerEpoch, Role as FocusRole, Scope},
+            layer_focus_bridge::{Domain, LayerFocusIds, Surface},
+            panel_focus_contribution::PanelStamp,
+        };
+        use std::num::NonZeroU64;
+        let source = ArtworkSpy::new();
+        source.state.borrow_mut().rows = sibling_rows();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        assert!(!view.blocks[0].children[0].controls.iter().any(|c| c.id.ends_with("-alpha-lock")));
+        let row = &mut view.blocks[0].children[1];
+        let alpha = control_by(row, "-alpha-lock");
+        let key = alpha.id.clone();
+        assert_eq!(alpha.toggled, Some(false));
+        assert_eq!(alpha.disabled, None);
+        assert!(alpha.accessible.contains("Same"));
+        let Some(Ticket::Artwork(original)) = alpha.take() else { panic!("missing original alpha lock ticket") };
+        assert!(alpha.take().is_none());
+        let mut copy = view.mounted_visual();
+        assert!(control_by(&mut copy.blocks[0].children[1], "-alpha-lock").take().is_none());
+
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let surface = |width| Surface {
+            namespace: "dock",
+            geometry: Geometry::new(width),
+            scope: Scope::Workspace,
+            tab_base: 20,
+            visible: true,
+            blend_expanded: false,
+        };
+        let prep = ids.artwork(PanelStamp { owner, publication: NonZeroU64::MIN }, surface(300.0), snap, None).unwrap();
+        let id = prep.mount.id(&key).unwrap();
+        assert!(prep.contribution.unwrap().controls().any(|c| c.id == id && c.enabled && c.role == FocusRole::Toggle));
+        let mut compact = artwork_view("dock", Geometry::new(175.0), snap);
+        let alpha = control_by(&mut compact.blocks[0].children[1], "-alpha-lock");
+        assert_eq!(alpha.id, key);
+        let Some(Ticket::Artwork(duplicate)) = alpha.take() else { panic!("missing render ticket") };
+        assert_eq!(inspector.execute(original, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(inspector.execute(duplicate, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
+        assert_eq!(*source.requests.borrow(), [flat::CoreCall::AlphaLock(1, true)]);
+
+        // Owner readback changes the displayed toggle; rendering the new
+        // state doesn't itself mutate the document.
+        source.state.borrow_mut().rows[1].alpha_lock = true;
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        let alpha = control_by(&mut view.blocks[0].children[1], "-alpha-lock");
+        assert_eq!(alpha.toggled, Some(true));
+        let Some(Ticket::Artwork(off)) = alpha.take() else { panic!("missing unalpha-lock ticket") };
+        assert_eq!(inspector.execute(off, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(
+            *source.requests.borrow(),
+            [flat::CoreCall::AlphaLock(1, true), flat::CoreCall::AlphaLock(1, false)]
+        );
+    }
+
+    #[test]
+    fn alpha_lock_refuses_locked_busy_narrow_and_data_owned_layers() {
+        use crate::{
+            focus_accessibility::{OwnerEpoch, Role as FocusRole, Scope},
+            layer_focus_bridge::{Domain, LayerFocusIds, Surface},
+            panel_focus_contribution::PanelStamp,
+        };
+        use std::num::NonZeroU64;
+        let source = ArtworkSpy::new();
+        source.state.borrow_mut().rows = sibling_rows();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        let Some(Ticket::Artwork(old)) = control_by(&mut view.blocks[0].children[1], "-alpha-lock").take() else {
+            panic!("missing original ticket")
+        };
+        source.state.borrow_mut().rows[1].locked = true;
+        assert_eq!(inspector.execute(old, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        let alpha = control_by(&mut view.blocks[0].children[1], "-alpha-lock");
+        assert_eq!(alpha.disabled, Some(Disabled::Artwork(flat::Disabled::Locked)));
+        assert!(alpha.take().is_none());
+        let key = alpha.id.clone();
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let prep = ids
+            .artwork(
+                PanelStamp { owner, publication: NonZeroU64::MIN },
+                Surface {
+                    namespace: "dock",
+                    geometry: Geometry::new(300.0),
+                    scope: Scope::Workspace,
+                    tab_base: 20,
+                    visible: true,
+                    blend_expanded: false,
+                },
+                snap,
+                None,
+            )
+            .unwrap();
+        let id = prep.mount.id(&key).unwrap();
+        assert!(prep.contribution.unwrap().controls().any(|c| c.id == id && !c.enabled && c.role == FocusRole::Toggle));
+        let busy = inspector.refresh(flat::Context::Busy).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), busy);
+        assert_eq!(
+            control_by(&mut view.blocks[0].children[1], "-alpha-lock").disabled,
+            Some(Disabled::Artwork(flat::Disabled::Busy))
+        );
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut narrow = artwork_view("dock", Geometry::new(100.0), snap);
+        let alpha = control_by(&mut narrow.blocks[0].children[1], "-alpha-lock");
+        assert_eq!(alpha.disabled, Some(Disabled::Narrow));
+        assert!(alpha.take().is_none());
+
+        let other_kinds: [fn(&mut flat::LayerRow); 3] = [
+            |row| row.text = true,
+            |row| row.plugin_kind = Some("layer.plugin".into()),
+            |row| row.filter = Some("filter".into()),
+        ];
+        for change in other_kinds {
+            let mut rows = sibling_rows();
+            change(&mut rows[1]);
+            source.state.borrow_mut().rows = rows;
+            let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+            assert!(!view.blocks[0].children[1].controls.iter().any(|c| c.id.ends_with("-alpha-lock")));
+        }
+        let group = layer(1, "Group", flat::Kind::Group, 0, None);
+        source.state.borrow_mut().rows = vec![group, layer(4, "Paint", flat::Kind::Paint, 1, Some(1))];
+        let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        assert!(view.blocks[0].children.iter().all(|row| !row.controls.iter().any(|c| c.id.ends_with("-alpha-lock"))));
+        let mut mask = layer(5, "Mask", flat::Kind::Mask, 0, Some(4));
+        mask.current = true;
+        source.state.borrow_mut().rows = vec![mask, layer(4, "Paint", flat::Kind::Paint, 0, None)];
+        let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        assert!(view.blocks[0].children.iter().all(|row| !row.controls.iter().any(|c| c.id.ends_with("-alpha-lock"))));
+        let model_source = ModelSpy::new();
+        let mut material = model::Inspector::new(&model_source).unwrap();
+        let view = model_view("dock", Geometry::new(300.0), material.refresh(flat::Context::Ready).unwrap());
+        let mut all = HashSet::new();
+        for block in &view.blocks {
+            visit_ids(block, &mut all);
+        }
+        assert!(!all.iter().any(|id| id.ends_with("-alpha-lock")));
+        assert_eq!(source.calls.get(), 0);
+    }
+
+    #[cfg(feature = "core-adapter")]
+    #[test]
+    fn actual_alpha_lock_switch_updates_only_the_real_current_raster_flag() {
+        use menrva_core::{CanvasSession, LayerOption};
+        let session = CanvasSession::new(32, 32);
+        let bottom = session.layers().into_iter().find(|row| row.current).unwrap().id;
+        let top = session.add_layer();
+        let mut inspector = flat::Inspector::new(&session).unwrap();
+        let real = |id| session.layers().into_iter().find(|row| row.id == id).unwrap();
+        assert!(session.layer_options(top).iter().any(|row| row.option == LayerOption::AlphaLock && row.enabled));
+        for on in [true, false] {
+            let snap = inspector.refresh(flat::Context::Ready).unwrap();
+            let before = snap.revision();
+            let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+            let alpha = control_by(&mut view.blocks[0].children[0], "-alpha-lock");
+            assert_eq!(alpha.toggled, Some(!on));
+            let Some(Ticket::Artwork(ticket)) = alpha.take() else { panic!("qualified core ticket missing") };
+            assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+            assert_eq!(session.info().revision, before + 1);
+            assert_eq!(real(top).alpha_lock, on);
+            assert!(real(top).current);
+            assert!(!real(bottom).alpha_lock && !real(bottom).current);
+        }
+        assert!(session.set_layer_locked(top, true));
+        assert!(!session.layer_options(top).iter().any(|row| row.option == LayerOption::AlphaLock && row.enabled));
+        let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        let disabled = control_by(&mut view.blocks[0].children[0], "-alpha-lock");
+        assert_eq!(disabled.disabled, Some(Disabled::Artwork(flat::Disabled::Locked)));
+        assert!(disabled.take().is_none());
     }
 
     #[test]
