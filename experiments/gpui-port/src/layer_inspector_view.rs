@@ -3,7 +3,7 @@
 //! history, editor modals, preview rendering, and snapshot refresh.
 
 use crate::{layers_panel as flat, model_layers_panel as model};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub enum Ticket {
     Artwork(flat::Request),
@@ -266,23 +266,84 @@ fn row_title(kind: flat::Kind, data: &flat::LayerRow) -> &'static str {
     }
 }
 
+/// The artist's own visibility setting is not the effective compositing
+/// result. A visible mask can belong to hidden paint, and a visible row
+/// can be under a hidden group. Use only already-presented row links;
+/// the validated top-first stack places groups before descendants and
+/// each mask immediately before its paint owner.
+#[derive(Clone, Copy, Default)]
+struct HiddenBy {
+    group: bool,
+    mask_owner: bool,
+}
+
+impl HiddenBy {
+    fn reasons(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        [
+            (self.group, "Hidden by group", ", hidden by group"),
+            (self.mask_owner, "Hidden by mask owner", ", hidden by mask owner"),
+        ]
+        .into_iter()
+        .filter_map(|(known, badge, spoken)| known.then_some((badge, spoken)))
+    }
+
+    fn describe_control(self, control: &mut Control, data: &flat::LayerRow) {
+        control.accessible.push_str(if data.visible { ", visibility set on" } else { ", visibility set off" });
+        if data.soloed_out {
+            control.accessible.push_str(", excluded by solo");
+        }
+        for (_, spoken) in self.reasons() {
+            control.accessible.push_str(spoken);
+        }
+    }
+}
+
+fn inherited_visibility<'a>(rows: impl Iterator<Item = &'a flat::LayerRow>) -> HashMap<u64, HiddenBy> {
+    let mut rows = rows.peekable();
+    let mut hidden_groups = HashMap::new();
+    let mut inherited = HashMap::new();
+    while let Some(row) = rows.next() {
+        let owner = if row.kind == flat::Kind::Mask {
+            rows.peek().copied().filter(|owner| owner.kind == flat::Kind::Paint && row.parent == Some(owner.id))
+        } else {
+            None
+        };
+        let group = if row.kind == flat::Kind::Mask { owner.and_then(|owner| owner.parent) } else { row.parent };
+        let hidden = HiddenBy {
+            group: group.is_some_and(|id| hidden_groups.get(&id) == Some(&true)),
+            mask_owner: owner.is_some_and(|owner| !owner.visible),
+        };
+        if row.kind == flat::Kind::Group {
+            hidden_groups.insert(row.id, !row.visible || hidden.group);
+        }
+        if hidden.group || hidden.mask_owner {
+            inherited.insert(row.id, hidden);
+        }
+    }
+    inherited
+}
+
 struct RowVisual<'a> {
     level: u32,
     expanded: Option<bool>,
-    checked: bool,
+    hidden_by: HiddenBy,
     data: &'a flat::LayerRow,
     blend: Option<&'a str>,
 }
 
-fn row_block(geometry: Geometry, id: String, accessible: String, visual: RowVisual<'_>) -> Block {
-    let RowVisual { level, expanded, checked, data, blend } = visual;
+fn row_block(geometry: Geometry, id: String, mut accessible: String, visual: RowVisual<'_>) -> Block {
+    let RowVisual { level, expanded, hidden_by, data, blend } = visual;
     let mut badges = Vec::new();
     if data.current {
         badges.push("Current");
     } else if data.picked {
         badges.push("Picked");
     }
-    badges.push(if checked { "Visible" } else { "Hidden" });
+    badges.push(if data.visible { "Visibility on" } else { "Visibility off" });
+    for (badge, spoken) in hidden_by.reasons() {
+        badges.push(badge);
+        accessible.push_str(spoken);
+    }
     if data.soloed_out {
         badges.push("Solo excluded");
     }
@@ -371,14 +432,20 @@ fn blend_neighbor(modes: &[flat::BlendChoice], id: u32, next: bool) -> Option<u3
     modes.get(target).map(|mode| mode.id)
 }
 
-fn flat_row(geometry: Geometry, namespace: &str, snap: &flat::Snapshot, row: flat::RowPresentation<'_>) -> Block {
+fn flat_row(
+    geometry: Geometry,
+    namespace: &str,
+    snap: &flat::Snapshot,
+    row: flat::RowPresentation<'_>,
+    hidden_by: HiddenBy,
+) -> Block {
     let data = row.data;
     let id = format!("{namespace}-{}", row.key.element_id());
     let mut block = row_block(
         geometry,
         id.clone(),
         row.label,
-        RowVisual { level: row.level, expanded: row.expanded, checked: row.checked, data, blend: row.blend_label },
+        RowVisual { level: row.level, expanded: row.expanded, hidden_by, data, blend: row.blend_label },
     );
     if let Some(summary) = selected_content_summary(data) {
         // Same original row, same control bank. Both the visual and
@@ -410,6 +477,7 @@ fn flat_row(geometry: Geometry, namespace: &str, snap: &flat::Snapshot, row: fla
     let mut visibility =
         action("visibility", "Visibility", "Toggle visibility or leave solo", flat::RowAction::TapVisibility);
     visibility.toggled = Some(row.checked);
+    hidden_by.describe_control(&mut visibility, data);
     block.controls.extend([select, pick, visibility]);
     if let Some(expanded) = row.expanded {
         let mut fold = action(
@@ -560,7 +628,11 @@ pub fn artwork_view(namespace: &str, geometry: Geometry, snap: &flat::Snapshot) 
             snap.panel_request(action).map(Ticket::Artwork).map_err(Disabled::Artwork),
         ));
     }
-    header.children.extend(rows.into_iter().map(|row| flat_row(geometry, &id, snap, row)));
+    let inherited = inherited_visibility(rows.iter().map(|row| row.data));
+    header.children.extend(rows.into_iter().map(|row| {
+        let hidden_by = inherited.get(&row.data.id).copied().unwrap_or_default();
+        flat_row(geometry, &id, snap, row, hidden_by)
+    }));
     let mut background = Block::section(
         format!("{id}-background"),
         "Background",
@@ -579,7 +651,13 @@ pub fn artwork_view(namespace: &str, geometry: Geometry, snap: &flat::Snapshot) 
     ViewPlan { id, geometry, blocks: vec![header, background] }
 }
 
-fn model_row(geometry: Geometry, namespace: &str, snap: &model::Snapshot, row: model::ModelRowView<'_>) -> Block {
+fn model_row(
+    geometry: Geometry,
+    namespace: &str,
+    snap: &model::Snapshot,
+    row: model::ModelRowView<'_>,
+    hidden_by: HiddenBy,
+) -> Block {
     let data = row.layer;
     let id = format!("{namespace}-{}", row.key.element_id());
     let blend = snap.blends().iter().find(|m| m.id == data.blend).map(|m| m.label.as_str());
@@ -587,7 +665,7 @@ fn model_row(geometry: Geometry, namespace: &str, snap: &model::Snapshot, row: m
         geometry,
         id.clone(),
         row.label,
-        RowVisual { level: row.level, expanded: row.expanded, checked: row.checked, data, blend },
+        RowVisual { level: row.level, expanded: row.expanded, hidden_by, data, blend },
     );
     if row.material_shared {
         block.badges.push("Shared material");
@@ -614,6 +692,7 @@ fn model_row(geometry: Geometry, namespace: &str, snap: &model::Snapshot, row: m
     let mut visibility =
         action("visibility", "Visibility", "Toggle visibility or leave solo", model::RowAction::TapVisibility);
     visibility.toggled = Some(row.checked);
+    hidden_by.describe_control(&mut visibility, data);
     block.controls.extend([select, pick, visibility]);
     if let Some(expanded) = row.expanded {
         let mut fold = action(
@@ -831,7 +910,12 @@ pub fn model_view(namespace: &str, geometry: Geometry, snap: &model::Snapshot) -
             let mut stack =
                 Block::section(format!("{part_id}-stack"), "Material layers", "One stack shared by its meshes");
             if let Ok(rows) = snap.rows(part.key) {
-                stack.children.extend(rows.map(|row| model_row(geometry, &id, snap, row)));
+                let rows: Vec<_> = rows.collect();
+                let inherited = inherited_visibility(rows.iter().map(|row| row.layer));
+                stack.children.extend(rows.into_iter().map(|row| {
+                    let hidden_by = inherited.get(&row.layer.id).copied().unwrap_or_default();
+                    model_row(geometry, &id, snap, row, hidden_by)
+                }));
             }
             block.children.push(stack);
         }
@@ -1215,6 +1299,107 @@ mod tests {
         assert_eq!(blend_neighbor(&modes(), 99, true), None);
     }
 
+    fn nested_visibility_rows() -> Vec<flat::LayerRow> {
+        let mut outer = layer(3, "Outer", flat::Kind::Group, 0, None);
+        outer.visible = false;
+        let inner = layer(4, "Inner", flat::Kind::Group, 1, Some(3));
+        let mut mask = layer(5, "Mask", flat::Kind::Mask, 2, Some(6));
+        mask.private = true;
+        let mut owner = layer(6, "Masked paint", flat::Kind::Paint, 2, Some(4));
+        owner.visible = false;
+        let picked = layer(2, "Picked paint", flat::Kind::Paint, 2, Some(4));
+        let current = layer(1, "Current paint", flat::Kind::Paint, 0, None);
+        vec![outer, inner, mask, owner, picked, current]
+    }
+
+    fn assert_visibility_stack(stack: &mut [Block], outer_hidden: bool, solo: bool) {
+        for (name, raw_on, inherited_group, inherited_mask) in [
+            ("Outer", !outer_hidden, false, false),
+            ("Inner", true, outer_hidden, false),
+            ("Mask", true, outer_hidden, true),
+            ("Masked paint", false, outer_hidden, false),
+            ("Picked paint", true, outer_hidden, false),
+            ("Current paint", true, false, false),
+        ] {
+            let row = stack.iter_mut().find(|row| row.title == name).unwrap();
+            let solo_excluded = solo && name != "Current paint";
+            let spoken = if raw_on { "visibility set on" } else { "visibility set off" };
+            assert_eq!(row.badges.contains(&"Visibility on"), raw_on);
+            assert_eq!(row.badges.contains(&"Visibility off"), !raw_on);
+            assert_eq!(row.badges.contains(&"Hidden by group"), inherited_group);
+            assert_eq!(row.badges.contains(&"Hidden by mask owner"), inherited_mask);
+            assert_eq!(row.badges.contains(&"Solo excluded"), solo_excluded);
+            assert_eq!(row.badges.contains(&"Private"), name == "Mask");
+            assert_eq!(row.emphasis == Emphasis::Current, name == "Current paint");
+            assert_eq!(row.emphasis == Emphasis::Picked, name == "Picked paint");
+            assert!(row.accessible.contains(spoken));
+            assert_eq!(row.accessible.contains("hidden by group"), inherited_group);
+            assert_eq!(row.accessible.contains("hidden by mask owner"), inherited_mask);
+            assert_eq!(row.accessible.contains("excluded by solo"), solo_excluded);
+
+            // Existing checkbox semantics and one original ticket remain
+            // intact. The additional wording does not simulate a toggle.
+            let visibility = control_by(row, "-visibility");
+            assert_eq!(visibility.toggled, Some(raw_on && !solo_excluded));
+            assert!(visibility.accessible.contains(spoken));
+            assert_eq!(visibility.accessible.contains("hidden by group"), inherited_group);
+            assert_eq!(visibility.accessible.contains("hidden by mask owner"), inherited_mask);
+            assert_eq!(visibility.accessible.contains("excluded by solo"), solo_excluded);
+            assert!(visibility.take().is_some());
+            assert!(visibility.take().is_none());
+        }
+    }
+
+    #[test]
+    fn artwork_visibility_labels_distinguish_raw_group_mask_and_solo_without_hidden_rows() {
+        let source = ArtworkSpy::new();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        source.state.lock().unwrap().rows = nested_visibility_rows();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        assert_visibility_stack(&mut view.blocks[0].children, true, false);
+
+        {
+            let mut state = source.state.lock().unwrap();
+            state.rows[0].visible = true;
+            state.solo = Some(1);
+            for row in &mut state.rows {
+                row.soloed_out = row.id != 1;
+            }
+        }
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        assert_visibility_stack(&mut view.blocks[0].children, false, true);
+
+        source.state.lock().unwrap().rows[0].collapsed = true;
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let view = artwork_view("dock", Geometry::new(300.0), snap);
+        let stack = &view.blocks[0].children;
+        assert_eq!(stack.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(), ["Outer", "Current paint"]);
+        assert!(stack.iter().all(|row| !row.accessible.contains("Masked paint")));
+        assert!(stack.iter().all(|row| !row.badges.contains(&"Hidden by mask owner")));
+        assert!(source.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn material_visibility_labels_use_the_same_known_ancestry_in_its_active_stack() {
+        let source = ModelSpy::new();
+        let mut inspector = model::Inspector::new(&source).unwrap();
+        {
+            let mut state = source.state.lock().unwrap();
+            state.layers = nested_visibility_rows();
+            state.solo = Some(1);
+            for row in &mut state.layers {
+                row.soloed_out = row.id != 1;
+            }
+        }
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = model_view("dock", Geometry::new(300.0), snap);
+        assert_visibility_stack(&mut view.blocks[1].children[2].children, true, true);
+        assert_eq!(view.blocks[2].children.len(), 1); // no duplicate material stack
+        assert_eq!(*source.calls.lock().unwrap(), 0);
+    }
+
     #[test]
     fn artwork_rows_preserve_stack_identity_and_textual_selection_visibility_and_lock() {
         let source = ArtworkSpy::new();
@@ -1233,7 +1418,7 @@ mod tests {
         );
         assert_eq!(stack[1].indent, 12);
         assert!(stack[1].badges.contains(&"Picked") && stack[1].badges.contains(&"Locked"));
-        assert!(stack[2].badges.contains(&"Current") && stack[2].badges.contains(&"Visible"));
+        assert!(stack[2].badges.contains(&"Current") && stack[2].badges.contains(&"Visibility on"));
         assert_eq!(stack[0].expanded, Some(true));
         assert_eq!(
             control_by(&mut stack[2], "-pick").disabled,
