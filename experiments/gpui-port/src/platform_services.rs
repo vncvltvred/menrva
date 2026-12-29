@@ -1,5 +1,7 @@
 //! Window-scoped GPUI services for the experiment. See platform_services/README.md.
 pub mod admission;
+pub mod exit;
+pub mod lifecycle;
 pub mod paths;
 pub mod png;
 pub mod transfer;
@@ -20,15 +22,16 @@ pub use admission::Error;
 pub struct Services {
     window: AnyWindowHandle,
     gate: Gate<SessionToken>,
+    closing: bool,
 }
 
 impl Services {
     pub fn new(window: &Window) -> Self {
-        Self { window: window.window_handle(), gate: Gate::default() }
+        Self { window: window.window_handle(), gate: Gate::default(), closing: false }
     }
 
     pub fn busy(&self) -> bool {
-        self.gate.busy()
+        self.closing || self.gate.busy()
     }
 
     pub fn cancel(&self) {
@@ -44,7 +47,7 @@ impl Services {
 
     fn reserve(&mut self, window: &Window, current: Document) -> Result<Pending<()>, Error> {
         self.check_window(window)?;
-        if window.has_active_prompt() {
+        if self.closing || window.has_active_prompt() {
             return Err(Error::Busy);
         }
         self.gate.begin(current).ok_or(Error::Busy)

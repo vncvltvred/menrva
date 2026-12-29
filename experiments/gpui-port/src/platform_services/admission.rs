@@ -16,6 +16,7 @@ pub enum Error {
     Platform(String),
     Path(PathError),
     Unsupported,
+    OtherWindows,
     Stale,
 }
 
