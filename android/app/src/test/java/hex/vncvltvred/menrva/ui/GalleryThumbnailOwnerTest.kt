@@ -3,6 +3,7 @@ package hex.vncvltvred.menrva.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.system.Os
 import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableStateOf
@@ -10,6 +11,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import hex.vncvltvred.menrva.HostFileIdentityShadow
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -210,13 +212,19 @@ class GalleryThumbnailOwnerTest {
     }
 
     @Test
+    @Config(shadows = [HostFileIdentityShadow::class])
     fun actualOpenedPngRejectsEqualMtimeReplacementAndMalformedLatestSource() = runBlocking<Unit> {
         val dir = temporary.newFolder("artwork")
         val marker = File(dir, "artwork.json").apply { writeText("""{"document":{"width":2,"height":2}}""") }
         val thumb = File(dir, "thumbnail.png")
         png(thumb, Color.RED)
         val k = GalleryThumbnailKey(dir.absolutePath, marker.lastModified(), 1)
+        val actualDirectory = Os.lstat(dir.path)
+        val actualPng = Os.lstat(thumb.path)
+        assertTrue(actualDirectory.st_ino != 0L && actualPng.st_ino != 0L)
         val first = checkNotNull(GalleryThumbnailSource.capture(k))
+        assertEquals(actualDirectory.st_dev to actualDirectory.st_ino, first.stamp.directory)
+        assertEquals(actualPng.st_dev to actualPng.st_ino, first.stamp.png[0] to first.stamp.png[1])
         assertEquals(Color.RED, checkNotNull(first.decode()).picture.asAndroidBitmap().getPixel(0, 0))
 
         val next = File(dir, "replacement.png")
@@ -225,6 +233,7 @@ class GalleryThumbnailOwnerTest {
         Files.move(next.toPath(), thumb.toPath(), StandardCopyOption.REPLACE_EXISTING)
         val replacement = checkNotNull(GalleryThumbnailSource.capture(k))
         assertNotEquals(first.stamp, replacement.stamp)
+        assertNotEquals(first.stamp.png[0] to first.stamp.png[1], replacement.stamp.png[0] to replacement.stamp.png[1])
         assertNull(first.decode()) // never open a new file under the retired old receipt.
         var seen: GalleryThumbnailStamp? = null
         val real = readGalleryThumbnail(k) { seen = it }
