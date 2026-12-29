@@ -75,6 +75,7 @@ import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.CanvasPreset
 import hex.vncvltvred.menrva.core.GalleryMobilePick
 import hex.vncvltvred.menrva.core.GalleryMobileDragRow
+import hex.vncvltvred.menrva.core.PluginPart
 import hex.vncvltvred.menrva.core.presetLabel
 import hex.vncvltvred.menrva.core.profileChip
 import hex.vncvltvred.menrva.core.standardPresets
@@ -87,6 +88,11 @@ import kotlinx.coroutines.withContext
 @Composable
 fun MiniGallery(vm: MiniViewModel) {
     val c = LocalMiniColors.current
+    // Mini already exposes its live plugin listing; it does not expose an
+    // accent-role receipt. Keep the legacy chrome for active hooks rather than
+    // executing a plugin hook from composition to discover a possible accent.
+    val pluginMayOwnAccent = vm.plugins.list.any { it.on && it.problem == null && PluginPart.HOOKS in it.holds }
+    val galleryScheme = miniGalleryScheme(c.light, pluginMayOwnAccent)
     val metrics = LocalContext.current.resources.displayMetrics
     val visit = vm.galleryVisit
     val rowsOwner = vm.galleryRowsOwner
@@ -473,27 +479,33 @@ fun MiniGallery(vm: MiniViewModel) {
         }
         // on the safe area's foot; on a bar of back/home buttons, standing 8 above it as the sheets do
         val bottom = galleryToolbarBottom(insets.calculateBottomPadding(), footButtons())
+        val materialSpacing = galleryScheme?.let {
+            miniGalleryChromeSpacing(
+                maxWidth - side, insets.calculateRightPadding(androidx.compose.ui.unit.LayoutDirection.Ltr),
+                toolCount = if (!selecting) 3 else if (vm.openStack != null) 4 else 5,
+            )
+        }
         Row(
-            Modifier.align(Alignment.BottomEnd).padding(end = MiniSize.GalleryNewRight, bottom = bottom),
+            Modifier.align(Alignment.BottomEnd).padding(end = materialSpacing?.trailing ?: MiniSize.GalleryNewRight, bottom = bottom),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(MiniSize.GalleryToolbarToNew),
+            horizontalArrangement = Arrangement.spacedBy(materialSpacing?.gap ?: MiniSize.GalleryToolbarToNew),
         ) {
             // within a stack there's no Stack (stacks never nest); with nothing picked the tools are greyed
             val inStack = vm.openStack != null
             val shareSlot = if (inStack) 1 else 2
-            val tools: List<Pair<ImageVector, () -> Unit>> = if (!selecting) {
+            val tools: List<Triple<ImageVector, String, () -> Unit>> = if (!selecting) {
                 listOf(
-                    PcIcons.MenuCheckCircle to { selecting = true },
-                    PcIcons.Folder to { vm.requestGalleryPick(GalleryPickKind.Files) },
-                    PcIcons.MenuPhoto to { vm.requestGalleryPick(GalleryPickKind.Photo) },
+                    Triple(PcIcons.MenuCheckCircle, tr("Select")) { selecting = true },
+                    Triple(PcIcons.Folder, tr("Import")) { vm.requestGalleryPick(GalleryPickKind.Files) },
+                    Triple(PcIcons.MenuPhoto, tr("Photo")) { vm.requestGalleryPick(GalleryPickKind.Photo) },
                 )
             } else {
                 listOfNotNull(
-                    if (inStack) null else PcIcons.CardStack to {
+                    if (inStack) null else Triple(PcIcons.CardStack, tr("Stack")) {
                         if (ownsSelection(picked) && picked.size > 1) { vm.stackArtworks(rowsOwner, picked); selection.clear() }
                         Unit
                     },
-                    PcIcons.Preview to {
+                    Triple(PcIcons.Preview, tr("Preview")) {
                         if (ownsSelection(picked)) {
                             val chosen = picked
                             vm.previewGalleryArtworks(rowsOwner, chosen) { rows ->
@@ -502,7 +514,7 @@ fun MiniGallery(vm: MiniViewModel) {
                         }
                         Unit
                     },
-                    PcIcons.ShareOut to {
+                    Triple(PcIcons.ShareOut, tr("Share")) {
                         val chosen = picked
                         toolAt[shareSlot].at?.takeIf { ownsSelection(chosen) }?.let { at ->
                             vm.menu = glassMenu(
@@ -516,11 +528,11 @@ fun MiniGallery(vm: MiniViewModel) {
                         }
                         Unit
                     },
-                    PcIcons.Duplicate to {
+                    Triple(PcIcons.Duplicate, tr("Duplicate")) {
                         if (ownsSelection(picked)) { vm.duplicateArtworks(rowsOwner, picked); selection.clear() }
                         Unit
                     },
-                    PcIcons.Trash to {
+                    Triple(PcIcons.Trash, tr("Delete")) {
                         val chosen = picked
                         if (ownsSelection(chosen)) {
                             vm.alert = deleteAlert(if (chosen.size == 1) tr("Delete this artwork?") else tr("Delete these artworks?"), tr("You can't undo this.")) {
@@ -533,30 +545,45 @@ fun MiniGallery(vm: MiniViewModel) {
                     },
                 )
             }
-            Row(
-                Modifier.height(MiniSize.GalleryToolbarHeight).shadow(6.dp, CircleShape).clip(CircleShape).background(c.glass).padding(horizontal = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                for ((i, tool) in tools.withIndex()) {
-                    val (icon, act) = tool
-                    Box(Modifier.size(MiniSize.GalleryToolbarPitch, 45.dp).anchored(toolAt[i], density).clickable(onClick = act), contentAlignment = Alignment.Center) {
-                        Icon(icon, null, Modifier.size(30.dp), tint = galleryToolTint(c, greyed = selecting && picked.isEmpty()))
-                    }
+            val greyed = selecting && picked.isEmpty()
+            val actionIcon = if (selecting) PcIcons.Tick else PcIcons.Add
+            val actionLabel = if (selecting) tr("Done") else tr("New canvas")
+            val action: () -> Unit = {
+                if (selecting) {
+                    selecting = false
+                    selection.clear()
+                } else {
+                    vm.newCanvasOpen = true
                 }
             }
-            Box(
-                Modifier.size(MiniSize.GalleryNewButton).shadow(6.dp, CircleShape).clip(CircleShape).background(if (selecting) c.accent else c.glass)
-                    .clickable {
-                        if (selecting) {
-                            selecting = false
-                            selection.clear()
-                        } else {
-                            vm.newCanvasOpen = true
+            if (galleryScheme != null && materialSpacing != null) {
+                val chrome = MiniGalleryChrome.from(galleryScheme, selecting)
+                MaterialMiniGalleryToolbar(galleryScheme, chrome) {
+                    for ((i, tool) in tools.withIndex()) {
+                        val (icon, label, act) = tool
+                        MaterialMiniGalleryTool(icon, label, chrome, greyed, Modifier.size(MiniSize.GalleryToolbarPitch, 48.dp).anchored(toolAt[i], density), act)
+                    }
+                }
+                MaterialMiniGalleryAction(galleryScheme, chrome, actionIcon, actionLabel, action)
+            } else {
+                Row(
+                    Modifier.height(MiniSize.GalleryToolbarHeight).shadow(6.dp, CircleShape).clip(CircleShape).background(c.glass).padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for ((i, tool) in tools.withIndex()) {
+                        val (icon, label, act) = tool
+                        Box(Modifier.size(MiniSize.GalleryToolbarPitch, 45.dp).anchored(toolAt[i], density).clickable(onClick = act), contentAlignment = Alignment.Center) {
+                            Icon(icon, label, Modifier.size(30.dp), tint = galleryToolTint(c, greyed = greyed))
                         }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(if (selecting) PcIcons.Tick else PcIcons.Add, null, Modifier.size(30.dp), tint = if (selecting) c.onAccent else c.glyph)
+                    }
+                }
+                Box(
+                    Modifier.size(MiniSize.GalleryNewButton).shadow(6.dp, CircleShape).clip(CircleShape).background(if (selecting) c.accent else c.glass)
+                        .clickable(onClick = action),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(actionIcon, actionLabel, Modifier.size(30.dp), tint = if (selecting) c.onAccent else c.glyph)
+                }
             }
         }
         // the artwork lifted, following the finger
