@@ -6844,14 +6844,14 @@ fn prepare_material_strokes(
             // This is a new local default candidate, not the ordinary
             // persisted-layer loader. Prove its actual base before it
             // can become an admitted role.
-            let made = Canvas::for_drawn_strokes(gpu, &set.doc, &shared);
+            let made = gpu.checked(|| Canvas::for_drawn_strokes(gpu, &set.doc, &shared));
             #[cfg(test)]
             if scene.refuse_material_begin == Some(k) {
                 gpu.refuse_canvases(false);
             }
             let mut c = match made {
-                Ok(c) => Box::new(c),
-                Err(e) => {
+                Ok(Ok(c)) => Box::new(c),
+                Ok(Err(e)) | Err(e) => {
                     log::warn!("opening linked material role {k}: {e}");
                     return false;
                 }
