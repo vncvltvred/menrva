@@ -1624,6 +1624,29 @@ pub struct StudyDock {
     pub science: bool,
 }
 impl StudyDock {
+    /// The chooser replaces the canvas. Only describe how to reach the
+    /// corresponding dock, never grant a drawer access to a study ticket.
+    pub fn drawer_reason(shell: ShellLayout, plan: LayoutPlan, panel: Panel) -> &'static str {
+        use menrva_gpui_experiment::layout::Placement;
+        if matches!(plan.placement(panel), Placement::Left | Placement::Right) {
+            return "This study uses the dock beside the canvas";
+        }
+        let requested = match shell.layout {
+            Layout::Studio => shell.inspector.panel() == panel,
+            Layout::Colour => panel == Panel::Colour,
+            Layout::BrushMaterial | Layout::Texture3d => panel == Panel::Brush,
+            Layout::ScientificStudy => matches!(panel, Panel::Colour | Panel::ScientificStudy),
+            _ => false,
+        };
+        if !requested {
+            "Choose the corresponding workspace layout"
+        } else if plan.canvas_height < 400 {
+            "Enlarge this window to show the study beside the canvas"
+        } else {
+            "Widen this window to show the study beside the canvas"
+        }
+    }
+
     pub fn measured(plan: LayoutPlan, page: Page) -> Option<Self> {
         if page != Page::Work || plan.canvas_width == 0 || plan.canvas_height == 0 {
             return None;
@@ -1663,6 +1686,27 @@ mod study_dock_tests {
         assert_eq!(expected(Layout::ScientificStudy, Inspector::Layers, 1100), [Panel::ScientificStudy]);
         assert!(expected(Layout::ScientificStudy, Inspector::Layers, 700).is_empty());
         assert!(expected(Layout::Canvas, Inspector::Brush, 2000).is_empty());
+    }
+    #[test]
+    fn chooser_explains_collapsed_primary_and_secondary_studies() {
+        for layout in Layout::ALL {
+            for inspector in Inspector::ALL {
+                let shell = ShellLayout { layout, inspector };
+                let wide = shell.plan(1700, 900);
+                for panel in [Panel::Colour, Panel::Brush, Panel::ScientificStudy] {
+                    let requested =
+                        StudyDock::measured(wide, Page::Work).is_some_and(|d| d.panels().any(|p| p == panel));
+                    let reason = |width, height| StudyDock::drawer_reason(shell, shell.plan(width, height), panel);
+                    assert_eq!(reason(700, 900).starts_with("Widen"), requested);
+                    assert_eq!(reason(1700, 350).starts_with("Enlarge"), requested);
+                    assert_eq!(reason(1700, 900).starts_with("This study"), requested);
+                }
+            }
+        }
+        let shell = ShellLayout { layout: Layout::ScientificStudy, inspector: Inspector::Colour };
+        let plan = shell.plan(1100, 900);
+        assert!(StudyDock::drawer_reason(shell, plan, Panel::Colour).starts_with("Widen"));
+        assert!(StudyDock::drawer_reason(shell, plan, Panel::ScientificStudy).starts_with("This study"));
     }
     #[test]
     fn modal_and_full_screen_drawer_cannot_authorize_reads() {

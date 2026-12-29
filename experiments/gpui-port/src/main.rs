@@ -236,7 +236,7 @@ impl Studio {
         if matches!(panel, Panel::Colour | Panel::Brush | Panel::ScientificStudy) {
             // A full-screen drawer replaces the scene. It cannot stand in for
             // an authenticated dock on an acknowledged canvas.
-            return Availability::Unavailable("Choose the corresponding workspace layout");
+            return Availability::Unavailable("Requires a dock beside the canvas");
         }
         #[cfg(all(feature = "native-viewport", unix))]
         if panel == Panel::Layers && self.layer_available() {
@@ -456,6 +456,12 @@ impl Studio {
                 Choice::Feature(p) => {
                     let unavailable = match self.availability(p) {
                         Availability::Available => None,
+                        #[cfg(all(feature = "native-viewport", unix))]
+                        Availability::Unavailable(_)
+                            if matches!(p, Panel::Colour | Panel::Brush | Panel::ScientificStudy) =>
+                        {
+                            Some(studio_shell::StudyDock::drawer_reason(self.nav.layout, plan, p))
+                        }
                         Availability::Unavailable(s) => Some(s),
                     };
                     (self.nav.feature == Some(p), Some(placement_label(plan.placement(p))), unavailable)
