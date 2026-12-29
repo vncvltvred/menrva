@@ -470,7 +470,7 @@ pub mod native {
     use super::*;
     use crate::gallery_model::{Scope, Sort};
     use crate::studio_theme::{ChromeTokens, EdgeRole, SurfaceRole, TextRole, Theme, native::colour};
-    use gpui::{App, ObjectFit, RenderImage, Role, Window, div, img, prelude::*, px};
+    use gpui::{App, ObjectFit, RenderImage, Role, ScrollHandle, Window, div, img, prelude::*, px};
     use std::collections::HashMap;
 
     /// The host supplies its ordinary reviewed opener, including busy/confirmation
@@ -484,6 +484,7 @@ pub mod native {
     pub struct GalleryPane {
         theme: Theme,
         view: GalleryView,
+        list_scroll: ScrollHandle,
         images: HashMap<ArtworkId, Arc<RenderImage>>,
         open: Option<OpenHandoff>,
         reading: bool,
@@ -508,6 +509,7 @@ pub mod native {
             let mut pane = Self {
                 theme: Theme::NeutralDark,
                 view: GalleryView::new(root),
+                list_scroll: ScrollHandle::new(),
                 images: HashMap::new(),
                 open,
                 reading: false,
@@ -564,6 +566,9 @@ pub mod native {
 
         fn page(&mut self, number: usize, cx: &mut Context<Self>) {
             if self.view.show_page(number) {
+                // A short viewport may be scrolled to the last rows. Start the
+                // new page at the top, independent of the old frame's scroll.
+                self.list_scroll = ScrollHandle::new();
                 self.release_images(cx);
                 self.schedule(cx);
                 cx.notify();
@@ -677,7 +682,8 @@ pub mod native {
                     cx,
                 ));
             }
-            let mut list = div().id("gallery-list").flex_1().min_h_0().overflow_y_scroll();
+            let mut list =
+                div().id("gallery-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.list_scroll);
             let status = self.view.status_message(self.reading);
             if !status.is_empty() {
                 list = list.child(div().id("gallery-status").role(Role::Status).py_2().child(status));
