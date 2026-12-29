@@ -597,6 +597,58 @@ pub(crate) struct LayersAhead {
     layers: std::collections::HashMap<LayerId, ReadLayer>,
     /// And what is new of the undo history, read so too.
     history: HistoryAhead,
+    window: ReadWindow,
+}
+
+/// Only a speculative autosave has a deadline. A busy canvas then needs
+/// the worker's next look, which can ask for a Moment before reading.
+#[derive(Default, Clone, Copy)]
+enum ReadWindow {
+    #[default]
+    Unbounded,
+    Before(std::time::Instant),
+    Yielded,
+}
+
+impl ReadWindow {
+    fn expired(self, now: std::time::Instant) -> bool {
+        match self {
+            Self::Unbounded => false,
+            Self::Before(due) => now >= due,
+            Self::Yielded => true,
+        }
+    }
+
+    /// Between lots only. Finish a quiet look even past its deadline so a
+    /// large, unchanged canvas needn't be read twice. Once a busy look
+    /// yields, neither the history nor the snapshot may start more copies.
+    fn admit(
+        &mut self,
+        now: impl Fn() -> std::time::Instant,
+        quiet: impl Fn() -> bool,
+        wait: impl FnOnce(std::time::Duration),
+    ) -> bool {
+        let mut most = crate::FRAMES_LAY_MOST;
+        match *self {
+            Self::Unbounded => {}
+            Self::Yielded => return false,
+            Self::Before(due) => {
+                let left = due.saturating_duration_since(now());
+                if !left.is_zero() {
+                    most = most.min(left);
+                } else if !quiet() {
+                    *self = Self::Yielded;
+                    return false;
+                }
+            }
+        }
+        wait(most);
+        if self.expired(now()) && !quiet() {
+            *self = Self::Yielded;
+            return false;
+        }
+        true
+    }
 }
 
 /// A layer read ahead (see [`LayersAhead`]).
@@ -616,7 +668,11 @@ impl LayersAhead {
         saved.history_read();
         let none = HistoryFiles::default();
         let history = HistoryAhead::new(dir, if saved.dir == dir { &saved.history } else { &none });
-        LayersAhead { layers: std::collections::HashMap::new(), history }
+        LayersAhead { layers: std::collections::HashMap::new(), history, window: ReadWindow::Unbounded }
+    }
+
+    fn await_lot(&mut self, shared: &crate::Shared) -> bool {
+        self.window.admit(std::time::Instant::now, || shared.quiet(), |most| shared.await_gpu(most))
     }
 
     /// Whether layer `id` was read on `canvas` at `version`.
@@ -1766,6 +1822,9 @@ impl CanvasSession {
         let dir = Path::new(dir);
         let known = saved.known(dir);
         let mut ahead = LayersAhead::new(dir, saved);
+        if let Some(due) = due.filter(|_| !overdue) {
+            ahead.window = ReadWindow::Before(due);
+        }
         // with no frame drawn to lay what strokes have left (the studio or the gallery over the
         // canvas), that is laid first, a share at a time: read before it, the layers would be read
         // again after
@@ -1800,21 +1859,25 @@ impl CanvasSession {
             // a model's layers are its colour's only while the snapshot is taken: read in its hold
             let flat = self.shared.lock().scene.is_none();
             if read {
+                // The pause between attempts may itself have crossed the deadline.
+                if ahead.window.expired(std::time::Instant::now()) {
+                    break;
+                }
                 if flat {
                     #[cfg(test)]
                     self.shared.counts.saver_at("the layers that changed to be read");
                     let t = std::time::Instant::now();
                     self.read_layers_ahead(&mut ahead, dir, &known)?;
                     self.read_history_ahead(&mut ahead);
+                    if matches!(ahead.window, ReadWindow::Yielded) {
+                        break;
+                    }
                     reading += t.elapsed();
                 }
                 read = false;
                 #[cfg(test)]
                 self.shared.counts.saver_at("the canvas, to see what is under way");
                 until = std::time::Instant::now() + SNAPSHOT_WAIT;
-                if let Some(due) = due.filter(|_| !overdue) {
-                    until = until.min(due);
-                }
             }
             // a moment with nothing under way, and nothing the frames lay a share at a time (which
             // the snapshot's render would lay at once, the frames and touches waiting on it)
@@ -1856,15 +1919,19 @@ impl CanvasSession {
             }
             #[cfg(test)]
             self.shared.counts.saver_at("a moment between two strokes");
-            if !read && std::time::Instant::now() >= until {
-                #[cfg(test)]
-                self.shared.counts.saver_at(GAVE_UP);
-                return Ok(None);
+            // A bounded snapshot that needs another pass must also give
+            // the worker its overdue turn. Only the idle wait starts afresh.
+            let now = std::time::Instant::now();
+            if ahead.window.expired(now) || (!read && now >= until) {
+                break;
             }
             std::thread::sleep(SNAPSHOT_LOOK);
             #[cfg(test)]
             self.shared.counts.saver_at("the canvas, to see what is under way");
         }
+        #[cfg(test)]
+        self.shared.counts.saver_at(GAVE_UP);
+        Ok(None)
     }
 
     /// Reads ahead, outside the snapshot's hold (see [`LayersAhead`]), what a save into `dir` would
@@ -1911,7 +1978,9 @@ impl CanvasSession {
             // the buffers the lot is copied into made before its hold, and the GPU's work for the
             // frames got through first, the canvas let go (the lot's copies would wait behind it)
             gpu.keep_readbacks(bytes as u64, lot.len());
-            self.shared.await_gpu(crate::FRAMES_LAY_MOST);
+            if !ahead.await_lot(&self.shared) {
+                return Ok(());
+            }
             let reads = {
                 let st = self.shared.lock();
                 let Some(canvas) = st.canvas.as_ref() else { return Ok(()) };
@@ -1953,7 +2022,9 @@ impl CanvasSession {
         // (more than a history's steps and layers come to, should each lot find something new)
         const LOTS_MOST: usize = 256;
         for _ in 0..LOTS_MOST {
-            self.shared.await_gpu(crate::FRAMES_LAY_MOST);
+            if !ahead.await_lot(&self.shared) {
+                return;
+            }
             let started =
                 self.shared.lock().start_history_ahead(&ahead.history, HISTORY_LOT.min(read_after_lock() as u64));
             let read = started.and_then(|lot| {
@@ -7228,6 +7299,63 @@ mod material_projection_save_tests {
         .unwrap();
         let blob = BlobRef::from_body(BlobKind::Palette, palette.wire_arc()).unwrap();
         native_projection_guard(Some(blob));
+    }
+}
+
+#[cfg(test)]
+mod read_window_tests {
+    use super::ReadWindow;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_busy_look_yields_after_one_shared_budget_even_if_history_would_keep_changing() {
+        let start = Instant::now();
+        let slice = Duration::from_millis(9);
+        let due = start + slice;
+        let clock = Cell::new(start);
+        let mut window = ReadWindow::Before(due);
+        let waits = Cell::new(0);
+        let mut admitted = 0;
+        for _ in 0..256 {
+            if window.admit(
+                || clock.get(),
+                || false,
+                |most| {
+                    waits.set(waits.get() + 1);
+                    assert_eq!(most, due - clock.get());
+                    clock.set(clock.get() + slice / 2);
+                },
+            ) {
+                admitted += 1;
+            }
+        }
+        assert_eq!((waits.get(), admitted), (2, 1));
+        assert!(matches!(window, ReadWindow::Yielded));
+        assert!(!window.admit(|| due, || true, |_| waits.set(waits.get() + 1)));
+        assert_eq!(waits.get(), 2);
+    }
+
+    #[test]
+    fn expired_busy_looks_do_not_wait_again_or_restart_a_refused_snapshot() {
+        let due = Instant::now();
+        let mut window = ReadWindow::Before(due);
+        assert!(window.expired(due));
+        let mut waited = false;
+        assert!(!window.admit(|| due, || false, |_| waited = true));
+        assert!(!waited);
+    }
+
+    #[test]
+    fn quiet_reads_finish_and_manual_and_overdue_reads_keep_their_wait() {
+        let due = Instant::now();
+        let mut window = ReadWindow::Before(due);
+        let full = |most| assert_eq!(most, crate::FRAMES_LAY_MOST);
+        assert!(window.admit(|| due, || true, full));
+        assert!(window.expired(due));
+        let mut manual = ReadWindow::default();
+        assert!(manual.admit(|| due, || false, full));
+        assert!(!manual.expired(due));
     }
 }
 
