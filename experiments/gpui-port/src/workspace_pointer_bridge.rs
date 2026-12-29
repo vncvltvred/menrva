@@ -325,6 +325,17 @@ impl<W: Copy + Eq> WorkspacePointerBridge<W> {
         window == self.window && !self.blocks_canvas() && snapshot.admission.ready() && snapshot.route.is_some()
     }
 
+    /// Semantic increments are independent of the physical pointer route.
+    /// Activation/focus qualification remains mandatory at dispatch.
+    pub fn step_enabled(&self, window: W, snapshot: Snapshot) -> bool {
+        window == self.window
+            && !self.blocks_canvas()
+            && snapshot.admission.ready()
+            && self
+                .current_frame
+                .is_some_and(|frame| frame.context == snapshot.context && frame.preferences == snapshot.preferences)
+    }
+
     /// Called once in the root's capture phase. A fresh press belongs to that
     /// synchronous dispatch only. The callback gets a fresh window serial,
     /// not a timestamp or a source identity. A nonprimary event yields None.
@@ -629,9 +640,21 @@ pub mod native {
         let id = window.window_handle().window_id();
         let bridge = host.workspace_pointer_ref();
         let (stamp, bounds) = bridge.handle(id, target).ok()?;
-        let admitted =
+        let pointer =
             bridge.pointer_enabled(id, snapshot) && matches!(snapshot.route, Some(PointerRoute::IsolatedUiMouse(_)));
-        Some(splitter::handle(stamp.context(), bounds, tokens, admitted, handle_dispatch(stamp), cx).into_any_element())
+        let semantic = bridge.step_enabled(id, snapshot);
+        Some(
+            splitter::handle_with_admission(
+                stamp.context(),
+                bounds,
+                tokens,
+                pointer,
+                semantic,
+                handle_dispatch(stamp),
+                cx,
+            )
+            .into_any_element(),
+        )
     }
 
     /// Render dispatcher for the existing splitter handle; stamp is captured
@@ -984,6 +1007,29 @@ mod tests {
         // Only the separate existing explicit Save action publishes.
         assert!(prefs.save_sizes(state.preferences)?.is_some());
         assert_eq!(WorkspacePrefs::load(&temp.0)?.sizes(Layout::Studio), state.preferences);
+        Ok(())
+    }
+
+    #[test]
+    fn semantic_steps_without_mouse_route_are_qualified_and_retire_once() -> Check {
+        let (mut bridge, mut state, _) = framed()?;
+        state.route = None;
+        checked(bridge.frame(WINDOW, 2, state).plan)?;
+        let (handle, _) = checked(bridge.handle(WINDOW, TARGET))?;
+        assert!(!bridge.pointer_enabled(WINDOW, state));
+        assert!(bridge.step_enabled(WINDOW, state));
+        assert!(!bridge.step_enabled(99, state));
+        let mut modal = state;
+        modal.admission.unmodal = false;
+        assert!(!bridge.step_enabled(WINDOW, modal));
+        let mut stale = state;
+        stale.context.stamp.geometry += 1;
+        assert!(!bridge.step_enabled(WINDOW, stale));
+        assert!(bridge.step(WINDOW, handle, state, false, Step::Grow).terminal.is_none());
+        let admitted = bridge.step(WINDOW, handle, state, true, Step::Grow);
+        assert!(admitted.terminal.is_some() && admitted.retirement.is_some());
+        assert!(!bridge.step_enabled(WINDOW, state));
+        assert!(bridge.step(WINDOW, handle, state, true, Step::Grow).terminal.is_none());
         Ok(())
     }
 

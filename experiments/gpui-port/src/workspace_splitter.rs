@@ -431,6 +431,21 @@ pub mod native {
         dispatch: Dispatch<T>,
         cx: &Context<T>,
     ) -> impl IntoElement {
+        handle_with_admission(context, bounds, tokens, admitted, admitted, dispatch, cx)
+    }
+
+    /// Split physical dragging from semantic increments. The latter must
+    /// remain discoverable without a qualified mouse; dispatch still checks
+    /// the host's live activation/focus authority.
+    pub fn handle_with_admission<T: 'static>(
+        context: ResizeContext,
+        bounds: ResizeBounds,
+        tokens: ChromeTokens,
+        pointer_admitted: bool,
+        semantic_admitted: bool,
+        dispatch: Dispatch<T>,
+        cx: &Context<T>,
+    ) -> impl IntoElement {
         let side = bounds.target.side;
         let id = format!(
             "workspace-splitter-{}-{}-{}",
@@ -438,7 +453,9 @@ pub mod native {
             side.key(),
             Choice::Feature(bounds.target.panel).id()
         );
-        let can_resize = admitted && bounds.maximum > bounds.minimum;
+        let can_drag = pointer_admitted && bounds.maximum > bounds.minimum;
+        let can_step = semantic_admitted && bounds.maximum > bounds.minimum;
+        let can_resize = can_drag || can_step;
         let line_color = if can_resize { tokens.edge(EdgeRole::Control) } else { tokens.edge(EdgeRole::Decorative) };
         let mut line = div().bg(rgb(line_color.hex()));
         let mut element = div()
@@ -464,7 +481,7 @@ pub mod native {
             line = line.w(px(2.0)).h_full();
             element = element.w(px(HANDLE as f32)).h_full();
         }
-        if can_resize {
+        if can_drag {
             let start = Rc::clone(&dispatch);
             element = if side == DockSide::Bottom { element.cursor_row_resize() } else { element.cursor_col_resize() };
             element = element.on_mouse_down(
@@ -479,6 +496,8 @@ pub mod native {
                     );
                 }),
             );
+        }
+        if can_step {
             for (available, action, direction) in [
                 (bounds.current < bounds.maximum, AccessibleAction::Increment, Step::Grow),
                 (bounds.current > bounds.minimum, AccessibleAction::Decrement, Step::Shrink),

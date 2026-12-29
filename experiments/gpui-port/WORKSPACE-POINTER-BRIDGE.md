@@ -24,3 +24,11 @@ Pinned GPUI 0.3.0 API review: Element/AnyElement request_layout/prepaint/paint i
 A source-derived typed API facade compiles the actual new native wrapper shape against those pinned public signatures and verifies delegation/registration call order. It does not link the GPUI crate or simulate native mouse/pen dispatch; no compatible prebuilt native GPUI artifact was available for metadata-only linkage. Root and host integration still need actual window/platform execution. The tests run on the pinned Rust 1.100 toolchain against real existing toolkit-independent owner/DockPlan/splitter/prefs/input contracts.
 
 Native smoke must verify same-dispatch click, focus-only click, release outside moving handle and window exit, route/window/document/device loss, stale deferred cleanup, verified frame and geometry acknowledgement, actual keyboard/accessibility invocation, and that no ink is admitted or saved while dragging/retiring. Use an isolated settings directory and disposable artwork and verify only explicit Save writes the selected layout's field. Check the existing capture/focus IDs and measure actual viewport during previews with native host bindings, not inferred plan coordinates.
+
+Semantic Increment/Decrement admission is separate from the physical mouse
+route. An active, unmodal, quiescent Work frame can expose the splitter's
+semantic actions without any qualified mouse. The dispatch still checks
+the central host activation/focus qualification and uses the same terminal
+retirement fence; direct splitter keyboard focus/key routing remains the
+host's responsibility. Existing keyboard Settings resizing must share that
+worker/geometry fence when connected, never a second canvas authority.
