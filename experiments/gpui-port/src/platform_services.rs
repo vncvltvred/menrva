@@ -6,6 +6,8 @@ pub mod exit;
 pub mod lifecycle;
 pub mod paths;
 pub mod png;
+#[cfg(all(feature = "core-adapter", target_os = "linux"))]
+pub mod publication;
 #[cfg(feature = "core-adapter")]
 pub mod storage;
 pub mod transfer;
