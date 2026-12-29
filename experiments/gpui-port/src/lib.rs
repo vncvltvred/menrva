@@ -37,3 +37,5 @@ pub mod frame_publisher;
 pub mod model_layers_panel;
 
 pub mod studio_status;
+
+pub mod native_input;
