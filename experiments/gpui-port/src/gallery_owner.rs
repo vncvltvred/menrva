@@ -65,6 +65,13 @@ impl PrivateGallery {
         let locks = child(&directory, "open".as_ref())?;
         let profile = Self { directory, gallery, locks, store, root };
         profile.check()?;
+        // The same root can have a widget's for_reading handle. Such a
+        // handle cannot capture a mobile Open, even for a valid saved row.
+        // Core's root capture checks the editing capability without listing,
+        // reserving a child or opening (and sweeping) the store again.
+        if profile.store.capture_new_artwork_destination(None).is_none() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Gallery requires an editing store"));
+        }
         Ok(profile)
     }
 
@@ -528,7 +535,7 @@ mod tests {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
     use std::sync::atomic::AtomicUsize;
 
-    struct Root(PathBuf);
+    struct Root(PathBuf, Arc<ArtworkStore>);
     impl Root {
         fn new() -> io::Result<Self> {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -538,14 +545,15 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             fs::DirBuilder::new().mode(0o700).create(&path)?;
-            let root = Self(path);
-            fs::create_dir(root.0.join("artworks"))?;
-            Ok(root)
+            // Open only the newly created empty test store, before installing fixtures.
+            let gallery = path.join("artworks");
+            fs::create_dir(&gallery)?;
+            let store = ArtworkStore::open(gallery.to_string_lossy().into_owned());
+            Ok(Self(path, store))
         }
 
         fn profile(&self) -> io::Result<PrivateGallery> {
-            let path = self.0.join("artworks").to_string_lossy().into_owned();
-            PrivateGallery::authorize(File::open(&self.0)?, ArtworkStore::for_reading(path))
+            PrivateGallery::authorize(File::open(&self.0)?, Arc::clone(&self.1))
         }
     }
 
@@ -553,6 +561,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_read_only_reference_to_the_same_gallery_cannot_enable_open() -> io::Result<()> {
+        let root = Root::new()?;
+        let locks = root.0.join("open");
+        fs::create_dir(&locks)?;
+        let reading = ArtworkStore::for_reading(root.1.root());
+        assert!(matches!(
+            PrivateGallery::authorize(File::open(&root.0)?, reading),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let profile = root.profile()?;
+        assert!(Arc::ptr_eq(&profile.store, &root.1));
+        assert_eq!(fs::read_dir(root.0.join("artworks"))?.count(), 0);
+        assert_eq!(fs::read_dir(locks)?.count(), 0);
+        Ok(())
     }
 
     #[test]
