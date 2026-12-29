@@ -984,6 +984,18 @@ fn fast_stroke(brush: &str, size: f32, waits: bool) -> Option<(Vec<u8>, Vec<Stri
         return None;
     }
     s.set_color(0.1, 0.1, 0.6);
+    {
+        let mut st = s.shared.lock();
+        let canvas = st.canvas.as_mut().expect("fast-pen canvas");
+        // Compare input delivery at one modeled pace, rather than the wall-clock rates of
+        // two independently measured GPUs. Keep pacing on (the same finite rate used by
+        // the heavy-shape tests), and let each frame record its share regardless of CPU speed.
+        const RATE: f64 = 2e6;
+        canvas.set_dry_paced(true, Some(RATE));
+        canvas.set_in_place_paced(true);
+        canvas.set_in_place_rate(Some(RATE));
+        canvas.set_record_most(Duration::from_secs(3600));
+    }
     // as the render thread does once it draws
     s.shared.set_frames_take_pen(waits);
     let w = Window::of(&s)?;
