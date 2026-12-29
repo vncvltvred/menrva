@@ -15,7 +15,7 @@ use crate::{
     app_actions::{AppActionHost, AppActionSink, Drain, drain_actions},
     canvas_adapter::CanvasInputOwner,
     dispatch::{AfterCancel, Progress, Refused, Reject, Request, SessionToken, Transition},
-    layers_panel as flat,
+    layers_panel as flat, paint_study_worker as study,
 };
 
 #[derive(Debug)]
@@ -302,6 +302,7 @@ struct Live {
     session: Arc<CanvasSession>,
     owner: CanvasInputOwner,
     layers: Option<(Stamp, flat::Inspector<CanvasSession>)>,
+    study: study::Owner,
     token: SessionToken,
     phase: Phase,
     sequence: u64,
@@ -324,6 +325,11 @@ impl Live {
 
     fn verify(&self, stamp: Stamp) -> Result<(), Error> {
         stamp.verify(self.stamp())
+    }
+
+    fn advance_sequence(&mut self, next: u64) {
+        self.study.clear();
+        self.sequence = next;
     }
 
     fn next_sequence(&self) -> Result<u64, Error> {
@@ -385,7 +391,17 @@ impl Gallery {
     fn attach(&self, session: Arc<CanvasSession>, binding: Option<Binding>) -> Result<Live, Error> {
         let (owner, token) = CanvasInputOwner::new(Arc::clone(&session), self.limits.0, self.limits.1)?;
         let source = binding.clone();
-        Ok(Live { session, owner, layers: None, token, phase: Phase::Active, sequence: 0, binding, source })
+        Ok(Live {
+            session,
+            owner,
+            layers: None,
+            study: study::Owner::default(),
+            token,
+            phase: Phase::Active,
+            sequence: 0,
+            binding,
+            source,
+        })
     }
 
     fn open(&self, review: Arc<GalleryMobileOpen>, lease: Arc<File>) -> Result<Live, Error> {
@@ -580,6 +596,37 @@ impl DocumentSession {
         Ok(result)
     }
 
+    /// Inspect a fresh pair of live state and session on the original
+    /// document owner. The weak stage reference is for identity only.
+    pub(crate) fn paint_study(
+        &mut self,
+        token: SessionToken,
+        source: &Weak<CanvasSession>,
+        request: study::Request,
+        work: HostWork,
+    ) -> Result<Box<study::Reply>, Error> {
+        let live = self.get(token)?;
+        if live.phase != Phase::Active {
+            return Err(Reject::Transition.into());
+        }
+        if !std::ptr::eq(source.as_ptr(), Arc::as_ptr(&live.session)) {
+            return Err(Reject::Stale.into());
+        }
+        let snapshot = self.snapshot(token)?;
+        if !snapshot.canvas_made {
+            return Err(Error::CanvasNotReady);
+        }
+        snapshot.busy.check_handoff(work)?;
+        let live = self.get_mut(token)?;
+        if live.session.recolor_on() || live.session.arranging_pictures() || live.session.select_hover_mark() {
+            return Err(Error::Busy);
+        }
+        live.verify(snapshot.stamp)?;
+        let reply = live.study.execute(request, &snapshot, &live.session, work);
+        live.verify(snapshot.stamp)?;
+        Ok(reply)
+    }
+
     /// Bind a 2D inspector to this exact live session. No frame handle,
     /// cached UI row, or host-owned copy is accepted as a layer source.
     pub(crate) fn layer_snapshot(
@@ -626,7 +673,7 @@ impl DocumentSession {
         // Even a non-pixel change such as changing the current row
         // invalidates approvals. No parallel UI history step.
         if outcome == flat::Outcome::Applied {
-            live.sequence = next;
+            live.advance_sequence(next);
         }
         Ok((live.stamp(), outcome))
     }
@@ -645,11 +692,24 @@ impl DocumentSession {
         live.owner.submit(token, request)?;
         // A tick or cancelled gesture can leave the edit count unchanged.
         live.layers = None;
+        live.study.clear();
         Ok(())
     }
 
     pub fn advance(&mut self, token: SessionToken) -> Result<Progress, Reject> {
-        self.get_mut(token)?.owner.advance(token)
+        let live = self.get_mut(token)?;
+        if live.phase != Phase::Active || live.owner.queued().0 == 0 {
+            return live.owner.advance(token);
+        }
+        // Retire even an unopened study request after execution of a tick
+        // or hover that left revision and document edits unchanged. Check
+        // capacity before the dispatcher can perform any work.
+        let next = live.sequence.checked_add(1).ok_or(Reject::Exhausted)?;
+        let progress = live.owner.advance(token)?;
+        if progress == Progress::Executed {
+            live.advance_sequence(next);
+        }
+        Ok(progress)
     }
 
     pub fn deadline(&self, token: SessionToken) -> Result<Option<f64>, Reject> {
@@ -692,7 +752,7 @@ impl DocumentSession {
             History::Redo if info.can_redo => live.session.redo(),
             _ => return Err(Error::HistoryUnavailable),
         };
-        live.sequence = next;
+        live.advance_sequence(next);
         Ok(HistoryRequest { before: stamp, action, name, after: live.stamp() })
     }
 
@@ -714,7 +774,7 @@ impl DocumentSession {
         let result = self.gallery.publish(live, stamp, destination);
         let live = self.get_mut(stamp.token)?;
         // Even a failed write may have published bytes. Never replay a dialog.
-        live.sequence = next;
+        live.advance_sequence(next);
         let binding = result?;
         let directory = binding.directory();
         if live.source.as_ref().is_some_and(|s| Arc::ptr_eq(&s.lease, &binding.lease)) {
@@ -753,7 +813,7 @@ impl DocumentSession {
         let file = package_path(&path, Path::new(&self.gallery.store.root()), exists)?;
         let live = self.get_mut(stamp.token)?;
         live.verify(stamp)?;
-        live.sequence = live.next_sequence()?;
+        live.advance_sequence(live.next_sequence()?);
         live.session.export_package(file.clone(), copy.seed, copy.time_lapse)?;
         let after = live.stamp();
         if after.edits != stamp.edits || after.recovery != stamp.recovery {
@@ -768,6 +828,7 @@ impl DocumentSession {
         let live = self.get_mut(token)?;
         live.owner.begin_cancel(token, AfterCancel::Detach)?;
         live.layers = None;
+        live.study.clear();
         live.phase = Phase::Draining;
         Ok(())
     }
@@ -802,6 +863,7 @@ impl DocumentSession {
         }
         let (owner, next) = CanvasInputOwner::new(Arc::clone(&live.session), requests, weight)?;
         live.owner = owner;
+        live.study.clear();
         live.token = next;
         live.phase = Phase::Active;
         Ok(next)

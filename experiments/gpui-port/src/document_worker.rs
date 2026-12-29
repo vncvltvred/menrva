@@ -18,7 +18,7 @@ use crate::{
         DocumentSession, Error, History, HistoryRequest, HostWork, Leave, Next, PackageCopy, PackageReceipt, Save,
         SaveResult, Snapshot, Stamp, Start,
     },
-    layers_panel as flat,
+    layers_panel as flat, paint_study_worker as study,
 };
 
 use queue::{Link, Mode};
@@ -69,11 +69,83 @@ impl WorkerHost for DirectCoreOnly {
     }
 }
 
+/// UI-local proof of a successful viewport bind. Keep this only while both
+/// the native viewport and the action host are attached. Drop on detach.
+#[must_use]
+pub struct PaintStage {
+    token: SessionToken,
+    source: Weak<CanvasSession>,
+    lifetime: Arc<()>,
+}
+
+/// Captured alongside one client request. A queued study cannot prolong
+/// either the window lease or the underlying session.
+pub struct PaintPermit {
+    token: SessionToken,
+    source: Weak<CanvasSession>,
+    lifetime: Weak<()>,
+    work: HostWork,
+}
+
+impl PaintStage {
+    /// Borrow the real bind receipt before the UI consumes its binding.
+    /// A failed device check can leave canvas_made() true without a stage.
+    #[cfg(feature = "native-viewport")]
+    pub fn bound<D>(receipt: &crate::viewport_runtime::native::Receipt<D>) -> Option<Self> {
+        let crate::viewport_runtime::native::Receipt::Bound { token, session, .. } = receipt else {
+            return None;
+        };
+        Some(Self { token: *token, source: session.clone(), lifetime: Arc::new(()) })
+    }
+
+    /// A dismissed close can reuse its original bound viewport. Consume the
+    /// old lease even on failure. A restored binding gets its own bound().
+    pub fn resumed(self, previous: SessionToken, next: SessionToken, source: &Weak<CanvasSession>) -> Option<Self> {
+        if self.token != previous || previous == next || !self.source.ptr_eq(source) {
+            return None;
+        }
+        Some(Self { token: next, source: self.source, lifetime: Arc::new(()) })
+    }
+
+    pub fn permit(&self, work: HostWork) -> PaintPermit {
+        PaintPermit { token: self.token, source: self.source.clone(), lifetime: Arc::downgrade(&self.lifetime), work }
+    }
+}
+
+fn paint_gate(current: bool, lifetime: &Weak<()>, ui: HostWork, host: Option<HostWork>) -> Result<(), Reject> {
+    if !current || lifetime.strong_count() == 0 {
+        return Err(Reject::Stale);
+    }
+    let work = host.ok_or(Reject::Detached)?;
+    if ui != HostWork::Settled || work != HostWork::Settled {
+        return Err(Reject::Busy);
+    }
+    Ok(())
+}
+
+#[test]
+fn paint_requires_a_live_stage_and_both_settled_hosts() {
+    use HostWork::{Outstanding, Settled};
+    let lease = Arc::new(());
+    let permit = Arc::downgrade(&lease);
+    assert_eq!(paint_gate(true, &permit, Settled, None), Err(Reject::Detached));
+    for ui in [Outstanding, Settled] {
+        for host in [Outstanding, Settled] {
+            let expected = if ui == Settled && host == Settled { Ok(()) } else { Err(Reject::Busy) };
+            assert_eq!(paint_gate(true, &permit, ui, Some(host)), expected);
+            assert_eq!(paint_gate(false, &permit, ui, Some(host)), Err(Reject::Stale));
+        }
+    }
+    drop(lease);
+    assert_eq!(paint_gate(true, &permit, Settled, Some(Settled)), Err(Reject::Stale));
+}
+
 pub enum Command<J> {
     Open(Start),
     Snapshot,
     /// Context::Ready is supplied only after verifying UI work and editors.
     Layers(Stamp, flat::Context),
+    PaintStudy(Box<study::Request>, PaintPermit),
     LayerAction(Stamp, flat::Request, flat::Context),
     Input(Request),
     Advance,
@@ -98,6 +170,7 @@ pub enum Command<J> {
 pub enum Event<J, D> {
     Opened(SessionToken),
     Snapshot(Box<Snapshot>),
+    PaintStudy(Box<study::Reply>),
     Layers {
         stamp: Stamp,
         snapshot: Arc<flat::Snapshot>,
@@ -202,6 +275,17 @@ impl<H: WorkerHost> Owner<H> {
                 }
             }
             Command::Snapshot => Ok(Event::Snapshot(Box::new(doc.ok_or(Reject::Detached)?.snapshot(attached()?)?))),
+            Command::PaintStudy(request, permit) => {
+                let token = attached()?;
+                let host = self.sink.as_mut().map(|sink| sink.host_mut().work());
+                paint_gate(permit.token == token, &permit.lifetime, permit.work, host)?;
+                let doc = doc.ok_or(Reject::Detached)?;
+                let reply = doc.paint_study(token, &permit.source, *request, permit.work)?;
+                // A read can complete while the UI drops the mounted pair.
+                let host = self.sink.as_mut().map(|sink| sink.host_mut().work());
+                paint_gate(permit.token == token, &permit.lifetime, permit.work, host)?;
+                Ok(Event::PaintStudy(reply))
+            }
             Command::Layers(stamp, context) => {
                 let snapshot =
                     doc.ok_or(Reject::Detached)?.layer_snapshot(stamp, context, handoff(HostWork::Settled))?;
@@ -338,6 +422,7 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             Command::Stop => Mode::Stop,
             Command::Open(_)
             | Command::Layers(..)
+            | Command::PaintStudy(..)
             | Command::LayerAction(..)
             | Command::History(..)
             | Command::Save(..)
@@ -831,7 +916,7 @@ mod document_tests {
     };
 
     type Worker = DocumentWorker<Infallible, Infallible>;
-    type Response = Result<Event<Infallible, Infallible>, Error>;
+    type Response<J, D> = Result<Event<J, D>, Error>;
 
     struct Scratch(PathBuf);
 
@@ -841,7 +926,7 @@ mod document_tests {
         }
     }
 
-    fn fixture() -> Result<(Scratch, Worker), String> {
+    fn scratch_config() -> Result<(Scratch, Config), String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "menrva-document-worker-{}-{}",
@@ -855,11 +940,19 @@ mod document_tests {
         let gallery = scratch.0.join("gallery").into_os_string().into_string().map_err(|_| "non-UTF8 scratch")?;
         let config =
             Config { store: ArtworkStore::open(gallery), locks, capacity: 2, request_limit: 1, weight_limit: 2 };
+        Ok((scratch, config))
+    }
+
+    fn fixture() -> Result<(Scratch, Worker), String> {
+        let (scratch, config) = scratch_config()?;
         let worker = DocumentWorker::spawn(config, || DirectCoreOnly).map_err(|e| e.to_string())?;
         Ok((scratch, worker))
     }
 
-    fn call(worker: &mut Worker, command: Command<Infallible>) -> Result<Response, String> {
+    fn call<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        command: Command<J>,
+    ) -> Result<Response<J, D>, String> {
         let ticket = worker.ticket();
         worker.submit(ticket, command).map_err(|(e, _)| format!("{e:?}"))?;
         let end = Instant::now() + Duration::from_secs(15);
@@ -895,7 +988,10 @@ mod document_tests {
         }
     }
 
-    fn close(worker: &mut Worker, stamp: Stamp) -> Result<(), String> {
+    fn close<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        stamp: Stamp,
+    ) -> Result<(), String> {
         let command = Command::Commit(stamp, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled);
         assert!(matches!(call(worker, command)?, Ok(Event::Committed { stamp: got, next: None }) if got == stamp));
         assert!(matches!(call(worker, Command::Stop)?, Ok(Event::Stopped)));
@@ -906,6 +1002,98 @@ mod document_tests {
             }
             std::thread::park_timeout(Duration::from_millis(1));
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    #[ignore = "requires a working GPU and the serial native qualification slot"]
+    fn mounted_paint_studies_expire_on_input_and_detach() -> Result<(), String> {
+        use crate::{
+            frame_publisher::FrameTask,
+            native_viewport::NativeViewport,
+            staging::StagingPool,
+            studio_action_host::{self, CursorPolicy},
+            viewport::TargetLimits,
+            viewport_runtime::native::{Receipt, Renderer, Request as Frame, Worker as NativeWorker},
+        };
+        use HostWork::Settled;
+        use study::{Client, Delivery, Focus, Panel};
+        type Task = FrameTask<CanvasSession>;
+        let (_scratch, config) = scratch_config()?;
+        let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
+        let pool = StagingPool::new(2, 2 * 65 * 37 * 4);
+        let (factory, mut actions) = studio_action_host::channel();
+        let mut worker = NativeWorker::<Task>::spawn(config, move || {
+            Renderer::<_, Task, _>::new(factory.host(), menrva_gpu::Gpu::headless, limits, pool.clone())
+        })
+        .map_err(|e| e.to_string())?;
+        let Ok(Event::Opened(token)) = call(&mut worker, Command::Open(Start::New { width: 24, height: 18 }))? else {
+            return Err("no document".into());
+        };
+        let Ok(Event::Frame(receipt)) = call(&mut worker, Command::Frame(Frame::bind(token)))? else {
+            return Err("no bind receipt".into());
+        };
+        let stage = PaintStage::bound(&receipt).ok_or("missing live stage")?;
+        let Receipt::Bound { token: bound, session, binding } = receipt else {
+            return Err("bind failed".into());
+        };
+        assert_eq!(bound, token);
+        let mut view = NativeViewport::new().map_err(|e| format!("{e:?}"))?;
+        view.attach(Some(*binding)).map_err(|e| format!("{e:?}"))?;
+        assert!(actions.attach(token, &session, CursorPolicy::Hidden));
+        let Ok(Event::Snapshot(first)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("no initial snapshot".into());
+        };
+        let open_panel = |panel| {
+            Client::open(&first, Settled, Focus { panel, reference_index: 0, chosen_pixel: None })
+                .map_err(|e| format!("{e:?}"))
+        };
+        let (blocked, request) = open_panel(Panel::Brush)?;
+        assert!(matches!(
+            call(&mut worker, Command::PaintStudy(request, stage.permit(HostWork::Outstanding)))?,
+            Err(Error::Dispatch(Reject::Busy))
+        ));
+        blocked.cancel();
+        for panel in [Panel::Colour, Panel::Brush] {
+            let (mut client, request) = open_panel(panel)?;
+            let Ok(Event::PaintStudy(reply)) = call(&mut worker, Command::PaintStudy(request, stage.permit(Settled)))?
+            else {
+                return Err("missing paint reply".into());
+            };
+            let Ok(Event::Snapshot(current)) = call(&mut worker, Command::Snapshot)? else {
+                return Err("missing post-read snapshot".into());
+            };
+            assert_eq!(first.stamp, current.stamp);
+            assert!(matches!(client.accept(*reply, &current, Settled), Ok(Delivery::Opened { .. })));
+            client.cancel();
+        }
+        let (mut late, request) = open_panel(Panel::Brush)?;
+        assert!(matches!(call(&mut worker, Command::Input(Request::Tick(1.)))?, Ok(Event::Input(Ok(())))));
+        assert!(matches!(call(&mut worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
+        let Ok(Event::PaintStudy(reply)) = call(&mut worker, Command::PaintStudy(request, stage.permit(Settled)))?
+        else {
+            return Err("missing stale reply".into());
+        };
+        assert!(matches!(late.accept(*reply, &first, Settled), Err(study::Refusal::Stale)));
+        late.cancel();
+        let Ok(Event::Snapshot(fresh)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("missing post-input snapshot".into());
+        };
+        let focus = Focus { panel: Panel::Colour, reference_index: 0, chosen_pixel: None };
+        let (client, request) = Client::open(&fresh, Settled, focus).map_err(|e| format!("{e:?}"))?;
+        let pending = Command::PaintStudy(request, stage.permit(Settled));
+        drop(stage);
+        view.attach(None).map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(call(&mut worker, pending)?, Err(Error::Dispatch(Reject::Stale))));
+        client.cancel();
+        assert!(matches!(call(&mut worker, Command::BeginRetirement)?, Ok(Event::Draining)));
+        assert!(matches!(call(&mut worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
+        let Ok(Event::Reviewing(stamp)) = call(&mut worker, Command::FinishRetirement)? else {
+            return Err("missing review".into());
+        };
+        close(&mut worker, stamp)?;
+        assert!(session.upgrade().is_none());
         Ok(())
     }
 
@@ -965,12 +1153,20 @@ mod document_tests {
         let Ok(Event::Layers { stamp, snapshot }) = call(&mut worker, Command::Layers(s.stamp, Ready))? else {
             return Err("missing layer snapshot".into());
         };
-        let request = snapshot.panel_request(PanelAction::BackgroundVisibility).map_err(|e| format!("{e:?}"))?;
+        let request = || snapshot.panel_request(PanelAction::BackgroundVisibility).map_err(|e| format!("{e:?}"));
+        let old = request()?;
+        let retagged = request()?;
         assert!(matches!(call(&mut worker, Command::Input(Request::Tick(1.)))?, Ok(Event::Input(Ok(())))));
         assert!(matches!(call(&mut worker, Command::Layers(stamp, Ready))?, Err(Error::Busy)));
         assert!(matches!(call(&mut worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
+        assert!(matches!(call(&mut worker, Command::LayerAction(stamp, old, Ready))?, Err(Error::StaleReview)));
+        let Ok(Event::Snapshot(current)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("missing post-input snapshot".into());
+        };
+        assert_eq!(current.stamp.edits(), stamp.edits());
+        assert_ne!(current.stamp, stamp);
         assert!(matches!(
-            call(&mut worker, Command::LayerAction(stamp, request, Ready))?,
+            call(&mut worker, Command::LayerAction(current.stamp, retagged, Ready))?,
             Err(Error::Layers(Disabled::Stale))
         ));
         let stamp = review(&mut worker)?;
