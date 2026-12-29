@@ -310,7 +310,11 @@ impl Inspector {
         panel
             .child(self.button(
                 "adapt",
-                if c.discount_illuminant { "Full adaptation · on" } else { "Full adaptation · off" },
+                if c.discount_illuminant {
+                    "Adaptation · full D=1 (discount illuminant)"
+                } else {
+                    "Adaptation · model-calculated"
+                },
                 ColourIntent::Conditions(ViewingConditions { discount_illuminant: !c.discount_illuminant, ..c }),
                 cx,
             ))
