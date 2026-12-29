@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A plugin for Menrva: a colour triangle in Classic, colour labels on layers, colour panel extras and ColorDrop tools"
+description = "A plugin for ProCraft: a colour triangle in Classic, colour labels on layers, colour panel extras and ColorDrop tools"
 
 [lib]
 crate-type = ["cdylib"]

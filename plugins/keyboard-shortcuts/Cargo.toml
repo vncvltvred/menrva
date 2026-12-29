@@ -4,7 +4,7 @@ version = "2.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A plugin for Menrva: pick a keyboard shortcut and press the new keys"
+description = "A plugin for ProCraft: pick a keyboard shortcut and press the new keys"
 
 [lib]
 crate-type = ["cdylib"]

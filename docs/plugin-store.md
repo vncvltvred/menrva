@@ -93,10 +93,11 @@ upstream repository in the example manifest are retained.
 - Keep the manifest ID, controls/settings keys, compatibility flags,
   author, and storage paths when updating an installed plugin. The
   app/registry compatibility ID is still `procraft`, not `menrva`.
-- The shared SDK and host are vendored. Do not edit the vendor receipt
-  or repackage old compatibility fixtures as part of this rebrand.
-  Actual changes to the shared interface require the upstream
-  compatibility implementation and the documented synchronization.
+- The shared SDK remains identical to its original vendored source.
+  The host retains its original vendor receipt plus an explicit Menrva
+  fork delta for checked document import and folder custody. Do not
+  silently overwrite either receipt or repackage old compatibility
+  fixtures. Review any shared-interface changes before synchronization.
 
 See [the complete version 2 API](plugins/v2.md), the [original version 1
 interface](plugins.md), and the [plugin store](#plugin-store).
@@ -107,16 +108,25 @@ interface](plugins.md), and the [plugin store](#plugin-store).
 
 The following static receipt verifier reads the current 15 bundled
 packages, their source manifests/assets, archive and module bytes,
-import/export signatures, and both vendor receipts. It compares an
-unchanged baseline without executing WASM, building Rust or accessing
-the network:
+import/export signatures, and both original vendor receipts. It also
+checks the exact reviewed host delta and reconstructs the original
+host digest using the changed-file snapshots in
+`tools/provenance/craft-plugin-host/`. The frozen bundle baseline is
+preserved and only the two reviewed Storage Folder and Vector Layers
+updates in `tools/provenance/bundled-plugin-updates.json` are reversed
+for comparison. No WASM is executed, Rust built or network accessed:
 
 ```sh
 python -B tools/verify_menrva_plugin_receipt.py --repo .
 ```
 
-An intentional subsequent bundle update requires reviewing a new
-receipt, not blindly accepting a changed digest. The static verifier
+Historical compatibility metadata in bundled source manifests and
+packaged READMEs stays byte-identical to its source receipt. An
+intentional subsequent host or bundle update requires reviewing the
+exact changed bytes, recording provenance and validating the original
+and reviewed derived receipts, not blindly accepting a changed digest.
+Do not run the shared host sync over the Menrva fork without explicitly
+reviewing and reapplying its delta. The static verifier
 does not replace native host loading tests, the frozen compatibility
 tests, platform import tests or a locked WebAssembly build of these
 examples.

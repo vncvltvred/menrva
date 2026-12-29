@@ -1,0 +1,66 @@
+{
+  "schema": "menrva-bundled-receipt-v1",
+  "public_upstream_commit": "0c29d4d142b281221aaec20f8074cbd7941c7800",
+  "frozen_receipt": "fe0576bddbc2f1015f9b438e3d92ebf1809d3fd11de1d1b73b839726ac885815",
+  "derived_receipt": "ec30953512a03a4891926ac4f0f95206ba3e97e5e9d1bde45f618113d712f0f3",
+  "updates": [
+    {
+      "name": "storage-folder",
+      "upstream_git_blob": "5827213b2a8b71cb25ed175411ff23c783a44d68",
+      "menrva_git_blob": "c140542d2ef34e5fb9026ec0a0493128908f89b3",
+      "menrva_commit": "7ca18f8843c7cbe9f35af7ae3f8170f571ef5eab",
+      "reason": "Menrva Storage Folder checked revision, parent and receipt handling; reviewed bundle regeneration",
+      "prior": [
+        "storage-folder",
+        "v2",
+        "io.github.artcraftandroid.storage-folder",
+        "2.0.5",
+        "craft@1",
+        "596f0f752b1271670ce3bc980cdfd462c2f48ae7f708d7d97e250eef88b55110",
+        "1b3168862b863272157b0e5bb217b6b63bbe2b05fc4799da6f67339c7c797b88",
+        "38d16fc09155d0c7ad044862653c7e4a195ade4fcacbdfef17794c6967b1561e",
+        "f2c3e8ab2d40d8588373f0a95edfc4db42a4a245efd944b07be40446725aaebb"
+      ],
+      "derived": [
+        "storage-folder",
+        "v2",
+        "io.github.artcraftandroid.storage-folder",
+        "2.0.7",
+        "craft@1",
+        "5ff70e3038d1273cd3ad3a1698363e6fc0921c041a8670f3437e0805060620dd",
+        "52794ac358c3153340ce0094ab8f6623a76704b7ae2bec20443fb11f0af3559b",
+        "0589f3b0ce6d81446dec90fdcf7626b774fc0b5d5543ce7e9177e0c879d48e89",
+        "f2c3e8ab2d40d8588373f0a95edfc4db42a4a245efd944b07be40446725aaebb"
+      ]
+    },
+    {
+      "name": "vector-layers",
+      "upstream_git_blob": "7460403af51fd272ce33b8c70757a7776bb78d8a",
+      "menrva_git_blob": "176269310d05cd6b5513ec0b7625b85fa3209884",
+      "menrva_commit": "ec12c6f9f8619b5f697156b52d0a8677288ea10f",
+      "reason": "Menrva SVG export incremental mask work and execution-budget correction",
+      "prior": [
+        "vector-layers",
+        "v1",
+        "io.github.artcraftandroid.vector-layers",
+        "1.2.26",
+        "procraft",
+        "d196b7db7f074f120c325d91870e769e684db7b44b3126b8397fd61eb9540f70",
+        "9cbab6d01b807cf52fbfe36bb2dd7c87e1d7cc377ba1e970bdd9d964be5f7aed",
+        "50e63481e6074629739968e21a150fba08f291ccc9a4158b9a3544a737afffb4",
+        "fe1bfa95c4f86ebc8a3d15ae7dc76e60024e0c70a79d309b3ac5980cc017afa2"
+      ],
+      "derived": [
+        "vector-layers",
+        "v1",
+        "io.github.artcraftandroid.vector-layers",
+        "1.2.27",
+        "procraft",
+        "b74d06c75b9433755aad4b840e4ac951fbcc3d5e65c717010bfc47bb21b72ea8",
+        "c9fb35805c05ff0f04cb5861b900fd43ffe7bc27e1a04a9df079580820b59d3d",
+        "6d9fe5839f2ae717138842c65baac6106efda5dfcfd12d8838973372bac2a52f",
+        "fe1bfa95c4f86ebc8a3d15ae7dc76e60024e0c70a79d309b3ac5980cc017afa2"
+      ]
+    }
+  ]
+}
