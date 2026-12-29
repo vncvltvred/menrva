@@ -50,3 +50,5 @@ pub mod platform_services;
 
 #[cfg(feature = "core-adapter")]
 pub mod document_session;
+
+pub mod layer_inspector_view;

@@ -1,0 +1,1177 @@
+//! Reusable concrete GPUI inspector content. Only sealed snapshot tickets
+//! leave this view. The native host owns focus lifecycle, session dispatch,
+//! history, editor modals, preview rendering, and snapshot refresh.
+
+use crate::{layers_panel as flat, model_layers_panel as model};
+use std::{cell::RefCell, rc::Rc};
+
+pub enum Ticket {
+    Artwork(flat::Request),
+    Material(model::Request),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disabled {
+    Artwork(flat::Disabled),
+    Material(model::Refusal),
+    Narrow,
+    Boundary,
+    EditorHost,
+}
+
+impl Disabled {
+    pub fn reason(self) -> &'static str {
+        use flat::Disabled as A;
+        use model::Refusal as M;
+        match self {
+            Self::Narrow => "Widen the panel to activate controls",
+            Self::Boundary => "Already at the limit",
+            Self::EditorHost => "Requires the native text editor",
+            Self::Artwork(A::Busy) | Self::Material(M::Busy) => "Finish the current edit first",
+            Self::Artwork(A::ModelRequiresScope) | Self::Material(M::WrongScope | M::ForeignOwner) => {
+                "This control belongs to another material or document"
+            }
+            Self::Artwork(A::Stale | A::Missing) | Self::Material(M::Stale | M::Missing) => "The document changed",
+            Self::Artwork(A::HiddenByGroup) | Self::Material(M::Collapsed) => "Expand the owning group first",
+            Self::Artwork(A::InvalidTree) | Self::Material(M::Inconsistent) => "Layer information is inconsistent",
+            Self::Artwork(A::InvalidValue) | Self::Material(M::InvalidValue) => "The value is invalid",
+            Self::Artwork(A::WrongKind) | Self::Material(M::WrongKind) => "Not available for this layer type",
+            Self::Artwork(A::Locked) | Self::Material(M::Locked) => "The layer is locked",
+            Self::Artwork(A::AlreadyCurrent) => "This is already the current layer",
+            Self::Artwork(A::NoPicks) => "Pick additional layers first",
+            Self::Artwork(A::Capacity) | Self::Material(M::Capacity) => "Layer capacity reached",
+            Self::Artwork(A::MaskExists) | Self::Material(M::MaskExists) => "This layer already has a mask",
+            Self::Artwork(A::CoreMenu | A::CoreRefused) | Self::Material(M::Core(_)) => "The core refused this action",
+            Self::Artwork(A::NoHistory) | Self::Material(M::NoHistory) => "No history step is available",
+            Self::Artwork(A::HostRequired(flat::HostRoute::History))
+            | Self::Material(M::HostRequired(model::HostRoute::History)) => "Requires the application's history host",
+            Self::Artwork(A::HostRequired(_)) => "Requires another application editor",
+            Self::Material(M::HostRequired(model::HostRoute::TextureSetSwitch)) => {
+                "Switching sets requires the material transition host"
+            }
+            Self::Material(M::HostRequired(model::HostRoute::ChannelSwitch)) => {
+                "Switching channels requires the channel-colour host"
+            }
+            Self::Material(M::HostRequired(model::HostRoute::SelectThenChooseTile)) => {
+                "Select the row through the channel host first"
+            }
+            Self::Material(M::HostRequired(model::HostRoute::LeaveTilesForRow)) => {
+                "Leave the material tile through the channel host first"
+            }
+            Self::Material(M::HostRequired(_)) => "Requires another model editor",
+            Self::Artwork(A::Exhausted) | Self::Material(M::Exhausted) => "Reopen the inspector",
+            Self::Material(M::NoModel) => "There is no model open",
+            Self::Material(M::LastPick) => "The last mesh pick stays selected",
+            Self::Material(M::NoChange) => "Already in this state",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    /// Logical points. Buttons target >=44 points in both axes.
+    pub width: u16,
+    pub compact: bool,
+    pub interactive: bool,
+}
+
+impl Geometry {
+    pub const TARGET: u16 = 44;
+
+    pub fn new(width: f32) -> Self {
+        let width = if width.is_finite() { width.clamp(0.0, f32::from(u16::MAX)) as u16 } else { 0 };
+        Self { width, compact: width < 220, interactive: width >= 144 }
+    }
+
+    /// Group and mask nesting never squeezes out a 44pt control or a
+    /// substantial readable label. The full level lives in semantic text.
+    pub fn indent(self, level: u32) -> u16 {
+        let max = self.width.saturating_sub(144).min(48);
+        u16::try_from(level.saturating_mul(12)).unwrap_or(u16::MAX).min(max)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tokens {
+    pub surface: u32,
+    pub row: u32,
+    pub selected: u32,
+    pub picked: u32,
+    pub ink: u32,
+    pub muted: u32,
+    pub edge: u32,
+    pub focus: u32,
+    pub button: u32,
+}
+
+impl Tokens {
+    pub const DARK: Self = Self {
+        surface: 0x222124,
+        row: 0x29272a,
+        selected: 0x62323b,
+        picked: 0x353b3b,
+        ink: 0xece7e2,
+        muted: 0xc3b9bc,
+        edge: 0x494347,
+        focus: 0x50b8aa,
+        button: 0x19181a,
+    };
+}
+
+pub struct Control {
+    pub id: String,
+    pub title: String,
+    pub accessible: String,
+    pub disabled: Option<Disabled>,
+    pub expanded: Option<bool>,
+    pub toggled: Option<bool>,
+    ticket: Option<Ticket>,
+}
+
+impl Control {
+    /// Mouse, keyboard and assistive activation share this same ticket.
+    pub fn take(&mut self) -> Option<Ticket> {
+        self.ticket.take()
+    }
+}
+
+fn control(
+    geometry: Geometry,
+    prefix: &str,
+    suffix: &str,
+    title: impl Into<String>,
+    accessible: impl Into<String>,
+    ticket: Result<Ticket, Disabled>,
+) -> Control {
+    let (ticket, disabled) = if !geometry.interactive {
+        (None, Some(Disabled::Narrow))
+    } else {
+        match ticket {
+            Ok(ticket) => (Some(ticket), None),
+            Err(reason) => (None, Some(reason)),
+        }
+    };
+    Control {
+        id: format!("{prefix}-{suffix}"),
+        title: title.into(),
+        accessible: accessible.into(),
+        disabled,
+        expanded: None,
+        toggled: None,
+        ticket,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Emphasis {
+    Normal,
+    Picked,
+    Current,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    Section,
+    Row,
+}
+
+pub struct Block {
+    pub id: String,
+    pub title: String,
+    pub accessible: String,
+    pub details: String,
+    pub badges: Vec<&'static str>,
+    pub indent: u16,
+    pub emphasis: Emphasis,
+    pub expanded: Option<bool>,
+    pub kind: BlockKind,
+    pub controls: Vec<Control>,
+    pub children: Vec<Block>,
+}
+
+impl Block {
+    fn section(id: impl Into<String>, title: impl Into<String>, details: impl Into<String>) -> Self {
+        let title = title.into();
+        Self {
+            id: id.into(),
+            accessible: title.clone(),
+            title,
+            details: details.into(),
+            badges: Vec::new(),
+            indent: 0,
+            emphasis: Emphasis::Normal,
+            expanded: None,
+            kind: BlockKind::Section,
+            controls: Vec::new(),
+            children: Vec::new(),
+        }
+    }
+}
+
+pub struct ViewPlan {
+    pub id: String,
+    pub geometry: Geometry,
+    pub blocks: Vec<Block>,
+}
+
+fn row_title(kind: flat::Kind, data: &flat::LayerRow) -> &'static str {
+    match kind {
+        flat::Kind::Group => "Group",
+        flat::Kind::Mask => "Mask",
+        flat::Kind::Paint if data.text => "Text",
+        flat::Kind::Paint if data.plugin_kind.is_some() => "Plugin",
+        flat::Kind::Paint if data.filter.is_some() => "Filter",
+        flat::Kind::Paint => "Paint",
+    }
+}
+
+struct RowVisual<'a> {
+    level: u32,
+    expanded: Option<bool>,
+    checked: bool,
+    data: &'a flat::LayerRow,
+    blend: Option<&'a str>,
+}
+
+fn row_block(geometry: Geometry, id: String, accessible: String, visual: RowVisual<'_>) -> Block {
+    let RowVisual { level, expanded, checked, data, blend } = visual;
+    let mut badges = Vec::new();
+    if data.current {
+        badges.push("Current");
+    } else if data.picked {
+        badges.push("Picked");
+    }
+    badges.push(if checked { "Visible" } else { "Hidden" });
+    if data.soloed_out {
+        badges.push("Solo excluded");
+    }
+    if data.locked {
+        badges.push("Locked");
+    }
+    if data.private {
+        badges.push("Private");
+    }
+    if data.clipped {
+        badges.push("Clipping");
+    }
+    if data.alpha_lock {
+        badges.push("Alpha lock");
+    }
+    if data.reference {
+        badges.push("Reference");
+    }
+    let mut details = row_title(data.kind, data).to_owned();
+    if data.kind != flat::Kind::Mask {
+        details.push_str(&format!(" · {:.0}% · {}", data.opacity * 100.0, blend.unwrap_or("Unknown blend")));
+    }
+    Block {
+        id,
+        title: data.name.clone(),
+        accessible,
+        details,
+        badges,
+        indent: geometry.indent(level),
+        emphasis: if data.current {
+            Emphasis::Current
+        } else if data.picked {
+            Emphasis::Picked
+        } else {
+            Emphasis::Normal
+        },
+        expanded,
+        kind: BlockKind::Row,
+        controls: Vec::new(),
+        children: Vec::new(),
+    }
+}
+
+fn opacity_step(value: f32, direction: i8) -> Option<f32> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return None;
+    }
+    let target = (value + f32::from(direction) * 0.05).clamp(0.0, 1.0);
+    (target != value).then_some(target)
+}
+
+fn blend_neighbor(modes: &[flat::BlendChoice], id: u32, next: bool) -> Option<u32> {
+    let index = modes.iter().position(|mode| mode.id == id)?;
+    let target = if next { index.checked_add(1)? } else { index.checked_sub(1)? };
+    modes.get(target).map(|mode| mode.id)
+}
+
+fn flat_row(geometry: Geometry, namespace: &str, snap: &flat::Snapshot, row: flat::RowPresentation<'_>) -> Block {
+    let data = row.data;
+    let id = format!("{namespace}-{}", row.key.element_id());
+    let mut block = row_block(
+        geometry,
+        id.clone(),
+        row.label,
+        RowVisual { level: row.level, expanded: row.expanded, checked: row.checked, data, blend: row.blend_label },
+    );
+    let action = |suffix, title: &str, label: &str, action| {
+        control(
+            geometry,
+            &id,
+            suffix,
+            title,
+            format!("{label}: {}", data.name),
+            snap.row_request(row.key, action).map(Ticket::Artwork).map_err(Disabled::Artwork),
+        )
+    };
+    let mut select = action("select", "Select", "Select only this layer", flat::RowAction::Select);
+    select.toggled = Some(data.current);
+    let mut pick = action(
+        "pick",
+        if data.picked { "Unpick" } else { "Pick" },
+        "Toggle additional layer pick",
+        flat::RowAction::Pick,
+    );
+    pick.toggled = Some(data.picked);
+    let mut visibility =
+        action("visibility", "Visibility", "Toggle visibility or leave solo", flat::RowAction::TapVisibility);
+    visibility.toggled = Some(row.checked);
+    block.controls.extend([select, pick, visibility]);
+    if let Some(expanded) = row.expanded {
+        let mut fold = action(
+            "fold",
+            if expanded { "Collapse" } else { "Expand" },
+            "Group disclosure",
+            flat::RowAction::Fold(expanded),
+        );
+        fold.expanded = Some(expanded);
+        block.controls.push(fold);
+    }
+    if data.current {
+        block.controls.push(action(
+            "lock",
+            if data.locked { "Unlock" } else { "Lock" },
+            "Toggle layer lock",
+            flat::RowAction::ToggleLock,
+        ));
+        block.controls.push(action("solo", "Solo", "Toggle solo visibility", flat::RowAction::HoldVisibility));
+        if data.kind == flat::Kind::Paint {
+            block.controls.push(action(
+                "mask",
+                "Add mask",
+                "Add mask to current paint layer",
+                flat::RowAction::AddMask,
+            ));
+        }
+        if data.kind == flat::Kind::Group {
+            block.controls.push(action("ungroup", "Ungroup", "Ungroup current group", flat::RowAction::Ungroup));
+        }
+        block.controls.push(control(
+            geometry,
+            &id,
+            "rename",
+            "Rename",
+            format!("Rename {}", data.name),
+            Err(Disabled::EditorHost),
+        ));
+        if data.kind != flat::Kind::Mask {
+            for (direction, suffix, title) in [(-1, "opacity-down", "Opacity −5%"), (1, "opacity-up", "Opacity +5%")]
+            {
+                let ticket = opacity_step(data.opacity, direction).ok_or(Disabled::Boundary).and_then(|value| {
+                    snap.row_request(row.key, flat::RowAction::Opacity(value))
+                        .map(Ticket::Artwork)
+                        .map_err(Disabled::Artwork)
+                });
+                block.controls.push(control(geometry, &id, suffix, title, format!("{title}: {}", data.name), ticket));
+            }
+            for (next, suffix, title) in [(false, "blend-prev", "Previous blend"), (true, "blend-next", "Next blend")] {
+                let ticket =
+                    blend_neighbor(snap.blend_choices(), data.blend, next).ok_or(Disabled::Boundary).and_then(|mode| {
+                        snap.row_request(row.key, flat::RowAction::Blend(mode))
+                            .map(Ticket::Artwork)
+                            .map_err(Disabled::Artwork)
+                    });
+                block.controls.push(control(geometry, &id, suffix, title, format!("{title}: {}", data.name), ticket));
+            }
+        }
+    }
+    block
+}
+
+/// Artwork-only inspector. The host selects model_view for a model, even
+/// when the model's texture is currently displayed flat.
+pub fn artwork_view(namespace: &str, geometry: Geometry, snap: &flat::Snapshot) -> ViewPlan {
+    let id = format!("{namespace}-artwork-layer-inspector");
+    let mut header = Block::section(format!("{id}-stack"), "Layers", "Top of stack first");
+    if snap.model_unsupported() {
+        header.details = "This artwork is a model; open the material layer inspector".into();
+        return ViewPlan { id, geometry, blocks: vec![header] };
+    }
+    let rows: Vec<_> = snap.rows().collect();
+    let owner_anchor = rows.iter().min_by_key(|row| row.key.layer()).map(|row| row.key.element_id());
+    let panel_prefix = format!("{id}-{}", owner_anchor.as_deref().unwrap_or("empty"));
+    for (suffix, title, action) in [
+        ("add", "Add paint", flat::PanelAction::AddPaint),
+        ("pick-all", "Pick all", flat::PanelAction::PickAll),
+        ("group", "Group picked", flat::PanelAction::GroupPicked),
+    ] {
+        header.controls.push(control(
+            geometry,
+            &panel_prefix,
+            suffix,
+            title,
+            title,
+            snap.panel_request(action).map(Ticket::Artwork).map_err(Disabled::Artwork),
+        ));
+    }
+    header.children.extend(rows.into_iter().map(|row| flat_row(geometry, &id, snap, row)));
+    let mut background = Block::section(
+        format!("{id}-background"),
+        "Background",
+        if snap.background_visible() { "Visible" } else { "Hidden" },
+    );
+    let mut toggle = control(
+        geometry,
+        &format!("{panel_prefix}-background"),
+        "visibility",
+        "Background visibility",
+        "Toggle background visibility",
+        snap.panel_request(flat::PanelAction::BackgroundVisibility).map(Ticket::Artwork).map_err(Disabled::Artwork),
+    );
+    toggle.toggled = Some(snap.background_visible());
+    background.controls.push(toggle);
+    ViewPlan { id, geometry, blocks: vec![header, background] }
+}
+
+fn model_row(geometry: Geometry, namespace: &str, snap: &model::Snapshot, row: model::ModelRowView<'_>) -> Block {
+    let data = row.layer;
+    let id = format!("{namespace}-{}", row.key.element_id());
+    let blend = snap.blends().iter().find(|m| m.id == data.blend).map(|m| m.label.as_str());
+    let mut block = row_block(
+        geometry,
+        id.clone(),
+        row.label,
+        RowVisual { level: row.level, expanded: row.expanded, checked: row.checked, data, blend },
+    );
+    if row.material_shared {
+        block.badges.push("Shared material");
+    }
+    let action = |suffix, title: &str, label: &str, action| {
+        control(
+            geometry,
+            &id,
+            suffix,
+            title,
+            format!("{label}: {}", data.name),
+            snap.row_request(row.key, action).map(Ticket::Material).map_err(Disabled::Material),
+        )
+    };
+    let mut select = action("select", "Select", "Select only this material layer", model::RowAction::Select);
+    select.toggled = Some(data.current);
+    let mut pick = action(
+        "pick",
+        if data.picked { "Unpick" } else { "Pick" },
+        "Toggle additional layer pick",
+        model::RowAction::Pick,
+    );
+    pick.toggled = Some(data.picked);
+    let mut visibility =
+        action("visibility", "Visibility", "Toggle visibility or leave solo", model::RowAction::TapVisibility);
+    visibility.toggled = Some(row.checked);
+    block.controls.extend([select, pick, visibility]);
+    if let Some(expanded) = row.expanded {
+        let mut fold = action(
+            "fold",
+            if expanded { "Collapse" } else { "Expand" },
+            "Group disclosure",
+            model::RowAction::Fold(expanded),
+        );
+        fold.expanded = Some(expanded);
+        block.controls.push(fold);
+    }
+    if data.current {
+        block.controls.push(action(
+            "lock",
+            if data.locked { "Unlock" } else { "Lock" },
+            "Toggle layer lock",
+            model::RowAction::ToggleLock,
+        ));
+        block.controls.push(action("solo", "Solo", "Toggle solo visibility", model::RowAction::HoldVisibility));
+        if data.kind == flat::Kind::Paint {
+            block.controls.push(action(
+                "mask",
+                "Add mask",
+                "Add mask to current paint layer",
+                model::RowAction::AddMask,
+            ));
+        }
+        if data.kind == flat::Kind::Group {
+            block.controls.push(action("ungroup", "Ungroup", "Ungroup current group", model::RowAction::Ungroup));
+        }
+        block.controls.push(control(
+            geometry,
+            &id,
+            "rename",
+            "Rename",
+            format!("Rename {}", data.name),
+            Err(Disabled::EditorHost),
+        ));
+        if data.kind != flat::Kind::Mask {
+            for (direction, suffix, title) in [(-1, "opacity-down", "Opacity −5%"), (1, "opacity-up", "Opacity +5%")]
+            {
+                let ticket = opacity_step(data.opacity, direction).ok_or(Disabled::Boundary).and_then(|value| {
+                    snap.row_request(row.key, model::RowAction::Opacity(value))
+                        .map(Ticket::Material)
+                        .map_err(Disabled::Material)
+                });
+                block.controls.push(control(geometry, &id, suffix, title, format!("{title}: {}", data.name), ticket));
+            }
+            for (next, suffix, title) in [(false, "blend-prev", "Previous blend"), (true, "blend-next", "Next blend")] {
+                let ticket =
+                    blend_neighbor(snap.blends(), data.blend, next).ok_or(Disabled::Boundary).and_then(|mode| {
+                        snap.row_request(row.key, model::RowAction::Blend(mode))
+                            .map(Ticket::Material)
+                            .map_err(Disabled::Material)
+                    });
+                block.controls.push(control(geometry, &id, suffix, title, format!("{title}: {}", data.name), ticket));
+            }
+        }
+        if let Ok(tiles) = snap.tiles(row.key) {
+            let mut tray =
+                Block::section(format!("{id}-roles"), "Paint channels", "Actual channel choice; no preview read");
+            for tile in tiles {
+                let mut button = action(
+                    match tile.channel {
+                        model::Channel::Color => "tile-color",
+                        model::Channel::Roughness => "tile-roughness",
+                        model::Channel::Metallic => "tile-metallic",
+                    },
+                    tile.label,
+                    "Choose paint channel",
+                    model::RowAction::ChooseTile(tile.channel),
+                );
+                button.toggled = Some(tile.selected);
+                tray.controls.push(button);
+            }
+            if tiles.iter().any(|t| t.selected) {
+                tray.controls.push(action(
+                    "leave-tile",
+                    "Leave tile",
+                    "Return to layer row",
+                    model::RowAction::LeaveTile,
+                ));
+            }
+            block.children.push(tray);
+        }
+    }
+    block
+}
+
+/// A shared material stack appears once under its active material. Mesh
+/// aliases do not become another layer owner. Unsupported transitions
+/// remain labelled, unfocusable and unclickable.
+pub fn model_view(namespace: &str, geometry: Geometry, snap: &model::Snapshot) -> ViewPlan {
+    let id = format!("{namespace}-model-layer-inspector");
+    let mut header = Block::section(
+        format!("{id}-header"),
+        "Model materials",
+        format!(
+            "Material {} · {} · {}",
+            snap.scope().part.saturating_add(1),
+            snap.scope().channel.label(),
+            if snap.flat() { "Flat texture" } else { "Model" }
+        ),
+    );
+    let scope = snap.scope();
+    let active = snap.materials().find(|part| part.active).map(|part| part.key.element_id());
+    let panel_prefix = format!("{id}-{}-role-{}", active.as_deref().unwrap_or("empty"), scope.channel.id());
+    for (suffix, title, action) in [
+        ("add", "Add paint", model::PanelAction::AddPaint),
+        ("pick-all", "Pick all layers", model::PanelAction::PickAllLayers),
+        ("group", "Group picked", model::PanelAction::GroupPicked),
+    ] {
+        header.controls.push(control(
+            geometry,
+            &panel_prefix,
+            suffix,
+            title,
+            title,
+            snap.panel_request(action).map(Ticket::Material).map_err(Disabled::Material),
+        ));
+    }
+    let mut blocks = vec![header];
+    for part in snap.materials() {
+        let part_id = format!("{id}-{}", part.key.element_id());
+        let mut block = Block::section(
+            part_id.clone(),
+            part.part.name.clone(),
+            format!("Texture set {} · {} meshes", part.key.part().saturating_add(1), part.mesh_count),
+        );
+        block.accessible = part.label;
+        if part.active {
+            block.emphasis = Emphasis::Current;
+            block.badges.push("Active material");
+        }
+        block.badges.push(if part.part.hidden { "Hidden" } else { "Visible" });
+        if part.part.locked {
+            block.badges.push("Locked");
+        }
+        for (suffix, title, action) in [
+            (
+                "visibility",
+                if part.part.hidden { "Show set" } else { "Hide set" },
+                model::MaterialAction::SetHidden(!part.part.hidden),
+            ),
+            (
+                "lock",
+                if part.part.locked { "Unlock set" } else { "Lock set" },
+                model::MaterialAction::SetLocked(!part.part.locked),
+            ),
+        ] {
+            block.controls.push(control(
+                geometry,
+                &format!("{part_id}-scope-{}-{}", scope.part, scope.channel.id()),
+                suffix,
+                title,
+                format!("{title}: {}", part.part.name),
+                snap.material_request(part.key, action).map(Ticket::Material).map_err(Disabled::Material),
+            ));
+        }
+        if let Ok(meshes) = snap.meshes(part.key) {
+            for mesh in meshes {
+                let mesh_id = format!("{id}-{}", mesh.key.element_id());
+                let mut row = Block::section(
+                    mesh_id.clone(),
+                    mesh.mesh.name.clone(),
+                    format!("Mesh {}", mesh.key.index().saturating_add(1)),
+                );
+                row.kind = BlockKind::Row;
+                row.accessible = mesh.label;
+                row.indent = geometry.indent(1);
+                row.emphasis = if mesh.picked { Emphasis::Picked } else { Emphasis::Normal };
+                if mesh.picked {
+                    row.badges.push("Picked");
+                }
+                if mesh.intended {
+                    row.badges.push("Intended");
+                }
+                row.badges.push(if mesh.effectively_hidden { "Hidden" } else { "Visible" });
+                if mesh.effectively_locked {
+                    row.badges.push("Locked");
+                }
+                if !mesh.mesh.hidden && part.part.hidden {
+                    row.badges.push("Hidden by set");
+                }
+                if !mesh.mesh.locked && part.part.locked {
+                    row.badges.push("Locked by set");
+                }
+                for (suffix, title, action) in [
+                    ("select", "Pick only", model::MeshAction::PickOnly),
+                    ("pick-more", "Toggle pick", model::MeshAction::PickMore),
+                    (
+                        "visibility",
+                        if mesh.mesh.hidden { "Show mesh" } else { "Hide mesh" },
+                        model::MeshAction::SetHidden(!mesh.mesh.hidden),
+                    ),
+                    (
+                        "lock",
+                        if mesh.mesh.locked { "Unlock mesh" } else { "Lock mesh" },
+                        model::MeshAction::SetLocked(!mesh.mesh.locked),
+                    ),
+                ] {
+                    row.controls.push(control(
+                        geometry,
+                        &format!("{mesh_id}-scope-{}-{}", scope.part, scope.channel.id()),
+                        suffix,
+                        title,
+                        format!("{title}: {}", mesh.mesh.name),
+                        snap.mesh_request(mesh.key, action).map(Ticket::Material).map_err(Disabled::Material),
+                    ));
+                }
+                block.children.push(row);
+            }
+        }
+        if part.active {
+            let mut stack =
+                Block::section(format!("{part_id}-stack"), "Material layers", "One stack shared by its meshes");
+            if let Ok(rows) = snap.rows(part.key) {
+                stack.children.extend(rows.map(|row| model_row(geometry, &id, snap, row)));
+            }
+            block.children.push(stack);
+        }
+        blocks.push(block);
+    }
+    ViewPlan { id, geometry, blocks }
+}
+
+/// This slot is not an action store: only one already-sealed ticket, with
+/// one lifetime shared by the concrete element's input modalities.
+type Activation = Rc<RefCell<Option<Ticket>>>;
+
+fn take_activation(slot: &Activation) -> Option<Ticket> {
+    slot.borrow_mut().take()
+}
+
+pub mod native {
+    use super::*;
+    use gpui::{AccessibleAction, App, Div, Role, Stateful, Toggled, Window, div, prelude::*, px, rgb};
+
+    /// Dispatch must enqueue to (or already be on) the serialized actual
+    /// inspector owner. It must validate the original ticket, never derive
+    /// a new ticket from a later document or reinterpret its ID.
+    pub type Dispatch = Rc<dyn Fn(Ticket, &mut Window, &mut App)>;
+
+    fn button(mut control: Control, geometry: Geometry, tokens: Tokens, dispatch: Dispatch) -> Stateful<Div> {
+        let ticket = control.take();
+        let enabled = ticket.is_some();
+        let mut element = div()
+            .id(control.id.clone())
+            .accessibility_id(control.id.clone())
+            .role(if enabled { Role::Button } else { Role::Group })
+            .aria_label(control.accessible)
+            .min_h(px(f32::from(Geometry::TARGET)))
+            .min_w(px(f32::from(Geometry::TARGET)))
+            .max_w_full()
+            .px_2()
+            .py_1()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(tokens.edge))
+            .bg(rgb(tokens.button))
+            .text_color(rgb(if enabled { tokens.ink } else { tokens.muted }))
+            .text_sm()
+            .child(control.title);
+        if geometry.compact {
+            element = element.w_full();
+        } else {
+            element = element.min_w(px(f32::from(Geometry::TARGET)));
+        }
+        if let Some(expanded) = control.expanded {
+            element = element.aria_expanded(expanded);
+        }
+        if let Some(toggled) = control.toggled {
+            element = element.aria_toggled(if toggled { Toggled::True } else { Toggled::False });
+        }
+        if let Some(reason) = control.disabled {
+            let reason = format!("Unavailable: {}", reason.reason());
+            element = element.aria_description(reason.clone()).child(div().text_xs().child(reason));
+        }
+        if enabled {
+            let slot = Rc::new(RefCell::new(ticket));
+            let click_slot = Rc::clone(&slot);
+            let click_dispatch = Rc::clone(&dispatch);
+            let focus = tokens.focus;
+            element = element
+                .tab_index(0)
+                .focus_visible(move |style| style.border_color(rgb(focus)))
+                .cursor_pointer()
+                // GPUI maps focused Enter/Space release to on_click.
+                .on_click(move |_, window, cx| {
+                    // A repeated activation before a new snapshot is not
+                    // permission to bubble into a canvas or parent action.
+                    cx.stop_propagation();
+                    if let Some(ticket) = take_activation(&click_slot) {
+                        click_dispatch(ticket, window, cx);
+                    }
+                })
+                // No synthesized click by coordinates; activation belongs
+                // to this exact stateful node and consumes the same ticket.
+                .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    if let Some(ticket) = take_activation(&slot) {
+                        dispatch(ticket, window, cx);
+                    }
+                });
+        }
+        element
+    }
+
+    fn block(block: Block, geometry: Geometry, tokens: Tokens, dispatch: Dispatch) -> Stateful<Div> {
+        let mut row = div()
+            .id(block.id.clone())
+            .accessibility_id(block.id)
+            .role(Role::Group)
+            .aria_label(block.accessible)
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .ml(px(f32::from(block.indent)))
+            .p_2()
+            .border_b_1()
+            .border_color(rgb(tokens.edge))
+            .bg(rgb(match block.emphasis {
+                Emphasis::Current => tokens.selected,
+                Emphasis::Picked => tokens.picked,
+                Emphasis::Normal if block.kind == BlockKind::Row => tokens.row,
+                Emphasis::Normal => tokens.surface,
+            }))
+            .text_color(rgb(tokens.ink))
+            .child(div().text_sm().min_w_0().child(block.title))
+            .child(div().text_xs().text_color(rgb(tokens.muted)).child(block.details));
+        if let Some(expanded) = block.expanded {
+            row = row.aria_expanded(expanded);
+        }
+        if block.emphasis != Emphasis::Normal {
+            row = row.aria_selected(true);
+        }
+        if !block.badges.is_empty() {
+            let mut badges = div().flex().flex_wrap().gap_1().min_w_0();
+            for badge in block.badges {
+                badges = badges.child(div().px_1().py_1().rounded_md().bg(rgb(tokens.button)).text_xs().child(badge));
+            }
+            row = row.child(badges);
+        }
+        if geometry.interactive && !block.controls.is_empty() {
+            let mut controls = div().min_w_0().flex().gap_1();
+            controls = if geometry.compact { controls.flex_col() } else { controls.flex_wrap() };
+            for control in block.controls {
+                controls = controls.child(button(control, geometry, tokens, Rc::clone(&dispatch)));
+            }
+            row = row.child(controls);
+        }
+        for child in block.children {
+            row = row.child(self::block(child, geometry, tokens, Rc::clone(&dispatch)));
+        }
+        row
+    }
+
+    /// Place in a bounded flex region owned by the shell. No thumbnails;
+    /// the rendered names, badges and descriptions are genuine metadata.
+    pub fn render(plan: ViewPlan, tokens: Tokens, dispatch: Dispatch) -> Stateful<Div> {
+        let geometry = plan.geometry;
+        let mut content = div()
+            .id(plan.id.clone())
+            .accessibility_id(plan.id)
+            .role(Role::Group)
+            .aria_label("Layer inspector")
+            .tab_group()
+            .min_h_0()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .bg(rgb(tokens.surface));
+        if !geometry.interactive {
+            content = content.child(
+                div().p_2().text_sm().text_color(rgb(tokens.muted)).child("Widen the panel to activate layer controls"),
+            );
+        }
+        for section in plan.blocks {
+            content = content.child(block(section, geometry, tokens, Rc::clone(&dispatch)));
+        }
+        content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
+    use super::*;
+    use std::{cell::Cell, collections::HashSet, sync::Arc};
+
+    fn layer(id: u64, name: &str, kind: flat::Kind, depth: u32, parent: Option<u64>) -> flat::LayerRow {
+        flat::LayerRow {
+            id,
+            name: name.into(),
+            kind,
+            depth,
+            parent,
+            collapsed: false,
+            current: id == 1,
+            picked: id == 2,
+            visible: true,
+            soloed_out: false,
+            locked: id == 2,
+            opacity: 0.5,
+            blend: 7,
+            alpha_lock: false,
+            clipped: false,
+            can_clip: kind == flat::Kind::Paint,
+            reference: false,
+            assisted: false,
+            private: false,
+            text: false,
+            plugin_kind: None,
+            filter: None,
+            label: None,
+        }
+    }
+
+    fn rows() -> Vec<flat::LayerRow> {
+        vec![
+            layer(3, "Same", flat::Kind::Group, 0, None),
+            layer(2, "Same", flat::Kind::Paint, 1, Some(3)),
+            layer(1, "Same", flat::Kind::Paint, 0, None),
+        ]
+    }
+
+    fn modes() -> Vec<flat::BlendChoice> {
+        vec![
+            flat::BlendChoice { id: 7, label: "Normal".into() },
+            flat::BlendChoice { id: 19, label: "Multiply".into() },
+        ]
+    }
+
+    struct ArtworkSpy {
+        state: RefCell<flat::ReadState>,
+        calls: Cell<u32>,
+    }
+
+    impl ArtworkSpy {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: RefCell::new(flat::ReadState {
+                    revision: 1,
+                    model: false,
+                    rows: rows(),
+                    modes: modes(),
+                    solo: None,
+                    background_visible: true,
+                    can_add: true,
+                    can_undo: false,
+                    can_redo: false,
+                }),
+                calls: Cell::new(0),
+            })
+        }
+    }
+
+    impl flat::LayerSource for ArtworkSpy {
+        fn read_layers(&self) -> Result<flat::ReadState, flat::Disabled> {
+            Ok(self.state.borrow().clone())
+        }
+        fn apply(&self, _: flat::CoreCall) -> Result<(), flat::Disabled> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(())
+        }
+    }
+
+    struct ModelSpy {
+        state: RefCell<model::ReadModel>,
+        calls: Cell<u32>,
+    }
+
+    impl ModelSpy {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: RefCell::new(model::ReadModel {
+                    revision: 1,
+                    scope: model::Scope { part: 0, channel: model::Channel::Color },
+                    parts: vec![
+                        model::Part { name: "Same".into(), hidden: false, locked: false },
+                        model::Part { name: "Same".into(), hidden: false, locked: false },
+                    ],
+                    meshes: vec![
+                        model::Mesh { name: "Twin".into(), part: 0, hidden: false, locked: false },
+                        model::Mesh { name: "Twin".into(), part: 0, hidden: false, locked: false },
+                        model::Mesh { name: "Twin".into(), part: 1, hidden: false, locked: false },
+                    ],
+                    active_meshes: vec![0],
+                    layers: rows(),
+                    blends: modes(),
+                    solo: None,
+                    tile_chosen: false,
+                    flat: false,
+                    placing: false,
+                    can_add: true,
+                    can_undo: true,
+                    can_redo: false,
+                }),
+                calls: Cell::new(0),
+            })
+        }
+    }
+
+    impl model::ModelSource for ModelSpy {
+        fn read_model(&self) -> Result<model::ReadModel, model::Refusal> {
+            Ok(self.state.borrow().clone())
+        }
+        fn apply_model(&self, _: model::ModelCall) -> Result<(), model::Refusal> {
+            self.calls.set(self.calls.get() + 1);
+            Ok(())
+        }
+    }
+
+    fn control_by<'a>(block: &'a mut Block, suffix: &str) -> &'a mut Control {
+        block.controls.iter_mut().find(|c| c.id.ends_with(suffix)).unwrap()
+    }
+
+    fn visit_ids(block: &Block, ids: &mut HashSet<String>) {
+        assert!(ids.insert(block.id.clone()));
+        for control in &block.controls {
+            assert!(ids.insert(control.id.clone()));
+        }
+        for child in &block.children {
+            visit_ids(child, ids);
+        }
+    }
+
+    #[test]
+    fn bounded_geometry_and_discrete_controls_never_overflow_or_invent_blends() {
+        for width in [f32::NAN, f32::INFINITY, -3.0, 0.0, 90.0, 143.9] {
+            assert!(!Geometry::new(width).interactive);
+        }
+        assert_eq!(Geometry::new(144.0).indent(u32::MAX), 0);
+        assert!(Geometry::new(175.0).compact);
+        assert_eq!(Geometry::new(175.0).indent(u32::MAX), 31);
+        assert!(!Geometry::new(264.0).compact);
+        assert_eq!(Geometry::new(264.0).indent(u32::MAX), 48);
+        assert_eq!(Geometry::TARGET, 44);
+        assert_eq!(opacity_step(0.0, -1), None);
+        assert_eq!(opacity_step(1.0, 1), None);
+        assert_eq!(opacity_step(f32::NAN, 1), None);
+        assert_eq!(opacity_step(0.98, 1), Some(1.0));
+        assert_eq!(blend_neighbor(&modes(), 7, false), None);
+        assert_eq!(blend_neighbor(&modes(), 7, true), Some(19));
+        assert_eq!(blend_neighbor(&modes(), 99, true), None);
+    }
+
+    #[test]
+    fn artwork_rows_preserve_stack_identity_and_textual_selection_visibility_and_lock() {
+        let source = ArtworkSpy::new();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut plan = artwork_view("dock", Geometry::new(264.0), snap);
+        let mut ids = HashSet::new();
+        for block in &plan.blocks {
+            visit_ids(block, &mut ids);
+        }
+        let stack = &mut plan.blocks[0].children;
+        assert_eq!(stack.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Same", "Same", "Same"]);
+        assert_eq!(
+            stack.iter().map(|r| r.emphasis).collect::<Vec<_>>(),
+            [Emphasis::Normal, Emphasis::Picked, Emphasis::Current]
+        );
+        assert_eq!(stack[1].indent, 12);
+        assert!(stack[1].badges.contains(&"Picked") && stack[1].badges.contains(&"Locked"));
+        assert!(stack[2].badges.contains(&"Current") && stack[2].badges.contains(&"Visible"));
+        assert_eq!(stack[0].expanded, Some(true));
+        assert_eq!(
+            control_by(&mut stack[2], "-pick").disabled,
+            Some(Disabled::Artwork(flat::Disabled::AlreadyCurrent))
+        );
+        assert_eq!(control_by(&mut stack[2], "-rename").disabled, Some(Disabled::EditorHost));
+        assert_eq!(control_by(&mut stack[2], "-blend-prev").disabled, Some(Disabled::Boundary));
+        let mut plan2 = artwork_view("dock", Geometry::new(400.0), snap);
+        let again = &mut plan2.blocks[0].children;
+        assert_eq!(stack[2].id, again[2].id);
+        assert_eq!(control_by(&mut stack[2], "-select").id, control_by(&mut again[2], "-select").id);
+    }
+
+    #[test]
+    fn sealed_tickets_are_one_shot_and_stale_snapshot_does_not_retarget() {
+        let source = ArtworkSpy::new();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let mut plan = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        let select = control_by(&mut plan.blocks[0].children[1], "-select");
+        let slot = Rc::new(RefCell::new(select.take()));
+        let same_slot = Rc::clone(&slot);
+        assert!(select.take().is_none());
+        let Some(Ticket::Artwork(ticket)) = take_activation(&slot) else { panic!("missing sealed ticket") };
+        assert!(take_activation(&same_slot).is_none());
+        source.state.borrow_mut().rows[1].name = "Changed elsewhere".into();
+        assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
+        assert_eq!(source.calls.get(), 0);
+    }
+
+    #[test]
+    fn narrow_and_busy_disabled_controls_have_no_activation_ticket() {
+        let source = ArtworkSpy::new();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut plan = artwork_view("drawer", Geometry::new(100.0), snap);
+        let control = control_by(&mut plan.blocks[0], "-add");
+        assert_eq!(control.disabled, Some(Disabled::Narrow));
+        assert!(control.take().is_none());
+        let busy = inspector.refresh(flat::Context::Busy).unwrap();
+        let mut plan = artwork_view("drawer", Geometry::new(300.0), busy);
+        let control = control_by(&mut plan.blocks[0], "-add");
+        assert_eq!(control.disabled, Some(Disabled::Artwork(flat::Disabled::Busy)));
+        assert!(control.take().is_none());
+        assert_eq!(source.calls.get(), 0);
+    }
+
+    #[test]
+    fn model_rows_render_once_and_inactive_part_or_channel_controls_really_refuse() {
+        let source = ModelSpy::new();
+        let mut inspector = model::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = model_view("dock", Geometry::new(300.0), snap);
+        let mut ids = HashSet::new();
+        for block in &view.blocks {
+            visit_ids(block, &mut ids);
+        }
+        let active = &mut view.blocks[1];
+        assert!(active.badges.contains(&"Active material"));
+        assert_eq!(active.children.len(), 3); // two mesh aliases, one stack
+        assert_eq!(active.children[2].children.len(), 3);
+        let row = &mut active.children[2].children[2];
+        assert!(row.badges.contains(&"Shared material"));
+        let tray = &mut row.children[0];
+        let roughness = control_by(tray, "-tile-roughness");
+        assert_eq!(
+            roughness.disabled,
+            Some(Disabled::Material(model::Refusal::HostRequired(model::HostRoute::ChannelSwitch)))
+        );
+        assert!(roughness.take().is_none());
+        let other = &mut view.blocks[2];
+        assert_eq!(other.children.len(), 1); // mesh only, no invented layer stack
+        let cross_part = control_by(&mut other.children[0], "-select");
+        assert_eq!(
+            cross_part.disabled,
+            Some(Disabled::Material(model::Refusal::HostRequired(model::HostRoute::TextureSetSwitch)))
+        );
+        assert!(cross_part.take().is_none());
+        assert_eq!(source.calls.get(), 0);
+    }
+
+    #[test]
+    fn panel_controls_scope_identity_even_when_labels_and_local_layer_ids_match() {
+        let one = ArtworkSpy::new();
+        let two = ArtworkSpy::new();
+        let mut first = flat::Inspector::new(&one).unwrap();
+        let mut second = flat::Inspector::new(&two).unwrap();
+        let geometry = Geometry::new(264.0);
+        let mut a = artwork_view("dock", geometry, first.refresh(flat::Context::Ready).unwrap());
+        let mut b = artwork_view("dock", geometry, second.refresh(flat::Context::Ready).unwrap());
+        assert_ne!(control_by(&mut a.blocks[0], "-add").id, control_by(&mut b.blocks[0], "-add").id);
+        let model = ModelSpy::new();
+        let mut inspector = model::Inspector::new(&model).unwrap();
+        let mut first = model_view("dock", geometry, inspector.refresh(flat::Context::Ready).unwrap());
+        let header = control_by(&mut first.blocks[0], "-add").id.clone();
+        let mesh_row = first.blocks[1].children[0].id.clone();
+        let mesh_control = control_by(&mut first.blocks[1].children[0], "-lock").id.clone();
+        model.state.borrow_mut().scope.channel = model::Channel::Metallic;
+        let mut next = model_view("dock", geometry, inspector.refresh(flat::Context::Ready).unwrap());
+        assert_ne!(control_by(&mut next.blocks[0], "-add").id, header);
+        assert_eq!(next.blocks[1].children[0].id, mesh_row);
+        assert_ne!(control_by(&mut next.blocks[1].children[0], "-lock").id, mesh_control);
+    }
+
+    #[test]
+    fn model_ticket_scope_survives_view_rerender_not_core_channel_or_part_change() {
+        let source = ModelSpy::new();
+        let mut inspector = model::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = model_view("dock", Geometry::new(300.0), snap);
+        let row = &mut view.blocks[1].children[2].children[2];
+        let color_id = row.id.clone();
+        let Some(Ticket::Material(stale)) = control_by(row, "-visibility").take() else {
+            panic!("missing model ticket")
+        };
+        source.state.borrow_mut().scope.channel = model::Channel::Roughness;
+        assert_eq!(inspector.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = model_view("dock", Geometry::new(300.0), snap);
+        let row = &mut view.blocks[1].children[2].children[2];
+        assert_ne!(row.id, color_id);
+        let Some(Ticket::Material(stale)) = control_by(row, "-visibility").take() else {
+            panic!("missing model ticket")
+        };
+        {
+            let mut state = source.state.borrow_mut();
+            state.scope.part = 1;
+            state.active_meshes = vec![2];
+        }
+        assert_eq!(inspector.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
+        assert_eq!(source.calls.get(), 0);
+    }
+}
