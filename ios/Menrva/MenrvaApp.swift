@@ -18,8 +18,8 @@ struct MenrvaApp: App {
         // three fingers are the canvas's, not the system's editing gestures, wherever the touches
         // land (but in text being typed)
         EditingGestures.turnOff()
-        #if MENRVA_POCKET
-        PocketResourcePolicy.shared.installInitialBudget()
+        #if MENRVA_MINI
+        MiniResourcePolicy.shared.installInitialBudget()
         #else
         // the layers' textures may take a quarter of what the app may use (an iPad app is ended
         // well short of the device's memory); none said (the simulator), all of them
@@ -42,7 +42,7 @@ struct MenrvaApp: App {
         // and the brushes read: with many brought in, reading them as an artwork opened took seconds
         DispatchQueue.global(qos: .utility).async { onBigStack(qos: .utility) { prepareBrushes(dir: CanvasModel.brushesDir) } }
         // the home screen's widget shows the artwork worked on last
-        if !MenrvaEdition.isPocket { RecentArtwork.start() }
+        if !MenrvaEdition.isMini { RecentArtwork.start() }
     }
 
     var body: some Scene {
@@ -336,9 +336,9 @@ struct RootView: View {
             }
             if let open {
                 CanvasScreen(model: open)
-                    .statusBarHidden(!MenrvaEdition.isPocket)
-                    .persistentSystemOverlays(MenrvaEdition.isPocket ? .automatic : .hidden)
-                    .defersSystemGestures(on: MenrvaEdition.isPocket ? [] : .all)
+                    .statusBarHidden(!MenrvaEdition.isMini)
+                    .persistentSystemOverlays(MenrvaEdition.isMini ? .automatic : .hidden)
+                    .defersSystemGestures(on: MenrvaEdition.isMini ? [] : .all)
             }
             // the gallery, kept over the canvas while it zooms into it; the same gallery all the
             // while, so it keeps its place
@@ -348,7 +348,7 @@ struct RootView: View {
                     .modifier(ZoomedGallery(t: zoomer.at, zoom: zoomer.zoom))
                     .opacity(zoomer.galleryShown)
                     .allowsHitTesting(zoomer.zoom == nil)
-                    .ignoresSafeArea(.container, edges: MenrvaEdition.isPocket ? [] : .all)
+                    .ignoresSafeArea(.container, edges: MenrvaEdition.isMini ? [] : .all)
             }
             // a canvas left fading away as it shrinks into its cell
             if let zoom = zoomer.zoom, !zoom.opening {
@@ -361,8 +361,8 @@ struct RootView: View {
     /// The system short of memory, or the app put away: the canvas lets go of what it keeps only to
     /// be quicker (made again when next wanted).
     private func trimMemory() {
-        #if MENRVA_POCKET
-        PocketTrimQueue.shared.request(session: open?.session)
+        #if MENRVA_MINI
+        MiniTrimQueue.shared.request(session: open?.session)
         #else
         guard let session = open?.session else { return }
         DispatchQueue.global(qos: .utility).async { session.trimMemory() }
@@ -466,8 +466,8 @@ struct RootView: View {
             }
         #if DEBUG
         .task {
-            #if MENRVA_POCKET && targetEnvironment(simulator)
-            if PocketResourceWitness.start() { return }
+            #if MENRVA_MINI && targetEnvironment(simulator)
+            if MiniResourceWitness.start() { return }
             #endif
             ScreenCapture.start { OpenCanvas.shared.show($0) }
         }

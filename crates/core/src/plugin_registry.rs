@@ -17,15 +17,15 @@ use craft_plugin_host::registry::{
 use crate::plugin_notices::Notices;
 use crate::plugins::{PluginHeader, PluginOffer, PluginRequest, PluginResponse, Plugins};
 
-/// ProCraft's plugin list: a GitHub repository of its own (every app reads its own list), holding
-/// `plugins.json` and `stats.json` on its `main` branch, and the plugins kept in it, a folder each.
+/// The upstream plugin registry, retained for compatibility: the GitHub repository holds
+/// `plugins.json`, `stats.json` and bundled plugin folders on its `main` branch.
 pub(crate) const REGISTRY_REPO: &str = "bearcraft-studios/procraft-plugins";
 
 /// Whether the store shows how often a plugin was downloaded, and has the order by it. Off for now:
 /// it comes back later. The counts are read and kept all the same ([`RegistryCard::downloads`]).
 pub(crate) const SHOW_DOWNLOADS: bool = false;
 
-/// Where the store reads from: ProCraft's list on GitHub.
+/// The retained upstream registry on GitHub.
 pub(crate) fn sources() -> shared::Sources {
     shared::Sources::github(REGISTRY_REPO)
 }

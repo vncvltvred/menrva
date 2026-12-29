@@ -12,7 +12,7 @@ import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.unit.dp
 
 /**
- * ProCraft's interface icons, all our own: drawn on a 24-unit grid to docs/icons/STYLE_GUIDE.md by
+ * ProCraft's interface icons, all our own: drawn on a 24-unit grid to docs/engineering-and-research.md#icons-style-guide by
  * tools/icons/draw_icons.py, each placed in the frame it is shown in at the size it is shown
  * (`ours`). [LucideIcons] keeps the same icons as Lucide draws them.
  */
@@ -706,7 +706,7 @@ object PcIcons {
     private fun outline(name: String, width: Float, vararg paths: String): ImageVector = icon(name, *paths.map { Part(it, width, false) }.toTypedArray())
 
     /**
-     * One of our own icons (docs/icons/STYLE_GUIDE.md, drawn by tools/icons/draw_icons.py) in a [frame] unit
+     * One of our own icons (docs/engineering-and-research.md#icons-style-guide, drawn by tools/icons/draw_icons.py) in a [frame] unit
      * square, filled, its knockouts cut out (even-odd).
      */
     private fun ours(name: String, frame: Float, vararg paths: String): ImageVector = ours(name, frame, frame, *paths)

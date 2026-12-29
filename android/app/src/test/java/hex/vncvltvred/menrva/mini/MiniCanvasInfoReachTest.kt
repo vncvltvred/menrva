@@ -55,7 +55,7 @@ class MiniCanvasInfoReachTest {
     fun shortWindowCanScrollEveryTabAndThePageIndependently() {
         var page by mutableStateOf(InfoPage.About)
         compose.setContent {
-            PocketTheme(light = false) {
+            MiniTheme(light = false) {
                 val top = with(LocalDensity.current) { 24.dp.roundToPx() }
                 val bottom = with(LocalDensity.current) { 40.dp.roundToPx() }
                 Box(Modifier.size(360.dp, 240.dp)) {
@@ -86,7 +86,7 @@ class MiniCanvasInfoReachTest {
         var bottomDp by mutableIntStateOf(24)
         var page by mutableStateOf(InfoPage.Statistics)
         compose.setContent {
-            PocketTheme(light = true) {
+            MiniTheme(light = true) {
                 val top = with(LocalDensity.current) { 24.dp.roundToPx() }
                 val bottom = with(LocalDensity.current) { bottomDp.dp.roundToPx() }
                 Box(Modifier.size(390.dp, 420.dp)) {

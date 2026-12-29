@@ -1,4 +1,4 @@
-# Writing a plugin
+# Version 1 plugin reference
 
 > **New plugins: use version 2.** [`plugins/v2.md`](plugins/v2.md) describes the second plugin
 > system: full access to the app, one WebAssembly file for every platform, written in Rust with the
@@ -11,14 +11,9 @@
 > [Values of the app's own features](plugins/v2.md#values-of-the-apps-own-features) and
 > [Doors](plugins/v2.md#doors-the-app-asking-a-plugin-on-its-own-paths).
 
-A plugin is a `.procraft-plugin` file. Someone imports it on the Plugins page, or installs it from
-the plugin store there ([`plugin-store.md`](plugin-store.md)), and it has a card there, at
-whose foot are a trash button (it asks, then removes it), its switch, and a gear that unfolds its
-settings, which can be set while it is off too and wait for it to be turned on. With none on, the app is as it always was. The plugins the app comes with are in
-the same list and can be removed too; the store has them to install again, offline as well.
+Use this reference when maintaining an existing version 1 extension. The historical `.procraft-plugin` archive identifies the legacy package route; newer plugins can use the version 2 host instead. Import from Plugins or install through the [plugin store](plugin-store.md#plugin-store). Each card provides an enable switch, settings and a removal action that asks for confirmation. Settings can be prepared while the extension is disabled. Bundled extensions appear in the same list and can be removed or reinstalled offline through the store. With every plugin disabled, ordinary host behavior remains available.
 
-Making one doesn't change the app or its code here, and needs no access to this repository: you
-build the file on your own computer (see [Building it](#building-it)) and share the file itself.
+Building an extension needs no change to the host repository. Follow [Building it](#building-it), then distribute the resulting archive.
 
 For now the samples in [`plugins/`](../plugins) also come inside the app, packed: see
 [The plugins that come with the app](#the-plugins-that-come-with-the-app).
@@ -87,7 +82,7 @@ is version 2 now and does that work itself through the app's generic methods (se
 ## Full and Mini
 
 On Android the app has two interfaces, switched in Prefs › Interface: **Full** (tablets; the desktop
-and iPad apps use Full too) and **Mini** (phones, formerly Pocket). Both use the one plugin store, so
+and iPad apps use Full too) and **Mini** (phones). Both use the one plugin store, so
 a plugin turned on in one is on in the other, with its settings. Menrva Mini is the display name;
 the plugin wire value remains `"pocket"`, including in existing manifests. The table describes the
 Android Full and Mini interface reach; it is not a qualification claim for a new native iPhone
@@ -320,7 +315,7 @@ Copies of one plugin go on a hook in the order of their features. An action runs
 as always, told every control as it is. A copy that stops switches the whole plugin off.
 
 The card shows each feature as a heading with its switch and words, and under it, while it is on, its
-controls and actions. An older ProCraft says the plugin needs a newer one.
+controls and actions. An older host says the plugin needs a newer one.
 
 A `file` control shows Import, or the name of the file picked and Clear. The plugin is told 1 while a
 file is picked, 0 while none is, and is handed the file itself if it takes files (see below); what
@@ -394,7 +389,7 @@ leaves them out, the control on the card alone, so they need no newer interface.
   app's own rows, in a group of what the plugins on put there: a switch as a switch, a slider as on
   the card (one named at every step as a choice). It is set there as on the card, and shows there
   while the card shows it (under its switch, if it comes under one). `"card"` is where every control
-  shows anyway. A place this app doesn't have makes the file one for a newer ProCraft.
+  shows anyway. A place this app doesn't have makes the file one for a newer host.
 - `"press": "alt+g"` gives a switch a hardware keyboard's press on the canvas, written as for the
   [`key_shortcut`](#key_shortcut) hook: while the plugin is on and the switch shows, the press flips
   it. The app's own shortcuts come first, so a press one of them has does what it does; a plugin
@@ -427,7 +422,7 @@ and kept the same way.
 
 - `place` is where: `"classic"`, a button of three dots in the lower left corner of the colour
   panel's Classic picker (in the panel hanging from its button, while it works in HSB). A place this
-  app doesn't have makes the file one for a newer ProCraft.
+  app doesn't have makes the file one for a newer host.
 - `under` (optional) is the key of a switch it comes under: the button shows only while that switch is
   on (and any it comes under).
 - Up to eight choices, each with a `key` of its own and a `label` of at most 24 characters (what the
@@ -436,13 +431,13 @@ and kept the same way.
   `V`) and cubic curves (`C`), absolute or relative, and closes, every point from 0 to 24, filled
   even-odd. The app draws it as its own icons are drawn, in the menu's ink, and in the accent while
   the choice stands. `tools/icons/draw_icons.py` draws the icons of the plugins that come with the
-  app, to [the app's style](icons/STYLE_GUIDE.md).
+  app, to [the app's style](engineering-and-research.md#icons-style-guide).
 - `sets` names one to eight of its controls: a switch's value is `true` or `false`, a slider's a
   number in its range (taken to its step).
 
 While the plugin is on, the button shows, and the menu lists every plugin's choices for that place,
 in order of id. A choice stands, shown chosen, while every control it sets is as it sets it. Picking
-one sets them, tells the plugin each as it changes, and closes the menu. An older ProCraft leaves the
+one sets them, tells the plugin each as it changes, and closes the menu. An older host leaves the
 menu out, so a plugin with one needs no newer interface.
 
 ### Rows in the brush studio
@@ -1634,7 +1629,7 @@ run); `"press"` runs one from a key, as a switch's `press` flips it (see
 - `"layers"`: in the Layers panel, a row of its own under the background's, by its label
   (interface 12): for something to do with the layers, or a panel of the plugin's settings.
 
-A place this app doesn't have makes the file one for a newer ProCraft. Actions need interface 2. The import screen
+A place this app doesn't have makes the file one for a newer host. Actions need interface 2. The import screen
 says what each permission lets the plugin do.
 
 | Permission | The functions it gives |
@@ -1794,7 +1789,7 @@ starts, and again whenever another copy keeps something new: into `procraft_kept
 bytes go), then `procraft_kept`. So what a panel sets reaches the copy on its hooks at once. The kit's
 `kept!` takes a `fn(&[u8])`, and `kit::keys::keep(data)` hands the app something new.
 
-An older ProCraft keeps nothing: there a plugin starts each time with nothing kept.
+An older host keeps nothing: there a plugin starts each time with nothing kept.
 
 ## Artworks of its own
 
@@ -2639,4 +2634,6 @@ keeps every control with the plugin. What a hook calls stays as it's written her
 every interface's template, so a plugin goes on working as it was written.
 
 Something that needs more uses a newer interface number, and an older app says it needs a newer
-ProCraft. So does an app that doesn't have a hook a plugin lists, or something `holds` names.
+Menrva. So does an app that doesn't have a hook a plugin lists, or something `holds` names.
+
+[Documentation: Plugin development and the store](plugin-store.md)

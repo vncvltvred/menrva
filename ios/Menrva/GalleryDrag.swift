@@ -119,11 +119,11 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
     private var rest: DispatchWorkItem?
     /// What it rests on: "" the way back, else a stack (by folder).
     private var restingOn: String?
-    // Pocket's hold-to-stack is not the iPad's immediate onto.
-    private var pocketCandidate: String?
-    private var pocketTint: DispatchWorkItem?
-    private var pocketPoint: CGPoint?
-    private var pocketSprungStack: String?
+    // Mini's hold-to-stack is not the iPad's immediate onto.
+    private var miniCandidate: String?
+    private var miniTint: DispatchWorkItem?
+    private var miniPoint: CGPoint?
+    private var miniSprungStack: String?
     /// -1 scrolling up, 1 down.
     private var edge = 0
     private var link: CADisplayLink?
@@ -174,7 +174,7 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
               let cell = model.cellAt[entry.dir], let top = entry.shownArtwork
         else { return nil }
         let place: CGRect
-        if MenrvaEdition.isPocket {
+        if MenrvaEdition.isMini {
             guard let measured = model.thumbAt[entry.dir], !measured.isEmpty else { return nil }
             place = measured
         } else {
@@ -232,13 +232,13 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
     /// between cells it is nearest, before a cell's middle or after it.
     private func dropAt(_ point: CGPoint, dragged: String, stacking: Bool) -> DropAt? {
         let entries = model.entries
-        if MenrvaEdition.isPocket, entries.isEmpty, model.openStack != nil, model.gridAt.contains(point) {
+        if MenrvaEdition.isMini, entries.isEmpty, model.openStack != nil, model.gridAt.contains(point) {
             return DropAt(onto: nil, slot: 0)
         }
         for (i, entry) in entries.enumerated() {
             guard let cell = model.cellAt[entry.dir], cell.contains(point) else { continue }
             let picture: CGRect
-            if MenrvaEdition.isPocket {
+            if MenrvaEdition.isMini {
                 picture = model.thumbAt[entry.dir] ?? .zero
             } else if case let .artwork(artwork) = entry {
                 picture = galleryPicture(in: cell, ratio: artwork.shownRatio)
@@ -276,7 +276,7 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
             then()
         }
         rest = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + (MenrvaEdition.isPocket ? 1.2 : restSeconds), execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + (MenrvaEdition.isMini ? 1.2 : restSeconds), execute: work)
     }
 
     /// The scroll view under the grid's middle.
@@ -318,49 +318,49 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
         }
     }
 
-    private func stopPocketHover() {
-        pocketTint?.cancel()
-        pocketTint = nil
-        pocketCandidate = nil
+    private func stopMiniHover() {
+        miniTint?.cancel()
+        miniTint = nil
+        miniCandidate = nil
     }
 
-    private func overPocketTarget(_ target: String) -> Bool {
-        guard model.openStack == nil, pocketCandidate == target, let point = pocketPoint,
+    private func overMiniTarget(_ target: String) -> Bool {
+        guard model.openStack == nil, miniCandidate == target, let point = miniPoint,
               let measured = model.thumbAt[target], !measured.isEmpty else { return false }
         return measured.contains(point) && model.entries.contains(where: { $0.dir == target })
     }
 
     /// First the target is just a reorder slot, after 0.7s it becomes onto, and a stack
     /// springs after 1.2s total. Every deferred action rechecks the same measured live box.
-    private func trackPocket(_ candidate: DropAt?) {
+    private func trackMini(_ candidate: DropAt?) {
         guard let target = candidate?.onto else {
-            stopPocketHover()
+            stopMiniHover()
             stopResting()
             showOnto(nil)
             at = candidate
             return
         }
-        if pocketCandidate != target {
-            stopPocketHover()
+        if miniCandidate != target {
+            stopMiniHover()
             stopResting()
             showOnto(nil)
-            pocketCandidate = target
+            miniCandidate = target
             let tint = DispatchWorkItem { [weak self] in
-                guard let self, self.overPocketTarget(target),
+                guard let self, self.overMiniTarget(target),
                       let i = self.model.entries.firstIndex(where: { $0.dir == target }) else { return }
                 self.showOnto(target)
                 self.at = DropAt(onto: target, slot: i)
             }
-            pocketTint = tint
+            miniTint = tint
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: tint)
         }
         at = shown.onto == target ? candidate : candidate.map { DropAt(onto: nil, slot: $0.slot) }
         if case let .stack(dir, name, _)? = model.entries.first(where: { $0.dir == target }) {
             resting(on: dir) { [weak self] in
-                guard let self, self.overPocketTarget(dir) else { return }
+                guard let self, self.overMiniTarget(dir) else { return }
                 self.model.showStack(dir, name: name)
-                if self.model.openStack?.dir == dir { self.pocketSprungStack = dir }
-                self.stopPocketHover()
+                if self.model.openStack?.dir == dir { self.miniSprungStack = dir }
+                self.stopMiniHover()
                 self.showOnto(nil)
                 self.at = nil
             }
@@ -368,10 +368,10 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
     }
 
     private func track(_ entry: GalleryEntry, at point: CGPoint, on window: UIView?) {
-        if MenrvaEdition.isPocket { pocketPoint = point }
+        if MenrvaEdition.isMini { miniPoint = point }
         onBack = model.openStack != nil && model.backAt.contains(point)
         if onBack {
-            if MenrvaEdition.isPocket { stopPocketHover(); pocketSprungStack = nil }
+            if MenrvaEdition.isMini { stopMiniHover(); miniSprungStack = nil }
             at = nil
             scroll(0, on: window)
             showOnto(nil)
@@ -385,8 +385,8 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
             stacking = model.openStack == nil
         }
         let candidate = dropAt(point, dragged: entry.dir, stacking: stacking)
-        if MenrvaEdition.isPocket {
-            trackPocket(candidate)
+        if MenrvaEdition.isMini {
+            trackMini(candidate)
             return
         }
         at = candidate
@@ -399,9 +399,9 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
     }
 
     private func settle() {
-        stopPocketHover()
-        pocketPoint = nil
-        pocketSprungStack = nil
+        stopMiniHover()
+        miniPoint = nil
+        miniSprungStack = nil
         at = nil
         onBack = false
         scroll(0, on: nil)
@@ -438,15 +438,15 @@ final class GalleryDragger: NSObject, UIDragInteractionDelegate, UIDropInteracti
             bringIn(session)
             return
         }
-        if MenrvaEdition.isPocket, let window = interaction.view {
+        if MenrvaEdition.isMini, let window = interaction.view {
             track(entry, at: Interface.shared.point(session.location(in: window)), on: window)
-            if at == nil, !onBack, let sprung = pocketSprungStack, model.openStack?.dir == sprung {
+            if at == nil, !onBack, let sprung = miniSprungStack, model.openStack?.dir == sprung {
                 // An explicit spring already chose this stack; release before its rows have
                 // been placed appends instead of using the old route's coordinates.
                 at = DropAt(onto: nil, slot: model.entries.count)
             }
         }
-        defer { if MenrvaEdition.isPocket { settle() } }
+        defer { if MenrvaEdition.isMini { settle() } }
         // let go on the way back before it opened the gallery: out to the gallery's front
         if onBack, model.openStack != nil {
             model.takeOutOfStack(entry)

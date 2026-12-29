@@ -123,12 +123,12 @@ private val PART_WORDS = mapOf(
  * [Plugins.reach]): what it lacks named in plain words; none when the Full interface has all of it.
  */
 fun reachWords(fit: hex.vncvltvred.menrva.core.PluginFit, here: hex.vncvltvred.menrva.core.PluginInterface): String? {
-    val pocket = here == hex.vncvltvred.menrva.core.PluginInterface.POCKET
-    val other = if (pocket) tr("Full") else tr("Mini")
+    val mini = here == hex.vncvltvred.menrva.core.PluginInterface.POCKET
+    val other = if (mini) tr("Full") else tr("Mini")
     if (fit.madeFor.isNotEmpty() && here !in fit.madeFor) return tr("Made for the {0} interface.", other)
     val lacking = fit.lacking.joinToString(", ") { partWords(it) }
     return when (fit.reach) {
-        hex.vncvltvred.menrva.core.PluginReach.ALL -> if (pocket) tr("Works in Mini.") else null
+        hex.vncvltvred.menrva.core.PluginReach.ALL -> if (mini) tr("Works in Mini.") else null
         hex.vncvltvred.menrva.core.PluginReach.PART -> tr("Some of it needs the {0} interface: {1}.", other, lacking)
         hex.vncvltvred.menrva.core.PluginReach.NOTHING ->
             if (lacking.isEmpty()) tr("Needs the {0} interface.", other) else tr("Needs the {0} interface: {1}.", other, lacking)

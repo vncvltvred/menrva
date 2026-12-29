@@ -130,7 +130,7 @@ class GalleryPaletteInputTest {
         assertTrue(next.active())
         val root = "src/main/java/hex/vncvltvred/menrva"
         val full = File("$root/canvas/CanvasViewModel.kt").readText()
-        val mini = File("../../pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketViewModel.kt").readText()
+        val mini = File("../../mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniViewModel.kt").readText()
         val shared = File("$root/gallery/InstallationPalettes.kt").readText()
         val capture = File("$root/gallery/GalleryPaletteInput.kt").readText()
         assertTrue(full.contains("importPaletteAdmission?.cancel()"))

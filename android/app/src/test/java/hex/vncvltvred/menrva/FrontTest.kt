@@ -20,10 +20,10 @@ class FrontTest {
     @Test
     fun `switched to the other interface they go on for it`() {
         front.came("full")
-        front.came("pocket")
+        front.came("mini")
         front.went("full")
-        assertEquals(listOf("begin full", "end", "begin pocket"), said)
-        front.went("pocket")
+        assertEquals(listOf("begin full", "end", "begin mini"), said)
+        front.went("mini")
         assertEquals("end", said.last())
         assertEquals(4, said.size)
     }

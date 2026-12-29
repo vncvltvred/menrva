@@ -23,8 +23,8 @@ final class CanvasView: UIView {
     var takesTouches: () -> Bool = { true }
     /// Phone ordinary panel dismissal: true means no part of this canvas gesture
     /// may reach the painting session. The default remains the original iPad path.
-    var dismissPocketPanel: () -> Bool = { false }
-    private var pocketPanelTouches = PocketPanelTouchGate<ObjectIdentifier>()
+    var dismissMiniPanel: () -> Bool = { false }
+    private var miniPanelTouches = MiniPanelTouchGate<ObjectIdentifier>()
     /// Where one touch is on the canvas or the Pencil hovers (points), for Liquify's ring; none
     /// with no touch, or more than one.
     var ringAt: (CGPoint?) -> Void = { _ in }
@@ -224,7 +224,7 @@ final class CanvasView: UIView {
     /// Stops drawing: returns once the core's render thread has let go of the layer; or
     /// (`waiting` false) at once, the thread only asked to stop: see `detachUnwaited`.
     func detach(waiting: Bool = true) {
-        pocketPanelTouches.reset()
+        miniPanelTouches.reset()
         tick?.invalidate()
         tick = nil
         _ = pencil.cancel()
@@ -288,7 +288,7 @@ final class CanvasView: UIView {
 
     /// Only the event's live physical touches that originated on this canvas, not touches on
     /// another view/window or predictions. Already-admitted canvas IDs are never swallowed here.
-    private func pocketLiveTouchKeys(_ event: UIEvent?) -> Set<ObjectIdentifier> {
+    private func miniLiveTouchKeys(_ event: UIEvent?) -> Set<ObjectIdentifier> {
         guard let touches = event?.touches(for: self) else { return [] }
         return Set(touches.compactMap { touch -> ObjectIdentifier? in
             let key = ObjectIdentifier(touch)
@@ -302,42 +302,42 @@ final class CanvasView: UIView {
 
     /// Whether an ending/cancelled callback belongs to a swallowed Mini gesture, or no admitted
     /// pointer at all (for example a late cancellation after an interruption reset the latch).
-    private func pocketConsumesFinish(_ touches: Set<UITouch>, with event: UIEvent?) -> Bool {
-        guard MenrvaEdition.isPocket else { return false }
+    private func miniConsumesFinish(_ touches: Set<UITouch>, with event: UIEvent?) -> Bool {
+        guard MenrvaEdition.isMini else { return false }
         let keys = Set(touches.map { ObjectIdentifier($0) })
         let admitted = keys.contains(where: { ids[$0] != nil })
-        if pocketPanelTouches.swallowing {
-            let live = pocketLiveTouchKeys(event)
+        if miniPanelTouches.swallowing {
+            let live = miniLiveTouchKeys(event)
             let swallowed = Set(keys.filter { ids[$0] == nil })
-            pocketPanelTouches.finish(swallowed, live: live)
+            miniPanelTouches.finish(swallowed, live: live)
         }
         return !admitted
     }
 
     /// An inactive application loses its physical dismissal gesture even if UIKit's terminal
     /// callbacks are delayed. Ordinary admitted painting/Pencil estimate ownership is separate.
-    func interruptPocketPanelDismissal() {
-        guard MenrvaEdition.isPocket else { return }
-        pocketPanelTouches.reset()
+    func interruptMiniPanelDismissal() {
+        guard MenrvaEdition.isMini else { return }
+        miniPanelTouches.reset()
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         let keys = Set(touches.map { ObjectIdentifier($0) })
-        if MenrvaEdition.isPocket {
+        if MenrvaEdition.isMini {
             guard window != nil, UIApplication.shared.applicationState == .active else { return }
-            if pocketPanelTouches.swallowing {
-                let live = pocketLiveTouchKeys(event)
-                pocketPanelTouches.begin(keys, dismiss: false, live: live)
+            if miniPanelTouches.swallowing {
+                let live = miniLiveTouchKeys(event)
+                miniPanelTouches.begin(keys, dismiss: false, live: live)
                 return
             }
         }
         // (none while Edit Layout moves the bars: nothing picked, nothing painted)
         guard takesTouches() else { return }
-        if MenrvaEdition.isPocket && ids.isEmpty && !keys.isEmpty {
+        if MenrvaEdition.isMini && ids.isEmpty && !keys.isEmpty {
             // Snapshot this UIEvent before closing the SwiftUI panel changes its views.
-            let live = pocketLiveTouchKeys(event)
-            if dismissPocketPanel() {
-                pocketPanelTouches.begin(keys, dismiss: true, live: live)
+            let live = miniLiveTouchKeys(event)
+            if dismissMiniPanel() {
+                miniPanelTouches.begin(keys, dismiss: true, live: live)
                 cursor.hide()
                 mark.hide()
                 return
@@ -403,11 +403,11 @@ final class CanvasView: UIView {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if MenrvaEdition.isPocket {
-            if pocketPanelTouches.swallowing {
+        if MenrvaEdition.isMini {
+            if miniPanelTouches.swallowing {
                 let keys = Set(touches.map { ObjectIdentifier($0) }.filter { ids[$0] == nil })
-                let live = pocketLiveTouchKeys(event)
-                pocketPanelTouches.begin(keys, dismiss: false, live: live)
+                let live = miniLiveTouchKeys(event)
+                miniPanelTouches.begin(keys, dismiss: false, live: live)
             }
             // A swallowed gesture reset on interruption/detach has no core IDs; its late move
             // is not a paint, prediction, ring or layer-opacity update.
@@ -443,7 +443,7 @@ final class CanvasView: UIView {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if pocketConsumesFinish(touches, with: event) {
+        if miniConsumesFinish(touches, with: event) {
             return
         }
         var out: [TouchCommand] = []
@@ -475,7 +475,7 @@ final class CanvasView: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if pocketConsumesFinish(touches, with: event) {
+        if miniConsumesFinish(touches, with: event) {
             return
         }
         var out: [TouchCommand] = []

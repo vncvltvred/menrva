@@ -1,4 +1,4 @@
-"""Draws ProCraft's own interface icons from plain geometry (docs/icons/STYLE_GUIDE.md), takes in the
+"""Draws ProCraft's own interface icons from plain geometry (docs/engineering-and-research.md#icons-style-guide), takes in the
 ones contributors drew (assets/icons/contributed/), and puts them in place: an SVG master per icon
 (assets/icons/menrva/<name>.svg, a 24-unit grid), and its path data, scaled into its slot
 (assets/icons/slots.tsv), in Icons.kt. The plugins' own icons (PLUGIN_ICONS) go the same way into
@@ -24,9 +24,9 @@ SLOTS = os.path.join(ROOT, 'assets', 'icons', 'slots.tsv')
 ICONS = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'java', 'hex', 'vncvltvred',
                      'menrva', 'ui', 'Icons.kt')
 PLUGINS = os.path.join(ROOT, 'plugins')
-POCKET_MASTERS = os.path.join(ROOT, 'pocket', 'assets', 'icons')
-POCKET_GLYPHS = os.path.join(ROOT, 'pocket', 'android', 'ui', 'src', 'main', 'java', 'hex', 'vncvltvred',
-                             'menrva', 'mini', 'PocketGlyphs.kt')
+MINI_MASTERS = os.path.join(ROOT, 'mini', 'assets', 'icons')
+MINI_GLYPHS = os.path.join(ROOT, 'mini', 'android', 'ui', 'src', 'main', 'java', 'hex', 'vncvltvred',
+                             'menrva', 'mini', 'MiniGlyphs.kt')
 
 GAP = 1.2  # a knockout's width
 SQ2 = math.sqrt(0.5)
@@ -1881,8 +1881,8 @@ def worn_eraser():
 
 
 # Menrva Mini's own glyphs: name -> (Kotlin name, drawing, frame, its ink box in the frame (x0, y0,
-# x1, y1), what it is). Each goes in PocketGlyphs, its master in pocket/assets/icons/.
-POCKET_ICONS = {
+# x1, y1), what it is). Each goes in MiniGlyphs, its master in mini/assets/icons/.
+MINI_ICONS = {
     'erase': ('Erase', worn_eraser, 44, (8.65, 10.65, 35.35, 33.35),
               "the cluster's Erase: a block eraser on a slope, its tip worn flat (ink 26.7 x 22.7)"),
 }
@@ -1969,14 +1969,14 @@ def plugin_icons():
     print(f'{len(PLUGIN_ICONS)} plugin icons drawn')
 
 
-def pocket_icons():
-    """Menrva Mini's own glyphs: a master each in pocket/assets/icons/<name>.svg, and PocketGlyphs.kt
+def mini_icons():
+    """Menrva Mini's own glyphs: a master each in mini/assets/icons/<name>.svg, and MiniGlyphs.kt
     with each one's path data fitted to its ink box."""
-    os.makedirs(POCKET_MASTERS, exist_ok=True)
+    os.makedirs(MINI_MASTERS, exist_ok=True)
     vals = []
-    for name, (kotlin, draw, frame, (x0, y0, x1, y1), what) in POCKET_ICONS.items():
+    for name, (kotlin, draw, frame, (x0, y0, x1, y1), what) in MINI_ICONS.items():
         shape = draw().simplify(0.02)
-        with open(os.path.join(POCKET_MASTERS, f'{name}.svg'), 'w', encoding='utf-8', newline='\n') as f:
+        with open(os.path.join(MINI_MASTERS, f'{name}.svg'), 'w', encoding='utf-8', newline='\n') as f:
             f.write('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">\n'
                     f'  <!-- Menrva Mini {name} glyph: original, drawn by tools/icons/draw_icons.py. '
                     'MIT OR Apache-2.0. -->\n'
@@ -1988,7 +1988,7 @@ def pocket_icons():
         d = path_data(shape, lambda x, y: (ox + s * x, oy + s * y))
         vals.append(f'    /** {what[0].upper()}{what[1:]}. */\n'
                     f'    val {kotlin} by lazy {{ glyph("{name}", {fmt(frame)}f, "{d}") }}\n')
-    with open(POCKET_GLYPHS, 'w', encoding='utf-8', newline='\n') as f:
+    with open(MINI_GLYPHS, 'w', encoding='utf-8', newline='\n') as f:
         f.write('package hex.vncvltvred.menrva.mini\n\n'
                 'import androidx.compose.ui.graphics.Color\n'
                 'import androidx.compose.ui.graphics.PathFillType\n'
@@ -1997,24 +1997,24 @@ def pocket_icons():
                 'import androidx.compose.ui.graphics.vector.addPathNodes\n'
                 'import androidx.compose.ui.unit.dp\n\n'
                 '/**\n'
-                " * Menrva Mini's own glyphs (docs/icons/STYLE_GUIDE.md), drawn by tools/icons/draw_icons.py (its\n"
-                ' * masters in pocket/assets/icons/): each in its frame, filled, its knockouts cut out (even-odd).\n'
+                " * Menrva Mini's own glyphs (docs/engineering-and-research.md#icons-style-guide), drawn by tools/icons/draw_icons.py (its\n"
+                ' * masters in mini/assets/icons/): each in its frame, filled, its knockouts cut out (even-odd).\n'
                 ' * Made by that script: draw again rather than edit here.\n'
                 ' */\n'
-                'object PocketGlyphs {\n'
+                'object MiniGlyphs {\n'
                 + '\n'.join(vals) +
                 '\n    private fun glyph(name: String, frame: Float, d: String): ImageVector =\n'
                 '        ImageVector.Builder(name = name, defaultWidth = frame.dp, defaultHeight = frame.dp, viewportWidth = frame, viewportHeight = frame)\n'
                 '            .addPath(pathData = addPathNodes(d), pathFillType = PathFillType.EvenOdd, fill = SolidColor(Color.White))\n'
                 '            .build()\n'
                 '}\n')
-    print(f'{len(POCKET_ICONS)} Pocket glyphs drawn')
+    print(f'{len(MINI_ICONS)} Mini glyphs drawn')
 
 
 if __name__ == '__main__':
-    # --pocket: Pocket's glyphs alone, the app's and the plugins' left as they are
-    if '--pocket' in sys.argv:
-        pocket_icons()
+    # --mini (legacy --pocket): Mini's glyphs alone; the app and plugins stay unchanged.
+    if '--mini' in sys.argv or '--pocket' in sys.argv:
+        mini_icons()
     else:
         main()
-        pocket_icons()
+        mini_icons()

@@ -87,9 +87,9 @@ class MiniGallerySaveRouteTest {
 
     @Test
     fun bothMiniGalleryAndEditorShareThroughTheSameChooserOwner() {
-        val root = File("../../pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini")
-        assertTrue(File(root, "PocketViewModel.kt").readText().contains("shareFiles(context, files)"))
-        assertTrue(File(root, "PocketExport.kt").readText().contains("shareFiles(app, files, mime)"))
-        assertTrue(File(root, "PocketShare.kt").readText().contains("GallerySaveContract.miniChoice(context, send, files, type)"))
+        val root = File("../../mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini")
+        assertTrue(File(root, "MiniViewModel.kt").readText().contains("shareFiles(context, files)"))
+        assertTrue(File(root, "MiniExport.kt").readText().contains("shareFiles(app, files, mime)"))
+        assertTrue(File(root, "MiniShare.kt").readText().contains("GallerySaveContract.miniChoice(context, send, files, type)"))
     }
 }

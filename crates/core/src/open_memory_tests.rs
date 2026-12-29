@@ -212,7 +212,7 @@ fn an_artwork_opened_short_of_memory_keeps_its_canvas_within_what_is_free() {
 /// The phone's advisory opening headroom can only lower the layer-residency target, never
 /// make no budget into a quality decision. Unknown headroom leaves the finite launch limit.
 #[test]
-fn pocket_opening_guard_is_bounded_and_isolated_from_brush_quality() {
+fn mini_opening_guard_is_bounded_and_isolated_from_brush_quality() {
     const MIB: u64 = 1 << 20;
     let (w, h) = (1536, 1536);
     let layer = u64::from(w) * u64::from(h) * 4;
@@ -221,17 +221,17 @@ fn pocket_opening_guard_is_bounded_and_isolated_from_brush_quality() {
     let original = crate::layers::opening_budget(w, h, 100);
     assert_eq!(original, resident - CANVAS_LAYERS * layer);
     // 128 MiB remaining -> half for this opening, 63 MiB in other canvas textures.
-    crate::device::TEST_POCKET_OPENING_AVAILABLE.with(|b| b.set(Some(128 * MIB)));
+    crate::device::TEST_MINI_OPENING_AVAILABLE.with(|b| b.set(Some(128 * MIB)));
     assert_eq!(crate::layers::opening_budget(w, h, 100), layer);
     // This new estimate must not change the existing generated brush image budget.
     assert!(!crate::device::short_of_memory(256 * MIB));
-    crate::device::TEST_POCKET_OPENING_AVAILABLE.with(|b| b.set(Some(512 * MIB)));
+    crate::device::TEST_MINI_OPENING_AVAILABLE.with(|b| b.set(Some(512 * MIB)));
     assert_eq!(crate::layers::opening_budget(w, h, 100), 256 * MIB - CANVAS_LAYERS * layer);
     for unknown_or_roomy in [0, u64::MAX] {
-        crate::device::TEST_POCKET_OPENING_AVAILABLE.with(|b| b.set(Some(unknown_or_roomy)));
+        crate::device::TEST_MINI_OPENING_AVAILABLE.with(|b| b.set(Some(unknown_or_roomy)));
         assert_eq!(crate::layers::opening_budget(w, h, 100), original);
     }
-    crate::device::TEST_POCKET_OPENING_AVAILABLE.with(|b| b.set(None));
+    crate::device::TEST_MINI_OPENING_AVAILABLE.with(|b| b.set(None));
     TEST_RESIDENT_BUDGET.with(|b| b.set(None));
 }
 

@@ -51,7 +51,7 @@ if [[ ${RUSTFLAGS:-} == *codegen-backend* || ${CARGO_ENCODED_RUSTFLAGS:-} == *co
     echo 'Explicit alternate codegen flags are not supported by the LLVM development cache.' >&2; exit 2
 fi
 version=$("$forge" --version)
-[[ ${version%%$'\n'*} == 'forge v0.2.4 ('* ]] || { echo 'Unexpected Forge version; see docs/forge-development-cache.md.' >&2; exit 2; }
+[[ ${version%%$'\n'*} == 'forge v0.2.4 ('* ]] || { echo 'Unexpected Forge version; see docs/engineering-and-research.md#forge-development-cache.' >&2; exit 2; }
 rust_version=$("$FORGE_RUSTC" -Vv)
 printf '%s\n' "$rust_version"
 "$FORGE_CARGO" -V

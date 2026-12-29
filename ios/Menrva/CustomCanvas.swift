@@ -469,7 +469,7 @@ struct CustomCanvas: View {
         }
     }
 
-    private func pocketCreate() {
+    private func miniCreate() {
         guard width.isFinite, height.isFinite, dpi.isFinite, width > 0, height > 0, dpi > 0 else { return }
         dpi = min(max(dpi, 1), 9999)
         typed = ""
@@ -513,7 +513,7 @@ struct CustomCanvas: View {
                 Text(verbatim: tr("Custom Canvas")).font(.system(size: 19 * u, weight: .bold))
                     .lineLimit(2)
                 Spacer()
-                Button(tr("Done"), action: pocketCreate)
+                Button(tr("Done"), action: miniCreate)
                     .fontWeight(.semibold)
                     .frame(minWidth: 44 * u, minHeight: 44 * u)
                     .disabled(!width.isFinite || !height.isFinite || !dpi.isFinite || width <= 0 || height <= 0 || dpi <= 0)
@@ -597,7 +597,7 @@ struct CustomCanvas: View {
     }
 
     @ViewBuilder private var customBody: some View {
-        if MenrvaEdition.isPocket {
+        if MenrvaEdition.isMini {
             phoneCanvas
         } else {
             tabletCanvas
@@ -677,7 +677,7 @@ struct CustomCanvas: View {
                 return
             }
             guard let bytes = url.readPicked() else {
-                if MenrvaEdition.isPocket { url.dropPickedCopy() }
+                if MenrvaEdition.isMini { url.dropPickedCopy() }
                 ImportProblem.tell(tr("This file couldn't be read."))
                 return
             }

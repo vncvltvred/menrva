@@ -1,7 +1,7 @@
 pluginManagement {
-    // Menrva Mini's build logic (the plugin procraft.pocket.build), with Pocket's modules below
-    if (providers.gradleProperty("procraft.pocket").orNull == "true") {
-        includeBuild("../pocket/android/build-logic")
+    // Menrva Mini's build logic (the plugin procraft.mini.build), with Mini's modules below
+    if (providers.gradleProperty("procraft.mini").orElse(providers.gradleProperty("procraft.pocket")).orNull == "true") {
+        includeBuild("../mini/android/build-logic")
     }
     resolutionStrategy {
         eachPlugin {
@@ -35,13 +35,13 @@ dependencyResolutionManagement {
 
 rootProject.name = "Menrva"
 include(":app")
-// Menrva Mini's phone interface, in ../pocket, as a library with the core as one under it, for
-// its own tests (the app compiles the interface's sources itself, and its pocket flavor is the
-// Menrva Mini download). Built only with -Pprocraft.pocket=true, so the app's builds stay as
+// Menrva Mini's phone interface, in ../mini, as a library with the core as one under it, for
+// its own tests (the app compiles the interface's sources itself, and its mini flavor is the
+// Menrva Mini download). Built only with -Pprocraft.mini=true (legacy -Pprocraft.pocket=true is also accepted), so the app's builds stay as
 // they were.
-if (providers.gradleProperty("procraft.pocket").orNull == "true") {
-    for ((name, dir) in listOf("pocket-core" to "core", "pocket-ui" to "ui")) {
+if (providers.gradleProperty("procraft.mini").orElse(providers.gradleProperty("procraft.pocket")).orNull == "true") {
+    for ((name, dir) in listOf("mini-core" to "core", "mini-ui" to "ui")) {
         include(":$name")
-        project(":$name").projectDir = file("../pocket/android/$dir")
+        project(":$name").projectDir = file("../mini/android/$dir")
     }
 }

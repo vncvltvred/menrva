@@ -38,12 +38,12 @@ private struct CellSize {
     let pitch: CGFloat
     let width: CGFloat
     let thumb: CGFloat
-    let pocketUnit: CGFloat?
+    let miniUnit: CGFloat?
 
-    init(screenWidth: CGFloat, columns: Int, pocketUnit: CGFloat? = nil) {
+    init(screenWidth: CGFloat, columns: Int, miniUnit: CGFloat? = nil) {
         pitch = screenWidth / CGFloat(columns)
-        self.pocketUnit = pocketUnit
-        if let u = pocketUnit {
+        self.miniUnit = miniUnit
+        if let u = miniUnit {
             width = max(pitch - 18 * u, 1)
             thumb = max(pitch - 24 * u, 2)
         } else {
@@ -52,11 +52,11 @@ private struct CellSize {
         }
     }
 
-    var top: CGFloat { pocketUnit.map { 10 * $0 } ?? 39 }
-    var nameGap: CGFloat { pocketUnit.map { 5 * $0 } ?? 12 }
-    var nameFont: CGFloat { pocketUnit.map { 13 * $0 } ?? 12 }
-    var sizeFont: CGFloat { pocketUnit.map { 11 * $0 } ?? 10 }
-    var height: CGFloat { pocketUnit.map { thumb + top + 48 * $0 } ?? pitch }
+    var top: CGFloat { miniUnit.map { 10 * $0 } ?? 39 }
+    var nameGap: CGFloat { miniUnit.map { 5 * $0 } ?? 12 }
+    var nameFont: CGFloat { miniUnit.map { 13 * $0 } ?? 12 }
+    var sizeFont: CGFloat { miniUnit.map { 11 * $0 } ?? 10 }
+    var height: CGFloat { miniUnit.map { thumb + top + 48 * $0 } ?? pitch }
 
     /// The square an artwork's picture is fitted in, in the middle of the box: as measured, 165
     /// across on a 248 pitch, as wide for a wide picture as for a square one.
@@ -71,7 +71,7 @@ private struct CellSize {
 
     /// Where a touch on the cell is on its name rather than its picture.
     var nameTop: CGFloat {
-        top + thumb + (pocketUnit.map { 3 * $0 } ?? 8)
+        top + thumb + (miniUnit.map { 3 * $0 } ?? 8)
     }
 }
 
@@ -183,9 +183,9 @@ struct GalleryView: View {
     }
 
     private func fitCells(_ screen: CGSize) -> (Int, CellSize) {
-        if MenrvaEdition.isPocket {
-            let m = PocketGalleryMetrics(size: screen, scale: Interface.shared.scale)
-            return (m.columns, CellSize(screenWidth: screen.width, columns: m.columns, pocketUnit: m.unit))
+        if MenrvaEdition.isMini {
+            let m = MiniGalleryMetrics(size: screen, scale: Interface.shared.scale)
+            return (m.columns, CellSize(screenWidth: screen.width, columns: m.columns, miniUnit: m.unit))
         }
         let columns = galleryColumnCount(screen)
         return (columns, CellSize(screenWidth: screen.width, columns: columns))
@@ -244,15 +244,15 @@ struct GalleryView: View {
 
     /// Nothing is open over the gallery, so a touch on a cell can be taken for a drag or a spread; nor
     /// is it zooming into an artwork or out of one.
-    private var pocketGalleryBlocked: Bool {
-        MenrvaEdition.isPocket && (newCanvasOpen || model.customOpen || sharing != nil || pdfFor != nil ||
+    private var miniGalleryBlocked: Bool {
+        MenrvaEdition.isMini && (newCanvasOpen || model.customOpen || sharing != nil || pdfFor != nil ||
             renaming != nil || model.deletionReviewing || model.deletionQuestion != nil ||
             earlierCopy != nil || model.earlierCopyBusy || model.endedOpening != nil || previewing != nil ||
             opening != nil || about || recovery != nil || model.importShown != nil || model.exportShown != nil || loadingArtwork)
     }
 
     private func quiet() -> Bool {
-        guard !pocketGalleryBlocked, GalleryZoomer.shared.zoom == nil, !selecting, !newCanvasOpen, !model.customOpen, sharing == nil, renaming == nil,
+        guard !miniGalleryBlocked, GalleryZoomer.shared.zoom == nil, !selecting, !newCanvasOpen, !model.customOpen, sharing == nil, renaming == nil,
               !model.deletionReviewing, model.deletionQuestion == nil, model.endedOpening == nil, pdfFor == nil, previewing == nil, opening == nil, !about
         else { return false }
         return true
@@ -317,8 +317,8 @@ struct GalleryView: View {
         // out of its place while two fingers spread it
         .opacity(opening?.artwork.dir == a.dir ? 0 : 1)
         .overlay(alignment: .top) {
-            if open, let u = cell.pocketUnit {
-                PocketGalleryCellActions(unit: u,
+            if open, let u = cell.miniUnit {
+                MiniGalleryCellActions(unit: u,
                     onShare: { sharing = GalleryShare(artworks: [a], from: nil) },
                     onDuplicate: { swiped = nil; model.duplicate(a) },
                     onDelete: {
@@ -352,7 +352,7 @@ struct GalleryView: View {
             }
         }
         .overlay(alignment: .top) {
-            if open && !selecting && cell.pocketUnit == nil {
+            if open && !selecting && cell.miniUnit == nil {
                 Button {
                     swiped = nil
                     model.checkEarlierCopy(a, listing: earlierListing) { question in earlierCopy = question }
@@ -373,7 +373,7 @@ struct GalleryView: View {
         .contentShape(Rectangle())
         .onTapGesture { location in tapped(a, at: location.y, cell: cell, listing: earlierListing) }
         .simultaneousGesture(swipe(a.dir))
-        .modifier(PocketGalleryEntryAccess(pocket: cell.pocketUnit != nil && !open, name: a.displayName,
+        .modifier(MiniGalleryEntryAccess(mini: cell.miniUnit != nil && !open, name: a.displayName,
             id: "pocket.gallery.artwork", isSelected: selecting && chosen, activate: { tapped(a, at: 0, cell: cell, listing: earlierListing) }))
     }
 
@@ -383,16 +383,16 @@ struct GalleryView: View {
         return StackCell(
             name: name, artworks: artworks, cell: cell, version: model.version,
             chosen: selecting ? selected.contains(dir) : nil, wash: drag.onto == dir,
-            pocketPlace: cell.pocketUnit == nil ? nil : { model.thumbAt[dir] = $0 },
-            pocketGone: { model.thumbAt[dir] = nil }
+            miniPlace: cell.miniUnit == nil ? nil : { model.thumbAt[dir] = $0 },
+            miniGone: { model.thumbAt[dir] = nil }
         )
         .modifier(CellPlace(model: model, dir: dir))
         .opacity(drag.dragging == dir ? draggedAlpha : 1)
         // swiped open, it fades back and its actions grow in over it, as an artwork's
         .opacity(open ? 1 - swipedFade : 1)
         .overlay(alignment: .top) {
-            if open, let u = cell.pocketUnit {
-                PocketGalleryCellActions(unit: u,
+            if open, let u = cell.miniUnit {
+                MiniGalleryCellActions(unit: u,
                     onShare: { sharing = GalleryShare(artworks: artworks, from: nil, group: name) },
                     onDuplicate: { swiped = nil; model.duplicate(dirs: [dir]) },
                     onDelete: {
@@ -435,7 +435,7 @@ struct GalleryView: View {
             }
         }
         .simultaneousGesture(swipe(dir))
-        .modifier(PocketGalleryEntryAccess(pocket: cell.pocketUnit != nil && !open, name: name,
+        .modifier(MiniGalleryEntryAccess(mini: cell.miniUnit != nil && !open, name: name,
             id: "pocket.gallery.stack", isSelected: selecting && selected.contains(dir), activate: {
                 if swiped != nil { swiped = nil }
                 else if selecting { toggle(dir) }
@@ -506,7 +506,7 @@ struct GalleryView: View {
         switch action {
         case .stack: pick?.canStack == true
         case .preview, .share:
-            MenrvaEdition.isPocket ? pick?.artworks.isEmpty == false : pick?.dirs.isEmpty == false
+            MenrvaEdition.isMini ? pick?.artworks.isEmpty == false : pick?.dirs.isEmpty == false
         case .duplicate: pick?.dirs.isEmpty == false
         case .delete: pick?.dirs.isEmpty == false && !model.deletionReviewing && model.deletionQuestion == nil
         default: true
@@ -526,7 +526,7 @@ struct GalleryView: View {
             photoAsked = true
         case .stack:
             model.stackPicked(picked().dirs)
-            if MenrvaEdition.isPocket { selected = [] } else { endSelecting() }
+            if MenrvaEdition.isMini { selected = [] } else { endSelecting() }
         case .preview:
             showPicked()
         case .share:
@@ -534,7 +534,7 @@ struct GalleryView: View {
             sharing = GalleryShare(artworks: pick.artworks, from: nil, group: shareName(pick))
         case .duplicate:
             model.duplicate(dirs: picked().dirs)
-            if MenrvaEdition.isPocket { selected = [] } else { endSelecting() }
+            if MenrvaEdition.isMini { selected = [] } else { endSelecting() }
         case .delete:
             let pick = picked()
             model.reviewDeletion(Set(pick.dirs), listing: model.earlierCopyListing, host: deletionHost, selected: true)
@@ -606,8 +606,8 @@ struct GalleryView: View {
             ArtworkPreview(list: list, version: model.version, start: previewFrom) { previewing = nil }
         }
         if about {
-            if MenrvaEdition.isPocket {
-                PocketGalleryAbout(onRecover: startRecovery) { about = false }
+            if MenrvaEdition.isMini {
+                MiniGalleryAbout(onRecover: startRecovery) { about = false }
             } else {
                 AboutApp(onRecover: startRecovery) {
                     withAnimation(Motion.easeInOut(0.15)) { about = false }
@@ -675,8 +675,8 @@ struct GalleryView: View {
 
     @ViewBuilder private func galleryAlert(content: AlertContent?, onCancel: @escaping () -> Void,
         onAction: @escaping () -> Void, onExtra: @escaping () -> Void = {}, onFirst: (() -> Void)? = nil) -> some View {
-        if MenrvaEdition.isPocket {
-            PocketGalleryAlert(content: content, onCancel: onCancel, onAction: onAction, onExtra: onExtra, onFirst: onFirst)
+        if MenrvaEdition.isMini {
+            MiniGalleryAlert(content: content, onCancel: onCancel, onAction: onAction, onExtra: onExtra, onFirst: onFirst)
         } else {
             AlertView(content: content, onCancel: onCancel, onAction: onAction, onExtra: onExtra, onFirst: onFirst)
         }
@@ -796,7 +796,7 @@ struct GalleryView: View {
                 let destination = model.openStack?.dir
                 Task { @MainActor in
                     let data = try? await item.loadTransferable(type: Data.self)
-                    if MenrvaEdition.isPocket {
+                    if MenrvaEdition.isMini {
                         model.newFromPicture(data, at: destination)
                     } else {
                         model.newFromPicture(data)
@@ -806,8 +806,8 @@ struct GalleryView: View {
     }
 
     @ViewBuilder private var galleryBody: some View {
-        if MenrvaEdition.isPocket {
-            cards(catchers(GeometryReader { place in pocketScreenContent(place) }))
+        if MenrvaEdition.isMini {
+            cards(catchers(GeometryReader { place in miniScreenContent(place) }))
         } else {
             cards(catchers(GeometryReader { place in screenContent(place) }.ignoresSafeArea(.container, edges: .vertical)))
         }
@@ -819,8 +819,8 @@ struct GalleryView: View {
             .background(Pc.galleryBackground.ignoresSafeArea())
             // as measured: no status bar and no home indicator over the gallery (its title sits 11
             // from the screen's top), Preview's close button where the battery would be
-            .statusBarHidden(!MenrvaEdition.isPocket)
-            .persistentSystemOverlays(MenrvaEdition.isPocket ? .automatic : .hidden)
+            .statusBarHidden(!MenrvaEdition.isMini)
+            .persistentSystemOverlays(MenrvaEdition.isMini ? .automatic : .hidden)
             .background {
                 PinchCatcher(
                     onBegin: startOpening(at:),
@@ -829,7 +829,7 @@ struct GalleryView: View {
                 )
             }
             .background { GalleryDragCatcher(model: model, shown: drag, canStart: quiet) }
-            .background { PressCatcher(model: model, presses: presses) { quiet() || (selecting && !pocketGalleryBlocked) } }
+            .background { PressCatcher(model: model, presses: presses) { quiet() || (selecting && !miniGalleryBlocked) } }
             .onChange(of: model.leftStack) {
                 regrown = 0
                 flown = 0
@@ -871,29 +871,29 @@ struct GalleryView: View {
             }
             .overlay { alerts }
             .overlay {
-                if MenrvaEdition.isPocket {
-                    PocketGalleryProgress(shown: model.exportShown, title: tr("Exporting"), onCancel: model.cancelExport)
+                if MenrvaEdition.isMini {
+                    MiniGalleryProgress(shown: model.exportShown, title: tr("Exporting"), onCancel: model.cancelExport)
                 } else {
                 ProgressCard(shown: model.exportShown, title: tr("Exporting"), glyph: PcIcons.tabShare, onCancel: model.cancelExport)
                 }
             }
             .overlay {
-                if MenrvaEdition.isPocket {
-                    PocketGalleryProgress(shown: model.importShown, title: tr("Importing"), onCancel: model.cancelImport)
+                if MenrvaEdition.isMini {
+                    MiniGalleryProgress(shown: model.importShown, title: tr("Importing"), onCancel: model.cancelImport)
                 } else {
                 ProgressCard(shown: model.importShown, title: tr("Importing"), glyph: PcIcons.tabImport, onCancel: model.cancelImport)
                 }
             }
             .overlay {
-                if MenrvaEdition.isPocket {
-                    PocketGalleryProgress(shown: recovery, title: tr("Gallery Recovery"), onCancel: nil)
+                if MenrvaEdition.isMini {
+                    MiniGalleryProgress(shown: recovery, title: tr("Gallery Recovery"), onCancel: nil)
                 } else {
                 ProgressCard(shown: recovery, title: tr("Gallery Recovery"), glyph: PcIcons.tabImport, onCancel: nil)
                 }
             }
     }
 
-    private func pocketCanAct(_ command: PocketGalleryCommand, pick: GalleryPick?) -> Bool {
+    private func miniCanAct(_ command: MiniGalleryCommand, pick: GalleryPick?) -> Bool {
         guard !loadingArtwork, model.importShown == nil, model.exportShown == nil else { return false }
         switch command {
         case .stack: return model.openStack == nil && canAct(.stack, pick)
@@ -905,8 +905,8 @@ struct GalleryView: View {
         }
     }
 
-    private func pocketAction(_ command: PocketGalleryCommand) {
-        guard pocketCanAct(command, pick: selecting ? picked() : nil) else { return }
+    private func miniAction(_ command: MiniGalleryCommand) {
+        guard miniCanAct(command, pick: selecting ? picked() : nil) else { return }
         switch command {
         case .select: act(.select)
         case .files: act(.`import`)
@@ -921,9 +921,9 @@ struct GalleryView: View {
         }
     }
 
-    private func pocketScreenContent(_ place: GeometryProxy) -> some View {
+    private func miniScreenContent(_ place: GeometryProxy) -> some View {
         let screen = Interface.shared.screen(place.size)
-        let m = PocketGalleryMetrics(size: screen.size, scale: Interface.shared.scale)
+        let m = MiniGalleryMetrics(size: screen.size, scale: Interface.shared.scale)
         let pick = selecting ? picked() : nil
         let realWindow = Interface.shared.window
         let pixels = CGSize(
@@ -932,7 +932,7 @@ struct GalleryView: View {
         )
         return ZStack(alignment: .topLeading) {
             VStack(spacing: 0) {
-                PocketGalleryHeader(metrics: m, stack: model.openStack?.name, backLit: drag.backLit,
+                MiniGalleryHeader(metrics: m, stack: model.openStack?.name, backLit: drag.backLit,
                     onBackPlaced: { model.backAt = $0 },
                     onBack: {
                         if selecting { endSelecting() } else { model.showStack(nil) }
@@ -954,8 +954,8 @@ struct GalleryView: View {
                 } else {
                     grid(screen.size)
                 }
-                PocketGalleryToolbar(metrics: m, selecting: selecting, inStack: model.openStack != nil,
-                    canAct: { pocketCanAct($0, pick: pick) }, action: pocketAction)
+                MiniGalleryToolbar(metrics: m, selecting: selecting, inStack: model.openStack != nil,
+                    canAct: { miniCanAct($0, pick: pick) }, action: miniAction)
             }
             .onChange(of: model.entries.map(\.dir)) { before, dirs in
                 selected.formIntersection(dirs)
@@ -964,13 +964,13 @@ struct GalleryView: View {
             }
             // These sheets are inside the actual safe-area-sized gallery, not the iPad popovers.
             if newCanvasOpen {
-                PocketNewCanvasSheet(model: model, metrics: m, pixelSize: pixels, onClose: { newCanvasOpen = false })
+                MiniNewCanvasSheet(model: model, metrics: m, pixelSize: pixels, onClose: { newCanvasOpen = false })
             }
             if let share = sharing {
-                PocketGalleryFormats(share: share, metrics: m, onClose: { sharing = nil }, onPick: { shareFormat(share, $0) })
+                MiniGalleryFormats(share: share, metrics: m, onClose: { sharing = nil }, onPick: { shareFormat(share, $0) })
             }
             if let what = renaming {
-                PocketGalleryRename(name: what.name, unit: m.unit, onDone: { name in
+                MiniGalleryRename(name: what.name, unit: m.unit, onDone: { name in
                     if name != what.name {
                         if what.stack { model.renameStack(what.id, name: name) }
                         else { model.rename(what.shown, name) }
@@ -1498,19 +1498,19 @@ private struct StackCell: View {
     let version: Int
     let chosen: Bool?
     let wash: Bool
-    var pocketPlace: ((CGRect) -> Void)?
-    var pocketGone: (() -> Void)?
+    var miniPlace: ((CGRect) -> Void)?
+    var miniGone: (() -> Void)?
 
     @ViewBuilder private func measuredBox<Content: View>(_ content: Content) -> some View {
-        if let pocketPlace {
+        if let miniPlace {
             content.background {
                 GeometryReader { place in
                     Color.clear.onChange(of: place.frame(in: .global), initial: true) { _, frame in
-                        pocketPlace(Interface.shared.rect(frame))
+                        miniPlace(Interface.shared.rect(frame))
                     }
                 }
             }
-            .onDisappear { pocketGone?() }
+            .onDisappear { miniGone?() }
         } else {
             content
         }
@@ -1534,7 +1534,7 @@ private struct StackCell: View {
                 }
                 .frame(width: cell.width, height: cell.thumb))
                 .padding(.top, cell.top)
-            } else if let u = cell.pocketUnit {
+            } else if let u = cell.miniUnit {
                 measuredBox(RoundedRectangle(cornerRadius: 8 * u).strokeBorder(Pc.gallerySize, style: StrokeStyle(lineWidth: 1 * u, dash: [5 * u]))
                     .overlay { Image(systemName: "folder").font(.system(size: 28 * u)).foregroundStyle(Pc.gallerySize) }
                     .frame(width: cell.width, height: cell.thumb))
@@ -1573,7 +1573,7 @@ enum Gallery {
 
     static let store: ArtworkStore = {
         let root = support.appendingPathComponent("gallery").path
-        return MenrvaEdition.isPocket ? ArtworkStore.openKeepingEmptyStacks(root: root) : ArtworkStore.open(root: root)
+        return MenrvaEdition.isMini ? ArtworkStore.openKeepingEmptyStacks(root: root) : ArtworkStore.open(root: root)
     }()
 
     /// Where the artworks being opened are noted until each shows, outside the gallery: one whose

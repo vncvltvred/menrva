@@ -23,7 +23,7 @@ enum Interface {
     Phone,
 }
 
-/// The phone interface's gesture settings as it hands them over (`pocketTouchSettings`, its Delays &
+/// The phone interface's gesture settings as it hands them over (`miniTouchSettings`, its Delays &
 /// Timers at their first values: seconds kept as 32-bit floats, then made milliseconds).
 fn phone_touches() -> TouchSettings {
     let ms = |seconds: f32| f64::from(seconds) * 1000.0;

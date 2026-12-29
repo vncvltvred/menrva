@@ -4,7 +4,7 @@ version = "1.1.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A plugin for the Craft apps: .brush and .brushset brushes, drawn by ProCraft's own brush engine"
+description = "A plugin for Craft applications: .brush and .brushset brushes drawn by the shared painting engine"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -16,7 +16,7 @@ craft = ["procraft-plugin/craft"]
 
 [dependencies]
 procraft-plugin = { path = "../../sdk/procraft-plugin" }
-# ProCraft's own engine: the brush files, the brush settings and the stroke builder, the same code
+# The shared painting engine: the brush files, the brush settings and the stroke builder, the same code
 # the app draws with.
 menrva-engine = { path = "../../crates/engine" }
 

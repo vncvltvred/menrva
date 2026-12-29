@@ -65,7 +65,7 @@ fn every_build_logs_the_same_lines() {
         "android/app/src/main/java/hex/vncvltvred/menrva/canvas/PenLean.kt",
         "android/app/src/main/java/hex/vncvltvred/menrva/AppLog.kt",
         "android/app/src/main/java/hex/vncvltvred/menrva/MainThreadWatch.kt",
-        "pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketCanvasView.kt",
+        "mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniCanvasView.kt",
     ] {
         assert!(!read(path).contains("BuildConfig.DEBUG"), "{path}");
     }
@@ -93,9 +93,9 @@ fn android_native_namespace_and_ids_are_a_single_contract() {
     assert!(gradle.contains("namespace = \"hex.vncvltvred.menrva\""));
     assert!(gradle.contains("applicationId = \"hex.vncvltvred.menrva\""));
     assert!(gradle.contains("applicationId = \"hex.vncvltvred.menrva.mini\""));
-    let mini = read("pocket/android/ui/build.gradle.kts");
+    let mini = read("mini/android/ui/build.gradle.kts");
     assert!(mini.contains("namespace = \"hex.vncvltvred.menrva.mini\""));
-    let shared = read("pocket/android/core/build.gradle.kts");
+    let shared = read("mini/android/core/build.gradle.kts");
     assert!(shared.contains("hex/vncvltvred/menrva/canvas/NativeWindows.kt"));
     let native = read("android/app/src/main/java/hex/vncvltvred/menrva/canvas/NativeWindows.kt");
     assert!(native.lines().any(|line| line.trim() == "package hex.vncvltvred.menrva.canvas"));
@@ -108,7 +108,7 @@ fn android_native_namespace_and_ids_are_a_single_contract() {
         assert_eq!(window.matches(&name).count(), 1, "{name}");
     }
     assert!(!window.contains("Java_io_github_artcraftandroid_procraft_canvas_NativeWindows_"));
-    for path in ["android/app/proguard-rules.pro", "pocket/android/core/consumer-rules.pro"] {
+    for path in ["android/app/proguard-rules.pro", "mini/android/core/consumer-rules.pro"] {
         let rules = read(path);
         assert!(rules.contains("-keep class hex.vncvltvred.menrva.core.** { *; }"), "{path}");
         assert!(rules.contains("-keep class hex.vncvltvred.menrva.canvas.NativeWindows { *; }"), "{path}");

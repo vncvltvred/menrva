@@ -11,16 +11,16 @@ struct WebPanelView: View {
     let model: CanvasModel
     let panel: WebPanel
     let screen: CGSize
-    /// In Pocket, fit inside the bottom card's safe room (including title and padding).
-    var pocketRoom: CGSize? = nil
-    var pocketHit: CGFloat = 44
+    /// In Mini, fit inside the bottom card's safe room (including title and padding).
+    var miniRoom: CGSize? = nil
+    var miniHit: CGFloat = 44
 
-    private var titleHeight: CGFloat { pocketRoom == nil ? 52 : max(52, pocketHit) }
+    private var titleHeight: CGFloat { miniRoom == nil ? 52 : max(52, miniHit) }
 
     /// As big as it asked, kept to the screen.
     private var shown: CGSize {
-        if let pocketRoom {
-            return PocketPluginRoom.contentSize(asked: CGSize(width: CGFloat(panel.width), height: CGFloat(panel.height)), room: pocketRoom, headerHeight: titleHeight)
+        if let miniRoom {
+            return MiniPluginRoom.contentSize(asked: CGSize(width: CGFloat(panel.width), height: CGFloat(panel.height)), room: miniRoom, headerHeight: titleHeight)
         }
         return CGSize(
             width: max(1, min(CGFloat(panel.width), screen.width - 24 - 20)),
@@ -29,19 +29,19 @@ struct WebPanelView: View {
     }
 
     var body: some View {
-        Popover(width: pocketRoom?.width ?? shown.width + 20, arrowX: 0, side: .none) {
+        Popover(width: miniRoom?.width ?? shown.width + 20, arrowX: 0, side: .none) {
             HStack(spacing: 0) {
                 Text(verbatim: panel.title)
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(Pc.panelTitle)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                if pocketRoom != nil {
+                if miniRoom != nil {
                     Button(action: { model.closePluginPanel() }) {
                         Text(verbatim: tr("Done"))
                             .font(.system(size: 17))
                             .foregroundStyle(Pc.accent)
-                            .frame(minWidth: pocketHit, minHeight: pocketHit)
+                            .frame(minWidth: miniHit, minHeight: miniHit)
                     }
                     .buttonStyle(.plain)
                 } else {
@@ -53,8 +53,8 @@ struct WebPanelView: View {
                         .onTapGesture { model.closePluginPanel() }
                 }
             }
-            .padding(.horizontal, pocketRoom != nil ? 12 : 24)
-            .padding(.top, pocketRoom != nil ? 0 : 12)
+            .padding(.horizontal, miniRoom != nil ? 12 : 24)
+            .padding(.top, miniRoom != nil ? 0 : 12)
             .frame(height: titleHeight)
             // a new page (another plugin's, panel or file) gets a web view of its own, and so does a
             // new policy (the network let or taken back), the page loading again under it

@@ -67,11 +67,11 @@ def macho_fixtures():
 def main():
     with tempfile.TemporaryDirectory(prefix='menrva-mini-') as d:
         t=Path(d); repo=t/'repo'; mock=t/'mock'; mock.mkdir()
-        for f in ('packaging/release-name.sh','packaging/mini-release-name.sh','ios/release-edition.sh','ios/package-identity.py','ios/build-ipa.sh','ios/sign-ipa.sh','android/gradle.properties','pocket/android/version.properties'):
+        for f in ('packaging/release-name.sh','packaging/mini-release-name.sh','ios/release-edition.sh','ios/package-identity.py','ios/build-ipa.sh','ios/sign-ipa.sh','android/gradle.properties','mini/android/version.properties'):
             p=repo/f;p.parent.mkdir(parents=True,exist_ok=True);shutil.copyfile(ROOT/f,p)
         # Fixture tests compute their own expected tracked Mini base from
         # validated stable properties so a legitimate later version works.
-        props=(repo/'pocket/android/version.properties').read_text()
+        props=(repo/'mini/android/version.properties').read_text()
         vals=dict(line.split('=',1) for line in props.splitlines() if line.startswith('mini.'))
         mini,pbuild=vals['mini.version'],vals['mini.versionCode']
         (repo/'ios/build-rust.sh').write_text('#!/bin/bash\nset -eu\nprintf "core:%s:%s:%s\\n" "$PROCRAFT_APP_VERSION" "$1" "${PROCRAFT_WIDGET:-}" >>"$TRACE"\nmkdir -p "$PWD/Generated"\n')
@@ -231,7 +231,7 @@ with open(os.environ['TRACE'],'a') as trace:trace.write(f'archive:{product}:{opt
         profile_case('widget',full+'.RecentWidget',['group.io.github.artcraftandroid.procraft'],'group',ok=False)
         profile_case('widget',full+'.RecentWidget',[group],'group',ok=False,profile_team='OTHERTEAM')
         # Invalid tracked code refuses without a partial resolver output.
-        (repo/'pocket/android/version.properties').write_text(props.replace(f'mini.versionCode={pbuild}','mini.versionCode=999'))
+        (repo/'mini/android/version.properties').write_text(props.replace(f'mini.versionCode={pbuild}','mini.versionCode=999'))
         assert run('packaging/mini-release-name.sh',VERSION,ok=False)==''
     print(f'iPhone Mini: actual edition resolver/build/sign routes, {device_cases} direct device executable controls, '
           'eleven package/destination refusals, distinct credentials and previous output custody passed.')

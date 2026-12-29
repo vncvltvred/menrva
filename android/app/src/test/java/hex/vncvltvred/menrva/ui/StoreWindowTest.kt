@@ -56,11 +56,11 @@ import hex.vncvltvred.menrva.core.RegistryShow
 import hex.vncvltvred.menrva.core.RegistrySort
 import hex.vncvltvred.menrva.core.StoreWindowPlace
 import hex.vncvltvred.menrva.forgetLanguage
-import hex.vncvltvred.menrva.mini.LocalPocketColors
-import hex.vncvltvred.menrva.mini.PocketDark
-import hex.vncvltvred.menrva.mini.PocketLight
-import hex.vncvltvred.menrva.mini.PocketMoves
-import hex.vncvltvred.menrva.mini.pocketStoreLook
+import hex.vncvltvred.menrva.mini.LocalMiniColors
+import hex.vncvltvred.menrva.mini.MiniDark
+import hex.vncvltvred.menrva.mini.MiniLight
+import hex.vncvltvred.menrva.mini.MiniMoves
+import hex.vncvltvred.menrva.mini.miniStoreLook
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
@@ -175,8 +175,8 @@ class StoreWindowTest {
                         Box(Modifier.fillMaxWidth().height(44.dp).testTag("foot").layout { it, room -> measured++; it.measure(room).run { layout(width, height) { place(0, 0) } } })
                     }
                     if (phone) {
-                        CompositionLocalProvider(LocalPocketColors provides if (Pc.light) PocketLight else PocketDark) {
-                            StoreWindow(browse, pocketStoreLook(LocalPocketColors.current), PocketMoves, onRemove = { removed = it }, up = up, core = core, foot = foot)
+                        CompositionLocalProvider(LocalMiniColors provides if (Pc.light) MiniLight else MiniDark) {
+                            StoreWindow(browse, miniStoreLook(LocalMiniColors.current), MiniMoves, onRemove = { removed = it }, up = up, core = core, foot = foot)
                         }
                     } else {
                         StoreWindow(browse, storeWindowLook(), PanelMoves, onRemove = { removed = it }, up = up, core = core, foot = foot)

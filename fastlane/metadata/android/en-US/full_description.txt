@@ -1,4 +1,4 @@
-ProCraft is an open-source painting app for Android tablets, made for drawing with a pen. Its painting engine and GPU renderer are written from scratch in Rust, under an interface in Kotlin and Jetpack Compose. It is in beta.
+Menrva is an open-source painting application in beta, based on the upstream Rust painting engine and GPU renderer, with native Kotlin and Jetpack Compose interfaces for Android. Menrva is the tablet edition; Menrva Mini is the separate interface for phones.
 
 <b>Brushes</b>
 <ul>
@@ -28,4 +28,4 @@ ProCraft is an open-source painting app for Android tablets, made for drawing wi
 <li>Optional plugins, each off until you turn it on in Actions › Plugins, and sandboxed</li>
 </ul>
 
-ProCraft has no ads, no tracking and no internet access: the app doesn't ask for the internet permission. It is for tablets; phones are to get an app of their own.
+Android declares internet permission for the plugin store and optional plugin network features. Ordinary local painting does not require an internet connection.

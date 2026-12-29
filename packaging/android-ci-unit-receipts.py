@@ -22,38 +22,38 @@ class Required:
 
 
 # The library contains its own local tests, not the app's copy of Mini production sources.
-POCKET_UI = {
-    MINI + "PocketTaperPartOwnerTest": Required((
+MINI_UI = {
+    MINI + "MiniTaperPartOwnerTest": Required((
         "linkedPrimaryDragCannotWriteUnlinkedSecondaryOrResurrectOnReturningPrimary",
         "linkedWritesKeepTheirOrderAndReportOnlyEffectiveChange",
     )),
-    MINI + "PocketPressureCurveOwnerTest": Required((
+    MINI + "MiniPressureCurveOwnerTest": Required((
         "staleContactCannotReadOrWriteAnotherPartOrReturnToItsOriginalPart",
         "curveChangeWhileReadingCannotAdmitTheOldContact",
     )),
-    MINI + "PocketGuideSliderContactsTest": Required((
+    MINI + "MiniGuideSliderContactsTest": Required((
         "oldContactCannotWriteOrFinishAfterChangingKindAndReturning",
         "delayedDisposalOfAReplacedViewCannotEndTheNewViewsContact",
         "onlyLastCurrentSliderEndsTheGroupAndGridSizeRequiresAGrid",
     )),
-    MINI + "PocketStudioVisitTest": Required((
+    MINI + "MiniStudioVisitTest": Required((
         "recreatingTheViewLeavesItsDraftAndNewBrushInTheSameVisitUntilDone",
         "normalPanelCloseKeepsNameButCancelAndTeardownCannotApproveOne",
         "staleVisitOrForeignSessionCannotCloseTheActiveOne",
     )),
-    MINI + "PocketSignatureCustodyTest": Required((
+    MINI + "MiniSignatureCustodyTest": Required((
         "miniLibraryRetainsUntouchedSignatureAndExplicitClearIntent",
     )),
-    MINI + "PocketCanvasInfoTextDraftTest": Required((
+    MINI + "MiniCanvasInfoTextDraftTest": Required((
         "miniUsesIndependentTextEditsAndRetainsUnchangedImportedAuthor",
     )),
-    MINI + "PocketCanvasInfoDiskTest": Required((
+    MINI + "MiniCanvasInfoDiskTest": Required((
         "statisticsStartsOnlyOnItsOwnPageAndRetiresTheEarlierAppearance",
     )),
-    MINI + "PocketCanvasTabTest": Required((
+    MINI + "MiniCanvasTabTest": Required((
         "thePagesReadAsThePhoneShowsThem",
     )),
-    MINI + "PocketActionsAddTest": Required((
+    MINI + "MiniActionsAddTest": Required((
         "eachCameraRequestUsesItsOwnFileOutsideTheShareFolder",
     )),
 }
@@ -125,7 +125,7 @@ APP = {
 TASKS = {
     ":app:testFullDebugUnitTest": ("android/app/build/test-results/testFullDebugUnitTest", APP),
     ":app:testMiniDebugUnitTest": ("android/app/build/test-results/testMiniDebugUnitTest", APP),
-    ":pocket-ui:testDebugUnitTest": ("pocket/android/ui/build/test-results/testDebugUnitTest", POCKET_UI),
+    ":mini-ui:testDebugUnitTest": ("mini/android/ui/build/test-results/testDebugUnitTest", MINI_UI),
 }
 
 
@@ -269,9 +269,9 @@ def self_test():
             invalid[root / other_directory / path.name] = invalid.pop(path)
             refuse_inventory(invalid)
 
-    path = root / TASKS[":pocket-ui:testDebugUnitTest"][0] / f"TEST-{MINI}PocketPressureCurveOwnerTest.xml"
-    cls = MINI + "PocketPressureCurveOwnerTest"
-    methods = list(POCKET_UI[cls].methods)
+    path = root / TASKS[":mini-ui:testDebugUnitTest"][0] / f"TEST-{MINI}MiniPressureCurveOwnerTest.xml"
+    cls = MINI + "MiniPressureCurveOwnerTest"
+    methods = list(MINI_UI[cls].methods)
     good = reports[path]
     for bad in (
         None, Report(good.data, started - 1), Report(good.data, started + 1, False),

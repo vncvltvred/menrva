@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "What a ProCraft plugin needs to talk to the app, so a plugin is ordinary Rust"
+description = "Rust helpers for writing native Menrva-compatible plugins"
 
 [lib]
 name = "kit"

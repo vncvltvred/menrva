@@ -183,14 +183,14 @@ struct PluginControlView: View {
 struct PluginPanelView: View {
     let model: CanvasModel
     let panel: PluginPanel
-    /// A bounded bottom card in Pocket, the ordinary iPad popover otherwise.
-    var pocketRoom: CGSize? = nil
-    var pocketExpanded = false
-    var togglePocketExpansion: (() -> Void)? = nil
-    var pocketHit: CGFloat = 44
+    /// A bounded bottom card in Mini, the ordinary iPad popover otherwise.
+    var miniRoom: CGSize? = nil
+    var miniExpanded = false
+    var toggleMiniExpansion: (() -> Void)? = nil
+    var miniHit: CGFloat = 44
 
-    private var rowHit: CGFloat { pocketRoom == nil ? 44 : max(44, pocketHit) }
-    private var titleHeight: CGFloat { pocketRoom == nil ? 52 : max(52, rowHit) }
+    private var rowHit: CGFloat { miniRoom == nil ? 44 : max(44, miniHit) }
+    private var titleHeight: CGFloat { miniRoom == nil ? 52 : max(52, rowHit) }
 
     private func line() -> some View {
         Rectangle().fill(Pc.actionsSeparator).frame(height: 1)
@@ -207,11 +207,11 @@ struct PluginPanelView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         case let .slider(label, least, most, step, value, unit):
             PanelSliderRow(label: label, least: least, most: most, step: step, value: value, unit: unit,
-                           minimumHit: pocketRoom == nil ? nil : rowHit) {
+                           minimumHit: miniRoom == nil ? nil : rowHit) {
                 model.touchPluginPanel(i, $0)
             }
         case let .switch(label, on):
-            if pocketRoom != nil {
+            if miniRoom != nil {
                 Button(action: { model.touchPluginPanel(i, on ? 0 : 1) }) {
                     HStack {
                         Text(verbatim: label).foregroundStyle(Pc.actionsRow)
@@ -244,11 +244,11 @@ struct PluginPanelView: View {
             .frame(height: rowHit)
             .contentShape(Rectangle())
             .onTapGesture {
-                if pocketRoom != nil && options.isEmpty { return }
+                if miniRoom != nil && options.isEmpty { return }
                 model.touchPluginPanel(i, Float((Int(chosen) + 1) % max(options.count, 1)))
             }
         case let .button(label):
-            if pocketRoom != nil {
+            if miniRoom != nil {
                 Button(action: { model.touchPluginPanel(i, 1) }) {
                     Text(verbatim: label)
                         .font(.system(size: 17))
@@ -276,8 +276,8 @@ struct PluginPanelView: View {
                                 .foregroundStyle(Pc.accent)
                                 .lineLimit(1)
                                 .padding(.horizontal, 12)
-                                .frame(minWidth: pocketRoom != nil ? rowHit : nil,
-                                       minHeight: pocketRoom != nil ? rowHit : 36)
+                                .frame(minWidth: miniRoom != nil ? rowHit : nil,
+                                       minHeight: miniRoom != nil ? rowHit : 36)
                                 .background(RoundedRectangle(cornerRadius: 9, style: .circular).fill(Pc.actionDisc))
                                 .contentShape(Rectangle())
                                 .onTapGesture { model.touchPluginPanel(i, Float(at)) }
@@ -291,7 +291,7 @@ struct PluginPanelView: View {
             .padding(.bottom, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
         case let .colours(label, colours, chosen):
-            if pocketRoom != nil {
+            if miniRoom != nil {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: label)
                         .font(.system(size: 17))
@@ -331,7 +331,7 @@ struct PluginPanelView: View {
                     .font(.system(size: 15))
                     .foregroundStyle(Pc.slideValue)
                     .lineLimit(1)
-                    .fixedSize(horizontal: pocketRoom == nil, vertical: false)
+                    .fixedSize(horizontal: miniRoom == nil, vertical: false)
             }
             .padding(.horizontal, 16)
             .frame(height: rowHit)
@@ -343,7 +343,7 @@ struct PluginPanelView: View {
                     .font(.system(size: 17))
                     .foregroundStyle(Pc.actionsRow)
                     .lineLimit(1)
-                if pocketRoom != nil {
+                if miniRoom != nil {
                     ScrollView(.horizontal) {
                         brushDiscs(i, brushes: brushes, chosen: chosen, hit: rowHit)
                     }
@@ -398,23 +398,23 @@ struct PluginPanelView: View {
     }
 
     var body: some View {
-        Popover(width: pocketRoom?.width ?? 340, arrowX: 0, side: .none) {
+        Popover(width: miniRoom?.width ?? 340, arrowX: 0, side: .none) {
             HStack(spacing: 0) {
                 Text(verbatim: panel.title)
                     .font(.system(size: 22, weight: .bold))
                     .foregroundStyle(Pc.panelTitle)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                if let togglePocketExpansion {
-                    Button(action: togglePocketExpansion) {
-                        Image(systemName: pocketExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                if let toggleMiniExpansion {
+                    Button(action: toggleMiniExpansion) {
+                        Image(systemName: miniExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                             .foregroundStyle(Pc.accent)
                             .frame(width: rowHit, height: rowHit)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(Text(verbatim: pocketExpanded ? tr("Collapse") : tr("Expand")))
+                    .accessibilityLabel(Text(verbatim: miniExpanded ? tr("Collapse") : tr("Expand")))
                 }
-                if pocketRoom != nil {
+                if miniRoom != nil {
                     Button(action: { model.closePluginPanel() }) {
                         Text(verbatim: tr("Done"))
                             .font(.system(size: 17))
@@ -431,8 +431,8 @@ struct PluginPanelView: View {
                         .onTapGesture { model.closePluginPanel() }
                 }
             }
-            .padding(.horizontal, pocketRoom != nil ? 12 : 24)
-            .padding(.top, pocketRoom != nil ? 0 : 12)
+            .padding(.horizontal, miniRoom != nil ? 12 : 24)
+            .padding(.top, miniRoom != nil ? 0 : 12)
             .frame(height: titleHeight)
             ScrollView {
                 VStack(spacing: 0) {
@@ -450,7 +450,7 @@ struct PluginPanelView: View {
                 .padding(.bottom, 10)
             }
             .scrollIndicators(.hidden)
-            .frame(maxHeight: pocketRoom.map { max($0.height - titleHeight, 1) } ?? 600)
+            .frame(maxHeight: miniRoom.map { max($0.height - titleHeight, 1) } ?? 600)
             .fixedSize(horizontal: false, vertical: true)
         }
         // what its rows don't take stays on the panel, never reaching the canvas under it
@@ -554,16 +554,16 @@ struct PluginRingView: View {
     let model: CanvasModel
     let panel: PluginPanel
     let screen: CGSize
-    /// Pocket's ring is laid out within its safe rectangle, not the raw window.
-    var pocketOrigin: CGPoint? = nil
-    var pocketScale: CGFloat = 1
-    var pocketHit: CGFloat = 0
+    /// Mini's ring is laid out within its safe rectangle, not the raw window.
+    var miniOrigin: CGPoint? = nil
+    var miniScale: CGFloat = 1
+    var miniHit: CGFloat = 0
 
     var body: some View {
-        let reach = ringReach(panel.rows) * pocketScale
+        let reach = ringReach(panel.rows) * miniScale
         let want = panel.at.map {
-            CGPoint(x: CGFloat($0.x) / model.pixels - (pocketOrigin?.x ?? 0),
-                    y: CGFloat($0.y) / model.pixels - (pocketOrigin?.y ?? 0))
+            CGPoint(x: CGFloat($0.x) / model.pixels - (miniOrigin?.x ?? 0),
+                    y: CGFloat($0.y) / model.pixels - (miniOrigin?.y ?? 0))
         } ?? CGPoint(x: screen.width / 2, y: screen.height / 2)
         let middle = ringMiddle(want, reach, screen)
         ZStack(alignment: .topLeading) {
@@ -596,9 +596,9 @@ struct PluginRingView: View {
         switch row {
         case let .colours(_, colours, chosen):
             ForEach(colours.indices, id: \.self) { i in
-                let d = ringItem(ringColour, radius, colours.count) * pocketScale
-                let hit = max(pocketHit, d)
-                let at = ringPlace(i, colours.count, radius * pocketScale)
+                let d = ringItem(ringColour, radius, colours.count) * miniScale
+                let hit = max(miniHit, d)
+                let at = ringPlace(i, colours.count, radius * miniScale)
                 let picked = chosen.map { Int($0) == i } ?? false
                 ZStack {
                     if picked {
@@ -616,9 +616,9 @@ struct PluginRingView: View {
             }
         case let .brushes(_, brushes, chosen):
             ForEach(brushes.indices, id: \.self) { i in
-                let d = ringItem(ringBrush, radius, brushes.count) * pocketScale
-                let hit = max(pocketHit, d)
-                let at = ringPlace(i, brushes.count, radius * pocketScale)
+                let d = ringItem(ringBrush, radius, brushes.count) * miniScale
+                let hit = max(miniHit, d)
+                let at = ringPlace(i, brushes.count, radius * miniScale)
                 RingBrush(model: model, brush: brushes[i], chosen: chosen.map { Int($0) == i } ?? false, side: d, hitSide: hit) {
                     model.touchPluginPanel(k, Float(i))
                 }
@@ -631,9 +631,9 @@ struct PluginRingView: View {
     }
 }
 
-/// Pocket scales the ring uniformly inside the safe room. If enlarged touch targets would
+/// Mini scales the ring uniformly inside the safe room. If enlarged touch targets would
 /// overlap or extend outside the backdrop, show its exact same row indices in a scrollable card.
-func pocketPluginRingScale(_ rows: [PanelRow], room: CGSize, hit: CGFloat) -> CGFloat? {
+func miniPluginRingScale(_ rows: [PanelRow], room: CGSize, hit: CGFloat) -> CGFloat? {
     guard room.width.isFinite, room.height.isFinite, hit.isFinite, hit > 0,
           room.width > 0, room.height > 0, !rows.isEmpty else { return nil }
     let reach = ringReach(rows)

@@ -45,7 +45,7 @@ enum FilePicker {
     static func present(types: [UTType], multiple: Bool, copies: Bool, onPicked: @escaping ([URL]) -> Void, onCancelled: (() -> Void)? = nil, attempt: Int = 0) {
         // one at a time: a second ask while one shows (or is on its way) is the same ask; a picker
         // put away any way at all is let go by what showed it
-        if showing?.picker != nil || (MenrvaEdition.isPocket && UIApplication.shared.applicationState != .active) {
+        if showing?.picker != nil || (MenrvaEdition.isMini && UIApplication.shared.applicationState != .active) {
             onCancelled?()
             return
         }
@@ -74,7 +74,7 @@ enum FilePicker {
         let how = copies ? "copies" : "in place"
         AppLog.info("import", "the file picker shown (\(named), \(how))")
         top.present(picker, animated: true)
-        if MenrvaEdition.isPocket {
+        if MenrvaEdition.isMini {
             picker.presentationController?.delegate = delegate
         }
         // one that never showed is said in the log a moment later, for a report to tell

@@ -1,6 +1,6 @@
-# ProCraft plugin SDK
+# Menrva plugin SDK reference
 
-Write plugins for ProCraft in Rust. A plugin is one `.wasm` file that runs the same on Android, the
+Write Menrva-compatible plugins in Rust. A plugin is one `.wasm` file that runs the same on Android, the
 iPad, Windows, macOS and Linux. It can do anything the app can do: run any of the app's commands,
 read and change the artwork, show panels and menu items, keep settings and files, and use the
 network.
@@ -20,7 +20,7 @@ TypeScript path come next; see "Languages" in the design.
 
 ## Updates don't break plugins
 
-A plugin you build today keeps working on every later ProCraft:
+The SDK preserves compatibility across compatible host releases:
 
 - The interface it imports, `procraft@1`, stays for good. If an incompatible change is ever needed,
   it comes as `procraft@2`, and the app goes on giving `procraft@1` too.
@@ -38,10 +38,10 @@ A plugin you build today keeps working on every later ProCraft:
 2. Copy `template/` somewhere of your own. Point its `procraft-plugin` dependency at this folder
    (or, once it's published, at the crate's version).
 3. Edit `manifest.json`: an `id` of your own (`yourname.plugin-name`), a name, an author, a
-   description, and `minAppVersion` the ProCraft you test on.
+   description, and `minAppVersion` the host version used for testing.
 4. Build and pack it: `python tools/pack_plugin_v2.py <your folder> --out <somewhere>` from a copy
-   of the ProCraft repository. That writes `<id>.procraft-plugin`.
-5. In ProCraft: Actions › Plugins, turn Restricted mode off, Import the file, and turn it on.
+   of the Menrva repository. That writes `<id>.procraft-plugin`.
+5. In Menrva: Actions › Plugins, turn Restricted mode off, Import the file, and turn it on.
 
 ```rust
 use procraft_plugin::serde_json::Value;

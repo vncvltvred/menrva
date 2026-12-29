@@ -1,40 +1,318 @@
-# The plugin store
+# Plugin development, distribution and compatibility
 
-How people find, install and update plugins from inside the app: a list kept in a GitHub
-repository of the app's own, each plugin in its author's own repository or, for the app makers' own,
-in a folder of the list's, everything shown on the Plugins page. It follows a common community-plugin store design (a reviewed list in one repository,
-plugins released from their authors' own, a browser of cards with a detail pane) and replaces the
-plan in [`plugins/v2.md`](plugins/v2.md#8-finding-and-installing-plugins), section 8. The same store
-is in ProCraft and ToonCraft, and one `.craft-plugin` file runs in both, but they are separate apps
-and each reads a list of its own: ProCraft's `bearcraft-studios/procraft-plugins`, ToonCraft's
-`bearcraft-studios/tooncraft-plugins`.
+Use the Mini/Full application identity for installation and the historical plugin compatibility identity for the protocol. New Rust plugins start with the version 2 SDK; older extensions keep their original manifest and hook contracts. This manual covers the SDK, the host rules shared across editions, and bundle discovery, verification and distribution. The two version-specific protocol references remain separate because code, signatures and dozens of existing source links identify their exact interfaces.
 
-Status: the app side is built (the list read and cached, Browse, a plugin's page, Install, Update,
-Remove, Install from URL) on the Full interface, Mini and the desktop, and ProCraft's list
-repository is on GitHub. Folders and pictures are read by apps from this version on; older ones pass
-over them and list the rest.
+The application name and the package identity serve different purposes. Source examples use the Menrva SDK alias, while historical app selectors, host exports and saved manifest identifiers remain explicit compatibility contracts. Distribution through the store requires the actual compatible package, not merely a renamed archive.
 
-## Contents
+## In this chapter
 
-1. [The pieces](#1-the-pieces)
-   (and [the Plugins page](#the-plugins-page))
-2. [Formats](#2-formats)
-3. [Listing a plugin](#3-listing-a-plugin)
-4. [Fetching and caching](#4-fetching-and-caching)
-5. [Browse](#5-browse)
-6. [A plugin's page](#6-a-plugins-page)
-7. [Install](#7-install)
-8. [Updates](#8-updates)
-9. [Install from URL](#9-install-from-url)
-10. [Remove](#10-remove)
-11. [Safety](#11-safety)
-12. [Shared and per app](#12-shared-and-per-app)
-13. [Going live](#going-live)
-14. [Later](#14-later)
+- [Menrva plugin SDK](#plugins-menrva-sdk)
+- [Menrva application identities and plugin compatibility](#plugins-menrva-app-identity)
+- [Menrva Mini for iPhone: plugin integration](#plugins-mini-ios)
+- [The plugin store](#plugin-store)
+- [Version 1 plugin reference](plugins.md)
+- [Version 2 plugin reference](plugins/v2.md)
 
-## 1. The pieces
+<a name="plugins-menrva-sdk"></a>
 
-- **The list**: ProCraft's own public repository, `bearcraft-studios/procraft-plugins` (ToonCraft
+## Menrva plugin SDK
+
+Start a Rust plugin with the Menrva dependency alias, then pack and import through the existing host.
+
+The public Menrva SDK name is available as the Rust dependency alias
+`menrva-plugin` (imported as `menrva_plugin`). It is the same shared,
+vendored `procraft-plugin` package, used under an alias. Existing ProCraft
+and Craft plugins and native API clients remain compatible.
+
+<a name="plugins-menrva-sdk--start-a-plugin"></a>
+
+### Start a plugin
+
+Copy the template under `sdk/template` to a project of your own, rename
+its package and choose a globally unique manifest ID. The template uses:
+
+```toml
+[dependencies]
+menrva-plugin = { package = "procraft-plugin", path = "../procraft-plugin" }
+```
+
+Adjust the path to point to the actual SDK checkout. An existing project
+may continue using `procraft-plugin` and `procraft_plugin` without changing
+its dependency, source or binary.
+
+```rust
+use menrva_plugin::{commands, ui, Plugin, Result};
+use menrva_plugin::serde_json::Value;
+
+#[derive(Default)]
+struct Hello;
+
+impl Plugin for Hello {
+    fn start(&mut self) -> Result<()> {
+        commands::register("hello", "Say hello")?;
+        ui::menu_item("hello", "Say hello", "hello", ui::Place::Card)?;
+        Ok(())
+    }
+
+    fn command(&mut self, name: &str, _args: Value) {
+        if name == "hello" {
+            let _ = ui::notice("Hello from your plugin");
+        }
+    }
+}
+
+menrva_plugin::export!(Hello);
+```
+
+Use the existing packer to build the plugin when the WebAssembly Rust
+target is installed:
+
+```sh
+python tools/pack_plugin_v2.py sdk/template --out target/menrva-plugins
+```
+
+Import the file emitted by the packer in the Plugins page and review its
+trust/permissions. Existing `.procraft-plugin` and neutral
+`.craft-plugin` archives remain supported. A locally branded filename
+does not change the package format or make a new wire API; for the
+existing shared plugin registry, publish a supported canonical archive.
+
+The Hello panel example under `sdk/examples/hello-panel` shows a real
+command, panel, settings and event handler. Its original author and
+upstream repository in the example manifest are retained.
+
+<a name="plugins-menrva-sdk--compatibility-is-not-a-branding-choice"></a>
+
+### Compatibility is not a branding choice
+
+- Version 1 modules still import `procraft` and export `procraft_*`
+  symbols, with `craft-extension.json` and `compat.procraft`.
+- Version 2 still uses `manifest.json`, API 1, and `procraft@1` (or the
+  shared `craft@1` interface). Their existing export families and
+  signatures are unchanged.
+- Keep the manifest ID, controls/settings keys, compatibility flags,
+  author, and storage paths when updating an installed plugin. The
+  app/registry compatibility ID is still `procraft`, not `menrva`.
+- The shared SDK and host are vendored. Do not edit the vendor receipt
+  or repackage old compatibility fixtures as part of this rebrand.
+  Actual changes to the shared interface require the upstream
+  compatibility implementation and the documented synchronization.
+
+See [the complete version 2 API](plugins/v2.md), the [original version 1
+interface](plugins.md), and the [plugin store](#plugin-store).
+
+<a name="plugins-menrva-sdk--qualify-a-rebrand-or-a-package-change"></a>
+
+### Qualify a rebrand or a package change
+
+The following static receipt verifier reads the current 15 bundled
+packages, their source manifests/assets, archive and module bytes,
+import/export signatures, and both vendor receipts. It compares an
+unchanged baseline without executing WASM, building Rust or accessing
+the network:
+
+```sh
+python -B tools/verify_menrva_plugin_receipt.py --repo .
+```
+
+An intentional subsequent bundle update requires reviewing a new
+receipt, not blindly accepting a changed digest. The static verifier
+does not replace native host loading tests, the frozen compatibility
+tests, platform import tests or a locked WebAssembly build of these
+examples.
+
+<a name="plugins-menrva-app-identity"></a>
+
+## Menrva application identities and plugin compatibility
+
+Distinguish the new installed application IDs from enduring plugin and data identifiers.
+
+Installed application identifiers and native source namespaces now follow the
+Menrva product identity. Full Android, iPad and macOS use
+hex.vncvltvred.menrva; Mini on Android and iPhone uses
+hex.vncvltvred.menrva.mini. Native Kotlin bindings are
+hex.vncvltvred.menrva.core; both Android editions use the same
+hex.vncvltvred.menrva.canvas.NativeWindows JNI owner.
+
+This is an **application identity change**, not a migration of private
+app storage. The platform can treat Menrva and an old ProCraft installation
+as separate applications. It must not attempt to read the other app's
+sandbox, copy another app's security bookmarks, restore old signing
+entitlements, or silently take permission to access user files. Before
+uninstalling the old app, export the artwork, palettes, brushes, and other
+data the old app already allows to be exported, and import these into
+Menrva with its ordinary user-mediated import actions. Old app-local settings
+and folder grants may need to be set anew. Old file extension/mime identifiers
+and stored artwork format remain compatible; new platform UTI identifiers
+also explicitly admit their legacy types.
+
+<a name="plugins-menrva-app-identity--do-not-change-these-persisted-or-wire-identities"></a>
+
+### Do not change these persisted or wire identities
+
+- The shared plugin host app selector is procraft. The human-facing
+  application name is Menrva. Version 1's compat.procraft,
+  "procraft" imported module and procraft_* hook exports remain supported.
+- Version 2's procraft@1 and neutral craft@1 import families and
+  corresponding exports remain the same. Old manifests' apps.procraft
+  remain eligible. A new public Rust source alias may use menrva-plugin,
+  but that is not a new package or manifest/ABI identity.
+- Built-in identifiers such as io.github.artcraftandroid.krita-brushes
+  are the upstream extension's own identities, not Android application
+  IDs. Their saved controls, plugin layer/brush kinds, storage folders,
+  palette and texture references, and the existing binary archives must
+  retain those IDs. They are not relabelled wholesale to this fork's
+  reverse-DNS namespace.
+- Existing .procraft artwork, .procraft-plugin/.craft-plugin archives,
+  historical compatibility fixtures and attribution retain their original
+  names and meaning. A URI grant belongs to the installed provider's
+  actual authority; the new app issues its own provider grants. An old
+  content:// link is not rewritten to pretend permission is still valid.
+- menrva://recent is the new installed app's recent-artwork URL. The
+  old procraft://recent may still be recognised by the new app as a URL
+  alias, but if both apps claim it, the OS may select either. It never
+  grants access to the old app's private artwork.
+
+<a name="plugins-menrva-app-identity--names-retained-for-compatibility-and-attribution"></a>
+
+### Names retained for compatibility and attribution
+
+The application displays Menrva or Menrva Mini. A repository-wide search for the old spelling also finds contractual or historical names that must not be blindly replaced:
+
+- package and format identity: `.procraft`, `.procraft-plugin`, native format selection values, MIME/UTI aliases, historical Cargo or Wasm names, the `"pocket"` compact-interface wire value and frozen fixtures;
+- saved state and platform integration: legacy folder/registry identifiers, old installed executable aliases, desktop window-manager class, legacy Gradle and signing configuration names, historical compact-edition Gradle flags and saved resource keys, diagnostic targets and translation keys;
+- unchanged upstream plugin manifests, package archives, registry URLs, authorship and legal notices. The existing registry does not become a different service merely because the app has a new name.
+
+New public descriptions should use Menrva. Changes to a retained identifier require a specific migration, compatibility proof or deliberately regenerated and verified package; a word substitution is not sufficient.
+
+<a name="plugins-menrva-app-identity--internal-mini-source-layout"></a>
+
+### Internal Mini source layout
+
+The compact Android implementation now lives under `mini/android/`; the test modules are `:mini-core` and `:mini-ui`. Use `-Pprocraft.mini=true` for the optional library test build. The legacy `-Pprocraft.pocket=true` flag still works when the canonical flag is absent; the old Gradle version-property fallback and generated-source task aliases remain callable. The iPhone source and test class names use Mini, with `ios/MiniTests`, `ios/MiniUITests` and `MENRVA_MINI` as current conventions.
+
+The legacy `PluginInterface::Pocket` UniFFI enum case and plugin manifest value `"pocket"` remain genuine compatibility identifiers, not current product labels. Older stored preference names and automation identifiers remain stable. On iOS, the old opening-budget and gallery-cache bridge functions forward to their canonical Mini-named functions. On Android, the old non-exported activity alias targets the renamed Mini activity; the shared-file provider keeps the same authority. These aliases do not install a second edition or migrate private data.
+
+Examples: from the `android` directory, the canonical phone-library test command is:
+
+```sh
+./gradlew :mini-ui:testDebugUnitTest --rerun -Pprocraft.abis=x86_64 -Pprocraft.mini=true
+```
+
+Generate only the compact-interface icons using `python3 tools/icons/draw_icons.py --mini` from the repository root; the old `--pocket` flag remains an alias. A clean native build is required after the internal rename, including regenerating the Swift and Kotlin bindings from the same native library. Do not combine an old generated binding with the new native artifact.
+
+<a name="plugins-menrva-app-identity--qualification"></a>
+
+### Qualification
+
+Run the repository's android_native_namespace_and_ids_are_a_single_contract
+test alongside the existing every_build_logs_the_same_lines test, plus
+new_android_application_ids_keep_private_paths_redacted and
+installed_package_identity_does_not_change_driver_crash_classification.
+The latter use historical and synthetic package strings, not new device
+crash evidence.
+
+After the ordinary APK identity/inventory gate, run
+python3 packaging/android-native-symbols.py DIST [--readelf PATH].
+The gate reads the actual packaged stripped ELF's dynamic exports,
+requires both new JNI methods and refuses stale names. On real Full and
+Mini Android devices, install the fresh package, open an actual artwork,
+acquire/attach/release a surface, and verify painting, plugin restricted
+mode/import consent, and that generated bindings and R8 release classes
+resolve. A successful static source test or synthetic readelf fixture
+alone is not a platform build or runtime proof.
+
+On iPad, iPhone and macOS, verify the new bundle identifier and the old
+and new document-type registrations on the actual built Info.plist.
+Open known-good legacy artwork, plugin, palette and brush files via
+the actual native document chooser/open-in UI; verify a fresh install
+does not claim filesystem access to the old app's private storage.
+
+<a name="plugins-mini-ios"></a>
+
+## Menrva Mini for iPhone: plugin integration
+
+Understand the shared trust and plugin path of the native iPhone edition.
+
+Mini uses the same existing v1/v2 plugin store, Wasm ABI, app identifier, Restricted mode,
+per-plugin network switch, import warning and folder-grant model as iPad. Plugin code and IDs
+are not changed to make a phone UI. The normal iPad panel layout is retained.
+
+On iPhone, native plugin row panels use a bounded bottom card with half/expanded room.
+Multi-item rows scroll without renumbering plugin choices. A ring stays a ring when its touch
+targets fit; otherwise its same row/index actions become a scrollable card. Drawn panels
+reuse the existing native painter and send actual content size in points; web panels reuse
+the existing isolated WKWebView policy and bridge. Plugin colour controls use the existing
+plugin colour owner, distinct from the canvas brush.
+
+Mini also supports the native Files chooser, selected Photos chooser, and the system
+save-a-copy chooser for a plugin-owned file. No library-wide Photos permission, arbitrary
+folder write, automatic upload, or silent pasteboard access is added. Clipboard pickup
+remains unsupported pending an explicit system paste control. For mobile resource custody,
+picks are bounded to 64 files and 1 GiB total; the app refuses a requested decoded image side
+above 4096 pixels (the ordinary reference-picture plugin requests 2048), and refuses decoded source metadata exceeding 120 million pixels. A sampled photo is
+upright PNG in sRGB, with its original dimensions reported, and no large undecodable image
+is silently passed through because sampling failed. Unsupported/cancelled/read failures are
+reported through the existing request contract; the ordinary iPad's unsupported file pick/save
+status is unchanged.
+
+<a name="plugins-mini-ios--native-qualification"></a>
+
+### Native qualification
+
+The iPhone test target must run MiniPluginTests and MiniPluginFileTests. These are
+source fixtures until run on a real Apple toolchain. In addition, verify on a physical iPhone:
+
+- Import an existing v1 plugin through the actual warning; disable/enable Restricted mode
+  only through its original confirmation. Open each of the v1/v2 row/colour/brush/key/ring
+  panels; verify every original index dispatches once, and underlying document/brush edits
+  only occur through the plugin's original action. Try a dense three-ring panel, a short
+  landscape safe region, sideways scrolling, and explicit Done.
+- Open a v2 drawn panel, rotate, then drag and cancel: plugin observes bounds, down/move/up
+  or cancel, not canvas strokes. Open a web panel in the same session, check local asset,
+  policy-blocked remote navigation, and the existing post bridge. Close each without changing
+  the document outside the plugin's own effects.
+- On Mini, use the actual reference-picture plugin to choose a 50MP portrait photo via
+  Photos and Files; confirm upright bounded sRGB data, original dimensions, and temp cleanup.
+  Test cancellation, competing picker requests, malformed/oversized selections and a
+  successful save plus a cancellation, preserving the original plugin-owned file.
+- Test denied/removed folder access and existing network allow/deny. The phone must never
+  bypass the plugin permission model. Re-run iPad's existing plugin UI and import flow.
+
+<a name="plugin-store"></a>
+
+## The plugin store
+
+Menrva’s Plugins page discovers, installs, updates and removes extensions. A reviewed registry points to releases in authors’ public repositories or to a packaged extension within the registry itself. The application currently retains the upstream list at `bearcraft-studios/procraft-plugins`; ToonCraft reads `bearcraft-studios/tooncraft-plugins`. A compatible `.craft-plugin` archive can run in both hosts when its manifest admits them. The two applications read their own configured registry and retain distinct compatibility identities.
+
+The app implementation includes registry retrieval and caching, Browse, plugin details, Install, Update, Remove and Install from URL on Full, Mini and desktop. Folder and picture records are supported by the corresponding host revisions; older versions can skip those records. The rest of this reference describes the inherited registry design and the corresponding compatibility and delivery contracts.
+
+
+<a name="plugin-store--contents"></a>
+
+### Contents
+
+1. [The pieces](#plugin-store--1-the-pieces)
+   (and [the Plugins page](#plugin-store--the-plugins-page))
+2. [Formats](#plugin-store--2-formats)
+3. [Listing a plugin](#plugin-store--3-listing-a-plugin)
+4. [Fetching and caching](#plugin-store--4-fetching-and-caching)
+5. [Browse](#plugin-store--5-browse)
+6. [A plugin's page](#plugin-store--6-a-plugins-page)
+7. [Install](#plugin-store--7-install)
+8. [Updates](#plugin-store--8-updates)
+9. [Install from URL](#plugin-store--9-install-from-url)
+10. [Remove](#plugin-store--10-remove)
+11. [Safety](#plugin-store--11-safety)
+12. [Shared and per app](#plugin-store--12-shared-and-per-app)
+13. [Going live](#plugin-store--going-live)
+14. [Later](#plugin-store--14-later)
+
+<a name="plugin-store--1-the-pieces"></a>
+
+### 1. The pieces
+
+- **The list**: the upstream public registry used by Menrva, `bearcraft-studios/procraft-plugins` (ToonCraft
   reads its own, `bearcraft-studios/tooncraft-plugins`, the same in every other way). It holds
   `plugins.json` (one entry per plugin) and `stats.json` (downloads, refreshed by an Action). A
   plugin is listed by a pull request adding its entry, reviewed by a maintainer.
@@ -48,7 +326,9 @@ over them and list the rest.
   the author's release, and offers updates. Nothing else in the app changes: the store lives on
   the Plugins page and in the plugin system, nowhere else.
 
-### The Plugins page
+<a name="plugin-store--the-plugins-page"></a>
+
+#### The Plugins page
 
 From the top: Restricted mode, the store's card (**Browse plugins**, with the updates known, and
 **Check for updates**), then **Search installed plugins** and one list of every plugin here, each on its card
@@ -59,14 +339,18 @@ the switch opens them as it goes on and closes them as it goes off. What a plugi
 The plugins the app comes with are in that list like any other, off as they come, and the trash takes
 one with its folder and settings. It stays removed when the app starts again and when the app
 updates (the app writes down each plugin it ever added, in the plugin folder's `added` note, and
-never adds one again). [Browse](#5-browse) lists it then, to install again.
+never adds one again). [Browse](#plugin-store--5-browse) lists it then, to install again.
 
 Where a plugin came from matters to Restricted mode alone, which knows the app's own unchanged files
 by what they hold. The app holds no code for any one plugin.
 
-## 2. Formats
+<a name="plugin-store--2-formats"></a>
 
-### `plugins.json`
+### 2. Formats
+
+<a name="plugin-store--pluginsjson"></a>
+
+#### `plugins.json`
 
 ```json
 {
@@ -108,12 +392,12 @@ by what they hold. The app holds no code for any one plugin.
 | `description` | 1 to 200 characters, plain. One sentence. |
 | `repo` | In `plugins`: `owner/name` on GitHub, one entry per repository. |
 | `folder` | In `folders`, in place of `repo`: the folder's name in this repository's `plugins/`, 1 to 64 lower-case letters, digits and `-`, no `-` at an end. One entry per folder. |
-| `apps` | The apps it runs in, by id (`procraft`, `tooncraft`), at least one. An app lists only the entries naming it, so an entry in ProCraft's list names `procraft`. |
+| `apps` | The apps it runs in, by id (`procraft`, `tooncraft`), at least one. An app lists only the entries naming it, so an entry in the upstream registry names `procraft`. |
 | `minAppVersion` | Optional. The oldest app it runs on: one version for every app it names (`"0.0.9"`), or one per app (`{"procraft": "0.0.9", "tooncraft": "0.4.0"}`). |
 | `tags` | Optional. Up to 8 words, each 1 to 24 characters of lower-case letters, digits and `-`. |
 | `picture` | No longer used: an entry may have one, and the app neither reads nor fetches it. A plugin's pictures are in its README. |
 
-Each app's list is its own: a plugin that runs in ProCraft and ToonCraft has an entry in each list,
+Each app's list is its own: a plugin that runs in Menrva and ToonCraft has an entry in each list,
 the same entry in both.
 
 Fields the app doesn't know are passed over, so the list can grow without breaking older apps. A
@@ -122,7 +406,9 @@ the rest of the list still reads; a second entry with an id, a repository or a f
 is skipped too. The folders' entries are read first, so an id in both is the folder's. The whole file
 is refused only if it isn't JSON, has no `plugins`, or is over 4 MB.
 
-### `stats.json`
+<a name="plugin-store--statsjson"></a>
+
+#### `stats.json`
 
 ```json
 {
@@ -150,7 +436,9 @@ three or it can't be installed, and its `notes` (Markdown, optional). `url` must
 the list's own repository. The app takes these as they are and asks GitHub's API nothing for such a
 plugin, so a list of many costs none of its hourly allowance.
 
-### A plugin's repository
+<a name="plugin-store--a-plugins-repository"></a>
+
+#### A plugin's repository
 
 - **A release per version**, its tag the version (`1.2.0` or `v1.2.0`), not a draft or a
   pre-release. Its assets carry **one plugin file**: the app takes the first asset ending
@@ -163,14 +451,18 @@ What the app reads of a release is GitHub's own answer for it (`GET /repos/{repo
 `tag_name`, `published_at`, `body`, and of each asset `name`, `browser_download_url`, `size` and
 `digest` (`sha256:…`, which GitHub gives each asset uploaded since mid-2025).
 
-### A plugin in a folder
+<a name="plugin-store--a-plugin-in-a-folder"></a>
+
+#### A plugin in a folder
 
 `plugins/<folder>/` of the list's repository holds `README.md`, `screenshots/`, the manifest, the
 source and the icons. A release of it is tagged `<folder>-<version>` (`colour-tools-1.1.24`) and
 carries one file, `<folder>.craft-plugin`. The repository's releases are many plugins' together, so
 its `releases/latest` says nothing of any one of them: `stats.json` does.
 
-### Pictures
+<a name="plugin-store--pictures"></a>
+
+#### Pictures
 
 A README's pictures show on the plugin's page, where they are written, with their captions:
 `![The panel, open](screenshots/1.png)`, best on a line of its own. They are the plugin's own files
@@ -185,13 +477,15 @@ only:
 
 Pictures written as HTML (`<img>`), and any in a release's notes, are left out.
 
-## 3. Listing a plugin
+<a name="plugin-store--3-listing-a-plugin"></a>
+
+### 3. Listing a plugin
 
 1. The author makes a public repository with a release carrying the plugin file, and a README.
-2. They open a pull request on ProCraft's list (`bearcraft-studios/procraft-plugins`) adding their
+2. They open a pull request on the upstream registry (`bearcraft-studios/procraft-plugins`) adding their
    entry at the end of `plugins.json`. A plugin that runs in ToonCraft too is listed there by a
    pull request on ToonCraft's list (`bearcraft-studios/tooncraft-plugins`), the same entry.
-3. The list's check Action (see [Going live](#going-live)) reads the entry as the app does, finds
+3. The list's check Action (see [Going live](#plugin-store--going-live)) reads the entry as the app does, finds
    the release, downloads the file, checks its manifest id is the entry's and that its `apps`
    agree with the entry's, and that it passes the app's own checks for a plugin file.
 4. A maintainer reads the source and merges. From then on, Browse lists it.
@@ -199,7 +493,9 @@ Pictures written as HTML (`<img>`), and any in a release's notes, are left out.
 Updates need no pull request: a new release is the update. A listing changes (its name, its
 description, its apps) by another pull request.
 
-## 4. Fetching and caching
+<a name="plugin-store--4-fetching-and-caching"></a>
+
+### 4. Fetching and caching
 
 Where the app reads from:
 
@@ -228,7 +524,7 @@ folder), written whole (beside the old file, then moved over it):
 - `pictures/<sha>.img`: the pictures last read, by their address, at most 48 MB of them: past that
   the ones read longest ago go;
 - `state.json`: when each was read and its `ETag`, and where each plugin installed from the store
-  came from (see [Install](#7-install)).
+  came from (see [Install](#plugin-store--7-install)).
 
 Every read sends the `ETag` kept (`If-None-Match`), so an unchanged list costs a few bytes, and an
 unchanged release costs nothing of GitHub's hourly allowance for apps without an account (60
@@ -256,7 +552,9 @@ address, `localhost` or `127.0.0.1`, for authors serving a plugin they're writin
 followed by the app (at most 10), each step https; from the store's own reads only to GitHub's
 hosts (`github.com`, `*.github.com`, `*.githubusercontent.com`).
 
-## 5. Browse
+<a name="plugin-store--5-browse"></a>
+
+### 5. Browse
 
 Plugins › Browse plugins opens a window over the whole app, drawn as the app's panels are, the same on
 the Full interface, Mini and the desktop. The core lays it out (`store_window`), so all three agree:
@@ -306,13 +604,15 @@ In it:
   - its **description** (at most 200 characters, three lines on a card);
   - an **Update** badge at its top right corner, in the accent colour, when a newer release is
     known.
-- **Install from URL** at the foot (see [Install from URL](#9-install-from-url)).
+- **Install from URL** at the foot (see [Install from URL](#plugin-store--9-install-from-url)).
 - Above the list, a line while it reads, or why it couldn't.
 
 The number of updates shows on the Plugins page's Browse plugins row once known, so updates are
 found without opening each plugin.
 
-## 6. A plugin's page
+<a name="plugin-store--6-a-plugins-page"></a>
+
+### 6. A plugin's page
 
 A card tapped opens its page, in the app (never the browser). It shows, in this order and nothing else:
 
@@ -338,7 +638,7 @@ A card tapped opens its page, in the app (never the browser). It shows, in this 
 - while an update is waiting, its notes under **What's new**;
 - a line across, then its **README**, drawn by the app's own small Markdown reader (in the shared
   crate): headings by size, paragraphs, lists in lists, numbered lists, quotes, code and rules, with
-  bold and italic words, code among words and links, and its [pictures](#pictures) in their places,
+  bold and italic words, code among words and links, and its [pictures](#plugin-store--pictures) in their places,
   as wide as the page and each with its caption under it. A link opens in the system's browser, and
   only an `http` or `https` address is one: any other (`javascript:`, `file:`, a path) shows as its
   words. A table shows as a line for each row; HTML is left out. A picture tapped shows as large as
@@ -348,10 +648,12 @@ A card tapped opens its page, in the app (never the browser). It shows, in this 
 
 What a plugin can do is said on the import screen, before anything is installed.
 
-## 7. Install
+<a name="plugin-store--7-install"></a>
+
+### 7. Install
 
 1. The app reads the plugin's newest release (fresh, not the copy kept) and takes its plugin file
-   (see [A plugin's repository](#a-plugins-repository)); for a plugin in a folder, `stats.json` is
+   (see [A plugin's repository](#plugin-store--a-plugins-repository)); for a plugin in a folder, `stats.json` is
    read again in place of it. A release with none says "This release has no plugin file."
 2. It downloads the file from GitHub. The file must be at most 32 MB, the size the release says,
    and, when GitHub gives the asset's SHA-256 (`digest`), that SHA-256.
@@ -371,7 +673,9 @@ asked: the import screen first, then it is here, off, as it first came. If the l
 version, that is downloaded instead, unless it can't be had, `broken.json` lists it or Restricted
 mode is on (which runs only the app's own file); then it is the app's own file all the same.
 
-## 8. Updates
+<a name="plugin-store--8-updates"></a>
+
+### 8. Updates
 
 - **Which plugins**: those installed from the store, and any installed plugin whose id is listed; of
   the app's own (those that come with it), only from a folder of the list's repository.
@@ -407,7 +711,9 @@ mode is on (which runs only the app's own file); then it is the app's own file a
   more; after that, turned on by hand, it stays on. In Restricted mode a plugin kept on though not
   running is turned off too. A newer version isn't listed, so it runs as usual.
 
-## 9. Install from URL
+<a name="plugin-store--9-install-from-url"></a>
+
+### 9. Install from URL
 
 At the foot of Browse: a field taking
 
@@ -423,12 +729,16 @@ is none), so the import screen says it isn't from the plugin list: "From github.
 the plugin list)." A plugin installed from a repository gets updates from it; one from a file's
 address doesn't.
 
-## 10. Remove
+<a name="plugin-store--10-remove"></a>
+
+### 10. Remove
 
 It is the card's trash button and the page's **Remove**, as for any import: its folder and settings go. The store
 forgets where it came from.
 
-## 11. Safety
+<a name="plugin-store--11-safety"></a>
+
+### 11. Safety
 
 - **The same checks as an import.** A store download is a plugin file like any other: read and
   checked whole before anything in it is used, nothing run until it's turned on.
@@ -449,14 +759,16 @@ forgets where it came from.
   plugins; the size; the SHA-256 GitHub gives; the id against the list.
 - **Not checked**: who the author is (the publisher stays "not checked"), and a release made after
   the listing was reviewed. A plugin found doing harm is taken off the list (and, later, on the
-  removed list: see [Later](#14-later)).
+  removed list: see [Later](#plugin-store--14-later)).
 - **Nothing runs from the list.** `plugins.json`, `stats.json`, releases and READMEs are read as
   data: every text checked as a manifest's is (plain, short), the README drawn as words and the
   plugin's own pictures (no HTML, no links followed by the app). A picture's address is checked
   before it is asked for, its bytes and size before it is kept or drawn, so a page reaches no host
   but GitHub's and tells no one it was opened.
 
-## 12. Shared and per app
+<a name="plugin-store--12-shared-and-per-app"></a>
+
+### 12. Shared and per app
 
 | | Where |
 |---|---|
@@ -473,12 +785,14 @@ forgets where it came from.
 | The plugins the app comes with: in Browse, removed and installed again | Per app: its core (`PluginRegistry`, over `Plugins::shipped`), the same rule in each |
 | Making a request | Per app: Android's `HttpURLConnection` (the plugins' own requests' platform), the desktop's `curl` (Windows 10 and later and macOS have it; the Linux packages recommend it), the iPad's `URLSession` (later) |
 | Where the folder is | Per app |
-| Which list: its repository | Per app: ProCraft's `bearcraft-studios/procraft-plugins` (`plugin_registry::REGISTRY_REPO` in its core), ToonCraft's `bearcraft-studios/tooncraft-plugins`, each given to the shared store (`registry::Sources::github`) |
+| Which list: its repository | Per app: Menrva's retained upstream registry `bearcraft-studios/procraft-plugins` (`plugin_registry::REGISTRY_REPO` in its core), ToonCraft's `bearcraft-studios/tooncraft-plugins`, each given to the shared store (`registry::Sources::github`) |
 
 The shared module is in `craft-plugins` (`craft-plugin-host/src/registry.rs`) and comes into each
 app with its copy of the host (`tools/sync_craft_plugins.py`), as the rest of the host does.
 
-## Going live
+<a name="plugin-store--going-live"></a>
+
+### Going live
 
 What the store needs from the list's owner before Browse shows anything (each app's list the
 same way; ToonCraft's once its store is built):
@@ -514,13 +828,24 @@ library only): `registry.py stats` and `registry.py check`, its rules for an ent
 shared module's.
 
 Each app gives the shared store its own list's repository (`registry::Sources::github`), which
-reads `plugins.json` and `stats.json` from its `main` branch; ProCraft's is
+reads `plugins.json` and `stats.json` from its `main` branch; Menrva's retained upstream registry is
 `plugin_registry::REGISTRY_REPO` in its core. A different repository is a change there, in the app
 alone.
 
-## 14. Later
+<a name="plugin-store--14-later"></a>
+
+### 14. Later
 
 - **Older apps**: a plugin's `versions.json` (version to the oldest app it runs on), so an app too
   old for the newest release installs the newest it can run.
 - **Automatic updates**, by a switch on the Plugins page, off as it comes.
 - **The iPad**: the same screens in SwiftUI, its requests through `URLSession`.
+
+## Bundled brush engines
+
+- [Native brush-engine plugin](../plugins/brush-engine/README.md)
+- [Krita brush plugin](../plugins/krita-brushes/README.md)
+- [ibisPaint brush plugin](../plugins/ibis-brushes/README.md)
+- [Shared SDK reference](../sdk/README.md)
+
+[Documentation home](README.md)

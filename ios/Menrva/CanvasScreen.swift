@@ -44,12 +44,12 @@ struct CanvasScreen: View {
             let hidden = model.barsHidden
             // Phone edition uses its own controls and sheets. Explicit Edit Layout retains
             // the shared layout editor while it is open so no existing plugin action strands the canvas.
-            let pocket = MenrvaEdition.isPocket && !model.editingLayout
-            let pocketInsets = MenrvaEdition.isPocket ? PocketWindowInsets.current(place, scale: Interface.shared.scale) : EdgeInsets()
-            let metrics = PocketControlMetrics(screen: screen.size, insets: pocketInsets)
-            let topChrome = pocket ? pocketInsets.top + (model.pocketFullScreen ? 0 : metrics.top) : Pc.barShown
-            let bottomSafe = pocket ? pocketInsets.bottom : 0
-            let bottomChrome = pocket ? pocketInsets.bottom + (model.pocketDockShown ? metrics.dock : 0) : 0
+            let mini = MenrvaEdition.isMini && !model.editingLayout
+            let miniInsets = MenrvaEdition.isMini ? MiniWindowInsets.current(place, scale: Interface.shared.scale) : EdgeInsets()
+            let metrics = MiniControlMetrics(screen: screen.size, insets: miniInsets)
+            let topChrome = mini ? miniInsets.top + (model.miniFullScreen ? 0 : metrics.top) : Pc.barShown
+            let bottomSafe = mini ? miniInsets.bottom : 0
+            let bottomChrome = mini ? miniInsets.bottom + (model.miniDockShown ? metrics.dock : 0) : 0
             // the side bar at its kept place down its edge; its modify button dragged, it follows
             // the finger up or down stretching a little toward it, and let go settles back
             let sideFit = model.sideBarPlace(height: screen.size.height)
@@ -67,7 +67,7 @@ struct CanvasScreen: View {
                     }
                 }
                 // with the interface hidden, a button in the top left brings it back
-                if hidden && !pocket {
+                if hidden && !mini {
                     ShowInterfaceButton(model: model)
                         .transition(.opacity)
                 }
@@ -81,8 +81,8 @@ struct CanvasScreen: View {
                 ColorDropBand(drop: model.drop, width: screen.size.width)
                 // the top bar slides up off the screen and the side bar out to its side as they fade
                 // (each half on glass of its own while moved, or collapsed into its side: Collapse to edge)
-                if pocket {
-                    PocketCanvasChrome(model: model, screen: screen.size, insets: pocketInsets)
+                if mini {
+                    MiniCanvasChrome(model: model, screen: screen.size, insets: miniInsets)
                 } else {
                     if model.barMoved(.topLeft) == nil, model.barMoved(.topRight) == nil,
                        model.barCollapsed(.topLeft) == nil, model.barCollapsed(.topRight) == nil {
@@ -109,8 +109,8 @@ struct CanvasScreen: View {
                     }
                 }
                 NoticeBand(model: model)
-                    .offset(y: pocket ? max(0, topChrome - Pc.barShown) : 0)
-                if !pocket {
+                    .offset(y: mini ? max(0, topChrome - Pc.barShown) : 0)
+                if !mini {
                     if let moved = model.barMoved(.sideBar) {
                         // moved by Edit layout: where it was left, lying down turned a quarter about its
                         // top-left
@@ -149,15 +149,15 @@ struct CanvasScreen: View {
                 if !hidden {
                     FloatingPanelWindows(model: model, screen: screen.size)
                     // Collapse to edge's buttons by the bars and the tabs of what went into a side
-                    if !pocket {
+                    if !mini {
                         CollapseControls(model: model, screen: screen.size)
                     }
                 }
                 if model.panel != .none || model.panelFading {
                     // the one view all the way, so a list fading keeps its place
                     Group {
-                        if pocket {
-                            PocketPanelHost(model: model, screen: screen.size, insets: pocketInsets)
+                        if mini {
+                            MiniPanelHost(model: model, screen: screen.size, insets: miniInsets)
                         } else {
                             PanelHost(model: model, screen: screen.size)
                         }
@@ -172,7 +172,7 @@ struct CanvasScreen: View {
                     EditLayoutHandles(model: model, screen: screen.size)
                 }
                 // where the bars always are, told to Edit layout as it changes
-                if !pocket {
+                if !mini {
                     Color.clear
                         .frame(width: 0, height: 0)
                         .onChange(
@@ -188,10 +188,10 @@ struct CanvasScreen: View {
                     .frame(width: 0, height: 0)
                     .onChange(
                         of: LayoutRoomKey(
-                            size: pocket ? CGSize(width: screen.size.width, height: max(1, screen.size.height - bottomChrome)) : screen.size,
-                            sideBar: !pocket && model.showSideBar && model.barMoved(.sideBar) == nil && model.barCollapsed(.sideBar) == nil,
+                            size: mini ? CGSize(width: screen.size.width, height: max(1, screen.size.height - bottomChrome)) : screen.size,
+                            sideBar: !mini && model.showSideBar && model.barMoved(.sideBar) == nil && model.barCollapsed(.sideBar) == nil,
                             rightHanded: AppSettings.shared.rightHanded,
-                            sideBarShown: pocket ? 0 : Pc.sideBarShown, barShown: topChrome, floating: Look.shared.scale(.floating)
+                            sideBarShown: mini ? 0 : Pc.sideBarShown, barShown: topChrome, floating: Look.shared.scale(.floating)
                         ),
                         initial: true
                     ) { _, room in model.layoutRoom(room) }
@@ -363,8 +363,8 @@ struct CanvasScreen: View {
                 }
                 // a plugin's own panel, while its action keeps it open: a ring where the Pencil was,
                 // or a card under the bar at the right
-                if pocket {
-                    PocketPluginPresentation(model: model, screen: screen.size, insets: pocketInsets)
+                if mini {
+                    MiniPluginPresentation(model: model, screen: screen.size, insets: miniInsets)
                 } else {
                     if let panel = PluginsModel.shared.panel {
                         if panel.ring {
@@ -886,9 +886,9 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         session.startAutosave(dir: dir)
         canvas.onCommands = { [weak self] in self?.obey($0) }
         canvas.takesTouches = { [weak self] in !(self?.model.editingLayout ?? false) }
-        canvas.dismissPocketPanel = { [weak self] in
-            guard let self, MenrvaEdition.isPocket, !self.model.editingLayout,
-                  self.model.panel.pocketConsumesCanvasTouch else { return false }
+        canvas.dismissMiniPanel = { [weak self] in
+            guard let self, MenrvaEdition.isMini, !self.model.editingLayout,
+                  self.model.panel.miniConsumesCanvasTouch else { return false }
             self.model.tapOutsidePanel()
             return true
         }
@@ -898,8 +898,8 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
             // iPad keeps its existing tap-to-close/drag-to-paint path. On the phone,
             // ordinary sheets have consumed their entire dismissal gesture before this
             // callback; the adjustment sheet itself must not close on a canvas drag.
-            let pocket = MenrvaEdition.isPocket && !self.model.editingLayout
-            self.model.session.setTouchPanelOpen(open: !pocket && self.model.panel != Panel.none)
+            let mini = MenrvaEdition.isMini && !self.model.editingLayout
+            self.model.session.setTouchPanelOpen(open: !mini && self.model.panel != Panel.none)
             // a field that had the keys let them go: they come back here
             if !self.isFirstResponder, self.model.text.info == nil {
                 self.becomeFirstResponder()
@@ -939,7 +939,7 @@ final class CanvasViewController: UIViewController, UIPencilInteractionDelegate 
         observers.append(NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.canvas.interruptPocketPanelDismissal()
+            self?.canvas.interruptMiniPanelDismissal()
             self?.model.noteTime()
         })
         observers.append(NotificationCenter.default.addObserver(

@@ -14,7 +14,7 @@ import androidx.core.os.LocaleListCompat
 internal object AppLanguage {
     /**
      * Picks [tag] (null: System). The words follow at once; the settings page is made again in
-     * them, and the canvas and Pocket as each shows again (their model, and the artwork open, kept).
+     * them, and the canvas and Mini as each shows again (their model, and the artwork open, kept).
      */
     fun pick(context: Context, tag: String?) {
         val tags = listOfNotNull(tag?.trim()?.takeIf { it.isNotEmpty() })

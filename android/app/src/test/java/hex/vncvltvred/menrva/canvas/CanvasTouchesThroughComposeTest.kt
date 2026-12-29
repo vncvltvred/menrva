@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * #573, #574 and Discord (the full interface on 0.0.9: a pen drew nothing, a finger after it
- * nothing, a tap closed no panel; Pocket fine): the canvas's touches through Compose as the full
+ * nothing, a tap closed no panel; Mini fine): the canvas's touches through Compose as the full
  * interface holds the canvas, with [joinsCanvasTouches] on it for a touch it joins late. A pen
  * held over the glass sends hovers before each touch; the canvas must still hear every touch that
  * lands on it, once, after any number of them. (The screen is 320 by 470 pixels, a pixel a point;

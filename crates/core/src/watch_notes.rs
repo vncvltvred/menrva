@@ -7,7 +7,7 @@
 //! [`log_main_thread_wait`]), with what was last done; and a plugin slow to start or to answer a
 //! hook.
 //!
-//! See `docs/logging.md` for every kind of line the log holds.
+//! See `docs/engineering-and-research.md#logging` for every kind of line the log holds.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError, TryLockError};

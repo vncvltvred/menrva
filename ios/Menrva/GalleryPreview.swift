@@ -162,9 +162,9 @@ struct ArtworkPreview: View {
         self.onClose = onClose
         _index = State(initialValue: start)
         #if DEBUG
-            _controls = State(initialValue: MenrvaEdition.isPocket || ScreenCapture.galleryShows == "gallery-preview-controls")
+            _controls = State(initialValue: MenrvaEdition.isMini || ScreenCapture.galleryShows == "gallery-preview-controls")
         #else
-            _controls = State(initialValue: MenrvaEdition.isPocket)
+            _controls = State(initialValue: MenrvaEdition.isMini)
         #endif
     }
 
@@ -270,7 +270,7 @@ struct ArtworkPreview: View {
                 await show(list[index], side: UInt32(max(box.width, box.height)), box: box)
             }
         }
-        .ignoresSafeArea(.all, edges: MenrvaEdition.isPocket ? [] : .all)
+        .ignoresSafeArea(.all, edges: MenrvaEdition.isMini ? [] : .all)
     }
 }
 

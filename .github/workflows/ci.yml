@@ -192,7 +192,7 @@ jobs:
           started="$(python3 -c 'import time; print(time.time_ns())')"
           ./gradlew --no-daemon :app:lintFullRelease :app:lintMiniRelease \
             :app:testFullDebugUnitTest --rerun :app:testMiniDebugUnitTest --rerun \
-            :pocket-ui:testDebugUnitTest --rerun -Pprocraft.abis=x86_64 -Pprocraft.pocket=true
+            :mini-ui:testDebugUnitTest --rerun -Pprocraft.abis=x86_64 -Pprocraft.mini=true
           python3 -B ../packaging/android-ci-unit-receipts.py --not-before-ns "$started"
       - name: Android local unit-test XML
         if: ${{ success() || failure() }}
@@ -202,5 +202,5 @@ jobs:
           path: |
             android/app/build/test-results/testFullDebugUnitTest/TEST-*.xml
             android/app/build/test-results/testMiniDebugUnitTest/TEST-*.xml
-            pocket/android/ui/build/test-results/testDebugUnitTest/TEST-*.xml
+            mini/android/ui/build/test-results/testDebugUnitTest/TEST-*.xml
           if-no-files-found: warn

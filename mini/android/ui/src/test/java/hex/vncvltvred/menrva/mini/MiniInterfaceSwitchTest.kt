@@ -1,0 +1,22 @@
+package hex.vncvltvred.menrva.mini
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MiniInterfaceSwitchTest {
+    @Test
+    fun prefs_row_names_this_interface_first_and_the_full_one_second() {
+        assertEquals(listOf("Mini", "Full"), INTERFACE_CHOICES)
+        assertEquals("Mini", INTERFACE_CHOICES[INTERFACE_SHOWN])
+    }
+
+    @Test
+    fun only_picking_the_other_interface_leaves_this_one() {
+        assertTrue(interfaceSwitchPicked(1))
+        assertFalse(interfaceSwitchPicked(INTERFACE_SHOWN))
+        assertFalse(interfaceSwitchPicked(-1))
+        assertFalse(interfaceSwitchPicked(INTERFACE_CHOICES.size))
+    }
+}

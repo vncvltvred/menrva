@@ -62,7 +62,7 @@ import hex.vncvltvred.menrva.ui.rememberScrollFling
 
 /**
  * The app's own settings, apart from the canvas: what Android's page for the app links to as its
- * settings, and Help's Advanced settings opens (Pocket's by that link). The canvas reads them again
+ * settings, and Help's Advanced settings opens (Mini's by that link). The canvas reads them again
  * when it comes back. An AppCompat activity, for its Language row ([AppLanguage]): picking a
  * language makes it again in that one.
  */

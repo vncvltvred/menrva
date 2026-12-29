@@ -479,8 +479,8 @@ struct ActionsPanel: View {
                 ],
                 [.toggle(tr("Size & Opacity sidebar"), on: model.showSideBar, change: { model.showSideBar = $0 })],
             ]
-            #if MENRVA_POCKET
-            let cache = PocketResourcePolicy.shared
+            #if MENRVA_MINI
+            let cache = MiniResourcePolicy.shared
             return preferences + [[.act(tr("GPU layer cache"), value: cache.rowValue, action: {
                 cache.chooseNext()
                 model.showNotice(tr("GPU layer cache: {0}. Changes apply on next launch; artwork quality is unchanged.", cache.selected.title))

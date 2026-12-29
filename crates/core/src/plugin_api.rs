@@ -1640,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plugin_is_told_which_interface_shows_full_until_the_app_says_pocket() {
+    fn a_plugin_is_told_which_interface_shows_full_until_the_app_says_mini() {
         use crate::plugins::{PluginInterface, Plugins};
         // no app around it (the desktop's and the iPad's hosts say nothing): full
         assert_eq!(call(&mut crate::plugin_host::tests::state(), "app.interface", Value::Null).unwrap(), json!("full"));

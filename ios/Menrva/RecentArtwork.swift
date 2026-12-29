@@ -24,7 +24,7 @@ enum RecentArtwork {
 
     /// Whether `url` is the widget's tap.
     static func isOpenRecent(_ url: URL) -> Bool {
-        let schemes = MenrvaEdition.isPocket ? ["menrvamini", "menrvapocket"] : ["hex.vncvltvred.menrva", "menrva", "procraft"]
+        let schemes = MenrvaEdition.isMini ? ["menrvamini", "menrvapocket"] : ["hex.vncvltvred.menrva", "menrva", "procraft"]
         return schemes.contains(url.scheme?.lowercased() ?? "") && url.host?.lowercased() == "recent"
     }
 
@@ -39,7 +39,7 @@ enum RecentArtwork {
     /// Keeps the picture of the artwork worked on last for the widget, and has the widget show it,
     /// when that changed.
     static func refresh() {
-        guard !MenrvaEdition.isPocket else { return }
+        guard !MenrvaEdition.isMini else { return }
         guard let folder = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else { return }
         work.async {
             let file = folder.appendingPathComponent(pictureName)

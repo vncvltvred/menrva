@@ -98,7 +98,7 @@ class PenContactsTest {
     @Test
     fun allThreeActualAndroidStrokeOwnersUseLandingIdentityAndStillHonourExplicitCancellation() {
         val root = "src/main/java/hex/vncvltvred/menrva/canvas/"
-        val mini = "../../pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketCanvasView.kt"
+        val mini = "../../mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniCanvasView.kt"
         for (owner in listOf(root + "CanvasSurfaceView.kt", root + "PadSurfaceView.kt", mini)) {
             val text = File(owner).readText()
             assertTrue(owner, text.contains("penContacts.landed(e, i, kind)"))

@@ -161,8 +161,8 @@ class InstallationPaletteOwnerTest {
         val root = "src/main/java/hex/vncvltvred/menrva"
         val shared = File("$root/gallery/InstallationPalettes.kt").readText()
         val full = File("$root/canvas/CanvasViewModel.kt").readText()
-        val mini = File("../../pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketPalettes.kt").readText()
-        val gradle = File("../../pocket/android/ui/build.gradle.kts").readText()
+        val mini = File("../../mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniPalettes.kt").readText()
+        val gradle = File("../../mini/android/ui/build.gradle.kts").readText()
         assertTrue(full.contains("InstallationPalettes.forApp(app)"))
         assertTrue(mini.contains("InstallationPalettes.forApp(app)"))
         assertTrue(!full.contains("Palettes.open(") && !mini.contains("Palettes.open("))

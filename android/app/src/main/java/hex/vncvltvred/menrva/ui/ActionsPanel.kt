@@ -233,7 +233,7 @@ fun ActionsPanel(vm: CanvasViewModel, arrowX: Dp, modifier: Modifier = Modifier)
     val rowScrolls = rememberSaveableStateHolder()
     // Brush scaling's menu is open
     var scalingMenu by remember { mutableStateOf(false) }
-    // Interface's menu (Pocket / Full) is open
+    // Interface's menu (Mini / Full) is open
     var interfaceMenu by remember { mutableStateOf(false) }
     // a PDF waiting on its quality
     var pdfAsking by remember { mutableStateOf<CanvasViewModel.Export?>(null) }
@@ -1270,7 +1270,7 @@ private fun PluginFolderRow(folder: hex.vncvltvred.menrva.core.PluginFolder, vm:
     }
 }
 
-/** Prefs' row switching to the phone interface (Pocket / Full). */
+/** Prefs' row switching to the phone interface (Mini / Full). */
 
 /** A setting on a card named at every step: its label, the one chosen in blue; a tap opens a menu of them. */
 @Composable

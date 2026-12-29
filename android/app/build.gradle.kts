@@ -30,9 +30,9 @@ val appVersion: String = providers.gradleProperty("procraft.version").get()
 val appVersionCode: Int = versionCodeOf(appVersion, "procraft.version", "procraft.versionCode")
 
 // Menrva Mini, a distinct installed app starting on the phone interface.
-// The existing internal pocket directory is retained; new build flags use mini.*.
+// The internal Mini source directory and canonical build flags now use mini.*.
 // Accept old explicit pocket.* flags as a fallback through the naming transition.
-val miniVersions = Properties().apply { file("../../pocket/android/version.properties").reader().use { load(it) } }
+val miniVersions = Properties().apply { file("../../mini/android/version.properties").reader().use { load(it) } }
 fun miniProperty(name: String): String? {
     val oldName = name.replaceFirst("mini.", "pocket.")
     return providers.gradleProperty(name).orNull
@@ -144,7 +144,7 @@ abstract class CargoNdkBuild : DefaultTask() {
 }
 
 /** Copies the phone interface's own package (not the stand-ins it keeps for the app's classes) for the app to compile. */
-abstract class PocketSources : DefaultTask() {
+abstract class MiniSources : DefaultTask() {
     @get:Inject abstract val files: FileSystemOperations
     @get:InputDirectory @get:PathSensitive(PathSensitivity.RELATIVE) abstract val from: DirectoryProperty
     @get:OutputDirectory abstract val outputDir: DirectoryProperty
@@ -152,7 +152,7 @@ abstract class PocketSources : DefaultTask() {
     @TaskAction
     fun copy() {
         files.sync {
-            from(this@PocketSources.from) { include("hex/vncvltvred/menrva/mini/**") }
+            from(this@MiniSources.from) { include("hex/vncvltvred/menrva/mini/**") }
             into(outputDir)
         }
     }
@@ -213,12 +213,12 @@ android {
             versionName = miniVersion
         }
     }
-    // the phone interface's screens (../pocket/android/ui), compiled here with the app rather than
+    // the phone interface's screens (../mini/android/ui), compiled here with the app rather than
     // as their module: that module compiles its own copies of the app's helpers and the core's
-    // bindings, which would be in the app twice. Its code comes in by its package (pocketSources
+    // bindings, which would be in the app twice. Its code comes in by its package (miniSources
     // below: not its stand-ins for the app's own classes), its resources as they are.
     sourceSets.getByName("main") {
-        res.srcDir("../../pocket/android/ui/src/main/res")
+        res.srcDir("../../mini/android/ui/src/main/res")
     }
 
     signingConfigs {
@@ -380,11 +380,13 @@ androidComponents {
         )
         outputDir.set(generated.map { it.dir("bindings/$abiGroup") })
     }
-    val pocketSources = tasks.register<PocketSources>("pocketSourcesShared") {
+    val miniSources = tasks.register<MiniSources>("miniSourcesShared") {
         description = "Copies the phone interface's sources"
-        from.set(rootProject.layout.projectDirectory.dir("../pocket/android/ui/src/main/java"))
-        outputDir.set(generated.map { it.dir("pocket-sources") })
+        from.set(rootProject.layout.projectDirectory.dir("../mini/android/ui/src/main/java"))
+        outputDir.set(generated.map { it.dir("mini-sources") })
     }
+    // The historical task name forwards to the canonical single generator.
+    tasks.register("pocketSourcesShared") { dependsOn(miniSources) }
     val localizedFull = tasks.register<LocalizedResources>("localizedResourcesFullShared") {
         miniEdition.set(false)
         outputDir.set(generated.map { it.dir("localized/full") })
@@ -399,7 +401,7 @@ androidComponents {
     onVariants { variant ->
         val localized = if (variant.productFlavors.any { it.first == "edition" && it.second == "mini" })
             localizedMini else localizedFull
-        variant.sources.java?.addGeneratedSourceDirectory(pocketSources, PocketSources::outputDir)
+        variant.sources.java?.addGeneratedSourceDirectory(miniSources, MiniSources::outputDir)
         variant.sources.jniLibs?.addGeneratedSourceDirectory(cargoBuild, CargoNdkBuild::outputDir)
         variant.sources.java?.addGeneratedSourceDirectory(bindgen, UniffiBindgen::outputDir)
         variant.sources.res?.addGeneratedSourceDirectory(localized, LocalizedResources::outputDir)
@@ -409,7 +411,8 @@ androidComponents {
         val name = variant.name.replaceFirstChar { it.uppercase() }
         tasks.register("cargoBuild$name") { group = "rust"; dependsOn(cargoBuild) }
         tasks.register("uniffiBindgen$name") { group = "rust"; dependsOn(bindgen) }
-        tasks.register("pocketSources$name") { dependsOn(pocketSources) }
+        tasks.register("miniSources$name") { dependsOn(miniSources) }
+        tasks.register("pocketSources$name") { dependsOn(miniSources) }
         tasks.register("localizedResources$name") { dependsOn(localized) }
     }
 }

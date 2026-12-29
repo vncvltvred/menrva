@@ -10,7 +10,7 @@ import org.junit.Test
 class MiniStudioUnitParityTest {
     @Test
     fun miniSizeScatterAndPreviewScaleMatchFullAcrossNormalizedTravel() {
-        val mini = POCKET_STUDIO.flatMap { it.sections }.flatMap { it.rows }
+        val mini = MINI_STUDIO.flatMap { it.sections }.flatMap { it.rows }
             .filterIsInstance<StudioRow.Slider>().associateBy { it.key }
         val full = STUDIO_TABS.flatMap { it.sections }.flatMap { it.controls }
             .filterIsInstance<FullControl.Slider>().associateBy { it.key }

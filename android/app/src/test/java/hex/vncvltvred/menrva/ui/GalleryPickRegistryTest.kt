@@ -139,13 +139,13 @@ class GalleryPickRegistryTest {
     @Test
     fun actualGalleryControlsUseRetainedLaunchDestinationAndFullCloseCarriesItWithoutRecapture() {
         val base = "src/main/java/hex/vncvltvred/menrva"
-        val mini = "../../pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini"
+        val mini = "../../mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini"
         val fullRoot = File("$base/ui/AppRoot.kt").readText()
-        val miniRoot = File("$mini/PocketRoot.kt").readText()
+        val miniRoot = File("$mini/MiniRoot.kt").readText()
         val fullUi = File("$base/ui/GalleryScreen.kt").readText()
-        val miniUi = File("$mini/PocketGalleryScreen.kt").readText()
+        val miniUi = File("$mini/MiniGalleryScreen.kt").readText()
         val fullVm = File("$base/canvas/CanvasViewModel.kt").readText()
-        val miniVm = File("$mini/PocketViewModel.kt").readText()
+        val miniVm = File("$mini/MiniViewModel.kt").readText()
         for (source in listOf(fullRoot, miniRoot)) {
             assertTrue(source.contains("GalleryPickHost(vm.galleryPicks, vm::galleryPicked, vm::galleryPickFailed)"))
         }

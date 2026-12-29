@@ -9,7 +9,7 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
-// Where a plugin's ring panel and its colours and brushes sit (PluginRing.kt; Pocket shows rings too)
+// Where a plugin's ring panel and its colours and brushes sit (PluginRing.kt; Mini shows rings too)
 
 /** How far from the middle a ring's first row runs, and each next one further. */
 private val RingFirst = 62.dp

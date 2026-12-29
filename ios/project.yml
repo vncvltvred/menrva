@@ -496,7 +496,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: hex.vncvltvred.menrva.mini
         PRODUCT_NAME: MenrvaMini
         TARGETED_DEVICE_FAMILY: "1"
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MENRVA_POCKET"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MENRVA_MINI"
       configs:
         Debug:
           ENABLE_TESTABILITY: YES
@@ -504,7 +504,7 @@ targets:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - path: PocketTests
+      - path: MiniTests
         optional: true
     dependencies:
       - target: MenrvaMini
@@ -520,7 +520,7 @@ targets:
     type: bundle.ui-testing
     platform: iOS
     sources:
-      - path: PocketUITests
+      - path: MiniUITests
         optional: true
     dependencies:
       - target: MenrvaMini

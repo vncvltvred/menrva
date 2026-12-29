@@ -1,6 +1,6 @@
 # Legacy brushes
 
-The brushes of ProCraft's earlier versions, before the stock library, as brush set files you can
+Brushes from earlier upstream releases, before the stock library, as brush set files you can
 import. There is a file for each set they first came in.
 
 The app still comes with all of them, in the Legacy set after the stock sets. These files are an
@@ -37,8 +37,8 @@ brushes from the Legacy set, or to share a set with someone.
 
 ## Importing a set
 
-- **Android:** open the `.brushset` file with ProCraft, from a file manager or by sharing it to
-  ProCraft. Or, in the brush library, tap **+**, then **Import from Files**, and pick the file.
+- **Android:** open the `.brushset` file with Menrva, from a file manager or by sharing it to
+  Menrva. Or, in the brush library, tap **+**, then **Import from Files**, and pick the file.
 - **Desktop:** in the brush library, click **+**, then **Import from Files**, and pick the file.
 
 The set goes at the top of the library, under its own name. Importing a set again adds another

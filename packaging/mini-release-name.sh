@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 full="${1:?usage: mini-release-name.sh <resolved full version>}"
 [ "$#" = 1 ] || exit 2
-props="$ROOT/pocket/android/version.properties"
+props="$ROOT/mini/android/version.properties"
 base="$(sed -n 's/^mini\.version=//p' "$props" | tr -d '\r')"
 build="$(sed -n 's/^mini\.versionCode=//p' "$props" | tr -d '\r')"
 a="$(mktemp)"; trap 'rm -f "$a"' EXIT

@@ -43,7 +43,7 @@ import kotlinx.coroutines.CancellationException
  * A panel's picture a plugin draws itself ([panel]), painted op by op in its points, [width] wide (its own width
  * unless the room is less) and as tall as it asks; its images from [image]. Touches on it go back to the plugin
  * ([onTouch]) in its points, with a pen's pressure; the size it is laid out at is told ([onSize]), so the plugin draws
- * for it. Both interfaces show it: the Full one floating, Pocket in a sheet.
+ * for it. Both interfaces show it: the Full one floating, Mini in a sheet.
  */
 @Composable
 fun DrawnPicture(

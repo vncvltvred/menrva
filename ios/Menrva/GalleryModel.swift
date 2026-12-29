@@ -351,10 +351,10 @@ final class GalleryModel {
 
     func reload() {
         publishGalleryEntries(Gallery.store.list(folder: folder))
-        // On iPad an emptied stack closes; Pocket keeps it, unless the stack itself is gone.
+        // On iPad an emptied stack closes; Mini keeps it, unless the stack itself is gone.
         if let opened = openStack, entries.isEmpty {
             var directory = ObjCBool(false)
-            if !MenrvaEdition.isPocket ||
+            if !MenrvaEdition.isMini ||
                 !FileManager.default.fileExists(atPath: opened.dir, isDirectory: &directory) || !directory.boolValue {
                 openStack = nil
                 publishGalleryEntries(Gallery.store.list(folder: nil))
@@ -410,7 +410,7 @@ final class GalleryModel {
             leftStack += 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.flyingBack = nil }
         }
-        if MenrvaEdition.isPocket {
+        if MenrvaEdition.isMini {
             // Old route's hit boxes are not the newly opened stack's geometry.
             thumbAt.removeAll()
             cellAt.removeAll()
@@ -906,7 +906,7 @@ final class GalleryModel {
         newFromPicture(data, at: folder)
     }
 
-    /// Pocket captures the destination before Photos' asynchronous transfer finishes.
+    /// Mini captures the destination before Photos' asynchronous transfer finishes.
     func newFromPicture(_ data: Data?, at destination: String?) {
         guard let data else {
             message = tr("This picture can't be opened.")
@@ -949,7 +949,7 @@ final class GalleryModel {
         guard importShown == nil, exportShown == nil else {
             // The system owns no in-place files here when picked is true: release only
             // its app temporary copies, after any previous work on the serial queue.
-            if MenrvaEdition.isPocket, picked { work.async { urls.forEach { $0.dropPickedCopy() } } }
+            if MenrvaEdition.isMini, picked { work.async { urls.forEach { $0.dropPickedCopy() } } }
             ImportProblem.tell(tr("Another import or an export is still under way. Try again once it has finished."))
             return
         }

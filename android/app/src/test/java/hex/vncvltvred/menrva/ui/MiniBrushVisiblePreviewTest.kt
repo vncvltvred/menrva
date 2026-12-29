@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.dp
 import hex.vncvltvred.menrva.core.BrushInfo
 import hex.vncvltvred.menrva.mini.LibraryBrushPreviewTurns
 import hex.vncvltvred.menrva.mini.LibraryBrushResults
-import hex.vncvltvred.menrva.mini.PocketSize
+import hex.vncvltvred.menrva.mini.MiniSize
 import hex.vncvltvred.menrva.mini.searched
 import hex.vncvltvred.menrva.mini.visibleLibraryBrushPreview
 import java.util.concurrent.CountDownLatch
@@ -78,7 +78,7 @@ class MiniBrushVisiblePreviewTest {
             val state = rememberLazyListState()
             SideEffect { scroll = state }
             val listed = remember(query.value) { searched(rows, query.value) { it.name } }
-            LibraryBrushResults(listed, state, Modifier.size(210.dp, PocketSize.BrushPitch * 2).testTag("mini-brush-results")) { brush, visible ->
+            LibraryBrushResults(listed, state, Modifier.size(210.dp, MiniSize.BrushPitch * 2).testTag("mini-brush-results")) { brush, visible ->
                 val picture = visibleLibraryBrushPreview(
                     visible, owner, brush, revision.intValue, 192u to 64u,
                     prepare = {
@@ -93,7 +93,7 @@ class MiniBrushVisiblePreviewTest {
                     },
                     turns = turns,
                 )
-                Box(Modifier.fillMaxWidth().height(PocketSize.BrushPitch)) {
+                Box(Modifier.fillMaxWidth().height(MiniSize.BrushPitch)) {
                     Text(picture ?: brush.name)
                 }
             }

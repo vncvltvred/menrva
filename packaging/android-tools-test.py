@@ -133,8 +133,8 @@ exit 99
             if ci:
                 assert args == ["--no-daemon", ":app:lintFullRelease", ":app:lintMiniRelease",
                                 ":app:testFullDebugUnitTest", "--rerun", ":app:testMiniDebugUnitTest", "--rerun",
-                                ":pocket-ui:testDebugUnitTest", "--rerun",
-                                "-Pprocraft.abis=x86_64", "-Pprocraft.pocket=true"], args
+                                ":mini-ui:testDebugUnitTest", "--rerun",
+                                "-Pprocraft.abis=x86_64", "-Pprocraft.mini=true"], args
                 assert not (self.workspace / "dist").exists(), "CI staged package output"
             else:
                 assert ":app:assembleFullRelease" in args
@@ -163,14 +163,14 @@ mode = os.environ["MOCK_RECEIPTS"]
 omit = {
     "new-full-method": (":app:testFullDebugUnitTest", "CanvasInfoTextDraftTest"),
     "new-mini-method": (":app:testMiniDebugUnitTest", "ActiveModelThumbnailOwnerTest"),
-    "new-library-method": (":pocket-ui:testDebugUnitTest", "PocketCanvasInfoDiskTest"),
+    "new-library-method": (":mini-ui:testDebugUnitTest", "MiniCanvasInfoDiskTest"),
     "full-camera-method": (":app:testFullDebugUnitTest", "CameraCaptureRegistryTest"),
     "mini-reach-method": (":app:testMiniDebugUnitTest", "MiniCanvasInfoReachTest"),
-    "library-camera-method": (":pocket-ui:testDebugUnitTest", "PocketActionsAddTest"),
+    "library-camera-method": (":mini-ui:testDebugUnitTest", "MiniActionsAddTest"),
 }.get(mode)
 for task, (directory, classes) in tasks.items():
     for index, (name, required) in enumerate(classes.items()):
-        first_library = task == ":pocket-ui:testDebugUnitTest" and index == 0
+        first_library = task == ":mini-ui:testDebugUnitTest" and index == 0
         if first_library and mode == "missing":
             continue
         methods = required.methods[1:] if omit == (task, name.rsplit(".", 1)[1]) else required.methods
@@ -180,8 +180,8 @@ for task, (directory, classes) in tasks.items():
             method = f"{method}[{required.sdk}]" if required.sdk else method
             ET.SubElement(suite, "testcase", classname=name, name=method)
         output = directory
-        if (mode == "new-library-wrong-root" and task == ":pocket-ui:testDebugUnitTest"
-                and name.endswith(".PocketCanvasInfoDiskTest")):
+        if (mode == "new-library-wrong-root" and task == ":mini-ui:testDebugUnitTest"
+                and name.endswith(".MiniCanvasInfoDiskTest")):
             output = tasks[":app:testFullDebugUnitTest"][0]
         path = root / output / f"TEST-{name}.xml"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -195,13 +195,13 @@ PY
         assert self.assembly_marker.is_file(), result.stderr
         assert (result.returncode == 0) == (missing == "none"), (result.stdout, result.stderr)
         if missing == "none":
-            assert ":pocket-ui:testDebugUnitTest" in result.stdout
+            assert ":mini-ui:testDebugUnitTest" in result.stdout
             assert "required named local tests passed in fresh XML" in result.stdout
         else:
             task = {"new-full-method": ":app:testFullDebugUnitTest",
                     "new-mini-method": ":app:testMiniDebugUnitTest",
                     "full-camera-method": ":app:testFullDebugUnitTest",
-                    "mini-reach-method": ":app:testMiniDebugUnitTest"}.get(missing, ":pocket-ui:testDebugUnitTest")
+                    "mini-reach-method": ":app:testMiniDebugUnitTest"}.get(missing, ":mini-ui:testDebugUnitTest")
             assert task in result.stderr, result.stderr
             assert "Android unit receipts refused" in result.stderr, result.stderr
             if missing.endswith("-method"):

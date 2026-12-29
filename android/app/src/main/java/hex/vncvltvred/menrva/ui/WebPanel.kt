@@ -65,7 +65,7 @@ interface WebPanelHost {
  * Every request the page makes is answered through [host] (its assets, the internet it was let reach, or nothing);
  * it goes only to its own pages; `craft.post` reaches the plugin and the plugin's posts reach the page. A new page
  * (another plugin's, panel or file) gets a WebView of its own, and so does a new policy (the network let or taken
- * back), the page loading again under it. Both interfaces show it: the Full one floating, Pocket in a sheet. If the
+ * back), the page loading again under it. Both interfaces show it: the Full one floating, Mini in a sheet. If the
  * page's renderer goes, its WebView goes with it and the panel says the page stopped; the app keeps running.
  */
 @Composable

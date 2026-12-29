@@ -214,7 +214,7 @@ final class GalleryZoomer {
             var cell: CGRect?
             while ContinuousClock.now < until, zoom?.id == z.id {
                 try? await Task.sleep(for: poll)
-                if MenrvaEdition.isPocket {
+                if MenrvaEdition.isMini {
                     if let shown = GalleryModel.shared.thumbAt[dir], !shown.isEmpty {
                         cell = Interface.shared.onWindow(shown)
                         break

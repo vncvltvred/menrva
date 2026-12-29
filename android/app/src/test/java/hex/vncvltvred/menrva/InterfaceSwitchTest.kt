@@ -22,11 +22,11 @@ class InterfaceSwitchTest {
     @Test
     fun each_interface_has_its_own_activity() {
         assertEquals(MainActivity::class.java, InterfaceSwitch.activityFor(InterfaceChoice.FULL))
-        assertEquals(PocketActivity::class.java, InterfaceSwitch.activityFor(InterfaceChoice.PHONE))
+        assertEquals(MiniActivity::class.java, InterfaceSwitch.activityFor(InterfaceChoice.PHONE))
     }
 
     @Test
-    fun prefs_row_is_pocket_or_full_and_only_pocket_leaves_the_full_interface() {
+    fun prefs_row_is_mini_or_full_and_only_mini_leaves_the_full_interface() {
         assertEquals(listOf("Mini", "Full"), InterfaceSwitch.CHOICES)
         assertEquals("Full", InterfaceSwitch.CHOICES[InterfaceSwitch.FULL_ROW])
         assertTrue(InterfaceSwitch.switchPicked(0))
@@ -38,8 +38,8 @@ class InterfaceSwitchTest {
     @Test
     fun each_download_starts_on_its_own_interface() {
         // regular ProCraft on the full interface, Menrva Mini (its own app ID) on the phone's
-        val pocket = context.packageName.startsWith("hex.vncvltvred.menrva.mini")
-        assertEquals(if (pocket) InterfaceChoice.PHONE else InterfaceChoice.FULL, InterfaceSwitch.buildDefault(context))
+        val mini = context.packageName.startsWith("hex.vncvltvred.menrva.mini")
+        assertEquals(if (mini) InterfaceChoice.PHONE else InterfaceChoice.FULL, InterfaceSwitch.buildDefault(context))
     }
 
     @Test
@@ -72,7 +72,7 @@ class InterfaceSwitchTest {
     @Test
     fun a_switch_brings_the_other_interface_forward_with_the_artwork_open() {
         val i = InterfaceSwitch.intentFor(context, InterfaceChoice.PHONE, null, "/data/artworks/a1")
-        assertEquals(PocketActivity::class.java.name, i.component?.className)
+        assertEquals(MiniActivity::class.java.name, i.component?.className)
         assertNull(i.getStringExtra(InterfaceSwitch.OPEN_ARTWORK))
         assertTrue(i.getStringExtra(InterfaceSwitch.ARTWORK_TICKET)?.isNotBlank() == true)
         val replay = Intent(i)
@@ -174,7 +174,7 @@ class InterfaceSwitchTest {
     fun bothActualActivitiesConsumeOnlyTheirEditionTicketAndHandoffLookupIsDirect() {
         val base = "src/main/java/hex/vncvltvred/menrva"
         val full = java.io.File("$base/MainActivity.kt").readText()
-        val mini = java.io.File("$base/PocketActivity.kt").readText()
+        val mini = java.io.File("$base/MiniActivity.kt").readText()
         val gallery = java.io.File("$base/gallery/ArtworkStore.kt").readText()
         assertTrue(full.contains("InterfaceSwitch.takeArtwork(intent, hex.vncvltvred.menrva.core.InterfaceChoice.FULL)"))
         assertTrue(mini.contains("InterfaceSwitch.takeArtwork(intent, hex.vncvltvred.menrva.core.InterfaceChoice.PHONE)"))
@@ -187,18 +187,18 @@ class InterfaceSwitchTest {
     fun the_light_interface_is_one_setting_for_both_interfaces() {
         // the full interface's own preferences file and name for it
         val full = context.getSharedPreferences("interface", android.content.Context.MODE_PRIVATE)
-        val pocketOwn = context.getSharedPreferences("pocket_interface", android.content.Context.MODE_PRIVATE)
+        val miniOwn = context.getSharedPreferences("pocket_interface", android.content.Context.MODE_PRIVATE)
         full.edit().clear().commit()
-        pocketOwn.edit().clear().commit()
+        miniOwn.edit().clear().commit()
         assertEquals("interface", hex.vncvltvred.menrva.mini.SHARED_PREFS_FILE)
         // what the phone interface kept alone before holds until set in the shared file
-        pocketOwn.edit().putBoolean("light_interface", true).commit()
-        assertTrue(hex.vncvltvred.menrva.mini.PocketPrefs(context).lightInterface)
+        miniOwn.edit().putBoolean("light_interface", true).commit()
+        assertTrue(hex.vncvltvred.menrva.mini.MiniPrefs(context).lightInterface)
         // set on the full interface: the phone's reads it
         full.edit().putBoolean("light_interface", false).commit()
-        assertFalse(hex.vncvltvred.menrva.mini.PocketPrefs(context).lightInterface)
+        assertFalse(hex.vncvltvred.menrva.mini.MiniPrefs(context).lightInterface)
         // set on the phone's: the full one's file holds it
-        hex.vncvltvred.menrva.mini.PocketPrefs(context).lightInterface = true
+        hex.vncvltvred.menrva.mini.MiniPrefs(context).lightInterface = true
         assertTrue(full.getBoolean("light_interface", false))
     }
 }

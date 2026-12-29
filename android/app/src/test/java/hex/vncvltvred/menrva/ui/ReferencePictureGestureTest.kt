@@ -182,7 +182,7 @@ class ReferencePictureGestureTest {
     @Test
     fun actualFullAndMiniReferenceOwnersDispatchTheSharedRecognizer() {
         val full = File("src/main/java/hex/vncvltvred/menrva/ui/ReferenceUi.kt").readText()
-        val mini = File("../../pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketReference.kt").readText()
+        val mini = File("../../mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniReference.kt").readText()
         for (source in listOf(full, mini)) {
             val adapter = source.substringAfter("private suspend fun PointerInputScope.pictureGestures(")
             assertTrue(adapter.contains("detectReferencePictureGestures("))
@@ -191,7 +191,7 @@ class ReferencePictureGestureTest {
             assertTrue(adapter.contains("move = if (sizes != null) { before, after, spread -> w.pinch(sizes, before, after, spread) }"))
             assertFalse(adapter.contains("awaitFirstDown("))
         }
-        val module = File("../../pocket/android/ui/build.gradle.kts").readText()
+        val module = File("../../mini/android/ui/build.gradle.kts").readText()
         assertTrue(module.contains("hex/vncvltvred/menrva/ui/ReferenceGestures.kt"))
     }
 }

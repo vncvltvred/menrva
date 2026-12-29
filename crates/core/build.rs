@@ -98,7 +98,7 @@ fn main() {
 }
 
 /// Stops a build given a `version` that the plugins it comes with would refuse to run on (as ProCraft
-/// Pocket's, built with its own lower number, left out every version 2 plugin of them).
+/// Mini's, built with its own lower number, left out every version 2 plugin of them).
 fn runs_bundled_plugins(version: &str) {
     println!("cargo:rerun-if-changed={BUNDLED_PLUGINS}");
     let Ok(bundled) = std::fs::read_dir(BUNDLED_PLUGINS) else { return };

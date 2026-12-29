@@ -74,7 +74,7 @@ class MainActivity : ComponentActivity() {
     /** The language the interface was made in (see [onRestart]). */
     private val language = LanguageFollower(this)
 
-    // Prefs' Pocket / Full: to the phone interface, the artwork that was open (saved and closed) opened there
+    // Prefs' Mini / Full: to the phone interface, the artwork that was open (saved and closed) opened there
     private val phoneSwitcher: (String?) -> Unit = { dir ->
         InterfaceSwitch.switch(this, hex.vncvltvred.menrva.core.InterfaceChoice.PHONE, dir)
     }
@@ -90,7 +90,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val askedNow = InterfaceSwitch.askedNow(intent, savedInstanceState != null)
-        // the phone interface chosen (Prefs' Pocket / Full): it shows instead, handed what this was
+        // the phone interface chosen (Prefs' Mini / Full): it shows instead, handed what this was
         // started with, before anything of the full interface's is made
         if (InterfaceSwitch.chosen(this) == hex.vncvltvred.menrva.core.InterfaceChoice.PHONE) {
             super.onCreate(savedInstanceState)

@@ -49,8 +49,8 @@ internal class InterfaceArtworkHandoff(
 }
 
 /**
- * Which of the app's two interfaces shows, the full one ([MainActivity]) or the phone's, Pocket
- * ([PocketActivity]), and the switch between them (Prefs' Pocket / Full). The choice is the core's,
+ * Which of the app's two interfaces shows, the full one ([MainActivity]) or the phone's, Mini
+ * ([MiniActivity]), and the switch between them (Prefs' Mini / Full). The choice is the core's,
  * kept in the app's folder, so both interfaces read and write the same one; each download starts
  * on its own until one is picked (R.bool.phone_interface_first).
  */
@@ -99,7 +99,7 @@ object InterfaceSwitch {
     /** The activity showing [choice]. */
     fun activityFor(choice: InterfaceChoice): Class<out Activity> = when (choice) {
         InterfaceChoice.FULL -> MainActivity::class.java
-        InterfaceChoice.PHONE -> PocketActivity::class.java
+        InterfaceChoice.PHONE -> MiniActivity::class.java
     }
 
     /**

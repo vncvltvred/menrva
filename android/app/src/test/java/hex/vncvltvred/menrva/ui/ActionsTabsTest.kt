@@ -204,7 +204,7 @@ class ActionsTabsTest {
     }
 
     @Test
-    fun everyPocketTabsNameFitsItsTabInEveryShippedLanguage() {
+    fun everyMiniTabsNameFitsItsTabInEveryShippedLanguage() {
         val sources = hex.vncvltvred.menrva.mini.ActionsTab.entries.map { it.label }
         assertEquals("Plugins", sources.last())
         val words = shippedWords(sources)
@@ -215,10 +215,10 @@ class ActionsTabsTest {
         val laid = layOut(
             words,
             room,
-            style = { _, content -> MaterialTheme(typography = hex.vncvltvred.menrva.mini.PocketTypography, content = content) },
+            style = { _, content -> MaterialTheme(typography = hex.vncvltvred.menrva.mini.MiniTypography, content = content) },
             label = { word, at, done -> hex.vncvltvred.menrva.mini.ActionsTabName(word, Color.White, at, onTextLayout = done) },
         )
-        report("Pocket", laid)
+        report("Mini", laid)
         for (l in laid) {
             assertTrue("${l.tag} ${l.word}: ${l.result.size.width} px in ${l.room} at ${l.size}", l.fits)
             assertTrue(

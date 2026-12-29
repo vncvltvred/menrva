@@ -856,7 +856,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         interfacePrefs.edit().putBoolean(LIGHT_INTERFACE, on).apply()
     }
 
-    /** The plugins, their values kept with the interface settings, and what their page draws: the one store both interfaces use ([PluginStore]), so a switch to Pocket and back keeps them. */
+    /** The plugins, their values kept with the interface settings, and what their page draws: the one store both interfaces use ([PluginStore]), so a switch to Mini and back keeps them. */
     val plugins = PluginStore.plugins(app).also {
         // what app.interface answers plugins while this interface shows
         runCatching { it.setInterface(hex.vncvltvred.menrva.core.PluginInterface.FULL) }
@@ -8639,7 +8639,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     var pickBrushFile: (() -> Unit)? = null
 
     /**
-     * Prefs' Pocket / Full: the switch to the phone interface, given by the activity (an app with
+     * Prefs' Mini / Full: the switch to the phone interface, given by the activity (an app with
      * both); it hears the folder of the artwork that was open, saved and closed first. None given, no row.
      */
     var switchToPhone: ((String?) -> Unit)? = null

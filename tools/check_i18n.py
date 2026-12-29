@@ -43,8 +43,8 @@ APP_CATALOGS = {
 }
 CODE = {
     "android/app/src/main/": {".kt", ".xml"},
-    "pocket/android/app/src/main/": {".kt", ".xml"},
-    "pocket/android/ui/src/main/": {".kt", ".xml"},
+    "mini/android/app/src/main/": {".kt", ".xml"},
+    "mini/android/ui/src/main/": {".kt", ".xml"},
     "desktop/src/": {".rs"},
     "ios/Menrva/": {".swift"},
     "ios/RecentWidget/": {".swift"},
@@ -259,36 +259,121 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT).decode("utf-8")
 
 
+MINI_SOURCE_MOVES = {
+    'android/app/src/main/java/hex/vncvltvred/menrva/MiniActivity.kt': 'android/app/src/main/java/hex/vncvltvred/menrva/PocketActivity.kt',
+    'ios/Menrva/MiniControls.swift': 'ios/Menrva/PocketControls.swift',
+    'ios/Menrva/MiniEdition.swift': 'ios/Menrva/PocketEdition.swift',
+    'ios/Menrva/MiniGallery.swift': 'ios/Menrva/PocketGallery.swift',
+    'ios/Menrva/MiniPluginFileActions.swift': 'ios/Menrva/PocketPluginFileActions.swift',
+    'ios/Menrva/MiniPluginPresentation.swift': 'ios/Menrva/PocketPluginPresentation.swift',
+    'ios/Menrva/MiniResourcePolicy.swift': 'ios/Menrva/PocketResourcePolicy.swift',
+    'ios/Menrva/MiniResourceWitness.swift': 'ios/Menrva/PocketResourceWitness.swift',
+    'ios/Menrva/MiniTouchGate.swift': 'ios/Menrva/PocketTouchGate.swift',
+    'mini/android/ui/src/main/AndroidManifest.xml': 'pocket/android/ui/src/main/AndroidManifest.xml',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/AppLog.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/AppLog.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniAdjust.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketAdjust.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniAnimation.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketAnimation.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniBars.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketBars.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniBrushSwipe.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketBrushSwipe.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniBrushes.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketBrushes.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniCanvasInfo.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketCanvasInfo.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniCanvasScreen.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketCanvasScreen.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniCanvasView.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketCanvasView.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniColours.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketColours.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniCorners.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketCorners.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniCrop.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketCrop.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniCustomCanvas.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketCustomCanvas.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniExport.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketExport.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniGalleryIo.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketGalleryIo.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniGalleryScreen.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketGalleryScreen.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniGestures.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketGestures.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniGlyphs.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketGlyphs.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniGuide.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketGuide.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniInterfaceSwitch.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketInterfaceSwitch.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniKeepBrushes.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketKeepBrushes.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniLayers.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketLayers.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniLayout.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketLayout.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniLibraryAdd.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketLibraryAdd.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniLibraryRename.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketLibraryRename.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniMenus.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketMenus.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniNotice.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketNotice.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniPalettes.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketPalettes.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniPanels.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketPanels.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniPluginColour.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketPluginColour.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniPluginStore.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketPluginStore.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniPlugins.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketPlugins.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniPluginsUi.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketPluginsUi.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniPrefsPages.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketPrefsPages.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniProjection.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketProjection.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniQuickActions.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketQuickActions.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniQuickMenu.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketQuickMenu.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniQuickMenus.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketQuickMenus.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniQuickShape.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketQuickShape.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniReference.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketReference.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniRoot.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketRoot.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniScreens.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketScreens.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniSelection.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketSelection.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniShare.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketShare.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniShareProvider.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketShareProvider.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniSheet.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketSheet.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniSource.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketSource.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniStudioRows.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketStudioRows.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniText.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketText.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniTextUi.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketTextUi.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniTheme.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketTheme.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniThumbCard.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketThumbCard.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniTimeLapse.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketTimeLapse.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniToolCard.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketToolCard.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniTools.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketTools.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniTransform.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketTransform.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniTransformPages.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketTransformPages.kt',
+    'mini/android/ui/src/main/java/hex/vncvltvred/menrva/mini/MiniViewModel.kt': 'pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/PocketViewModel.kt',
+    'mini/android/ui/src/main/res/xml/mini_share_paths.xml': 'pocket/android/ui/src/main/res/xml/pocket_share_paths.xml',
+}
+
 def source_at(base, path):
-    result = subprocess.run(["git", "show", f"{base}:{path}"], cwd=ROOT, capture_output=True, check=False)
-    # Known bijective source moves at the Menrva rebrand and Mini identity change.
-    # Prefer an exact base path. A retained old file means this is a new copy, not a move;
-    # do not let it exempt new literals. Most-specific shared Android prefix goes first.
-    # No fuzzy rename detection or basename-only matching: new phone files still get
-    # checked in full when neither exact path exists at the base.
-    if result.returncode != 0:
-        moved = (
-            ("ios/Menrva/", "ios/ProCraft/"),
-            ("android/app/src/main/java/hex/vncvltvred/menrva/",
-             "android/app/src/main/java/io/github/artcraftandroid/procraft/"),
-            ("pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/",
-             "pocket/android/ui/src/main/java/io/github/artcraftandroid/procraftpocket/"),
-            ("pocket/android/ui/src/main/java/hex/vncvltvred/menrva/",
-             "pocket/android/ui/src/main/java/io/github/artcraftandroid/procraft/"),
+    def read(candidate):
+        return subprocess.run(
+            ["git", "show", f"{base}:{candidate}"], cwd=ROOT, capture_output=True, check=False
         )
-        for current, historical in moved:
-            if path.startswith(current):
-                relative = path.removeprefix(current)
-                if current == "ios/Menrva/" and relative == "MenrvaApp.swift":
-                    relative = "ProCraftApp.swift"
-                previous = historical + relative
-                previous_file = ROOT / previous
-                if not previous_file.exists() and not previous_file.is_symlink():
-                    result = subprocess.run(
-                        ["git", "show", f"{base}:{previous}"], cwd=ROOT, capture_output=True, check=False
-                    )
-                break
-    return result.stdout.decode("utf-8") if result.returncode == 0 else ""
+    result = read(path)
+    if result.returncode == 0:
+        return result.stdout.decode("utf-8")
+    # Exact, enumerated Mini moves. Do not exempt a copy when its predecessor
+    # still exists in the working tree; no fuzzy basename matching.
+    previous = MINI_SOURCE_MOVES.get(path)
+    if previous:
+        previous_file = ROOT / previous
+        if previous_file.exists() or previous_file.is_symlink():
+            return ""
+        result = read(previous)
+        if result.returncode == 0:
+            return result.stdout.decode("utf-8")
+        path = previous
+
+    # Earlier Menrva namespace moves. Most-specific shared Android prefix first.
+    moved = (
+        ("ios/Menrva/", "ios/ProCraft/"),
+        ("android/app/src/main/java/hex/vncvltvred/menrva/",
+         "android/app/src/main/java/io/github/artcraftandroid/procraft/"),
+        ("pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini/",
+         "pocket/android/ui/src/main/java/io/github/artcraftandroid/procraftpocket/"),
+        ("pocket/android/ui/src/main/java/hex/vncvltvred/menrva/",
+         "pocket/android/ui/src/main/java/io/github/artcraftandroid/procraft/"),
+    )
+    for current, historical in moved:
+        if path.startswith(current):
+            relative = path.removeprefix(current)
+            if current == "ios/Menrva/" and relative == "MenrvaApp.swift":
+                relative = "ProCraftApp.swift"
+            candidate = historical + relative
+            candidate_file = ROOT / candidate
+            if not candidate_file.exists() and not candidate_file.is_symlink():
+                result = read(candidate)
+                if result.returncode == 0:
+                    return result.stdout.decode("utf-8")
+            break
+    return ""
 
 
 def without_interpolation(value, language):

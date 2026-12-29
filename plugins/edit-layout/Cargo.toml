@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A plugin for ProCraft: floating panels that snap, fold and dock, and an interface laid out your way"
+description = "A plugin for Menrva: floating panels that snap, fold and dock, and an interface laid out your way"
 
 [lib]
 crate-type = ["cdylib"]

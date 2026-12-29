@@ -25,7 +25,7 @@ import java.util.concurrent.Executors
 
 /**
  * The share sheet's "Save to Gallery": exported pictures and videos written into the device's
- * shared Pictures/ProCraft and Movies/ProCraft, where gallery apps show them, with no storage
+ * shared Pictures/Menrva and Movies/Menrva, where gallery apps show them, with no storage
  * permission from Android 10 (through the media store) and leave to write there before. Shows
  * nothing of its own but a short note of how it went, and stays only to ask that leave: the files
  * are written behind it with the app going on (it took every touch, unseen, while a long video
@@ -124,7 +124,7 @@ class SaveToGalleryActivity : ComponentActivity() {
     companion object {
         private const val EXTRA_PATHS = GallerySaveContract.PATHS
         private const val EXTRA_MIME = GallerySaveContract.MIME
-        private const val FOLDER = "ProCraft"
+        private const val FOLDER = "Menrva"
 
         @Suppress("DEPRECATION")
         private fun sharedFolder(video: Boolean) = if (video) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES

@@ -1,6 +1,6 @@
 # Krita tools
 
-A plugin for ProCraft and ToonCraft (one file, a version 2 plugin naming both in its manifest's
+A plugin for Menrva and ToonCraft (using the historical compatibility IDs) (one file, a version 2 plugin naming both in its manifest's
 `apps`). Its id is still `io.github.artcraftandroid.krita-brushes`, the name it had, so what people
 set comes along. It is two things: Krita's brushes, and Krita's reference pictures on the canvas
 (see [Reference pictures](#reference-pictures)).
@@ -44,7 +44,7 @@ The bounded first importer accepts complete uniform one-dimensional .gih files
 with 2–255 v2 GBR cells, exact shared spacing, and incremental, random or
 pressure-driven tip selection. It retains the original source bytes, applies
 the existing Krita pixel-brush studio, and adds an animated brush alongside
-the ordinary ProCraft static cell imports. With the plugin off, that added row
+the ordinary Menrva static cell imports. With the plugin off, that added row
 uses its original first cell as a static fallback. The optional rgba cells
 stamp their own source colors. It is not GIMP's full paint engine and does not
 infer brush dynamics, mixed dimensions, missing cells, or other formats.
