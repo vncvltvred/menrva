@@ -358,6 +358,21 @@ impl<H: Clone + Eq> Registry<H> {
         self.route(decision)
     }
 
+    /// A fresh unmodified Tab from the actual rendered scope fallback can
+    /// enter the exposed controls. This is not a control's key press; never
+    /// admit an activation, shortcut, IME event or a retained held press.
+    pub(super) fn key_from_fallback(&mut self, stamp: EventStamp, event: KeyDown) -> Route {
+        if !self.current(stamp) {
+            return Route::Consume;
+        }
+        self.cancel();
+        if event.key != Key::Tab || event.modifiers.other || event.held || event.composing || event.shortcut.is_some() {
+            return Route::Consume;
+        }
+        let decision = self.model.enter_from_fallback(stamp, event.modifiers.shift);
+        self.route(decision)
+    }
+
     /// This router never classifies tool/app bindings itself. Only the supplied
     /// typed policy can produce a Shortcut outcome; the host's dispatcher rechecks it.
     pub fn key_down(
@@ -579,6 +594,71 @@ mod tests {
         assert!(registry.binding(CANVAS).is_none());
         assert!(!registry.observe(registry.stamp(), Some(&102), Origin::Pointer));
         assert_eq!(registry.focused(), Some(SEARCH));
+    }
+
+    #[test]
+    fn actual_scope_fallback_tab_enters_first_or_last_enabled_control_without_activating() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        assert_eq!(registry.open_modal(stamp, MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        let stamp = registry.stamp();
+        // No known native control owns the fallback. Ordinary unknown native
+        // observations must remain rejected rather than infer a target.
+        assert_eq!(registry.key_down(stamp, None, "tab", down(Key::Tab), true), Route::Consume);
+        assert_eq!(registry.focused(), Some(APPLY));
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Tab)), Route::Focus(Some(SEARCH)));
+        assert!(registry.binding(SEARCH).is_some_and(|b| b.focus_visible));
+        let reverse = KeyDown { modifiers: Modifiers { shift: true, other: false }, ..down(Key::Tab) };
+        assert_eq!(registry.key_from_fallback(stamp, reverse), Route::Focus(Some(APPLY)));
+        assert!(registry.binding(APPLY).is_some_and(|b| b.focus_visible));
+        assert!(registry.binding(FIRST).is_none());
+        let mut controls = nodes();
+        for c in &mut controls {
+            if c.id == APPLY {
+                c.enabled = false;
+            } else if c.id == SEARCH {
+                c.visible = false;
+            }
+        }
+        assert_eq!(registry.replace_frame(2, controls, handle), Ok(Route::Focus(None)));
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_from_fallback(stamp, reverse), Route::Focus(None));
+        assert_eq!(registry.focused(), None);
+    }
+
+    #[test]
+    fn fallback_traversal_revokes_press_and_rejects_old_owners_or_non_tab_input() {
+        let mut registry = registry();
+        let stamp = registry.stamp();
+        assert_eq!(registry.key_down(stamp, Some(&101), "enter", down(Key::Enter), false), Route::Consume);
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Tab)), Route::Focus(Some(FIRST)));
+        assert_eq!(registry.key_up(stamp, Some(&101), "enter", Key::Enter, Modifiers::default()), Route::Consume);
+        let stale = registry.pointer_or_assistive(stamp, FIRST, Origin::Assistive);
+        assert!(matches!(stale, Route::Activate(_)));
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Space)), Route::Consume);
+        if let Route::Activate(ticket) = stale {
+            assert_eq!(registry.redeem(ticket), None);
+        }
+        for event in [
+            down(Key::Enter),
+            down(Key::Escape),
+            KeyDown { composing: true, ..down(Key::Tab) },
+            KeyDown { held: true, ..down(Key::Tab) },
+            KeyDown { modifiers: Modifiers { shift: false, other: true }, ..down(Key::Tab) },
+            KeyDown { shortcut: Some(Shortcut { scope: ShortcutScope::App, repeatable: false }), ..down(Key::Tab) },
+        ] {
+            assert_eq!(registry.key_from_fallback(stamp, event), Route::Consume);
+            assert_eq!(registry.focused(), Some(FIRST));
+        }
+        assert_eq!(registry.open_modal(stamp, MODAL, Some(APPLY)), Route::Focus(Some(APPLY)));
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Tab)), Route::Consume);
+        assert_eq!(registry.focused(), Some(APPLY));
+        let stamp = registry.stamp();
+        registry.set_active(false);
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Tab)), Route::Consume);
+        registry.set_active(true);
+        assert_eq!(registry.key_from_fallback(stamp, down(Key::Tab)), Route::Consume);
+        assert_eq!(registry.focused(), Some(APPLY));
     }
 
     #[test]

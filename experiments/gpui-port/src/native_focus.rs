@@ -147,21 +147,27 @@ impl NativeFocus {
         if self.awaiting_render {
             return Route::Consume;
         }
-        let actual = self.actual(window, cx);
         let stroke = &event.keystroke;
-        self.registry.key_down(
-            stamp,
-            actual.as_ref(),
-            &stroke.key,
-            KeyDown {
-                key: key(&stroke.key),
-                modifiers: modifiers(stroke.modifiers),
-                held: event.is_held,
-                composing: policy.composing || event.prefer_character_input,
-                shortcut: policy.shortcut,
-            },
-            policy.document_ready,
-        )
+        let input = KeyDown {
+            key: key(&stroke.key),
+            modifiers: modifiers(stroke.modifiers),
+            held: event.is_held,
+            composing: policy.composing || event.prefer_character_input,
+            shortcut: policy.shortcut,
+        };
+        // GPUI exposes Focus for the tracked dialog root itself. Its default
+        // accessibility action can focus this container, not a logical row.
+        // Enter its scope on a real fresh Tab; never treat an unknown,
+        // unrendered or absent native handle as this fallback.
+        if window.focused(cx).as_ref() == Some(&self.fallback) && self.fallback.is_rendered(window) {
+            return if accepts_native_input(window) {
+                self.registry.key_from_fallback(stamp, input)
+            } else {
+                Route::Consume
+            };
+        }
+        let actual = self.actual(window, cx);
+        self.registry.key_down(stamp, actual.as_ref(), &stroke.key, input, policy.document_ready)
     }
 
     pub fn key_up(&mut self, stamp: EventStamp, event: &KeyUpEvent, window: &Window, cx: &App) -> Route {

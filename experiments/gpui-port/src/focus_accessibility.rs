@@ -341,6 +341,17 @@ impl FocusModel {
         Decision::Activate(id)
     }
 
+    /// When the rendered active-scope container itself has native focus,
+    /// traversal enters the scope at its boundary, not at the last logical
+    /// control. The native adapter must first prove actual fallback ownership.
+    pub(crate) fn enter_from_fallback(&mut self, stamp: EventStamp, reverse: bool) -> Decision {
+        if !self.current(stamp) {
+            return Decision::Handled;
+        }
+        self.cancel_activation();
+        self.move_focus(self.boundary(reverse), Origin::Keyboard)
+    }
+
     fn tab(&mut self, reverse: bool) -> Decision {
         let current = self.focused;
         let target = {
