@@ -3010,13 +3010,23 @@ pub mod native {
                 if !link.host.layer_port().is_some_and(|p| Rc::ptr_eq(port, &p.0)) {
                     return false;
                 }
-                let p = port.borrow();
-                p.token == link.token
-                    && p.pane.as_ref().is_some_and(|pane| {
-                        pane.placement == placement
-                            && pane.binding.live(link.token)
-                            && matches!(link.view.accepts_publication(link.token, &pane.binding), Ok(true))
-                    })
+                let result = {
+                    let p = port.borrow();
+                    let Some(pane) = p.pane.as_ref() else { return false };
+                    if p.token != link.token || pane.placement != placement || !pane.binding.live(link.token) {
+                        return false;
+                    }
+                    link.view.accepts_publication(link.token, &pane.binding)
+                };
+                // Fault publication can re-enter the port. Never hold the
+                // observer borrow while deactivating input and the viewport.
+                match result {
+                    Ok(current) => current,
+                    Err(_) => {
+                        link.fault("Layer renderer lost");
+                        false
+                    }
+                }
             }
             fn layer_current(&mut self, port: &Rc<RefCell<Port>>, w: &Window) -> bool {
                 self.dock_plan(w)
@@ -3041,7 +3051,13 @@ pub mod native {
                 if !self.accepts_layers(&port, placement) {
                     port.borrow_mut().hide_layers();
                     let link = self.canvas.as_mut()?;
-                    let binding = link.stage.as_ref()?.publication_binding(&mut link.view).ok()?;
+                    let binding = match link.stage.as_ref()?.publication_binding(&mut link.view) {
+                        Ok(binding) => binding,
+                        Err(_) => {
+                            link.fault("Layer renderer unavailable");
+                            return None;
+                        }
+                    };
                     let next = self.epoch.checked_add(1)?;
                     self.epoch = next;
                     let mut p = port.borrow_mut();
