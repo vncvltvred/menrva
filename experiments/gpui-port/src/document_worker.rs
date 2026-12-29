@@ -1811,14 +1811,14 @@ mod document_tests {
         }
     }
 
-    fn open(worker: &mut Worker) -> Result<SessionToken, String> {
+    fn open<J: Send + 'static, D: Send + 'static>(worker: &mut DocumentWorker<J, D>) -> Result<SessionToken, String> {
         match call(worker, Command::Open(Start::New { width: 24, height: 18 }))? {
             Ok(Event::Opened(token)) => Ok(token),
             _ => Err("expected opened document".into()),
         }
     }
 
-    fn review(worker: &mut Worker) -> Result<Stamp, String> {
+    fn review<J: Send + 'static, D: Send + 'static>(worker: &mut DocumentWorker<J, D>) -> Result<Stamp, String> {
         assert!(matches!(call(worker, Command::BeginRetirement)?, Ok(Event::Draining)));
         assert!(matches!(call(worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
         match call(worker, Command::FinishRetirement)? {
@@ -2379,6 +2379,181 @@ mod document_tests {
         close(&mut worker, stamp)?;
         assert!(source.upgrade().is_none());
         Ok(())
+    }
+
+    #[cfg(all(unix, feature = "native-viewport"))]
+    #[test]
+    #[ignore = "requires an editable GPU and the serial native qualification slot"]
+    fn reviewed_gallery_replacement_waits_for_staging_and_worker_credit() -> Result<(), String> {
+        use crate::{
+            frame_publisher::FrameTask,
+            gallery_view::GalleryView,
+            staging::{InUse, StagingPool},
+            studio_action_host::{self, CursorPolicy},
+            viewport::{Completion, TargetLimits},
+            viewport_runtime::{
+                FrameWake,
+                native::{Receipt, Renderer, Request as Frame, Worker as NativeWorker, retire_presentation},
+            },
+        };
+        use HostWork::{Outstanding, Settled};
+        type Task = FrameTask<CanvasSession>;
+        type OwnerWorker = NativeWorker<Task>;
+        let (_scratch, config) = scratch_config()?;
+        let store = Arc::clone(&config.store);
+        let limits = TargetLimits { max_edge: 65, max_bytes: 65 * 37 * 4 };
+        let pool = StagingPool::new(1, 65 * 37 * 4);
+        let budget = pool.clone();
+        let (factory, mut actions) = studio_action_host::channel();
+        let gpu = menrva_gpu::Gpu::headless().map_err(|e| format!("{e:?}"))?;
+        let mut worker = OwnerWorker::spawn(config, move || {
+            let gpu = gpu.clone();
+            Renderer::<_, Task, _>::new(factory.host(), move || Ok(gpu), limits, budget.clone())
+        })
+        .map_err(|e| e.to_string())?;
+        let snapshot = |worker: &mut OwnerWorker| match call(worker, Command::Snapshot)? {
+            Ok(Event::Snapshot(s)) => Ok(s),
+            _ => Err("missing worker snapshot".to_string()),
+        };
+        let save = |worker: &mut OwnerWorker, stamp| {
+            let dest = store.capture_new_artwork_destination(None).ok_or("no scratch destination")?;
+            match call(worker, Command::Save(stamp, Save::As(dest), Settled))? {
+                Ok(Event::Saved(SaveResult::Saved { directory, stamp })) => Ok((directory, stamp)),
+                _ => Err("scratch save failed".to_string()),
+            }
+        };
+        // Prepare a distinct target through the same owner, before binding the current document.
+        let first = open(&mut worker)?;
+        let initial = review(&mut worker)?;
+        let (target, saved) = save(&mut worker, initial)?;
+        let other = Next::Replace(Start::New { width: 16, height: 12 });
+        let Ok(Event::Committed { stamp, next: Some(old) }) =
+            call(&mut worker, Command::Commit(saved, Leave::OnlyIfClean, other, Settled))?
+        else {
+            return Err("no current document".into());
+        };
+        assert_eq!(stamp, saved);
+        assert_ne!(first, old);
+        let choose = || -> Result<_, String> {
+            let mut gallery = GalleryView::reviewed_rows(store.root());
+            let listing = gallery.refresh().read();
+            assert!(gallery.publish(listing));
+            while let Some(job) = gallery.next_thumbnail() {
+                assert!(gallery.publish_thumbnail(job.read()));
+            }
+            let key = gallery.rows().find(|row| row.artwork.dimensions() == (24, 18)).ok_or("missing target")?.token;
+            assert!(gallery.select(&key));
+            let row = gallery.take_open(&key).map_err(|_| "missing row review")?;
+            assert_eq!(row.reviewed_path(), Some(target.as_str()));
+            Ok(row)
+        };
+        let mut view = NativeViewport::new().map_err(|e| format!("{e:?}"))?;
+        let mut bind = |worker: &mut OwnerWorker, view: &mut NativeViewport, token| -> Result<_, String> {
+            let Ok(Event::Frame(Receipt::Bound { token: bound, session, binding })) =
+                call(worker, Command::Frame(Frame::bind(token)))?
+            else {
+                return Err("native bind failed".into());
+            };
+            assert_eq!(bound, token);
+            assert!(actions.attach(token, &session, CursorPolicy::Hidden));
+            view.attach(Some(*binding)).map_err(|e| format!("{e:?}"))?;
+            let witness = view.publication_binding(token, &session).map_err(|e| format!("{e:?}"))?;
+            assert!(witness.live(token));
+            Ok((session, witness))
+        };
+        let draw = |worker: &mut OwnerWorker, view: &mut NativeViewport, token| -> Result<_, String> {
+            let bounds =
+                gpui::Bounds::new(gpui::point(gpui::px(0.), gpui::px(0.)), gpui::size(gpui::px(37.), gpui::px(23.)));
+            view.resize(bounds, 1.).map_err(|e| format!("{e:?}"))?.ok_or("missing layout")?;
+            let job = view.begin().map_err(|e| format!("{e:?}"))?.ok_or("missing draw")?;
+            let ticket = job.ticket();
+            let Ok(Event::Frame(Receipt::Finished { token: got, delivery })) =
+                call(worker, Command::Frame(Frame::draw(token, job)))?
+            else {
+                return Err("missing renderer delivery".into());
+            };
+            assert_eq!(got, token);
+            assert_eq!(pool.in_use(), InUse { frames: 1, bytes: 37 * 23 * 4 });
+            Ok((ticket, delivery))
+        };
+
+        let (original, witness) = bind(&mut worker, &mut view, old)?;
+        let active = snapshot(&mut worker)?;
+        let (current, _) = save(&mut worker, active.stamp)?;
+        assert_ne!(current, target);
+        // The worker receipt has returned, but its real readback still owns the only staging lease.
+        let (prior, late) = draw(&mut worker, &mut view, old)?;
+        let stamp = review(&mut worker)?;
+        let before = snapshot(&mut worker)?;
+        assert_eq!(before.stamp, stamp);
+        assert_eq!(stamp.token(), old);
+        assert!(view.accepts_publication(old, &witness).map_err(|e| format!("{e:?}"))?);
+        assert_eq!(before.directory.as_deref(), Some(current.as_str()));
+        assert!(!before.dirty);
+        let retired = retire_presentation(&mut view, &pool, old, &original).map_err(|e| format!("{e:?}"))?;
+        assert!(!witness.live(old));
+        assert_eq!(worker.pending(), 0);
+        assert_eq!(pool.in_use(), InUse { frames: 1, bytes: 37 * 23 * 4 });
+        assert_eq!(retired.work(&worker), Outstanding);
+        let blocked = worker.ticket();
+        assert_eq!(worker.submit_gallery_open(blocked, &before, choose()?, &retired), Err(Refusal::Busy));
+        assert_eq!(worker.ticket(), blocked);
+        assert_eq!(view.publish(late).map_err(|e| format!("{e:?}"))?, Completion::Stale);
+        assert_eq!(pool.in_use(), InUse { frames: 0, bytes: 0 });
+        assert_eq!(retired.work(&worker), Settled);
+
+        // Separately, an unread reply blocks handoff with a completely empty pool.
+        let deliver = worker.link.hold_next();
+        let pending = worker.ticket();
+        worker.submit(pending, Command::Snapshot).map_err(|(e, _)| format!("{e:?}"))?;
+        deliver()?;
+        assert_eq!(worker.pending(), 1);
+        assert_eq!(retired.work(&worker), Outstanding);
+        let blocked = worker.ticket();
+        assert_eq!(worker.submit_gallery_open(blocked, &before, choose()?, &retired), Err(Refusal::Busy));
+        assert_eq!(worker.ticket(), blocked);
+        let Ok(Event::Snapshot(reviewed)) = receive(&mut worker, pending)? else {
+            return Err("lost the original pending reply".into());
+        };
+        assert_eq!(reviewed.stamp, stamp);
+        assert!(original.strong_count() > 0);
+        assert_eq!(retired.work(&worker), Settled);
+        let issued = worker.ticket();
+        worker.submit_gallery_open(issued, &reviewed, choose()?, &retired).map_err(|e| format!("{e:?}"))?;
+        let Ok(Event::Committed { stamp: accepted, next: Some(next) }) = receive(&mut worker, issued)? else {
+            return Err("missing reviewed replacement".into());
+        };
+        assert_eq!(accepted, stamp);
+        assert_ne!(next, old);
+        assert_ne!(next, first);
+        assert_eq!(worker.ticket().generation(), Some(next));
+        assert_eq!(retired.work(&worker), Outstanding);
+        assert_eq!(original.strong_count(), 0);
+        drop(retired);
+        let fresh = worker.ticket();
+        assert!(matches!(
+            Frame::bind(old).submit(&mut worker, fresh, &mut FrameWake::new(next)),
+            Err((Refusal::Stale, _))
+        ));
+        assert_eq!(worker.ticket(), fresh);
+        let (source, new_binding) = bind(&mut worker, &mut view, next)?;
+        assert!(!source.ptr_eq(&original));
+        let loaded = snapshot(&mut worker)?;
+        assert_eq!(loaded.stamp.token(), next);
+        assert_eq!(loaded.directory.as_deref(), Some(target.as_str()));
+        assert_eq!((loaded.width, loaded.height), (24, 18));
+        assert!(!loaded.dirty);
+        let (ticket, reply) = draw(&mut worker, &mut view, next)?;
+        assert_ne!(ticket, prior);
+        assert_eq!(view.publish(reply).map_err(|e| format!("{e:?}"))?, Completion::Accepted);
+        assert!(view.acknowledged_receipt().is_none());
+        let stamp = review(&mut worker)?;
+        let done = retire_presentation(&mut view, &pool, next, &source).map_err(|e| format!("{e:?}"))?;
+        assert!(!new_binding.live(next));
+        assert_eq!(done.work(&worker), Settled);
+        let close = Command::Commit(stamp, Leave::OnlyIfClean, Next::Close, done.work(&worker));
+        assert!(matches!(call(&mut worker, close)?, Ok(Event::Committed { stamp: got, next: None }) if got == stamp));
+        stop(&mut worker)
     }
 
     #[cfg(unix)]
