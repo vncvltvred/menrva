@@ -132,3 +132,6 @@ pub mod layer_controller;
 pub mod workspace_pointer_bridge;
 
 pub mod mounted_panel_focus;
+
+#[cfg(all(feature = "core-adapter", target_os = "linux"))]
+pub mod gallery_owner;
