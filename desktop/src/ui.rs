@@ -1203,7 +1203,7 @@ impl Interface {
             // Passive badge, within the existing actual button, no overlay hit target.
             let badge =
                 Rect::from_center_size(r.center_bottom() - egui::vec2(0.0, 5.0), egui::vec2(r.width().min(36.0), 10.0));
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("live oil badge")));
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("live oil badge")));
             p.rect_filled(badge, 2.0, Color32::from_rgb(36, 24, 18));
             p.text(
                 badge.center(),
@@ -4704,7 +4704,7 @@ impl Interface {
             let bars = prior.as_ref().map(|s| s.bars.as_str()).or(self.prefs.bar_layout.as_deref());
             self.floating = crate::floating_panels::Floating::kept(panels, self.prefs.floating);
             self.bars = crate::edit_layout::kept_bars(bars);
-            self.side_bar_shown = prior.map_or(true, |s| s.sidebar);
+            self.side_bar_shown = prior.is_none_or(|s| s.sidebar);
             self.colours.set_workspace_float(self.legacy_colour_float.take().unwrap_or((None, false)));
         }
         self.floating.follow_workspace(&self.prefs.plugins, self.workspaces.selected().native());
@@ -8586,10 +8586,7 @@ mod tests {
         let layer = w.session.layers().into_iter().find(|l| l.current).unwrap().id;
         let raw = w.session.copy_layer_contents(layer).unwrap().rgba;
         let pixel = [(expected >> 16) as u8, (expected >> 8) as u8, expected as u8, 255];
-        assert!(
-            raw.as_chunks::<4>().0.iter().any(|p| *p == pixel),
-            "actual opaque exact selected color on painted native layer"
-        );
+        assert!(raw.as_chunks::<4>().0.contains(&pixel), "actual opaque exact selected color on painted native layer");
         assert!(w.session.edits() > initial);
         assert_eq!(w.steps(), (true, false));
         assert!(w.session.undo().is_some());

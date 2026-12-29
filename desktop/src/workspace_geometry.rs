@@ -1,6 +1,7 @@
 //! Proposed desktop-only studio shell geometry and quiet chrome tokens.
 //! Pure logical-point planning; no artwork, plugin, named layout or input state.
 /// Stable workspace intent is separate from the persisted layout snapshots.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelIntent {
     Layers,
@@ -12,12 +13,14 @@ pub enum PanelIntent {
     TextAndShape,
     None,
 }
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BottomIntent {
     None,
     PaletteHistory,
     AnimationTimeline,
 }
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Descriptor {
     pub key: &'static str,
@@ -35,6 +38,7 @@ pub struct Descriptor {
     pub right_dock: (f32, f32),
     pub bottom_deck: (f32, f32),
 }
+#[cfg(test)]
 pub const DESCRIPTORS: [Descriptor; 10] = [
     Descriptor {
         key: "studio",
@@ -187,12 +191,14 @@ pub const DESCRIPTORS: [Descriptor; 10] = [
         bottom_deck: (0., 0.),
     },
 ];
+#[cfg(test)]
 pub fn descriptor(key: &str) -> Option<Descriptor> {
     DESCRIPTORS.iter().copied().find(|d| d.key == key)
 }
 
 /// Native caller supplies actual visible/admitted owners, never just selected
 /// workspace id. No timeline, reference or palette shelf is assumed present.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenContext {
     pub primary_open: bool,
@@ -201,6 +207,7 @@ pub struct OpenContext {
     pub palette_history_open: bool,
     pub model_open: bool,
 }
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -208,6 +215,7 @@ pub struct Rect {
     pub w: f32,
     pub h: f32,
 }
+#[cfg(test)]
 impl Rect {
     pub fn right(self) -> f32 {
         self.x + self.w
@@ -219,6 +227,7 @@ impl Rect {
         Self { x: width - self.right(), ..self }
     }
 }
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plan {
     pub requested: &'static str,
@@ -240,6 +249,7 @@ pub struct Plan {
     pub bottom_deck: Option<Rect>,
     pub canvas: Rect,
 }
+#[cfg(test)]
 impl Plan {
     /// Logical-point geometry only; translate origin to actual content_rect
     /// and multiply by pixels_per_point exactly once at the native boundary.
@@ -247,15 +257,18 @@ impl Plan {
         [self.canvas.x, self.canvas.y, width - self.canvas.right(), height - self.canvas.bottom()]
     }
 }
+#[cfg(test)]
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect { x, y, w, h }
 }
+#[cfg(test)]
 fn area(x: f32, y: f32, w: f32, h: f32) -> Option<Rect> {
     (w > 0. && h > 0.).then_some(rect(x, y, w, h))
 }
 /// Closed logical-point partition with no overlapping reserved panels. This is
 /// a proposed built-in shell, not an encoder of legacy/plugin layouts. For
 /// custom docks, use the actual PanelLayout insets instead (never double count).
+#[cfg(test)]
 pub fn plan(key: &str, width: f32, height: f32, ui_scale: f32, mirrored: bool, open: OpenContext) -> Option<Plan> {
     if !width.is_finite()
         || !height.is_finite()

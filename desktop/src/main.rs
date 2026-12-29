@@ -319,9 +319,7 @@ impl Importing {
         };
         let picture_target = if roles.contains(&Kind::Picture) {
             let candidates = owners(false);
-            if candidates.is_empty() {
-                None
-            } else if attach_pictures == Some(false) {
+            if candidates.is_empty() || attach_pictures == Some(false) {
                 None
             } else if candidates.len() == 1 && attach_pictures == Some(true) {
                 candidates.first().copied()

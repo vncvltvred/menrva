@@ -3048,7 +3048,10 @@ mod tests {
             assert_eq!(self.library.highlighted, highlighted, "actual selected row");
             assert!(self.library.wanted.is_empty() && self.library.drawing.is_none());
             assert_eq!(old.len(), (Self::SIZE.0 * Self::SIZE.1 * 4) as usize);
-            assert!(old.chunks_exact(4).filter(|p| *p != &old[..4]).count() > 10_000, "nonblank actual panel");
+            assert!(
+                old.as_chunks::<4>().0.iter().filter(|p| *p != &old[..4]).count() > 10_000,
+                "nonblank actual panel"
+            );
             assert!(
                 old == new,
                 "native interface pixels differ at byte {:?}",
@@ -3148,7 +3151,7 @@ mod tests {
             assert_eq!(work.editors, 0);
             assert!(open.library.wanted.is_empty() && open.library.drawing.is_none());
             assert_eq!(old.len(), (size.0 * size.1 * 4) as usize);
-            assert!(old.chunks_exact(4).filter(|p| *p != &old[..4]).count() > 10_000);
+            assert!(old.as_chunks::<4>().0.iter().filter(|p| *p != &old[..4]).count() > 10_000);
             assert!(
                 old == new,
                 "native rendered set-list bytes differ at {:?}",

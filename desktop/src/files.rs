@@ -1227,6 +1227,7 @@ pub fn png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 /// A PNG's pixels, straight RGBA.
+#[cfg(test)]
 pub fn read_png(path: &Path) -> Result<ThumbnailImage, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
@@ -2097,10 +2098,10 @@ pub fn share_native_backup(source: crate::gallery::ReviewedArtwork, card: &mut c
             progress.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed)
         });
         exporting.ended(result.is_ok());
-        if let Err(e) = result {
-            if !exporting.cancelled() {
-                tell_later(tr("Can't make native backup"), &e.to_string());
-            }
+        if let Err(e) = result
+            && !exporting.cancelled()
+        {
+            tell_later(tr("Can't make native backup"), &e.to_string());
         }
     });
 }
@@ -2388,13 +2389,13 @@ fn write_gallery_pdf(
     place_written(vec![staged], cancelled())
 }
 
+#[cfg(test)]
+type ExportOpenedHook = Arc<dyn Fn(&OpenToExport) + Send + Sync>;
+
 /// The gallery's artwork being written for a share, opened just for it, so the card's Cancel
 /// reaches it (it stopped only between artworks, the one being written going on to its end).
 #[derive(Clone, Default)]
-struct OpenToExport(
-    Arc<std::sync::Mutex<(Option<Arc<CanvasSession>>, bool)>>,
-    #[cfg(test)] Option<Arc<dyn Fn(&Self) + Send + Sync>>,
-);
+struct OpenToExport(Arc<std::sync::Mutex<(Option<Arc<CanvasSession>>, bool)>>, #[cfg(test)] Option<ExportOpenedHook>);
 
 impl OpenToExport {
     /// The artwork being written now (none: it is closed); one opened after a Cancel stops at once.
@@ -2481,6 +2482,8 @@ fn write_artwork_open(
 /// format ([`crate::prefs::DRAG_FORMATS`]).
 pub const DRAG_FORMATS: [Format; 5] = [Format::Procraft, Format::Psd, Format::Jpeg, Format::Png, Format::Tiff];
 
+type DragKey = ((u64, [u8; 16]), (i64, i64));
+
 /// Exact local identity of a drag's reserved directory or completed file. Keep handles alive
 /// until cancellation or hand-off so their underlying identifiers cannot be recycled meanwhile.
 #[derive(PartialEq, Eq)]
@@ -2545,7 +2548,7 @@ impl DragStamp {
 }
 
 #[cfg(unix)]
-fn drag_key(file: &std::fs::File) -> std::io::Result<((u64, [u8; 16]), (i64, i64))> {
+fn drag_key(file: &std::fs::File) -> std::io::Result<DragKey> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = file.metadata()?;
     if meta.ino() == 0 {
@@ -2556,7 +2559,7 @@ fn drag_key(file: &std::fs::File) -> std::io::Result<((u64, [u8; 16]), (i64, i64
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn drag_key(file: &std::fs::File) -> std::io::Result<((u64, [u8; 16]), (i64, i64))> {
+fn drag_key(file: &std::fs::File) -> std::io::Result<DragKey> {
     use std::os::windows::io::AsRawHandle as _;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
@@ -2589,7 +2592,7 @@ fn drag_key(file: &std::fs::File) -> std::io::Result<((u64, [u8; 16]), (i64, i64
 }
 
 #[cfg(not(any(unix, windows)))]
-fn drag_key(_: &std::fs::File) -> std::io::Result<((u64, [u8; 16]), (i64, i64))> {
+fn drag_key(_: &std::fs::File) -> std::io::Result<DragKey> {
     Err(std::io::Error::other("drag identity unavailable")) // i18n: literal — internal custody diagnostic
 }
 
@@ -4467,8 +4470,8 @@ the run before's line
         let bytes = serde_json::to_vec(&different).unwrap();
         let written = bytes.clone();
         let changed = marker.clone();
-        let mut open = OpenToExport::default();
-        open.1 = Some(Arc::new(move |_| std::fs::write(&changed, &written).unwrap()));
+        let open =
+            OpenToExport(Default::default(), Some(Arc::new(move |_| std::fs::write(&changed, &written).unwrap())));
         let result = write_gallery_artworks(
             review.into_artworks().zip([ExportTarget::chosen(output.clone())]).collect(),
             Format::Png,

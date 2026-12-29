@@ -885,11 +885,11 @@ impl TextEditor {
             Weight::Regular,
             argb(SHEET_INK),
         );
-        if ui.interact(words.expand(8.0), ui.scope_id().with("edit style"), Sense::click()).clicked() {
-            if session.text_style_begin() {
-                self.style_open = true;
-                self.style_expanded = false;
-            }
+        if ui.interact(words.expand(8.0), ui.scope_id().with("edit style"), Sense::click()).clicked()
+            && session.text_style_begin()
+        {
+            self.style_open = true;
+            self.style_expanded = false;
         }
         None
     }

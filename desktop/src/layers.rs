@@ -1247,12 +1247,10 @@ impl Layers {
         }
         if self.deleting_shared.show(ctx, look) == Some(Answer::Action)
             && let Some(id) = self.shared_going.take()
+            && (session.layer_destructive_locked(id)
+                || (!session.delete_layer(id) && session.layer_destructive_locked(id)))
         {
-            if session.layer_destructive_locked(id)
-                || (!session.delete_layer(id) && session.layer_destructive_locked(id))
-            {
-                self.locked.tell(tr("Locked layer selection"), tr(LOCKED_DELETE), Some(&icons::PAGE_LOCKED));
-            }
+            self.locked.tell(tr("Locked layer selection"), tr(LOCKED_DELETE), Some(&icons::PAGE_LOCKED));
         }
         self.locked.show(ctx, look);
         #[cfg(test)]

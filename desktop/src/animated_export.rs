@@ -926,8 +926,8 @@ mod tests {
         assert_eq!(session.animation_frame_count(), 2);
         let ordinary_frames: Vec<Vec<u8>> =
             (0..2).map(|i| session.animation_frame(i, false, 0).unwrap().rgba).collect();
-        assert!(ordinary_frames[0].chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
-        assert!(ordinary_frames[1].chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+        assert!(ordinary_frames[0].as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
+        assert!(ordinary_frames[1].as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]));
 
         let source = AnimationSource::capture(&session);
         let other = CanvasSession::new(24, 24);

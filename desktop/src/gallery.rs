@@ -389,7 +389,7 @@ impl ReviewedArtwork {
 /// A native drag moves the original title/directory pins and the source
 /// stamp captured when the artwork lifted into the actual export worker.
 pub struct ReviewedDragOut {
-    artwork: ReviewedArtwork,
+    artwork: Box<ReviewedArtwork>,
     title: crate::trash::ReviewedCardTitle,
 }
 
@@ -674,7 +674,7 @@ impl DrawnCells {
     }
 
     fn iter(&self) -> impl DoubleEndedIterator<Item = (&GalleryEntry, &Rect)> + '_ {
-        self.cells.iter().map(|(index, cell)| (&self.entries[*index], cell))
+        self.cells.iter().filter_map(|(index, cell)| self.entries.get(*index).map(|entry| (entry, cell)))
     }
 
     fn clear(&mut self) {
@@ -1086,6 +1086,7 @@ impl Gallery {
 
     /// The artwork whose cell is under window point `at`, as last drawn (a stack's: none): where
     /// layers held over the gallery open.
+    #[cfg(test)]
     pub fn artwork_at(&self, at: egui::Pos2) -> Option<String> {
         self.drawn_cells.iter().find(|(_, r)| r.contains(at)).and_then(|(e, _)| match e {
             GalleryEntry::Artwork { artwork } => Some(artwork.dir.clone()),
@@ -1574,11 +1575,7 @@ impl Gallery {
     }
 
     fn act(&mut self, action: SelectAction) {
-        if action == SelectAction::More {
-            self.more_open = !self.more_open;
-            return;
-        }
-        if !self.can(action) {
+        if action != SelectAction::More && !self.can(action) {
             return;
         }
         if action == SelectAction::Share && !Arc::ptr_eq(&self.drawn_cells.entries, &self.entries) {
@@ -1589,16 +1586,18 @@ impl Gallery {
             self.more_open = false;
             return;
         }
-        let pick = self.pick();
         match action {
+            SelectAction::More => self.more_open = !self.more_open,
             // the first stack picked takes in the rest; with none, a new stack
-            SelectAction::Stack => self.stack_selection(pick.dirs),
+            SelectAction::Stack => self.stack_selection(self.pick().dirs),
             SelectAction::Preview => {
+                let pick = self.pick();
                 self.more_open = false;
                 self.preview = Some((pick.artworks, 0, false, 0.0));
             }
             // a stack whole, beside itself
             SelectAction::Duplicate => {
+                let pick = self.pick();
                 if let Some(sources) = self.capture_reviewed_rows(pick.dirs, |dir| self.delete_picks.get(dir).cloned())
                 {
                     self.duplicate(sources);
@@ -1608,6 +1607,7 @@ impl Gallery {
                 }
             }
             SelectAction::Delete => {
+                let pick = self.pick();
                 if let Some(offer) = self.capture_delete(pick.dirs, |dir| self.delete_picks.get(dir).cloned()) {
                     self.delete_offer = offer;
                     self.alert.open(&pick.delete_title, &pick.delete_message, tr("Delete"), Some(&icons::TRASH));
@@ -1615,9 +1615,9 @@ impl Gallery {
                     self.refused_delete_offer();
                 }
             }
-            SelectAction::More => unreachable!("handled without materializing a pick"),
             // several go into one PDF, named after the stack they are in (or the one picked alone)
             SelectAction::Share => {
+                let pick = self.pick();
                 let alone = match pick.dirs.as_slice() {
                     [one] => self.entries.iter().find_map(|e| match e {
                         GalleryEntry::Stack { dir, name, .. } if dir == one => Some(name.clone()),
@@ -2925,8 +2925,10 @@ impl Gallery {
             if !self.lifted_owner.as_ref()?.still_current(&self.store) {
                 return None;
             }
-            let review =
-                ReviewedDragOut { artwork: self.lifted_drag_export.take()?, title: self.lifted_onto_source.take()? };
+            let review = ReviewedDragOut {
+                artwork: Box::new(self.lifted_drag_export.take()?),
+                title: self.lifted_onto_source.take()?,
+            };
             review.still_current().then_some(review)
         })();
         self.lifted = None;
@@ -2948,7 +2950,7 @@ impl Gallery {
         let GalleryEntry::Artwork { artwork } = entry else { return None };
         let title = self.review_drawn_card(entry)?;
         let artwork = ReviewedArtwork::from_lift(artwork, &title)?;
-        Some(ReviewedDragOut { artwork, title })
+        Some(ReviewedDragOut { artwork: Box::new(artwork), title })
     }
 
     fn finish_onto_drop(
@@ -5676,8 +5678,9 @@ fn decode_gallery_thumbnail(mut file: std::fs::File) -> Result<Option<egui::Colo
     }
     // Bounded compressed scratch: do not allow a growing file to expand this read.
     let mut encoded = vec![0u8; len];
-    encoded[..header.len()].copy_from_slice(&header);
-    file.read_exact(&mut encoded[header.len()..]).map_err(|_| ())?;
+    let (prefix, rest) = encoded.split_at_mut_checked(header.len()).ok_or(())?;
+    prefix.copy_from_slice(&header);
+    file.read_exact(rest).map_err(|_| ())?;
     // Probe a single byte without growing the bounded allocation.
     let mut extra = [0u8; 1];
     match file.read_exact(&mut extra) {
@@ -6898,8 +6901,8 @@ mod tests {
         assert_ne!(b_id, shown.gallery.cell_widget_ids[&c]);
         let b_entry = shown.gallery.entries.iter().find(|e| entry_dir(e) == b.as_str()).unwrap();
         assert_ne!(
-            gallery_cell_id(Id::new("test"), "root A", b_entry, None),
-            gallery_cell_id(Id::new("test"), "root B", b_entry, None)
+            gallery_cell_id(Id::unique("test"), "root A", b_entry, None),
+            gallery_cell_id(Id::unique("test"), "root B", b_entry, None)
         );
         shown.ctx.memory_mut(|m| m.request_focus(b_id));
         let enter = || key_tap(egui::Key::Enter, egui::Modifiers::NONE);
@@ -7044,7 +7047,7 @@ mod tests {
         };
         let (a, b) = (child("A"), child("B"));
         let cell = shown.gallery.drawn_cells.iter().find(|(e, _)| entry_dir(e) == a).map(|(_, c)| *c).unwrap();
-        let distance = (cell.center().x - 8.0).min(120.0).max(30.0);
+        let distance = (cell.center().x - 8.0).clamp(30.0, 120.0);
         shown.drag(cell.center(), vec2(-distance, 0.0));
         shown.settle();
         assert_eq!(shown.gallery.swiped.as_deref(), Some(a.as_str()));
@@ -7636,8 +7639,11 @@ mod tests {
             assert!(Arc::ptr_eq(&drawn.entries, &root_snapshot));
             let (entry, cell) = drawn.iter().find(|(e, _)| entry_dir(e) == stack).unwrap();
             assert!(std::ptr::eq(entry, &root_snapshot[0]));
-            let GalleryEntry::Stack { artworks, .. } = entry else { panic!("expected stack") };
-            let GalleryEntry::Stack { artworks: source, .. } = &root_snapshot[0] else { unreachable!() };
+            let (GalleryEntry::Stack { artworks, .. }, GalleryEntry::Stack { artworks: source, .. }) =
+                (entry, &root_snapshot[0])
+            else {
+                panic!("expected stack")
+            };
             assert_eq!(artworks.len(), 4098);
             assert!(
                 std::ptr::eq(artworks.as_ptr(), source.as_ptr()),
@@ -7781,7 +7787,7 @@ mod tests {
             shown.page(Vec::new());
             let cell = *shown.gallery.drawn_cells.iter().find(|(entry, _)| entry_dir(entry) == red).unwrap().1;
             shown.click(Gallery::thumb_box(cell).center());
-            assert_eq!(shown.gallery.picked, [red.clone()]);
+            assert_eq!(shown.gallery.picked, std::slice::from_ref(&red));
             shown.page(Vec::new());
         };
         let share = |shown: &mut Shown| {
@@ -9161,7 +9167,7 @@ mod tests {
             shown.gallery.begin_selecting();
             shown.frame(Vec::new());
             shown.click(cell_of(shown).center());
-            assert_eq!(shown.gallery.picked, [a.clone()]);
+            assert_eq!(shown.gallery.picked, std::slice::from_ref(&a));
         };
         let open_swipe = |shown: &mut Shown| {
             shown.frame(Vec::new());
@@ -9853,8 +9859,8 @@ mod tests {
         assert!(!std::path::Path::new(&a).exists());
         shown.gallery.refresh();
         assert!(shown.gallery.selecting);
-        assert_eq!(shown.gallery.picked, [b.clone()]);
-        assert_eq!(shown.gallery.pick().dirs, [b.clone()]);
+        assert_eq!(shown.gallery.picked, std::slice::from_ref(&b));
+        assert_eq!(shown.gallery.pick().dirs, std::slice::from_ref(&b));
 
         // The same folder returns to exactly its former path. A previously
         // hidden pick cannot reappear without a new visible user gesture.
@@ -9863,8 +9869,8 @@ mod tests {
         shown.gallery.refresh();
         shown.frame(Vec::new());
         assert!(shown.gallery.selecting);
-        assert_eq!(shown.gallery.picked, [b.clone()]);
-        assert_eq!(shown.gallery.pick().dirs, [b.clone()]);
+        assert_eq!(shown.gallery.picked, std::slice::from_ref(&b));
+        assert_eq!(shown.gallery.pick().dirs, std::slice::from_ref(&b));
         shown.click(cell_of(&shown, &a));
         assert_eq!(shown.gallery.picked, [b.clone(), a.clone()]);
         assert_eq!(shown.gallery.pick().dirs, [b, a]);
@@ -10989,7 +10995,7 @@ mod tests {
             panic!("current ordinary artwork did not dispatch")
         };
         assert_eq!(artworks.artworks().as_ptr(), allocation);
-        assert_eq!(artworks.artworks(), &[original.clone()]);
+        assert_eq!(artworks.artworks(), std::slice::from_ref(&original));
         assert!(artworks.still_current());
         // Once the native formats popup dispatches, a later Save dialog or worker must
         // still hold the original model classification and source revision.
@@ -11026,7 +11032,7 @@ mod tests {
         };
         assert_eq!((quality, group.as_str()), (60, "PDF good"));
         assert_eq!(artworks.artworks().as_ptr(), allocation);
-        assert_eq!(artworks.artworks(), &[original.clone()]);
+        assert_eq!(artworks.artworks(), std::slice::from_ref(&original));
         assert!(artworks.still_current());
         // The retained quality decision survives dispatch, but does not bless a later model.
         std::fs::write(&marker, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();

@@ -631,7 +631,7 @@ impl ReviewedGallerySource {
         let Ok(index) = self.review.members.binary_search_by(|(member, _, _)| member.as_path().cmp(path)) else {
             return false;
         };
-        let (_, key, Some(expected)) = &self.review.members[index] else { return false };
+        let Some((_, key, Some(expected))) = self.review.members.get(index) else { return false };
         let Some(member) = owner.members.get(index) else { return false };
         let marker = path.join("artwork.json");
         member.path == path

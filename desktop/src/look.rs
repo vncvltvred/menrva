@@ -242,13 +242,14 @@ impl Weight {
             [Weight::Regular, Weight::Medium, Weight::SemiBold, Weight::Bold]
                 .map(|weight| FontFamily::Name(weight.name().into()))
         });
-        let index = match self {
-            Weight::Regular => 0,
-            Weight::Medium => 1,
-            Weight::SemiBold => 2,
-            Weight::Bold => 3,
+        let [regular, medium, semi_bold, bold] = &*FAMILIES;
+        let family = match self {
+            Weight::Regular => regular,
+            Weight::Medium => medium,
+            Weight::SemiBold => semi_bold,
+            Weight::Bold => bold,
         };
-        FAMILIES[index].clone()
+        family.clone()
     }
 
     pub fn font(self, size: f32) -> FontId {
