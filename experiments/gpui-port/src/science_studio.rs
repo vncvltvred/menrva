@@ -559,6 +559,7 @@ pub enum Study {
     Regions { source: ScientificSource, areas: Areas, ground: Ground },
     Palette { source: ScientificSource, areas: Areas, ground: Ground, part: PalettePart },
     Shadow { light: usize, percent: u8 },
+    NeutralShadow { light: usize },
     Cell([u32; 2]),
 }
 
@@ -582,6 +583,10 @@ pub enum Reading {
         luminance: Arc<Luminance>,
     },
     Shadow(Box<menrva_core::munsell::shadow::RatioRow>),
+    NeutralShadow {
+        anchor: menrva_core::munsell::shadow::RatioAnchor,
+        row: Box<menrva_core::munsell::shadow::RatioRow>,
+    },
     Cell(Box<Material>),
 }
 
@@ -784,6 +789,10 @@ impl Host {
                 // Read only the atlas row admitted by this host and request edition.
                 let staged = self.available.atlas.as_ref().map(|a| a.index);
                 shadow_row(staged, light, percent).map(|r| Reading::Shadow(Box::new(r)))
+            }
+            Study::NeutralShadow { light } => {
+                let (anchor, row) = neutral_shadow(self.available.atlas.as_ref().map(|a| a.index), light)?;
+                Ok(Reading::NeutralShadow { anchor, row: Box::new(row) })
             }
             Study::Cell(at) => {
                 if self.available.extent.is_none()
@@ -1131,10 +1140,44 @@ fn shadow_row(
     menrva_core::munsell::shadow::ratio_row(light, f64::from(percent) / 100.).map_err(|e| e.to_string())
 }
 
-fn shadow_summary(r: &menrva_core::munsell::shadow::RatioRow) -> Option<String> {
+// Desktop shadow planner's default neutral anchors. They determine only
+// the common intensity factor, never the staged subject or its hue.
+fn neutral_shadow(
+    staged: Option<usize>,
+    light: usize,
+) -> Result<(menrva_core::munsell::shadow::RatioAnchor, menrva_core::munsell::shadow::RatioRow), String> {
+    use menrva_core::munsell::{lookup_notation, shadow};
+    if staged != Some(light) {
+        return Err("Stage the lit Munsell chip again.".into());
+    }
+    let lit = lookup_notation("N 8/").ok_or("Missing N 8/ light reference.")?;
+    let dark = lookup_notation("N 5/").ok_or("Missing N 5/ shadow reference.")?;
+    let anchor = shadow::anchor_ratio(lit, dark).map_err(|e| e.to_string())?;
+    let row = shadow::ratio_row(light, anchor.ratio).map_err(|e| e.to_string())?;
+    Ok((anchor, row))
+}
+
+fn shadow_summary(
+    r: &menrva_core::munsell::shadow::RatioRow,
+    anchor: Option<menrva_core::munsell::shadow::RatioAnchor>,
+) -> Option<String> {
     use menrva_core::munsell;
     let chips = munsell::chips();
     let name = munsell::notation(chips.get(r.light)?);
+    let level = if let Some(pair) = anchor {
+        if pair.ratio.to_bits() != r.ratio.to_bits() {
+            return None;
+        }
+        let lit = munsell::notation(chips.get(pair.light)?);
+        let dark = munsell::notation(chips.get(pair.shadow)?);
+        format!(
+            "{:.4}% light remaining\nNeutral anchors {lit} → {dark}\nLinear Y ratio {:.9}",
+            r.ratio * 100.,
+            pair.ratio
+        )
+    } else {
+        format!("{:.0}% light remaining", r.ratio * 100.)
+    };
     let preview = r.ideal_srgb.map_or_else(
         || "Outside sRGB · preview unavailable".into(),
         |code| format!("Synthetic sRGB preview #{code:06X}"),
@@ -1153,11 +1196,8 @@ fn shadow_summary(r: &menrva_core::munsell::shadow::RatioRow) -> Option<String> 
         )
     };
     Some(format!(
-        "{name} · {:.0}% light remaining\nNormalized Y {:.4}% → {:.4}%\nNeutral-equivalent Munsell V {:.3}\n{preview}\nSource ΔE00 · unquantized D65 Lab\n{matches}",
-        r.ratio * 100.,
-        r.light_normalized_y_percent,
-        r.shadow_normalized_y_percent,
-        r.neutral_equivalent_value
+        "{name} · {level}\nNormalized Y {:.4}% → {:.4}%\nNeutral-equivalent Munsell V {:.3}\n{preview}\nSource ΔE00 · unquantized D65 Lab\n{matches}",
+        r.light_normalized_y_percent, r.shadow_normalized_y_percent, r.neutral_equivalent_value
     ))
 }
 
@@ -1176,12 +1216,35 @@ fn shadow_is_a_source_ratio_with_no_clipped_fallback() -> Result<(), String> {
     assert_eq!(unity.d65_lab.map(f64::to_bits), source.d65_lab.map(f64::to_bits));
     assert_eq!(unity.ideal_srgb, None);
     assert_ne!(unity.closest.index, unity.closest_in_gamut.index);
-    let text = shadow_summary(&unity).ok_or("missing alternatives")?;
+    let text = shadow_summary(&unity, None).ok_or("missing alternatives")?;
     assert!(text.contains("Outside sRGB") && !text.contains('#') && text.contains("Closest in-gamut chip"));
     let dark = shadow_row(Some(black), black, 25)?;
     assert_eq!((dark.illuminant_c_xy, dark.ideal_srgb), (None, Some(0)));
-    let label = shadow_summary(&dark).ok_or("missing neutral")?;
+    let label = shadow_summary(&dark, None).ok_or("missing neutral")?;
     assert!(label.contains("#000000") && !label.contains("Closest in-gamut chip"));
+    Ok(())
+}
+
+#[test]
+fn neutral_anchors_scale_the_staged_source_without_rounding() -> Result<(), String> {
+    use menrva_core::munsell::{lookup_notation, shadow};
+    let lit = lookup_notation("N 8/").ok_or("missing N8")?;
+    let dark = lookup_notation("N 5/").ok_or("missing N5")?;
+    let chip = lookup_notation("5R 5/4").ok_or("missing red")?;
+    assert!(neutral_shadow(None, chip).is_err());
+    assert!(neutral_shadow(Some(lit), chip).is_err());
+    let (anchor, row) = neutral_shadow(Some(chip), chip)?;
+    assert_eq!((anchor.light, anchor.shadow), (lit, dark));
+    assert_eq!(anchor.ratio.to_bits(), row.ratio.to_bits());
+    assert_eq!(row, shadow::ratio_row(chip, anchor.ratio).map_err(|e| e.to_string())?);
+    assert_ne!(row.closest.index, dark);
+    let text = shadow_summary(&row, Some(anchor)).ok_or("missing anchor receipt")?;
+    assert!(text.contains("5R 5/4 · 33.4467% light remaining"));
+    assert!(text.contains("N 8/ → N 5/") && text.contains("Linear Y ratio 0.334466649"));
+    let different = shadow_row(Some(chip), chip, 50)?;
+    assert!(shadow_summary(&different, Some(anchor)).is_none());
+    let (_, neutral) = neutral_shadow(Some(lit), lit)?;
+    assert_eq!(neutral.closest.index, dark);
     Ok(())
 }
 
@@ -2001,20 +2064,31 @@ impl ScienceStudio {
                 cx,
             ));
         }
+        levels = levels.child(self.button(
+            format!("shadow-neutral-{light}"),
+            "Use light ratio from N 8/ to N 5/",
+            Action::Read(Study::NeutralShadow { light }),
+            false,
+            cx,
+        ));
         let basis = "Munsell shadow study · light remaining. 100% is the lit chip. The model holds the light’s spectral shape, matte reflectance and reference white fixed.";
         let mut pane =
             column().child(self.note(basis).id("study-shadow-basis").role(Role::Label).aria_label(basis)).child(levels);
+        let (r, anchor) = match self.port.published.result() {
+            Some(Ok(Reading::Shadow(row))) => (row, None),
+            Some(Ok(Reading::NeutralShadow { anchor, row })) => (row, Some(*anchor)),
+            _ => return pane,
+        };
         if !self.port.pending()
-            && let Some(Ok(Reading::Shadow(r))) = self.port.published.result()
             && r.light == light
-            && let Some(text) = shadow_summary(r)
+            && let Some(text) = shadow_summary(r, anchor)
         {
             if let Some(code) = r.ideal_srgb {
                 pane = pane.child(
                     div().h(gpui::px(20.)).w_full().border_1().border_color(rgb(self.colors.divider)).bg(rgb(code)),
                 );
             }
-            pane = pane.child(self.note(text.clone()).id("study-shadow-result").role(Role::Label).aria_label(text));
+            pane = pane.child(self.note(text.clone()).id("study-shadow-result").role(Role::Status).aria_label(text));
         }
         pane
     }
@@ -2035,7 +2109,9 @@ impl ScienceStudio {
         let m = a.source;
         let [x, y, z] = m.d65_xyz;
         let [l, u, b] = m.d65_lab;
-        let mut pane = column().child(format!("{} · atlas index {}", a.notation, a.index));
+        let title = format!("{} · atlas index {}", a.notation, a.index);
+        let mut pane =
+            column().child(div().id("study-atlas-source").role(Role::Label).aria_label(title.clone()).child(title));
         if let Some(raw) = m.raw_y_percent_mgo {
             pane = pane.child(self.note(format!("Renotation · MgO Y {raw:.6}%")));
         } else {
@@ -2264,9 +2340,16 @@ impl ScienceStudio {
                 div().id("science-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(body),
             );
         if self.port.pending() {
-            panel = panel.child(self.note("Waiting for a settled sample…"));
+            let waiting = "Waiting for a settled sample…";
+            panel = panel.child(self.note(waiting).id("study-status").role(Role::Status).aria_label(waiting));
         } else if let Some(reason) = self.notice.or_else(|| self.port.published.result().and_then(Result::err)) {
-            panel = panel.child(self.note(reason.to_owned()).text_color(rgb(self.colors.error)));
+            panel = panel.child(
+                self.note(reason.to_owned())
+                    .text_color(rgb(self.colors.error))
+                    .id("study-status")
+                    .role(Role::Status)
+                    .aria_label(reason.to_owned()),
+            );
         }
         panel
     }
@@ -2338,7 +2421,11 @@ mod session_tests {
                 }),
             );
             assert_eq!(keys.into_inner().len(), count);
-            let expected = SHADOW_LEVELS.into_iter().filter(|_| count != 0).map(|p| format!("shadow-{index}-{p}"));
+            let expected = SHADOW_LEVELS
+                .into_iter()
+                .map(|p| format!("shadow-{index}-{p}"))
+                .chain([format!("shadow-neutral-{index}")])
+                .filter(|_| count != 0);
             assert_eq!(shadows.into_inner(), expected.collect());
             assert!(!studio.pending());
             assert!(host.poll(input, true).map_err(|e| format!("{e:?}"))?.is_none());
@@ -2391,6 +2478,21 @@ mod session_tests {
         let wrong = host.poll(other, true).map_err(|e| format!("{e:?}"))?.ok_or("missing row refusal")?;
         assert!(matches!(wrong.result(), Some(Err(_))));
         assert!(port.acknowledge(wrong));
+        let ratio = Study::NeutralShadow { light: neutral };
+        port.request(ratio)?;
+        let measured = host.poll(other, true).map_err(|e| format!("{e:?}"))?.ok_or("missing neutral reading")?;
+        let Some(Ok(Reading::NeutralShadow { anchor, row })) = measured.result() else {
+            return Err("expected neutral anchors".into());
+        };
+        assert_eq!((*anchor, **row), neutral_shadow(Some(neutral), neutral)?);
+        assert!(port.acknowledge(measured.clone()));
+        let (_, mut reopened) = Host::open(other);
+        assert!(!reopened.acknowledge(measured.clone()) && reopened.published().result().is_none());
+        port.request(ratio)?;
+        let next = host.invalidate(input).map_err(|e| format!("{e:?}"))?;
+        assert!(port.acknowledge(next) && port.published().result().is_none());
+        assert!(!port.acknowledge(measured));
+        assert!(host.poll(input, true).map_err(|e| format!("{e:?}"))?.is_none());
         assert_eq!(before, (s.color(), s.edits(), s.current_brush()));
         assert!(profile == s.native_atlas_target());
         Ok(())
