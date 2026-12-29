@@ -1029,7 +1029,8 @@ private fun GalleryHeader(
     onImport: () -> Unit,
     onPhoto: () -> Unit,
 ) {
-    Box(Modifier.fillMaxWidth().height(55.dp)) {
+    val chrome = galleryHeaderChrome()
+    Box(Modifier.fillMaxWidth().height(55.dp).background(chrome.surface)) {
         // into a stack the title changes at once; back out, the stack's name fades out as the
         // gallery's fades in
         androidx.compose.animation.AnimatedContent(
@@ -1056,7 +1057,7 @@ private fun GalleryHeader(
                 // rests on it to go back), and the stack's name
                 val touch = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                 val density = LocalDensity.current
-                val ink = if (heldOf(touch) || backLit) Pc.Accent else Pc.GalleryTitle
+                val ink = if (heldOf(touch) || backLit) chrome.activeTitle else chrome.title
                 Row(
                     Modifier.padding(start = 20.dp, top = 12.dp).height(41.dp).onGloballyPositioned {
                         // a drag takes the way back as the title row's whole height there, from the edge
@@ -1077,7 +1078,7 @@ private fun GalleryHeader(
                 Box(Modifier.padding(start = 32.dp, top = 11.dp).size(fit.titleRoom.dp, titleHeight), contentAlignment = Alignment.CenterStart) {
                     GalleryTitle(
                         APP_BRAND,
-                        Pc.GalleryTitle,
+                        chrome.title,
                         fit,
                         Modifier.clickable(remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null, onClick = onAbout),
                     )
@@ -1086,7 +1087,7 @@ private fun GalleryHeader(
         }
         Row(Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(
-                Modifier.height(45.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape),
+                Modifier.height(45.dp).clip(CircleShape).background(chrome.capsule).border(1.dp, chrome.capsuleEdge, CircleShape),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 for (b in fit.buttons) {
@@ -1097,13 +1098,13 @@ private fun GalleryHeader(
                         else -> onSelect
                     }
                     Box(Modifier.width(b.width.dp).height(45.dp).clickable(onClick = action), contentAlignment = Alignment.Center) {
-                        CapsuleLabel(b, fit, Pc.GalleryText)
+                        CapsuleLabel(b, fit, chrome.capsuleInk)
                     }
                 }
             }
             Box(Modifier.padding(start = 12.dp).size(44.dp, 45.dp).clickable(onClick = onNew), contentAlignment = Alignment.Center) {
-                Box(Modifier.size(42.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape))
-                Icon(PcIcons.Add, contentDescription = tr("New canvas"), tint = Pc.GalleryText, modifier = Modifier.requiredSize(40.dp))
+                Box(Modifier.size(42.dp).clip(CircleShape).background(chrome.newFill).border(1.dp, chrome.newEdge, CircleShape))
+                Icon(PcIcons.Add, contentDescription = tr("New canvas"), tint = chrome.newInk, modifier = Modifier.requiredSize(40.dp))
             }
         }
     }
@@ -1157,12 +1158,13 @@ private fun SelectHeader(
     onDone: () -> Unit,
 ) {
     val any = count > 0
-    Box(Modifier.fillMaxWidth().height(55.dp)) {
+    val chrome = galleryHeaderChrome()
+    Box(Modifier.fillMaxWidth().height(55.dp).background(chrome.surface)) {
         Box(Modifier.padding(start = 32.dp, top = 11.dp).size(fit.titleRoom.dp, titleHeight), contentAlignment = Alignment.CenterStart) {
-            GalleryTitle(title, Pc.GalleryTitle, fit, Modifier)
+            GalleryTitle(title, chrome.title, fit, Modifier)
         }
         Row(Modifier.align(Alignment.TopEnd).padding(top = 10.dp, end = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.height(45.dp).clip(CircleShape).background(Pc.Capsule).border(1.dp, Pc.CapsuleEdge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.height(45.dp).clip(CircleShape).background(chrome.capsule).border(1.dp, chrome.capsuleEdge, CircleShape), verticalAlignment = Alignment.CenterVertically) {
                 for (b in fit.buttons) {
                     val (enabled, action) = when (b.action) {
                         GalleryAction.STACK -> canStack to onStack
@@ -1173,12 +1175,12 @@ private fun SelectHeader(
                         else -> true to onMore
                     }
                     Box(Modifier.width(b.width.dp).height(45.dp).clickable(enabled = enabled, onClick = action), contentAlignment = Alignment.Center) {
-                        CapsuleLabel(b, fit, if (enabled) Pc.GalleryTitle else Pc.GallerySize)
+                        CapsuleLabel(b, fit, if (enabled) chrome.selectedCapsuleInk else chrome.disabledInk)
                     }
                 }
             }
-            Box(Modifier.padding(start = 13.dp).size(44.dp, 45.dp).clip(CircleShape).background(Pc.tinted(Color(0xFF0190FF))).clickable(onClick = onDone), contentAlignment = Alignment.Center) {
-                Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = Color.White, modifier = Modifier.requiredSize(40.dp))
+            Box(Modifier.padding(start = 13.dp).size(44.dp, 45.dp).clip(CircleShape).background(chrome.doneFill).clickable(onClick = onDone), contentAlignment = Alignment.Center) {
+                Icon(PcIcons.DoneTick, contentDescription = tr("Done"), tint = chrome.doneInk, modifier = Modifier.requiredSize(40.dp))
             }
         }
     }
