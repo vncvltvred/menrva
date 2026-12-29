@@ -180,6 +180,14 @@ elif tool == "flatpak":
                 raise SystemExit(9)
         else:
             assert args[5:8] == ["--command=sh", app, "-c"] and len(args) == 9
+            if "count=$((count+1))" in args[8]:
+                lines = sys.stdin.read().splitlines()
+                assert lines == Path("artifacts/expected-assets.sha256").read_text().splitlines()
+                assert len(lines) == 14 and all(line.startswith("a"*64 + "  /app/share/") for line in lines)
+                if fault == "installed-asset-mismatch": raise SystemExit(9)
+                print("all mocked installed resource checks passed")
+                Path("asset-tested").touch()
+                raise SystemExit(0)
             assert args[8] == ("set -e; ldd /app/bin/menrva; "
                                "test -f /app/share/metainfo/hex.vncvltvred.menrva.metainfo.xml; "
                                "test -f /app/share/applications/hex.vncvltvred.menrva.desktop; "
@@ -206,7 +214,7 @@ elif tool == "flatpak":
         if fault == "list-warning-" + phase:
             print("deployment could not be inspected", file=sys.stderr)
     elif args[:3] == ["--user", "uninstall", "--noninteractive"]:
-        assert args[3:] == [app] and Path("dependency-tested").is_file()
+        assert args[3:] == [app] and Path("dependency-tested").is_file() and Path("asset-tested").is_file()
         Path("uninstalled").touch()
         if fault == "bundle-replaced-after-test":
             Path(bundle).write_bytes(b"foreign replacement")
@@ -229,6 +237,7 @@ else:
 def native_attempt(root, arch, fault, wanted):
     root.mkdir()
     (root / "artifacts").mkdir()
+    (root / "artifacts/expected-assets.sha256").write_text("".join("a"*64 + f"  /app/share/fixture{i}\n" for i in range(14)))
     recipe = root / "recipe"
     recipe.mkdir()
     (recipe / (m.ID + ".json")).write_text(json.dumps(m.recipe(Path("fixture.tar.gz"), "a"*64)))
@@ -250,7 +259,7 @@ def native_attempt(root, arch, fault, wanted):
     assert (result.returncode == 0) == wanted, (arch, fault, result.stdout, result.stderr)
     artifacts = root / "artifacts"
     if wanted:
-        assert (root / "version-tested").is_file() and (root / "dependency-tested").is_file()
+        assert (root / "version-tested").is_file() and (root / "dependency-tested").is_file() and (root / "asset-tested").is_file()
         assert (root / "uninstalled").is_file() and not (root / "bundle-installed").exists()
         selected = f"{m.ID}/{arch}/master"
         assert (artifacts / "apps-before.txt").read_text().splitlines().count(selected) == 1
@@ -280,7 +289,7 @@ def native_attempt(root, arch, fault, wanted):
         assert not (artifacts / "qualification.txt").exists(), fault
         assert not (artifacts / "installed-identity.txt").exists(), fault
         assert not (artifacts / "application-commit.txt").exists(), fault
-        if fault not in {"version-failed", "dependency-missing", "runtime-drift-after-test",
+        if fault not in {"version-failed", "dependency-missing", "installed-asset-mismatch", "runtime-drift-after-test",
                          "bundle-replaced-after-test", "bundle-missing-after-test", "bundle-identical-new-owner",
                          "app-drift-after-test", "uninstall-failed", "uninstall-noop", "missing-app-before",
                          "duplicate-app-before", "list-failed-before", "list-failed-after",
@@ -305,7 +314,7 @@ with tempfile.TemporaryDirectory(prefix="menrva-flatpak-deployment-") as td:
                       "sdk-drift-after-build", "runtime-drift-after-install", "bad-export-commit",
                       "failed-export-query", "bundle-build-failed", "bundle-install-failed",
                       "wrong-app-ref", "wrong-app-arch", "wrong-app-commit", "wrong-app-runtime",
-                      "wrong-app-sdk", "failed-app-query", "version-failed", "dependency-missing",
+                      "wrong-app-sdk", "failed-app-query", "version-failed", "dependency-missing", "installed-asset-mismatch",
                       "runtime-drift-after-test", "app-drift-after-test", "uninstall-failed",
                       "bundle-replaced-after-test", "bundle-missing-after-test", "bundle-identical-new-owner",
                       "uninstall-noop", "missing-app-before", "duplicate-app-before",

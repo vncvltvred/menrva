@@ -224,6 +224,7 @@ for name in (args[8], args[10]):
         verifier = source / ".menrva-workflow-admission/packaging/linux/release_input.py"
         verifier.parent.mkdir(parents=True)
         shutil.copyfile(LINUX / "release_input.py", verifier)
+        shutil.copyfile(LINUX / "installed-assets.py", verifier.with_name("installed-assets.py"))
         workflow_cases = 0
         for label, version, entries, allowed in (
             ("current", "1.2.3", current, True),

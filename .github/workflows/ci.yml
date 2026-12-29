@@ -55,6 +55,7 @@ jobs:
       - run: python3 -B packaging/linux/arch/test.py
       - run: python3 -B packaging/linux/appstream-test.py
       - run: python3 -B packaging/linux/release-input-appstream-test.py
+      - run: python3 -B packaging/linux/installed-assets-test.py
       - run: python3 -B packaging/linux/flatpak/test.py
       - run: python3 -B packaging/linux/snap/test.py
       - run: python3 packaging/android-release-verify.py --self-test

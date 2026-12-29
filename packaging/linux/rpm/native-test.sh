@@ -51,6 +51,8 @@ inventory absent "$out/webview-owned.tsv"
 . "$(dirname "$0")/../verify-installed-release.sh"
 verify_installed_release /usr/bin/menrva "$version"
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
+license_dir="$(rpm --eval '%{_licensedir}')"
+python3 -B "$here/../installed-assets.py" --format rpm --version "$version" --arch "$arch" --archive "$archive" --checksums "$sums" --selected-source /src --license-dir "$license_dir" --verify-installed-root / > "$out/installed-assets.sha256"
 test -f /usr/share/mime/packages/hex.vncvltvred.menrva.xml
 test ! -e /usr/bin/procraft
 test ! -L /usr/bin/procraft

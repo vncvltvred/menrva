@@ -31,7 +31,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .menrva-workflow-admission
-          sparse-checkout: packaging/linux/release_input.py
+          sparse-checkout: |
+            packaging/linux/release_input.py
+            packaging/linux/installed-assets.py
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Admit pinned release payload
@@ -58,6 +60,7 @@ jobs:
           python3 -B .menrva-workflow-admission/packaging/linux/release_input.py --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --selected-source .
           python3 -B packaging/linux/flatpak/prepare.py --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --out recipe
           cp recipe/source-receipt.json artifacts/
+          python3 -B .menrva-workflow-admission/packaging/linux/installed-assets.py --format flatpak --version "$version" --arch "$ARCH" --archive "input/menrva-$version-linux-$ARCH.tar.gz" --checksums input/SHA256SUMS.txt --selected-source . > artifacts/expected-assets.sha256
           printf 'MENRVA_FLATPAK_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - name: Build and test private native bundle
         env:
@@ -132,6 +135,18 @@ jobs:
           flatpak info --user --arch="$ARCH" --show-permissions "$app_ref" > artifacts/permissions.txt
           flatpak run "${run_args[@]}" --command=sh "$app_ref" -c 'set -e; ldd /app/bin/menrva; test -f /app/share/metainfo/hex.vncvltvred.menrva.metainfo.xml; test -f /app/share/applications/hex.vncvltvred.menrva.desktop; test ! -e /app/lib/menrva/libprocraft_web_view.so' > artifacts/linked-dependencies.txt
           if grep -q 'not found' artifacts/linked-dependencies.txt; then exit 1; fi
+          # Read only the selected installed ref. Check every unchanged
+          # resource against the exact admitted source manifest.
+          flatpak run "${run_args[@]}" --command=sh "$app_ref" -c '
+            set -eu
+            count=0
+            while read -r sha path; do
+              test -f "$path" && test ! -L "$path" && test -s "$path"
+              printf "%s  %s\n" "$sha" "$path" | sha256sum -c -
+              count=$((count+1))
+            done
+            test "$count" -eq 14
+          ' < artifacts/expected-assets.sha256 > artifacts/installed-assets.txt
           require_runtimes
           require_app
           # Uninstall success alone is not proof that the selected deployment

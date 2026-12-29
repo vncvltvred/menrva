@@ -40,6 +40,7 @@ jobs:
           path: .menrva-workflow-admission
           sparse-checkout: |
             packaging/linux/release_input.py
+            packaging/linux/installed-assets.py
             packaging/linux/rpm/native-test.sh
             packaging/linux/rpm/removal-inventory.py
             packaging/linux/rpm/identity.sh
