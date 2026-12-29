@@ -88,6 +88,38 @@ pub struct Protocol {
     medium_state: String,
     method_id: String,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProtocolDraft<'a> {
+    units: Units,
+    origin: Origin,
+    medium_state: &'a str,
+    method_id: &'a str,
+}
+#[cfg(test)]
+std::thread_local! {
+    static PROTOCOL_OWNED_LABELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+impl ProtocolDraft<'_> {
+    /// The same exact normalized declaration as the already admitted owner.
+    /// Both borrowed labels have passed the full original validation.
+    pub fn matches(self, protocol: &Protocol) -> bool {
+        self.units == protocol.units
+            && self.origin == protocol.origin
+            && self.medium_state == protocol.medium_state.as_str()
+            && self.method_id == protocol.method_id.as_str()
+    }
+    /// Allocate the two admitted labels only when keeping this declaration.
+    pub fn into_owned(self) -> Protocol {
+        #[cfg(test)]
+        PROTOCOL_OWNED_LABELS.with(|n| n.set(n.get() + 2));
+        Protocol {
+            units: self.units,
+            origin: self.origin,
+            medium_state: self.medium_state.to_owned(),
+            method_id: self.method_id.to_owned(),
+        }
+    }
+}
 impl Protocol {
     /// medium_state includes the actual common binder, formulation and film
     /// condition (e.g. cured vs wet). method_id identifies the common
@@ -95,10 +127,20 @@ impl Protocol {
     /// fitting/calibration procedure. Both are explicit user declarations,
     /// not a compatibility claim inferred from matching color names.
     pub fn new(units: Units, origin: Origin, medium_state: &str, method_id: &str) -> Result<Self, Error> {
+        Ok(Self::draft(units, origin, medium_state, method_id)?.into_owned())
+    }
+    /// Validate the same complete declaration without constructing owned
+    /// strings. The normalized slices borrow only the admitted draft text.
+    pub fn draft<'a>(
+        units: Units,
+        origin: Origin,
+        medium_state: &'a str,
+        method_id: &'a str,
+    ) -> Result<ProtocolDraft<'a>, Error> {
         if origin == Origin::DeclaredMeasured && units != Units::PerMillimeter {
             return Err(Error::Protocol);
         }
-        Ok(Self { units, origin, medium_state: label(medium_state)?, method_id: label(method_id)? })
+        Ok(ProtocolDraft { units, origin, medium_state: label_view(medium_state)?, method_id: label_view(method_id)? })
     }
     pub fn units(&self) -> Units {
         self.units
@@ -172,6 +214,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 fn label(s: &str) -> Result<String, Error> {
+    Ok(label_view(s)?.to_owned())
+}
+fn label_view(s: &str) -> Result<&str, Error> {
     if s.chars().any(char::is_control) {
         return Err(Error::Label);
     }
@@ -179,7 +224,7 @@ fn label(s: &str) -> Result<String, Error> {
     if s.is_empty() || s.len() > 512 || s.chars().count() > 128 {
         return Err(Error::Label);
     }
-    Ok(s.to_owned())
+    Ok(s)
 }
 fn bounded(x: f64, max: f64) -> bool {
     x.is_finite() && (0.0..=max).contains(&x)
@@ -741,6 +786,83 @@ pub fn d65_display_reference(sample: RelativeResponse) -> Result<DisplayReferenc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_protocol_admission_has_exact_owned_validation_and_no_owned_label_construction_on_match() {
+        fn old_label(s: &str) -> Result<String, Error> {
+            if s.chars().any(char::is_control) {
+                return Err(Error::Label);
+            }
+            let s = s.trim();
+            if s.is_empty() || s.len() > 512 || s.chars().count() > 128 {
+                return Err(Error::Label);
+            }
+            Ok(s.to_owned())
+        }
+        fn former(units: Units, origin: Origin, medium: &str, method: &str) -> Result<Protocol, Error> {
+            if origin == Origin::DeclaredMeasured && units != Units::PerMillimeter {
+                return Err(Error::Protocol);
+            }
+            Ok(Protocol { units, origin, medium_state: old_label(medium)?, method_id: old_label(method)? })
+        }
+        let labels = [
+            String::new(),
+            " ".into(),
+            "oil study".into(),
+            "\u{2003}oil study\u{00a0}".into(),
+            "oil\tstudy".into(),
+            "\u{0085}oil".into(),
+            "oil\u{0000}".into(),
+            "a".repeat(128),
+            "a".repeat(129),
+            "🟢".repeat(128),
+            "🟢".repeat(129),
+            format!("  {}  ", "🟢".repeat(128)),
+            format!("{}{}", "a".repeat(127), "\u{0301}"),
+        ];
+        let mut checked = 0;
+        for units in [Units::PerMillimeter, Units::VirtualInverseLength] {
+            for origin in [Origin::Model, Origin::DeclaredMeasured] {
+                for medium in &labels {
+                    for method in &labels {
+                        let old = former(units, origin, medium, method);
+                        PROTOCOL_OWNED_LABELS.with(|n| n.set(0));
+                        let candidate = Protocol::draft(units, origin, medium, method);
+                        assert_eq!(candidate.as_ref().err(), old.as_ref().err());
+                        assert_eq!(PROTOCOL_OWNED_LABELS.with(std::cell::Cell::get), 0);
+                        if let (Ok(draft), Ok(expected)) = (candidate, old) {
+                            for _ in 0..16 {
+                                assert!(draft.matches(&expected));
+                            }
+                            let mut different = expected.clone();
+                            different.method_id.push('x');
+                            assert!(!draft.matches(&different));
+                            assert_eq!(PROTOCOL_OWNED_LABELS.with(std::cell::Cell::get), 0);
+                            let owned = draft.into_owned();
+                            assert_eq!(owned, expected);
+                            assert_eq!(PROTOCOL_OWNED_LABELS.with(std::cell::Cell::get), 2);
+                            assert_eq!(Protocol::new(units, origin, medium, method).unwrap(), owned);
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 676);
+        let prior = Protocol::new(Units::VirtualInverseLength, Origin::Model, "medium", "method").unwrap();
+        let same =
+            Protocol::draft(Units::VirtualInverseLength, Origin::Model, "\u{2003}medium ", " method\u{00a0}").unwrap();
+        assert!(same.matches(&prior));
+        for different in [
+            Protocol::draft(Units::PerMillimeter, Origin::Model, "medium", "method").unwrap(),
+            Protocol::draft(Units::PerMillimeter, Origin::DeclaredMeasured, "medium", "method").unwrap(),
+            Protocol::draft(Units::VirtualInverseLength, Origin::Model, "Medium", "method").unwrap(),
+            Protocol::draft(Units::VirtualInverseLength, Origin::Model, "medium", "Method").unwrap(),
+        ] {
+            assert!(!different.matches(&prior));
+        }
+    }
+
     fn near(a: f64, b: f64, tol: f64) {
         assert!((a - b).abs() <= tol, "{a:.15} != {b:.15} (tol {tol})");
     }

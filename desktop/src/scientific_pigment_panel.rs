@@ -319,6 +319,20 @@ impl Report {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    // Actual owned draft protocols, and UTF-8 label payload bytes copied.
+    static DRAFT_PROTOCOL_OWNERS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0, 0]) };
+}
+fn own_draft_protocol(draft: mix::ProtocolDraft<'_>) -> Protocol {
+    let protocol = draft.into_owned();
+    #[cfg(test)]
+    DRAFT_PROTOCOL_OWNERS.with(|n| {
+        let [owners, bytes] = n.get();
+        n.set([owners + 1, bytes + protocol.medium_state().len() + protocol.method_id().len()]);
+    });
+    protocol
+}
 pub(crate) struct PigmentPanel {
     origin: Origin,
     medium: String,
@@ -375,6 +389,14 @@ pub(crate) struct PigmentPanel {
     ground_import_rect: Option<Rect>,
     #[cfg(test)]
     conditioning_rect: Option<Rect>,
+    #[cfg(test)]
+    former_protocol_ownership: bool,
+    #[cfg(test)]
+    protocol_header_rect: Option<Rect>,
+    #[cfg(test)]
+    protocol_accept_rect: Option<Rect>,
+    #[cfg(test)]
+    protocol_confirm_rect: Option<Rect>,
     #[cfg(test)]
     calculate_rect: Option<Rect>,
     #[cfg(test)]
@@ -447,6 +469,14 @@ impl Default for PigmentPanel {
             ground_import_rect: None,
             #[cfg(test)]
             conditioning_rect: None,
+            #[cfg(test)]
+            former_protocol_ownership: false,
+            #[cfg(test)]
+            protocol_header_rect: None,
+            #[cfg(test)]
+            protocol_accept_rect: None,
+            #[cfg(test)]
+            protocol_confirm_rect: None,
             light_bytes: None,
             observer_bytes: None,
             palette_depth: "1".into(),
@@ -561,33 +591,51 @@ impl PigmentPanel {
         self.palette_changed();
         self.changed();
     }
-    fn draft_protocol(&self) -> Option<Protocol> {
+    fn draft_protocol(&self) -> Option<mix::ProtocolDraft<'_>> {
         if !self.confirmed {
             return None;
         }
         let units = if self.origin == Origin::Model { Units::VirtualInverseLength } else { Units::PerMillimeter };
-        Protocol::new(units, self.origin, &self.medium, &self.method).ok()
+        Protocol::draft(units, self.origin, &self.medium, &self.method).ok()
     }
     fn protocol_current(&self) -> bool {
-        self.draft_protocol().as_ref().is_some_and(|p| self.protocol.as_ref() == Some(p))
+        #[cfg(test)]
+        if self.former_protocol_ownership {
+            return self
+                .draft_protocol()
+                .map(own_draft_protocol)
+                .as_ref()
+                .is_some_and(|p| self.protocol.as_ref() == Some(p));
+        }
+        self.draft_protocol().is_some_and(|d| self.protocol.as_ref().is_some_and(|p| d.matches(p)))
+    }
+    fn can_apply_protocol(&self) -> bool {
+        #[cfg(test)]
+        if self.former_protocol_ownership {
+            return self.draft_protocol().map(own_draft_protocol).is_some() && !self.protocol_current();
+        }
+        self.draft_protocol().is_some_and(|d| self.protocol.as_ref().is_none_or(|p| !d.matches(p)))
     }
     fn accept_protocol(&mut self) {
-        if let Some(p) = self.draft_protocol() {
-            if self.protocol.as_ref() != Some(&p) {
-                self.protocol = Some(p);
-                self.pigments = Default::default();
-                self.weights = [0.; SLOTS];
-                self.changed();
-                self.thickness = if self.origin == Origin::Model { 0.6 } else { 0.050 };
-                // A measured declaration needs its own explicit screen-depth
-                // assumption; do not reuse the unrelated study thickness.
-                self.palette_depth = if self.origin == Origin::Model { "1".into() } else { String::new() };
-                self.palette_depth_refusal = None;
-                self.palette_depth_composition = None;
-                self.palette_changed();
-                self.status = Some(tr("New protocol; import its own compatible coefficient tables.").into());
-            }
+        let Some(draft) = self.draft_protocol() else {
+            return;
+        };
+        if self.protocol.as_ref().is_some_and(|p| draft.matches(p)) {
+            return;
         }
+        let p = own_draft_protocol(draft);
+        self.protocol = Some(p);
+        self.pigments = Default::default();
+        self.weights = [0.; SLOTS];
+        self.changed();
+        self.thickness = if self.origin == Origin::Model { 0.6 } else { 0.050 };
+        // A measured declaration needs its own explicit screen-depth
+        // assumption; do not reuse the unrelated study thickness.
+        self.palette_depth = if self.origin == Origin::Model { "1".into() } else { String::new() };
+        self.palette_depth_refusal = None;
+        self.palette_depth_composition = None;
+        self.palette_changed();
+        self.status = Some(tr("New protocol; import its own compatible coefficient tables.").into());
     }
     fn import_coefficients(&mut self, i: usize, name: &str, bytes: &[u8]) -> Result<(), String> {
         if !self.protocol_current() {
@@ -932,6 +980,9 @@ impl PigmentPanel {
             self.prepare_rect = None;
             self.clear_cie_rect = None;
             self.clear_slot_rect = None;
+            self.protocol_header_rect = None;
+            self.protocol_accept_rect = None;
+            self.protocol_confirm_rect = None;
         }
         ui.heading(tr("Spectral Pigment Lab"));
         ui.label(tr("Separate wavelength-dependent absorption K and scattering S, mixed as declared volume parts. Finite homogeneous diffuse films: not real paint identification, calibrated pigment chemistry, bristle or oil-storage state. Nothing is painted by this study."));
@@ -945,7 +996,7 @@ impl PigmentPanel {
             self.conditioning_rect = Some(_conditioning.header_response.rect);
         }
 
-        ui.collapsing(tr("Create or change common pigment protocol"),|ui|{
+        let _protocol_ui = ui.collapsing(tr("Create or change common pigment protocol"),|ui|{
             let mut dirty=false;
             let prior_origin=self.origin;
             ui.horizontal_wrapped(|ui|{
@@ -959,10 +1010,18 @@ impl PigmentPanel {
             let medium_changed=field(ui,tr("Common binder/formulation/film state"),&mut self.medium,128);
             let method_changed=field(ui,tr("Common preparation, concentration basis & measurement/model protocol"),&mut self.method,128);
             if medium_changed||method_changed{self.confirmed=false;dirty=true;}
-            dirty|=ui.checkbox(&mut self.confirmed,tr("Confirm compatible passive diffuse, nonfluorescent, non-emissive constituents and explicit volume-part basis.")).changed();
+            let confirm=ui.checkbox(&mut self.confirmed,tr("Confirm compatible passive diffuse, nonfluorescent, non-emissive constituents and explicit volume-part basis."));
+            #[cfg(test)]{self.protocol_confirm_rect=Some(confirm.rect);}
+            dirty|=confirm.changed();
             if dirty{self.palette_changed();self.changed();}
-            if ui.add_enabled(self.draft_protocol().is_some()&&!self.protocol_current(),egui::Button::new(tr("Apply protocol and clear pigment slots"))).clicked(){self.accept_protocol();}
+            let apply=ui.add_enabled(self.can_apply_protocol(),egui::Button::new(tr("Apply protocol and clear pigment slots")));
+            #[cfg(test)]{self.protocol_accept_rect=Some(apply.rect);}
+            if apply.clicked(){self.accept_protocol();}
         });
+        #[cfg(test)]
+        {
+            self.protocol_header_rect = Some(_protocol_ui.header_response.rect);
+        }
         if let Some(p) = &self.protocol {
             ui.small(format!(
                 "{} · {}\n{} · {}",
@@ -1396,6 +1455,169 @@ mod tests {
         let result = frame(ctx, p, allow, events(false));
         let _ = frame(ctx, p, allow, vec![]);
         result
+    }
+
+    #[test]
+    fn native_pigment_protocol_borrowed_warm_gates_and_exact_changed_admission() {
+        let contexts = [Context::default(), Context::default()];
+        for ctx in &contexts {
+            crate::look::install_fonts_now(ctx);
+            ctx.all_styles_mut(|s| s.animation_time = 0.);
+            ctx.options_mut(|s| s.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        }
+        let mut panels = [PigmentPanel::default(), PigmentPanel::default()];
+        panels[0].former_protocol_ownership = true;
+        for p in &mut panels {
+            p.calculate();
+            assert!(p.report.is_some());
+        }
+        let initial = panels[1].protocol.clone();
+        let sources = panels[1].pigments.clone();
+        let report = panels[1].report.as_ref().unwrap().film.reflectance;
+        let weights = panels[1].weights;
+        let time = std::cell::Cell::new(0.);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100., 2600.));
+        let pair = |panels: &mut [PigmentPanel; 2], events: Vec<Event>| {
+            time.set(time.get() + 1. / 60.);
+            let out: [(egui::FullOutput, [usize; 2]); 2] = std::array::from_fn(|i| {
+                DRAFT_PROTOCOL_OWNERS.with(|n| n.set([0, 0]));
+                let output = contexts[i].run_ui(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time.get()),
+                        events: events.clone(),
+                        ..Default::default()
+                    },
+                    |ui| assert_eq!(panels[i].show(ui, true), None),
+                );
+                (output, DRAFT_PROTOCOL_OWNERS.with(std::cell::Cell::get))
+            });
+            let [(old, old_work), (current, now)] = out;
+            assert_eq!(old.shapes, current.shapes);
+            assert_eq!(old.textures_delta, current.textures_delta);
+            assert_eq!(old.platform_output.commands, current.platform_output.commands);
+            let [a, b] = panels.each_ref();
+            assert_eq!(a.protocol, b.protocol);
+            assert_eq!((&a.medium, &a.method, a.confirmed, a.origin), (&b.medium, &b.method, b.confirmed, b.origin));
+            assert_eq!(a.pigments, b.pigments);
+            assert_eq!(
+                (a.weights, a.thickness, &a.palette_depth, &a.status),
+                (b.weights, b.thickness, &b.palette_depth, &b.status)
+            );
+            assert_eq!(a.report.as_ref().map(|r| r.film.reflectance), b.report.as_ref().map(|r| r.film.reflectance));
+            (old_work, now)
+        };
+        let click = |panels: &mut [PigmentPanel; 2], at: Pos2| {
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            pair(panels, vec![Event::PointerMoved(at)]);
+            pair(panels, pointer(true));
+            pair(panels, pointer(false))
+        };
+        pair(&mut panels, vec![]);
+        pair(&mut panels, vec![]);
+        let at = panels[1].protocol_header_rect.unwrap().center();
+        click(&mut panels, at);
+        pair(&mut panels, vec![Event::PointerGone]);
+        assert!(panels[1].protocol_accept_rect.is_some());
+        let mut work = [0, 0];
+        let bytes_per = MODEL_MEDIUM.len() + MODEL_METHOD.len();
+        for _ in 0..120 {
+            let ([old_count, old_bytes], new_work) = pair(&mut panels, vec![]);
+            // One current-warning gate, four import buttons, two
+            // palette readiness queries, one calculate gate, one basis
+            // gate, and two former opened Apply candidate constructions.
+            assert_eq!(old_count, 11);
+            assert_eq!(old_bytes, old_count * bytes_per);
+            assert_eq!(new_work, [0, 0]);
+            work[0] += old_count;
+            work[1] += old_bytes;
+        }
+        assert_eq!(work, [1_320, 109_560]);
+        let same = &panels[1];
+        assert_eq!(same.protocol, initial);
+        assert_eq!(same.pigments, sources);
+        assert_eq!(same.weights, weights);
+        assert_eq!(same.report.as_ref().unwrap().film.reflectance, report);
+        // A direct exact admission is a no-op too; no freshly constructed
+        // Protocol may clear current sources, quantities or report.
+        DRAFT_PROTOCOL_OWNERS.with(|n| n.set([0, 0]));
+        panels[1].accept_protocol();
+        assert_eq!(DRAFT_PROTOCOL_OWNERS.with(std::cell::Cell::get), [0, 0]);
+        assert_eq!(panels[1].pigments, sources);
+        assert_eq!(panels[1].report.as_ref().unwrap().film.reflectance, report);
+
+        // The complete borrowed validation refuses invalid or unconfirmed
+        // drafts, and normalized equivalent strings do not change owners.
+        for p in &mut panels {
+            p.medium = format!("\u{2003}{} ", MODEL_MEDIUM);
+            p.method = format!(" {}\u{00a0}", MODEL_METHOD);
+            p.confirmed = true;
+            assert!(p.protocol_current());
+            assert!(!p.can_apply_protocol());
+        }
+        pair(&mut panels, vec![]);
+        for p in &mut panels {
+            p.medium.clear();
+            p.confirmed = true;
+            assert!(!p.protocol_current());
+            assert!(!p.can_apply_protocol());
+            p.accept_protocol();
+            assert_eq!(p.protocol, initial);
+            assert_eq!(p.pigments, sources);
+        }
+        let (_, now) = pair(&mut panels, vec![]);
+        assert_eq!(now, [0, 0]);
+        for p in &mut panels {
+            p.origin = Origin::DeclaredMeasured;
+            p.medium = "  Whole constituent medium  ".into();
+            p.method = "Declared measured geometry".into();
+            p.confirmed = false;
+            assert!(!p.can_apply_protocol());
+        }
+        let (_, now) = pair(&mut panels, vec![]);
+        assert_eq!(now, [0, 0]);
+        assert_eq!(panels[1].pigments, sources);
+        let at = panels[1].protocol_confirm_rect.unwrap().center();
+        let (_, now) = click(&mut panels, at);
+        assert_eq!(now, [0, 0]);
+        assert!(panels[1].confirmed);
+        assert!(panels[1].can_apply_protocol());
+        assert!(!panels[1].protocol_current());
+        // Actual native Apply: only this accepted new declaration owns its
+        // two labels and clears the old slot/quantity/preview owners.
+        let at = panels[1].protocol_accept_rect.unwrap().center();
+        let (_, admitted) = click(&mut panels, at);
+        assert_eq!(admitted, [1, "Whole constituent medium".len() + "Declared measured geometry".len()]);
+        let p = &panels[1];
+        let owned = p.protocol.as_ref().unwrap();
+        assert_eq!(owned.units(), Units::PerMillimeter);
+        assert_eq!(owned.origin(), Origin::DeclaredMeasured);
+        assert_eq!(owned.medium_state(), "Whole constituent medium");
+        assert_eq!(owned.method_id(), "Declared measured geometry");
+        assert!(p.protocol_current());
+        assert!(!p.can_apply_protocol());
+        assert!(p.pigments.iter().all(Option::is_none));
+        assert_eq!(p.weights, [0.; SLOTS]);
+        assert_eq!(p.thickness, 0.050);
+        assert!(p.palette_depth.is_empty());
+        assert!(p.report.is_none());
+        assert!(p.prepared_palette().is_none());
+        let (_, now) = pair(&mut panels, vec![]);
+        assert_eq!(now, [0, 0]);
+        eprintln!(
+            "NATIVE PIGMENT EXACT BORROWED PROTOCOL WARM GATES AND CHANGED ADMISSION; FORMER OWNERS {} / {} LABEL BYTES, CURRENT ZERO",
+            work[0], work[1]
+        );
     }
 
     #[test]
