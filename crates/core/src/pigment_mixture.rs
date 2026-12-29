@@ -260,35 +260,57 @@ impl Coefficients {
     pub fn infinite_reflectance(&self) -> [Option<f64>; N] {
         let mut out = [None; N];
         for ((value, &k), &s) in out.iter_mut().zip(&self.k).zip(&self.s) {
-            *value = infinite_terms(k, s).map(|(_, denominator)| s / denominator);
+            *value = infinite_terms(k, s).map(|terms| terms.reflectance());
         }
         out
     }
 }
 
-// Shared factors for the admitted semi-infinite two-flux model.
-// Preserve the existing reflectance arithmetic and undefined empty band.
-fn infinite_terms(k: f64, s: f64) -> Option<(f64, f64)> {
+// The semi-infinite homogeneous limit depends on the ratio of K and S,
+// not on their common dimensional scale. Keep the incumbent ordinary
+// arithmetic; lift only the range where dimensional q could be subnormal.
+const NORMAL_RATIO_SCALE: f64 = (1_u64 << 52) as f64;
+const MIN_UNSCALED_RATIO: f64 = f64::MIN_POSITIVE * ((1_u64 << 54) as f64); // 2^-968.
+
+struct InfiniteTerms {
+    k: f64,
+    s: f64,
+    q: f64,
+    denominator: f64,
+}
+impl InfiniteTerms {
+    fn reflectance(&self) -> f64 {
+        self.s / self.denominator
+    }
+}
+fn infinite_terms(k: f64, s: f64) -> Option<InfiniteTerms> {
     if k == 0. && s == 0. {
         return None;
     }
+    // Common exact binary scaling takes the least positive subnormal
+    // 2^-1074 to the least normal 2^-1022. In the narrowly gated range
+    // no overflow is possible; q >= K for K>0 is then normal too.
+    // Outside the gate, either K is already >=2^-968 or S is and the
+    // smallest possible positive K gives q >=2^-1020.5. No ordinary
+    // value or extreme asymmetric tiny-K/ordinary-S ratio is rescaled.
+    let (k, s) = if k.max(s) < MIN_UNSCALED_RATIO { (k * NORMAL_RATIO_SCALE, s * NORMAL_RATIO_SCALE) } else { (k, s) };
     let q = k.sqrt() * (k + 2. * s).sqrt();
-    Some((q, k + s + q))
+    Some(InfiniteTerms { k, s, q, denominator: k + s + q })
 }
 
 /// Direct opaque-limit absorption, not 1 minus rounded reflectance.
 /// A weakly absorbing semi-infinite scatterer may have R rounded to 1
 /// but a separately representable positive fraction of optical loss.
 fn infinite_band(k: f64, s: f64) -> Option<Band> {
-    infinite_terms(k, s).map(|(q, denominator)| Band {
-        reflectance: s / denominator,
+    infinite_terms(k, s).map(|terms| Band {
+        reflectance: terms.reflectance(),
         transmittance: 0.,
         absorption: if k == 0. {
             0.
         } else if s == 0. {
             1.
         } else {
-            (k + q) / denominator
+            (terms.k + terms.q) / terms.denominator
         },
     })
 }
@@ -962,6 +984,62 @@ mod tests {
         assert!(film(&c, 1., &[1.01; N]).is_err());
     }
 
+    #[test]
+    fn pigment_spectral_semi_infinite_subnormal_coefficients_preserve_ratio_and_ordinary_bits() {
+        let min = f64::from_bits(1);
+        // Powers of two shift the represented small coefficient pair
+        // into an ordinary equal-ratio model without changing its ratio.
+        for (k, s) in [(1., 1.), (1., 2.), (2., 1.), (3., 5.), (17., 101.), (256., 0.), (0., 4096.)] {
+            let tiny = infinite_band(k * min, s * min).unwrap();
+            let ordinary = infinite_band(k, s).unwrap();
+            assert_eq!(tiny.reflectance.to_bits(), ordinary.reflectance.to_bits());
+            assert_eq!(tiny.absorption.to_bits(), ordinary.absorption.to_bits());
+            assert_eq!(tiny.transmittance.to_bits(), 0_f64.to_bits());
+            assert_eq!(coeff(k * min, s * min).infinite_reflectance()[0], Some(tiny.reflectance));
+        }
+        let equal = infinite_band(min, min).unwrap();
+        let legacy_q = min.sqrt() * (min + 2. * min).sqrt();
+        assert_eq!(min / (min + min + legacy_q), 0.25, "former dimensional result");
+        assert!((equal.reflectance - 0.2679491924311227_f64).abs() <= f64::EPSILON);
+        assert!((equal.absorption - 0.7320508075688773_f64).abs() <= f64::EPSILON);
+        let mixed = infinite_band(min, f64::MIN_POSITIVE).unwrap();
+        let expected = infinite_band(2_f64.powi(-52), 1.).unwrap();
+        assert_eq!(mixed.reflectance.to_bits(), expected.reflectance.to_bits());
+        assert_eq!(mixed.absorption.to_bits(), expected.absorption.to_bits());
+        assert!((mixed.absorption / 2.107342403340241e-8_f64 - 1.).abs() < 4e-15);
+
+        // No new arithmetic in the unscaled region, including the
+        // minimum coefficient against ordinary strong scattering.
+        for k in [0., min, 1e-300, 1e-280, 1e-20, 0.25, 1., 1e6] {
+            for s in [0., min, 1e-280, MIN_UNSCALED_RATIO, 1e-20, 1., 1e6] {
+                if k.max(s) < MIN_UNSCALED_RATIO {
+                    continue;
+                }
+                let q = k.sqrt() * (k + 2. * s).sqrt();
+                let denominator = k + s + q;
+                let old_r = s / denominator;
+                let old_a = if k == 0. {
+                    0.
+                } else if s == 0. {
+                    1.
+                } else {
+                    (k + q) / denominator
+                };
+                let band = infinite_band(k, s).unwrap();
+                assert_eq!(band.reflectance.to_bits(), old_r.to_bits());
+                assert_eq!(band.absorption.to_bits(), old_a.to_bits());
+            }
+        }
+        assert!(infinite_band(0., 0.).is_none());
+        assert_eq!(infinite_band(-0., min).unwrap().absorption.to_bits(), 0_f64.to_bits());
+        assert_eq!(infinite_band(min, -0.).unwrap().absorption, 1.);
+        let boundary = infinite_band(min, MIN_UNSCALED_RATIO).unwrap();
+        let before = infinite_band(min, MIN_UNSCALED_RATIO.next_down()).unwrap();
+        assert!((boundary.absorption - before.absorption).abs() <= 2e-31);
+        eprintln!(
+            "PIGMENT SEMI-INFINITE SCALE INVARIANCE EXECUTED paired subnormal normal crossover and exact ordinary bits"
+        );
+    }
     #[test]
     fn pigment_spectral_direct_absorption_preserves_exact_zero_tiny_loss_and_legacy_rt() {
         let legacy = |k: f64, s: f64, d: f64| {

@@ -810,6 +810,93 @@ mod tests {
     }
 
     #[test]
+    fn native_finite_backing_equal_ratio_subnormal_sources_preserve_opaque_limit_only() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let protocol =
+            Protocol::new(Units::VirtualInverseLength, Origin::Model, "Original synthetic medium", "Equal ratio study")
+                .unwrap();
+        let make = |name: &str, clear: bool| {
+            let mut csv = format!("{}\n", Units::VirtualInverseLength.csv_header());
+            for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+                let values = if clear {
+                    "0,0"
+                } else {
+                    match i % 4 {
+                        0 => "5e-324,5e-324",
+                        1 => "1,1",
+                        2 => "5e-324,1e-323",
+                        _ => "1,2",
+                    }
+                };
+                let _ = writeln!(csv, "{nm},{values}");
+            }
+            Slot::csv(name, protocol.clone(), csv.as_bytes()).unwrap()
+        };
+        let slots = [
+            Some(make("Transparent upper", true)),
+            Some(make("Equal ratio, very different depth scales", false)),
+            None,
+            None,
+        ];
+        let original = slots.clone();
+        let lower = slots[1].as_ref().unwrap().coefficients();
+        assert_eq!(lower.absorption()[0].to_bits(), 1);
+        assert_eq!(lower.scattering()[2].to_bits(), 2);
+        let g = Ground::Ideal(0.37);
+        let mut p = LayerPanel::default();
+        for _ in 0..3 {
+            frame(&ctx, &mut p, &slots, g.clone(), vec![]);
+        }
+        let at = p.evaluate_rect.unwrap();
+        click(&ctx, &mut p, &slots, g.clone(), at);
+        let report = p.report.as_ref().unwrap();
+        for chunk in report.result.bands.chunks_exact(4) {
+            for (a, b) in [(&chunk[0], &chunk[1]), (&chunk[2], &chunk[3])] {
+                assert_eq!(a.lower_infinite, b.lower_infinite);
+                assert_eq!(a.infinite, b.infinite);
+                assert!((a.finite.reflected - b.finite.reflected).abs() > 1e-3);
+            }
+        }
+        let first = report.result.bands[0].infinite.unwrap();
+        let second = report.result.bands[2].infinite.unwrap();
+        assert_eq!(report.result.bands[80].infinite, Some(first));
+        assert!((first.reflected - 0.2679491924311227).abs() <= f64::EPSILON);
+        assert!((first.lower_loss - 0.7320508075688773).abs() <= f64::EPSILON);
+        assert!((second.reflected - 0.38196601125010515).abs() <= f64::EPSILON);
+        assert!((second.lower_loss - 0.6180339887498949).abs() <= f64::EPSILON);
+        let at = p.copy_rect.unwrap();
+        let receipt = click(&ctx, &mut p, &slots, g.clone(), at)
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+            .expect("actual ratio study clipboard");
+        let mut rows = receipt.lines().skip_while(|line| !line.starts_with("nm\t"));
+        let header = rows.next().unwrap().split('\t').collect::<Vec<_>>();
+        let rr = header.iter().position(|c| *c == "lower R infinity").unwrap();
+        let ll = header.iter().position(|c| *c == "limit lower loss").unwrap();
+        let values = rows
+            .take(4)
+            .map(|line| {
+                let f = line.split('\t').collect::<Vec<_>>();
+                (f[rr].parse::<f64>().unwrap(), f[ll].parse::<f64>().unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            values,
+            vec![(first.reflected, first.lower_loss); 2]
+                .into_iter()
+                .chain([(second.reflected, second.lower_loss); 2])
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(slots, original);
+        assert_eq!(p.report.as_ref().unwrap().ground, g);
+        eprintln!("NATIVE SEMI-INFINITE EQUAL-RATIO SUBNORMAL COEFFICIENTS AND FINITE CONTROL CLIPBOARD EXECUTED");
+    }
+
+    #[test]
     fn native_finite_backing_semi_infinite_loss_distinct_from_rounded_white_copy() {
         let ctx = Context::default();
         crate::look::install_fonts_now(&ctx);
