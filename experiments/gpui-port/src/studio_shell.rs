@@ -49,6 +49,25 @@ pub fn tool_id(owner: OwnerEpoch, action: ToolbarAction) -> FocusId {
     FocusId { owner, control }
 }
 
+/// A sibling's new label can move a focused button with no change to its
+/// ID or the viewport. This list revision has no document or layout authority.
+#[derive(Default)]
+pub struct HeaderContent {
+    previous: Vec<(Option<FocusId>, String)>,
+    revision: u64,
+}
+
+impl HeaderContent {
+    pub fn observe(&mut self, content: Vec<(Option<FocusId>, String)>) -> (Vec<Option<FocusId>>, u64) {
+        if content != self.previous {
+            self.previous = content;
+            // Only adjacent mounted renders are compared for reveal.
+            self.revision = self.revision.wrapping_add(1);
+        }
+        (self.previous.iter().map(|(id, _)| *id).collect(), self.revision)
+    }
+}
+
 fn button(id: FocusId, scope: Scope, name: &'static str, tab_order: u32) -> Control {
     Control {
         id,
@@ -407,6 +426,36 @@ mod tests {
         );
         nav.reset_transient();
         assert_eq!(workspace_intent(choice, workspace, Some(modal), nav.chooser, available), None);
+    }
+
+    #[test]
+    fn a_wider_sibling_reveals_the_same_header_command_once() {
+        use crate::registry::DirectRevealState;
+        let owner = OwnerEpoch(std::num::NonZeroU64::MIN);
+        let focused = tool_id(owner, ToolbarAction::Redo);
+        let render = |undo: &str| {
+            vec![
+                (None, "Menrva".to_owned()),
+                (Some(tool_id(owner, ToolbarAction::Undo)), undo.to_owned()),
+                (Some(focused), "Redo".to_owned()),
+            ]
+        };
+        let mut content = HeaderContent::default();
+        let mut reveal = DirectRevealState::default();
+        for (label, item) in [
+            ("Undo", Some(2)),
+            ("Undo", None),
+            ("Undo · Unavailable", Some(2)),
+            ("Undo · Unavailable", None),
+            ("Undo", Some(2)),
+        ] {
+            let (roster, revision) = content.observe(render(label));
+            let plan = reveal.update(&roster, Some(focused), [revision, 11]);
+            assert_eq!(plan.item, item);
+            assert!(!plan.replace_handle);
+        }
+        let (roster, revision) = content.observe(render("Undo"));
+        assert_eq!(reveal.update(&roster, Some(focused), [revision, 12]).item, Some(2));
     }
 
     #[test]

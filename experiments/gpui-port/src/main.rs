@@ -48,6 +48,7 @@ pub struct Studio {
     scroll: ScrollHandle,
     tools: Vec<ToolbarRow>,
     header_scroll: focus::DirectListReveal,
+    header_content: studio_shell::HeaderContent,
     inspector_scroll: focus::DirectListReveal,
     message: Option<&'static str>,
     services: Services,
@@ -115,6 +116,7 @@ impl Studio {
             scroll: ScrollHandle::new(),
             tools: Vec::new(),
             header_scroll: focus::DirectListReveal::default(),
+            header_content: studio_shell::HeaderContent::default(),
             inspector_scroll: focus::DirectListReveal::default(),
             message: None,
             services: Services::new(window),
@@ -743,11 +745,14 @@ impl Studio {
         // One horizontal list keeps every button reachable when the title
         // alone fills the window. Decorations and disabled tools still occupy
         // direct child slots in GPUI's prepaint bounds.
-        let mut items: Vec<(Option<FocusId>, AnyElement)> = Vec::new();
+        let mut items = Vec::new();
         if width >= 660. {
-            items.push((None, div().flex_shrink_0().text_xl().child("Menrva").into_any_element()));
             items.push((
-                None,
+                (None, "Menrva".to_owned()),
+                div().flex_shrink_0().text_xl().child("Menrva").into_any_element(),
+            ));
+            items.push((
+                (None, "GPUI".to_owned()),
                 div()
                     .flex_shrink_0()
                     .text_xs()
@@ -756,6 +761,10 @@ impl Studio {
                     .into_any_element(),
             ));
         }
+        let mut button = |id, text: String, selected, reason: Option<&str>| {
+            let element = self.button(id, text.as_str(), selected, reason, cx);
+            items.push(((Some(id), text), element));
+        };
         let label = if geometry.compact {
             "Workspace".to_owned()
         } else {
@@ -765,18 +774,18 @@ impl Studio {
             (focus::workspace_trigger_id(self.owner, true), label),
             (focus::workspace_trigger_id(self.owner, false), "Features".to_owned()),
         ] {
-            items.push((Some(id), self.button(id, text, None, None, cx)));
+            button(id, text, None, None);
         }
         #[cfg(feature = "native-viewport")]
         for search in [false, true] {
             let row = studio_shell::commands::trigger(self.owner, search);
             if self.focus.binding(row.id).is_some() {
-                items.push((Some(row.id), self.button(row.id, row.label, None, None, cx)));
+                button(row.id, row.label, None, None);
             }
         }
         if self.nav.feature.is_some() {
             let id = back(self.owner);
-            items.push((Some(id), self.button(id, "Back", None, None, cx)));
+            button(id, "Back".into(), None, None);
         } else {
             for tool in &self.tools {
                 let id = tool_id(self.owner, tool.action);
@@ -785,12 +794,12 @@ impl Studio {
                 if reason.is_some() {
                     text.push_str(" · Unavailable");
                 }
-                items.push((Some(id), self.button(id, text, Some(tool.selected), reason, cx)));
+                button(id, text, Some(tool.selected), reason);
             }
         }
-        let (roster, elements): (Vec<_>, Vec<_>) = items.into_iter().unzip();
-        let handle =
-            self.header_scroll.mounted(&self.focus, &roster, [self.layout_generation, self.geometry_generation]);
+        let (content, elements): (Vec<_>, Vec<_>) = items.into_iter().unzip();
+        let (roster, revision) = self.header_content.observe(content);
+        let handle = self.header_scroll.mounted(&self.focus, &roster, [revision, self.geometry_generation]);
         div()
             .id("studio-tools")
             .role(Role::Group)
@@ -907,7 +916,7 @@ impl Render for Studio {
         let status = self.status();
         let live = matches!(status, Status::Connected);
         #[cfg(feature = "native-viewport")]
-        self.refresh_tools(width, window);
+        self.refresh_tools(window);
         let mut entries = self
             .nav
             .controls(self.owner, self.focus.scope(), plan, live, &self.tools, |panel| self.availability(panel));
@@ -2023,12 +2032,12 @@ pub mod native {
             self.publish(window);
         }
 
-        pub(super) fn refresh_tools(&mut self, width: f32, window: &Window) {
+        pub(super) fn refresh_tools(&mut self, window: &Window) {
             let Some(link) = &self.canvas else {
                 self.tools.clear();
                 return;
             };
-            if width < 560. || self.nav.page() != Page::Work || link.gate.status() != Status::Connected {
+            if self.nav.page() != Page::Work || link.gate.status() != Status::Connected {
                 self.tools.clear();
                 return;
             }
