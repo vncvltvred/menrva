@@ -9,7 +9,10 @@ use crate::{
     document_session::{Error as OwnerError, Phase, Snapshot as DocumentSnapshot, Stamp},
     document_worker::{Command, Event, Refusal as QueueRefusal},
     focus_accessibility::{FocusId, OwnerEpoch},
-    layer_focus_bridge::{self as focus, Domain, LayerActivation, LayerFocusIds, LayerMount, Surface},
+    layer_focus_bridge::{
+        self as focus, Domain, LayerActivation, LayerFocusIds, LayerMount, LayerRenameActivation, RenameAction,
+        RenameMount, RenameOpen, RenameReceipt, Surface,
+    },
     layer_inspector_view::Ticket,
     layer_property_editor as property, layers_panel as flat,
     panel_focus_contribution::{Contribution, PanelStamp},
@@ -251,6 +254,8 @@ struct RenameDraft {
     original: property::ArtworkRename,
     identity: Rc<()>,
     permit: EditorPermit,
+    mounted: Option<Rc<RenameMount>>,
+    publication: u64,
 }
 
 /// Shell-owned, non-cloneable witness to one editor, not a document
@@ -307,6 +312,14 @@ enum State {
 pub enum Mounted {
     Publish { mount: Rc<LayerMount>, contribution: Option<Contribution<LayerActivation>> },
     Retain(Rc<LayerMount>),
+}
+
+/// One real editor-only replacement. A corrected draft can publish a
+/// fresh display bank under the SAME editor permit and owner, never a
+/// new document/row lease.
+pub enum RenameMounted {
+    Publish { mount: Rc<RenameMount>, contribution: Contribution<LayerRenameActivation> },
+    Retain(Rc<RenameMount>),
 }
 
 pub struct LayerController {
@@ -398,6 +411,9 @@ impl LayerController {
     }
     fn retire_rename_owner(&mut self) {
         if let State::Renaming(draft) = &self.state {
+            if let Some(mount) = &draft.mounted {
+                mount.retire();
+            }
             draft.permit.revoke();
         }
         // This editor epoch is never a regular layer owner, even after
@@ -450,7 +466,27 @@ impl LayerController {
     /// publication is immediately and permanently retired. The editor is an
     /// inline replacement, not an unqualified core modal or a second owner
     /// of document state.
-    pub fn begin_rename(
+    pub fn begin_rename_from(
+        &mut self,
+        receipt: RenameOpen,
+        editor_id: FocusId,
+        context: flat::Context,
+    ) -> Result<RenameLease, Block> {
+        let panel = receipt.stamp();
+        self.check_life()?;
+        if !self.mounted.as_ref().is_some_and(|mount| mount.accepts_rename(&receipt)) {
+            return Err(Block::Stale);
+        }
+        let opened = self.begin_rename(panel, editor_id, context);
+        // The matched launcher spent its old display bank. If creating the
+        // editor failed, never retain an inert old panel awaiting re-use.
+        if opened.is_err() {
+            self.hide();
+        }
+        opened
+    }
+
+    fn begin_rename(
         &mut self,
         panel: PanelStamp,
         editor_id: FocusId,
@@ -507,6 +543,8 @@ impl LayerController {
             original,
             identity: Rc::clone(&identity),
             permit: permit.clone(),
+            mounted: None,
+            publication: 0,
         });
         Ok(RenameLease { identity, permit, initial, token: self.token, original_panel: panel })
     }
@@ -525,12 +563,68 @@ impl LayerController {
         Ok(draft)
     }
 
-    /// The shell must revalidate the actual central Commit activation,
-    /// editor entity, exact permit, committed readback/revision and absence
-    /// of IME composition before calling this. Invalid text leaves the
-    /// current lease editable. The sole driver submits only after removing
-    /// the editor controls and rechecking actual readiness.
-    pub fn commit_rename(&mut self, lease: &RenameLease, text: &str, context: flat::Context) -> Result<Job, Block> {
+    /// Publish the exact fresh editor controls, or retain the existing bank.
+    /// A spent local activation (including Commit with rejected readback)
+    /// may replace its display bank under the same exact live permit and
+    /// newer publication. Lost/retired permits can never be recreated here.
+    pub fn mount_rename(&mut self, lease: &RenameLease, tab_base: u32) -> Result<RenameMounted, Block> {
+        self.check_life()?;
+        let draft = self.rename_draft(lease)?;
+        if !draft.permit.is_live() {
+            self.hide();
+            return Err(Block::Stale);
+        }
+        if let Some(mount) = draft.mounted.as_ref() {
+            if !mount.publication_live() {
+                self.hide();
+                return Err(Block::Stale);
+            }
+            if !mount.spent() {
+                return Ok(RenameMounted::Retain(Rc::clone(mount)));
+            }
+        }
+        let State::Renaming(draft) = &mut self.state else { return Err(Block::Stale) };
+        if let Some(old) = draft.mounted.take() {
+            old.supersede();
+        }
+        let Some(publication) = draft.publication.checked_add(1).and_then(NonZeroU64::new) else {
+            self.fault();
+            return Err(Block::Exhausted);
+        };
+        let (mount, contribution) = match RenameMount::prepare(draft.permit.clone(), publication, tab_base) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                self.hide();
+                return Err(Block::Focus(reason));
+            }
+        };
+        draft.publication = publication.get();
+        draft.mounted = Some(Rc::clone(&mount));
+        Ok(RenameMounted::Publish { mount, contribution })
+    }
+
+    /// Only an exact consumed Commit from the current editor contribution.
+    /// The shell additionally validates the actual editor entity, exact
+    /// permit, committed name/revision and absence of IME composition.
+    pub fn commit_rename_from(
+        &mut self,
+        lease: &RenameLease,
+        receipt: RenameReceipt,
+        text: &str,
+        context: flat::Context,
+    ) -> Result<Job, Block> {
+        self.check_life()?;
+        let draft = self.rename_draft(lease)?;
+        if !draft.mounted.as_ref().is_some_and(|mount| mount.accepts(&receipt, RenameAction::Commit)) {
+            return Err(Block::Stale);
+        }
+        self.commit_rename(lease, text, context)
+    }
+
+    /// Explicit Commit's underlying editor-only operation. Invalid text
+    /// leaves the current lease editable. The sole driver submits only
+    /// after removing editor controls and rechecking actual readiness.
+    fn commit_rename(&mut self, lease: &RenameLease, text: &str, context: flat::Context) -> Result<Job, Block> {
         self.check_life()?;
         if self.pending() {
             return Err(Block::Pending);
@@ -549,6 +643,9 @@ impl LayerController {
             self.fault();
             return Err(Block::Uncertain);
         };
+        if let Some(mount) = &draft.mounted {
+            mount.retire();
+        }
         draft.permit.revoke();
         let request = match draft.original.commit(&draft.presented.snapshot, text) {
             Ok(Ticket::Artwork(request)) => request,
@@ -568,8 +665,18 @@ impl LayerController {
         job
     }
 
-    /// Explicit editor cancellation uses its own lease, never an old panel
-    /// stamp. A late callback for another draft cannot hide a newer editor.
+    pub fn cancel_rename_from(&mut self, lease: &RenameLease, receipt: RenameReceipt) -> Result<(), Block> {
+        self.check_life()?;
+        let draft = self.rename_draft(lease)?;
+        if !draft.mounted.as_ref().is_some_and(|mount| mount.accepts(&receipt, RenameAction::Cancel)) {
+            return Err(Block::Stale);
+        }
+        self.cancel_rename(lease)
+    }
+
+    /// Explicit lifecycle cancellation uses its own lease, never an old
+    /// panel stamp. A late callback cannot hide a newer editor; root's
+    /// Commit/Cancel buttons use the typed after-redeem methods above.
     pub fn cancel_rename(&mut self, lease: &RenameLease) -> Result<(), Block> {
         self.check_life()?;
         self.rename_draft(lease)?;
@@ -757,6 +864,22 @@ impl LayerController {
     /// On a shell ownership/eligibility transition call hide/show or invalidate
     /// before requesting another mount. No action can mount from pending work.
     pub fn mount(&mut self, surface: Surface<'_>, include_properties: bool) -> Result<Mounted, Block> {
+        self.mount_config(surface, include_properties, false)
+    }
+
+    /// Only the actual host with a working central rename editor contribution
+    /// can opt in to the local launcher. Use at initial publication; changed
+    /// host/geometry policies need a fresh qualified read, not a remint.
+    pub fn mount_with_rename(&mut self, surface: Surface<'_>, include_properties: bool) -> Result<Mounted, Block> {
+        self.mount_config(surface, include_properties, true)
+    }
+
+    fn mount_config(
+        &mut self,
+        surface: Surface<'_>,
+        include_properties: bool,
+        rename_host: bool,
+    ) -> Result<Mounted, Block> {
         self.check_life()?;
         if self.pending() {
             return Err(Block::Pending);
@@ -788,8 +911,9 @@ impl LayerController {
             None
         };
         let ids = self.focus.as_mut().ok_or(Block::Hidden)?;
-        let focus::Prepared { mount, contribution } =
-            ids.artwork(panel, surface, &presented.snapshot, detached).map_err(Block::Focus)?;
+        let focus::Prepared { mount, contribution } = ids
+            .artwork_with_rename(panel, surface, &presented.snapshot, detached, rename_host)
+            .map_err(Block::Focus)?;
         let mount = Rc::new(mount);
         self.mounted = Some(Rc::clone(&mount));
         Ok(Mounted::Publish { mount, contribution })
@@ -952,6 +1076,96 @@ mod worker_tests {
 
     fn rename_editor(n: u64) -> FocusId {
         FocusId { owner: owner(n), control: 1 }
+    }
+
+    fn take_contributed_action<A>(contribution: Contribution<A>, id: FocusId) -> A {
+        let at = contribution.controls().filter(|c| c.enabled && c.role.activates()).position(|c| c.id == id).unwrap();
+        let mut i = 0;
+        let mut receipt = None;
+        let _ = contribution.map_activation(|action| {
+            if i == at {
+                receipt = Some(action);
+            }
+            i += 1;
+        });
+        receipt.unwrap()
+    }
+
+    #[test]
+    fn actual_typed_rename_launcher_and_corrected_commit_use_same_permit_only_one_worker_action() {
+        use crate::{layer_focus_bridge::LayerIntent, layout::Panel, panel_focus_contribution::Activated};
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(60)).unwrap();
+        refresh(&mut worker, &mut controller);
+        let original = view(&controller).stamp;
+        let Mounted::Publish { mount, contribution: Some(contribution) } =
+            controller.mount_with_rename(surface(), true).unwrap()
+        else {
+            panic!("expected qualified launcher")
+        };
+        let id = mount.rename_id().unwrap();
+        let LayerIntent::BeginRename(open) = take_contributed_action(contribution, id).intent().unwrap() else {
+            panic!("not local launcher")
+        };
+        let lease = controller.begin_rename_from(open, rename_editor(61), flat::Context::Ready).unwrap();
+        assert!(!mount.publication_live());
+        let RenameMounted::Publish { mount: old, contribution } = controller.mount_rename(&lease, 200).unwrap() else {
+            panic!("expected editor-only bank")
+        };
+        let action = take_contributed_action(contribution, old.commit_id());
+        let delayed = old
+            .intent(Activated { panel: Panel::Layers, stamp: old.stamp(), control: old.commit_id(), action })
+            .unwrap();
+        // Root may refuse a readback (e.g. IME composition) without making
+        // a controller call. A new display bank preserves the editor.
+        let RenameMounted::Publish { mount: retry, contribution } = controller.mount_rename(&lease, 200).unwrap()
+        else {
+            panic!("expected fresh retry")
+        };
+        assert!(
+            old.same_editor(&retry) && retry.permit().is_live() && retry.stamp().publication > old.stamp().publication
+        );
+        assert!(!old.publication_live());
+        assert!(matches!(
+            controller.commit_rename_from(&lease, delayed, "Late", flat::Context::Ready),
+            Err(Block::Stale)
+        ));
+        let action = take_contributed_action(contribution, retry.commit_id());
+        let commit = retry
+            .intent(Activated { panel: Panel::Layers, stamp: retry.stamp(), control: retry.commit_id(), action })
+            .unwrap();
+        assert!(matches!(
+            controller.commit_rename_from(&lease, commit, "", flat::Context::Ready),
+            Err(Block::Property(property::Refusal::EmptyName))
+        ));
+        let RenameMounted::Publish { mount: corrected, contribution } = controller.mount_rename(&lease, 200).unwrap()
+        else {
+            panic!("expected corrected bank")
+        };
+        assert!(corrected.same_editor(&retry) && corrected.stamp().publication > retry.stamp().publication);
+        let action = take_contributed_action(contribution, corrected.commit_id());
+        let receipt = corrected
+            .intent(Activated {
+                panel: Panel::Layers,
+                stamp: corrected.stamp(),
+                control: corrected.commit_id(),
+                action,
+            })
+            .unwrap();
+        let job = controller.commit_rename_from(&lease, receipt, "Corrected", flat::Context::Ready).unwrap();
+        assert!(!lease.permit().is_live() && !corrected.publication_live() && job.is_rename());
+        let (flight, command) = job.into_worker::<Infallible>();
+        assert!(matches!(&command, Command::LayerAction(stamp,_,flat::Context::Ready) if *stamp==original));
+        assert!(matches!(
+            controller.complete(flight, issue(&mut worker, Some(token), command)),
+            Receipt::Action { outcome: flat::Outcome::Applied, current_mount: false, .. }
+        ));
+        controller.show(owner(62)).unwrap();
+        refresh(&mut worker, &mut controller);
+        assert_eq!(view(&controller).snapshot.rows().find(|r| r.data.current).unwrap().data.name, "Corrected");
+        controller.retire();
+        close(&mut worker, token);
     }
 
     #[test]

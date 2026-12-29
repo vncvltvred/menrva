@@ -7,7 +7,8 @@ use crate::{
     layer_inspector_view::{self as view, Ticket},
     layer_property_editor::{self as property, EditHandle, PropertyPlan},
     layout::Panel,
-    panel_focus_contribution::{self as contribution, Contribution, Entry, PanelStamp},
+    panel_focus_contribution::{self as contribution, Activated, Contribution, Entry, PanelStamp},
+    search_editor::EditorPermit,
 };
 use std::{
     cell::Cell,
@@ -128,6 +129,19 @@ impl LayerFocusIds {
         snapshot: &crate::layers_panel::Snapshot,
         detached: Option<property::DetachedPropertyPlan>,
     ) -> Result<Prepared, Error> {
+        self.artwork_with_rename(stamp, surface, snapshot, detached, false)
+    }
+
+    /// Only the actual shell with a qualified editor/commit-cancel route
+    /// may offer the local rename launcher. Old hosts remain unchanged.
+    pub fn artwork_with_rename(
+        &mut self,
+        stamp: PanelStamp,
+        surface: Surface<'_>,
+        snapshot: &crate::layers_panel::Snapshot,
+        detached: Option<property::DetachedPropertyPlan>,
+        rename_host: bool,
+    ) -> Result<Prepared, Error> {
         self.check_publication(stamp)?;
         if self.domain != Domain::Artwork || snapshot.model_unsupported() {
             self.retire();
@@ -138,8 +152,18 @@ impl LayerFocusIds {
             self.retire();
             return Err(Error::Stale);
         }
+        let rename = rename_host
+            && properties.as_ref().is_some_and(|plan| plan.rename_disabled.is_none())
+            && snapshot.rows().any(|row| {
+                row.data.current
+                    && row.data.kind == crate::layers_panel::Kind::Paint
+                    && !row.data.locked
+                    && !row.data.text
+                    && row.data.plugin_kind.is_none()
+                    && row.data.filter.is_none()
+            });
         let rows = view::artwork_view(surface.namespace, surface.geometry, snapshot);
-        self.prepare(stamp, surface, rows, properties)
+        self.prepare(stamp, surface, rows, properties, rename)
     }
     /// Build the material property bank from this exact original model
     /// snapshot. Its private role/part stamp is never reconstructed.
@@ -168,7 +192,7 @@ impl LayerFocusIds {
             None
         };
         let rows = view::model_view(surface.namespace, surface.geometry, snapshot);
-        self.prepare(stamp, surface, rows, properties)
+        self.prepare(stamp, surface, rows, properties, false)
     }
     fn prepare(
         &mut self,
@@ -176,6 +200,7 @@ impl LayerFocusIds {
         surface: Surface<'_>,
         mut rows: view::ViewPlan,
         properties: Option<PropertyPlan>,
+        rename_qualified: bool,
     ) -> Result<Prepared, Error> {
         let Surface { scope, tab_base, visible, blend_expanded, .. } = surface;
         self.check_publication(stamp)?;
@@ -223,6 +248,7 @@ impl LayerFocusIds {
                     interactive,
                     elements: BTreeMap::new(),
                     track: None,
+                    rename: None,
                     gate,
                 },
                 contribution: None,
@@ -240,6 +266,19 @@ impl LayerFocusIds {
         for section in &mut rows.blocks {
             build.rows(section)?;
         }
+        let rename = if let Some(plan) = properties.as_ref().filter(|_| rename_qualified) {
+            let id = build.entry(
+                &format!("{}-rename-open", plan.id),
+                Role::Button,
+                "layers.rename.open",
+                format!("Rename layer: {}", plan.name),
+                true,
+                Some(Action::BeginRename { stamp, target: plan.target }),
+            )?;
+            Some((id, plan.target))
+        } else {
+            None
+        };
         let track = if let Some(plan) = properties.as_ref() { build.properties(plan, blend_expanded)? } else { None };
         let Build { entries, elements, .. } = build;
         let contribution =
@@ -247,7 +286,18 @@ impl LayerFocusIds {
         self.active_gate = Some(Rc::downgrade(&gate));
         self.publication.set(Some(stamp.publication));
         Ok(Prepared {
-            mount: LayerMount { stamp, rows, properties, blend_expanded, visible, interactive, elements, track, gate },
+            mount: LayerMount {
+                stamp,
+                rows,
+                properties,
+                blend_expanded,
+                visible,
+                interactive,
+                elements,
+                track,
+                rename,
+                gate,
+            },
             contribution: Some(contribution),
         })
     }
@@ -279,11 +329,16 @@ impl Gate {
         if !self.domain.matches(&ticket) {
             return Err(Error::ForeignDomain);
         }
+        self.claim()?;
+        Ok(ticket)
+    }
+    fn claim(&self) -> Result<(), Error> {
+        self.check()?;
         self.spent.set(true);
         if let Some(handle) = self.property.as_ref() {
             handle.cancel();
         }
-        Ok(ticket)
+        Ok(())
     }
 }
 
@@ -298,16 +353,57 @@ enum Action {
     Ticket(Ticket),
     Step(EditHandle, i8),
     Blend(EditHandle, u32),
+    BeginRename { stamp: PanelStamp, target: property::Target },
 }
+
+/// Actual local launcher receipt, not a fabricated mutation or a row ID
+/// to resolve later. Only the matching retired-on-open layer gate can
+/// qualify it for a new editor owner.
+#[must_use = "send the original launcher receipt to the originating layer controller"]
+pub struct RenameOpen {
+    stamp: PanelStamp,
+    target: property::Target,
+    gate: Rc<Gate>,
+}
+impl RenameOpen {
+    pub fn stamp(&self) -> PanelStamp {
+        self.stamp
+    }
+}
+
+pub enum LayerIntent {
+    Edit(Ticket),
+    BeginRename(RenameOpen),
+}
+
 impl LayerActivation {
+    /// Existing worker-only hosts never interpret opening an editor as a
+    /// document mutation. Use `intent` only when both routes are installed.
     pub fn activate(self) -> Result<Ticket, Error> {
+        if matches!(self.action, Action::BeginRename { .. }) {
+            return Err(Error::NoAction);
+        }
+        match self.intent()? {
+            LayerIntent::Edit(ticket) => Ok(ticket),
+            LayerIntent::BeginRename(_) => Err(Error::NoAction),
+        }
+    }
+
+    pub fn intent(self) -> Result<LayerIntent, Error> {
         self.gate.check()?;
         let ticket = match self.action {
             Action::Ticket(ticket) => ticket,
             Action::Step(handle, by) => handle.step(by).map_err(Error::Property)?,
             Action::Blend(handle, id) => handle.choose_blend(id).map_err(Error::Property)?,
+            Action::BeginRename { stamp, target } => {
+                if !self.gate.domain.target(target) || self.gate.domain != Domain::Artwork {
+                    return Err(Error::ForeignDomain);
+                }
+                self.gate.claim()?;
+                return Ok(LayerIntent::BeginRename(RenameOpen { stamp, target, gate: self.gate }));
+            }
         };
-        self.gate.finish(ticket)
+        self.gate.finish(ticket).map(LayerIntent::Edit)
     }
 }
 
@@ -432,6 +528,7 @@ pub struct LayerMount {
     interactive: bool,
     elements: BTreeMap<String, FocusId>,
     track: Option<FocusId>,
+    rename: Option<(FocusId, property::Target)>,
     gate: Rc<Gate>,
 }
 impl LayerMount {
@@ -443,6 +540,16 @@ impl LayerMount {
     }
     pub fn opacity_id(&self) -> Option<FocusId> {
         self.track
+    }
+    pub fn rename_id(&self) -> Option<FocusId> {
+        self.rename.map(|(id, _)| id)
+    }
+    pub fn accepts_rename(&self, request: &RenameOpen) -> bool {
+        self.publication_live()
+            && self.stamp == request.stamp
+            && Rc::ptr_eq(&self.gate, &request.gate)
+            && self.gate.spent.get()
+            && self.rename.is_some_and(|(_, target)| target == request.target)
     }
     /// Whether this interactive publication is still mounted. A redeemed
     /// action spends its bank but does not retire the publication until
@@ -523,8 +630,157 @@ pub enum OpacityKey {
     Maximum,
 }
 
+/// Editor-only local intent. Typing never creates one of these, nor does
+/// opening the old layer launcher manufacture a worker operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenameAction {
+    Commit,
+    Cancel,
+}
+
+struct RenameGate {
+    permit: EditorPermit,
+    live: Cell<bool>,
+    spent: Cell<bool>,
+}
+
+pub struct LayerRenameActivation {
+    kind: RenameAction,
+    gate: Rc<RenameGate>,
+}
+
+/// Consumed by the actual controller only after the shell validates the
+/// committed editor readback. The gate/stamp cannot be reconstructed from a
+/// numeric FocusId or from the editor text.
+#[must_use = "route the original local rename receipt"]
+pub struct RenameReceipt {
+    kind: RenameAction,
+    gate: Rc<RenameGate>,
+}
+impl RenameReceipt {
+    pub fn kind(&self) -> RenameAction {
+        self.kind
+    }
+}
+
+/// Fresh inline editor-only contribution. One original editor permit can
+/// survive corrected draft retries, but each display bank is one-shot.
+/// True omission or lifecycle retirement revokes the permit as well.
+pub struct RenameMount {
+    stamp: PanelStamp,
+    commit: FocusId,
+    cancel: FocusId,
+    gate: Rc<RenameGate>,
+}
+impl RenameMount {
+    #[cfg(any(test, feature = "core-adapter"))]
+    pub(crate) fn prepare(
+        permit: EditorPermit,
+        publication: NonZeroU64,
+        tab_base: u32,
+    ) -> Result<(Rc<Self>, Contribution<LayerRenameActivation>), Error> {
+        if !permit.is_live() {
+            return Err(Error::Stale);
+        }
+        let text = permit.id();
+        let commit = FocusId { owner: text.owner, control: text.control.checked_add(1).ok_or(Error::Exhausted)? };
+        let cancel = FocusId { owner: text.owner, control: text.control.checked_add(2).ok_or(Error::Exhausted)? };
+        let stamp = PanelStamp { owner: text.owner, publication };
+        let gate = Rc::new(RenameGate { permit, live: Cell::new(true), spent: Cell::new(false) });
+        let entry = |id, role, label_key, label: &str, tab_order, kind: Option<RenameAction>| Entry {
+            control: Control {
+                id,
+                scope: Scope::Workspace,
+                role,
+                label_key,
+                label: label.into(),
+                tab_order,
+                visible: true,
+                enabled: true,
+            },
+            activation: kind.map(|kind| LayerRenameActivation { kind, gate: Rc::clone(&gate) }),
+        };
+        let contribution = Contribution::new(
+            Panel::Layers,
+            stamp,
+            Scope::Workspace,
+            tab_base,
+            vec![
+                entry(text, Role::TextField, "layers.rename.text", "Layer name", 0, None),
+                entry(commit, Role::Button, "layers.rename.commit", "Apply rename", 1, Some(RenameAction::Commit)),
+                entry(cancel, Role::Button, "layers.rename.cancel", "Cancel rename", 2, Some(RenameAction::Cancel)),
+            ],
+        )
+        .map_err(Error::Contribution)?;
+        Ok((Rc::new(Self { stamp, commit, cancel, gate }), contribution))
+    }
+    pub fn stamp(&self) -> PanelStamp {
+        self.stamp
+    }
+    pub fn editor_id(&self) -> FocusId {
+        self.gate.permit.id()
+    }
+    pub fn permit(&self) -> &EditorPermit {
+        &self.gate.permit
+    }
+    pub fn commit_id(&self) -> FocusId {
+        self.commit
+    }
+    pub fn cancel_id(&self) -> FocusId {
+        self.cancel
+    }
+    pub fn publication_live(&self) -> bool {
+        self.gate.live.get() && self.gate.permit.is_live()
+    }
+    pub fn same_editor(&self, other: &Self) -> bool {
+        self.stamp.owner == other.stamp.owner
+            && self.editor_id() == other.editor_id()
+            && self.permit().same_instance(other.permit())
+    }
+    /// Keep the exact original editor permit for a corrected draft retry.
+    /// An old display action cannot become live again.
+    pub fn supersede(&self) {
+        self.gate.live.set(false);
+    }
+    pub fn retire(&self) {
+        self.supersede();
+        self.gate.permit.revoke();
+    }
+    #[cfg(any(test, feature = "core-adapter"))]
+    pub(crate) fn spent(&self) -> bool {
+        self.gate.spent.get()
+    }
+
+    pub fn intent(&self, activated: Activated<LayerRenameActivation>) -> Result<RenameReceipt, Error> {
+        let kind = activated.action.kind;
+        let id = match kind {
+            RenameAction::Commit => self.commit,
+            RenameAction::Cancel => self.cancel,
+        };
+        if !self.publication_live()
+            || activated.panel != Panel::Layers
+            || activated.stamp != self.stamp
+            || activated.control != id
+            || !Rc::ptr_eq(&activated.action.gate, &self.gate)
+        {
+            return Err(Error::Stale);
+        }
+        if self.gate.spent.replace(true) {
+            return Err(Error::Spent);
+        }
+        Ok(RenameReceipt { kind, gate: Rc::clone(&self.gate) })
+    }
+
+    pub fn accepts(&self, receipt: &RenameReceipt, kind: RenameAction) -> bool {
+        self.publication_live()
+            && self.gate.spent.get()
+            && receipt.kind == kind
+            && Rc::ptr_eq(&self.gate, &receipt.gate)
+    }
+}
+
 /// Actual native widget mounting. The root retains the admitted BoundPanel and
-/// calls `LayerActivation::activate` only on its redeemed button receipt.
+/// calls `LayerActivation::intent` only on its redeemed button receipt.
 pub mod native {
     use super::*;
     use crate::{
@@ -532,7 +788,7 @@ pub mod native {
         native_focus::{Access, Dispatch, FocusColours, Presentation},
         panel_focus_contribution::{BoundPanel, LocalAdmission, native as mounted},
     };
-    use gpui::{AnyElement, Context, Div, FocusHandle, Role as NativeRole, Stateful, Window, prelude::*};
+    use gpui::{AnyElement, Context, Div, FocusHandle, Role as NativeRole, Stateful, Window, div, prelude::*, px, rgb};
 
     /// Revalidate the central Frame (current scope/event/focus) after native
     /// focus_local has notified the host. This callback is not layer authority.
@@ -625,6 +881,28 @@ pub mod native {
         }
         let plan = mount.properties.as_ref()?;
         let decorate = decoration(mount, Some(bound), tokens, access, &dispatch, cx);
+        let rename_editor = if mount.rename_id().is_some() {
+            // This is the original registered local launcher, not a raw
+            // click handler or editable text child in the old layer pane.
+            let label = format!("Rename layer: {}", plan.name);
+            let base = div()
+                .min_h(px(44.0))
+                .min_w(px(44.0))
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(tokens.edge))
+                .bg(rgb(tokens.button))
+                .text_sm()
+                .text_color(rgb(tokens.ink))
+                .child("Rename layer");
+            Some(
+                decorate(base, &format!("{}-rename-open", plan.id), NativeRole::Button, &label, None, None)
+                    .into_any_element(),
+            )
+        } else {
+            rename_editor
+        };
         // All pointer/AT events are stamped by NativeFocus, and validated by
         // the central Frame BEFORE the original property bank sees them.
         let local_mount = Rc::clone(mount);
@@ -854,6 +1132,121 @@ mod tests {
         let narrow = remounted.artwork(stamp(another, 1), surface(90.0, true, false), &second, None).unwrap();
         assert!(narrow.contribution.is_none());
         assert!(source.1.lock().unwrap().is_empty());
+    }
+
+    // Move the actual selected contribution action for a renderer-free
+    // test of the post-redeem layer route. The real Frame redemption is
+    // qualified separately by its own registry tests and the native shell.
+    fn take_action<A>(contribution: Contribution<A>, id: FocusId) -> A {
+        let at = contribution.controls().filter(|c| c.enabled && c.role.activates()).position(|c| c.id == id).unwrap();
+        let mut index = 0;
+        let mut receipt = None;
+        let _ = contribution.map_activation(|action| {
+            if index == at {
+                receipt = Some(action);
+            }
+            index += 1;
+        });
+        receipt.unwrap()
+    }
+
+    #[test]
+    fn ordinary_rename_launcher_is_explicit_host_qualified_and_one_shot() {
+        let source = flat_source();
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let snapshot = inspector.shared_snapshot().unwrap();
+        let owner = owner(81);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let existing = ids
+            .artwork(
+                stamp(owner, 1),
+                surface(300.0, true, true),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+            )
+            .unwrap();
+        assert!(existing.mount.rename_id().is_none());
+        let prepared = ids
+            .artwork_with_rename(
+                stamp(owner, 2),
+                surface(300.0, true, true),
+                &snapshot,
+                Some(property::artwork_detached("layers", &snapshot).unwrap()),
+                true,
+            )
+            .unwrap();
+        let id = prepared.mount.rename_id().unwrap();
+        let contribution = prepared.contribution.unwrap();
+        assert!(
+            contribution.controls().any(|control| control.id == id && control.enabled && control.role == Role::Button)
+        );
+        let action = take_action(contribution, id);
+        let LayerIntent::BeginRename(open) = action.intent().unwrap() else { panic!("not a local launcher") };
+        assert_eq!(open.stamp(), prepared.mount.stamp());
+        assert!(prepared.mount.accepts_rename(&open));
+        assert!(source.1.lock().unwrap().is_empty());
+        prepared.mount.retire();
+        assert!(!prepared.mount.accepts_rename(&open));
+
+        source.0.lock().unwrap().rows[1].locked = true;
+        inspector.refresh(flat::Context::Ready).unwrap();
+        let locked = inspector.shared_snapshot().unwrap();
+        let prep = ids
+            .artwork_with_rename(
+                stamp(owner, 3),
+                surface(300.0, true, true),
+                &locked,
+                Some(property::artwork_detached("layers", &locked).unwrap()),
+                true,
+            )
+            .unwrap();
+        assert!(prep.mount.rename_id().is_none());
+    }
+
+    #[test]
+    fn rename_editor_bank_commit_cancel_and_same_permit_retry_are_exclusive() {
+        let owner = owner(82);
+        let editor_id = FocusId { owner, control: 1 };
+        let permit = EditorPermit::new(editor_id);
+        let (old, contribution) = RenameMount::prepare(permit.clone(), NonZeroU64::MIN, 20).unwrap();
+        assert_eq!(old.editor_id(), editor_id);
+        let controls = contribution.controls().collect::<Vec<_>>();
+        assert_eq!(controls.len(), 3);
+        assert!(controls.iter().any(|c| c.id == editor_id && c.role == Role::TextField && c.enabled));
+        // Capture both actual button actions from the same contribution.
+        let mut actions = Vec::new();
+        let _ = contribution.map_activation(|action| actions.push(action));
+        assert_eq!(actions.len(), 2);
+        let commit = actions.remove(0);
+        let cancel = actions.remove(0);
+        let receipt = old
+            .intent(Activated { panel: Panel::Layers, stamp: old.stamp(), control: old.commit_id(), action: commit })
+            .unwrap();
+        assert_eq!(receipt.kind(), RenameAction::Commit);
+        assert!(old.accepts(&receipt, RenameAction::Commit));
+        assert!(matches!(
+            old.intent(Activated {
+                panel: Panel::Layers,
+                stamp: old.stamp(),
+                control: old.cancel_id(),
+                action: cancel
+            }),
+            Err(Error::Spent)
+        ));
+        assert!(old.publication_live()); // synchronous readback still uses it
+        old.supersede();
+        let (next, contribution) = RenameMount::prepare(permit.clone(), NonZeroU64::new(2).unwrap(), 20).unwrap();
+        assert!(old.same_editor(&next) && next.permit().is_live());
+        assert!(!old.publication_live() && !next.accepts(&receipt, RenameAction::Commit));
+        let action = take_action(contribution, next.cancel_id());
+        let cancel = next
+            .intent(Activated { panel: Panel::Layers, stamp: next.stamp(), control: next.cancel_id(), action })
+            .unwrap();
+        assert!(next.accepts(&cancel, RenameAction::Cancel));
+        next.retire();
+        assert!(!permit.is_live());
+        assert!(matches!(RenameMount::prepare(permit, NonZeroU64::new(3).unwrap(), 20), Err(Error::Stale)));
     }
 
     #[test]
