@@ -892,3 +892,152 @@ fn reviewed_discard_receipt_cannot_be_remapped_to_a_new_document_or_menu_command
     assert!(host.invocations.is_empty());
     Ok(())
 }
+
+#[test]
+fn search_key_down_repeats_tab_escape_and_modal_restore_never_retarget_an_editor_press() -> TestResult {
+    // Match the mounted Studio root's present policy: no classified global
+    // shortcut and document_ready=false. This drives actual model/port
+    // ownership, not the separate dormant ShortcutGate or native OS input.
+    fn local_key(focus: &mut FocusFixture, logical: &str, event: KeyDown) -> Route {
+        assert!(event.shortcut.is_none());
+        let actual = focus.actual();
+        focus.registry.key_down(focus.registry.stamp(), actual.as_ref(), logical, event, false)
+    }
+
+    let (_worker, port, owner) = session()?;
+    let mut host = CommandRecorder::new(owner);
+    let mut palette = palette::Palette::default();
+    let mut focus = FocusFixture::default();
+    assert_eq!(focus.install(1, vec![])?, Route::Focus(Some(CANVAS)));
+    let open = ok(palette.open(owner, ready(), palette::Focus::Canvas))?;
+    let start = capture(&palette, &host, open, PALETTE, 2, view::SearchEditor::Ready)?;
+    assert_eq!(focus.registry.open_modal(focus.registry.stamp(), PALETTE, Some(start.search_id())), Route::Focus(None));
+    assert_eq!(focus.install(2, start.controls())?, Route::Focus(Some(start.search_id())));
+    let mut buffer = QueryBuffer::new(EditorPermit::new(start.search_id()), palette.query());
+    assert_eq!(buffer.replace(None, "nonexistent"), Effect::Committed);
+    apply_edit(&buffer, &buffer.change(), &focus, &start, &mut palette)?;
+    let empty = capture(&palette, &host, open, PALETTE, 3, view::SearchEditor::Ready)?;
+    assert_eq!(focus.install(3, empty.controls())?, Route::Focus(Some(empty.search_id())));
+    assert!(empty.rows().is_empty() && palette.selected().is_none());
+    let search = empty.search_id();
+    let close = empty.close_id();
+    let stamp = focus.registry.stamp();
+    let search_handle = some(focus.registry.binding(search), "current Search")?.handle;
+
+    // Actual Search route handles Enter on key-down, not as a palette row's
+    // release. The typed model refuses an empty query result and stays open.
+    assert_eq!(local_key(&mut focus, "enter", down(Key::Enter)), Route::Owner(search));
+    let local = some(focus.registry.local_guard(stamp, search), "current local editor event")?;
+    assert!(focus.registry.current_local(local));
+    assert_eq!(
+        palette.handle(
+            owner,
+            open,
+            ready(),
+            palette::Focus::Search,
+            &[palette::Event::Enter { repeated: false }],
+            &mut host
+        ),
+        palette::Outcome::Refused(palette::Reject::NoSelection)
+    );
+    assert!(palette.shields_canvas());
+    let mut held_guard = local;
+    for _ in 0..3 {
+        assert_eq!(local_key(&mut focus, "enter", KeyDown { held: true, ..down(Key::Enter) }), Route::Owner(search));
+        let current = some(focus.registry.local_guard(stamp, search), "current local repeat")?;
+        assert!(focus.registry.current_local(current));
+        held_guard = current;
+        assert_eq!(
+            palette.handle(
+                owner,
+                open,
+                ready(),
+                palette::Focus::Search,
+                &[palette::Event::Enter { repeated: true }],
+                &mut host
+            ),
+            palette::Outcome::NoAction
+        );
+    }
+    assert!(host.invocations.is_empty());
+
+    // Actual presentation order: Search -> Close. Tab is traversal, not
+    // a command, and Enter retained from Search cannot activate Close.
+    assert_eq!(local_key(&mut focus, "tab", down(Key::Tab)), Route::Focus(Some(close)));
+    assert_eq!(focus.up("tab", Key::Tab), Route::Consume);
+    assert!(!focus.registry.current_local(held_guard));
+    assert_eq!(local_key(&mut focus, "enter", KeyDown { held: true, ..down(Key::Enter) }), Route::Consume);
+    assert_eq!(focus.up("enter", Key::Enter), Route::Consume);
+    assert_eq!(focus.registry.focused(), Some(close));
+    let shift = Modifiers { shift: true, other: false };
+    assert_eq!(
+        local_key(&mut focus, "tab", KeyDown { modifiers: shift, ..down(Key::Tab) }),
+        Route::Focus(Some(search))
+    );
+    let actual = focus.actual();
+    assert_eq!(focus.registry.key_up(stamp, actual.as_ref(), "tab", Key::Tab, shift), Route::Consume);
+    assert_eq!(some(focus.registry.binding(search), "returned Search")?.handle, search_handle);
+    assert_eq!(palette.query(), "nonexistent");
+    assert!(palette.selected().is_none());
+
+    // Noncomposing Escape on Search is local, not a generic modal row's
+    // Dismiss. The actual palette event closes and keeps shielding until release.
+    assert_eq!(local_key(&mut focus, "escape", down(Key::Escape)), Route::Owner(search));
+    let escape = some(focus.registry.local_guard(stamp, search), "current Search Escape")?;
+    assert!(focus.registry.current_local(escape));
+    assert_eq!(
+        palette.handle(owner, open, ready(), palette::Focus::Search, &[palette::Event::Escape], &mut host),
+        palette::Outcome::Closed
+    );
+    assert!(palette.shields_canvas());
+    buffer.revoke();
+    assert_eq!(focus.registry.close_modal(stamp, PALETTE), Route::Focus(Some(CANVAS)));
+    ok(palette.release(owner, open))?;
+    assert!(!focus.registry.current_local(escape));
+    assert!(!palette.shields_canvas());
+    assert_eq!(local_key(&mut focus, "escape", KeyDown { held: true, ..down(Key::Escape) }), Route::Consume);
+    assert_eq!(focus.up("escape", Key::Escape), Route::Consume);
+    assert!(host.invocations.is_empty());
+
+    // Reopen with a distinct modal/editor permit. Fresh Search Enter owns
+    // exactly one selected typed command at key-down; later orphaned repeat
+    // or release must never belong to the restored canvas.
+    let fresh = ok(palette.open(owner, ready(), palette::Focus::Canvas))?;
+    let start = capture(&palette, &host, fresh, NEXT, 4, view::SearchEditor::Ready)?;
+    assert_eq!(focus.registry.open_modal(focus.registry.stamp(), NEXT, Some(start.search_id())), Route::Focus(None));
+    assert_eq!(focus.install(4, start.controls())?, Route::Focus(Some(start.search_id())));
+    let mut next_buffer = QueryBuffer::new(EditorPermit::new(start.search_id()), palette.query());
+    assert_eq!(next_buffer.replace(None, "Undo"), Effect::Committed);
+    apply_edit(&next_buffer, &next_buffer.change(), &focus, &start, &mut palette)?;
+    let found = capture(&palette, &host, fresh, NEXT, 5, view::SearchEditor::Ready)?;
+    assert_eq!(focus.install(5, found.controls())?, Route::Focus(Some(found.search_id())));
+    assert_eq!(palette.selected(), Some(row(&found, "history.undo")?.id()));
+    assert_eq!(focus.registry.request_focus(stamp, search, Origin::Assistive), Route::Consume);
+    let current = focus.registry.stamp();
+    assert_eq!(local_key(&mut focus, "enter", down(Key::Enter)), Route::Owner(found.search_id()));
+    let enter = some(focus.registry.local_guard(current, found.search_id()), "fresh owned Search Enter")?;
+    assert!(focus.registry.current_local(enter));
+    assert_eq!(
+        palette.handle(
+            owner,
+            fresh,
+            ready(),
+            palette::Focus::Search,
+            &[palette::Event::Enter { repeated: false }],
+            &mut host
+        ),
+        palette::Outcome::Invoked(palette::Receipt::Applied)
+    );
+    assert!(palette.shields_canvas());
+    next_buffer.revoke();
+    assert_eq!(focus.registry.close_modal(current, NEXT), Route::Focus(Some(CANVAS)));
+    ok(palette.release(owner, fresh))?;
+    assert!(!focus.registry.current_local(enter));
+    assert!(!palette.shields_canvas());
+    assert_eq!(local_key(&mut focus, "enter", KeyDown { held: true, ..down(Key::Enter) }), Route::Consume);
+    assert_eq!(focus.up("enter", Key::Enter), Route::Consume);
+    assert_eq!(focus.registry.pointer_or_assistive(current, found.search_id(), Origin::Assistive), Route::Consume);
+    assert_eq!(host.invocations, [(owner, palette::Target::Key(palette::KeyIntent::Undo))]);
+    assert!(host.hardware.is_empty() && port.trace()?.is_empty());
+    Ok(())
+}
