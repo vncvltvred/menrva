@@ -834,7 +834,7 @@ impl FinderIndex {
     }
 
     /// The same exact immutable index and result ordering, with cooperative
-    /// query-owner checks during the bounded scan and around the stable sort.
+    /// query-owner checks during the bounded scan and around the in-place sort.
     /// Never return a partial result, even if the current owner changes as a
     /// sort finishes. A sort that has started is not interrupted inside its
     /// comparator (the comparator must remain a total order).
@@ -940,12 +940,14 @@ impl FinderIndex {
         }
         match sort {
             FinderSort::GalleryOrder => {}
-            FinderSort::MostRecent => matches.sort_by_key(|&i| Reverse(self.rows[i].modified_ms)),
-            // Stable ordering keeps the snapshot's Gallery order among
-            // equal displayed (case-insensitive) titles, including those with aliases.
-            FinderSort::Title => matches.sort_by(|&a, &b| self.rows[a].sort_title().cmp(self.rows[b].sort_title())),
+            // Scan order is ascending row index. Break ties explicitly to retain the
+            // snapshot's Gallery order without allocating a stable-sort buffer.
+            FinderSort::MostRecent => matches.sort_unstable_by_key(|&i| (Reverse(self.rows[i].modified_ms), i)),
+            FinderSort::Title => matches.sort_unstable_by(|&a, &b| {
+                self.rows[a].sort_title().cmp(self.rows[b].sort_title()).then_with(|| a.cmp(&b))
+            }),
         }
-        // The sort is bounded by MAX_ROWS, and remains stable. If ownership
+        // The sort is bounded by MAX_ROWS. If ownership
         // changed during it, discard the entire result rather than publishing it.
         let saved_names = (!alias_masks.is_empty()).then(|| FinderSavedNameMatches {
             owner: self.token.clone(),
@@ -1911,7 +1913,7 @@ mod tests {
         let mut index = f.capture();
         assert_eq!(index.rows.len(), 160);
         for (n, row) in index.rows.iter_mut().enumerate() {
-            row.modified_ms = (n % 3) as i64;
+            row.modified_ms = [i64::MIN, 0, i64::MAX][n % 3];
         }
         let epoch = Arc::new(AtomicU64::new(1));
         index.epoch = Some((epoch.clone(), 1));
@@ -1982,6 +1984,21 @@ mod tests {
         assert_eq!(QUERY_WORK.with(std::cell::Cell::get), (64, 2, 0));
         assert!(!index.is_current());
         assert_eq!(tree(&f.0), before);
+        // A refresh at the final check must discard even a fully sorted result.
+        index.epoch = Some((epoch.clone(), 2));
+        let checks = std::cell::Cell::new(0);
+        QUERY_WORK.with(|w| w.set((0, 0, 0)));
+        assert_eq!(
+            index.query_cancellable("", None, FinderSort::MostRecent, || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 5 {
+                    epoch.store(3, Ordering::Release);
+                }
+                false
+            }),
+            Err(FinderError::StaleSelection)
+        );
+        assert_eq!(QUERY_WORK.with(std::cell::Cell::get), (160, 5, 1));
         println!("FINDER_QUERY_COOPERATIVE_SCAN_WORK_EXECUTED");
     }
 

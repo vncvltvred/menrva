@@ -19,6 +19,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -26,6 +27,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import hex.vncvltvred.menrva.canvas.OTHER_BRUSH_FILE_EXTENSIONS
 import hex.vncvltvred.menrva.canvas.PLUGIN_FILE_ENDINGS
@@ -33,9 +35,9 @@ import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.PsdOutcome
 import hex.vncvltvred.menrva.core.ThumbnailImage
 import hex.vncvltvred.menrva.core.importPsd
+import hex.vncvltvred.menrva.core.keepPackageThumbnail
 import java.io.File
 import java.nio.ByteBuffer
-import java.util.zip.ZipFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -222,6 +224,35 @@ fun readPicture(context: Context, uri: Uri, premultiplied: Boolean = true, most:
     }
 }.getOrNull()
 
+/** Largest power-of-two sample that still supplies the requested display side. */
+internal fun galleryThumbnailSample(width: Int, height: Int, target: Int): Int? {
+    if (width <= 0 || height <= 0 || target <= 0) return null
+    val side = maxOf(width, height)
+    var sample = 1
+    while (side / sample / 2 >= target) sample *= 2
+    return sample
+}
+
+/** A package preview may be much larger than a native 512 px thumbnail.
+ * Probe and decode the same open file, even if the path is replaced meanwhile. */
+private fun readGalleryThumbnail(file: File, target: Int): ImageBitmap? = file.inputStream().use { input ->
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeStream(input, null, bounds)
+    val sample = galleryThumbnailSample(bounds.outWidth, bounds.outHeight, target) ?: return@use null
+    input.channel.position(0L)
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    BitmapFactory.decodeStream(input, null, options)?.asImageBitmap()
+}
+
+/** A new stack lead must never display the previous lead's remembered bitmap. */
+@Composable
+internal fun galleryThumbnail(item: GalleryItem, target: Int): ImageBitmap? = key(item.dir) {
+    val picture by produceState<ImageBitmap?>(null, item.modifiedMs, target) {
+        value = withContext(Dispatchers.IO) { runCatching { readGalleryThumbnail(item.thumbnail, target) }.getOrNull() }
+    }
+    picture
+}
+
 /** The name the file at [uri] goes by, if its provider says. */
 fun providedName(context: Context, uri: Uri): String? = runCatching {
     context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
@@ -245,13 +276,8 @@ fun importPackage(source: File, dir: String): Boolean = runCatching {
         it.prepareOffscreen()
         it.save(dir)
     }
-    runCatching {
-        ZipFile(source).use { zip ->
-            zip.getEntry("QuickLook/Thumbnail.png")?.let { e ->
-                zip.getInputStream(e).use { input -> File(dir, "thumbnail.png").outputStream().use { input.copyTo(it) } }
-            }
-        }
-    }
+    // Optional preview failure must leave the native save and its thumbnail intact.
+    runCatching { keepPackageThumbnail(source.path, dir) }
     true
 }.getOrDefault(false)
 
@@ -262,9 +288,8 @@ fun GalleryPreview(items: List<GalleryItem>, close: () -> Unit) {
     Box(Modifier.fillMaxSize().background(LocalMiniColors.current.gallery).pointerInput(Unit) { detectTapGestures { close() } }) {
         HorizontalPager(pages, Modifier.fillMaxSize()) { i ->
             val item = items[i]
-            val picture by produceState<ImageBitmap?>(null, item.dir) {
-                value = withContext(Dispatchers.IO) { runCatching { BitmapFactory.decodeFile(item.thumbnail.path)?.asImageBitmap() }.getOrNull() }
-            }
+            val display = LocalContext.current.resources.displayMetrics
+            val picture = galleryThumbnail(item, maxOf(display.widthPixels, display.heightPixels, 512))
             Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
                 picture?.let { Image(it, item.displayName, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
             }

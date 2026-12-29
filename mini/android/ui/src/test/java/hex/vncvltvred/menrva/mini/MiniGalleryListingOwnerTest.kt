@@ -98,6 +98,18 @@ class MiniGalleryListingOwnerTest {
     }
 
     @Test
+    fun selectModeNeedsOnlyEmptinessEvenOnIncompleteAndStackListings() {
+        val flags = listOf(false, true)
+        for (selecting in flags) for (stack in flags) for (incomplete in flags) {
+            for (had in listOf(0, 1, 5000)) for (empty in flags) {
+                val lastGone = had > 0 && empty && !incomplete && !stack
+                assertEquals(selecting && !lastGone,
+                    selectionModeAfterListing(selecting, had, empty, stack, incomplete))
+            }
+        }
+    }
+
+    @Test
     fun incompleteInventoryDoesNotAssertLastArtworkDeletedButDropsInvisiblePicks() {
         assertEquals(true to emptySet<String>(),
             selectionAfterListing(true, setOf("a"), 1, emptyList(), inStack = false, incomplete = true))
