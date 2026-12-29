@@ -168,6 +168,60 @@ class ReportTests(TestCase):
                 with self.subTest(mode=mode, extra=extra), self.assertRaises(ValueError):
                     self.check(plan, suite(target, *rows, *extra))
 
+    def test_xi2_receipts_follow_model_host_and_core_gates(self):
+        target = "src/lib.rs"
+        backend = "native_input::backend_contract::"
+        host = backend + "x11::host::"
+        model = (
+            backend + "tests::device_identity_is_unique_within_each_discovery_reply",
+            backend + "tests::physical_source_and_tool_identity_are_both_required",
+            backend + "tests::held_pen_lands_at_the_first_real_pressure_and_lifts_once",
+            backend + "tests::only_a_continuous_primary_press_on_the_same_canvas_can_wait",
+            backend + "tests::seat_rejects_competing_tip_and_held_motion_after_rearm",
+            "native_input::platform_pen::tests::xi2_validates_lone_tilt_even_on_a_pressureless_lift",
+        )
+        window = (
+            host + "tests::late_close_and_resize_cannot_retire_a_refocused_canvas_on_the_same_document",
+            host + "tests::exact_device_set_and_paired_tilt_are_rechecked",
+            host + "tests::swapping_stylus_and_eraser_ids_requires_new_approval",
+            host + "tests::overlapping_tablet_cannot_supply_the_active_erasers_lift",
+            host + "tests::real_dispatcher_retries_only_busy_and_keeps_equal_time_order",
+            host + "tests::disconnect_dropped_packet_or_blur_cancel_once_even_under_pressure",
+            host + "tests::close_and_resize_defer_to_the_original_worker_barrier",
+        )
+        connected = window + (
+            host + "tests::only_a_returned_matching_busy_contact_can_be_retried",
+            host + "tests::offered_contacts_and_pending_cancellation_hold_the_draw_slot",
+            host + "timing::clock_checks::wrapped_xi2_lift_on_draw_and_hold_deadline_precedes_tick",
+        )
+        names = model + connected
+        for mode, linux_cases in [
+            ("default", ()), ("native-window-handle", ()), ("gpui-input", ()), ("x11-tablet", ()),
+            ("native-viewport,gpui-input", ()), ("native-viewport,x11-tablet", ()),
+            ("gpui-input,x11-tablet", window), ("gpui-input,wayland-tablet,x11-tablet", window),
+            ("core-adapter,gpui-input,x11-tablet", connected),
+            ("native-viewport,gpui-input,wayland-tablet,x11-tablet", connected),
+        ]:
+            for unix, linux in [(False, False), (True, False), (True, True)]:
+                rule = qualify.suite_plan(mode, unix, linux)[target]
+                plan = {target: rule}
+                active = model + (linux_cases if linux else ())
+                rows = [n + " ... ok" for n in rule.required_passes if n not in names]
+                rows.extend(n + " ... ignored" for n in rule.required_ignored if n not in names)
+                for name in names:
+                    others = [n + " ... ok" for n in active if n != name]
+                    # Replace one pass and one ignored row without changing either count.
+                    for status in (None, "ok", "ignored"):
+                        passed = name if status == "ok" else "other"
+                        ignored = name if status == "ignored" else "device"
+                        log = suite(target, *rows, *others, passed + " ... ok", ignored + " ... ignored")
+                        with self.subTest(mode=mode, unix=unix, linux=linux, name=name, status=status):
+                            if status == ("ok" if name in active else None):
+                                self.check(plan, log)
+                            else:
+                                with self.assertRaisesRegex(ValueError, name):
+                                    self.check(plan, log)
+
     def test_binary_native_worker_gate_matches_linux(self):
         for linux in (False, True):
             rule = qualify.suite_plan("native-viewport", unix=True, linux=linux)["src/main.rs"]

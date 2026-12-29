@@ -219,6 +219,29 @@ FOCUS_MODEL_CASES = (
     "native_focus::panel_focus_integration::detached_layer_property_and_reorder_never_gain_authority_from_panel_focus",
     "native_focus::panel_focus_integration::material_channel_replacement_rejects_old_property_despite_same_row_number_and_label",
 )
+# The XI2 ingress model and axis checks are ordinary library tests on every host.
+XI2_MODEL_CASES = (
+    "native_input::backend_contract::tests::device_identity_is_unique_within_each_discovery_reply",
+    "native_input::backend_contract::tests::physical_source_and_tool_identity_are_both_required",
+    "native_input::backend_contract::tests::held_pen_lands_at_the_first_real_pressure_and_lifts_once",
+    "native_input::backend_contract::tests::only_a_continuous_primary_press_on_the_same_canvas_can_wait",
+    "native_input::backend_contract::tests::seat_rejects_competing_tip_and_held_motion_after_rearm",
+    "native_input::platform_pen::tests::xi2_validates_lone_tilt_even_on_a_pressureless_lift",
+)
+XI2_HOST_CASES = (
+    "native_input::backend_contract::x11::host::tests::late_close_and_resize_cannot_retire_a_refocused_canvas_on_the_same_document",
+    "native_input::backend_contract::x11::host::tests::exact_device_set_and_paired_tilt_are_rechecked",
+    "native_input::backend_contract::x11::host::tests::swapping_stylus_and_eraser_ids_requires_new_approval",
+    "native_input::backend_contract::x11::host::tests::overlapping_tablet_cannot_supply_the_active_erasers_lift",
+    "native_input::backend_contract::x11::host::tests::real_dispatcher_retries_only_busy_and_keeps_equal_time_order",
+    "native_input::backend_contract::x11::host::tests::disconnect_dropped_packet_or_blur_cancel_once_even_under_pressure",
+    "native_input::backend_contract::x11::host::tests::close_and_resize_defer_to_the_original_worker_barrier",
+)
+XI2_HOST_CORE_CASES = (
+    "native_input::backend_contract::x11::host::tests::only_a_returned_matching_busy_contact_can_be_retried",
+    "native_input::backend_contract::x11::host::tests::offered_contacts_and_pending_cancellation_hold_the_draw_slot",
+    "native_input::backend_contract::x11::host::timing::clock_checks::wrapped_xi2_lift_on_draw_and_hold_deadline_precedes_tick",
+)
 STUDIO_SHELL_CASES = (
     "studio_shell::tests::exact_modal_ids_and_availability_survive_rerender",
     "studio_shell::tests::narrow_status_prioritizes_stop_wait_and_settings_without_dropping_details",
@@ -371,6 +394,7 @@ def suite_plan(mode, unix, linux=False):
     require(features <= FEATURE_EDGES.keys(), f"unknown features in {mode}")
     native = "native-viewport" in features
     core = native or "core-adapter" in features
+    xi2_host = linux and {"x11-tablet", "gpui-input"} <= features
     targets = {p.relative_to(PORT).as_posix() for p in integration_sources()}
     require(targets, "no integration test sources")
     plan = dict.fromkeys(targets | {"src/lib.rs", "src/main.rs"}, REQUIRED)
@@ -385,6 +409,9 @@ def suite_plan(mode, unix, linux=False):
         (native, lib_ignored, (VIEWPORT_DEVICE,)),
         (core and unix, lib_passes, (GALLERY_PREVIEW,)),
         (unix, lib_passes, (GALLERY_FOCUS,)),
+        (True, lib_passes, XI2_MODEL_CASES),
+        (xi2_host, lib_passes, XI2_HOST_CASES),
+        (xi2_host and core, lib_passes, XI2_HOST_CORE_CASES),
     ):
         (expected if enabled else lib_closed).extend(names)
     plan["src/lib.rs"] = Suite(
