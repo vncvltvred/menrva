@@ -504,6 +504,7 @@ pub fn artwork_detached(namespace: &str, snap: &flat::Snapshot) -> Result<Detach
 /// properties absent in that case, but keep the group/row controls available
 /// so the artist can reveal or select a layer. Never retarget the property
 /// bank to a different visible row.
+#[cfg(any(test, feature = "core-adapter"))]
 pub(crate) fn artwork_visible_detached(
     namespace: &str,
     snap: &flat::Snapshot,
