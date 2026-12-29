@@ -4194,6 +4194,47 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_simple_arc_can_be_explicitly_edited_with_bezier_handles() {
+        use crate::QuickShapeKind;
+        let dir = store("curves-simple-arc");
+        let plugins = brush_extras(&dir, "quickshape_curves");
+        assert!(plugins.set_on(SOUNDS.to_owned(), true));
+        let hooks = plugins.hooks();
+        // A single bend should remain an arc by default; explicit fitting is available
+        // without manufacturing a second bend. The plugin test works without a GPU.
+        let points: Vec<(f32, f32)> = (0..=80)
+            .map(|i| {
+                let t = (i as f32 / 80.0 - 0.5) * std::f32::consts::PI;
+                (100.0 + 60.0 * t.sin(), 100.0 + 60.0 * t.cos())
+            })
+            .collect();
+        assert!(hooks.quickshape_curve(&points, 2).is_none());
+        let nodes = hooks.quickshape_curve(&points, -1).expect("explicit cubic arc");
+        assert!(nodes.len() >= 4 && nodes.len() % 3 == 1);
+        assert!(nodes.iter().all(|(x, y)| x.is_finite() && y.is_finite()));
+
+        if let Some(s) = session() {
+            s.use_plugins(Arc::clone(&plugins));
+            let samples: Vec<PenSample> = points
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y))| sample(x, y, i as f64 * 8.0))
+                .collect();
+            s.stroke_begin(PointerKind::Finger, samples[..1].to_vec());
+            s.stroke_add(samples[1..].to_vec());
+            let snapped = s.quickshape_hold().expect("arc snaps");
+            assert_eq!(snapped.kind, QuickShapeKind::Arc, "{snapped:?}");
+            assert!(snapped.choices.contains(&QuickShapeKind::Curve));
+            let curve = s.quickshape_choose(QuickShapeKind::Curve).expect("chosen cubic");
+            assert_eq!(curve.kind, QuickShapeKind::Curve);
+            assert!(curve.anchors.len() >= 2 && curve.handles.len() >= 8);
+            s.quickshape_done();
+            s.stroke_end(vec![]);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A loop bending in and out (a heart, a cloud) snaps to the plugin's closed curve; chosen as a
     /// circle straight from it, it is the circle its stroke is round, as chosen from the ellipse
     /// first. It was a small flat ellipse, and only a turn through Ellipse gave the circle (#480).

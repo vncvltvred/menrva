@@ -1099,6 +1099,16 @@ impl State {
         let best = found.first().map_or(-1, |s| shape_number(s.kind));
         if let Some(curve) = self.plugin_curve(line, best) {
             found.insert(0, curve);
+        } else if found.first().is_some_and(|s| {
+            s.kind == ShapeKind::Arc
+                || (matches!(s.kind, ShapeKind::Ellipse | ShapeKind::Circle) && open_round_stroke(line))
+        }) {
+            // A simple (or nearly round) C-shaped arc is a useful geometric snap, but
+            // an artist may want free Bézier handles instead. Ask the enabled plugin
+            // for its explicit open fit; keep the geometric snap first.
+            if let Some(curve) = self.plugin_curve(line, -1).filter(|s| !s.closed_curve()) {
+                found.insert(1, curve);
+            }
         }
         found
     }
@@ -1106,9 +1116,42 @@ impl State {
     /// The curve a plugin offers for the stroke `line`, QuickShape having found `best` first (-1:
     /// a curve asked for by name), if one does.
     fn plugin_curve(&self, line: &[Vec2], best: i32) -> Option<Shape> {
+        let hooks = self.hooks.as_ref()?;
         let points: Vec<(f32, f32)> = line.iter().filter(|p| p.is_finite()).map(|p| (p.x, p.y)).collect();
-        let nodes = self.hooks.as_ref()?.quickshape_curve(&points, best)?;
+        let nodes = hooks.quickshape_curve(&points, best)?;
         Some(Shape { kind: ShapeKind::Curve, nodes: nodes.into_iter().map(|(x, y)| Vec2::new(x, y)).collect() })
+    }
+}
+
+/// An open stroke even if the geometric recognizer preferred an ellipse. Use the
+/// plugin's existing closed-path scale (18% of path length), not a pixel threshold.
+fn open_round_stroke(line: &[Vec2]) -> bool {
+    let (Some(first), Some(last)) = (line.first(), line.last()) else { return false };
+    let length: f32 = line.windows(2).map(|w| w[0].distance(w[1])).sum();
+    length.is_finite() && length > 0.0 && first.distance(*last) > 0.18 * length
+}
+
+#[cfg(test)]
+mod simple_curve_choices_tests {
+    use super::*;
+
+    #[test]
+    fn c_shape_but_not_a_closed_loop_is_an_open_round_stroke() {
+        for radius in [1.0, 50.0, 1500.0] {
+            let stroke = |turns: f32| -> Vec<Vec2> {
+                (0..=80)
+                    .map(|i| {
+                        let a = i as f32 / 80.0 * turns * std::f32::consts::TAU;
+                        Vec2::new(radius * a.cos(), radius * a.sin())
+                    })
+                    .collect()
+            };
+            assert!(open_round_stroke(&stroke(0.75)));
+            assert!(!open_round_stroke(&stroke(1.0)));
+            assert!(!open_round_stroke(&stroke(0.98)));
+        }
+        assert!(!open_round_stroke(&[]));
+        assert!(!open_round_stroke(&[Vec2::new(1.0, 1.0); 3]));
     }
 }
 
