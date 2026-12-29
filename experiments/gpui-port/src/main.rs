@@ -74,6 +74,8 @@ pub struct Studio {
     #[cfg(all(feature = "native-viewport", unix))]
     document_status: Option<Status>,
     #[cfg(all(feature = "native-viewport", unix))]
+    worker_seconds: Option<u64>,
+    #[cfg(all(feature = "native-viewport", unix))]
     close_when_ready: bool,
 }
 
@@ -135,6 +137,8 @@ impl Studio {
             document_task: None,
             #[cfg(all(feature = "native-viewport", unix))]
             document_status: None,
+            #[cfg(all(feature = "native-viewport", unix))]
+            worker_seconds: None,
             #[cfg(all(feature = "native-viewport", unix))]
             close_when_ready: false,
         }
@@ -893,6 +897,11 @@ impl Render for Studio {
                     .aria_label(status.label())
                     .aria_description(status.detail())
                     .child(status.label());
+                #[cfg(all(feature = "native-viewport", unix))]
+                if let Some(seconds) = self.worker_seconds {
+                    let waiting = format!("Waiting for worker · {seconds}s");
+                    footer = footer.aria_description(format!("{} {waiting}", status.detail())).child(waiting);
+                }
                 let colours =
                     menrva_gpui_experiment::studio_theme::native::workspace_colours(self.settings.theme.tokens());
                 if let Some(feedback) = controls::feedback(self.feedback, colours) {
@@ -2436,6 +2445,25 @@ pub mod native {
 
         // The bridge owns the only worker for its entire lifetime. Preserve
         // the private source through any lazy reads, review, Stop and join.
+        // Only the existing consumer reports elapsed time. A slow receipt
+        // has no effect on custody, cancellation or close permission.
+        #[derive(Default)]
+        struct Wait {
+            started: Option<Instant>,
+            elapsed: studio_shell::WaitElapsed,
+        }
+        impl Wait {
+            fn report(&mut self, ui: &WeakEntity<Studio>, cx: &mut AsyncWindowContext, waiting: bool) {
+                let now = self.started.get_or_insert_with(Instant::now).elapsed();
+                if let Some(change) = self.elapsed.update(waiting.then_some(now)) {
+                    let _ = ui.update_in(cx, |s, _, c| {
+                        s.worker_seconds = change;
+                        c.notify();
+                    });
+                }
+            }
+        }
+
         struct Owner {
             bridge: HostBridge<Request<Job>, Receipt<Delivery>>,
             source: Option<Arc<PackageSource>>,
@@ -2479,11 +2507,11 @@ pub mod native {
                         .map_err(|_| Protocol("Package admission refused"))
                 })
                 .map_err(|_| Protocol("Window was released"))??;
+                let mut wait = Wait::default();
                 loop {
-                    let reply = self
-                        .bridge
-                        .poll(|issued, current, effect, revoked| (issued, current, effect, revoked))
-                        .map_err(|_| Protocol("Package receipt lost"))?;
+                    let reply = self.bridge.poll(|issued, current, effect, revoked| (issued, current, effect, revoked));
+                    wait.report(ui, app, matches!(&reply, Ok(None)));
+                    let reply = reply.map_err(|_| Protocol("Package receipt lost"))?;
                     let Some((issued, current, effect, revoked)) = reply else {
                         app.background_executor().timer(CHECK).await;
                         continue;
@@ -2847,8 +2875,11 @@ pub mod native {
                 if let Err((reason, command)) = self.worker.submit(ticket, command) {
                     return Self::unstarted(command, Refused::Queue(reason));
                 }
+                let mut wait = Wait::default();
                 loop {
-                    match self.worker.poll().map_err(|_| Protocol("Worker lost its receipt"))? {
+                    let reply = self.worker.poll();
+                    wait.report(&self.ui, self.cx, matches!(&reply, Ok(None)));
+                    match reply.map_err(|_| Protocol("Worker lost its receipt"))? {
                         None => self.cx.background_executor().timer(CHECK).await,
                         Some(reply) if reply.ticket != ticket || reply.current != self.worker.ticket().generation() => {
                             return Err(Protocol("Wrong worker receipt"));
@@ -2877,10 +2908,15 @@ pub mod native {
                 if !matches!(self.issue(None, Work::Stop).await?, Event::Stopped) {
                     return Err(Protocol("Worker did not stop"));
                 }
-                while !self.worker.try_join().map_err(|_| Protocol("Worker join failed"))? {
+                let mut wait = Wait::default();
+                loop {
+                    let joined = self.worker.try_join();
+                    wait.report(&self.ui, self.cx, matches!(&joined, Ok(false)));
+                    if joined.map_err(|_| Protocol("Worker join failed"))? {
+                        return Ok(());
+                    }
                     self.cx.background_executor().timer(CHECK).await;
                 }
-                Ok(())
             }
 
             // A sleeping connection has no polling timer. A newer deadline,

@@ -1481,3 +1481,37 @@ mod failed_bind_tests {
         Ok(())
     }
 }
+
+/// Produce an update only when the visible whole-second count changes.
+/// None on input always ends this wait, even on a refused receipt.
+#[derive(Default)]
+pub struct WaitElapsed(Option<u64>);
+
+impl WaitElapsed {
+    pub fn update(&mut self, elapsed: Option<std::time::Duration>) -> Option<Option<u64>> {
+        let next = elapsed.map(|d| d.as_secs()).filter(|s| *s > 0);
+        if next == self.0 {
+            return None;
+        }
+        self.0 = next;
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::WaitElapsed;
+    use std::time::Duration;
+
+    #[test]
+    fn only_elapsed_changes_are_reported_until_the_actual_receipt() {
+        let mut wait = WaitElapsed::default();
+        assert_eq!(wait.update(None), None);
+        assert_eq!(wait.update(Some(Duration::from_millis(999))), None);
+        assert_eq!(wait.update(Some(Duration::from_secs(1))), Some(Some(1)));
+        assert_eq!(wait.update(Some(Duration::from_millis(1999))), None);
+        assert_eq!(wait.update(Some(Duration::from_secs(86400))), Some(Some(86400)));
+        assert_eq!(wait.update(None), Some(None));
+        assert_eq!(wait.update(None), None);
+    }
+}
