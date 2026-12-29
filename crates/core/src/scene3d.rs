@@ -1387,7 +1387,7 @@ fn carry_material_preview(
         let whole = preview.recovering || target.spreads_changes(&set.doc);
         let parts = if whole { view.carried_parts() } else { vec![preview.dirty.union(target.waiting_to_composite())] };
         let mut encoder =
-            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material preview") });
+            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("3D material preview") }); // i18n: literal
         if !view.carry_material_checked(
             gpu,
             &mut encoder,
@@ -1502,7 +1502,7 @@ fn prove_final_materials(gpu: &Gpu, scene: &mut Scene, color: &Canvas, layer: La
         };
         let into = if k == 0 { private.as_ref().unwrap_or(shared) } else { shared };
         let mut encoder =
-            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("final 3D material") });
+            gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("final 3D material") }); // i18n: literal
         if !view.carry_material_checked(
             gpu,
             &mut encoder,
