@@ -21,7 +21,7 @@ use menrva_engine::studio::MAX_GRAIN_SCALE;
 use menrva_engine::usd::{read_usd, read_usdc, read_usdz};
 use menrva_engine::view::View;
 use menrva_gpu::{
-    Canvas, Gpu, Light, Lighting, MOST_LIGHTS, MeshView, Orbit, SharedStroke, ShownSelection, StrokeCarry, StrokeStyle,
+    Canvas, Gpu, Light, MOST_LIGHTS, MeshView, Orbit, SharedStroke, ShownSelection, StrokeCarry, StrokeStyle,
     StrokeTool, wgpu,
 };
 
@@ -1171,6 +1171,12 @@ pub(crate) struct Scene {
     flat: bool,
     /// An environment to light the model by, waiting for the next frame to be set up.
     environment: Option<menrva_engine::environment::Equirect>,
+    /// One automatic retry of a failed selected panorama, not an idle spin.
+    environment_retry: bool,
+    #[cfg(test)]
+    refuse_environment_prefilter: bool,
+    #[cfg(test)]
+    environment_prefilter_work: usize,
     /// The environment's name, kept with the model (none: the app's default).
     environment_name: Option<String>,
     /// How bright the light is taken (1 as it is; 0 to 5).
@@ -2093,6 +2099,11 @@ impl Scene {
             paint_through: false,
             flat: false,
             environment: None,
+            environment_retry: false,
+            #[cfg(test)]
+            refuse_environment_prefilter: false,
+            #[cfg(test)]
+            environment_prefilter_work: 0,
             environment_name: None,
             exposure: 1.0,
             environment_shown: true,
@@ -2246,6 +2257,41 @@ impl Scene {
         }
     }
 
+    /// Try the explicitly authored environment on its original frame.
+    /// The current view and its previous lighting are untouched on
+    /// refusal; keep the exact requested panorama to retry. Neither an
+    /// authored name nor its CPU irradiance certifies the GPU cube.
+    fn prepare_environment(&mut self, gpu: &Gpu) -> bool {
+        let (Some(view), Some(panorama)) = (self.view.as_mut(), self.environment.as_ref()) else { return false };
+        #[cfg(test)]
+        {
+            self.environment_prefilter_work += 1;
+            if self.refuse_environment_prefilter {
+                gpu.refuse_work(true);
+            }
+        }
+        let result = view.set_environment_proved(gpu, panorama);
+        #[cfg(test)]
+        if self.refuse_environment_prefilter {
+            gpu.refuse_work(false);
+        }
+        match result {
+            Ok(()) => {
+                self.environment = None;
+                self.environment_retry = false;
+                self.lit = true;
+                self.seen = None;
+                false
+            }
+            Err(e) => {
+                log::warn!("selected model environment was not proved: {e}");
+                let retry = !self.environment_retry;
+                self.environment_retry = true;
+                retry
+            }
+        }
+    }
+
     /// The stroke texture the canvases of the texture sets' colours (`material` false), or of
     /// their roughness and metalness (true), draw in by turns.
     fn stroke(&mut self, gpu: &Gpu, material: bool) -> SharedStroke {
@@ -2269,7 +2315,7 @@ impl Scene {
         let s = crate::SURROUND;
         let clear = [f64::from(s[0]), f64::from(s[1]), f64::from(s[2]), 1.0];
         self.resolve_albedo_frame(gpu, true);
-        if !self.albedo_proved() {
+        if !self.albedo_proved() || self.environment.is_some() {
             return None;
         }
         let environment = self.lit && self.environment_shown;
@@ -2654,6 +2700,9 @@ impl CanvasSession {
         let mut guard = self.shared.lock();
         let st = &mut *guard;
         let side = side.clamp(8, 1024);
+        if st.scene.as_ref().is_some_and(|scene| scene.environment.is_some()) {
+            return None;
+        }
         if let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut())
             && let Some(part) = scene.set_of(index as usize)
             && !scene.albedo_part_proved(part)
@@ -3166,6 +3215,7 @@ impl CanvasSession {
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return false };
         scene.environment = Some(panorama);
+        scene.environment_retry = false;
         scene.environment_name = Some(name);
         self.shared.frame(&mut st);
         true
@@ -3960,7 +4010,7 @@ impl CanvasSession {
         let not_shown = || file_error(crate::message!("rendering the model"), crate::tr("the model is not shown yet"));
         let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return Err(not_shown()) };
         scene.resolve_albedo_frame(gpu, true);
-        if !scene.albedo_proved() {
+        if !scene.albedo_proved() || scene.environment.is_some() {
             return Err(not_shown());
         }
         scene.tell_view_surface_maps(gpu);
@@ -4027,7 +4077,7 @@ impl CanvasSession {
         let (w, h) = (width.max(1), height.max(1));
         let (Some(gpu), Some(scene)) = (st.gpu.as_ref(), st.scene.as_mut()) else { return None };
         scene.resolve_albedo_frame(gpu, true);
-        if !scene.albedo_proved() {
+        if !scene.albedo_proved() || scene.environment.is_some() {
             return None;
         }
         scene.tell_view_surface_maps(gpu);
@@ -4825,8 +4875,8 @@ impl State {
             scene.tell_view_surface_maps(gpu);
             scene.resolve_albedo_frame(gpu, true);
         }
-        let albedo_proved = scene.albedo_proved();
-        let picture = match (scene.view.as_mut().filter(|_| albedo_proved), gpu) {
+        let ready = scene.albedo_proved() && scene.environment.is_none();
+        let picture = match (scene.view.as_mut().filter(|_| ready), gpu) {
             (Some(view), Some(gpu)) => view.picture(gpu, side, side, clear).ok().map(|px| (side, side, px)),
             _ => None,
         };
@@ -5397,6 +5447,9 @@ impl State {
         let revision = self.revision;
         let gpu = self.gpu.as_ref()?;
         let scene = self.scene.as_mut()?;
+        if scene.environment.is_some() {
+            return None;
+        }
         let orbit = scene.orbit()?;
         let hit = scene.surface_at(x, y, size);
         // the window drawn once for all the moves of one pick
@@ -5404,7 +5457,7 @@ impl State {
         if stale {
             scene.view.as_ref()?;
             scene.resolve_albedo_frame(gpu, true);
-            if !scene.albedo_proved() {
+            if !scene.albedo_proved() || scene.environment.is_some() {
                 return None;
             }
             // The CPU hit above already uses the current look. A visibility edit, undo
@@ -6392,6 +6445,7 @@ impl State {
                 scene.pending_albedo = None;
                 scene.albedo_uncertain.fill(false);
                 scene.albedo_failures = 0;
+                scene.environment_retry = false;
                 scene.surface_uploaded.clear();
                 scene.surface_shown = false;
             }
@@ -6433,11 +6487,10 @@ impl State {
         self.carry_picture(false);
         let grid = self.surround_grid(Vec2::ZERO);
         let (Some(gpu), Some(scene)) = (self.gpu.as_ref(), self.scene.as_mut()) else { return };
-        // a new environment: prefiltered now, shown behind the model unless that's turned off
-        if let (Some(view), Some(panorama)) = (scene.view.as_mut(), scene.environment.take()) {
-            view.set_lighting(gpu, Lighting::new(gpu, &panorama));
-            scene.lit = true;
-        }
+        // A newly selected environment is admitted only when its own
+        // prefilter passes have run. On refusal keep the previous look
+        // and request just one automatic frame for the pending source.
+        self.needs_frame |= scene.prepare_environment(gpu);
         if let Some(view) = scene.view.as_mut() {
             view.show_environment(gpu, scene.lit && scene.environment_shown);
             view.set_exposure(scene.exposure);
@@ -13089,6 +13142,108 @@ mod tests {
         assert_eq!(owner(), before);
         eprintln!(
             "ACTUAL MODEL EXPOSURE PICTURE EXECUTED: before/after frame, cache, immediate save, separate paint RGB"
+        );
+    }
+
+    #[test]
+    fn native_selected_environment_refusal_retains_previous_view_and_exact_requested_source() {
+        use super::ModelEnvironmentCompassUnavailable as Error;
+        use menrva_engine::environment::{Equirect, irradiance, read_hdr, write_hdr};
+        let Some(s) = surface_picture_session() else {
+            return eprintln!("SKIPPED NATIVE SELECTED ENVIRONMENT CUSTODY GPU");
+        };
+        let hdr = |rgb| write_hdr(&Equirect::uniform(rgb));
+        let first = hdr([0.85, 0.18, 0.12]);
+        let second = hdr([0.12, 0.25, 0.85]);
+        let second_source = read_hdr(&second).unwrap();
+        let last = hdr([0.15, 0.8, 0.3]);
+        let last_source = read_hdr(&last).unwrap();
+        let name = "same authored environment name".to_owned();
+        assert!(s.set_model_environment(name.clone(), first));
+        frame(&s, 200);
+        let baseline = s.model_picture(false).unwrap().2;
+        let first_report = s.model_environment_compass().unwrap();
+        let history = s.steps_ahead();
+        let raw = s.model_pixels().unwrap().pixels;
+        let axes = [[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.], [0., -1., 0.], [0., 0., 1.], [0., 0., -1.]];
+        let raw_view = || {
+            let mut guard = s.shared.lock();
+            let st = &mut *guard;
+            let [r, g, b] = crate::SURROUND;
+            let clear = [f64::from(r), f64::from(g), f64::from(b), 1.0];
+            st.scene
+                .as_mut()
+                .unwrap()
+                .view
+                .as_mut()
+                .unwrap()
+                .picture(st.gpu.as_ref().unwrap(), 200, 200, clear)
+                .unwrap()
+        };
+        let work = || s.shared.lock().scene.as_ref().unwrap().environment_prefilter_work;
+        assert_eq!(raw_view(), baseline);
+        assert_eq!(first_report.environment_name.as_deref(), Some(name.as_str()));
+
+        // Same label does not authorize the old cube as the new source.
+        assert!(s.set_model_environment(name.clone(), second.clone()));
+        assert_eq!(s.model_environment_compass(), Err(Error::AwaitingEnvironment));
+        s.shared.lock().scene.as_mut().unwrap().refuse_environment_prefilter = true;
+        let before = work();
+        frame(&s, 200);
+        {
+            let st = s.shared.lock();
+            let scene = st.scene.as_ref().unwrap();
+            assert!(scene.lit, "keep the actual previously applied environment");
+            assert_eq!(scene.environment.as_ref(), Some(&second_source));
+            assert!(scene.environment_retry);
+        }
+        assert_eq!(work(), before + 1);
+        assert_eq!(raw_view(), baseline, "same installed lighting and viewed pixels");
+        assert_eq!(s.model_environment_compass(), Err(Error::AwaitingEnvironment));
+        assert!(s.model_picture(false).is_err());
+        assert!(s.submesh_thumbnail(0, 96).is_none());
+        assert!(s.pick(100.0, 100.0, 13).is_none());
+        assert_eq!(s.steps_ahead(), history);
+        assert_eq!(s.model_pixels().unwrap().pixels, raw);
+
+        s.shared.lock().scene.as_mut().unwrap().refuse_environment_prefilter = false;
+        frame(&s, 200);
+        let recovered = s.model_picture(false).unwrap().2;
+        let second_report = s.model_environment_compass().unwrap();
+        assert_eq!(second_report.environment_name.as_deref(), Some(name.as_str()));
+        assert_eq!(second_report.linear_rgb, axes.map(|axis| irradiance(&second_source.irradiance_sh(), axis)));
+        assert_ne!(second_report.linear_rgb, first_report.linear_rgb);
+        assert_ne!(recovered, baseline);
+        assert_eq!(raw_view(), recovered);
+        assert_eq!(work(), before + 2);
+        assert!(s.shared.lock().scene.as_ref().unwrap().environment.is_none());
+        frame(&s, 200);
+        assert_eq!(work(), before + 2, "no prefilter for the already proved selection");
+
+        // A distinct pending request can replace a refused one under
+        // the same label. Its exact bytes, not an earlier name/source,
+        // determine the new report and actual rendered lighting.
+        assert!(s.set_model_environment(name.clone(), hdr([0.9, 0.8, 0.15])));
+        s.shared.lock().scene.as_mut().unwrap().refuse_environment_prefilter = true;
+        frame(&s, 200);
+        assert_eq!(raw_view(), recovered);
+        assert!(s.set_model_environment(name.clone(), last));
+        {
+            let mut st = s.shared.lock();
+            let scene = st.scene.as_mut().unwrap();
+            assert_eq!(scene.environment.as_ref(), Some(&last_source));
+            assert!(!scene.environment_retry);
+            scene.refuse_environment_prefilter = false;
+        }
+        frame(&s, 200);
+        let final_report = s.model_environment_compass().unwrap();
+        assert_eq!(final_report.environment_name.as_deref(), Some(name.as_str()));
+        assert_eq!(final_report.linear_rgb, axes.map(|axis| irradiance(&last_source.irradiance_sh(), axis)));
+        assert_ne!(s.model_picture(false).unwrap().2, recovered);
+        assert_eq!(s.steps_ahead(), history);
+        assert_eq!(s.model_pixels().unwrap().pixels, raw);
+        eprintln!(
+            "NATIVE SELECTED ENVIRONMENT CUSTODY EXECUTED: retained old view, refusal/retry, same-name replacement"
         );
     }
 

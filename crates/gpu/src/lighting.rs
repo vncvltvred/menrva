@@ -150,6 +150,34 @@ impl Lighting {
         panorama: &Equirect,
         upload: impl FnOnce(&Gpu, Equirect) -> wgpu::Texture,
     ) -> Lighting {
+        Self::with_panorama_producer(gpu, panorama, upload, |gpu, encoder| {
+            gpu.queue.submit([encoder.finish()]);
+        })
+        .0
+    }
+
+    /// An explicitly chosen new environment is a candidate until its own
+    /// radiance-face and mip passes are proved. This is the cold author
+    /// action only, not an additional wait on an ordinary scene frame.
+    /// Allocation/validation failures also prevent adopting the candidate.
+    /// The regular neutral/sphere constructor retains its usual submit.
+    pub fn new_proved(gpu: &Gpu, panorama: &Equirect) -> Result<Lighting, crate::GpuError> {
+        gpu.checked(|| Self::candidate_produced(gpu, panorama))?
+    }
+
+    /// Used under the checked scope that also creates the candidate's
+    /// eventual mesh bind group.
+    pub(crate) fn candidate_produced(gpu: &Gpu, panorama: &Equirect) -> Result<Lighting, crate::GpuError> {
+        let (candidate, proof) = Self::with_panorama_producer(gpu, panorama, upload_panorama, Gpu::submit_proved);
+        proof.map(|()| candidate)
+    }
+
+    fn with_panorama_producer<T>(
+        gpu: &Gpu,
+        panorama: &Equirect,
+        upload: impl FnOnce(&Gpu, Equirect) -> wgpu::Texture,
+        publish: impl FnOnce(&Gpu, wgpu::CommandEncoder) -> T,
+    ) -> (Lighting, T) {
         let device = &gpu.device;
         let panorama = panorama.at_most(PANORAMA_WIDTH);
         let sh = panorama.irradiance_sh().map(|c| [c[0], c[1], c[2], 0.0]);
@@ -299,7 +327,7 @@ impl Lighting {
                 pass.draw(0..3, 0..1);
             }
         }
-        gpu.queue.submit([encoder.finish()]);
+        let production = publish(gpu, encoder);
         let cube_view = cube.create_view(&wgpu::TextureViewDescriptor {
             label: Some("environment radiance"),
             dimension: Some(wgpu::TextureViewDimension::Cube),
@@ -309,7 +337,7 @@ impl Lighting {
         // the split-sum table: scale and bias by n.v across and roughness down
         let table = brdf_texture(gpu, brdf_half_table());
         let table_view = table.create_view(&wgpu::TextureViewDescriptor::default());
-        Lighting { cube_view, _cube: cube, table_view, _table: table, sh }
+        (Lighting { cube_view, _cube: cube, table_view, _table: table, sh }, production)
     }
 }
 
@@ -430,6 +458,61 @@ mod tests {
         panorama_levels(specials, |level, _, _, words| {
             assert_eq!(words, former_level_words(&expected[level as usize]).as_slice());
         });
+    }
+
+    #[test]
+    fn native_authored_prefilter_requires_own_production_and_retries_exact_pixels() {
+        use crate::MeshView;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROVED ENVIRONMENT PREFILTER GPU");
+        };
+        let mesh = menrva_engine::mesh::read_obj(
+            "v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n",
+            None,
+        )
+        .unwrap();
+        let mut view = MeshView::with_samples(&gpu, &mesh, 32, wgpu::TextureFormat::Rgba8Unorm, 1);
+        view.set_base(&gpu, 0, [0.75, 0.49, 0.31]);
+        view.lights.clear();
+        view.orbit = view.upright_orbit(0.0, 0.0, 6.0);
+        view.set_material(&gpu, 0, 0.35, 1.0);
+        view.show_environment(&gpu, true);
+        let clear = [0.12, 0.18, 0.22, 0.0];
+        let baseline = view.picture(&gpu, 81, 65, clear).unwrap();
+        let panorama = patterned_panorama(37, 19, 1);
+        gpu.refuse_work(true);
+        let refused = view.set_environment_proved(&gpu, &panorama);
+        gpu.refuse_work(false);
+        assert!(refused.is_err(), "a completed queue submission is not proof of its 48 prefilter passes");
+        assert_eq!(gpu.errors(), 0);
+        assert_eq!(baseline, view.picture(&gpu, 81, 65, clear).unwrap());
+        let recovered = Lighting::new_proved(&gpu, &panorama).unwrap();
+        let regular = Lighting::new(&gpu, &panorama);
+        assert_eq!(recovered.sh.map(|c| c.map(f32::to_bits)), regular.sh.map(|c| c.map(f32::to_bits)));
+        let copy = |light: &Lighting| Lighting {
+            cube_view: light.cube_view.clone(),
+            _cube: light._cube.clone(),
+            table_view: light.table_view.clone(),
+            _table: light._table.clone(),
+            sh: light.sh,
+        };
+        view.set_environment_proved(&gpu, &panorama).unwrap();
+        let actual = view.picture(&gpu, 81, 65, clear).unwrap();
+        assert_ne!(baseline, actual);
+        view.set_lighting(&gpu, copy(&recovered));
+        assert_eq!(actual, view.picture(&gpu, 81, 65, clear).unwrap());
+        for (roughness, metallic, backdrop) in [(0.045, 1.0, true), (0.35, 1.0, false), (1.0, 0.0, true)] {
+            view.set_material(&gpu, 0, roughness, metallic);
+            view.show_environment(&gpu, backdrop);
+            view.set_lighting(&gpu, copy(&regular));
+            let expected = view.picture(&gpu, 81, 65, clear).unwrap();
+            view.set_lighting(&gpu, copy(&recovered));
+            assert_eq!(expected, view.picture(&gpu, 81, 65, clear).unwrap());
+        }
+        assert_eq!(gpu.errors(), 0);
+        eprintln!(
+            "NATIVE AUTHORED ENVIRONMENT PRODUCER EXECUTED: refused marker, exact SH and diffuse/specular/backdrop"
+        );
     }
 
     #[test]

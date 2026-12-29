@@ -1959,6 +1959,29 @@ impl MeshView {
         self.lighting = lighting;
     }
 
+    /// Replace the explicitly authored panorama only after its prefilter
+    /// command and the candidate binding have been checked. Neither an
+    /// allocation failure nor a silently refused command may retire
+    /// the view's previously installed environment. The ordinary raw
+    /// lighting setter and neutral/sphere routes are unchanged.
+    pub fn set_environment_proved(&mut self, gpu: &Gpu, panorama: &Equirect) -> Result<(), crate::GpuError> {
+        let (lighting, bind) = gpu.checked(|| {
+            let lighting = Lighting::candidate_produced(gpu, panorama)?;
+            let bind = view_bind(
+                &gpu.device,
+                &self.view_layout,
+                &self.view_buffer,
+                &lighting,
+                &self.cube_sampler,
+                &self.table_sampler,
+            );
+            Ok::<_, crate::GpuError>((lighting, bind))
+        })??;
+        self.view_bind = bind;
+        self.lighting = lighting;
+        Ok(())
+    }
+
     /// Relative diffuse environment light at six camera-facing plane normals
     /// (+X, -X, +Y, -Y, +Z, -Z). Read the applied coefficients, using the same
     /// transform as the mesh shader. No point lights, reflectance, exposure or
