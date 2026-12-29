@@ -54,6 +54,12 @@ pub struct Studio {
     canvas_observers: Option<(gpui::FocusHandle, Subscription, Subscription)>,
     #[cfg(feature = "native-viewport")]
     scheduled: bool,
+    #[cfg(all(feature = "native-viewport", unix))]
+    fixture_task: Option<gpui::Task<()>>,
+    #[cfg(all(feature = "native-viewport", unix))]
+    fixture_status: Option<Status>,
+    #[cfg(all(feature = "native-viewport", unix))]
+    close_when_ready: bool,
 }
 
 impl Studio {
@@ -99,6 +105,12 @@ impl Studio {
             canvas_observers: None,
             #[cfg(feature = "native-viewport")]
             scheduled: false,
+            #[cfg(all(feature = "native-viewport", unix))]
+            fixture_task: None,
+            #[cfg(all(feature = "native-viewport", unix))]
+            fixture_status: None,
+            #[cfg(all(feature = "native-viewport", unix))]
+            close_when_ready: false,
         }
     }
 
@@ -111,6 +123,12 @@ impl Studio {
         #[cfg(feature = "native-viewport")]
         if self.canvas.is_some() {
             self.close(cx);
+            return;
+        }
+        #[cfg(all(feature = "native-viewport", unix))]
+        if self.fixture_status == Some(Status::Starting) {
+            self.close_when_ready = true;
+            cx.notify();
             return;
         }
         window.remove_window();
@@ -386,6 +404,10 @@ impl Studio {
         #[cfg(feature = "native-viewport")]
         if let Some(link) = &self.canvas {
             return link.gate.status();
+        }
+        #[cfg(all(feature = "native-viewport", unix))]
+        if let Some(status) = self.fixture_status {
+            return status;
         }
         Status::Disconnected
     }
@@ -698,7 +720,7 @@ pub mod native {
         pub(super) host: Box<dyn Host>,
         pub(super) gate: Gate,
         view: NativeViewport,
-        session: Weak<CanvasSession>,
+        session: Option<Weak<CanvasSession>>,
         pub(super) token: SessionToken,
         last: Option<Admission>,
         bounds: Option<(Bounds<Pixels>, f32)>,
@@ -719,11 +741,17 @@ pub mod native {
         ) -> Result<Self, ViewError> {
             let mut view = NativeViewport::new()?;
             view.attach(Some(binding))?;
-            Ok(Self {
+            let mut link = Self::prepared(host, token, view);
+            link.session = Some(session);
+            Ok(link)
+        }
+
+        fn prepared(host: Box<dyn Host>, token: SessionToken, view: NativeViewport) -> Self {
+            Self {
                 host,
                 gate: Gate::default(),
                 view,
-                session,
+                session: None,
                 review: None,
                 permission: None,
                 prompt: None,
@@ -731,7 +759,7 @@ pub mod native {
                 last: None,
                 bounds: None,
                 dirty: false,
-            })
+            }
         }
 
         fn publish(&mut self, active: bool, focused: bool) {
@@ -845,6 +873,10 @@ pub mod native {
                 return;
             }
             let mut admission = link.host.toolbar(link.token);
+            if admission.expected.is_none() {
+                self.tools.clear();
+                return;
+            }
             admission.ready &= window.is_window_active() && !self.services.busy() && !window.has_active_prompt();
             let next = admission.rows(link.token, link).to_vec();
             if self.tools != next {
@@ -942,6 +974,10 @@ pub mod native {
                 Ok(Some(ticket)) if link.view.acknowledged() == Some(ticket) => {
                     if !link.gate.painted() {
                         return;
+                    }
+                    #[cfg(unix)]
+                    if self.fixture_task.is_some() {
+                        eprintln!("Menrva GPUI development scene accepted {ticket:?}, bounds {bounds:?}");
                     }
                 }
                 Ok(None) => return,
@@ -1083,9 +1119,16 @@ pub mod native {
             window: &mut Window,
             cx: &mut Context<Self>,
         ) -> bool {
-            let Some(link) =
-                self.canvas.as_mut().filter(|v| v.token == previous && next != previous && source.ptr_eq(&v.session))
-            else {
+            let Some(link) = self.canvas.as_mut().filter(|v| {
+                v.token == previous
+                    && next != previous
+                    && match &v.session {
+                        Some(identity) => source.ptr_eq(identity),
+                        // Binding never succeeded. Only a permanently stopped
+                        // connection may accept the close cancellation token.
+                        None => matches!(v.gate.status(), Status::Fatal(_)) && v.review.is_some(),
+                    }
+            }) else {
                 return false;
             };
             if link.gate.has_job() {
@@ -1209,10 +1252,528 @@ pub mod native {
             true
         }
     }
+
+    // Creation is opt-in and isolated. No Gallery import, autosave, command
+    // mutation or OS pointer source is implied by renderer availability.
+    #[cfg(unix)]
+    pub(crate) mod fixture {
+        use super::*;
+        use gpui::{AsyncWindowContext, WeakEntity};
+        use menrva_core::ArtworkStore;
+        use menrva_gpu::Gpu;
+        use menrva_gpui_experiment::{
+            app_actions::{DirectCoreOnly, Stop},
+            dispatch::{Progress, Reject},
+            document_session::{Error, HostWork, Next, Start},
+            document_worker::{Command as Work, Config, Event, Outcome},
+            native_input::Route,
+            staging::StagingPool,
+            viewport::TargetLimits,
+            viewport_runtime::{
+                FrameWake,
+                native::{self as runtime, Receipt, Refused, Request, Worker},
+            },
+        };
+        use std::{
+            cell::RefCell,
+            future::{Future, pending, poll_fn},
+            task::{Poll, Waker},
+            time::Duration,
+        };
+        use studio_shell::developer::{self, HEIGHT, WIDTH};
+
+        const LIMITS: TargetLimits = TargetLimits { max_edge: 4096, max_bytes: 64 * 1024 * 1024 };
+        const CHECK: Duration = Duration::from_millis(4);
+        type Command = Work<Request<Job>>;
+        type Reply = Event<Request<Job>, Receipt<Delivery>>;
+
+        pub(crate) fn prepare(path: &std::path::Path) -> Result<Config, &'static str> {
+            let paths = developer::reserve(path)?;
+            Ok(Config {
+                store: ArtworkStore::open(paths.gallery),
+                locks: paths.locks,
+                capacity: 4,
+                request_limit: 64,
+                weight_limit: 128,
+            })
+        }
+
+        impl runtime::Job for Job {
+            type Delivery = Delivery;
+            fn run(self, source: &mut SessionSource) -> Delivery {
+                Job::run(self, source)
+            }
+            fn cancel(self, reason: SourceError) -> Delivery {
+                Job::cancel(self, reason)
+            }
+        }
+
+        enum Control {
+            Retire(AfterCancel),
+            Resume(Stamp),
+            Commit(Stamp, Leave),
+        }
+        enum Signal {
+            Frame(Job),
+            Control(Control),
+            Wake,
+        }
+        struct Port {
+            token: SessionToken,
+            draw: Option<Job>,
+            control: Option<Control>,
+            wake: FrameWake<SessionToken>,
+            waiter: Option<Waker>,
+            fault: Option<&'static str>,
+        }
+        impl Port {
+            fn new(token: SessionToken) -> Self {
+                Self { token, draw: None, control: None, wake: FrameWake::new(token), waiter: None, fault: None }
+            }
+            fn signal(&mut self) {
+                if let Some(w) = self.waiter.take() {
+                    w.wake();
+                }
+            }
+            fn control(&mut self, token: SessionToken, command: Control) {
+                if self.token != token || self.control.is_some() {
+                    self.fault = Some("Conflicting document transition");
+                } else {
+                    self.control = Some(command);
+                }
+                self.signal();
+            }
+            fn available(&self) -> bool {
+                self.fault.is_some() || self.draw.is_some() || self.control.is_some()
+            }
+        }
+
+        struct Bridge {
+            port: Rc<RefCell<Port>>,
+            input: NativeInput,
+        }
+
+        // There is no synchronous mutation acknowledgement for a queued
+        // operation. Only the renderer and reviewed leave are admitted here.
+        impl palette::Host<SessionToken> for Bridge {
+            fn context(&self, _: SessionToken) -> palette::Context {
+                palette::Context::default()
+            }
+            fn supports(&self, _: SessionToken, _: palette::Target) -> bool {
+                false
+            }
+            fn invoke(&mut self, _: SessionToken, _: palette::Target) -> palette::Receipt {
+                palette::Receipt::Refused
+            }
+        }
+        impl ToolbarHost<SessionToken> for Bridge {}
+        impl Host for Bridge {
+            fn input(&mut self) -> &mut NativeInput {
+                &mut self.input
+            }
+            fn interrupted(&mut self, _: SessionToken, cancel: super::Command, barrier: bool) {
+                // A frame-only fixture has no physical event reader.
+                if !barrier || !matches!(cancel, super::Command::CancelAll) {
+                    let mut port = self.port.borrow_mut();
+                    port.fault = Some("Unexpected fixture contact");
+                    port.signal();
+                }
+            }
+            fn toolbar(&self, _: SessionToken) -> toolbar::Admission {
+                toolbar::Admission { expected: None, observed: None, ready: false }
+            }
+            fn submit(&mut self, job: Job) -> Option<Delivery> {
+                let mut port = self.port.borrow_mut();
+                if port.available() {
+                    return Some(job.cancel(SourceError::NoDraw));
+                }
+                port.draw = Some(job);
+                port.signal();
+                None
+            }
+            fn wake(&mut self, token: SessionToken, due: Option<Instant>) {
+                let mut port = self.port.borrow_mut();
+                if port.wake.replace(token, due) {
+                    port.signal();
+                }
+            }
+            fn retire(&mut self, token: SessionToken, after: AfterCancel) {
+                self.port.borrow_mut().control(token, Control::Retire(after));
+            }
+            fn resume(&mut self, stamp: Stamp) {
+                self.port.borrow_mut().control(stamp.token(), Control::Resume(stamp));
+            }
+            fn commit_close(&mut self, stamp: Stamp, leave: Leave) {
+                self.port.borrow_mut().control(stamp.token(), Control::Commit(stamp, leave));
+            }
+            fn panel(&self, _: Panel) -> Option<AnyView> {
+                None
+            }
+        }
+
+        #[derive(Debug)]
+        enum Fault {
+            Owner(Error),
+            Protocol(&'static str),
+        }
+        impl From<Error> for Fault {
+            fn from(e: Error) -> Self {
+                Self::Owner(e)
+            }
+        }
+        use Fault::Protocol;
+        type ResultOf<T> = Result<T, Fault>;
+
+        struct Driver<'a> {
+            worker: Worker<Job>,
+            ui: WeakEntity<Studio>,
+            cx: &'a mut AsyncWindowContext,
+        }
+
+        impl Driver<'_> {
+            fn update<T>(
+                &mut self,
+                f: impl FnOnce(&mut Studio, &mut Window, &mut Context<Studio>) -> T,
+            ) -> ResultOf<T> {
+                self.ui.update_in(self.cx, f).map_err(|_| Protocol("Window was released"))
+            }
+
+            // A bounded poll runs only with one outstanding worker receipt.
+            // It also progresses behind a hidden or closing window.
+            async fn issue(&mut self, origin: Option<SessionToken>, command: Command) -> ResultOf<Reply> {
+                let ticket = self.worker.ticket();
+                if ticket.generation() != origin {
+                    return Err(Protocol("Stale worker token"));
+                }
+                if let Err((reason, command)) = self.worker.submit(ticket, command) {
+                    return Self::unstarted(command, Refused::Queue(reason));
+                }
+                loop {
+                    match self.worker.poll().map_err(|_| Protocol("Worker lost its receipt"))? {
+                        None => self.cx.background_executor().timer(CHECK).await,
+                        Some(reply) if reply.ticket != ticket || reply.current != self.worker.ticket().generation() => {
+                            return Err(Protocol("Wrong worker receipt"));
+                        }
+                        Some(reply) => {
+                            return match reply.outcome {
+                                Outcome::Returned(reason, command) => Self::unstarted(command, Refused::Queue(reason)),
+                                Outcome::Ran(Ok(Event::FrameRefused { reason, job })) => {
+                                    Ok(Event::Frame(job.refuse(Refused::Owner(reason))))
+                                }
+                                Outcome::Ran(result) => result.map_err(Fault::Owner),
+                            };
+                        }
+                    }
+                }
+            }
+
+            fn unstarted(command: Command, reason: Refused) -> ResultOf<Reply> {
+                if let Work::Frame(request) = command {
+                    Ok(Event::Frame(request.refuse(reason)))
+                } else {
+                    Err(Protocol("Worker refused the transition"))
+                }
+            }
+            async fn stop(&mut self) -> ResultOf<()> {
+                if !matches!(self.issue(None, Work::Stop).await?, Event::Stopped) {
+                    return Err(Protocol("Worker did not stop"));
+                }
+                while !self.worker.try_join().map_err(|_| Protocol("Worker join failed"))? {
+                    self.cx.background_executor().timer(CHECK).await;
+                }
+                Ok(())
+            }
+
+            // A sleeping connection has no polling timer. A newer deadline,
+            // a submitted frame or an intercepted close wakes this same task.
+            async fn wait(&self, port: &RefCell<Port>, token: SessionToken) -> ResultOf<Signal> {
+                loop {
+                    let due = {
+                        let mut p = port.borrow_mut();
+                        if token != p.token {
+                            return Err(Protocol("Stale connection"));
+                        }
+                        if let Some(reason) = p.fault {
+                            return Err(Protocol(reason));
+                        }
+                        if let Some(job) = p.draw.take() {
+                            return Ok(Signal::Frame(job));
+                        }
+                        if let Some(command) = p.control.take() {
+                            return Ok(Signal::Control(command));
+                        }
+                        if p.wake.take(token, Instant::now(), false) {
+                            return Ok(Signal::Wake);
+                        }
+                        p.wake.deadline()
+                    };
+                    let mut timer = std::pin::pin!(async {
+                        if let Some(when) = due {
+                            self.cx.background_executor().timer(when.saturating_duration_since(Instant::now())).await;
+                        } else {
+                            pending::<()>().await;
+                        }
+                    });
+                    poll_fn(|cx| {
+                        let mut p = port.borrow_mut();
+                        if p.available() || due != p.wake.deadline() || timer.as_mut().poll(cx).is_ready() {
+                            Poll::Ready(())
+                        } else {
+                            p.waiter = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    port.borrow_mut().waiter = None;
+                }
+            }
+            async fn retire(&mut self, token: SessionToken, clock: Instant) -> ResultOf<Stamp> {
+                let mut next = Work::BeginRetirement;
+                loop {
+                    next = match self.issue(Some(token), next).await {
+                        Ok(Event::Draining) => Work::Advance,
+                        Ok(Event::Progress(Progress::Executed | Progress::ActionsPending)) => {
+                            Work::Drain { budget: 16 }
+                        }
+                        Ok(Event::Drained { blocked: Some(block), .. }) => {
+                            self.update(|s, w, c| s.action_status(token, Some(block), w, c))?;
+                            return Err(Protocol("Retirement blocked by a returned action"));
+                        }
+                        Ok(Event::Drained { drain, .. }) if drain.stop == Stop::Budget => Work::Drain { budget: 16 },
+                        Ok(Event::Drained { drain, .. }) if drain.stop == Stop::Empty => Work::Advance,
+                        Ok(Event::Progress(Progress::AwaitingQuiescence)) => Work::FinishRetirement,
+                        Err(Fault::Owner(Error::Dispatch(Reject::Busy))) => {
+                            self.cx.background_executor().timer(CHECK).await;
+                            Work::Deadline
+                        }
+                        Ok(Event::Deadline(None)) => Work::FinishRetirement,
+                        Ok(Event::Deadline(Some(due))) if due.is_finite() && due >= 0. => {
+                            let wait = Duration::try_from_secs_f64(due / 1000.)
+                                .map_err(|_| Protocol("Invalid input deadline"))?;
+                            self.cx.background_executor().timer(wait.saturating_sub(clock.elapsed()).max(CHECK)).await;
+                            Work::PollCancel { now_ms: clock.elapsed().as_secs_f64() * 1000. }
+                        }
+                        Ok(Event::Reviewing(stamp)) if stamp.token() == token => return Ok(stamp),
+                        Err(error) => return Err(error),
+                        _ => return Err(Protocol("Unexpected retirement receipt")),
+                    };
+                }
+            }
+
+            async fn resume(&mut self, port: &RefCell<Port>, stamp: Stamp) -> ResultOf<SessionToken> {
+                let previous = stamp.token();
+                let Event::Resumed { next, source } = self.issue(Some(previous), Work::Resume(stamp)).await? else {
+                    return Err(Protocol("Expected a resume receipt"));
+                };
+                if previous == next || self.worker.ticket().generation() != Some(next) {
+                    return Err(Protocol("Invalid resume token"));
+                }
+                *port.borrow_mut() = Port::new(next);
+                if !self.update(|s, w, c| s.resumed(previous, next, &source, w, c))? {
+                    return Err(Protocol("Unexpected resume source"));
+                }
+                Ok(next)
+            }
+
+            async fn drive(&mut self, view: NativeViewport, input: NativeInput) -> ResultOf<()> {
+                let clock = Instant::now();
+                let mut token = match self.issue(None, Work::Open(Start::New { width: WIDTH, height: HEIGHT })).await {
+                    Ok(Event::Opened(token)) => token,
+                    Err(error) => {
+                        if self.worker.ticket().generation().is_none() {
+                            self.stop().await?;
+                        }
+                        return Err(error);
+                    }
+                    _ => return Err(Protocol("Expected a new document")),
+                };
+                let port = Rc::new(RefCell::new(Port::new(token)));
+                let host = Box::new(Bridge { port: Rc::clone(&port), input });
+                let mut link = Connection::prepared(host, token, view);
+                let binding = self.issue(Some(token), Work::Frame(Request::bind(token))).await?;
+                match binding {
+                    Event::Frame(Receipt::Bound { token: t, session, binding }) if t == token => {
+                        link.session = Some(session);
+                        if let Err(error) = link.view.attach(Some(*binding)) {
+                            eprintln!("Menrva GPUI fixture attach failed: {error:?}");
+                            link.fault("Cannot attach this viewport");
+                        }
+                    }
+                    Event::Frame(Receipt::BindFailed { token: t, error }) if t == token => {
+                        eprintln!("Menrva GPUI fixture device failed: {error:?}");
+                        link.fault("Could not initialize the canvas device");
+                    }
+                    Event::Frame(Receipt::Unstarted { token: t, reason, cancelled: None }) if t == token => {
+                        eprintln!("Menrva GPUI fixture bind refused: {reason:?}");
+                        link.fault("The owner refused the canvas device");
+                    }
+                    _ => return Err(Protocol("Wrong viewport binding receipt")),
+                }
+                self.update(move |s, w, c| {
+                    s.fixture_status = None;
+                    s.connect(Box::new(link), w, c).map_err(|_| Protocol("Window already owns a document"))?;
+                    s.message = Some("Development document · painting and saving unavailable");
+                    if std::mem::take(&mut s.close_when_ready) {
+                        s.close(c);
+                    }
+                    Ok::<_, Fault>(())
+                })??;
+                loop {
+                    match self.wait(&port, token).await? {
+                        Signal::Wake => self.update(|s, w, c| s.request_frame(token, w, c))?,
+                        Signal::Frame(job) => {
+                            port.borrow_mut().wake.replace(token, None);
+                            let result = self.issue(Some(token), Work::Frame(Request::draw(token, job))).await?;
+                            match result {
+                                Event::Frame(Receipt::Finished { token: t, delivery }) if t == token => {
+                                    self.update(|s, w, c| s.finish(delivery, w, c))?
+                                }
+                                Event::Frame(Receipt::Unstarted { token: t, reason, cancelled: Some(delivery) })
+                                    if t == token =>
+                                {
+                                    eprintln!("Menrva GPUI frame refused: {reason:?}");
+                                    self.update(|s, w, c| {
+                                        s.finish(delivery, w, c);
+                                        s.fatal(token, "Frame refused by the document owner", w, c);
+                                    })?;
+                                }
+                                _ => return Err(Protocol("Wrong frame receipt")),
+                            }
+                        }
+                        Signal::Control(Control::Retire(after)) => {
+                            let stamp = self.retire(token, clock).await?;
+                            if after == AfterCancel::ResumeSameSession {
+                                token = self.resume(&port, stamp).await?;
+                                continue;
+                            }
+                            let Event::Snapshot(review) = self.issue(Some(token), Work::Snapshot).await? else {
+                                return Err(Protocol("No closing snapshot"));
+                            };
+                            if review.stamp != stamp {
+                                return Err(Protocol("Closing snapshot changed"));
+                            }
+                            // This new document has no file binding or successful save.
+                            let document = Document::Canvas { session: token, edits: stamp.edits(), saved: None };
+                            if !self.update(|s, w, c| s.review_close(&review, document, w, c))? {
+                                return Err(Protocol("Close review not admitted"));
+                            }
+                        }
+                        Signal::Control(Control::Resume(stamp)) => token = self.resume(&port, stamp).await?,
+                        Signal::Control(Control::Commit(stamp, leave)) => {
+                            // The foreground has consumed every job. Release the
+                            // presentation lease before declaring settled work.
+                            let ready = self.update(|s, _, _| {
+                                let Some(link) = s
+                                    .canvas
+                                    .as_mut()
+                                    .filter(|l| l.token == token && l.gate.can_detach() && l.gate.closing())
+                                else {
+                                    return false;
+                                };
+                                let Some((review, document)) = link.review else { return false };
+                                if review != stamp
+                                    || !link.permission.as_ref().is_some_and(|p| p.check(&document).is_ok())
+                                {
+                                    return false;
+                                }
+                                if link.session.is_none() || matches!(link.gate.status(), Status::Fatal(_)) {
+                                    return true;
+                                }
+                                link.view.resize(Bounds::default(), 1.).is_ok()
+                            })?;
+                            if !ready {
+                                return Err(Protocol("Viewport retirement incomplete"));
+                            }
+                            let result = self
+                                .issue(Some(token), Work::Commit(stamp, leave, Next::Close, HostWork::Settled))
+                                .await;
+                            match result {
+                                Ok(Event::Committed { stamp: accepted, next: None }) if accepted == stamp => {
+                                    self.stop().await?;
+                                    if !self
+                                        .update(|s, w, c| s.close_result(stamp, Ok(None), Barrier::Drained, w, c))?
+                                    {
+                                        return Err(Protocol("Close receipt expired"));
+                                    }
+                                    return Ok(());
+                                }
+                                Err(Fault::Owner(error)) => {
+                                    if !self
+                                        .update(|s, w, c| s.close_result(stamp, Err(error), Barrier::Pending, w, c))?
+                                    {
+                                        return Err(Protocol("Close refusal lost its owner"));
+                                    }
+                                }
+                                Err(error) => return Err(error),
+                                _ => return Err(Protocol("Unexpected close result")),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        impl Studio {
+            pub(crate) fn start_fixture(&mut self, config: Config, window: &mut Window, cx: &mut Context<Self>) {
+                let pool = StagingPool::new(2, 128 * 1024 * 1024);
+                self.fixture_task = Some(cx.spawn_in(window, async move |ui, app| {
+                    let run = async {
+                        let view = NativeViewport::new().map_err(|_| Protocol("Viewport unavailable"))?;
+                        let input =
+                            NativeInput::new(Route::NativeOnly).map_err(|_| Protocol("Input admission unavailable"))?;
+                        let worker = Worker::<Job>::spawn(config, move || {
+                            runtime::Renderer::<_, Job, _>::new(DirectCoreOnly, Gpu::headless, LIMITS, pool.clone())
+                        })
+                        .map_err(|_| Protocol("Document worker unavailable"))?;
+                        Driver { worker, ui: ui.clone(), cx: app }.drive(view, input).await
+                    }
+                    .await;
+                    if let Err(error) = run {
+                        eprintln!("Menrva GPUI fixture stopped: {error:?}");
+                        let reason = match error {
+                            Fault::Protocol(message) => message,
+                            Fault::Owner(_) => "Document owner failed",
+                        };
+                        let _ = ui.update_in(app, |s, w, c| {
+                            if let Some(link) = &s.canvas {
+                                s.fatal(link.token, reason, w, c);
+                            } else {
+                                s.fixture_status = Some(Status::Fatal(reason));
+                                if s.close_when_ready {
+                                    w.remove_window();
+                                }
+                                c.notify();
+                            }
+                        });
+                    }
+                }));
+            }
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {
     use std::cell::Cell;
+    let requested = match studio_shell::developer::target(std::env::args_os().skip(1)) {
+        Ok(requested) => requested,
+        Err(error) => {
+            eprintln!("Menrva GPUI: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    #[cfg(not(all(feature = "native-viewport", unix)))]
+    if requested.is_some() {
+        eprintln!("The development fixture requires native-viewport on Unix");
+        return std::process::ExitCode::FAILURE;
+    }
+    #[cfg(all(feature = "native-viewport", unix))]
+    let fixture = match requested.as_deref().map(native::fixture::prepare).transpose() {
+        Ok(config) => config,
+        Err(reason) => {
+            eprintln!("Menrva GPUI: {reason}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let failed = Rc::new(Cell::new(false));
     let failure = Rc::clone(&failed);
     gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed).run(move |app: &mut App| {
@@ -1222,7 +1783,19 @@ fn main() -> std::process::ExitCode {
             window_min_size: Some(size(px(320.), px(200.))),
             ..Default::default()
         };
-        let opening = app.open_window(options, |window, app| app.new(|cx| Studio::new(window, cx, None)));
+        let opening = app.open_window(options, move |window, app| {
+            app.new(|cx| {
+                let studio = Studio::new(window, cx, None);
+                #[cfg(all(feature = "native-viewport", unix))]
+                let mut studio = studio;
+                #[cfg(all(feature = "native-viewport", unix))]
+                if let Some(config) = fixture {
+                    studio.fixture_status = Some(studio_shell::Status::Starting);
+                    cx.defer_in(window, move |view, window, cx| view.start_fixture(config, window, cx));
+                }
+                studio
+            })
+        });
         app.spawn(async move |cx: &mut gpui::AsyncApp| match opening.await {
             Ok(_) => cx.update(|app| app.activate(false)),
             Err(error) => {

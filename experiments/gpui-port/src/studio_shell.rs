@@ -169,6 +169,7 @@ impl Navigation {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
+    Starting,
     Disconnected,
     Waiting,
     Connected,
@@ -181,6 +182,7 @@ pub enum Status {
 impl Status {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Starting => "Opening a new development document",
             Self::Disconnected => "Disconnected · no artwork",
             Self::Waiting => "Waiting for a canvas frame",
             Self::Connected => "Canvas connected",
@@ -194,6 +196,7 @@ impl Status {
 
     pub fn detail(self) -> &'static str {
         match self {
+            Self::Starting => "Waiting for the document worker and canvas device.",
             Self::Disconnected => "No renderer or pen input is attached.",
             Self::Waiting => "The renderer has not supplied a current frame.",
             Self::Connected => "A current frame was queued into the GPUI scene.",
@@ -672,5 +675,104 @@ mod tests {
         let enabled: Vec<_> =
             rows.iter().filter(|c| c.scope == Scope::Modal(modal) && c.enabled).map(|c| c.id).collect();
         assert_eq!(enabled, vec![back(modal)]);
+    }
+}
+
+/// Only an explicit developer launch can reserve a private store. A target
+/// must be new, so ArtworkStore::open cannot sweep an existing Gallery.
+pub mod developer {
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+    };
+    pub const FLAG: &str = "--gpui-new-fixture";
+    pub const WIDTH: u32 = 512;
+    pub const HEIGHT: u32 = 384;
+
+    pub fn target(args: impl IntoIterator<Item = OsString>) -> Result<Option<PathBuf>, &'static str> {
+        let args: Vec<_> = args.into_iter().collect();
+        if !args.iter().any(|a| a == FLAG) {
+            return Ok(None);
+        }
+        let [flag, path] = args.as_slice() else { return Err("Use --gpui-new-fixture NEW_ABSOLUTE_PATH alone") };
+        let path = Path::new(path);
+        if flag != FLAG || !path.is_absolute() || path.file_name().is_none() || path.to_str().is_none() {
+            return Err("A new absolute UTF-8 fixture path is required");
+        }
+        Ok(Some(path.to_owned()))
+    }
+
+    #[cfg(unix)]
+    pub struct Paths {
+        pub gallery: String,
+        pub locks: PathBuf,
+    }
+
+    #[cfg(unix)]
+    pub fn reserve(path: &Path) -> Result<Paths, &'static str> {
+        use std::{
+            fs::DirBuilder,
+            os::unix::fs::{DirBuilderExt, MetadataExt},
+        };
+        let parent = path.parent().ok_or("Missing parent")?;
+        let name = path.file_name().ok_or("Missing fixture name")?;
+        let real = parent.canonicalize().map_err(|_| "Cannot resolve fixture parent")?;
+        let metadata = real.metadata().map_err(|_| "Cannot verify fixture parent")?;
+        if real.join(name).as_os_str() != path.as_os_str() || !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
+            return Err("Use a canonical path under a trusted private directory");
+        }
+        let gallery = path.join("gallery").into_os_string().into_string().map_err(|_| "Invalid fixture path")?;
+        let locks = path.join("open");
+        let mut create = DirBuilder::new();
+        create.mode(0o700);
+        create.create(path).map_err(|_| "Fixture root must be fresh and writable")?;
+        create.create(&gallery).map_err(|_| "Cannot create private gallery")?;
+        create.create(&locks).map_err(|_| "Cannot create private lock directory")?;
+        Ok(Paths { gallery, locks })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn normal_start_and_unrelated_args_do_not_request_new_artwork() {
+            assert_eq!(target([]), Ok(None));
+            assert_eq!(target(["--other".into()]), Ok(None));
+            assert!(target([FLAG.into()]).is_err());
+            assert!(target([FLAG.into(), "relative".into()]).is_err());
+            assert!(target([FLAG.into(), "relative".into(), FLAG.into()]).is_err());
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn private_fixture_never_adopts_an_existing_store() -> Result<(), String> {
+            use std::fs;
+            use std::os::unix::fs::{DirBuilderExt, symlink};
+            let scratch = std::env::temp_dir().canonicalize().map_err(|e| e.to_string())?;
+            let root = scratch.join(format!(
+                "gpui-private-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_nanos()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&root).map_err(|e| e.to_string())?;
+            let fresh = root.join("first");
+            assert_eq!(target([FLAG.into(), fresh.clone().into_os_string()]), Ok(Some(fresh.clone())));
+            let paths = reserve(&fresh)?;
+            assert!(paths.locks.is_dir() && Path::new(&paths.gallery).is_dir());
+            assert!(reserve(&fresh).is_err());
+            assert!(reserve(&fresh.join("..").join("escape")).is_err());
+            let alias = root.join("alias");
+            symlink(&fresh, &alias).map_err(|e| e.to_string())?;
+            assert!(reserve(&alias.join("escape")).is_err());
+            assert!(!fresh.join("escape").exists());
+            fs::remove_file(alias).map_err(|e| e.to_string())?;
+            for directory in [PathBuf::from(paths.gallery), paths.locks, fresh, root] {
+                fs::remove_dir(directory).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
     }
 }
