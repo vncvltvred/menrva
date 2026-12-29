@@ -44,6 +44,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
+      - name: Verify reviewed plugin source provenance
+        run: python3 -B tools/test_menrva_vendor_fork.py
       # the release workflow's tag check and a nightly's notes
       - run: bash packaging/release-test.sh
       - run: python3 -B packaging/linux/package-custody-test.py
