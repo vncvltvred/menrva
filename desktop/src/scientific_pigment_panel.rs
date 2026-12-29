@@ -2448,6 +2448,100 @@ mod tests {
     }
 
     #[test]
+    fn native_spectral_pigment_subnormal_weighted_mixture_exact_coefficients_receipts_and_copy() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut p = PigmentPanel::default();
+        let m = f64::from_bits(1);
+        let largest = f64::MIN_POSITIVE.next_down();
+        let mut a = String::from("wavelength_nm,k_virtual,s_virtual\n");
+        let mut b = String::from("wavelength_nm,k_virtual,s_virtual\n");
+        let mut dormant = String::from("wavelength_nm,k_virtual,s_virtual\n");
+        for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+            let (ak, as_, bk, bs) = match i % 6 {
+                0 => (m, m, m, m),
+                1 => (m, 5. * m, 5. * m, m),
+                2 => (largest, largest, largest, largest),
+                3 => (0.25, m, 0.75, m),
+                4 => (m, 2., 0., 4.),
+                _ => (0., 0., 0., 0.),
+            };
+            let _ = writeln!(a, "{nm},{ak:.17e},{as_:.17e}");
+            let _ = writeln!(b, "{nm},{bk:.17e},{bs:.17e}");
+            let _ = writeln!(dormant, "{nm},100,100");
+        }
+        p.import_coefficients(0, "Minimum represented source A", a.as_bytes()).unwrap();
+        p.import_coefficients(1, "Dormant source", dormant.as_bytes()).unwrap();
+        p.import_coefficients(2, "Minimum represented source B", b.as_bytes()).unwrap();
+        p.weights = [1., 0., 1., 0.];
+        p.thickness = 1.;
+        p.ideal_ground = 0.;
+        p.changed();
+        let sources = p.pigments.clone();
+        let before = p.weights;
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut p, true, vec![]).0, None);
+        }
+        let at = p.calculate_rect.unwrap();
+        assert_eq!(click(&ctx, &mut p, true, at).0, None);
+        let report = p.report.as_ref().expect("actual native mixture including admitted tiny sources");
+        let expected = |i: usize| match i % 6 {
+            0 => [m, m],
+            1 => [3. * m, 3. * m],
+            2 => [largest, largest],
+            3 => [0.5, m],
+            4 => [0., 3.],
+            _ => [0., 0.],
+        };
+        let c = report.mixture.coefficients();
+        for i in 0..mix::N {
+            assert_eq!([c.absorption()[i], c.scattering()[i]].map(f64::to_bits), expected(i).map(f64::to_bits));
+        }
+        assert_eq!(report.mixture.components().len(), 2);
+        assert_eq!(report.sources.iter().map(|s| s.slot).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(&report.mixture.components()[0].pigment, sources[0].as_ref().unwrap().pigment());
+        assert_eq!(&report.mixture.components()[1].pigment, sources[2].as_ref().unwrap().pigment());
+        assert_eq!(report.mixture.components()[0].volume_fraction, 0.5);
+        assert_eq!(report.mixture.components()[1].volume_fraction, 0.5);
+        assert!(report.mixture.coefficients().infinite_reflectance()[0].is_some());
+        assert_eq!(report.film.bands[0].absorption, m);
+        assert_eq!(report.film.bands[1].absorption, 3. * m);
+        assert_eq!(report.film.bands[5].absorption, 0.);
+        let sha_a = menrva_core::munsell::spectral::bounded_source_sha256(a.as_bytes()).unwrap();
+        let sha_b = menrva_core::munsell::spectral::bounded_source_sha256(b.as_bytes()).unwrap();
+        let sha_d = menrva_core::munsell::spectral::bounded_source_sha256(dormant.as_bytes()).unwrap();
+        let at = p.copy_rect.unwrap();
+        let (colour, commands) = click(&ctx, &mut p, true, at);
+        assert_eq!(colour, None);
+        let receipt = commands
+            .iter()
+            .find_map(|c| match c {
+                OutputCommand::CopyText(s) => Some(s),
+                _ => None,
+            })
+            .expect("actual mixture receipt clipboard");
+        assert!(receipt.contains(&sha_a) && receipt.contains(&sha_b));
+        assert!(!receipt.contains(&sha_d));
+        let mut rows = receipt.lines().skip_while(|l| !l.starts_with("nm\tK_mix\tS_mix"));
+        rows.next().unwrap();
+        let copied = rows
+            .enumerate()
+            .map(|(i, row)| {
+                let cells = row.split('\t').collect::<Vec<_>>();
+                assert_eq!(cells[0].parse::<u16>().unwrap(), mix::wavelengths()[i]);
+                [cells[1].parse::<f64>().unwrap(), cells[2].parse::<f64>().unwrap()]
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(copied.len(), mix::N);
+        for (i, row) in copied.into_iter().enumerate() {
+            assert_eq!(row.map(f64::to_bits), expected(i).map(f64::to_bits));
+        }
+        assert_eq!(p.weights, before);
+        assert_eq!(p.pigments, sources);
+        eprintln!("NATIVE EXACT SUBNORMAL WEIGHTED MIXTURE SOURCE COEFFICIENTS AND 81-ROW CLIPBOARD EXECUTED");
+    }
+
+    #[test]
     fn native_spectral_pigment_tiny_source_and_mix_all_81_rows_exact_clipboard() {
         let ctx = Context::default();
         crate::look::install_fonts_now(&ctx);

@@ -414,6 +414,114 @@ pub struct Mixture {
     components: Vec<Constituent>,
     coefficients: Coefficients,
 }
+// The smallest exact product of two positive binary64 inputs is
+// 2^-2148. In the narrow subnormal-mixture fallback, the maximum
+// legacy total is 8 × MIN_POSITIVE (2^-1019). Each nonnegative
+// rounded term is <= that total, so each exact term is <16 ×
+// MIN_POSITIVE and at most eight give <128 × MIN_POSITIVE (2^-1015).
+// 18 limbs span 1152 bits, more than the necessary 1133 on the
+// 2^-2148 lattice, with guarded carries and no heap.
+// Products use a u128 (two 53-bit significands), shifted on that
+// common power-of-two scale. Round once, ties-to-even, at the end.
+// This also retains a tiny positive tail past an exact midpoint.
+#[derive(Default)]
+struct TinyWeightedSum([u64; 18]);
+impl TinyWeightedSum {
+    fn add_word(&mut self, mut index: usize, mut word: u64) -> Result<(), Error> {
+        while word != 0 {
+            let slot = self.0.get_mut(index).ok_or(Error::Coefficient)?;
+            let (sum, carry) = slot.overflowing_add(word);
+            *slot = sum;
+            word = carry as u64;
+            index += 1;
+        }
+        Ok(())
+    }
+    fn product(&mut self, fraction: f64, coefficient: f64) -> Result<(), Error> {
+        // Both operands already satisfy finite nonnegative admission.
+        // Express each as significand × 2^(shift-1074). Zero products
+        // have no bits and need no addition.
+        let parts = |v: f64| {
+            let bits = v.to_bits();
+            let exponent = ((bits >> 52) & 0x7ff) as usize;
+            let fraction = bits & ((1_u64 << 52) - 1);
+            if exponent == 0 { (u128::from(fraction), 0) } else { (u128::from(fraction | (1_u64 << 52)), exponent - 1) }
+        };
+        let (a, ashift) = parts(fraction);
+        let (b, bshift) = parts(coefficient);
+        let mut product = a * b;
+        let shift = ashift + bshift;
+        let mut index = shift / 64;
+        let offset = shift % 64;
+        while product != 0 {
+            let word = product as u64;
+            self.add_word(index, word << offset)?;
+            if offset != 0 {
+                self.add_word(index + 1, word >> (64 - offset))?;
+            }
+            product >>= 64;
+            index += 1;
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<f64, Error> {
+        let Some(index) = self.0.iter().rposition(|&word| word != 0) else {
+            return Ok(0.);
+        };
+        let top = index * 64 + 63 - self.0[index].leading_zeros() as usize;
+        // At least 1074 low bits are below the smallest binary64
+        // quantum. Near the normal seam, retain the appropriate 53
+        // significand bits instead. The admitted range keeps the
+        // output spacing a tiny subnormal power of two.
+        let cut = 1074.max(top.saturating_sub(52));
+        let shift = cut - 1074;
+        if shift >= 52 {
+            return Err(Error::Coefficient);
+        }
+        let bit = |i: usize| (self.0[i / 64] >> (i % 64)) & 1;
+        let mut significand = 0_u64;
+        for i in (cut..=top).rev() {
+            significand = (significand << 1) | bit(i);
+        }
+        let halfway = cut - 1;
+        let word = halfway / 64;
+        let mask = (1_u64 << (halfway % 64)) - 1;
+        let sticky = self.0[..word].iter().any(|&x| x != 0) || self.0[word] & mask != 0;
+        if bit(halfway) != 0 && (sticky || significand & 1 != 0) {
+            significand += 1;
+        }
+        // Integer significand and chosen power-of-two spacing are
+        // exactly representable; their product is the chosen float.
+        Ok(significand as f64 * f64::from_bits(1_u64 << shift))
+    }
+}
+
+fn tiny_weighted_band(
+    ordinary: f64,
+    components: &[Constituent],
+    coefficient: impl Fn(&Coefficients) -> f64,
+) -> Result<f64, Error> {
+    // Preserve the actual ordinary multiplication/addition sequence
+    // unchanged. Only reconsider channels near the subnormal range
+    // which have a positive term that rounded into that range, its first
+    // normal seam, or zero.
+    // MAX_PORTIONS × minimum normal is an upper bound for the sum of
+    // wholly subnormal products; the gate also covers its normal seam.
+    if ordinary > MAX_PORTIONS as f64 * f64::MIN_POSITIVE
+        || !components.iter().any(|c| {
+            let k = coefficient(c.pigment.coefficients());
+            k > 0. && c.volume_fraction * k <= f64::MIN_POSITIVE
+        })
+    {
+        return Ok(ordinary);
+    }
+    let mut scaled = TinyWeightedSum::default();
+    for c in components {
+        scaled.product(c.volume_fraction, coefficient(c.pigment.coefficients()))?;
+    }
+    scaled.finish()
+}
+
 impl Mixture {
     /// Add effective K and S separately by relative volume. This is not
     /// mixing K/S ratios, per-band reflectance, colorimetric coordinates or
@@ -452,6 +560,12 @@ impl Mixture {
                 *sa += fraction * sb;
             }
             components.push(Constituent { pigment: (*p.pigment).clone(), volume_fraction: fraction });
+        }
+        // Independently recover only vulnerable K/S channels after all
+        // positive, normalized fractions and component receipts are fixed.
+        for i in 0..N {
+            k[i] = tiny_weighted_band(k[i], &components, |c| c.k[i])?;
+            s[i] = tiny_weighted_band(s[i], &components, |c| c.s[i])?;
         }
         // A convex combination can exceed its endpoint only by roundoff.
         for x in k.iter_mut().chain(&mut s) {
@@ -948,6 +1062,82 @@ mod tests {
         let again =
             Mixture::new(&[Portion { pigment: &a, volume: 0.1 }, Portion { pigment: &a, volume: 0.3 }]).unwrap();
         near(again.coefficients().absorption()[0], 2., 1e-14);
+    }
+
+    #[test]
+    fn pigment_spectral_mixture_exact_subnormal_weighted_products_and_ties() {
+        let min = f64::from_bits(1);
+        let largest = f64::MIN_POSITIVE.next_down();
+        let a = pigment("Minimum represented medium", min, min);
+        let b = pigment("Five represented units", 5. * min, 5. * min);
+        let zero = pigment("Optically empty medium", 0., 0.);
+        let ignored = pigment("Dormant ordinary medium", 1., 2.);
+        let equal = Mixture::new(&[
+            Portion { pigment: &a, volume: 1. },
+            Portion { pigment: &ignored, volume: 0. },
+            Portion { pigment: &a, volume: 1. },
+        ])
+        .unwrap();
+        assert_eq!(0.5 * min + 0.5 * min, 0., "former independently rounded products");
+        assert_eq!(equal.coefficients(), a.coefficients());
+        assert_eq!(equal.components().len(), 2);
+        for c in equal.components() {
+            assert_eq!(&c.pigment, &a);
+            assert_eq!(c.volume_fraction, 0.5);
+        }
+        assert_eq!(equal.coefficients().infinite_reflectance(), a.coefficients().infinite_reflectance());
+        assert!(equal.coefficients().infinite_reflectance()[0].is_some());
+        assert_eq!(equal.film(1., &[0.; N]).unwrap().bands[0].absorption, min);
+
+        let pair = [Portion { pigment: &a, volume: 1. }, Portion { pigment: &b, volume: 1. }];
+        let m = Mixture::new(&pair).unwrap();
+        assert_eq!(0.5 * min + 0.5 * (5. * min), 2. * min);
+        assert_eq!(m.coefficients().absorption(), &[3. * min; N]);
+        assert_eq!(m.coefficients().scattering(), &[3. * min; N]);
+        assert_eq!((&m.components()[0].pigment, &m.components()[1].pigment), (&a, &b));
+        let reverse =
+            Mixture::new(&[Portion { pigment: &b, volume: 1. }, Portion { pigment: &a, volume: 1. }]).unwrap();
+        assert_eq!(reverse.coefficients(), m.coefficients());
+        assert_eq!((&reverse.components()[0].pigment, &reverse.components()[1].pigment), (&b, &a));
+
+        let seam = pigment("Largest subnormal", largest, largest);
+        assert_eq!(0.5 * largest + 0.5 * largest, f64::MIN_POSITIVE);
+        let m =
+            Mixture::new(&[Portion { pigment: &seam, volume: 1. }, Portion { pigment: &seam, volume: 1. }]).unwrap();
+        assert_eq!(m.coefficients(), seam.coefficients());
+
+        let m = Mixture::new(&[Portion { pigment: &a, volume: 1. }, Portion { pigment: &zero, volume: 1. }]).unwrap();
+        assert_eq!(m.coefficients(), zero.coefficients(), "true midpoint rounds to even zero");
+        // The positive fraction of the third, tiny constituent remains
+        // admitted. Its product is 2^-2148, beyond even scaled float
+        // precision in a simple fallback, but makes the midpoint round up.
+        let m = Mixture::new(&[
+            Portion { pigment: &a, volume: 1. },
+            Portion { pigment: &zero, volume: 1. },
+            Portion { pigment: &a, volume: 2. * min },
+        ])
+        .unwrap();
+        assert_eq!(m.components()[2].volume_fraction.to_bits(), 1);
+        assert_eq!(m.coefficients(), a.coefficients(), "positive sticky tail cannot disappear at a midpoint");
+
+        // Ordinary K and S retain the former coefficient bits even with
+        // a tiny term in one constituent or a different source order.
+        let ordinary = pigment("Ordinary medium", 0.19876423768912346, 1.2345678901234567);
+        let portions = [Portion { pigment: &ordinary, volume: 0.3 }, Portion { pigment: &a, volume: 0.7 }];
+        let m = Mixture::new(&portions).unwrap();
+        let legacy = |f: fn(&Coefficients) -> f64| {
+            let total = portions.iter().map(|p| p.volume).sum::<f64>();
+            let mut sum = 0.;
+            for p in &portions {
+                sum += (p.volume / total) * f(p.pigment.coefficients());
+            }
+            sum
+        };
+        assert_eq!(m.coefficients().absorption()[0].to_bits(), legacy(|c| c.k[0]).to_bits());
+        assert_eq!(m.coefficients().scattering()[0].to_bits(), legacy(|c| c.s[0]).to_bits());
+        eprintln!(
+            "PIGMENT EXACT SUBNORMAL WEIGHTED MIXTURE EXECUTED direct products, seam, sticky midpoint, order and ordinary bits"
+        );
     }
 
     #[test]
