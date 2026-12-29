@@ -1124,6 +1124,38 @@ fn palette_source(source: ScientificSource, route: menrva_core::ScientificRoute)
     }
 }
 
+fn atlas_metrics(m: &menrva_core::munsell::SourceMetrics) -> String {
+    let basis = m.raw_y_percent_mgo.map_or_else(
+        || "Ideal neutral · hue undefined\nRaw MgO Y not applicable".into(),
+        |y| format!("Renotation · raw MgO Y {y:.6}%"),
+    );
+    let sample = m.illuminant_c_sample_xy().map_or_else(
+        || "Illuminant C · sample xy undefined".into(),
+        |[x, y]| format!("Illuminant C · x {x:.6} · y {y:.6}"),
+    );
+    let [x, y, z] = m.d65_xyz;
+    let [l, a, b] = m.d65_lab;
+    format!(
+        "{basis}\nNormalized Y {:.6}%\n{sample}\nBradford D65 · Yw 100\nXYZ  {x:.5}  {y:.5}  {z:.5}\nLab  {l:.5}  {a:.5}  {b:.5}",
+        m.normalized_y_percent
+    )
+}
+
+#[test]
+fn staged_metrics_distinguish_raw_y_normalization_and_undefined_xy() -> Result<(), &'static str> {
+    use menrva_core::munsell::{lookup_notation, source_metrics};
+    let read = |name| lookup_notation(name).and_then(source_metrics).map(|m| atlas_metrics(&m)).ok_or("missing row");
+    let black = read("N 0/")?;
+    assert!(black.contains("sample xy undefined") && !black.contains("0.310060"));
+    assert!(black.contains("Raw MgO Y not applicable") && black.contains("Normalized Y 0.000000%"));
+    let neutral = read("N 8/")?;
+    assert!(neutral.contains("x 0.310060 · y 0.316160") && neutral.contains("Normalized Y 57.619628%"));
+    let red = read("5R 5/4")?;
+    assert!(red.contains("raw MgO Y 19.770000%\nNormalized Y 19.275750%"));
+    assert!(red.contains("x 0.374000 · y 0.322000") && red.contains("Bradford D65 · Yw 100"));
+    Ok(())
+}
+
 const SHADOW_LEVELS: [u8; 4] = [25, 50, 75, 100];
 
 fn shadow_row(
@@ -2106,45 +2138,34 @@ impl ScienceStudio {
             };
             return column().child(self.note(help).id("study-atlas-guidance").role(Role::Label).aria_label(help));
         };
-        let m = a.source;
-        let [x, y, z] = m.d65_xyz;
-        let [l, u, b] = m.d65_lab;
-        let title = format!("{} · atlas index {}", a.notation, a.index);
-        let mut pane =
-            column().child(div().id("study-atlas-source").role(Role::Label).aria_label(title.clone()).child(title));
-        if let Some(raw) = m.raw_y_percent_mgo {
-            pane = pane.child(self.note(format!("Renotation · MgO Y {raw:.6}%")));
-        } else {
-            pane = pane.child(self.note("Calculated ideal neutral · hue undefined"));
-        }
-        pane = pane
-            .child(self.note(m.illuminant_c_sample_xy().map_or_else(
-                || "Illuminant C · xy undefined".into(),
-                |[x, y]| format!("Illuminant C · x {x:.6} · y {y:.6}"),
-            )))
-            .child(self.note(format!(
-                "Normalized Y {:.6}%\nBradford D65 · Yw 100\nXYZ  {x:.5}  {y:.5}  {z:.5}\nLab  {l:.5}  {u:.5}  {b:.5}",
-                m.normalized_y_percent
-            )));
+        let label = |id: &'static str, text: String| self.note(text.clone()).id(id).role(Role::Label).aria_label(text);
+        let [lit, _] = a.context;
+        let preview = if a.in_gamut { "Nominal sRGB" } else { "Clipped sRGB" };
+        let title = format!("Staged {} · atlas index {}\n{preview} #{:06X}", a.notation, a.index, lit.foreground);
+        let mut pane = column()
+            .child(div().id("study-atlas-source").role(Role::Label).aria_label(title.clone()).child(title))
+            .child(label("study-atlas-metrics", atlas_metrics(&a.source)));
         if let Some((notation, opposite)) = &a.opposite {
-            pane = pane.child(self.note(format!(
-                "Opposite page · {notation}\n{}",
-                opposite.map_or_else(
-                    || "No exact same-value, same-chroma row".into(),
-                    |i| format!("Exact atlas index {i}")
+            let target = opposite
+                .map_or_else(|| "No exact same-value, same-chroma row".into(), |i| format!("Exact atlas index {i}"));
+            pane = pane.child(label("study-atlas-opposite", format!("Opposite page · {notation}\n{target}")));
+        }
+        pane = pane.child(self.shadow(a, cx));
+        // The overlays always use the lit chip, even when a shadow has no preview.
+        let comparisons = a
+            .context
+            .map(|c| {
+                format!(
+                    "#{:06X} over #{:06X}\nEncoded #{:06X} · linear #{:06X}",
+                    c.foreground, c.background, c.encoded, c.linear
                 )
-            )));
-        }
-        pane = pane
-            .child(self.shadow(a, cx))
-            .child(if a.in_gamut { "sRGB preview" } else { "Clipped sRGB preview" })
-            .child(self.note("50% source-over on an opaque ground. Hypothetical display comparison only."));
-        for c in a.context {
-            pane = pane.child(self.note(format!(
-                "#{:06X} over #{:06X}\nEncoded #{:06X} · linear #{:06X}",
-                c.foreground, c.background, c.encoded, c.linear
-            )));
-        }
+            })
+            .join("\n");
+        let overlay = format!(
+            "Staged {} · {preview}\n50% source-over on an opaque ground. Hypothetical display comparison only.\n{comparisons}",
+            a.notation
+        );
+        pane = pane.child(label("study-atlas-overlays", overlay));
         pane.child(self.context_pair(a, cx))
     }
 
@@ -2486,8 +2507,20 @@ mod session_tests {
         };
         assert_eq!((*anchor, **row), neutral_shadow(Some(neutral), neutral)?);
         assert!(port.acknowledge(measured.clone()));
-        let (_, mut reopened) = Host::open(other);
+        let (mut new_host, mut reopened) = Host::open(other);
+        reopened.request(ratio)?;
         assert!(!reopened.acknowledge(measured.clone()) && reopened.published().result().is_none());
+        assert!(reopened.pending());
+        let fresh = new_host.poll(other, true).map_err(|e| format!("{e:?}"))?.ok_or("missing fresh reading")?;
+        assert!(matches!(fresh.result(), Some(Ok(Reading::NeutralShadow { row, .. })) if row.light == neutral));
+        assert!(new_host.current(other, &fresh) && reopened.acknowledge(fresh.clone()));
+        changed.apply(&s, ColourIntent::Atlas(light)).map_err(|e| e.to_string())?;
+        let restaged = Inputs { colour: Some(&changed), ..input };
+        assert!(!new_host.current(restaged, &fresh));
+        let reset = new_host.invalidate(restaged).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(reset.available().atlas.as_ref().map(|a| a.index), Some(light));
+        assert!(reopened.acknowledge(reset) && reopened.published().result().is_none());
+        assert!(!reopened.acknowledge(fresh));
         port.request(ratio)?;
         let next = host.invalidate(input).map_err(|e| format!("{e:?}"))?;
         assert!(port.acknowledge(next) && port.published().result().is_none());
