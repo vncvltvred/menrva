@@ -3900,6 +3900,33 @@ fn actual_fill_refusal_preserves_aged_wet_pen_and_genuine_fill() {
     fill_admission_fixture(Some(palette), Some(CureSettings::default()));
 }
 
+// Undo and redo return the optional label, not an assertion of movement.
+// Witness the realized history transfer on the same canvas independently
+// of the name, in addition to each fixture's exact document/pixel checks.
+fn assert_selection_fill_history_move(s: &CanvasSession, undo: bool) {
+    let read = || {
+        let st = s.shared.state.lock();
+        let c = st.canvas.as_deref().unwrap();
+        let counts = c.history_at();
+        assert_eq!(c.undo_steps(), counts.0);
+        assert_eq!(c.steps_made(), counts.2);
+        (c.id(), counts, [c.undo_step(), c.redo_step()], [c.undo_name(), c.redo_name()])
+    };
+    let before = read();
+    let from = usize::from(!undo);
+    let to = 1 - from;
+    let made = before.2[from].unwrap();
+    let named = if undo { s.undo() } else { s.redo() };
+    let after = read();
+    assert_eq!(after.0, before.0);
+    let (u, r, n) = before.1;
+    assert_eq!(after.1, if undo { (u - 1, r + 1, n) } else { (u + 1, r - 1, n) });
+    assert_eq!(after.2[to], Some(made));
+    assert_ne!(after.2[from], Some(made));
+    assert_eq!(after.3[to], before.3[from]);
+    assert_eq!(named, before.3[from]);
+}
+
 fn selected_fill_noop_fixture(palette: Option<Arc<crate::spectral_palette::Palette>>, curing: Option<CureSettings>) {
     use crate::selection::SelectionJoin;
     let g = gpu().expect("native Selection Fill material custody requires GPU"); // i18n: literal
@@ -4005,12 +4032,12 @@ fn selected_fill_noop_fixture(palette: Option<Arc<crate::spectral_palette::Palet
     );
     assert_eq!(selection(), painted_selection);
     assert!(s.has_private_oil_material_for_export());
-    assert!(s.undo().is_some());
+    assert_selection_fill_history_move(&s, true);
     let restored = actual(&s);
     assert_eq!(restored.document, before_fill.document);
     row_bytes_equal(&restored, &before_fill);
     assert_eq!(selection(), painted_selection);
-    assert!(s.redo().is_some());
+    assert_selection_fill_history_move(&s, false);
     let reapplied = actual(&s);
     assert_eq!(reapplied.document, filled.document);
     row_bytes_equal(&reapplied, &filled);
@@ -4085,12 +4112,12 @@ fn actual_text_and_group_selection_fill_refuse_and_ordinary_raster_and_mask_stil
     let row = filled_mask.layers.iter().find(|r| r.0 == owner_mask).unwrap();
     assert_eq!(&row.2[at(12, 12)..at(12, 12) + 4], &[0, 0, 0, 255]);
     assert_eq!(&row.2[at(50, 50)..at(50, 50) + 4], &[255; 4]);
-    assert!(s.undo().is_some());
+    assert_selection_fill_history_move(&s, true);
     let restored = actual(&s);
     assert_eq!(restored.document, before.document);
     row_bytes_equal(&restored, &before);
     assert_eq!(s.shared.lock().selection, mask);
-    assert!(s.redo().is_some());
+    assert_selection_fill_history_move(&s, false);
     row_bytes_equal(&actual(&s), &filled_mask);
     assert!(!s.has_selection());
     assert_eq!(g.errors(), 0);
@@ -4123,9 +4150,9 @@ fn actual_ordinary_same_color_selection_fill_preserves_redo_but_real_fill_change
     let outside: usize = at(0, 0);
     assert_eq!(&blue.layers[0].2[inside..inside + 4], &[0, 0, 255, 255]);
     assert_eq!(&blue.layers[0].2[outside..outside + 4], &[255, 0, 0, 255]);
-    assert!(s.undo().is_some());
+    assert_selection_fill_history_move(&s, true);
     row_bytes_equal(&actual(&s), &before);
-    assert!(s.redo().is_some());
+    assert_selection_fill_history_move(&s, false);
     row_bytes_equal(&actual(&s), &blue);
     assert_eq!(g.errors(), 0);
 }
