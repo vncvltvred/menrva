@@ -12,6 +12,16 @@ select_edition() {
   FULL_VERSION="${VERSION-$(sed -n 's/^procraft\.version=//p' "$PROPERTIES" | tr -d '\r')}"
   FULL_BUILD="${BUILD-$(sed -n 's/^procraft\.versionCode=//p' "$PROPERTIES" | tr -d '\r')}"
   [[ "$FULL_VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z.-]{0,127}$ && "$FULL_BUILD" =~ ^[0-9]{1,9}$ ]] || { echo 'missing/unsafe full version or build' >&2; return 2; }
+  # A local override can pair a new version with the tracked build code.
+  # Check the same pair that the release workflow resolves before building either edition.
+  local full_identity
+  full_identity="$(GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v$FULL_VERSION" \
+    bash "$ROOT/packaging/release-name.sh" /dev/stdout)" || return
+  if [ "$(sed -n 's/^version=//p' <<<"$full_identity")" != "$FULL_VERSION" ] ||
+     [ "$(sed -n 's/^build=//p' <<<"$full_identity")" != "$FULL_BUILD" ]; then
+    echo 'Full version/build disagrees with the canonical release resolver' >&2
+    return 2
+  fi
   case "$EDITION" in
     ipad)
       PRODUCT=Menrva; VERSION="$FULL_VERSION"; BUILD="$FULL_BUILD"; ASSET="menrva-$VERSION-ipados" ;;

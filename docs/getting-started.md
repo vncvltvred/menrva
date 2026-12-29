@@ -487,7 +487,7 @@ The resolver runs before costly fan-out; see [release-name.sh](../packaging/rele
 
 - **Android:** Full and Mini APKs for ARM64, legacy ARMv7 and x86_64. Release distribution requires the configured release key. Native symbol and alignment checks examine the actual packages.
 - **Windows:** x64 and optional native ARM64 MSI and portable ZIP. Package definitions retain the documented legacy installer identifiers where required for upgrade compatibility.
-- **Linux:** x86_64 and optional aarch64 AppImage, DEB and portable archive. Matching zsync metadata is generated for qualifying public stable tags.
+- **Linux:** x86_64 and optional aarch64 AppImage, DEB and portable archive. Public tags on the latest release channel include matching zsync metadata. This includes beta and release candidate tags. Nightlies and manual builds omit it.
 - **macOS:** universal DMG on public repositories unless `RELEASE_MAC=false`. Developer ID signing and notarization use the configured Apple credentials when available; otherwise the package uses the workflow's ad-hoc route.
 - **iPad and iPhone Mini:** separate unsigned IPA artifacts on public repositories, enabled for tag builds by `RELEASE_IPAD=true` and `RELEASE_IPHONE_MINI=true`, respectively. The manual workflow exposes separate choices for the two targets. Optional tester signing is a manual-run route with the corresponding certificate and provisioning profile. Signed tester artifacts are separate from the unsigned public release artifacts.
 
