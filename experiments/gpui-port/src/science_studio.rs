@@ -558,6 +558,7 @@ impl Available {
 pub enum Study {
     Regions { source: ScientificSource, areas: Areas, ground: Ground },
     Palette { source: ScientificSource, areas: Areas, ground: Ground, part: PalettePart },
+    Shadow { light: usize, percent: u8 },
     Cell([u32; 2]),
 }
 
@@ -580,6 +581,7 @@ pub enum Reading {
         entries: Box<[RegionSwatch]>,
         luminance: Arc<Luminance>,
     },
+    Shadow(Box<menrva_core::munsell::shadow::RatioRow>),
     Cell(Box<Material>),
 }
 
@@ -777,6 +779,11 @@ impl Host {
                     source_dimensions: snapshot.source_dimensions,
                     sample: Box::new(sample),
                 })
+            }
+            Study::Shadow { light, percent } => {
+                // Read only the atlas row admitted by this host and request edition.
+                let staged = self.available.atlas.as_ref().map(|a| a.index);
+                shadow_row(staged, light, percent).map(|r| Reading::Shadow(Box::new(r)))
             }
             Study::Cell(at) => {
                 if self.available.extent.is_none()
@@ -1106,6 +1113,76 @@ fn palette_source(source: ScientificSource, route: menrva_core::ScientificRoute)
         (ScientificSource::ModelAlbedo, ScientificRoute::ModelAlbedoSrgb) => Some(Encoding::SrgbPremultipliedRgba8),
         _ => None,
     }
+}
+
+const SHADOW_LEVELS: [u8; 4] = [25, 50, 75, 100];
+
+fn shadow_row(
+    staged: Option<usize>,
+    light: usize,
+    percent: u8,
+) -> Result<menrva_core::munsell::shadow::RatioRow, String> {
+    if staged != Some(light) {
+        return Err("Stage the lit Munsell chip again.".into());
+    }
+    if !SHADOW_LEVELS.contains(&percent) {
+        return Err("Choose a listed light level.".into());
+    }
+    menrva_core::munsell::shadow::ratio_row(light, f64::from(percent) / 100.).map_err(|e| e.to_string())
+}
+
+fn shadow_summary(r: &menrva_core::munsell::shadow::RatioRow) -> Option<String> {
+    use menrva_core::munsell;
+    let chips = munsell::chips();
+    let name = munsell::notation(chips.get(r.light)?);
+    let preview = r.ideal_srgb.map_or_else(
+        || "Outside sRGB · preview unavailable".into(),
+        |code| format!("Synthetic sRGB preview #{code:06X}"),
+    );
+    let nearest = chips.get(r.closest.index)?;
+    let in_gamut = chips.get(r.closest_in_gamut.index).filter(|c| c.in_gamut)?;
+    let matches = if r.closest.index == r.closest_in_gamut.index {
+        format!("Closest atlas chip (in sRGB) · {} · {:.3}", munsell::notation(nearest), r.closest.source_delta_e00)
+    } else {
+        format!(
+            "Closest atlas chip · {} · {:.3}\nClosest in-gamut chip · {} · {:.3}",
+            munsell::notation(nearest),
+            r.closest.source_delta_e00,
+            munsell::notation(in_gamut),
+            r.closest_in_gamut.source_delta_e00,
+        )
+    };
+    Some(format!(
+        "{name} · {:.0}% light remaining\nNormalized Y {:.4}% → {:.4}%\nNeutral-equivalent Munsell V {:.3}\n{preview}\nSource ΔE00 · unquantized D65 Lab\n{matches}",
+        r.ratio * 100.,
+        r.light_normalized_y_percent,
+        r.shadow_normalized_y_percent,
+        r.neutral_equivalent_value
+    ))
+}
+
+#[test]
+fn shadow_is_a_source_ratio_with_no_clipped_fallback() -> Result<(), String> {
+    use menrva_core::munsell;
+    let light = munsell::lookup_notation("10RP 1/12").ok_or("missing source")?;
+    let black = munsell::lookup_notation("N 0/").ok_or("missing black")?;
+    assert!(shadow_row(None, light, 50).is_err());
+    assert!(shadow_row(Some(black), light, 50).is_err());
+    for percent in [0, 1, 99, 101, 255] {
+        assert!(shadow_row(Some(light), light, percent).is_err());
+    }
+    let unity = shadow_row(Some(light), light, 100)?;
+    let source = munsell::source_metrics(light).ok_or("missing metrics")?;
+    assert_eq!(unity.d65_lab.map(f64::to_bits), source.d65_lab.map(f64::to_bits));
+    assert_eq!(unity.ideal_srgb, None);
+    assert_ne!(unity.closest.index, unity.closest_in_gamut.index);
+    let text = shadow_summary(&unity).ok_or("missing alternatives")?;
+    assert!(text.contains("Outside sRGB") && !text.contains('#') && text.contains("Closest in-gamut chip"));
+    let dark = shadow_row(Some(black), black, 25)?;
+    assert_eq!((dark.illuminant_c_xy, dark.ideal_srgb), (None, Some(0)));
+    let label = shadow_summary(&dark).ok_or("missing neutral")?;
+    assert!(label.contains("#000000") && !label.contains("Closest in-gamut chip"));
+    Ok(())
 }
 
 fn palette_chip(entry: &RegionSwatch) -> Option<&'static menrva_core::munsell::MunsellChip> {
@@ -1912,6 +1989,36 @@ impl ScienceStudio {
         pane.child(self.note("Compare the surrounds by eye. No CAM16 prediction or measured effect."))
     }
 
+    fn shadow(&self, a: &Atlas, cx: &Buttons<'_, '_, Self>) -> Div {
+        let light = a.index;
+        let mut levels = row();
+        for percent in SHADOW_LEVELS {
+            levels = levels.child(self.button(
+                format!("shadow-{light}-{percent}"),
+                format!("Shadow · {percent}% light"),
+                Action::Read(Study::Shadow { light, percent }),
+                false,
+                cx,
+            ));
+        }
+        let basis = "Munsell shadow study · light remaining. 100% is the lit chip. The model holds the light’s spectral shape, matte reflectance and reference white fixed.";
+        let mut pane =
+            column().child(self.note(basis).id("study-shadow-basis").role(Role::Label).aria_label(basis)).child(levels);
+        if !self.port.pending()
+            && let Some(Ok(Reading::Shadow(r))) = self.port.published.result()
+            && r.light == light
+            && let Some(text) = shadow_summary(r)
+        {
+            if let Some(code) = r.ideal_srgb {
+                pane = pane.child(
+                    div().h(gpui::px(20.)).w_full().border_1().border_color(rgb(self.colors.divider)).bg(rgb(code)),
+                );
+            }
+            pane = pane.child(self.note(text.clone()).id("study-shadow-result").role(Role::Label).aria_label(text));
+        }
+        pane
+    }
+
     fn atlas(&self, v: &Available, cx: &Buttons<'_, '_, Self>) -> Div {
         let Some(a) = &v.atlas else {
             // The measured workspace can retain Study after its secondary
@@ -1953,6 +2060,7 @@ impl ScienceStudio {
             )));
         }
         pane = pane
+            .child(self.shadow(a, cx))
             .child(if a.in_gamut { "sRGB preview" } else { "Clipped sRGB preview" })
             .child(self.note("50% source-over on an opaque ground. Hypothetical display comparison only."));
         for c in a.context {
@@ -2216,9 +2324,13 @@ mod session_tests {
             let mut studio = ScienceStudio::new(port, PanelTokens::DARK);
             studio.section = Some(Section::Atlas);
             let keys = std::cell::RefCell::new(std::collections::BTreeSet::new());
+            let shadows = std::cell::RefCell::new(std::collections::BTreeSet::new());
             let _ = studio.content(
                 div().id("science-studio"),
                 &Buttons::Shared(&|base, key, _, _| {
+                    if key.starts_with("shadow-") {
+                        assert!(shadows.borrow_mut().insert(key.clone()));
+                    }
                     if key.starts_with("context-") {
                         assert!(keys.borrow_mut().insert(key.clone()));
                     }
@@ -2226,6 +2338,8 @@ mod session_tests {
                 }),
             );
             assert_eq!(keys.into_inner().len(), count);
+            let expected = SHADOW_LEVELS.into_iter().filter(|_| count != 0).map(|p| format!("shadow-{index}-{p}"));
+            assert_eq!(shadows.into_inner(), expected.collect());
             assert!(!studio.pending());
             assert!(host.poll(input, true).map_err(|e| format!("{e:?}"))?.is_none());
             assert_eq!(before, (s.color(), s.edits(), s.current_brush()));
@@ -2243,6 +2357,43 @@ mod session_tests {
         for route in [BuiltinSrgb, ModelAlbedoSrgb, P3ToSrgb, ReferenceProxySrgb] {
             assert_eq!(regional_route(route), route.label());
         }
+    }
+
+    #[test]
+    fn shadow_stays_with_the_staged_row_and_original_issue() -> Result<(), String> {
+        use crate::colour_panel::ColourIntent;
+        use menrva_core::munsell;
+        let s = CanvasSession::new(8, 8);
+        let (_owner, token) = CanvasInputOwner::new(s.clone(), 8, 16).map_err(|e| format!("{e:?}"))?;
+        let before = (s.color(), s.edits(), s.current_brush());
+        let profile = s.native_atlas_target();
+        let light = munsell::lookup_notation("10RP 1/12").ok_or("missing lit chip")?;
+        let neutral = munsell::lookup_notation("N 8/").ok_or("missing neutral")?;
+        let mut local = ColourPanel::read(&s, None).map_err(|e| e.to_string())?;
+        let mut changed = ColourPanel::read(&s, None).map_err(|e| e.to_string())?;
+        local.apply(&s, ColourIntent::Atlas(light)).map_err(|e| e.to_string())?;
+        changed.apply(&s, ColourIntent::Atlas(neutral)).map_err(|e| e.to_string())?;
+        let input = Inputs { session: &s, token, colour: Some(&local), reference_index: 0, chosen_pixel: None };
+        let other = Inputs { colour: Some(&changed), ..input };
+        let (mut host, mut port) = Host::open(input);
+        let ask = Study::Shadow { light, percent: 50 };
+        port.request(ask)?;
+        let reply = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("missing shadow")?;
+        assert!(host.current(input, &reply) && !host.current(other, &reply));
+        let Some(Ok(Reading::Shadow(r))) = reply.result() else { return Err("expected a shadow row".into()) };
+        assert_eq!(**r, munsell::shadow::ratio_row(light, 0.5).map_err(|e| e.to_string())?);
+        assert!(port.acknowledge(reply.clone()));
+        port.request(ask)?;
+        let stale = host.poll(other, true).map_err(|e| format!("{e:?}"))?.ok_or("missing stale refusal")?;
+        assert!(matches!(stale.result(), Some(Err(_))));
+        assert!(port.acknowledge(stale) && !port.acknowledge(reply));
+        port.request(ask)?;
+        let wrong = host.poll(other, true).map_err(|e| format!("{e:?}"))?.ok_or("missing row refusal")?;
+        assert!(matches!(wrong.result(), Some(Err(_))));
+        assert!(port.acknowledge(wrong));
+        assert_eq!(before, (s.color(), s.edits(), s.current_brush()));
+        assert!(profile == s.native_atlas_target());
+        Ok(())
     }
 
     #[test]
