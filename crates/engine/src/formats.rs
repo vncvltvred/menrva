@@ -92,7 +92,8 @@ pub fn write_psd<W: std::io::Write + std::io::Seek>(
     press: Option<&Lut>,
 ) -> std::io::Result<()> {
     use std::io::SeekFrom;
-    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "PSD pixels must match the canvas");
+    let invalid =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, crate::message!("PSD pixels must match the canvas"));
     let count = (width as usize).checked_mul(height as usize).ok_or_else(invalid)?;
     let bytes = count.checked_mul(4).ok_or_else(invalid)?;
     let fits = |rgba: &[u8], mask: Option<&[u8]>| rgba.len() == bytes && mask.is_none_or(|m| m.len() == count);
