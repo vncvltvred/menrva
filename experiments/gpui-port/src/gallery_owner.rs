@@ -5,7 +5,7 @@
 use crate::{
     dispatch::SessionToken,
     document_session::Error as SessionError,
-    document_worker::{Command, Config, Refusal, Ticket},
+    document_worker::{Command, Config, Event, Outcome, Refusal, Ticket},
     gallery_open_bridge::selected::Source,
     platform_services::{
         Document,
@@ -244,23 +244,44 @@ impl Preparation {
     }
 }
 
+/// The worker remains attached in all three cases. A claimed failure may
+/// have changed state. Do not repeat the barrier or resume normal dispatch.
+#[derive(Debug)]
+pub enum RetirementFailure {
+    Submission(Refusal),
+    Returned(Refusal),
+    Failed(SessionError),
+}
+
 #[must_use]
 #[derive(Debug)]
 pub enum Completion {
     Bind(SessionToken),
-    /// Open won a race with dismissal. Drain this exact BeginRetirement
-    /// ticket before continuing the shell's ordinary Advance and review.
-    Retiring {
-        token: SessionToken,
-        ticket: Ticket,
-    },
-    /// Still attached. Keep the worker and report the refusal to the shell.
+    /// The worker confirmed BeginRetirement. Continue at Advance.
+    Draining(SessionToken),
     Retained {
         token: SessionToken,
-        reason: Refusal,
+        reason: RetirementFailure,
     },
+    /// Dismissed without submitting an Open. A background preparation may
+    /// still own the platform reservation until its result is dropped.
+    Cancelled,
+    /// The submitted Open came back unclaimed, including a winning cancel.
     Unstarted(Refusal),
     Failed(SessionError),
+}
+
+/// One terminal decision with its own worker and service gate. Only Bind
+/// permits a viewport. Keep Retained in the persistent failure owner.
+#[must_use]
+pub struct Transfer<J, D> {
+    pub pump: HostBridge<J, D>,
+    pub completion: Completion,
+}
+
+enum Pending {
+    Open(LockWatch),
+    Retirement(Ticket),
 }
 
 /// A single presentation and its worker. Keep in the persistent Studio
@@ -268,11 +289,12 @@ pub enum Completion {
 #[must_use]
 pub struct GalleryOwner<J, D> {
     profile: Arc<PrivateGallery>,
-    pump: HostBridge<J, D>,
+    pump: Option<HostBridge<J, D>>,
     ticket: Ticket,
     document: Document,
     live: Arc<AtomicBool>,
-    pending: Option<LockWatch>,
+    pending: Option<Pending>,
+    fault: Option<Refusal>,
     #[cfg(feature = "core-adapter")]
     finder: Option<native::Finder>,
     #[cfg(feature = "core-adapter")]
@@ -290,7 +312,9 @@ impl<J: Send + 'static, D: Send + 'static> GalleryOwner<J, D> {
         if self.pending.is_some() {
             return Err(Failure::Busy);
         }
-        if !self.live.load(Ordering::Acquire) || self.pump.ticket().map_err(Failure::Queue)? != self.ticket {
+        if !self.live.load(Ordering::Acquire)
+            || self.pump.as_ref().ok_or(Failure::Stale)?.ticket().map_err(Failure::Queue)? != self.ticket
+        {
             return Err(Failure::Stale);
         }
         self.profile.check()?;
@@ -311,59 +335,118 @@ impl<J: Send + 'static, D: Send + 'static> GalleryOwner<J, D> {
         self.live.store(false, Ordering::Release);
         #[cfg(feature = "core-adapter")]
         drop(self.finder.take());
-        if self.pending.is_some() {
-            self.pump.cancel(self.ticket);
+        if matches!(self.pending, Some(Pending::Open(_)))
+            && self.fault.is_none()
+            && let Some(pump) = &self.pump
+        {
+            pump.cancel(self.ticket);
         }
     }
 
-    pub fn poll(&mut self) -> Result<Option<Completion>, Refusal> {
-        // A cancelled command can still have won the worker claim.
-        // Always drain its matching reply, even after selection revocation.
-        if self.pending.as_ref().and_then(|w| w.source.as_ref()).is_some_and(|s| !s.unchanged()) {
+    /// Observation only. This command was already submitted. Neither a
+    /// second dismissal nor a second polling turn should issue it again.
+    pub fn retirement_ticket(&self) -> Option<Ticket> {
+        match self.pending {
+            Some(Pending::Retirement(ticket)) => Some(ticket),
+            _ => None,
+        }
+    }
+
+    /// Poll outside weak window updates, including after dismissal. None
+    /// still owns a credit. On receipt loss retain this owner and stop.
+    pub fn poll(&mut self) -> Result<Option<Transfer<J, D>>, Refusal> {
+        if let Some(reason) = self.fault {
+            return Err(reason);
+        }
+        if self.pump.is_none() || (self.pending.is_none() && self.live.load(Ordering::Acquire)) {
+            return Err(Refusal::Invalid);
+        }
+        let completion = match self.advance() {
+            Ok(None) => return Ok(None),
+            Ok(Some(completion)) => completion,
+            Err(reason) => {
+                self.live.store(false, Ordering::Release);
+                self.fault = Some(reason);
+                return Err(reason);
+            }
+        };
+        self.pending = None;
+        let pump = self.pump.take().ok_or(Refusal::Protocol)?;
+        Ok(Some(Transfer { pump, completion }))
+    }
+
+    fn advance(&mut self) -> Result<Option<Completion>, Refusal> {
+        if let Some(Pending::Open(watch)) = &self.pending
+            && watch.source.as_ref().is_some_and(|s| !s.unchanged())
+        {
             self.cancel();
         }
-        let watch = self.pending.as_ref().ok_or(Refusal::Invalid)?;
+        let pump = self.pump.as_mut().ok_or(Refusal::Protocol)?;
+        let watch = match &self.pending {
+            Some(Pending::Open(watch)) => watch,
+            Some(Pending::Retirement(ticket)) => return poll_retirement(pump, *ticket),
+            None if pump.ticket()? == self.ticket && self.ticket.generation().is_none() => {
+                return Ok(Some(Completion::Cancelled));
+            }
+            None => return Err(Refusal::Protocol),
+        };
         let Some((ticket, document, effect, revoked)) =
-            self.pump.poll(|ticket, document, effect, revoked| (ticket, document, effect, revoked))?
+            pump.poll(|ticket, document, effect, revoked| (ticket, document, effect, revoked))?
         else {
             return Ok(None);
         };
-        let admitted =
-            self.live.swap(false, Ordering::AcqRel) && !revoked && ticket == self.ticket && document == self.document;
+        let admitted = self.live.swap(false, Ordering::AcqRel) && !revoked;
+        if ticket != self.ticket || document != self.document || ticket.generation().is_some() {
+            return Err(Refusal::Protocol);
+        }
+        let next = pump.ticket()?;
         let outcome = match effect {
-            Effect::Returned(reason) => Completion::Unstarted(reason),
-            Effect::Failed(error) => Completion::Failed(error),
-            Effect::Opened { token, source: None } => {
+            Effect::Returned(reason) if next.generation().is_none() => Completion::Unstarted(reason),
+            Effect::Failed(error) if next.generation().is_none() => Completion::Failed(error),
+            Effect::Opened { token, source: None } if next.generation() == Some(token) => {
                 if admitted && watch.admits(&self.profile) {
                     Completion::Bind(token)
                 } else {
-                    let worker = self.pump.idle_worker()?;
-                    let ticket = worker.ticket();
-                    if ticket.generation() != Some(token) {
-                        return Err(Refusal::Protocol);
-                    }
-                    match worker.submit(ticket, Command::BeginRetirement) {
-                        Ok(()) => Completion::Retiring { token, ticket },
-                        Err((reason, _)) => Completion::Retained { token, reason },
+                    match pump.idle_worker()?.submit(next, Command::BeginRetirement) {
+                        Ok(()) => {
+                            self.pending = Some(Pending::Retirement(next));
+                            return Ok(None);
+                        }
+                        Err((reason, _)) => {
+                            Completion::Retained { token, reason: RetirementFailure::Submission(reason) }
+                        }
                     }
                 }
             }
             _ => return Err(Refusal::Protocol),
         };
-        self.pending = None;
         Ok(Some(outcome))
     }
+}
 
-    /// Transfer the same worker and service gate into the existing driver.
-    /// Never return a pump with an unconsumed Open. A Retiring receipt above
-    /// identifies the only pending non-service command on successful handoff.
-    pub fn into_pump(self) -> Result<HostBridge<J, D>, Box<Self>> {
-        if self.pending.is_some() {
-            return Err(Box::new(self));
-        }
-        self.live.store(false, Ordering::Release);
-        Ok(self.pump)
+// A raw barrier has no Services reservation. HostBridge::poll would wait
+// forever and HostBridge::ticket intentionally reports Busy until it drains.
+fn poll_retirement<J: Send + 'static, D: Send + 'static>(
+    pump: &mut HostBridge<J, D>,
+    issued: Ticket,
+) -> Result<Option<Completion>, Refusal> {
+    let token = issued.generation().ok_or(Refusal::Protocol)?;
+    let worker = pump.idle_worker()?;
+    let next = worker.ticket();
+    if worker.pending() != 1 || next == issued || next.generation() != Some(token) {
+        return Err(Refusal::Protocol);
     }
+    let Some(reply) = worker.poll()? else { return Ok(None) };
+    if reply.ticket != issued || reply.current != Some(token) || worker.ticket() != next || worker.pending() != 0 {
+        return Err(Refusal::Protocol);
+    }
+    let reason = match reply.outcome {
+        Outcome::Ran(Ok(Event::Draining)) => return Ok(Some(Completion::Draining(token))),
+        Outcome::Returned(reason, Command::BeginRetirement) => RetirementFailure::Returned(reason),
+        Outcome::Ran(Err(error)) => RetirementFailure::Failed(error),
+        _ => return Err(Refusal::Protocol),
+    };
+    Ok(Some(Completion::Retained { token, reason }))
 }
 
 #[cfg(feature = "core-adapter")]
@@ -425,11 +508,12 @@ mod native {
             })?;
             Ok(Self {
                 ticket: worker.ticket(),
-                pump: HostBridge::new(worker),
+                pump: Some(HostBridge::new(worker)),
                 profile,
                 document: Document::Gallery(epoch),
                 live: Arc::new(AtomicBool::new(true)),
                 pending: None,
+                fault: None,
                 finder: None,
                 window: None,
                 browse: None,
@@ -569,12 +653,16 @@ mod native {
             if self.finder.is_some() {
                 return Err(Failure::Busy);
             }
-            self.pump.submit(services, window, self.document, work, ready.request).map_err(|error| match error {
-                Denied::Platform(e) => Failure::Window(e),
-                Denied::Queue(e) => Failure::Queue(e),
-                Denied::Unsupported(_) => Failure::Queue(Refusal::Protocol),
-            })?;
-            self.pending = Some(watch);
+            self.pump
+                .as_mut()
+                .ok_or(Failure::Stale)?
+                .submit(services, window, self.document, work, ready.request)
+                .map_err(|error| match error {
+                    Denied::Platform(e) => Failure::Window(e),
+                    Denied::Queue(e) => Failure::Queue(e),
+                    Denied::Unsupported(_) => Failure::Queue(Refusal::Protocol),
+                })?;
+            self.pending = Some(Pending::Open(watch));
             Ok(())
         }
 
@@ -778,5 +866,85 @@ mod tests {
         assert!(profile.check_leaf(&leaf, false).is_err());
         assert_eq!(fs::read(other)?, b"preserve");
         Ok(())
+    }
+
+    #[test]
+    fn the_original_worker_drains_one_submitted_barrier_before_transfer() -> Result<(), String> {
+        use crate::{
+            app_actions::DirectCoreOnly,
+            document_session::{HostWork, Leave, Next, Start},
+            document_worker::DocumentWorker,
+        };
+        use std::{
+            convert::Infallible,
+            time::{Duration, Instant},
+        };
+
+        type Worker = DocumentWorker<Infallible, Infallible>;
+        fn detail(e: impl std::fmt::Debug) -> String {
+            format!("{e:?}")
+        }
+        fn wait<T>(mut step: impl FnMut() -> Result<Option<T>, Refusal>) -> Result<T, String> {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Some(value) = step().map_err(detail)? {
+                    return Ok(value);
+                }
+                std::thread::yield_now();
+            }
+            Err("worker receipt timeout".into())
+        }
+        fn issue(worker: &mut Worker, command: Command<Infallible>) -> Result<Event<Infallible, Infallible>, String> {
+            let ticket = worker.ticket();
+            worker.submit(ticket, command).map_err(|(why, _)| detail(why))?;
+            let reply = wait(|| worker.poll())?;
+            assert_eq!(reply.ticket, ticket);
+            match reply.outcome {
+                Outcome::Ran(Ok(event)) => Ok(event),
+                _ => Err("unexpected worker receipt".into()),
+            }
+        }
+        fn stop(worker: &mut Worker) -> Result<(), String> {
+            assert!(matches!(issue(worker, Command::Stop)?, Event::Stopped));
+            wait(|| worker.try_join().map(|done| done.then_some(())))
+        }
+
+        let root = Root::new().map_err(detail)?;
+        fs::create_dir(root.0.join("open")).map_err(detail)?;
+        let spawn = || GalleryOwner::spawn(root.profile().map_err(detail)?, || DirectCoreOnly).map_err(detail);
+        let mut idle = spawn()?;
+        assert!(matches!(idle.poll(), Err(Refusal::Invalid)));
+        idle.cancel();
+        let mut cancelled = idle.poll().map_err(detail)?.ok_or("missing cancelled transfer")?;
+        assert!(matches!(cancelled.completion, Completion::Cancelled));
+        assert!(matches!(idle.poll(), Err(Refusal::Invalid)));
+        stop(cancelled.pump.idle_worker().map_err(detail)?)?;
+
+        // A real temporary document supplies the token. Start here at the
+        // already-submitted barrier, independent of any GPUI window.
+        let mut owner = spawn()?;
+        let worker = owner.pump.as_mut().ok_or("worker missing")?.idle_worker().map_err(detail)?;
+        let Event::Opened(token) = issue(worker, Command::Open(Start::New { width: 24, height: 18 }))? else {
+            return Err("missing document".into());
+        };
+        let issued = worker.ticket();
+        worker.submit(issued, Command::BeginRetirement).map_err(|(why, _)| detail(why))?;
+        let next = worker.ticket();
+        owner.pending = Some(Pending::Retirement(issued));
+        owner.cancel();
+        assert_eq!(owner.retirement_ticket(), Some(issued));
+        let Transfer { mut pump, completion } = wait(|| owner.poll())?;
+        assert!(matches!(completion, Completion::Draining(got) if got == token));
+        assert_eq!(pump.ticket().map_err(detail)?, next);
+        assert!(matches!(owner.poll(), Err(Refusal::Invalid)));
+        let worker = pump.idle_worker().map_err(detail)?;
+        assert!(matches!(issue(worker, Command::Advance)?, Event::Progress(_)));
+        let Event::Reviewing(stamp) = issue(worker, Command::FinishRetirement)? else {
+            return Err("review missing".into());
+        };
+        assert_eq!(stamp.token(), token);
+        let close = Command::Commit(stamp, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled);
+        assert!(matches!(issue(worker, close)?, Event::Committed { stamp: got, next: None } if got == stamp));
+        stop(worker)
     }
 }
