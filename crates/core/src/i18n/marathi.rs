@@ -667,6 +667,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "रंगछटा सुधारणा"),
     ("Gradient Library", "रंग संक्रमण संग्रह"),
     ("Gradient Map", "रंग संक्रमण नकाशा"),
+    ("Gradient changes are not saved.", "रंग संक्रमणातील बदल जतन झालेले नाहीत."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "रंग संक्रमण हटवण्याच्या क्रियांमध्ये विरोध आहे. जतन करण्यासाठी एक रंग संक्रमण जोडा.",
+    ),
     ("Grain", "ब्रशचा पोत"),
     ("Grain Editor", "पोत संपादक"),
     ("Grain Source", "पोताचा स्रोत"),

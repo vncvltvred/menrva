@@ -688,6 +688,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "درجہ"),
     ("Gradient Library", "تدریج کی لائبریری"),
     ("Gradient Map", "تدریجی نقشہ"),
+    ("Gradient changes are not saved.", "تدریج کی تبدیلیاں محفوظ نہیں ہوئیں۔"),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "تدریجات حذف کرنے میں تضاد ہے۔ محفوظ کرنے کے لیے ایک تدریج شامل کریں۔",
+    ),
     ("Grain", "ساخت"),
     ("Grain Editor", "ساخت کی ترمیم"),
     ("Grain Source", "ساخت کا ماخذ"),

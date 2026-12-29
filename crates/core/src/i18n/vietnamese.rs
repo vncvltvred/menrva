@@ -691,6 +691,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Cấp độ"),
     ("Gradient Library", "Thư viện chuyển sắc"),
     ("Gradient Map", "Bản đồ chuyển sắc"),
+    ("Gradient changes are not saved.", "Các thay đổi chuyển sắc chưa được lưu."),
+    ("Gradient deletions conflict. Add a gradient to save.", "Xóa chuyển sắc bị xung đột. Thêm một chuyển sắc để lưu."),
     ("Grain", "Vân"),
     ("Grain Editor", "Sửa vân"),
     ("Grain Source", "Nguồn vân"),

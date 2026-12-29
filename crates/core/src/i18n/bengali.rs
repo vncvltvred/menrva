@@ -667,6 +667,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "মিশ্রণের মাত্রা"),
     ("Gradient Library", "গ্রেডিয়েন্ট লাইব্রেরি"),
     ("Gradient Map", "গ্রেডিয়েন্ট ম্যাপ"),
+    ("Gradient changes are not saved.", "গ্রেডিয়েন্টের পরিবর্তনগুলি সংরক্ষিত হয়নি।"),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "গ্রেডিয়েন্ট মুছে ফেলার কাজগুলির মধ্যে সংঘাত হয়েছে। সংরক্ষণ করতে একটি গ্রেডিয়েন্ট যোগ করুন।",
+    ),
     ("Grain", "দানা"),
     ("Grain Editor", "দানা সম্পাদনা"),
     ("Grain Source", "দানার উৎস"),

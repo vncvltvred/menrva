@@ -640,6 +640,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "着色程度"),
     ("Gradient Library", "渐变库"),
     ("Gradient Map", "渐变映射"),
+    ("Gradient changes are not saved.", "渐变更改尚未保存。"),
+    ("Gradient deletions conflict. Add a gradient to save.", "删除渐变时发生冲突。添加一个渐变以保存。"),
     ("Grain", "纹理"),
     ("Grain Editor", "纹理编辑器"),
     ("Grain Source", "纹理源"),

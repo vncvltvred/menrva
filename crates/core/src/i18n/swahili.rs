@@ -727,6 +727,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Utofautishaji wa umbile"),
     ("Gradient Library", "Maktaba ya mipito ya rangi"),
     ("Gradient Map", "Ramani ya mpito wa rangi"),
+    ("Gradient changes are not saved.", "Mabadiliko ya mipito ya rangi hayajahifadhiwa."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "Ufutaji wa mipito ya rangi unakinzana. Ongeza mpito wa rangi ili kuhifadhi.",
+    ),
     ("Grain", "Umbile la brashi"),
     ("Grain Editor", "Kihariri cha umbile"),
     ("Grain Source", "Chanzo cha umbile"),

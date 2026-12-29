@@ -109,6 +109,19 @@ fn strip(ui: &Ui, rect: Rect, g: &GradientInfo, from: f32, to: f32, corner: f32)
     }
 }
 
+/// A library write failure is separate from the live canvas preview.
+fn gradient_save_retry(ui: &mut Ui, row: Rect, notice: &str, gradients: &Gradients) {
+    let button_width = 86.0_f32.min(row.width() * 0.4);
+    let action = Rect::from_min_size(pos2(row.right() - button_width, row.center().y - 15.0), vec2(button_width, 30.0));
+    let label = Rect::from_min_max(row.min + vec2(2.0, 0.0), pos2(action.left() - 6.0, row.bottom()));
+    ui.put(label, egui::Label::new(egui::RichText::new(notice).size(12.0).color(argb(MENU_TEXT))).wrap())
+        .on_hover_text(notice);
+    if ui.put(action, egui::Button::new(tr("Save"))).clicked() {
+        let _ = gradients.retry_save();
+        ui.ctx().request_repaint();
+    }
+}
+
 impl GradientMap {
     pub(crate) fn takes_keys(&self) -> bool {
         self.colouring.as_ref().is_some_and(|(_, picker, _)| picker.takes_keys())
@@ -128,9 +141,12 @@ impl GradientMap {
         let screen = ctx.content_rect();
         let desired: f32 = if screen.width() > screen.height() { 835.0 } else { 544.0 };
         let width = desired.min((screen.width() - 16.0).max(240.0));
+        let save_notice = gradients.save_notice();
+        let status_height = if save_notice.is_some() { 48.0 } else { 0.0 };
+        let height = 159.0 + status_height;
         let rect = Rect::from_min_size(
-            pos2(screen.center().x - width / 2.0, screen.bottom() - PANEL_RISE - 159.0),
-            vec2(width, 159.0),
+            pos2(screen.center().x - width / 2.0, screen.bottom() - PANEL_RISE - height),
+            vec2(width, height),
         );
         let snapshot = gradients.edit_snapshot();
         let list = snapshot.entries();
@@ -182,7 +198,14 @@ impl GradientMap {
                     self.edit(at, gradients);
                 }
             }
-            let body = Rect::from_min_size(pos2(inner.left(), header.bottom() + 11.0), vec2(inner.width(), 81.0));
+            if let Some(notice) = &save_notice {
+                let row = Rect::from_min_size(pos2(inner.left(), header.bottom()), vec2(inner.width(), status_height));
+                gradient_save_retry(ui, row, notice, gradients);
+            }
+            let body = Rect::from_min_size(
+                pos2(inner.left(), header.bottom() + status_height + 11.0),
+                vec2(inner.width(), 81.0),
+            );
             match self.editing.filter(|i| (*i as usize) < list.len()) {
                 Some(i) => self.editor(ui, session, gradients, body, i, &snapshot),
                 None => self.cards(ui, session, gradients, body, list, shown.gradient),
@@ -227,6 +250,13 @@ impl GradientMap {
                 Some(Picked::Closed) => self.colouring = None,
                 None => {}
             }
+        }
+        // Only follow actual background stop-drag writes, and repaint once
+        // if the notice changed synchronously during this frame's input.
+        if gradients.save_in_progress() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        } else if gradients.save_notice() != save_notice {
+            ctx.request_repaint();
         }
     }
 
@@ -625,6 +655,72 @@ mod interpolation_tests {
             assert_eq!(g.interpolation, (i as u32 + 1) % 4);
             assert_eq!(colour_at(&g, 0.5), Color32::from_gray(expected));
         }
+    }
+
+    #[test]
+    fn gradient_native_retry_button_preserves_live_ticket_and_publishes_pending_edit() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("menrva-gradient-retry-ui-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let file = dir.0.join("gradients.json");
+        let path = file.to_string_lossy().into_owned();
+        let library = Gradients::open(path.clone());
+        library.rename(0, "Initial gradient".into()); // i18n: literal — native fixture title
+        assert_eq!(library.save_notice(), None);
+        let before = std::fs::read(&file).unwrap();
+        let lock = dir.0.join("gradients.json.lock");
+        // A real native nonempty lock refusal, independent of user permissions
+        // or the core's test-only simulated storage. This is our fixture file.
+        std::fs::write(&lock, b"busy fixture").unwrap();
+        let snapshot = library.edit_snapshot();
+        let mut ticket = snapshot.stop_colour_edit(0, 0).unwrap();
+        assert!(library.set_stop_colour_checked(&mut ticket, 0x31547B));
+        assert!(library.stop_colour_edit_current(&ticket));
+        let local = library.list();
+        assert_eq!(local[0].stops[0].rgb, 0x31547B);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert_eq!(library.save_notice().as_deref(), Some(tr("Gradient changes are not saved.")));
+        // Resolve the actual fixture obstruction; only the explicit
+        // production retry button is allowed to publish the pending edit.
+        std::fs::write(&lock, b"").unwrap();
+        let ctx = egui::Context::default();
+        let row = Rect::from_min_size(pos2(20., 20.), vec2(300., 48.));
+        let point = pos2(row.right() - 43., row.center().y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |events, time| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 180.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.clone().run_ui(raw, |ui| {
+                if let Some(notice) = library.save_notice() {
+                    gradient_save_retry(ui, row, &notice, &library);
+                }
+            });
+            output.textures_delta.clear();
+        };
+        frame(vec![], 0.);
+        frame(vec![egui::Event::PointerMoved(point)], 1.);
+        frame(vec![button(true)], 1.01);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        frame(vec![button(false)], 1.02);
+        assert_eq!(library.save_notice(), None);
+        assert_eq!(library.list(), local);
+        assert!(library.stop_colour_edit_current(&ticket));
+        assert_eq!(Gradients::open(path).list(), local);
     }
 
     #[test]

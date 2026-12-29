@@ -742,6 +742,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Niveau"),
     ("Gradient Library", "Bibliothèque de dégradés"),
     ("Gradient Map", "Courbe de transfert de dégradé"),
+    ("Gradient changes are not saved.", "Les modifications de dégradés ne sont pas enregistrées."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "Les suppressions de dégradés sont en conflit. Ajoutez un dégradé pour enregistrer.",
+    ),
     ("Grain", "Grain"),
     ("Grain Editor", "Éditeur de grain"),
     ("Grain Source", "Source du grain"),

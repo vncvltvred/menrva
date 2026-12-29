@@ -730,6 +730,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Granulosità"),
     ("Gradient Library", "Libreria gradienti"),
     ("Gradient Map", "Mappa gradiente"),
+    ("Gradient changes are not saved.", "Le modifiche ai gradienti non sono salvate."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "Le eliminazioni dei gradienti sono in conflitto. Aggiungi un gradiente per salvare.",
+    ),
     ("Grain", "Grana"),
     ("Grain Editor", "Modifica grana"),
     ("Grain Source", "Origine grana"),

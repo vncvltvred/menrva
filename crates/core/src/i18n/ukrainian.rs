@@ -706,6 +706,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Контраст текстури"),
     ("Gradient Library", "Бібліотека градієнтів"),
     ("Gradient Map", "Карта градієнта"),
+    ("Gradient changes are not saved.", "Зміни градієнтів не збережено."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "Конфлікт видалення градієнтів. Додайте градієнт, щоб зберегти.",
+    ),
     ("Grain", "Текстура"),
     ("Grain Editor", "Редактор текстури"),
     ("Grain Source", "Джерело текстури"),

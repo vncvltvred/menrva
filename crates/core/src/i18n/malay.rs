@@ -730,6 +730,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Gred"),
     ("Gradient Library", "Pustaka kecerunan"),
     ("Gradient Map", "Peta kecerunan"),
+    ("Gradient changes are not saved.", "Perubahan kecerunan belum disimpan."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "Pemadaman kecerunan bercanggah. Tambah kecerunan untuk menyimpan.",
+    ),
     ("Grain", "Tekstur berus"),
     ("Grain Editor", "Editor tekstur berus"),
     ("Grain Source", "Sumber tekstur berus"),

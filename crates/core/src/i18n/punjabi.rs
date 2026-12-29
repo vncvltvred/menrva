@@ -664,6 +664,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "ਟੈਕਸਚਰ ਦਾ ਕੰਟ੍ਰਾਸਟ"),
     ("Gradient Library", "ਗ੍ਰੇਡੀਐਂਟ ਲਾਇਬ੍ਰੇਰੀ"),
     ("Gradient Map", "ਗ੍ਰੇਡੀਐਂਟ ਨਕਸ਼ਾ"),
+    ("Gradient changes are not saved.", "ਗ੍ਰੇਡੀਐਂਟ ਦੀਆਂ ਤਬਦੀਲੀਆਂ ਸੁਰੱਖਿਅਤ ਨਹੀਂ ਹੋਈਆਂ।"),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "ਗ੍ਰੇਡੀਐਂਟ ਮਿਟਾਉਣ ਦੀਆਂ ਕਾਰਵਾਈਆਂ ਵਿੱਚ ਟਕਰਾਅ ਹੈ। ਸੁਰੱਖਿਅਤ ਕਰਨ ਲਈ ਇੱਕ ਗ੍ਰੇਡੀਐਂਟ ਜੋੜੋ।",
+    ),
     ("Grain", "ਬੁਰਸ਼ ਦਾ ਟੈਕਸਚਰ"),
     ("Grain Editor", "ਟੈਕਸਚਰ ਸੋਧਕ"),
     ("Grain Source", "ਟੈਕਸਚਰ ਦਾ ਸਰੋਤ"),

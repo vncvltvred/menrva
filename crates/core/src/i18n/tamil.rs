@@ -697,6 +697,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "மேற்பரப்பு வேறுபாடு"),
     ("Gradient Library", "நிறச்சரிவு நூலகம்"),
     ("Gradient Map", "நிறச்சரிவுப் பொருத்தம்"),
+    ("Gradient changes are not saved.", "நிறச்சரிவு மாற்றங்கள் சேமிக்கப்படவில்லை."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "நிறச்சரிவுகளை நீக்குவதில் முரண்பாடு உள்ளது. சேமிக்க ஒரு நிறச்சரிவைச் சேர்க்கவும்.",
+    ),
     ("Grain", "தூரிகையின் மேற்பரப்பு அமைப்பு"),
     ("Grain Editor", "மேற்பரப்புத் திருத்தி"),
     ("Grain Source", "மேற்பரப்பு மூலம்"),

@@ -676,6 +676,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "نعومة المزج"),
     ("Gradient Library", "مكتبة التدرجات"),
     ("Gradient Map", "خريطة التدرج"),
+    ("Gradient changes are not saved.", "لم تُحفظ تغييرات التدرجات."),
+    ("Gradient deletions conflict. Add a gradient to save.", "تعارضت عمليات حذف التدرجات. أضف تدرجًا للحفظ."),
     ("Grain", "الملمس"),
     ("Grain Editor", "محرر الملمس"),
     ("Grain Source", "مصدر الملمس"),

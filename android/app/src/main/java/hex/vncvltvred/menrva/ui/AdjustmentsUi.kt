@@ -558,10 +558,22 @@ private val CurveMenuFill get() = if (Pc.light) Color(0xFFF0F0F0) else Color(0xF
 @Composable
 fun GradientMapPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
     val editing = vm.gradientEditing
+    // The actual background drag writer may finish after the last touch.
+    // Observe only while it is active, and refresh once after completion.
+    androidx.compose.runtime.LaunchedEffect(vm, vm.gradientSaveTurn) {
+        vm.refreshGradientSaveNotice()
+        while (vm.gradientSaveInProgress()) {
+            kotlinx.coroutines.delay(120)
+            vm.refreshGradientSaveNotice()
+        }
+        vm.refreshGradientSaveNotice()
+    }
+    val saveNotice = vm.gradientSaveNotice
+    val statusHeight = if (saveNotice == null) 0.dp else 48.dp
     // wider in a wide window, showing more of the library
     val window = windowWidth()
     val width = if (sideBySide(window, GradientSideBySide)) toolbarWidth(835.dp, window) else 544.dp
-    Column(modifier.offset(y = (-25).dp).size(width, 159.dp).clip(RoundedCornerShape(33.dp)).background(HsbPanelFill).padding(horizontal = 14.dp, vertical = 12.dp)) {
+    Column(modifier.offset(y = (-25).dp).size(width, 159.dp + statusHeight).clip(RoundedCornerShape(33.dp)).background(HsbPanelFill).padding(horizontal = 14.dp, vertical = 12.dp)) {
         Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (vm.gradientIndex < 0) tr("Document gradient") else if (editing != null) tr("Gradient Map") else tr("Gradient Library"), color = MenuText, fontSize = 20.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 14.dp))
             if (editing != null) {
@@ -578,6 +590,12 @@ fun GradientMapPanel(vm: CanvasViewModel, modifier: Modifier = Modifier) {
                 Box(Modifier.size(40.dp).clip(disc).background(PlusDisc).border(1.dp, PlusRim, disc).tap { vm.newGradient() }, contentAlignment = Alignment.Center) {
                     Icon(PcIcons.Add, contentDescription = tr("New gradient"), tint = PlusGlyph, modifier = Modifier.requiredSize(34.dp))
                 }
+            }
+        }
+        if (saveNotice != null) {
+            Row(Modifier.fillMaxWidth().height(statusHeight), verticalAlignment = Alignment.CenterVertically) {
+                Text(saveNotice, color = MenuText, fontSize = 13.sp, modifier = Modifier.weight(1f).padding(end = 6.dp))
+                androidx.compose.material3.TextButton(onClick = vm::retryGradientSave) { Text(tr("Save")) }
             }
         }
         if (editing != null) GradientEditor(vm, editing) else GradientCards(vm)

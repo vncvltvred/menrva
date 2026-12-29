@@ -736,6 +736,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Contrast ng grain"),
     ("Gradient Library", "Library ng gradient"),
     ("Gradient Map", "Gradient map"),
+    ("Gradient changes are not saved.", "Hindi na-save ang mga pagbabago sa gradient."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "Nagkasalungat ang pagbura ng mga gradient. Magdagdag ng gradient para mag-save.",
+    ),
     ("Grain", "Grain"),
     ("Grain Editor", "Editor ng grain"),
     ("Grain Source", "Pinagmulan ng grain"),

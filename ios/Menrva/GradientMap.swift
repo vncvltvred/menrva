@@ -75,6 +75,8 @@ final class GradientMapTool {
     @ObservationIgnored private var previewCache: [PreviewKey: [UInt32]] = [:]
 
     private(set) var gradients: [GradientInfo]
+    private(set) var saveNotice: String?
+    private(set) var saveTurn: UInt64 = 0
     /// The gradient being edited, by its place in `gradients`.
     private(set) var editing: Int?
     /// A stop's colour being chosen: the stop, and what shows it.
@@ -87,7 +89,28 @@ final class GradientMapTool {
         let opened = Gradients.open(path: support.appendingPathComponent("gradients.json").path)
         library = opened
         gradients = opened.list()
+        saveNotice = opened.saveNotice()
         model.session.useGradients(gradients: opened)
+    }
+
+    func refreshSaveNotice() {
+        saveNotice = library.saveNotice()
+    }
+
+    func saveInProgress() -> Bool {
+        library.saveInProgress()
+    }
+
+    func retrySave() {
+        _ = library.retrySave()
+        refreshSaveNotice()
+        saveTurn &+= 1
+    }
+
+    private func libraryEdited() {
+        gradients = library.list()
+        refreshSaveNotice()
+        saveTurn &+= 1
     }
 
     /// The gradient mapped by.
@@ -107,7 +130,7 @@ final class GradientMapTool {
     /// A new gradient, black to white, just after the chosen one: chosen and opened to edit.
     func addNew() {
         let at = Int(library.addAfter(after: UInt32(index)))
-        gradients = library.list()
+        libraryEdited()
         editing = at
         apply(at)
     }
@@ -127,7 +150,7 @@ final class GradientMapTool {
         guard gradients.count > 1, gradients.indices.contains(i) else { return }
         let chosen = index
         library.delete(index: UInt32(i))
-        gradients = library.list()
+        libraryEdited()
         if chosen != Int(UInt32.max) { apply(chosen > i || chosen >= gradients.count ? chosen - 1 : chosen) }
     }
 
@@ -135,7 +158,7 @@ final class GradientMapTool {
     func duplicate(_ i: Int) {
         guard gradients.indices.contains(i) else { return }
         let at = Int(library.duplicate(index: UInt32(i)))
-        gradients = library.list()
+        libraryEdited()
         apply(at)
     }
 
@@ -143,7 +166,7 @@ final class GradientMapTool {
     private func changeEdited(_ f: (UInt32) -> Void) {
         guard let i = editing, gradients.indices.contains(i) else { return }
         f(UInt32(i))
-        gradients = library.list()
+        libraryEdited()
         apply(i)
     }
 
@@ -205,6 +228,8 @@ struct GradientMapPanel: View {
     var body: some View {
         let tool = model.gradientMap
         let editing = tool.editing
+        let saveNotice = tool.saveNotice
+        let statusHeight: CGFloat = saveNotice == nil ? 0 : 48
         // wider on a wide screen, showing more of the library
         VStack(spacing: 0) {
             HStack(spacing: 0) {
@@ -253,6 +278,18 @@ struct GradientMapPanel: View {
                 }
             }
             .frame(height: 40)
+            if let saveNotice {
+                HStack(spacing: 8) {
+                    Text(verbatim: saveNotice)
+                        .font(.system(size: 13))
+                        .foregroundStyle(ToolbarInk.menuText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button(action: tool.retrySave) { Text(verbatim: tr("Save")) }
+                        .buttonStyle(.bordered)
+                }
+                .frame(height: statusHeight)
+            }
             if let editing, tool.gradients.indices.contains(editing) {
                 // its card 8 in from the panel's sides, as measured
                 GradientEditor(tool: tool, gradient: tool.gradients[editing], index: editing)
@@ -263,12 +300,21 @@ struct GradientMapPanel: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .frame(width: wide ? 835 : 544, height: 159, alignment: .top)
+        .frame(width: wide ? 835 : 544, height: 159 + statusHeight, alignment: .top)
         .background(RoundedRectangle(cornerRadius: 33, style: .circular).fill(panelFill))
         .contentShape(Rectangle())
         .onTapGesture {}
         .coordinateSpace(.named(gradientSpace))
         .offset(y: -25)
+        .task(id: tool.saveTurn) {
+            tool.refreshSaveNotice()
+            while tool.saveInProgress() {
+                do { try await Task.sleep(for: .milliseconds(120)) }
+                catch { return }
+                tool.refreshSaveNotice()
+            }
+            tool.refreshSaveNotice()
+        }
     }
 }
 

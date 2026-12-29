@@ -275,6 +275,8 @@ impl LibraryList {
     }
 }
 
+const EMPTY_GRADIENT_MERGE: &str = "concurrent gradient deletions leave no gradient"; // i18n: literal — private I/O diagnosis
+
 /// The gradients and the file they are kept in.
 struct Library {
     file: Option<PathBuf>,
@@ -321,6 +323,25 @@ impl Gradients {
     /// gradient edit may already be displayed even when this is set.
     pub fn save_failure(&self) -> Option<String> {
         self.library.write_failure.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A localized failure notice for the gradient panel. Raw diagnostic
+    /// details remain accessible through save_failure; the specific empty
+    /// merge conflict has its own actionable message.
+    pub fn save_notice(&self) -> Option<String> {
+        self.save_failure().map(|reason| {
+            if reason == EMPTY_GRADIENT_MERGE {
+                crate::tr("Gradient deletions conflict. Add a gradient to save.").to_owned()
+            } else {
+                crate::tr("Gradient changes are not saved.").to_owned()
+            }
+        })
+    }
+
+    /// Hosts can observe just the actual background stop-drag write, rather
+    /// than continually polling a settled library.
+    pub fn save_in_progress(&self) -> bool {
+        self.library.keeping.load(SeqCst) || self.library.moved.load(SeqCst)
     }
 
     /// Retry the actual latest local state, merging with the most recently
@@ -572,7 +593,7 @@ impl Library {
             // The reader cannot admit an empty library. Keep the previous
             // bytes and local pending edit, rather than inventing a row.
             if all.is_empty() {
-                return Err(io::Error::other("concurrent gradient deletions leave no gradient")); // i18n: literal — private I/O diagnosis
+                return Err(io::Error::other(EMPTY_GRADIENT_MERGE));
             }
             write_gradient_file(file, &lock, write(&all))?;
             // This is our own last successfully published local list, not
@@ -896,6 +917,7 @@ mod tests {
         owner.rename(1, "Local title pending".into()); // i18n: literal — native fixture title
         assert_eq!(disk.refused(), 1);
         assert!(owner.save_failure().is_some());
+        assert_eq!(owner.save_notice().as_deref(), Some(crate::tr("Gradient changes are not saved.")));
         assert_eq!(*owner.library.held.lock().unwrap(), old);
         assert_eq!(owner.list()[1].name, "Local title pending"); // i18n: literal — native fixture title
         assert_eq!(std::fs::read(&file).unwrap(), bytes);
@@ -919,6 +941,8 @@ mod tests {
         other.rename(4, "Independent while pending".into()); // i18n: literal — native fixture title
         assert!(owner.retry_save());
         assert_eq!(owner.save_failure(), None);
+        assert_eq!(owner.save_notice(), None);
+        assert!(!owner.save_in_progress());
         let mut expected = old;
         expected[1].name = "Local title pending".into(); // i18n: literal — native fixture title
         expected[4].name = "Independent while pending".into(); // i18n: literal — native fixture title
@@ -994,6 +1018,11 @@ mod tests {
         second.delete(1);
         let conflict = "concurrent gradient deletions leave no gradient"; // i18n: literal — exact private I/O diagnosis
         assert_eq!(second.save_failure().as_deref(), Some(conflict));
+        assert_eq!(
+            second.save_notice().as_deref(),
+            Some(crate::tr("Gradient deletions conflict. Add a gradient to save."))
+        );
+        assert!(!second.save_in_progress());
         assert_eq!(second.list(), [original[0].clone()]);
         assert_eq!(*second.library.held.lock().unwrap(), original);
         assert_eq!(std::fs::read(&file).unwrap(), valid);

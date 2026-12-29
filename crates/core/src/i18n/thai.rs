@@ -640,6 +640,8 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "เกรด"),
     ("Gradient Library", "คลังการไล่สี"),
     ("Gradient Map", "แมปไล่สี"),
+    ("Gradient changes are not saved.", "ยังไม่ได้บันทึกการเปลี่ยนแปลงการไล่สี"),
+    ("Gradient deletions conflict. Add a gradient to save.", "การลบการไล่สีขัดแย้งกัน เพิ่มการไล่สีเพื่อบันทึก"),
     ("Grain", "ลายพื้นผิว"),
     ("Grain Editor", "แก้ไขลายพื้นผิว"),
     ("Grain Source", "ต้นทางลายพื้นผิว"),

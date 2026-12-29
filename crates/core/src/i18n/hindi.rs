@@ -676,6 +676,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "ग्रेड"),
     ("Gradient Library", "ग्रेडिएंट लाइब्रेरी"),
     ("Gradient Map", "ग्रेडिएंट मैप"),
+    ("Gradient changes are not saved.", "ग्रेडिएंट के बदलाव सहेजे नहीं गए हैं।"),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "ग्रेडिएंट हटाने के बदलावों में टकराव है। सहेजने के लिए एक ग्रेडिएंट जोड़ें।",
+    ),
     ("Grain", "दानेदार बनावट"),
     ("Grain Editor", "दानेदार बनावट संपादक"),
     ("Grain Source", "दानेदार बनावट का स्रोत"),

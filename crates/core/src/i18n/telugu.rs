@@ -658,6 +658,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "ఉపరితల ఆకృతి కాంట్రాస్ట్"),
     ("Gradient Library", "గ్రేడియంట్ లైబ్రరీ"),
     ("Gradient Map", "గ్రేడియంట్ మ్యాప్"),
+    ("Gradient changes are not saved.", "గ్రేడియంట్ మార్పులు సేవ్ కాలేదు."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "గ్రేడియంట్ల తొలగింపులో విరుద్ధత ఉంది. సేవ్ చేయడానికి ఒక గ్రేడియంట్‌ను జోడించండి.",
+    ),
     ("Grain", "బ్రష్ ఉపరితల ఆకృతి"),
     ("Grain Editor", "ఉపరితల ఆకృతి ఎడిటర్"),
     ("Grain Source", "ఉపరితల ఆకృతి మూలం"),

@@ -763,6 +763,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Stufe"),
     ("Gradient Library", "Verlaufsbibliothek"),
     ("Gradient Map", "Verlaufsumsetzung"),
+    ("Gradient changes are not saved.", "Verlaufsänderungen sind nicht gespeichert."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "Das Löschen der Verläufe führt zu einem Konflikt. Füge zum Speichern einen Verlauf hinzu.",
+    ),
     ("Grain", "Körnung"),
     ("Grain Editor", "Körnungseditor"),
     ("Grain Source", "Körnungsquelle"),

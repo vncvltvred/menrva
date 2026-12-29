@@ -697,6 +697,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "Derece"),
     ("Gradient Library", "Renk Geçişi Kitaplığı"),
     ("Gradient Map", "Renk Geçişi Eşlemi"),
+    ("Gradient changes are not saved.", "Renk geçişi değişiklikleri kaydedilmedi."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "Renk geçişi silme işlemleri çakışıyor. Kaydetmek için bir renk geçişi ekleyin.",
+    ),
     ("Grain", "Doku"),
     ("Grain Editor", "Doku Düzenleyici"),
     ("Grain Source", "Doku Kaynağı"),

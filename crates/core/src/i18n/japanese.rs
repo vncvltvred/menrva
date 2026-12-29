@@ -703,6 +703,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "粒状感とコントラスト"),
     ("Gradient Library", "グラデーションライブラリ"),
     ("Gradient Map", "グラデーションマップ"),
+    ("Gradient changes are not saved.", "グラデーションの変更は保存されていません。"),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "グラデーションの削除が競合しています。保存するにはグラデーションを追加してください。",
+    ),
     ("Grain", "グレイン"),
     ("Grain Editor", "グレインエディター"),
     ("Grain Source", "グレインソース"),

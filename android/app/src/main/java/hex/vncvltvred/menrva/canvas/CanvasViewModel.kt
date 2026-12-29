@@ -1830,8 +1830,25 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
     /** The gradient mapped by. */
     var gradientIndex by mutableStateOf(0)
         private set
-    /** The gradient library, kept by the shared core (crates/core gradients.rs), each change written at once. */
+    /** The native gradient library; live edits and durable writes have distinct status. */
     private val gradientLibrary = hex.vncvltvred.menrva.core.Gradients.open(File(app.filesDir, "gradients.json").path)
+    var gradientSaveNotice by mutableStateOf(gradientLibrary.saveNotice())
+        private set
+    var gradientSaveTurn by mutableIntStateOf(0)
+        private set
+
+    fun refreshGradientSaveNotice() {
+        gradientSaveNotice = gradientLibrary.saveNotice()
+    }
+
+    fun gradientSaveInProgress(): Boolean = gradientLibrary.saveInProgress()
+
+    fun retryGradientSave() {
+        gradientLibrary.retrySave()
+        refreshGradientSaveNotice()
+        gradientSaveTurn++
+    }
+
     /** The gradient library: ours, and those made or changed here. */
     var gradients by mutableStateOf(readGradients())
         private set
@@ -10711,7 +10728,7 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
         gradientEditing = gradientIndex
     }
 
-    /** Done editing (each change was kept as it was made). */
+    /** Done editing; any unresolved disk write remains pending independently. */
     fun endGradientEdit() {
         gradientEditing = null
     }
@@ -10828,6 +10845,10 @@ class CanvasViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Gradient Map maps by the gradient chosen (also after the library changed). */
     private fun applyGradient() {
+        // The preview remains live even when the library's disk write
+        // refused. Follow delayed stop-drag writes through the panel.
+        refreshGradientSaveNotice()
+        gradientSaveTurn++
         if (gradientIndex < 0) return
         session?.adjustmentGradient(gradientIndex.toUInt())
     }

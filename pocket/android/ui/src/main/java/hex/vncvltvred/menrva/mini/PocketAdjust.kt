@@ -1155,6 +1155,16 @@ fun stillSoftInput(mode: Int): Int =
 private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: AdjustShown, a: AdjustColors, screenHeight: Dp, read: () -> Unit, done: () -> Unit) {
     var made by remember { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf(false) }
+    var saveNotice by remember(vm.gradients) { mutableStateOf(vm.gradients.saveNotice()) }
+    LaunchedEffect(vm.gradients, made) {
+        saveNotice = vm.gradients.saveNotice()
+        while (vm.gradients.saveInProgress()) {
+            kotlinx.coroutines.delay(120)
+            saveNotice = vm.gradients.saveNotice()
+        }
+        saveNotice = vm.gradients.saveNotice()
+    }
+    val statusHeight = if (saveNotice == null) 0.dp else 48.dp
     val list = remember(made, vm.revision) { vm.gradients.list() }
     val chosen = if (shown.gradient == UInt.MAX_VALUE) -1 else shown.gradient.toInt().coerceIn(0, (list.size - 1).coerceAtLeast(0))
     val k = cardColors()
@@ -1185,93 +1195,106 @@ private fun GradientLibrary(vm: PocketViewModel, session: CanvasSession, shown: 
         made++
     }
     Box(
-        Modifier.offset(AdjustSize.LibraryInset, shownTop).size(stretched(AdjustSize.LibraryWidth, extra), AdjustSize.LibraryHeight)
+        Modifier.offset(AdjustSize.LibraryInset, shownTop - statusHeight).size(stretched(AdjustSize.LibraryWidth, extra), AdjustSize.LibraryHeight + statusHeight)
             .shadow(12.dp, shape).clip(shape).background(a.library)
             .border(if (light) AdjustSize.LibraryEdge else 1.dp, if (light) Color(0xFFD9D9D9) else GradientDark.Rim, shape)
             .pointerInput(Unit) { detectTapGestures { } },
     ) {
-        Text(if (chosen < 0) tr("Document gradient") else if (editing) tr("Gradient Map") else tr("Gradient Library"), Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = if (light) k.ink else GradientDark.Title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
-        if (editing && chosen in list.indices) {
-            val current = list[chosen]
-            val samples = remember(current) { nativeGradientSamples(current) }
-            GradientInterpolationSelector(current.interpolation, { code ->
-                // Only an actually selected library gradient, never the unmatched document sentinel.
-                vm.gradients.setInterpolation(chosen.toUInt(), code)
-                remap()
-            }, Modifier.offset(AdjustSize.LibraryTitleX - 4.dp, AdjustSize.LibrarySubtitleBaseline - 18.dp),
-                ink = LocalPocketColors.current.accent,
-                previewAvailable = current.interpolation == 0u || samples != null)
-        } else {
-            Text(ADJUST_HINT, Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibrarySubtitleBaseline), color = LocalPocketColors.current.accent, fontSize = 14.sp, maxLines = 1)
+        saveNotice?.let { notice ->
+            Row(Modifier.fillMaxWidth().height(statusHeight).padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(notice, color = if (light) k.ink else GradientDark.Title, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                androidx.compose.material3.TextButton(onClick = {
+                    vm.gradients.retrySave()
+                    saveNotice = vm.gradients.saveNotice()
+                }) { Text(tr("Save")) }
+            }
         }
-        if (!editing) {
-            Box(Modifier.offset(stretched(AdjustSize.LibraryAddX, extra), AdjustSize.LibraryButtonTop)) {
-                Box(
-                    Modifier.size(AdjustSize.LibraryButton).clip(CircleShape).background(a.libraryButton).clickable {
-                        // made first in the row, mapped by and open in the editor at once (as measured)
-                        val i = vm.gradients.addFirst()
-                        session.adjustmentGradient(i)
-                        made++
-                        editing = true
-                        read()
-                    },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(PcIcons.Add, tr("Add"), Modifier.size(22.dp), tint = glyph)
+        // Keep all existing editor/card positions and popup geometry when
+        // the status strip makes the outer card taller above them.
+        Box(Modifier.offset(y = statusHeight).fillMaxWidth().height(AdjustSize.LibraryHeight)) {
+            Text(if (chosen < 0) tr("Document gradient") else if (editing) tr("Gradient Map") else tr("Gradient Library"), Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibraryTitleBaseline), color = if (light) k.ink else GradientDark.Title, fontSize = 20.sp, fontWeight = FontWeight.Bold, letterSpacing = PocketSize.TitleTracking, maxLines = 1)
+            if (editing && chosen in list.indices) {
+                val current = list[chosen]
+                val samples = remember(current) { nativeGradientSamples(current) }
+                GradientInterpolationSelector(current.interpolation, { code ->
+                    // Only an actually selected library gradient, never the unmatched document sentinel.
+                    vm.gradients.setInterpolation(chosen.toUInt(), code)
+                    remap()
+                }, Modifier.offset(AdjustSize.LibraryTitleX - 4.dp, AdjustSize.LibrarySubtitleBaseline - 18.dp),
+                    ink = LocalPocketColors.current.accent,
+                    previewAvailable = current.interpolation == 0u || samples != null)
+            } else {
+                Text(ADJUST_HINT, Modifier.padding(start = AdjustSize.LibraryTitleX).paddingFromBaseline(top = AdjustSize.LibrarySubtitleBaseline), color = LocalPocketColors.current.accent, fontSize = 14.sp, maxLines = 1)
+            }
+            if (!editing) {
+                Box(Modifier.offset(stretched(AdjustSize.LibraryAddX, extra), AdjustSize.LibraryButtonTop)) {
+                    Box(
+                        Modifier.size(AdjustSize.LibraryButton).clip(CircleShape).background(a.libraryButton).clickable {
+                            // made first in the row, mapped by and open in the editor at once (as measured)
+                            val i = vm.gradients.addFirst()
+                            session.adjustmentGradient(i)
+                            made++
+                            editing = true
+                            read()
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(PcIcons.Add, tr("Add"), Modifier.size(22.dp), tint = glyph)
+                    }
                 }
             }
-        }
-        // in the editor Done goes back to the library
-        Box(Modifier.offset(stretched(AdjustSize.LibraryDoneX, extra), AdjustSize.LibraryButtonTop)) {
-            DoneDisc(AdjustSize.LibraryButton, a.libraryButton, glyph) { if (editing) { editing = false; colouring = null; made++ } else done() }
-        }
-        val g = list.getOrNull(chosen)
-        if (editing && g != null) {
-            GradientEditor(vm, chosen, g, a, { remap() }, { typing = it }) { stop, x ->
-                colouring = stop to x
-                // its colour goes to History as the popover opens (as measured)
-                g.stops.getOrNull(stop)?.let { vm.usedColour(it.rgb.toInt()) }
+            // in the editor Done goes back to the library
+            Box(Modifier.offset(stretched(AdjustSize.LibraryDoneX, extra), AdjustSize.LibraryButtonTop)) {
+                DoneDisc(AdjustSize.LibraryButton, a.libraryButton, glyph) { if (editing) { editing = false; colouring = null; made++ } else done() }
             }
-        } else {
-            val state = rememberLazyListState()
-            LaunchedEffect(chosen, list.size) { if (chosen >= 0 && list.isNotEmpty()) state.animateScrollToItem(chosen) }
-            LazyRow(
-                Modifier.offset(AdjustSize.StripX, AdjustSize.StripTop).size(stretched(AdjustSize.StripWidth, extra), AdjustSize.StripHeight).clip(SmoothCornerShape(16.dp)).background(a.strip),
-                state = state,
-                contentPadding = PaddingValues(horizontal = (stretched(AdjustSize.StripWidth, extra) - AdjustSize.Chosen.width.dp) / 2),
-                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(AdjustSize.GradientGap),
-                verticalAlignment = Alignment.Top,
-            ) {
-                itemsIndexed(list) { i, gi ->
-                    val big = i == chosen
-                    val s = if (big) AdjustSize.Chosen else AdjustSize.Other
-                    Box(Modifier.width(s.width.dp).height(AdjustSize.GradientFoot)) {
-                        GradientCard(gi, s, if (big) AdjustSize.GradientBand else AdjustSize.OtherBand, a, Modifier.align(Alignment.BottomStart), { card ->
-                            // held: Delete then Duplicate over the card, neither asking first
-                            val (mx, my) = gradientCardMenuOrigin((card.left + card.right) / 2, card.top, screenWidth)
-                            vm.menu = MenuShown(
-                                gradientCardMenu(
-                                    list.size,
-                                    delete = {
-                                        val next = if (chosen < 0) -1 else chosenAfterDelete(chosen, i, list.size)
-                                        vm.gradients.delete(i.toUInt())
-                                        // the next card takes a deleted chosen one's place; the canvas
-                                        // keeps its map until another card is picked (as measured)
-                                        if (chosen >= 0 && (i < chosen || chosen >= list.size - 1)) session.adjustmentGradient(next.toUInt())
-                                        made++
-                                        read()
-                                    },
-                                    duplicate = {
-                                        vm.gradients.duplicate(i.toUInt())
-                                        if (i < chosen) session.adjustmentGradient(chosenAfterDuplicate(chosen, i).toUInt())
-                                        made++
-                                        read()
-                                    },
-                                ),
-                                mx, my,
-                            )
-                        }) {
-                            if (big) editing = true else { session.adjustmentGradient(i.toUInt()); read() }
+            val g = list.getOrNull(chosen)
+            if (editing && g != null) {
+                GradientEditor(vm, chosen, g, a, { remap() }, { typing = it }) { stop, x ->
+                    colouring = stop to x
+                    // its colour goes to History as the popover opens (as measured)
+                    g.stops.getOrNull(stop)?.let { vm.usedColour(it.rgb.toInt()) }
+                }
+            } else {
+                val state = rememberLazyListState()
+                LaunchedEffect(chosen, list.size) { if (chosen >= 0 && list.isNotEmpty()) state.animateScrollToItem(chosen) }
+                LazyRow(
+                    Modifier.offset(AdjustSize.StripX, AdjustSize.StripTop).size(stretched(AdjustSize.StripWidth, extra), AdjustSize.StripHeight).clip(SmoothCornerShape(16.dp)).background(a.strip),
+                    state = state,
+                    contentPadding = PaddingValues(horizontal = (stretched(AdjustSize.StripWidth, extra) - AdjustSize.Chosen.width.dp) / 2),
+                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(AdjustSize.GradientGap),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    itemsIndexed(list) { i, gi ->
+                        val big = i == chosen
+                        val s = if (big) AdjustSize.Chosen else AdjustSize.Other
+                        Box(Modifier.width(s.width.dp).height(AdjustSize.GradientFoot)) {
+                            GradientCard(gi, s, if (big) AdjustSize.GradientBand else AdjustSize.OtherBand, a, Modifier.align(Alignment.BottomStart), { card ->
+                                // held: Delete then Duplicate over the card, neither asking first
+                                val (mx, my) = gradientCardMenuOrigin((card.left + card.right) / 2, card.top, screenWidth)
+                                vm.menu = MenuShown(
+                                    gradientCardMenu(
+                                        list.size,
+                                        delete = {
+                                            val next = if (chosen < 0) -1 else chosenAfterDelete(chosen, i, list.size)
+                                            vm.gradients.delete(i.toUInt())
+                                            // the next card takes a deleted chosen one's place; the canvas
+                                            // keeps its map until another card is picked (as measured)
+                                            if (chosen >= 0 && (i < chosen || chosen >= list.size - 1)) session.adjustmentGradient(next.toUInt())
+                                            made++
+                                            read()
+                                        },
+                                        duplicate = {
+                                            vm.gradients.duplicate(i.toUInt())
+                                            if (i < chosen) session.adjustmentGradient(chosenAfterDuplicate(chosen, i).toUInt())
+                                            made++
+                                            read()
+                                        },
+                                    ),
+                                    mx, my,
+                                )
+                            }) {
+                                if (big) editing = true else { session.adjustmentGradient(i.toUInt()); read() }
+                            }
                         }
                     }
                 }

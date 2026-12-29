@@ -688,6 +688,11 @@ pub(super) const MESSAGES: &super::Messages = &[
     ("Grade", "입자감과 대비"),
     ("Gradient Library", "그라디언트 라이브러리"),
     ("Gradient Map", "그라디언트 맵"),
+    ("Gradient changes are not saved.", "그라디언트 변경 사항이 저장되지 않았습니다."),
+    (
+        "Gradient deletions conflict. Add a gradient to save.",
+        "그라디언트 삭제가 충돌합니다. 저장하려면 그라디언트를 추가하세요.",
+    ),
     ("Grain", "입자 텍스처"),
     ("Grain Editor", "입자 텍스처 편집기"),
     ("Grain Source", "입자 텍스처 원본"),
