@@ -3214,9 +3214,15 @@ impl CanvasSession {
         let Some(panorama) = menrva_engine::environment::read_hdr(&hdr) else { return false };
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return false };
+        let name_changed = scene.environment_name.as_deref() != Some(name.as_str());
         scene.environment = Some(panorama);
         scene.environment_retry = false;
         scene.environment_name = Some(name);
+        // Only the environment name is serialized, not the loaded panorama.
+        // Rehydrating the saved name must not manufacture an artwork edit.
+        if name_changed {
+            st.revision += 1;
+        }
         self.shared.frame(&mut st);
         true
     }
@@ -3812,14 +3818,23 @@ impl CanvasSession {
     pub fn set_model_environment_shown(&self, shown: bool) {
         let mut st = self.shared.lock();
         let Some(scene) = st.scene.as_mut() else { return };
+        if scene.environment_shown == shown {
+            return;
+        }
         scene.environment_shown = shown;
+        st.revision += 1;
         self.shared.frame(&mut st);
     }
 
     pub fn set_paint_through(&self, on: bool) {
-        if let Some(scene) = self.shared.lock().scene.as_mut() {
-            scene.paint_through = on;
+        let mut st = self.shared.lock();
+        let Some(scene) = st.scene.as_mut() else { return };
+        if scene.paint_through == on {
+            return;
         }
+        scene.paint_through = on;
+        st.revision += 1;
+        self.shared.frame(&mut st);
     }
 
     /// Whether the texture set painted on is shown flat (its 2D texture) in place of the model.
@@ -13143,6 +13158,62 @@ mod tests {
         eprintln!(
             "ACTUAL MODEL EXPOSURE PICTURE EXECUTED: before/after frame, cache, immediate save, separate paint RGB"
         );
+    }
+
+    #[test]
+    fn saved_model_environment_and_paint_preferences_count_only_actual_metadata_changes() {
+        use menrva_engine::environment::{Equirect, write_hdr};
+        let hdr = || write_hdr(&Equirect::uniform([0.25; 3]));
+        let s = CanvasSession::open_model(CUBE.into(), "cube.obj".into(), Vec::new(), "Settings".into(), 64).unwrap();
+        let start = s.edits();
+        let history = s.steps_ahead();
+        assert!(s.set_model_environment("studio".into(), hdr()));
+        assert_eq!(s.edits(), start + 1);
+        assert!(s.set_model_environment("studio".into(), hdr()));
+        assert!(!s.set_model_environment("bad".into(), b"not HDR".to_vec()));
+        assert_eq!(s.edits(), start + 1);
+        s.set_model_environment_shown(false);
+        s.set_model_environment_shown(false);
+        assert_eq!(s.edits(), start + 2);
+        s.set_paint_through(true);
+        s.set_paint_through(true);
+        assert_eq!(s.edits(), start + 3);
+        assert!(s.set_model_environment("coast".into(), hdr()));
+        assert_eq!(s.edits(), start + 4);
+        assert_eq!(s.steps_ahead(), history);
+        if !shown(&s) {
+            return eprintln!("SKIPPED native model settings disk roundtrip GPU; CPU revision controls passed");
+        }
+        frame(&s, 200);
+        let dir = std::env::temp_dir().join(format!(
+            "menrva-model-settings-{}-{}",
+            std::process::id(),
+            crate::gallery::fresh_name()
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        s.save(path.clone()).unwrap();
+        assert_eq!(s.edits_saved(), Some(s.edits()));
+        s.set_model_environment_shown(true);
+        s.set_paint_through(false);
+        assert_ne!(s.edits_saved(), Some(s.edits()));
+        s.save(path.clone()).unwrap();
+        assert_eq!(s.edits_saved(), Some(s.edits()));
+        let again = CanvasSession::open(path).unwrap();
+        assert_eq!(again.model_environment().as_deref(), Some("coast"));
+        assert!(again.model_environment_shown());
+        assert!(!again.paint_through());
+        let kept = again.edits();
+        assert!(again.set_model_environment("coast".into(), hdr()));
+        again.set_model_environment_shown(true);
+        again.set_paint_through(false);
+        assert_eq!(again.edits(), kept, "saved settings rehydration is not an edit");
     }
 
     #[test]
