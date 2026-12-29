@@ -499,7 +499,7 @@ pub struct Inspector<S: LayerSource> {
     source: Weak<S>,
     owner: u64,
     epoch: u64,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<Arc<Snapshot>>,
     _thread_affinity: PhantomData<Rc<()>>,
 }
 
@@ -522,7 +522,13 @@ impl<S: LayerSource> Inspector<S> {
     }
 
     pub fn snapshot(&self) -> Option<&Snapshot> {
-        self.snapshot.as_ref()
+        self.snapshot.as_deref()
+    }
+
+    /// Immutable presentation only. The source and its mutation authority
+    /// stay inside this thread-affine Inspector.
+    pub fn shared_snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot.clone()
     }
 
     /// Even on a failed read, an obsolete snapshot is not left actionable.
@@ -539,9 +545,10 @@ impl<S: LayerSource> Inspector<S> {
         if !unchanged {
             self.invalidate();
             self.epoch = self.epoch.checked_add(1).ok_or(Disabled::Exhausted)?;
-            self.snapshot = Some(Snapshot::new(SnapshotKey { panel: self.owner, epoch: self.epoch }, state, context)?);
+            self.snapshot =
+                Some(Arc::new(Snapshot::new(SnapshotKey { panel: self.owner, epoch: self.epoch }, state, context)?));
         }
-        self.snapshot.as_ref().ok_or(Disabled::Stale)
+        self.snapshot.as_deref().ok_or(Disabled::Stale)
     }
 
     pub fn execute(&mut self, request: Request, context: Context) -> Outcome {
@@ -747,7 +754,11 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::sync::{Mutex, MutexGuard, atomic::AtomicBool};
+
+    fn locked<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+        value.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn row(id: u64, kind: Kind, parent: Option<u64>, depth: u32) -> LayerRow {
         LayerRow {
@@ -803,39 +814,64 @@ mod tests {
     }
 
     struct Spy {
-        state: RefCell<ReadState>,
-        calls: RefCell<Vec<CoreCall>>,
-        refusal: Cell<Option<Disabled>>,
-        broken_read: Cell<bool>,
+        state: Mutex<ReadState>,
+        calls: Mutex<Vec<CoreCall>>,
+        refusal: Mutex<Option<Disabled>>,
+        broken_read: AtomicBool,
     }
 
     impl Spy {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: RefCell::new(state()),
-                calls: RefCell::new(Vec::new()),
-                refusal: Cell::new(None),
-                broken_read: Cell::new(false),
+                state: Mutex::new(state()),
+                calls: Mutex::new(Vec::new()),
+                refusal: Mutex::new(None),
+                broken_read: AtomicBool::new(false),
             })
         }
     }
 
     impl LayerSource for Spy {
         fn read_layers(&self) -> Result<ReadState, Disabled> {
-            if self.broken_read.get() {
+            if self.broken_read.load(Ordering::Relaxed) {
                 return Err(Disabled::Stale);
             }
-            Ok(self.state.borrow().clone())
+            Ok(locked(&self.state).clone())
         }
 
         fn apply(&self, call: CoreCall) -> Result<(), Disabled> {
-            self.calls.borrow_mut().push(call);
-            self.refusal.get().map_or(Ok(()), Err)
+            locked(&self.calls).push(call);
+            (*locked(&self.refusal)).map_or(Ok(()), Err)
         }
     }
 
     fn key(snap: &Snapshot, layer: u64) -> RowKey {
         snap.rows().find(|row| row.key.layer == layer).unwrap().key
+    }
+
+    #[test]
+    fn shared_snapshot_is_detached_data_and_cannot_rearm_an_invalidated_request() -> Result<(), Disabled> {
+        fn send<T: Send + 'static>() {}
+        send::<Arc<Snapshot>>();
+        send::<Request>();
+        let source = Spy::new();
+        let mut inspector = Inspector::new(&source)?;
+        inspector.refresh(Context::Ready)?;
+        let old = inspector.shared_snapshot().ok_or(Disabled::Missing)?;
+        let previous = old.key();
+        assert!(matches!(
+            old.panel_request(PanelAction::Host(HostRoute::History)),
+            Err(Disabled::HostRequired(HostRoute::History))
+        ));
+        let ticket = std::thread::spawn(move || old.panel_request(PanelAction::AddPaint))
+            .join()
+            .map_err(|_| Disabled::Stale)??;
+        inspector.invalidate();
+        let fresh = inspector.refresh(Context::Ready)?;
+        assert_ne!(fresh.key(), previous);
+        assert_eq!(inspector.execute(ticket, Context::Ready), Outcome::Refused(Disabled::Stale));
+        assert!(locked(&source.calls).is_empty());
+        Ok(())
     }
 
     #[test]
@@ -856,13 +892,13 @@ mod tests {
         let mask = rows[2].key;
         let owner = rows[3].key;
         let group = rows[1].key;
-        source.state.borrow_mut().rows[1].collapsed = true;
+        locked(&source.state).rows[1].collapsed = true;
         let collapsed = panel.refresh(Context::Ready).unwrap();
         assert_eq!(collapsed.rows().map(|r| r.key.layer).collect::<Vec<_>>(), [7, 6, 3, 2, 1]);
         assert_eq!(collapsed.row_enabled(mask, &RowAction::Select), Err(Disabled::HiddenByGroup));
         assert_eq!(collapsed.row_enabled(owner, &RowAction::Select), Err(Disabled::HiddenByGroup));
         assert_eq!(key(collapsed, 6), group);
-        source.state.borrow_mut().rows[0].collapsed = true;
+        locked(&source.state).rows[0].collapsed = true;
         assert_eq!(panel.refresh(Context::Ready).unwrap().rows().map(|r| r.key.layer).collect::<Vec<_>>(), [7, 2, 1]);
     }
 
@@ -872,7 +908,7 @@ mod tests {
             let source = Spy::new();
             let mut panel = Inspector::new(&source).unwrap();
             panel.refresh(Context::Ready).unwrap();
-            let mut data = source.state.borrow_mut();
+            let mut data = locked(&source.state);
             match damage {
                 0 => data.rows[5].id = 7,
                 1 => data.rows[2].parent = Some(6),
@@ -895,7 +931,7 @@ mod tests {
         let stamp = first.key();
         let old = first.row_request(id, RowAction::Select).unwrap();
         assert_eq!(panel.refresh(Context::Ready).unwrap().key(), stamp);
-        source.state.borrow_mut().revision += 1;
+        locked(&source.state).revision += 1;
         let second = panel.refresh(Context::Ready).unwrap();
         assert_ne!(second.key(), stamp);
         assert_eq!(key(second, 4), id);
@@ -906,7 +942,7 @@ mod tests {
         assert_eq!(snap.row_enabled(id, &RowAction::Select), Err(Disabled::Stale));
         let new = panel.snapshot().unwrap().row_request(id, RowAction::Select).unwrap();
         assert_eq!(other.execute(new, Context::Ready), Outcome::Refused(Disabled::Stale));
-        assert!(source.calls.borrow().is_empty());
+        assert!(locked(&source.calls).is_empty());
     }
 
     #[test]
@@ -915,17 +951,17 @@ mod tests {
         let mut panel = Inspector::new(&source).unwrap();
         let snap = panel.refresh(Context::Ready).unwrap();
         let request = snap.row_request(key(snap, 4), RowAction::Rename("Wanted".into())).unwrap();
-        source.state.borrow_mut().rows[3].name = "Changed elsewhere".into();
+        locked(&source.state).rows[3].name = "Changed elsewhere".into();
         assert_eq!(panel.execute(request, Context::Ready), Outcome::Refused(Disabled::Stale));
         assert!(panel.snapshot().is_none());
-        assert!(source.calls.borrow().is_empty());
+        assert!(locked(&source.calls).is_empty());
     }
 
     #[test]
     fn submitted_actions_invalidate_and_keep_exact_selection_group_and_visibility_semantics() {
         let source = Spy::new();
         let mut panel = Inspector::new(&source).unwrap();
-        source.state.borrow_mut().rows[5].picked = true;
+        locked(&source.state).rows[5].picked = true;
         for (id, action, expected) in [
             (2, RowAction::Select, CoreCall::Select(2)),
             (4, RowAction::Pick, CoreCall::Pick(4)),
@@ -946,7 +982,7 @@ mod tests {
             let request = snap.row_request(key(snap, id), action.clone()).unwrap();
             let duplicate = snap.row_request(key(snap, id), action).unwrap();
             assert_eq!(panel.execute(request, Context::Ready), Outcome::Applied);
-            assert_eq!(source.calls.borrow().last(), Some(&expected));
+            assert_eq!(locked(&source.calls).last(), Some(&expected));
             assert!(panel.snapshot().is_none());
             assert_eq!(panel.execute(duplicate, Context::Ready), Outcome::Refused(Disabled::Stale));
         }
@@ -958,9 +994,9 @@ mod tests {
         ] {
             let request = panel.refresh(Context::Ready).unwrap().panel_request(action).unwrap();
             assert_eq!(panel.execute(request, Context::Ready), Outcome::Applied);
-            assert_eq!(source.calls.borrow().last(), Some(&expected));
+            assert_eq!(locked(&source.calls).last(), Some(&expected));
         }
-        assert_eq!(source.calls.borrow().len(), 18);
+        assert_eq!(locked(&source.calls).len(), 18);
     }
 
     #[test]
@@ -976,14 +1012,14 @@ mod tests {
         assert_eq!(panel.execute(click, Context::Busy), Outcome::Refused(Disabled::Busy));
         let after = panel.refresh(Context::Unknown).unwrap();
         assert_eq!(after.panel_enabled(&PanelAction::AddPaint), Err(Disabled::Busy));
-        assert!(source.calls.borrow().is_empty());
+        assert!(locked(&source.calls).is_empty());
     }
 
     #[test]
     fn unavailable_and_invalid_operations_fail_explicitly_without_calling_core() {
         let source = Spy::new();
-        source.state.borrow_mut().rows[5].locked = true;
-        source.state.borrow_mut().rows[3].soloed_out = true;
+        locked(&source.state).rows[5].locked = true;
+        locked(&source.state).rows[3].soloed_out = true;
         let mut panel = Inspector::new(&source).unwrap();
         let snap = panel.refresh(Context::Ready).unwrap();
         assert!(
@@ -1024,16 +1060,16 @@ mod tests {
         assert_eq!(snap.panel_enabled(&PanelAction::Undo), Err(Disabled::HostRequired(HostRoute::History)));
         assert_eq!(snap.panel_enabled(&PanelAction::Redo), Err(Disabled::NoHistory));
         assert_eq!(snap.panel_enabled(&PanelAction::GroupPicked), Err(Disabled::NoPicks));
-        source.state.borrow_mut().can_add = false;
+        locked(&source.state).can_add = false;
         let full = panel.refresh(Context::Ready).unwrap();
         assert_eq!(full.panel_enabled(&PanelAction::AddPaint), Err(Disabled::Capacity));
         assert_eq!(full.row_enabled(key(full, 3), &RowAction::AddMask), Err(Disabled::Capacity));
-        source.state.borrow_mut().model = true;
+        locked(&source.state).model = true;
         let model = panel.refresh(Context::Ready).unwrap();
         assert!(model.model_unsupported());
         assert_eq!(model.rows().count(), 0);
         assert_eq!(model.panel_enabled(&PanelAction::AddPaint), Err(Disabled::ModelRequiresScope));
-        assert!(source.calls.borrow().is_empty());
+        assert!(locked(&source.calls).is_empty());
     }
 
     #[test]
@@ -1041,16 +1077,16 @@ mod tests {
         let source = Spy::new();
         let mut panel = Inspector::new(&source).unwrap();
         let request = panel.refresh(Context::Ready).unwrap().panel_request(PanelAction::AddPaint).unwrap();
-        source.refusal.set(Some(Disabled::CoreRefused));
+        *locked(&source.refusal) = Some(Disabled::CoreRefused);
         assert_eq!(panel.execute(request, Context::Ready), Outcome::Refused(Disabled::CoreRefused));
         assert!(panel.snapshot().is_none());
-        assert_eq!(source.calls.borrow().as_slice(), &[CoreCall::AddPaint]);
+        assert_eq!(locked(&source.calls).as_slice(), &[CoreCall::AddPaint]);
         let request = panel.refresh(Context::Ready).unwrap().panel_request(PanelAction::AddPaint).unwrap();
-        source.broken_read.set(true);
+        source.broken_read.store(true, Ordering::Relaxed);
         assert_eq!(panel.execute(request, Context::Ready), Outcome::Refused(Disabled::Stale));
         assert!(panel.snapshot().is_none());
-        assert_eq!(source.calls.borrow().len(), 1);
-        source.broken_read.set(false);
+        assert_eq!(locked(&source.calls).len(), 1);
+        source.broken_read.store(false, Ordering::Relaxed);
         panel.refresh(Context::Ready).unwrap();
         drop(source);
         assert_eq!(panel.refresh(Context::Ready).err(), Some(Disabled::Stale));

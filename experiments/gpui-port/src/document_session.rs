@@ -15,11 +15,13 @@ use crate::{
     app_actions::{AppActionHost, AppActionSink, Drain, drain_actions},
     canvas_adapter::CanvasInputOwner,
     dispatch::{AfterCancel, Progress, Refused, Reject, Request, SessionToken, Transition},
+    layers_panel as flat,
 };
 
 #[derive(Debug)]
 pub enum Error {
     Dispatch(Reject),
+    Layers(flat::Disabled),
     Core(MobileError),
     Lock(std::io::Error),
     InUse,
@@ -299,6 +301,7 @@ impl Binding {
 struct Live {
     session: Arc<CanvasSession>,
     owner: CanvasInputOwner,
+    layers: Option<(Stamp, flat::Inspector<CanvasSession>)>,
     token: SessionToken,
     phase: Phase,
     sequence: u64,
@@ -348,6 +351,22 @@ impl Live {
         }
     }
 
+    fn check_layers(&self, stamp: Stamp, context: flat::Context, host: HostWork) -> Result<(), Error> {
+        self.verify(stamp)?;
+        if self.phase != Phase::Active {
+            return Err(Reject::Transition.into());
+        }
+        if context != flat::Context::Ready
+            || self.session.recolor_on()
+            || self.session.arranging_pictures()
+            || self.session.select_hover_mark()
+        {
+            return Err(Error::Layers(flat::Disabled::Busy));
+        }
+        self.busy(self.session.info().error).check_handoff(host)?;
+        self.verify(stamp)
+    }
+
     fn check_leave(&self, stamp: Stamp, store: &ArtworkStore, host: HostWork, leave: Leave) -> Result<(), Error> {
         self.verify(stamp)?;
         stamp.approve(leave, self.dirty(store, stamp.edits))?;
@@ -366,7 +385,7 @@ impl Gallery {
     fn attach(&self, session: Arc<CanvasSession>, binding: Option<Binding>) -> Result<Live, Error> {
         let (owner, token) = CanvasInputOwner::new(Arc::clone(&session), self.limits.0, self.limits.1)?;
         let source = binding.clone();
-        Ok(Live { session, owner, token, phase: Phase::Active, sequence: 0, binding, source })
+        Ok(Live { session, owner, layers: None, token, phase: Phase::Active, sequence: 0, binding, source })
     }
 
     fn open(&self, review: Arc<GalleryMobileOpen>, lease: Arc<File>) -> Result<Live, Error> {
@@ -561,6 +580,57 @@ impl DocumentSession {
         Ok(result)
     }
 
+    /// Bind a 2D inspector to this exact live session. No frame handle,
+    /// cached UI row, or host-owned copy is accepted as a layer source.
+    pub(crate) fn layer_snapshot(
+        &mut self,
+        stamp: Stamp,
+        context: flat::Context,
+        host: HostWork,
+    ) -> Result<Arc<flat::Snapshot>, Error> {
+        let live = self.get_mut(stamp.token)?;
+        let prior = live.layers.take();
+        live.check_layers(stamp, context, host)?;
+        let mut panel = match prior {
+            Some((issued, panel)) if issued == stamp => panel,
+            _ => flat::Inspector::new(&live.session).map_err(Error::Layers)?,
+        };
+        if panel.refresh(context).map_err(Error::Layers)?.model_unsupported() {
+            return Err(Error::Layers(flat::Disabled::ModelRequiresScope));
+        }
+        live.verify(stamp)?;
+        let snapshot = panel.shared_snapshot().ok_or(Error::Layers(flat::Disabled::Stale))?;
+        live.layers = Some((stamp, panel));
+        Ok(snapshot)
+    }
+
+    /// Consume the inspector even on refusal. Its own execute method
+    /// checks the sealed request key and rereads live core state before
+    /// making exactly one call. Always publish a new view before another edit.
+    pub(crate) fn layer_action(
+        &mut self,
+        stamp: Stamp,
+        request: flat::Request,
+        context: flat::Context,
+        host: HostWork,
+    ) -> Result<(Stamp, flat::Outcome), Error> {
+        let live = self.get_mut(stamp.token)?;
+        let prior = live.layers.take();
+        live.check_layers(stamp, context, host)?;
+        let Some((issued, mut panel)) = prior else {
+            return Err(Error::Layers(flat::Disabled::Stale));
+        };
+        issued.verify(stamp)?;
+        let next = live.next_sequence()?;
+        let outcome = panel.execute(request, context);
+        // Even a non-pixel change such as changing the current row
+        // invalidates approvals. No parallel UI history step.
+        if outcome == flat::Outcome::Applied {
+            live.sequence = next;
+        }
+        Ok((live.stamp(), outcome))
+    }
+
     pub fn submit(&mut self, token: SessionToken, request: Request) -> Result<(), Refused> {
         let live = match self.get_mut(token) {
             Ok(live) => live,
@@ -572,7 +642,10 @@ impl DocumentSession {
         {
             return Err(Refused { reason: Reject::Busy, request });
         }
-        live.owner.submit(token, request)
+        live.owner.submit(token, request)?;
+        // A tick or cancelled gesture can leave the edit count unchanged.
+        live.layers = None;
+        Ok(())
     }
 
     pub fn advance(&mut self, token: SessionToken) -> Result<Progress, Reject> {
@@ -694,6 +767,7 @@ impl DocumentSession {
     pub fn begin_retirement(&mut self, token: SessionToken) -> Result<(), Reject> {
         let live = self.get_mut(token)?;
         live.owner.begin_cancel(token, AfterCancel::Detach)?;
+        live.layers = None;
         live.phase = Phase::Draining;
         Ok(())
     }

@@ -18,6 +18,7 @@ use crate::{
         DocumentSession, Error, History, HistoryRequest, HostWork, Leave, Next, PackageCopy, PackageReceipt, Save,
         SaveResult, Snapshot, Stamp, Start,
     },
+    layers_panel as flat,
 };
 
 use queue::{Link, Mode};
@@ -71,16 +72,23 @@ impl WorkerHost for DirectCoreOnly {
 pub enum Command<J> {
     Open(Start),
     Snapshot,
+    /// Context::Ready is supplied only after verifying UI work and editors.
+    Layers(Stamp, flat::Context),
+    LayerAction(Stamp, flat::Request, flat::Context),
     Input(Request),
     Advance,
     Deadline,
-    Drain { budget: usize },
+    Drain {
+        budget: usize,
+    },
     Frame(J),
     History(Stamp, History),
     Save(Stamp, Save, HostWork),
     SavePackage(Stamp, Option<Box<PackageCopy>>, HostWork),
     BeginRetirement,
-    PollCancel { now_ms: f64 },
+    PollCancel {
+        now_ms: f64,
+    },
     FinishRetirement,
     Resume(Stamp),
     Commit(Stamp, Leave, Next, HostWork),
@@ -90,6 +98,14 @@ pub enum Command<J> {
 pub enum Event<J, D> {
     Opened(SessionToken),
     Snapshot(Box<Snapshot>),
+    Layers {
+        stamp: Stamp,
+        snapshot: Arc<flat::Snapshot>,
+    },
+    LayerAction {
+        stamp: Stamp,
+        outcome: flat::Outcome,
+    },
     /// Ok means accepted by the inner dispatcher, not executed.
     Input(Result<(), Refused>),
     Progress(Progress),
@@ -186,6 +202,16 @@ impl<H: WorkerHost> Owner<H> {
                 }
             }
             Command::Snapshot => Ok(Event::Snapshot(Box::new(doc.ok_or(Reject::Detached)?.snapshot(attached()?)?))),
+            Command::Layers(stamp, context) => {
+                let snapshot =
+                    doc.ok_or(Reject::Detached)?.layer_snapshot(stamp, context, handoff(HostWork::Settled))?;
+                Ok(Event::Layers { stamp, snapshot })
+            }
+            Command::LayerAction(stamp, request, context) => {
+                let (stamp, outcome) =
+                    doc.ok_or(Reject::Detached)?.layer_action(stamp, request, context, handoff(HostWork::Settled))?;
+                Ok(Event::LayerAction { stamp, outcome })
+            }
             Command::Advance => Ok(Event::Progress(doc.ok_or(Reject::Detached)?.advance(attached()?)?)),
             Command::Deadline => Ok(Event::Deadline(doc.ok_or(Reject::Detached)?.deadline(attached()?)?)),
             Command::Drain { budget } => {
@@ -311,6 +337,8 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             Command::BeginRetirement => Mode::Barrier,
             Command::Stop => Mode::Stop,
             Command::Open(_)
+            | Command::Layers(..)
+            | Command::LayerAction(..)
             | Command::History(..)
             | Command::Save(..)
             | Command::SavePackage(..)
@@ -879,6 +907,74 @@ mod document_tests {
             std::thread::park_timeout(Duration::from_millis(1));
         }
         Ok(())
+    }
+
+    #[test]
+    fn layers_are_issued_on_the_owner_and_one_request_spends_the_view() -> Result<(), String> {
+        use flat::{Context::Ready, Disabled, HostRoute, Outcome, PanelAction};
+        let (_scratch, mut worker) = fixture()?;
+        let token = open(&mut worker)?;
+        let Ok(Event::Snapshot(first)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("missing document receipt".into());
+        };
+        let stamp = first.stamp;
+        assert_eq!(stamp.token(), token);
+        assert!(matches!(
+            call(&mut worker, Command::Layers(stamp, flat::Context::Unknown))?,
+            Err(Error::Layers(Disabled::Busy))
+        ));
+        let Ok(Event::Layers { stamp: issued, snapshot }) = call(&mut worker, Command::Layers(stamp, Ready))? else {
+            return Err("missing layer view".into());
+        };
+        assert_eq!(issued, stamp);
+        assert!(matches!(
+            snapshot.panel_request(PanelAction::Host(HostRoute::History)),
+            Err(Disabled::HostRequired(HostRoute::History))
+        ));
+        let before = snapshot.rows().count();
+        let add = || snapshot.panel_request(PanelAction::AddPaint).map_err(|e| format!("{e:?}"));
+        let command = Command::LayerAction(stamp, add()?, Ready);
+        let Ok(Event::LayerAction { stamp: after, outcome: Outcome::Applied }) = call(&mut worker, command)? else {
+            return Err("core did not apply add".into());
+        };
+        assert_ne!(stamp, after);
+        assert_eq!(snapshot.rows().count(), before);
+        assert!(matches!(call(&mut worker, Command::LayerAction(stamp, add()?, Ready))?, Err(Error::StaleReview)));
+        let Ok(Event::Layers { snapshot: fresh, .. }) = call(&mut worker, Command::Layers(after, Ready))? else {
+            return Err("missing replacement view".into());
+        };
+        assert_eq!(fresh.rows().count(), before + 1);
+        // A caller cannot revive the spent request by handing it a fresh stamp.
+        assert!(matches!(
+            call(&mut worker, Command::LayerAction(after, add()?, Ready))?,
+            Ok(Event::LayerAction { outcome: Outcome::Refused(Disabled::Stale), .. })
+        ));
+        let stamp = review(&mut worker)?;
+        assert!(matches!(call(&mut worker, Command::Layers(stamp, Ready))?, Err(Error::Dispatch(Reject::Transition))));
+        close(&mut worker, stamp)
+    }
+
+    #[test]
+    fn queued_input_revokes_layer_tickets_even_when_no_pixel_changed() -> Result<(), String> {
+        use flat::{Context::Ready, Disabled, PanelAction};
+        let (_scratch, mut worker) = fixture()?;
+        open(&mut worker)?;
+        let Ok(Event::Snapshot(s)) = call(&mut worker, Command::Snapshot)? else {
+            return Err("missing document snapshot".into());
+        };
+        let Ok(Event::Layers { stamp, snapshot }) = call(&mut worker, Command::Layers(s.stamp, Ready))? else {
+            return Err("missing layer snapshot".into());
+        };
+        let request = snapshot.panel_request(PanelAction::BackgroundVisibility).map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(call(&mut worker, Command::Input(Request::Tick(1.)))?, Ok(Event::Input(Ok(())))));
+        assert!(matches!(call(&mut worker, Command::Layers(stamp, Ready))?, Err(Error::Busy)));
+        assert!(matches!(call(&mut worker, Command::Advance)?, Ok(Event::Progress(Progress::Executed))));
+        assert!(matches!(
+            call(&mut worker, Command::LayerAction(stamp, request, Ready))?,
+            Err(Error::Layers(Disabled::Stale))
+        ));
+        let stamp = review(&mut worker)?;
+        close(&mut worker, stamp)
     }
 
     #[test]
