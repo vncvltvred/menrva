@@ -1418,10 +1418,10 @@ mod browse {
         }
 
         pub(super) fn hide_browse(&mut self) {
-            if let Some(g) = &mut self.gallery {
-                if g.surface.take().is_some() {
-                    self.focus.cancel();
-                }
+            if let Some(g) = &mut self.gallery
+                && g.surface.take().is_some()
+            {
+                self.focus.cancel();
             }
         }
 
