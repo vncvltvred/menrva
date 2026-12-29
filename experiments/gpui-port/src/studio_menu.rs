@@ -1578,16 +1578,23 @@ mod tests {
                 let item = find(&tools, name)?;
                 let state = if observed.is_some() { state } else { "" };
                 let caption = format!("{name} (unavailable{state})");
-                assert_eq!(item.unavailable_text(), Some((caption.clone(), format!("{caption}\n{}", item.description))));
+                assert_eq!(
+                    item.unavailable_text(),
+                    Some((caption.clone(), format!("{caption}\n{}", item.description)))
+                );
                 assert_eq!(item.description.contains("Current state unconfirmed."), observed.is_none());
                 assert!(item.description.contains("Unavailable: Not available in this native host."));
                 assert_eq!(tools.activate(item.control, Origin::Assistive), Err(Error::Hidden));
                 assert_eq!(tools.request_focus(item.control, Origin::Assistive), Err(Error::Hidden));
             }
-            let guide = Fallback::new(&snapshot, Path::Section(Group::Tools, SectionId(19)), nn(2)?, owner, modal, geo())?;
+            let guide =
+                Fallback::new(&snapshot, Path::Section(Group::Tools, SectionId(19)), nn(2)?, owner, modal, geo())?;
             let guide = find(&guide, "Drawing Guide")?;
             let state = if observed.is_some() { ", off" } else { "" };
-            assert_eq!(guide.unavailable_text().map(|(caption, _)| caption), Some(format!("Drawing Guide (unavailable{state})")));
+            assert_eq!(
+                guide.unavailable_text().map(|(caption, _)| caption),
+                Some(format!("Drawing Guide (unavailable{state})"))
+            );
         }
         let ready = gate.publish(c, NativeCapability::StoredOnly, false, &all_host())?;
         let tools = Fallback::new(&ready, Path::Group(Group::Tools), nn(3)?, owner, modal, geo())?;
