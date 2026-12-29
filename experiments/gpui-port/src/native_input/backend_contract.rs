@@ -235,6 +235,11 @@ pub mod x11 {
         Listening,
     }
 
+    #[cfg(feature = "gpui-input")]
+    pub mod host {
+        include!("x11_host.rs");
+    }
+
     pub struct Seat {
         session: Session,
         source: Option<Opened>,

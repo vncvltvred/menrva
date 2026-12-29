@@ -100,3 +100,9 @@ pub mod viewport_runtime;
 
 #[cfg(feature = "core-adapter")]
 pub mod science_studio;
+
+#[cfg(all(target_os = "linux", feature = "core-adapter"))]
+pub mod gallery_finder;
+
+#[cfg(feature = "core-adapter")]
+pub mod plugin_command_admission;
