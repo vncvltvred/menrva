@@ -16427,12 +16427,20 @@ impl Canvas {
     ) {
         // (around the caches, what is below, copied over the whole of it, has the background)
         if self.caches.is_none() {
-            let offset = uniforms.push(&self.background_uniform(doc));
-            let mut pass = render_pass(encoder, "background", &self.composite_view, wgpu::LoadOp::Load);
-            pass.set_pipeline(&self.pipelines.solid);
-            pass.set_bind_group(0, self.stroke_bind(), &[]);
-            pass.set_bind_group(1, &self.uniform_bind, &[offset]);
-            draw_within(&mut pass, rects);
+            let background = self.background_uniform(doc);
+            if self.play_frame.is_some()
+                && self.paper.is_none()
+                && let Some(clear) = playback_clear(rects, self.full(), background.solid)
+            {
+                drop(render_pass(encoder, "background", &self.composite_view, wgpu::LoadOp::Clear(clear)));
+            } else {
+                let offset = uniforms.push(&background);
+                let mut pass = render_pass(encoder, "background", &self.composite_view, wgpu::LoadOp::Load);
+                pass.set_pipeline(&self.pipelines.solid);
+                pass.set_bind_group(0, self.stroke_bind(), &[]);
+                pass.set_bind_group(1, &self.uniform_bind, &[offset]);
+                draw_within(&mut pass, rects);
+            }
         }
         // the stack bottom up; a group's layers go onto its depth's pair of textures first, and
         // the group onto the stack where its entry is
@@ -22163,6 +22171,16 @@ fn in_pieces(ops: Vec<Op>, full: IRect, (in_place_most, most, cut_most): (u64, u
     pieces
 }
 
+/// A full frame with no paper can start with a clear instead of shading the entire
+/// background. Only use exact RGBA8 endpoints to avoid any rounding difference.
+fn playback_clear(rects: &[IRect], full: IRect, solid: [f32; 4]) -> Option<wgpu::Color> {
+    if rects != [full] || !solid.iter().all(|&v| v == 0.0 || v == 1.0) {
+        return None;
+    }
+    let [r, g, b, a] = solid.map(f64::from);
+    Some(wgpu::Color { r, g, b, a })
+}
+
 /// The rows of `rect` (on the picture) out of a picture `width` pixels wide (RGBA8).
 fn cropped(pixels: &[u8], width: u32, rect: IRect) -> Vec<u8> {
     let (row, x0, x1) = (width as usize * 4, rect.x0.max(0) as usize * 4, rect.x1.max(0) as usize * 4);
@@ -25166,6 +25184,16 @@ mod tests {
         assert!(kept > 1000.0, "laid again: {kept:.0} ms with the fastest rate kept");
         // (no slower for it: three seconds of work, and the renders it takes to get up to pace)
         assert!(end <= 3000.0 + 10.0 * PACED_MOST_MS, "laid again: {end:.0} ms");
+    }
+
+    #[test]
+    fn playback_clear_requires_the_whole_canvas_and_exact_channels() {
+        use super::{IRect, playback_clear};
+        let full = IRect::from_size(2048, 2048);
+        assert_eq!(playback_clear(&[full], full, [1.0; 4]), Some(wgpu::Color::WHITE));
+        assert_eq!(playback_clear(&[full], full, [0.0; 4]), Some(wgpu::Color::TRANSPARENT));
+        assert!(playback_clear(&[full], full, [0.5, 1.0, 0.0, 1.0]).is_none());
+        assert!(playback_clear(&[IRect::from_size(2047, 2048)], full, [1.0; 4]).is_none());
     }
 
     /// The GPU's rate is the last sighting's alone, whatever it was before; and a render lays all
