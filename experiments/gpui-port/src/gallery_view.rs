@@ -25,11 +25,18 @@ const MAX_SIDE: u32 = 1024;
 #[cfg(unix)]
 const MAX_DECODED: usize = 4 << 20;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RowToken {
     page: Arc<AtomicBool>,
     index: usize,
 }
+
+impl PartialEq for RowToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.index == other.index && Arc::ptr_eq(&self.page, &other.page)
+    }
+}
+impl Eq for RowToken {}
 
 /// Straight RGBA from the existing, already oriented saved Gallery thumbnail.
 /// Never substitute private layer pixels or generate a replacement here.
@@ -488,10 +495,203 @@ fn decode(dir: &Path, stamp: Stamp, cancelled: &AtomicBool) -> Option<Pixels> {
 }
 
 // This adapter is separately reviewable from the declarative projection.
-#[cfg(feature = "core-adapter")]
-pub mod native {
+/// Semantic Browse controls for Studio's single focus registry. No native
+/// focus handles, thumbnail buffers or document-open permissions are retained.
+#[cfg(any(feature = "core-adapter", test))]
+pub mod browse {
     use super::*;
     use crate::gallery_model::{Scope, Sort};
+
+    #[derive(Clone, Debug, Eq, PartialEq, Hash)]
+    pub enum BrowseKey {
+        Control(&'static str),
+        Artwork(ArtworkId),
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum Action {
+        Cancel,
+        Refresh,
+        Sort(Sort),
+        Scope(Scope),
+        Reset,
+        Page(usize),
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct BrowseButton {
+        pub id: &'static str,
+        pub label: &'static str,
+        pub hint: Option<&'static str>,
+        pub(super) action: Action,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct BrowseRow {
+        pub id: ArtworkId,
+        pub title: String,
+        pub description: String,
+        pub selected: bool,
+        token: RowToken,
+    }
+
+    /// The toolbar title precedes the buttons. The footer's count, when
+    /// present, precedes the pager. The ListBox contains only these rows.
+    #[derive(Clone)]
+    pub struct BrowseRoster {
+        page: Arc<AtomicBool>,
+        tools: Vec<BrowseButton>,
+        rows: Vec<BrowseRow>,
+        status: String,
+        count: Option<String>,
+        pager: Vec<BrowseButton>,
+    }
+
+    impl PartialEq for BrowseRoster {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.page, &other.page)
+                && self.tools == other.tools
+                && self.rows == other.rows
+                && self.status == other.status
+                && self.count == other.count
+                && self.pager == other.pager
+        }
+    }
+    impl Eq for BrowseRoster {}
+
+    pub(super) enum Request {
+        Button(Action),
+        Select(RowToken),
+    }
+
+    impl BrowseRoster {
+        pub fn tools(&self) -> &[BrowseButton] {
+            &self.tools
+        }
+        pub fn rows(&self) -> &[BrowseRow] {
+            &self.rows
+        }
+        pub fn status_label(&self) -> Option<&str> {
+            (!self.status.is_empty()).then_some(self.status.as_str())
+        }
+        pub fn count_label(&self) -> Option<&str> {
+            self.count.as_deref()
+        }
+        pub fn pager(&self) -> &[BrowseButton] {
+            &self.pager
+        }
+
+        pub(super) fn capture(view: &GalleryView, reading: bool, has_opener: bool) -> Option<Self> {
+            if has_opener {
+                return None;
+            }
+            let rows = view
+                .rows()
+                .map(|row| BrowseRow {
+                    id: row.artwork.id().clone(),
+                    title: row.artwork.title().to_owned(),
+                    description: details(row.artwork),
+                    selected: row.selected,
+                    token: row.token,
+                })
+                .collect();
+            Some(Self {
+                page: view.page.clone(),
+                tools: tools(view, reading).collect(),
+                rows,
+                status: view.status_message(reading),
+                count: view.page_label(),
+                pager: pager(view).collect(),
+            })
+        }
+
+        /// Validate the entire visible snapshot and resolve to the real current
+        /// row token. The display ordinal is never an underlying cell index.
+        pub(super) fn resolve(&self, current: &Self, key: &BrowseKey) -> Option<Request> {
+            if self != current || self.page.load(Ordering::Acquire) {
+                return None;
+            }
+            match key {
+                BrowseKey::Control(id) => current
+                    .tools
+                    .iter()
+                    .chain(&current.pager)
+                    .find(|button| button.id == *id)
+                    .map(|button| Request::Button(button.action)),
+                BrowseKey::Artwork(id) => {
+                    let row = current.rows.iter().find(|row| &row.id == id)?;
+                    Some(Request::Select(row.token.clone()))
+                }
+            }
+        }
+    }
+
+    pub(super) fn details(artwork: &Entry) -> String {
+        let (width, height) = artwork.dimensions();
+        let mut details = format!("{width} × {height}");
+        if let Some(stack) = artwork.stack() {
+            details.push_str("  ·  ");
+            details.push_str(stack);
+        }
+        details
+    }
+
+    fn button(id: &'static str, label: &'static str, action: Action) -> BrowseButton {
+        BrowseButton { id, label, hint: None, action }
+    }
+
+    pub(super) fn tools(view: &GalleryView, reading: bool) -> impl Iterator<Item = BrowseButton> + use<> {
+        let filter = view.filter();
+        let scan = if view.state() == State::Loading {
+            Some(button("gallery-cancel", "Cancel loading", Action::Cancel))
+        } else if !reading {
+            Some(button("gallery-refresh", "Refresh gallery", Action::Refresh))
+        } else {
+            None
+        };
+        let (sort_label, sort_hint, next_sort) = match filter.sort {
+            Sort::Gallery => ("Sort · Gallery order", "Activate to sort by most recent.", Sort::Recent),
+            Sort::Recent => ("Sort · Most recent", "Activate to sort by title.", Sort::Title),
+            Sort::Title => ("Sort · Title", "Activate to restore Gallery order.", Sort::Gallery),
+        };
+        let (scope_label, scope_hint, next_scope) = match filter.scope {
+            Scope::All => ("Show · All artwork", "Activate to show artwork outside stacks.", Scope::Loose),
+            Scope::Loose => ("Show · Outside stacks", "Activate to show artwork in stacks.", Scope::Stacked),
+            Scope::Stacked => ("Show · In stacks", "Activate to show all artwork.", Scope::All),
+        };
+
+        let sort = BrowseButton {
+            id: "gallery-sort",
+            label: sort_label,
+            hint: Some(sort_hint),
+            action: Action::Sort(next_sort),
+        };
+        let scope = BrowseButton {
+            id: "gallery-scope",
+            label: scope_label,
+            hint: Some(scope_hint),
+            action: Action::Scope(next_scope),
+        };
+        let reset = (filter != &Filter::default()).then_some(button("gallery-clear", "Reset filters", Action::Reset));
+        [scan, Some(sort), Some(scope), reset].into_iter().flatten()
+    }
+
+    pub(super) fn pager(view: &GalleryView) -> impl Iterator<Item = BrowseButton> + use<> {
+        let page = view.first() / PAGE_ROWS;
+        let previous = page.checked_sub(1).map(|n| button("gallery-prev", "Previous page", Action::Page(n)));
+        let next = (view.first() + PAGE_ROWS < view.count()).then_some(button(
+            "gallery-next",
+            "Next page",
+            Action::Page(page + 1),
+        ));
+        [previous, next].into_iter().flatten()
+    }
+}
+
+#[cfg(feature = "core-adapter")]
+pub mod native {
+    use super::browse::{Action, BrowseButton, BrowseKey, BrowseRoster, Request};
+    use super::*;
     use crate::studio_theme::{ChromeMetrics, ChromeTokens, EdgeRole, SurfaceRole, TextRole, Theme, native::colour};
     use gpui::{App, ObjectFit, RenderImage, Role, ScrollHandle, Window, div, img, prelude::*, px};
     use std::collections::HashMap;
@@ -512,6 +712,24 @@ pub mod native {
         images: HashMap<ArtworkId, Arc<RenderImage>>,
         open: Option<OpenHandoff>,
         reading: bool,
+    }
+
+    /// Retain this subscription with the mounted entity. The host checks
+    /// the source entity against its active mount before replacing bindings.
+    /// Ordinary image completion and theme-only repaints keep the same roster.
+    pub fn observe_browse<T: 'static>(
+        pane: &gpui::Entity<GalleryPane>,
+        cx: &mut Context<T>,
+        mut changed: impl FnMut(&mut T, gpui::Entity<GalleryPane>, &mut Context<T>) + 'static,
+    ) -> gpui::Subscription {
+        let mut last = pane.read(cx).browse_roster();
+        cx.observe(pane, move |owner, source, cx| {
+            let next = source.read(cx).browse_roster();
+            if last != next {
+                last = next;
+                changed(owner, source, cx);
+            }
+        })
     }
 
     fn display_image(reply: &ThumbnailReply) -> Option<(ArtworkId, Arc<RenderImage>)> {
@@ -633,6 +851,53 @@ pub mod native {
             .detach();
         }
 
+        /// Only the ordinary read-only pane can contribute this route.
+        pub fn browse_roster(&self) -> Option<BrowseRoster> {
+            BrowseRoster::capture(&self.view, self.reading, self.open.is_some())
+        }
+
+        /// Studio must first admit its own entity, frame, scope and focus
+        /// ticket. This second check rejects retired pages and hidden rows.
+        pub fn activate_browse(&mut self, expected: &BrowseRoster, key: &BrowseKey, cx: &mut Context<Self>) -> bool {
+            let Some(current) = self.browse_roster() else { return false };
+            match expected.resolve(&current, key) {
+                Some(Request::Button(action)) => {
+                    self.run_button(action, cx);
+                    true
+                }
+                Some(Request::Select(token)) => self.select(&token, cx),
+                None => false,
+            }
+        }
+
+        fn select(&mut self, token: &RowToken, cx: &mut Context<Self>) -> bool {
+            let accepted = self.view.select(token);
+            if accepted || self.view.requires_review() {
+                cx.notify();
+            }
+            accepted
+        }
+
+        fn run_button(&mut self, action: Action, cx: &mut Context<Self>) {
+            match action {
+                Action::Cancel => {
+                    self.view.cancel_refresh();
+                    cx.notify();
+                }
+                Action::Refresh => self.refresh(cx),
+                Action::Sort(sort) => self.filter(Filter { sort, ..self.view.filter().clone() }, cx),
+                Action::Scope(scope) => self.filter(Filter { scope, ..self.view.filter().clone() }, cx),
+                Action::Reset => self.filter(Filter::default(), cx),
+                Action::Page(number) => self.page(number, cx),
+            }
+        }
+
+        fn browse_button(t: ChromeTokens, button: BrowseButton, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+            let base =
+                Self::button(t, button.id, button.label, move |pane, _, cx| pane.run_button(button.action, cx), cx);
+            if let Some(hint) = button.hint { base.aria_description(hint) } else { base }
+        }
+
         fn button(
             t: ChromeTokens,
             id: &'static str,
@@ -682,65 +947,9 @@ pub mod native {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let t = self.theme.tokens();
             let title = if self.open.is_some() { "Gallery" } else { "Gallery · read only" };
-            let filter = self.view.filter();
             let mut bar = controls("gallery-controls").child(div().text_xl().child(title));
-            if self.view.state() == State::Loading {
-                bar = bar.child(Self::button(
-                    t,
-                    "gallery-cancel",
-                    "Cancel loading",
-                    |p, _, cx| {
-                        p.view.cancel_refresh();
-                        cx.notify();
-                    },
-                    cx,
-                ));
-            } else if !self.reading {
-                bar = bar.child(Self::button(t, "gallery-refresh", "Refresh gallery", |p, _, cx| p.refresh(cx), cx));
-            }
-            let (sort_label, sort_hint, next_sort) = match filter.sort {
-                Sort::Gallery => ("Sort · Gallery order", "Activate to sort by most recent.", Sort::Recent),
-                Sort::Recent => ("Sort · Most recent", "Activate to sort by title.", Sort::Title),
-                Sort::Title => ("Sort · Title", "Activate to restore Gallery order.", Sort::Gallery),
-            };
-            let (scope_label, scope_hint, next_scope) = match filter.scope {
-                Scope::All => ("Show · All artwork", "Activate to show artwork outside stacks.", Scope::Loose),
-                Scope::Loose => ("Show · Outside stacks", "Activate to show artwork in stacks.", Scope::Stacked),
-                Scope::Stacked => ("Show · In stacks", "Activate to show all artwork.", Scope::All),
-            };
-            bar = bar
-                .child(
-                    Self::button(
-                        t,
-                        "gallery-sort",
-                        sort_label,
-                        move |p, _, cx| {
-                            p.filter(Filter { sort: next_sort, ..p.view.filter().clone() }, cx);
-                        },
-                        cx,
-                    )
-                    .aria_description(sort_hint),
-                )
-                .child(
-                    Self::button(
-                        t,
-                        "gallery-scope",
-                        scope_label,
-                        move |p, _, cx| {
-                            p.filter(Filter { scope: next_scope, ..p.view.filter().clone() }, cx);
-                        },
-                        cx,
-                    )
-                    .aria_description(scope_hint),
-                );
-            if filter != &Filter::default() {
-                bar = bar.child(Self::button(
-                    t,
-                    "gallery-clear",
-                    "Reset filters",
-                    |p, _, cx| p.filter(Filter::default(), cx),
-                    cx,
-                ));
+            for button in browse::tools(&self.view, self.reading) {
+                bar = bar.child(Self::browse_button(t, button, cx));
             }
             let mut list = div().id("gallery-list").flex().flex_col().flex_1().min_h_0();
             let status = self.view.status_message(self.reading);
@@ -764,12 +973,7 @@ pub mod native {
                 .track_scroll(&self.list_scroll);
             let mut selected = None;
             for row in self.view.rows() {
-                let (width, height) = row.artwork.dimensions();
-                let mut details = format!("{width} × {height}");
-                if let Some(stack) = row.artwork.stack() {
-                    details.push_str("  ·  ");
-                    details.push_str(stack);
-                }
+                let details = browse::details(row.artwork);
                 let preview = div().w(px(84.)).h(px(64.)).flex_shrink_0().flex().items_center().justify_center();
                 let preview = if matches!(row.preview, Preview::Ready(_))
                     && let Some(image) = self.images.get(row.artwork.id())
@@ -815,9 +1019,7 @@ pub mod native {
                         .hover(move |style| style.bg(colour(t.hover_surface(is_selected))))
                         .cursor_pointer()
                         .on_click(cx.listener(move |pane, _, _, cx| {
-                            if pane.view.select(&token) || pane.view.requires_review() {
-                                cx.notify();
-                            }
+                            pane.select(&token, cx);
                         }))
                         .child(preview)
                         .child(
@@ -838,29 +1040,12 @@ pub mod native {
             if let Some(index) = self.reveal.take().and_then(|request| request.resolve(&self.view)) {
                 self.list_scroll.scroll_to_item(index);
             }
-            let page = self.view.first() / PAGE_ROWS;
-            let count = self.view.count();
             let mut footer = controls("gallery-pagination");
             if let Some(label) = self.view.page_label() {
                 footer = footer.child(div().id("gallery-count").role(Role::Status).child(label));
             }
-            if let Some(prev) = page.checked_sub(1) {
-                footer = footer.child(Self::button(
-                    t,
-                    "gallery-prev",
-                    "Previous page",
-                    move |p, _, cx| p.page(prev, cx),
-                    cx,
-                ));
-            }
-            if self.view.first() + PAGE_ROWS < count {
-                footer = footer.child(Self::button(
-                    t,
-                    "gallery-next",
-                    "Next page",
-                    move |p, _, cx| p.page(page + 1, cx),
-                    cx,
-                ));
+            for button in browse::pager(&self.view) {
+                footer = footer.child(Self::browse_button(t, button, cx));
             }
             if self.open.is_some()
                 && let Some(token) = selected
@@ -999,6 +1184,82 @@ mod tests {
         assert!(view.show_page(0));
         assert!(view.rows().any(|row| row.selected));
         assert_eq!(same_id.resolve(&view), None);
+        Ok(())
+    }
+
+    #[test]
+    fn browse_uses_current_page_and_actions_without_open_or_bitmap_churn() -> io::Result<()> {
+        use super::browse::{Action, BrowseKey, BrowseRoster, Request};
+        let root = Root::new()?;
+        for i in 0..=PAGE_ROWS * 2 {
+            let path = root.art(&i.to_string(), "Repeat")?;
+            preview(&path, 29)?;
+        }
+        let mut view = root.view();
+        let snapshot = |v: &GalleryView, reading| {
+            BrowseRoster::capture(v, reading, false).ok_or_else(|| io::Error::other("missing roster"))
+        };
+        let control = BrowseKey::Control;
+        let scan = view.refresh();
+        let pending = snapshot(&view, true)?;
+        assert_eq!(pending.status_label(), Some("Reading saved artwork…"));
+        assert!(pending.rows().is_empty() && pending.count_label().is_none());
+        assert!(matches!(pending.resolve(&pending, &control("gallery-cancel")), Some(Request::Button(Action::Cancel))));
+        view.cancel_refresh();
+        let draining = snapshot(&view, true)?;
+        assert!(pending.resolve(&draining, &control("gallery-cancel")).is_none());
+        assert!(draining.resolve(&draining, &control("gallery-refresh")).is_none());
+        assert!(!view.publish(scan.read()));
+        let idle = snapshot(&view, false)?;
+        assert!(matches!(idle.resolve(&idle, &control("gallery-refresh")), Some(Request::Button(Action::Refresh))));
+        refresh(&mut view);
+        assert!(view.set_filter(Filter { sort: Sort::Title, ..Filter::default() }));
+        assert!(view.show_page(1));
+        let page = snapshot(&view, false)?;
+        assert!(BrowseRoster::capture(&view, false, true).is_none());
+        assert_eq!((page.tools().len(), page.rows().len(), page.pager().len()), (4, PAGE_ROWS, 2));
+        assert_eq!(page.count_label(), Some("9–16 of 17"));
+        assert!(matches!(page.resolve(&page, &control("gallery-next")), Some(Request::Button(Action::Page(2)))));
+        assert!(matches!(page.resolve(&page, &control("gallery-prev")), Some(Request::Button(Action::Page(0)))));
+        assert!(matches!(
+            page.resolve(&page, &control("gallery-sort")),
+            Some(Request::Button(Action::Sort(Sort::Gallery)))
+        ));
+        assert!(page.resolve(&page, &control("gallery-open")).is_none());
+        let key = BrowseKey::Artwork(page.rows().last().ok_or_else(|| io::Error::other("row"))?.id.clone());
+        let reply = next(&mut view)?.read();
+        assert!(view.publish_thumbnail(reply));
+        assert!(page == snapshot(&view, false)?);
+        let Some(Request::Select(receipt)) = page.resolve(&page, &key) else {
+            return Err(io::Error::other("selection"));
+        };
+        assert_eq!(receipt, token(&view, PAGE_ROWS - 1)?);
+        assert!(view.select(&receipt));
+        let updated = snapshot(&view, false)?;
+        assert!(updated.rows().last().is_some_and(|row| row.selected));
+        assert!(page.resolve(&updated, &key).is_none());
+        let mut foreign = root.view();
+        refresh(&mut foreign);
+        assert!(foreign.set_filter(view.filter().clone()) && foreign.show_page(1));
+        assert!(foreign.select(&token(&foreign, PAGE_ROWS - 1)?));
+        assert!(updated.resolve(&snapshot(&foreign, false)?, &key).is_none());
+        assert!(view.show_page(0) && view.show_page(1));
+        assert!(updated.resolve(&updated, &key).is_none());
+        assert!(updated.resolve(&snapshot(&view, false)?, &key).is_none());
+        assert!(!view.select(&receipt));
+
+        let rejected = Root::new()?;
+        let file = rejected.art("only", "Only")?.join("artwork.json");
+        let mut changed = rejected.view();
+        refresh(&mut changed);
+        let before = snapshot(&changed, false)?;
+        let reply = next(&mut changed)?.read();
+        fs::rename(&file, file.with_extension("held"))?;
+        assert!(!changed.publish_thumbnail(reply));
+        let after = snapshot(&changed, false)?;
+        assert_eq!(before.rows(), after.rows());
+        assert!(before.status_label().is_none() && after.status_label().is_some());
+        assert!(before != after);
         Ok(())
     }
 
@@ -1346,6 +1607,38 @@ mod reviewed_tests {
         refresh(&mut bad);
         assert_eq!(bad.state(), State::Failed(Failure::RootUnavailable));
         assert!(bad.next_thumbnail().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn browse_resolves_only_visible_receipts_across_review_gaps() -> io::Result<()> {
+        use super::browse::{BrowseKey, BrowseRoster, Request};
+        let root = Library::new()?;
+        let a = root.add("a")?;
+        let b = root.add("b")?;
+        fs::write(root.0.join("order.txt"), "a\nb\n")?;
+        let mut view = root.view();
+        let snapshot =
+            |v: &GalleryView| BrowseRoster::capture(v, false, false).ok_or_else(|| io::Error::other("roster"));
+        let pending = snapshot(&view)?;
+        assert!(pending.rows().is_empty());
+        let first = admit(&mut view)?;
+        let second = admit(&mut view)?;
+        let full = snapshot(&view)?;
+        let key = BrowseKey::Artwork(full.rows().last().ok_or_else(|| io::Error::other("missing row"))?.id.clone());
+        assert!(pending.resolve(&full, &key).is_none());
+        replace_marker(&a)?;
+        assert!(!view.select(&first));
+        let current = snapshot(&view)?;
+        assert_eq!(current.count_label(), Some("Page 1 of 1 · 1 shown"));
+        assert!(full.resolve(&current, &key).is_none());
+        let Some(Request::Select(token)) = current.resolve(&current, &key) else { return Err(io::Error::other("row")) };
+        assert_eq!(token, second);
+        replace_marker(&b)?;
+        assert!(!view.select(&token));
+        assert!(snapshot(&view)?.rows().is_empty());
+        assert!(current.resolve(&snapshot(&view)?, &key).is_none());
+        assert!(view.take_open(&token).is_err());
         Ok(())
     }
 
