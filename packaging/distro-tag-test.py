@@ -195,9 +195,10 @@ args = sys.argv[1:]
 if args[0] == "pull":
     sys.exit(0)
 if args[:2] == ["image", "inspect"]:
-    print("fixture@sha256:fixture"); sys.exit(0)
-assert args[0] == "run" and args[1] == "--rm"
+    print("fixture@sha256:"+"a"*64); sys.exit(0)
+assert args[:3] == ["run", "--rm", "--pull=never"]
 where = args.index("/bin/bash")
+assert args[where-1] == "fixture@sha256:"+"a"*64
 selected = args[where + 1]
 assert selected.startswith("/src/")
 root = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
@@ -207,7 +208,7 @@ sys.exit(subprocess.run(["bash", str(source), *args[where+2:]]).returncode)
         docker.chmod(0o755)
         receipt = root / "native-receipt"
         env = dict(os.environ, PATH=str(bin_dir)+os.pathsep+os.defpath,
-                   GITHUB_WORKSPACE=str(root), IMAGE="fixture", ARCH="x86_64",
+                   GITHUB_WORKSPACE=str(root), IMAGE="fixture:stable", ARCH="x86_64",
                    MENRVA_RPM_VERSION="1.2.3", RECEIPT=str(receipt))
         for mode in ("accept", "refuse"):
             result = subprocess.run(["bash", "-c", "\n".join(block)], cwd=root,
@@ -224,6 +225,62 @@ sys.exit(subprocess.run(["bash", str(source), *args[where+2:]]).returncode)
           "passed (stub container, selected harness never invoked).")
 
 
+
+def pinned_container_owner():
+    """Run exact native blocks against a mutable-tag/immutable-digest mock."""
+    for workflow, title in (("linux-arch", "Native makepkg and disposable installation"),
+                            ("linux-rpm", "Native package build and disposable installation")):
+        text=(ROOT/f".github/workflows/{workflow}.yml").read_text()
+        marker=f"      - name: {title}"
+        start=text.index("        run: |\n",text.index(marker))+len("        run: |\n")
+        lines=[]
+        for line in text[start:].splitlines():
+            if not line.strip(): lines.append("")
+            elif line.startswith("          "): lines.append(line[10:])
+            else: break
+        block="\n".join(lines)
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td)
+            for mode in ("steady","retagged","blank","failed","wrong-repository"):
+                root=base/mode;root.mkdir()
+                for name in ("input","artifacts","bin"):(root/name).mkdir()
+                docker=root/"bin/docker"
+                docker.write_text("""#!/usr/bin/env python3
+import os, pathlib,sys
+a=sys.argv[1:]
+mode=os.environ["MODE"]; repo=os.environ["REPO"]
+if a[0]=="pull": sys.exit(0)
+if a[:2]==["image","inspect"]:
+    if mode=="failed": sys.exit(7)
+    if mode=="blank": sys.exit(0)
+    print(("foreign/repo" if mode=="wrong-repository" else repo)+"@sha256:"+"1"*64)
+    sys.exit(0)
+assert a[:3]==["run","--rm","--pull=never"]
+pinned=a[a.index("/bin/bash")-1]
+assert pinned==repo+"@sha256:"+"1"*64, (mode,pinned)
+# The tag would now resolve to a different digest in the retagged case.
+assert os.environ["MOCK_TAG_DIGEST"]==("2"*64 if mode=="retagged" else "1"*64)
+pathlib.Path(os.environ["RUN_RECEIPT"]).write_text(pinned)
+""")
+                docker.chmod(0o755)
+                repo="archlinux" if workflow=="linux-arch" else "registry.fedoraproject.org/fedora"
+                env=dict(os.environ,PATH=str(root/"bin")+os.pathsep+os.defpath,
+                         GITHUB_WORKSPACE=str(root),IMAGE=repo+":44",ARCH="x86_64",
+                         MENRVA_ARCH_VERSION="1.2.3",MENRVA_RPM_VERSION="1.2.3",
+                         MENRVA_ARCH_INPUT=str(root/"input"),MENRVA_ARCH_ARTIFACTS=str(root/"artifacts"),
+                         MENRVA_ARCH_NATIVE_LOG=str(root/"native.log"),MODE=mode,REPO=repo,
+                         MOCK_TAG_DIGEST=("2" if mode=="retagged" else "1")*64,
+                         RUN_RECEIPT=str(root/"run"))
+                result=subprocess.run(["bash","-c",block],env=env,cwd=root,capture_output=True,text=True)
+                allowed=mode in ("steady","retagged")
+                assert (result.returncode==0)==allowed,(workflow,mode,result.stdout,result.stderr)
+                assert (root/"run").exists()==allowed
+                receipt=root/"artifacts/container-image.txt"
+                assert receipt.exists()==allowed
+                if allowed:assert receipt.read_text().strip()==(root/"run").read_text()
+    print("Arch and RPM exact native blocks: ten immutable container-reference controls passed.")
+
 if __name__ == "__main__":
     main()
     rpm_native_verifier_owner()
+    pinned_container_owner()

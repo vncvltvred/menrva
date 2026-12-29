@@ -61,8 +61,10 @@ jobs:
           set -euo pipefail
           image=archlinux:base-devel
           docker pull "$image"
-          docker image inspect --format '{{index .RepoDigests 0}}' "$image" > "$MENRVA_ARCH_ARTIFACTS/container-image.txt"
-          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$MENRVA_ARCH_INPUT,dst=/input,readonly" --mount "type=bind,src=$MENRVA_ARCH_ARTIFACTS,dst=/out" "$image" /bin/bash -euo pipefail -c '
+          pinned="$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")"
+          [[ "$pinned" =~ ^(archlinux|library/archlinux|docker[.]io/library/archlinux)@sha256:[0-9a-f]{64}$ ]] || { echo 'Unexpected Arch container repository digest' >&2; exit 1; }
+          printf '%s\n' "$pinned" > "$MENRVA_ARCH_ARTIFACTS/container-image.txt"
+          docker run --rm --pull=never --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$MENRVA_ARCH_INPUT,dst=/input,readonly" --mount "type=bind,src=$MENRVA_ARCH_ARTIFACTS,dst=/out" "$pinned" /bin/bash -euo pipefail -c '
             /bin/bash /src/.menrva-workflow-admission/packaging/linux/arch/native-test.sh "$@"
             python3 -B /src/.menrva-workflow-admission/packaging/linux/arch/verify-output.py artifacts --directory /out --version "$1" --source /src/packaging/linux/arch
           ' bash "$MENRVA_ARCH_VERSION" "/input/menrva-$MENRVA_ARCH_VERSION-linux-x86_64.tar.gz" /input/SHA256SUMS.txt /out | tee "$MENRVA_ARCH_NATIVE_LOG"

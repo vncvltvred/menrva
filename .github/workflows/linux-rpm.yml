@@ -78,8 +78,10 @@ jobs:
         run: |
           set -euo pipefail
           docker pull "$IMAGE"
-          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" > artifacts/container-image.txt
-          docker run --rm --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$IMAGE" /bin/bash /src/.menrva-workflow-admission/packaging/linux/rpm/native-test.sh "$MENRVA_RPM_VERSION" "$ARCH" "/input/menrva-$MENRVA_RPM_VERSION-linux-$ARCH.tar.gz" /input/SHA256SUMS.txt /out/rpms
+          pinned="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE")"
+          [[ "$pinned" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ && "${pinned%@*}" == "${IMAGE%:*}" ]] || { echo 'Unexpected RPM container repository digest' >&2; exit 1; }
+          printf '%s\n' "$pinned" > artifacts/container-image.txt
+          docker run --rm --pull=never --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/input,dst=/input,readonly" --mount "type=bind,src=$GITHUB_WORKSPACE/artifacts,dst=/out" "$pinned" /bin/bash /src/.menrva-workflow-admission/packaging/linux/rpm/native-test.sh "$MENRVA_RPM_VERSION" "$ARCH" "/input/menrva-$MENRVA_RPM_VERSION-linux-$ARCH.tar.gz" /input/SHA256SUMS.txt /out/rpms
       - uses: actions/upload-artifact@v4
         with:
           name: rpm-${{ matrix.distro }}-${{ matrix.arch }}
