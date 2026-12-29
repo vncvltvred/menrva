@@ -86,7 +86,14 @@ object AppLog {
      */
     fun toShare(context: Context): File? {
         val file = File(File(context.cacheDir, "exports").apply { mkdirs() }, "procraft-log.txt")
-        val written = runCatching { hex.vncvltvred.menrva.core.writeLogToShare(context.filesDir.path, file.path) }
+        // Logs remain in the app-wide files folder. The record must belong to this process,
+        // not a choice in Recovery Settings that is saved for the next process.
+        val profile = GraphicsRecovery.active
+        val written = runCatching {
+            hex.vncvltvred.menrva.core.writeAndroidLogToShare(
+                context.filesDir.path, file.path, profile.backend.nativeMode, profile.conservativeCompute,
+            )
+        }
         return file.takeIf { written.getOrDefault(false) }
     }
 
