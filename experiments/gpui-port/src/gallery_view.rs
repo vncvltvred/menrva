@@ -2,20 +2,27 @@
 //! capture and PNG decoding run on background workers, admission on the entity.
 //! No disk cache or canvas session is owned here.
 
-use crate::gallery_model::{ArtworkId, Entry, Failure, Filter, GalleryModel, Listing, OpenRequest, Scan, Stamp, State};
+#[cfg(unix)]
+use crate::gallery_model::Stamp;
+use crate::gallery_model::{ArtworkId, Entry, Failure, Filter, GalleryModel, Listing, OpenRequest, Scan, State};
+use menrva_core::GalleryArtworkReceipt;
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicBool, Ordering},
+};
+#[cfg(unix)]
 use std::{
     fs,
     io::{self, Read},
     path::Path,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 
 pub const PAGE_ROWS: usize = 8;
+#[cfg(unix)]
 const MAX_ENCODED: u64 = 8 << 20;
+#[cfg(unix)]
 const MAX_SIDE: u32 = 1024;
+#[cfg(unix)]
 const MAX_DECODED: usize = 4 << 20;
 
 #[derive(Clone)]
@@ -37,6 +44,8 @@ pub enum Preview {
     Ready(Pixels),
     Missing,
     Unreadable,
+    /// The saved preview cannot be pinned independently on this backend.
+    Unavailable,
     Changed,
     HandedOff,
 }
@@ -68,13 +77,16 @@ pub struct GalleryView {
 
 impl GalleryView {
     pub fn new(root: String) -> Self {
-        Self {
-            model: GalleryModel::new(root),
-            first: 0,
-            page: Arc::new(AtomicBool::new(false)),
-            cells: Vec::new(),
-            busy: Weak::new(),
-        }
+        Self::from_model(GalleryModel::new(root))
+    }
+
+    /// Use core-held document receipts without opening optional preview files.
+    pub fn reviewed_rows(root: String) -> Self {
+        Self::from_model(GalleryModel::with_policy(root, true))
+    }
+
+    fn from_model(model: GalleryModel) -> Self {
+        Self { model, first: 0, page: Arc::new(AtomicBool::new(false)), cells: Vec::new(), busy: Weak::new() }
     }
 
     pub fn state(&self) -> State {
@@ -93,16 +105,25 @@ impl GalleryView {
         self.model.filter()
     }
 
+    pub fn requires_review(&self) -> bool {
+        self.model.requires_review()
+    }
+
+    /// In reviewed-only mode even the first actionable label must come from
+    /// a pinned publication. Never display or select an unchecked header.
     pub fn rows(&self) -> impl Iterator<Item = Row<'_>> {
-        self.cells.iter().enumerate().map(|(index, cell)| {
+        self.cells.iter().enumerate().filter_map(|(index, cell)| {
+            if self.requires_review() && cell.review.is_none() {
+                return None;
+            }
             let selected = Some(cell.row.id()) == self.selected();
-            Row {
+            Some(Row {
                 token: RowToken { page: self.page.clone(), index },
                 artwork: &cell.row,
                 preview: &cell.preview,
                 selected,
                 can_open: selected && cell.review.is_some(),
-            }
+            })
         })
     }
 
@@ -162,9 +183,16 @@ impl GalleryView {
     }
 
     pub fn select(&mut self, token: &RowToken) -> bool {
-        Arc::ptr_eq(&self.page, &token.page)
-            && self.cells.get(token.index).is_some()
-            && self.first.checked_add(token.index).is_some_and(|at| self.model.select(at))
+        if !Arc::ptr_eq(&self.page, &token.page) {
+            return false;
+        }
+        let Some(cell) = self.cells.get_mut(token.index) else { return false };
+        let Some(at) = self.first.checked_add(token.index) else { return false };
+        let selected = self.model.select_row(at, cell.review.as_ref());
+        if !selected && self.model.requires_review() && cell.review.take().is_some() {
+            cell.preview = Preview::Changed;
+        }
+        selected
     }
 
     /// Transfer the receipt once. The ordinary desktop owner still has to
@@ -178,6 +206,7 @@ impl GalleryView {
             return Err(Failure::Changed);
         }
         let request = cell.review.take().ok_or(Failure::Changed)?;
+        self.model.release_review();
         if request.reviewed_path().is_none() {
             cell.preview = Preview::Changed;
             return Err(Failure::Changed);
@@ -197,6 +226,8 @@ impl GalleryView {
             permit,
             token: RowToken { page: self.page.clone(), index },
             row: cell.row.clone(),
+            retained: self.model.retained(cell.row.id()),
+            reviewed_only: self.requires_review(),
             root: self.model.root(),
         })
     }
@@ -212,11 +243,21 @@ impl GalleryView {
             cell.preview = Preview::Changed;
             return false;
         };
-        let Some(dir) = review.reviewed_path() else {
+        let Some(_path) = review.reviewed_path() else {
             cell.preview = Preview::Changed;
             return false;
         };
-        cell.preview = if observe(Path::new(dir)) == stamp { preview } else { Preview::Changed };
+        cell.preview = match stamp {
+            Observation::NotRequested => preview,
+            #[cfg(unix)]
+            other => {
+                if observe(Path::new(_path)) == other {
+                    preview
+                } else {
+                    Preview::Changed
+                }
+            }
+        };
         // An unusable or missing optional thumbnail cannot veto a valid open.
         cell.review = Some(review);
         !matches!(cell.preview, Preview::Changed)
@@ -230,6 +271,8 @@ impl Drop for GalleryView {
 }
 
 pub struct ThumbnailJob {
+    retained: Option<Arc<GalleryArtworkReceipt>>,
+    reviewed_only: bool,
     permit: Arc<()>,
     token: RowToken,
     row: Arc<Entry>,
@@ -247,19 +290,32 @@ impl ThumbnailJob {
         self.token.page.load(Ordering::Acquire)
     }
 
-    pub fn read(self) -> ThumbnailReply {
+    pub fn read(mut self) -> ThumbnailReply {
         let content = self.read_current();
         ThumbnailReply { permit: self.permit, token: self.token, content }
     }
 
-    fn read_current(&self) -> Option<(OpenRequest, Observation, Preview)> {
+    fn read_current(&mut self) -> Option<(OpenRequest, Observation, Preview)> {
         if self.cancelled() {
             return None;
         }
-        let review = self.row.review(&self.root)?;
+        let review = self.row.review(&self.root, self.retained.take())?;
+        if self.cancelled() {
+            return None;
+        }
+        #[cfg(unix)]
+        if !self.reviewed_only {
+            return self.saved_thumbnail(review);
+        }
+        self.reviewed_only.then_some((review, Observation::NotRequested, Preview::Unavailable))
+    }
+
+    #[cfg(unix)]
+    fn saved_thumbnail(&self, review: OpenRequest) -> Option<(OpenRequest, Observation, Preview)> {
         let dir = Path::new(review.reviewed_path()?);
         let before = observe(dir);
         let preview = match before {
+            Observation::NotRequested => return None,
             Observation::Missing => Preview::Missing,
             Observation::Rejected => Preview::Unreadable,
             Observation::File(stamp) => match decode(dir, stamp, &self.token.page) {
@@ -277,11 +333,16 @@ impl ThumbnailJob {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Observation {
+    NotRequested,
+    #[cfg(unix)]
     Missing,
+    #[cfg(unix)]
     Rejected,
+    #[cfg(unix)]
     File(Stamp),
 }
 
+#[cfg(unix)]
 fn observe(dir: &Path) -> Observation {
     match fs::symlink_metadata(dir.join("thumbnail.png")) {
         Ok(meta) => Stamp::file(meta).map_or(Observation::Rejected, Observation::File),
@@ -290,6 +351,7 @@ fn observe(dir: &Path) -> Observation {
     }
 }
 
+#[cfg(unix)]
 fn decode(dir: &Path, stamp: Stamp, cancelled: &AtomicBool) -> Option<Pixels> {
     use rustix::fs::{Mode, OFlags, open, openat};
     if !(33..=MAX_ENCODED).contains(&stamp.len) || cancelled.load(Ordering::Acquire) {
@@ -531,11 +593,27 @@ pub mod native {
                 State::NoMatches => "No matching artwork. Reset the filters to see all artwork.",
                 State::Failed(Failure::Cancelled) if self.reading => "Cancelling the gallery scan…",
                 State::Failed(Failure::Cancelled) => "Gallery scan cancelled. Refresh to try again.",
+                #[cfg(windows)]
+                State::Failed(Failure::RootUnavailable) => {
+                    "Gallery unavailable. Choose an accessible drive folder without redirection."
+                }
                 State::Failed(_) => "Couldn’t read the complete gallery. Check the folder and refresh.",
                 State::Ready => "",
             };
             if !status.is_empty() {
                 list = list.child(div().py_2().child(status));
+            }
+            if self.view.requires_review() && self.view.state() == State::Ready {
+                list = list.child("Saved previews are unavailable. Only verified artwork is shown.");
+                if self.view.cells.iter().any(|c| matches!(c.preview, Preview::Changed)) {
+                    list = list.child("Some artwork changed or couldn’t be verified. Refresh to review it again.");
+                }
+                if self.view.cells.iter().any(|c| matches!(c.preview, Preview::Pending)) {
+                    list = list.child("Checking saved artwork…");
+                }
+                if self.view.cells.iter().any(|c| matches!(c.preview, Preview::HandedOff)) {
+                    list = list.child("Open requested. Refresh to review the artwork again.");
+                }
             }
             let mut selected = None;
             for row in self.view.rows() {
@@ -562,7 +640,9 @@ pub mod native {
                         Preview::Pending => "Loading…",
                         Preview::Changed => "Refresh",
                         Preview::HandedOff => "Requested",
-                        Preview::Missing | Preview::Unreadable | Preview::Ready(_) => "No preview",
+                        Preview::Missing | Preview::Unreadable | Preview::Unavailable | Preview::Ready(_) => {
+                            "No preview"
+                        }
                     })
                 };
                 if row.can_open {
@@ -579,7 +659,7 @@ pub mod native {
                         .bg(rgb(if row.selected { 0x73313a } else { 0x222124 }))
                         .cursor_pointer()
                         .on_click(cx.listener(move |pane, _, _, cx| {
-                            if pane.view.select(&token) {
+                            if pane.view.select(&token) || pane.view.requires_review() {
                                 cx.notify();
                             }
                         }))
@@ -649,7 +729,7 @@ pub mod native {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::gallery_model::{Scope, Sort};
@@ -939,6 +1019,244 @@ mod tests {
             assert_eq!(fs::read(&doc)?, marker);
         }
         assert!(p.is_symlink());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reviewed_tests {
+    use super::*;
+    use crate::gallery_model::Sort;
+    use menrva_core::ArtworkStore;
+    use std::{
+        fs, io,
+        path::{Path, PathBuf},
+        sync::atomic::AtomicUsize,
+    };
+
+    struct Library(PathBuf);
+
+    impl Library {
+        fn new() -> io::Result<Self> {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "menrva-gpui-reviews-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root)?;
+            Ok(Self(root))
+        }
+        fn root(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+        fn add(&self, name: &str) -> io::Result<PathBuf> {
+            let path = self.0.join(name);
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("artwork.json"), br#"{"name":"Ink","document":{"width":16,"height":24}}"#)?;
+            Ok(path)
+        }
+        fn view(&self) -> GalleryView {
+            let mut view = GalleryView::reviewed_rows(self.root());
+            refresh(&mut view);
+            view
+        }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn refresh(view: &mut GalleryView) {
+        let listing = view.refresh().read();
+        assert!(view.publish(listing));
+    }
+
+    fn job(view: &mut GalleryView) -> io::Result<ThumbnailJob> {
+        view.next_thumbnail().ok_or_else(|| io::Error::other("missing document review"))
+    }
+
+    fn admit(view: &mut GalleryView) -> io::Result<RowToken> {
+        let reply = job(view)?.read();
+        let token = reply.token.clone();
+        assert!(view.publish_thumbnail(reply));
+        Ok(token)
+    }
+
+    fn replace_marker(member: &Path) -> io::Result<()> {
+        let marker = member.join("artwork.json");
+        let bytes = fs::read(&marker)?;
+        let modified = fs::metadata(&marker)?.modified()?;
+        fs::rename(&marker, member.join("old.json"))?;
+        fs::write(&marker, &bytes)?;
+        fs::File::options().write(true).open(&marker)?.set_modified(modified)?;
+        assert_eq!(fs::read(&marker)?, bytes);
+        assert_eq!(fs::metadata(&marker)?.modified()?, modified);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_defaults_to_reviewed_rows_and_rejects_a_file_as_the_root() -> io::Result<()> {
+        let root = Library::new()?;
+        let member = root.add("art")?;
+        let mut view = GalleryView::new(root.root());
+        assert!(view.requires_review());
+        refresh(&mut view);
+        assert_eq!(view.state(), State::Ready);
+        assert_eq!(view.rows().count(), 0);
+        admit(&mut view)?;
+        assert!(view.rows().any(|row| matches!(row.preview, Preview::Unavailable)));
+        let mut bad = GalleryView::new(member.join("artwork.json").to_string_lossy().into_owned());
+        refresh(&mut bad);
+        assert_eq!(bad.state(), State::Failed(Failure::RootUnavailable));
+        assert!(bad.next_thumbnail().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_page_pins_only_admitted_rows_and_preserves_the_actual_selection() -> io::Result<()> {
+        let root = Library::new()?;
+        for n in 0..=PAGE_ROWS {
+            root.add(&n.to_string())?;
+        }
+        fs::write(root.0.join("order.txt"), "0\n1\n2\n3\n4\n5\n6\n7\n8\n")?;
+        let mut view = root.view();
+        assert!(view.requires_review());
+        assert_eq!(view.count(), PAGE_ROWS + 1);
+        assert_eq!(view.rows().count(), 0);
+        assert!(!view.model.select(0));
+        let cancelled = job(&mut view)?;
+        assert!(view.next_thumbnail().is_none());
+        assert!(view.show_page(1));
+        assert!(cancelled.cancelled());
+        assert!(!view.publish_thumbnail(cancelled.read()));
+        let last = admit(&mut view)?;
+        assert!(view.select(&last));
+        let id = view.selected().cloned().ok_or_else(|| io::Error::other("lost selection"))?;
+        let pin = view.model.retained(&id).ok_or_else(|| io::Error::other("no retained receipt"))?;
+        assert_eq!(Path::new(pin.path()), root.0.join("8"));
+        assert!(view.show_page(0));
+        assert!(!view.select(&last));
+        for _ in 0..PAGE_ROWS {
+            admit(&mut view)?;
+        }
+        assert_eq!(view.rows().count(), PAGE_ROWS);
+        assert!(view.next_thumbnail().is_none());
+        assert!(view.rows().all(|r| !r.selected && !r.can_open && matches!(r.preview, Preview::Unavailable)));
+        assert!(view.set_filter(Filter { query: "absent".into(), ..Filter::default() }));
+        assert_eq!(view.state(), State::NoMatches);
+        assert_eq!(view.selected(), Some(&id));
+        assert!(view.set_filter(Filter { query: "INK".into(), sort: Sort::Title, ..Filter::default() }));
+        let pending = job(&mut view)?;
+        refresh(&mut view);
+        assert!(!view.publish_thumbnail(pending.read()));
+        assert_eq!(view.first(), PAGE_ROWS);
+        let current = admit(&mut view)?;
+        assert_eq!(view.selected(), Some(&id));
+        assert!(view.rows().any(|r| r.selected && r.can_open));
+        let active = view.model.retained(&id).ok_or_else(|| io::Error::other("replaced pin"))?;
+        assert!(Arc::ptr_eq(&active, &pin));
+        let request = view.take_open(&current).map_err(|_| io::Error::other("handoff"))?;
+        assert_eq!(request.reviewed_path(), Some(pin.path()));
+        assert!(view.take_open(&current).is_err());
+        assert_eq!(view.rows().count(), 0);
+        assert!(view.selected().is_none());
+        assert!(view.model.retained(&id).is_none());
+        assert!(view.set_filter(Filter::default()));
+        admit(&mut view)?;
+        assert!(!view.rows().any(|r| r.can_open));
+        Ok(())
+    }
+
+    #[test]
+    fn equal_bytes_and_mtime_cannot_rebind_a_hidden_review() -> io::Result<()> {
+        let root = Library::new()?;
+        let member = root.add("a")?;
+        let mut view = root.view();
+        let token = admit(&mut view)?;
+        assert!(view.select(&token));
+        let id = view.selected().cloned().ok_or_else(|| io::Error::other("no selected row"))?;
+        let held = view.model.retained(&id).ok_or_else(|| io::Error::other("no receipt"))?;
+        let store = ArtworkStore::for_reading(root.root());
+        assert!(held.still_current(&store));
+        assert!(view.set_filter(Filter { query: "missing".into(), ..Filter::default() }));
+        replace_marker(&member)?;
+        assert!(!held.still_current(&store));
+        assert!(view.set_filter(Filter::default()));
+        let recheck = job(&mut view)?;
+        assert!(recheck.retained.as_ref().is_some_and(|p| Arc::ptr_eq(p, &held)));
+        assert!(!view.publish_thumbnail(recheck.read()));
+        assert_eq!(view.rows().count(), 0);
+        assert!(view.take_open(&token).is_err());
+        refresh(&mut view);
+        assert!(view.selected().is_none());
+        let fresh = admit(&mut view)?;
+        assert!(!view.rows().any(|row| row.artwork.id() == &id || row.can_open));
+        assert!(view.select(&fresh));
+        Ok(())
+    }
+
+    #[test]
+    fn late_worker_and_click_cannot_approve_replacements() -> io::Result<()> {
+        let root = Library::new()?;
+        let member = root.add("item")?;
+        let mut view = root.view();
+        let waiting = job(&mut view)?.read();
+        replace_marker(&member)?;
+        assert!(!view.publish_thumbnail(waiting));
+        assert_eq!(view.rows().count(), 0);
+        refresh(&mut view);
+        let token = admit(&mut view)?;
+        let retired = root.0.join("retired");
+        fs::rename(&member, &retired)?;
+        fs::create_dir(&member)?;
+        fs::rename(retired.join("artwork.json"), member.join("artwork.json"))?;
+        assert!(!view.select(&token));
+        assert!(view.take_open(&token).is_err());
+        assert_eq!(view.rows().count(), 0);
+        assert!(view.selected().is_none());
+        refresh(&mut view);
+        let active = admit(&mut view)?;
+        assert!(view.select(&active));
+        let request = view.take_open(&active).map_err(|_| io::Error::other("expected current request"))?;
+        assert!(request.reviewed_path().is_some());
+        replace_marker(&member)?;
+        assert!(request.reviewed_path().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_reviews_do_not_require_preview_access_or_create_order_files() -> io::Result<()> {
+        let root = Library::new()?;
+        let member = root.add("art")?;
+        let marker = member.join("artwork.json");
+        let original = fs::read(&marker)?;
+        fs::create_dir(member.join("thumbnail.png"))?;
+        let mut view = root.view();
+        let before = job(&mut view)?;
+        let scan = view.refresh();
+        view.cancel_refresh();
+        assert!(!view.publish(scan.read()));
+        assert!(!view.publish_thumbnail(before.read()));
+        assert_eq!(view.state(), State::Failed(Failure::Cancelled));
+        refresh(&mut view);
+        let current = admit(&mut view)?;
+        assert!(view.select(&current));
+        assert!(view.rows().all(|row| row.can_open && matches!(row.preview, Preview::Unavailable)));
+        assert_eq!(fs::read(&marker)?, original);
+        assert!(member.join("thumbnail.png").is_dir());
+        assert!(!root.0.join("order.txt").exists());
+        let missing = root.0.join("absent");
+        let mut unavailable = GalleryView::reviewed_rows(missing.to_string_lossy().into_owned());
+        refresh(&mut unavailable);
+        #[cfg(unix)]
+        assert_eq!(unavailable.state(), State::Failed(Failure::Incomplete));
+        #[cfg(windows)]
+        assert_eq!(unavailable.state(), State::Failed(Failure::RootUnavailable));
+        assert!(!missing.exists());
         Ok(())
     }
 }

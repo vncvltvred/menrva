@@ -1,15 +1,16 @@
-//! Read-only Unix Gallery projection. The source of an ordinary open is a core Gallery
+//! Read-only Gallery projection. The source of an ordinary open is a core Gallery
 //! receipt, never a Finder row, preview, filename inferred from a title, or list offset.
 
 use menrva_core::{ArtworkStore, GalleryArtwork, GalleryArtworkReceipt, GalleryEntry};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::{
     collections::HashSet,
     fs,
-    os::unix::fs::MetadataExt,
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -41,6 +42,8 @@ pub struct Filter {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Failure {
+    #[cfg(windows)]
+    RootUnavailable,
     Incomplete,
     Changed,
     Cancelled,
@@ -56,30 +59,75 @@ pub enum State {
     Failed(Failure),
 }
 
+/// A fresh display key cannot grant access to an artwork. Only a still-current
+/// core receipt can retain a reviewed selection across cancellation or refresh.
+fn next_key() -> Result<usize, Failure> {
+    static KEY: AtomicUsize = AtomicUsize::new(1);
+    let mut key = KEY.load(Ordering::Relaxed);
+    loop {
+        let next = key.checked_add(1).ok_or(Failure::Changed)?;
+        match KEY.compare_exchange_weak(key, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(key),
+            Err(other) => key = other,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hold_root(root: &Path) -> Option<fs::File> {
+    use std::{
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+        path::{Component, Prefix},
+    };
+    // Drive syntax only. Reject device and UNC prefixes and ambiguous parent traversal.
+    let Some(Component::Prefix(prefix)) = root.components().next() else { return None };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        || root.components().any(|part| matches!(part, Component::ParentDir))
+    {
+        return None;
+    }
+    // Match core OrderDirectory. Retain a no-delete handle only while enumerating.
+    // FILE_LIST_DIRECTORY, SHARE_READ | SHARE_WRITE, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    let file = fs::File::options().access_mode(1).share_mode(3).custom_flags(0x0220_0000).open(root).ok()?;
+    let meta = file.metadata().ok()?;
+    (meta.is_dir() && meta.file_attributes() & 0x400 == 0).then_some(file)
+}
+
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Directory(u64, u64);
 
+#[cfg(unix)]
 fn directory(path: &Path) -> Option<Directory> {
     let m = fs::symlink_metadata(path).ok()?;
     (m.is_dir() && m.ino() != 0).then(|| Directory(m.dev(), m.ino()))
 }
 
-/// Logical identity survives changed titles/times, but not replacement of a directory.
+/// Unix tracks the directory through a rename of its displayed title. In
+/// reviewed-only mode a fresh offer gets a new key unless its selected receipt survived.
 /// It is never sufficient authority to open the artwork.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ArtworkId {
     path: Arc<str>,
+    offer: usize,
+    #[cfg(unix)]
     root: Directory,
+    #[cfg(unix)]
     member: Directory,
 }
 
 impl ArtworkId {
     /// Stable GPUI element key, independent of sorting and localized names.
     pub fn widget_key(&self) -> String {
-        format!("gallery-{}-{}-{}-{}", self.root.0, self.root.1, self.member.0, self.member.1)
+        #[cfg(unix)]
+        if self.offer == 0 {
+            return format!("gallery-{}-{}-{}-{}", self.root.0, self.root.1, self.member.0, self.member.1);
+        }
+        format!("gallery-offer-{}", self.offer)
     }
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stamp {
     device: u64,
@@ -89,6 +137,7 @@ pub(crate) struct Stamp {
     pub(crate) len: u64,
 }
 
+#[cfg(unix)]
 impl Stamp {
     pub(crate) fn file(m: fs::Metadata) -> Option<Self> {
         (m.is_file() && m.ino() != 0).then(|| Self {
@@ -108,6 +157,7 @@ impl Stamp {
 pub struct Entry {
     id: ArtworkId,
     shown: GalleryArtwork,
+    #[cfg(unix)]
     stamp: Stamp,
     title: String,
     folded: String,
@@ -157,6 +207,7 @@ impl Entry {
             })
     }
 
+    #[cfg(unix)]
     fn current(&self, root: &str) -> bool {
         let path = Path::new(&self.shown.dir);
         directory(Path::new(root)) == Some(self.id.root)
@@ -166,13 +217,27 @@ impl Entry {
 
     /// Worker-side review of the exact published Gallery entry. A changed name,
     /// same-path replacement or new document marker requires a new listing.
-    pub(crate) fn review(self: &Arc<Self>, root: &str) -> Option<OpenRequest> {
+    pub(crate) fn review(
+        self: &Arc<Self>,
+        root: &str,
+        retained: Option<Arc<GalleryArtworkReceipt>>,
+    ) -> Option<OpenRequest> {
+        #[cfg(unix)]
         if !self.current(root) {
             return None;
         }
         let store = ArtworkStore::for_reading(root.to_owned());
-        let receipt = store.capture_published_artwork_receipt(&self.shown.dir)?;
-        if receipt.artwork(&store).as_ref() != Some(&self.shown) || !self.current(root) {
+        // A selected, hidden row must never acquire a different receipt when
+        // the page is rebuilt. Keep the original even if all bytes match.
+        let receipt = match retained {
+            Some(held) => held,
+            None => Arc::new(store.capture_published_artwork_receipt(&self.shown.dir)?),
+        };
+        if receipt.artwork(&store).as_ref() != Some(&self.shown) {
+            return None;
+        }
+        #[cfg(unix)]
+        if !self.current(root) {
             return None;
         }
         Some(OpenRequest { store, receipt, entry: self.clone() })
@@ -184,7 +249,7 @@ impl Entry {
 /// This adapter never opens a CanvasSession or takes over history restoration.
 pub struct OpenRequest {
     store: Arc<ArtworkStore>,
-    receipt: GalleryArtworkReceipt,
+    receipt: Arc<GalleryArtworkReceipt>,
     entry: Arc<Entry>,
 }
 
@@ -194,13 +259,27 @@ impl OpenRequest {
     }
 
     pub fn reviewed_path(&self) -> Option<&str> {
-        (self.receipt.still_current(&self.store) && self.entry.current(&self.store.root())).then(|| self.receipt.path())
+        if !self.receipt.still_current(&self.store) {
+            return None;
+        }
+        #[cfg(unix)]
+        if !self.entry.current(&self.store.root()) {
+            return None;
+        }
+        Some(self.receipt.path())
     }
 }
 
-/// A single-use capture. Cancellation fences publication even while the core's
-/// synchronous list call is running. Never call read on the UI thread.
+#[derive(Clone)]
+struct Retained {
+    id: ArtworkId,
+    receipt: Arc<GalleryArtworkReceipt>,
+}
+
+/// Single-use worker scan. Cancellation fences publication during listing.
 pub struct Scan {
+    reviewed_only: bool,
+    selected: Option<Retained>,
     token: Arc<AtomicBool>,
     root: Arc<str>,
 }
@@ -223,8 +302,12 @@ impl Scan {
         if !root.is_absolute() {
             return Err(Failure::Incomplete);
         }
+        #[cfg(unix)]
         let owner = directory(root).ok_or(Failure::Incomplete)?;
-        let listing = ArtworkStore::for_reading(self.root.to_string()).list_with_status(None);
+        #[cfg(windows)]
+        let _held_root = hold_root(root).ok_or(Failure::RootUnavailable)?;
+        let store = ArtworkStore::for_reading(self.root.to_string());
+        let listing = store.list_with_status(None);
         active()?;
         if !listing.complete {
             return Err(Failure::Incomplete);
@@ -233,20 +316,45 @@ impl Scan {
         let mut seen = HashSet::new();
         let mut push = |shown: GalleryArtwork, stack: Option<Arc<Stack>>| {
             active()?;
-            let dir = Path::new(&shown.dir);
-            let id = ArtworkId {
-                path: Arc::from(shown.dir.as_str()),
-                root: owner,
-                member: directory(dir).ok_or(Failure::Changed)?,
-            };
-            if !seen.insert(id.clone()) {
+            let path: Arc<str> = Arc::from(shown.dir.as_str());
+            if !seen.insert(path.clone()) {
                 return Err(Failure::Changed);
             }
+            let offer =
+                if let Some(pin) = self.selected.as_ref().filter(|pin| {
+                    pin.receipt.path() == shown.dir && pin.receipt.artwork(&store).as_ref() == Some(&shown)
+                }) {
+                    pin.id.offer
+                } else if self.reviewed_only {
+                    next_key()?
+                } else {
+                    0
+                };
+            #[cfg(unix)]
+            let dir = Path::new(&shown.dir);
+            let id = ArtworkId {
+                path,
+                offer,
+                #[cfg(unix)]
+                root: owner,
+                #[cfg(unix)]
+                member: directory(dir).ok_or(Failure::Changed)?,
+            };
+            #[cfg(unix)]
             let stamp = Stamp::document(dir).ok_or(Failure::Changed)?;
             let title = shown.display_name();
             let folded = title.to_lowercase();
             let alias = (shown.name != title).then(|| shown.name.to_lowercase());
-            entries.push(Arc::new(Entry { id, shown, stamp, title, folded, alias, stack }));
+            entries.push(Arc::new(Entry {
+                id,
+                shown,
+                #[cfg(unix)]
+                stamp,
+                title,
+                folded,
+                alias,
+                stack,
+            }));
             Ok(())
         };
         for row in listing.entries {
@@ -261,6 +369,7 @@ impl Scan {
             }
         }
         active()?;
+        #[cfg(unix)]
         if directory(root) != Some(owner) {
             return Err(Failure::Changed);
         }
@@ -269,6 +378,8 @@ impl Scan {
 }
 
 pub struct GalleryModel {
+    reviewed_only: bool,
+    retained: Option<Retained>,
     root: Arc<str>,
     pending: Option<Arc<AtomicBool>>,
     state: State,
@@ -280,7 +391,15 @@ pub struct GalleryModel {
 
 impl GalleryModel {
     pub fn new(root: String) -> Self {
+        Self::with_policy(root, false)
+    }
+
+    /// Windows always requires an admitted receipt before a row is visible.
+    /// Unix can also use this mode to skip optional previews.
+    pub(crate) fn with_policy(root: String, reviewed_only: bool) -> Self {
         Self {
+            reviewed_only: reviewed_only || cfg!(windows),
+            retained: None,
             root: root.into(),
             pending: None,
             state: State::Idle,
@@ -311,7 +430,40 @@ impl GalleryModel {
         self.entries.get(*self.visible.get(at)?)
     }
 
+    pub fn requires_review(&self) -> bool {
+        self.reviewed_only
+    }
+
+    pub(crate) fn retained(&self, id: &ArtworkId) -> Option<Arc<GalleryArtworkReceipt>> {
+        self.retained.as_ref().filter(|p| &p.id == id).map(|p| p.receipt.clone())
+    }
+
+    pub(crate) fn select_row(&mut self, at: usize, review: Option<&OpenRequest>) -> bool {
+        if !self.reviewed_only {
+            return self.select(at);
+        }
+        let Some(request) = review else { return false };
+        if self.entry(at).is_none_or(|entry| entry.id() != request.id()) || request.reviewed_path().is_none() {
+            return false;
+        }
+        let id = request.id().clone();
+        self.retained = Some(Retained { id: id.clone(), receipt: request.receipt.clone() });
+        self.selected = Some(id);
+        true
+    }
+
+    /// A transferred receipt must not re-arm Open on a later filter change.
+    pub(crate) fn release_review(&mut self) {
+        if self.retained.take().is_some() {
+            self.selected = None;
+        }
+    }
+
+    /// An index alone cannot select a row in reviewed-only mode.
     pub fn select(&mut self, at: usize) -> bool {
+        if self.reviewed_only {
+            return false;
+        }
         let Some(entry) = self.entry(at) else { return false };
         self.selected = Some(entry.id.clone());
         true
@@ -324,7 +476,7 @@ impl GalleryModel {
         self.entries.clear();
         let token = Arc::new(AtomicBool::new(false));
         self.pending = Some(token.clone());
-        Scan { token, root: self.root.clone() }
+        Scan { token, root: self.root.clone(), reviewed_only: self.reviewed_only, selected: self.retained.clone() }
     }
 
     pub fn cancel(&mut self) {
@@ -344,6 +496,7 @@ impl GalleryModel {
                 self.entries = entries;
                 if self.selected.as_ref().is_some_and(|id| !self.entries.iter().any(|row| row.id() == id)) {
                     self.selected = None;
+                    self.retained = None;
                 }
                 self.rebuild();
             }
