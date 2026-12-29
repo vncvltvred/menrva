@@ -240,10 +240,13 @@ fn source_texture(ctx: &Context, s: &ScientificSnapshot) -> TextureHandle {
     ctx.load_texture("scientific original snapshot", pic, TextureOptions::LINEAR)
 }
 fn texture_plane(ctx: &Context, name: &str, level: &Level, values: impl Fn(usize) -> f32) -> TextureHandle {
+    texture_plane_encoded(ctx, name, level, |i| gray(values(i)))
+}
+fn texture_plane_encoded(ctx: &Context, name: &str, level: &Level, values: impl Fn(usize) -> u8) -> TextureHandle {
     let n = level.width as usize * level.height as usize;
     let pixels = (0..n)
         .map(|i| {
-            let v = gray(values(i));
+            let v = values(i);
             let a = coverage(level.coverage.get(i).copied().unwrap_or(0.));
             // Missing coverage is transparent, never black data.
             Color32::from_rgba_unmultiplied(v, v, v, a)
@@ -255,6 +258,44 @@ fn texture_plane(ctx: &Context, name: &str, level: &Level, values: impl Fn(usize
         TextureOptions::NEAREST,
     )
 }
+const BAND_TEXTURE_NAME: &str = "scientific value intervals"; // i18n: literal — internal texture label.
+#[cfg(test)]
+std::thread_local! {
+    static BAND_GRAY_ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+fn band_gray(y: f32) -> u8 {
+    #[cfg(test)]
+    BAND_GRAY_ENCODINGS.with(|n| n.set(n.get() + 1));
+    gray(y)
+}
+fn band_texture_uncached(ctx: &Context, level: &Level, report: &Report) -> TextureHandle {
+    texture_plane_encoded(ctx, BAND_TEXTURE_NAME, level, |n| {
+        band_gray(
+            report
+                .band_indices
+                .get(n)
+                .and_then(|&idx| report.bands.get(usize::from(idx)))
+                .map_or(0., |b| (b.lower + b.upper) * 0.5),
+        )
+    })
+}
+fn band_texture(ctx: &Context, level: &Level, report: &Report) -> TextureHandle {
+    // Analysis admits at most MAX_BAND_CUTS+1 bands. Preserve the former
+    // defensive projection rather than truncate an impossible larger report.
+    let mut encoded = [0u8; analysis::MAX_BAND_CUTS + 1];
+    let Some(codes) = encoded.get_mut(..report.bands.len()) else {
+        return band_texture_uncached(ctx, level, report);
+    };
+    for (code, b) in codes.iter_mut().zip(&report.bands) {
+        *code = band_gray((b.lower + b.upper) * 0.5);
+    }
+    // The index came from unrounded owner luminance, never the display Y.
+    // Absent/unknown indices keep exactly the former encoded gray(0)=0
+    // fallback. Coverage and nearest sampling are independent of band ID.
+    texture_plane_encoded(ctx, BAND_TEXTURE_NAME, level, |i| {
+        report.band_indices.get(i).and_then(|&idx| codes.get(usize::from(idx))).copied().unwrap_or(0)
+    })
+}
 struct Textures {
     original: TextureHandle,
     scales: Vec<TextureHandle>,
@@ -265,6 +306,9 @@ struct Textures {
 }
 impl Textures {
     fn of(ctx: &Context, w: &Work) -> Self {
+        Self::of_with_band(ctx, w, band_texture)
+    }
+    fn of_with_band(ctx: &Context, w: &Work, bands: impl FnOnce(&Context, &Level, &Report) -> TextureHandle) -> Self {
         let original = source_texture(ctx, &w.snapshot);
         let mut t = Self { original, scales: Vec::new(), bands: None, luma: None, chroma: None, max_chroma: 0. };
         let Ok(report) = &w.data.full else {
@@ -276,13 +320,7 @@ impl Textures {
             }));
         }
         if let Some(z) = report.levels.first() {
-            t.bands = Some(texture_plane(ctx, "scientific value intervals", z, |n| {
-                report
-                    .band_indices
-                    .get(n)
-                    .and_then(|&idx| report.bands.get(usize::from(idx)))
-                    .map_or(0., |b| (b.lower + b.upper) * 0.5)
-            }));
+            t.bands = Some(bands(ctx, z, report));
             t.luma = Some(texture_plane(ctx, "scientific luminance edges", z, |n| {
                 z.luma_edge.get(n).copied().unwrap_or(0.)
             }));
@@ -1215,43 +1253,233 @@ mod tests {
         assert_eq!(custom_cuts(".1,.3,.8"), Some(vec![0.1, 0.3, 0.8]));
         assert_eq!(gray(0.5), 188);
     }
+    fn paired_band_images(work: &Work, expected_conversions: [usize; 2]) -> std::sync::Arc<ColorImage> {
+        let outputs: [(egui::FullOutput, egui::TextureId, usize, Textures); 2] = std::array::from_fn(|i| {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+            let mut textures = None;
+            BAND_GRAY_ENCODINGS.with(|n| n.set(0));
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                textures = Some(if i == 0 {
+                    Textures::of_with_band(ui.ctx(), work, band_texture_uncached)
+                } else {
+                    Textures::of(ui.ctx(), work)
+                });
+            });
+            let textures = textures.unwrap();
+            let id = textures.bands.as_ref().unwrap().id();
+            (out, id, BAND_GRAY_ENCODINGS.with(std::cell::Cell::get), textures)
+        });
+        let [(mut old, old_id, former_count, _old_owner), (mut now, new_id, new_count, _new_owner)] = outputs;
+        assert_eq!([former_count, new_count], expected_conversions);
+        assert_eq!(old_id, new_id);
+        // Every source/scaled/edge and band texture is exactly the former
+        // native image delta, with the same order, alpha and filters.
+        assert_eq!(old.textures_delta, now.textures_delta);
+        let delta = &now.textures_delta.set[&new_id];
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].options, TextureOptions::NEAREST);
+        assert!(delta[0].is_whole());
+        let egui::ImageData::Color(image) = &delta[0].image;
+        let shared = std::sync::Arc::clone(image);
+        old.textures_delta.clear();
+        now.textures_delta.clear();
+        shared
+    }
+
     #[test]
     fn scientific_atelier_actual_band_texture_agrees_with_unrounded_report() {
         let session = CanvasSession::new(4, 4);
-        let image =
-            image::RgbaImage::from_raw(3, 1, vec![128, 128, 128, 255, 129, 129, 129, 255, 199, 5, 229, 0]).unwrap();
+        let bytes = vec![128, 128, 128, 255, 129, 129, 129, 255, 128, 128, 128, 127, 129, 129, 129, 1, 199, 5, 229, 0];
+        let image = image::RgbaImage::from_raw(5, 1, bytes.clone()).unwrap();
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
         session.set_reference_picture(png.into_inner());
         let snapshot = Arc::new(session.scientific_snapshot(ScientificSource::Reference(0)).unwrap());
+        assert_eq!(snapshot.pixels.rgba, bytes);
         let cut = 0.2158605_f32;
         let config = Config { cuts: vec![cut], ..Config::default() };
         let data = compute(&snapshot, &config);
         let report = data.full.as_ref().unwrap();
         assert_eq!(report.levels[0].luminance[0], cut);
-        assert_eq!(report.band_indices, [0, 1, 255]);
-        assert_eq!(report.bands.iter().map(|b| b.count).collect::<Vec<_>>(), [1, 1]);
-        let work = Work { snapshot, data };
-        let ctx = Context::default();
-        let mut textures = None;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            textures = Some(Textures::of(ui.ctx(), &work));
-        });
-        let textures = textures.unwrap();
-        let id = textures.bands.as_ref().unwrap().id();
-        let (_, deltas) = output.textures_delta.set.iter().find(|(i, _)| **i == id).unwrap();
-        let egui::ImageData::Color(texels) = &deltas.first().unwrap().image;
-        let expected =
-            [Color32::from_gray(gray(cut * 0.5)), Color32::from_gray(gray((cut + 1.) * 0.5)), Color32::TRANSPARENT];
-        let actual_size = texels.size;
-        let actual_texels = texels.pixels.clone();
-        output.textures_delta.clear();
-        assert_eq!(actual_size, [3, 1]);
+        assert_eq!(report.levels[0].luminance[2], cut);
+        assert_eq!(report.band_indices, [0, 1, 0, 1, 255]);
+        assert_eq!(report.bands.iter().map(|b| b.count).collect::<Vec<_>>(), [2, 2]);
+        assert_eq!(report.bands.iter().map(|b| b.weight).collect::<Vec<_>>(), [382, 256]);
+        let work = Work { snapshot: Arc::clone(&snapshot), data };
+        let actual = paired_band_images(&work, [5, 2]);
+        let low = gray(cut * 0.5);
+        let high = gray((cut + 1.) * 0.5);
+        let expected = [
+            Color32::from_gray(low),
+            Color32::from_gray(high),
+            Color32::from_rgba_unmultiplied(low, low, low, 127),
+            Color32::from_rgba_unmultiplied(high, high, high, 1),
+            Color32::TRANSPARENT,
+        ];
+        assert_eq!(actual.size, [5, 1]);
         assert_eq!(
-            actual_texels.as_slice(),
+            actual.pixels.as_slice(),
             expected.as_slice(),
-            "native palette-band texture must use exact owner id, not rounded source Y"
+            "native band texture uses exact unrounded interval ID and original coverage"
         );
+
+        // Explicit composite policy still uses actual analysis indices and
+        // full resulting coverage. No RGB or alpha reinterpretation.
+        let config = Config { neutral: Some(37), ..config };
+        let data = compute(&snapshot, &config);
+        let report = data.full.as_ref().unwrap();
+        assert!(report.band_indices.iter().all(|&b| b < 2));
+        assert!(report.levels[0].coverage.iter().all(|&a| a == 1.));
+        let actual = paired_band_images(&Work { snapshot: Arc::clone(&snapshot), data }, [5, 2]);
+        assert!(actual.pixels.iter().all(|c| c.a() == 255));
+        let data = compute(&snapshot, &Config { cuts: vec![], ..config });
+        assert!(data.full.as_ref().unwrap().band_indices.iter().all(|&b| b == 0));
+        let actual = paired_band_images(&Work { snapshot, data }, [5, 1]);
+        assert!(actual.pixels.iter().all(|c| *c == Color32::from_gray(gray(0.5))));
+    }
+
+    #[test]
+    fn native_scientific_max_band_texture_encodes_each_midpoint_once_and_keeps_exact_alpha_and_fallback() {
+        let session = CanvasSession::new(4, 4);
+        let side = analysis::MAX_ROI_SIDE;
+        assert_eq!(side, 512);
+        let n = (side * side) as usize;
+        let rgba = (0..n)
+            .flat_map(|i| {
+                let v = i as u8;
+                let alpha = [255, 127, 1, 0, 64][(i / 256) % 5];
+                [v, v, v, alpha]
+            })
+            .collect::<Vec<_>>();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_raw(side, side, rgba.clone())
+            .unwrap()
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        session.set_reference_picture(png.into_inner());
+        let before =
+            (session.edits(), session.color(), session.layers(), session.current_brush(), session.reference_picture());
+        let snapshot = Arc::new(session.scientific_snapshot(ScientificSource::Reference(0)).unwrap());
+        assert_eq!([snapshot.pixels.width, snapshot.pixels.height], [side; 2]);
+        assert_eq!(snapshot.pixels.rgba, rgba);
+        let mut cuts = equal_cuts(16);
+        let cut = 0.2158605_f32;
+        cuts[3] = cut;
+        assert_eq!(cuts.len(), analysis::MAX_BAND_CUTS);
+        let config = Config { cuts: cuts.clone(), ..Config::default() };
+        let data = compute(&snapshot, &config);
+        let work = Work { snapshot, data };
+        let report = work.data.full.as_ref().unwrap();
+        assert_eq!(report.bands.len(), 16);
+        assert!(report.bands.iter().all(|band| band.count > 0));
+        assert_eq!(report.levels[0].luminance[128].to_bits(), cut.to_bits());
+        assert_eq!(report.band_indices[128], 3);
+        assert_eq!(report.band_indices[129], 4);
+        assert_eq!(report.band_indices[256 + 128], 3);
+        assert_eq!(report.band_indices[512 + 129], 4);
+        assert_eq!(report.band_indices[768 + 128], 255);
+        assert_eq!(coverage(report.levels[0].coverage[256 + 128]), 127);
+        assert_eq!(coverage(report.levels[0].coverage[512 + 129]), 1);
+        assert_eq!(coverage(report.levels[0].coverage[768 + 128]), 0);
+        for (i, band) in report.bands.iter().enumerate() {
+            assert_eq!(band.lower.to_bits(), if i == 0 { 0.0_f32.to_bits() } else { cuts[i - 1].to_bits() });
+            assert_eq!(band.upper.to_bits(), if i == cuts.len() { 1.0_f32.to_bits() } else { cuts[i].to_bits() });
+        }
+        let actual = paired_band_images(&work, [262_144, 16]);
+        assert_eq!(actual.size, [side as usize; 2]);
+        for (i, &texel) in actual.pixels.iter().enumerate() {
+            let v =
+                report.bands.get(usize::from(report.band_indices[i])).map_or(0, |b| gray((b.lower + b.upper) * 0.5));
+            assert_eq!(texel, Color32::from_rgba_unmultiplied(v, v, v, rgba[i * 4 + 3]));
+        }
+        assert_eq!(
+            (session.edits(), session.color(), session.layers(), session.current_brush(), session.reference_picture()),
+            before
+        );
+
+        // Defensive fallbacks are internal fixture-only edits of a report
+        // copy, not fabricated source pixels. A missing/foreign band ID
+        // retains its actual coverage and encoded black fallback exactly.
+        let opts = AnalysisOptions {
+            roi: Region { x: 0, y: 0, width: 4, height: 1 },
+            alpha: AlphaPolicy::ExcludeTransparent,
+            bands: vec![cut],
+        };
+        let mut invalid = analysis::analyze(
+            4,
+            1,
+            &[128, 128, 128, 127, 129, 129, 129, 255, 129, 129, 129, 1, 128, 128, 128, 255],
+            Encoding::SrgbStraightRgba8,
+            &opts,
+        )
+        .unwrap();
+        invalid.band_indices[0] = 254;
+        invalid.band_indices[1] = 255;
+        invalid.band_indices.truncate(3);
+        invalid.levels[0].coverage.truncate(3);
+        let compare = |r: &Report, calls: [usize; 2]| {
+            let level = r.levels.first().unwrap();
+            let output: [(egui::FullOutput, egui::TextureId, usize, TextureHandle); 2] = std::array::from_fn(|i| {
+                let ctx = Context::default();
+                ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+                let mut texture = None;
+                BAND_GRAY_ENCODINGS.with(|n| n.set(0));
+                let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    texture = Some(if i == 0 {
+                        band_texture_uncached(ui.ctx(), level, r)
+                    } else {
+                        band_texture(ui.ctx(), level, r)
+                    });
+                });
+                let texture = texture.unwrap();
+                (out, texture.id(), BAND_GRAY_ENCODINGS.with(std::cell::Cell::get), texture)
+            });
+            let [(old, a, ac, _a), (now, b, bc, _b)] = output;
+            assert_eq!([ac, bc], calls);
+            assert_eq!(a, b);
+            assert_eq!(old.textures_delta, now.textures_delta);
+            let egui::ImageData::Color(image) = &now.textures_delta.set[&b][0].image;
+            std::sync::Arc::clone(image)
+        };
+        let texels = compare(&invalid, [4, 2]);
+        assert_eq!(
+            texels.pixels,
+            [
+                Color32::from_rgba_unmultiplied(0, 0, 0, 127),
+                Color32::BLACK,
+                Color32::from_rgba_unmultiplied(
+                    gray((cut + 1.) * 0.5),
+                    gray((cut + 1.) * 0.5),
+                    gray((cut + 1.) * 0.5),
+                    1
+                ),
+                Color32::TRANSPARENT
+            ]
+        );
+        assert_eq!(gray(0.), 0);
+        let saved_bands = std::mem::take(&mut invalid.bands);
+        let absent = compare(&invalid, [4, 0]);
+        assert_eq!(
+            absent.pixels,
+            [
+                Color32::from_rgba_unmultiplied(0, 0, 0, 127),
+                Color32::BLACK,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 1),
+                Color32::TRANSPARENT
+            ]
+        );
+        invalid.bands = saved_bands;
+        // This cannot be admitted by the actual analysis limit, but the
+        // old defensive projection remains exact, rather than silently
+        // excluding a forged above-bound report's otherwise present band.
+        while invalid.bands.len() <= analysis::MAX_BAND_CUTS + 1 {
+            invalid.bands.push(analysis::Band { lower: 0.2, upper: 0.8, count: 0, weight: 0 });
+        }
+        invalid.band_indices[0] = 16;
+        let texels = compare(&invalid, [4, 4]);
+        assert_eq!(texels.pixels[0], Color32::from_rgba_unmultiplied(gray(0.5), gray(0.5), gray(0.5), 127));
+        eprintln!("NATIVE SCIENTIFIC MAX 512X512 TEXTURE EXACT ALPHA AND 16 SHARED BAND MIDPOINT ENCODINGS EXECUTED");
     }
     #[test]
     fn scientific_atelier_reference_tab_is_independent_and_reachable() {
