@@ -19,3 +19,5 @@ pub mod command_palette_model;
 pub mod layout;
 
 pub mod workspace_prefs;
+
+pub mod layers_panel;
