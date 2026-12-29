@@ -122,3 +122,6 @@ pub mod panel_focus_contribution;
 pub mod selection_tool_focus;
 
 pub mod layer_focus_bridge;
+
+#[cfg(feature = "core-adapter")]
+pub mod paint_study_worker;
