@@ -358,6 +358,52 @@ pub enum ViewError {
     Detached,
 }
 
+/// One successful image paint, sampled synchronously in its GPUI callback.
+/// A repaint can change the mask without changing the ticket. This record
+/// describes only that call. It grants no input or presentation authority.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PaintObservation {
+    pub receipt: crate::staging::RenderReceipt,
+    pub window: gpui::WindowId,
+    pub geometry: Geometry,
+    /// Platform report for the window as a whole, independent of the image.
+    pub window_visibility: gpui::WindowVisibility,
+    /// Intersection with the active GPUI content mask in device pixels.
+    /// An empty rectangle means clipped out. None means indeterminate.
+    /// Nonempty bounds cannot establish opacity, occlusion or compositor delivery.
+    pub mask_overlap: Option<Bounds<gpui::ScaledPixels>>,
+}
+
+// GPUI 0.3.0 paint_image first intersects the two supplied bounds, even
+// when identical. Its sprite has the identity transform. Window::snap_bounds
+// rounds ties toward zero, while cover_bounds expands nonempty masks outward.
+fn mask_overlap(bounds: Bounds<f32>, mask: Bounds<f32>, scale: f32) -> Option<Bounds<f32>> {
+    let finite = |b: Bounds<f32>| {
+        [b.left(), b.top(), b.right(), b.bottom(), b.size.width, b.size.height].into_iter().all(f32::is_finite)
+    };
+    if !scale.is_finite() || scale <= 0. || !finite(bounds) || !finite(mask) {
+        return None;
+    }
+    let image = bounds.intersect(&bounds);
+    if image.is_empty() {
+        return Some(Bounds::default());
+    }
+    let round = |v: f32| (v.abs() - 0.5).ceil().copysign(v);
+    let snap = |b: Bounds<f32>, near: fn(f32) -> f32, far: fn(f32) -> f32| {
+        let start = gpui::point(near(b.left() * scale), near(b.top() * scale));
+        let end = if b.is_empty() {
+            start
+        } else {
+            gpui::point(far(b.right() * scale).max(start.x), far(b.bottom() * scale).max(start.y))
+        };
+        Bounds::from_corners(start, end)
+    };
+    let sprite = snap(image, round, round);
+    let cover = snap(mask, f32::floor, f32::ceil);
+    (finite(sprite) && finite(cover)).then(|| sprite.intersect(&cover))
+}
+
 pub struct NativeViewport {
     publisher: FramePublisher<CanvasSession, Arc<RenderImage>>,
     binding: Option<Binding>,
@@ -494,6 +540,30 @@ impl NativeViewport {
         self.publisher.acknowledged()
     }
 
+    /// Opt-in diagnostic entry point for the same paint. Call once in place
+    /// of paint. No observation survives here for later callbacks to reuse.
+    pub fn paint_observed(
+        &mut self,
+        window: &mut Window,
+        bounds: Bounds<Pixels>,
+    ) -> Result<Option<PaintObservation>, ViewError> {
+        let Some(ticket) = self.paint(window, bounds)? else { return Ok(None) };
+        let receipt = self
+            .acknowledged_receipt()
+            .filter(|r| r.ticket == ticket)
+            .ok_or_else(|| ViewError::Scene("missing matching draw receipt".into()))?;
+        let geometry = self.publisher.geometry().ok_or(ViewError::Moved)?;
+        let overlap =
+            mask_overlap(bounds.map(f32::from), window.content_mask().bounds.map(f32::from), geometry.display_scale());
+        Ok(Some(PaintObservation {
+            receipt,
+            window: window.window_handle().window_id(),
+            geometry,
+            window_visibility: window.visibility(),
+            mask_overlap: overlap.map(|area| area.map(gpui::ScaledPixels)),
+        }))
+    }
+
     /// Call once from a GPUI paint callback, without extra scaling or tint.
     /// The atlas takes its own upload bytes. Request eviction as soon as the
     /// image is no longer in a rendered or next scene.
@@ -532,6 +602,23 @@ mod tests {
         }
         assert_eq!(geometry((0., 0.), (f32::NAN, 2.), 1., LIMITS), Err(GeometryError::Invalid));
         assert_eq!(geometry((0., 0.), (8193., 2.), 1., LIMITS), Err(GeometryError::TooLarge));
+        Ok(())
+    }
+
+    #[test]
+    fn mask_overlap_distinguishes_culling_from_a_single_device_pixel() -> Result<(), String> {
+        let rect = |x, y, w, h| Bounds::new(gpui::point(x, y), gpui::size(w, h));
+        let image = rect(1., 1., 4., 4.);
+        let overlap = |mask| mask_overlap(image, mask, 1.5).ok_or("invalid clip");
+        // The image snaps to [1, 7) on both axes. A touching mask is empty.
+        assert!(overlap(rect(5., 1., 2., 4.))?.is_empty());
+        assert!(overlap(rect(1., 5., 4., 2.))?.is_empty());
+        assert!(overlap(rect(2.25, 2.25, 0., 1.))?.is_empty());
+        assert!(overlap(rect(2.25, 2.25, 1., -0.5))?.is_empty());
+        assert_eq!(overlap(rect(4.5, 4.5, 1., 1.))?, rect(6., 6., 1., 1.));
+        assert_eq!(overlap(image)?, rect(1., 1., 6., 6.));
+        assert!(mask_overlap(image, rect(f32::NAN, 0., 3., 4.), 1.).is_none());
+        assert!(mask_overlap(image, image, f32::MAX).is_none());
         Ok(())
     }
 
