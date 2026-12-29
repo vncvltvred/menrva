@@ -45,3 +45,5 @@ pub mod parity_fixtures;
 pub mod native_focus;
 
 pub mod studio_toolbar;
+
+pub mod platform_services;
