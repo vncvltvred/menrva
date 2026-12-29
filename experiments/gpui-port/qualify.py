@@ -17,6 +17,8 @@ FEATURE_EDGES = {
     "core-adapter": {"dep:menrva-core", "dep:image", "dep:png", "dep:rustix"},
     "native-viewport": {"core-adapter", "dep:menrva-engine", "dep:menrva-gpu", "dep:image"},
     "gpui-input": set(),
+    "native-window-handle": {"dep:raw-window-handle"},
+    "x11-tablet": {"native-window-handle", "dep:x11rb"},
     "wayland-tablet": {"dep:wayland-protocols"},
 }
 # Version, target, optional, defaults and requested features on the direct dependency.
@@ -25,6 +27,8 @@ PINS = {
     "unicode-segmentation": ("1.13.3", None, False, True, set()),
     "png": ("0.18.1", "cfg(unix)", True, True, set()),
     "rustix": ("1.1.5", "cfg(unix)", True, False, {"std", "fs"}),
+    "raw-window-handle": ("0.6.2", None, True, True, set()),
+    "x11rb": ("0.13.2", 'cfg(target_os = "linux")', True, True, {"xinput"}),
     "wayland-protocols": ("0.32.13", 'cfg(target_os = "linux")', True, True,
                           {"client", "staging", "unstable"}),
 }
@@ -100,6 +104,8 @@ def inspect_graph(data, packages, requested, host, cfg):
     expected = set(requested)
     if viewport:
         expected.add("core-adapter")
+    if "x11-tablet" in requested:
+        expected.add("native-window-handle")
     require(set(root["features"]) == expected, "unexpected feature activation")
     enabled = "core-adapter" in expected
     # GPUI and the core can pull in the same crates transitively even with a direct gate off.
@@ -113,6 +119,8 @@ def inspect_graph(data, packages, requested, host, cfg):
         "png": enabled and "unix" in cfg,
         "rustix": enabled and "unix" in cfg,
         "wayland-protocols": "wayland-tablet" in expected and 'target_os="linux"' in cfg,
+        "raw-window-handle": "native-window-handle" in expected,
+        "x11rb": "x11-tablet" in expected and 'target_os="linux"' in cfg,
         "unicode-segmentation": True,
     }
     for name, active in gates.items():
@@ -171,7 +179,9 @@ def main():
     cases = [(), ("core-adapter",)]
     if args.mode == "graph":
         cases += [("native-viewport",), ("gpui-input",), ("wayland-tablet",),
-                  ("native-viewport", "gpui-input", "wayland-tablet")]
+                  ("native-window-handle",), ("x11-tablet",),
+                  ("native-viewport", "gpui-input", "wayland-tablet"),
+                  ("native-viewport", "gpui-input", "wayland-tablet", "x11-tablet")]
     for requested in cases:
         command = ["cargo", "metadata", "--manifest-path", manifest, "--frozen", "--format-version", "1"]
         command += ["--filter-platform", host] if args.mode == "graph" else ["--no-deps"]

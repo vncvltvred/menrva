@@ -11,7 +11,7 @@ Both [gpui](https://docs.rs/gpui/0.3.0/gpui/) and [gpui_platform](https://docs.r
 * Use the experiment’s Cargo.lock in review and native runs. Preserve the root lockfile byte for byte. For an intentional dependency change, update only the relevant packages with this manifest, review registry checksums, licenses, yanked versions, feature and compiler drift, then repeat the host matrix. Avoid regenerating on each machine. Never insert a root workspace member, GPUI patch override, local cache path or upstream branch override.
 * This package requires Rust 1.100 or later. Use the [upstream 1.100.0 toolchain](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/rust-toolchain.toml) with rustfmt and Clippy for reproducible checks. GPUI 0.3.0 uses [str::trim_prefix](https://doc.rust-lang.org/stable/std/primitive.str.html#method.trim_prefix) in its debug inspector macros and Linux display backend. That API became stable in Rust 1.100.0. Record `rustc -Vv` and `cargo -V` for each batch.
 
-The graph check distinguishes direct dependencies from transitive ones. The default shell includes the Unicode segmenter for text editing. The core adapter adds the shared image package and, on Unix, PNG and rustix for Gallery. The native viewport activates the adapter and adds direct access to the existing engine and GPU. GPUI input and the Linux tablet protocol can be enabled independently. These feature checks establish dependency reachability only.
+The graph check distinguishes direct dependencies from transitive ones. The default shell includes the Unicode segmenter for text editing. The core adapter adds the shared image package and, on Unix, PNG and rustix for Gallery. The native viewport activates the adapter and adds direct access to the existing engine and GPU. GPUI input, the Wayland tablet protocol and native window handles can be enabled independently. The X11 tablet feature enables native window handles and adds x11rb with XInput on Linux. A handle alone cannot establish tablet support. These feature checks establish dependency reachability only.
 
 ## Platform preparation
 
@@ -42,7 +42,9 @@ host=$(rustc -Vv | sed -n 's/^host: //p')
 test -n "$host"
 cargo fetch --manifest-path "$manifest" --locked --target "$host"
 python3 experiments/gpui-port/qualify.py graph
-for mode in default core-adapter native-viewport gpui-input wayland-tablet native-viewport,gpui-input,wayland-tablet
+for mode in default core-adapter native-viewport gpui-input wayland-tablet \
+    native-window-handle x11-tablet native-viewport,gpui-input,wayland-tablet \
+    native-viewport,gpui-input,wayland-tablet,x11-tablet
 do
     flags=()
     if [[ "$mode" != default ]]; then
@@ -62,7 +64,7 @@ Use the [documented launch](README.md) on a graphical host. Close each window be
 ```sh
 cargo run --manifest-path experiments/gpui-port/Cargo.toml --frozen --jobs 1
 cargo run --manifest-path experiments/gpui-port/Cargo.toml --frozen --jobs 1 --features core-adapter
-cargo run --manifest-path experiments/gpui-port/Cargo.toml --frozen --jobs 1 --features native-viewport,gpui-input,wayland-tablet
+cargo run --manifest-path experiments/gpui-port/Cargo.toml --frozen --jobs 1 --features native-viewport,gpui-input,wayland-tablet,x11-tablet
 ```
 
 ## Acceptance record

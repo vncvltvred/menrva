@@ -3362,9 +3362,11 @@ dependencies = [
  "menrva-engine",
  "menrva-gpu",
  "png",
+ "raw-window-handle",
  "rustix",
  "unicode-segmentation",
  "wayland-protocols",
+ "x11rb",
 ]
 
 [[package]]
