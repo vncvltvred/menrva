@@ -113,3 +113,6 @@ pub mod studio_action_host;
 pub mod selection_tool_view;
 
 pub mod workspace_pointer_owner;
+
+#[cfg(feature = "core-adapter")]
+pub mod gallery_open_bridge;
