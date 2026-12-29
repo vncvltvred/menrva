@@ -451,6 +451,102 @@ fn they_are_saved_beside_the_layers_and_come_back_with_no_plugin_to_show_them() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn native_board_save_refuses_foreign_picture_before_releasing_authoritative_bytes_and_retry_keeps_undo() {
+    let _one = crate::storage::simulated::ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::storage::simulated::fresh();
+    let stage = Stage::new("exact-board-picture-receipt").unwrap();
+    let dir = folder("exact-board-picture-artwork");
+    let path = dir.to_string_lossy().into_owned();
+    stage.s.save(path.clone()).unwrap();
+    let marker = dir.join("artwork.json");
+    let old_document = std::fs::read(&marker).unwrap();
+    let a = stage.lay([40, 40], RED, [-60.0, 0.0]);
+    let b = stage.lay([20, 20], BLUE, [120.0, 50.0]);
+    let (red_id, blue_id) = {
+        let (pictures, _) = stage.s.board_pictures();
+        let file = |id| pictures.iter().find(|p| p.id == id).unwrap().file;
+        (file(a), file(b))
+    };
+    let bytes = |id| {
+        let st = stage.s.shared.lock();
+        match st.board.files.get(&id).unwrap() {
+            Held::Bytes(bytes) => Arc::clone(bytes),
+            Held::File(_) => panic!("the authoritative imported bytes have been released"),
+        }
+    };
+    let red = bytes(red_id);
+    let blue = bytes(blue_id);
+    let red_path = picture_path(&dir, red_id);
+    let blue_path = picture_path(&dir, blue_id);
+    // A valid different, same-dimension encoded image at the red hash's
+    // expected name is not the red in-memory picture.
+    let foreign = png(40, 40, BLUE);
+    assert_ne!(crate::project::pixels_hash(&foreign), red_id);
+    std::fs::write(&red_path, &foreign).unwrap();
+    // Exact reusable existing bytes for a picture now retained only by undo.
+    std::fs::write(&blue_path, blue.as_slice()).unwrap();
+    stage.call("pictures.remove", json!({ "id": b }));
+    let kept = stage.s.board_pictures().0;
+    assert_eq!(kept.len(), 1);
+    #[cfg(unix)]
+    let blue_inode = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(&blue_path).unwrap().ino()
+    };
+
+    let fail_and_check = || {
+        assert_eq!(std::fs::read(&marker).unwrap(), old_document);
+        assert_eq!(std::fs::read(&red_path).unwrap(), foreign);
+        assert_eq!(std::fs::read(&blue_path).unwrap(), *blue);
+        assert!(Arc::ptr_eq(&bytes(red_id), &red));
+        assert!(Arc::ptr_eq(&bytes(blue_id), &blue));
+        assert_eq!(stage.s.board_png(a).unwrap(), *red);
+        assert_eq!(stage.s.board_pictures().0, kept);
+    };
+    assert!(stage.s.save(path.clone()).is_err());
+    fail_and_check();
+
+    // Also exercise an actual arrival after the numeric staged red file
+    // was encoded but before any artwork member was published.
+    std::fs::remove_file(&red_path).unwrap();
+    let late = red_path.clone();
+    let late_bytes = foreign.clone();
+    let failed = crate::project::with_before_artwork_flush(
+        move || std::fs::write(late, late_bytes).unwrap(),
+        || stage.s.save(path.clone()),
+    );
+    assert!(failed.is_err());
+    fail_and_check();
+    std::fs::remove_file(&red_path).unwrap();
+
+    stage.s.save(path.clone()).unwrap();
+    assert_eq!(std::fs::read(&red_path).unwrap(), *red);
+    assert_eq!(std::fs::read(&blue_path).unwrap(), *blue);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(std::fs::metadata(&blue_path).unwrap().ino(), blue_inode, "exact prior picture reused");
+    }
+    assert!(stage.s.shared.lock().board.files.values().all(|h| matches!(h, Held::File(_))));
+    let reopened = CanvasSession::open(path.clone()).unwrap();
+    assert_eq!(reopened.board_pictures().0, kept);
+    assert_eq!(reopened.board_png(a).unwrap(), *red);
+    {
+        let mut st = reopened.shared.lock();
+        st.window_size = (WINDOW, WINDOW);
+        st.gpu = stage.s.shared.lock().gpu.clone();
+        st.ensure_canvas();
+    }
+    assert_eq!(reopened.undo().as_deref(), Some("delete pictures"));
+    assert_eq!(reopened.board_png(b).unwrap(), *blue);
+    drop(reopened);
+    drop(stage);
+    std::fs::remove_dir_all(&dir).unwrap();
+    crate::storage::simulated::fresh();
+}
+
 #[test]
 fn an_artwork_whose_picture_file_is_gone_opens_without_it_and_one_older_has_none() {
     let Some(stage) = Stage::new("gone") else { return };

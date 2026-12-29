@@ -1322,7 +1322,7 @@ fn write_or_keep_changed(
     scope: SaveScope,
 ) -> Result<(), MobileError> {
     let changed = snapshot.changed.clone();
-    let pictures: Vec<u64> = snapshot.board.iter().map(|(file, _)| *file).collect();
+    let mut pictures = Vec::new();
     // a layer a transform turned laid again since is saved, but changes nothing the artwork holds: where
     // nothing else did, the gallery goes on showing when it was last edited
     let laid = snapshot.laid;
@@ -1354,7 +1354,7 @@ fn write_or_keep_changed(
             }
             saved.history.previous_changed();
         }
-        write_artwork(saved, dir, snapshot)
+        write_artwork(saved, dir, snapshot, &mut pictures)
     });
     // A producer's failed read is not disk exhaustion, even if its error
     // happens to contain similar words. Keep prior versions and history.
@@ -2106,6 +2106,8 @@ enum StagedHashOwner {
     LayerData(LayerId),
     Reference,
     MoreReference(usize),
+    /// Content-addressed Board companion, never replace a foreign file.
+    Board(u64),
 }
 
 impl StagedHashOwner {
@@ -2123,6 +2125,7 @@ impl StagedHashOwner {
                     *hash = None;
                 }
             }
+            Self::Board(_) => {} // the live Board owner is not released on failed save
         }
     }
 }
@@ -2185,7 +2188,12 @@ mod staged_hash_tests {
 
 /// Writes a save into `dir` (made if missing): the layers that changed since the last save there,
 /// the thumbnail and the document.
-fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Result<(), MobileError> {
+fn write_artwork(
+    saved: &mut Saved,
+    dir: &Path,
+    snapshot: SaveSnapshot,
+    pictures: &mut Vec<(u64, crate::board::Held, crate::storage::OwnedPath)>,
+) -> Result<(), MobileError> {
     let SaveSnapshot {
         mut file,
         mut layers,
@@ -2256,6 +2264,10 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     // document of the old, which the next open would drop. A first save cut short once its
     // document is written is put in place when the gallery next looks (see `finish_first_save`).
     let mut staged: Vec<StagedFile> = Vec::new();
+    let mut new_board: std::collections::HashMap<u64, (crate::board::Held, Arc<Vec<u8>>)> =
+        std::collections::HashMap::new();
+    let mut retained_board = Vec::new();
+    let board_error = |e| file_error(crate::message!("writing a reference picture"), e);
     let stage = |result: Result<StagedTemp, MobileError>, to: PathBuf, owner, staged: &mut Vec<StagedFile>| {
         let staged = result.map(|tmp| staged.push(StagedFile { tmp, to, owner }));
         cut_short::step();
@@ -2377,25 +2389,41 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             });
             stage(written, path, Some(StagedHashOwner::MoreReference(i)), &mut staged)?;
         }
-        // the pictures laid in the canvas's space, each once (its name is what is in it); one whose
-        // file can't be read any more is no reason to lose the save
+        // Board names identify encoded content, not authority to discard
+        // a newly imported source. Keep existing same-folder legacy File
+        // salvage unchanged; memory and Save As have a separate source.
         for (file, held) in &board {
             let path = crate::board::picture_path(dir, *file);
-            if path.is_file() {
-                continue;
-            }
-            let bytes = match held.read() {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    log::error!("picture {file:016x} laid on the canvas can't be kept: {e}");
-                    continue;
+            let bytes = match held {
+                crate::board::Held::Bytes(bytes) => Arc::clone(bytes),
+                crate::board::Held::File(from) if from == &path => continue,
+                crate::board::Held::File(from) => {
+                    let before = fs::symlink_metadata(from).map_err(board_error)?;
+                    Arc::new(
+                        native_backup::read_exact_file(from, before.len())
+                            .map_err(std::io::Error::other)
+                            .map_err(board_error)?,
+                    )
                 }
             };
-            let written = stage_beside(&path, first_ordinal, |_, out| {
-                out.write_all(bytes.as_slice())
-                    .map_err(|e| file_error(crate::message!("writing a reference picture"), e))
-            });
-            stage(written, path, None, &mut staged)?;
+            if pixels_hash(bytes.as_slice()) != *file {
+                return Err(board_error(std::io::Error::other("board picture source does not match its saved name"))); // i18n: literal — internal custody diagnostic
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let owner = native_backup::verify_named_board_bytes(&path, bytes.as_slice())
+                        .map_err(std::io::Error::other)
+                        .map_err(board_error)?;
+                    pictures.push((*file, held.clone(), owner));
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(board_error(e)),
+            }
+            let written =
+                stage_beside(&path, first_ordinal, |_, out| out.write_all(bytes.as_slice()).map_err(board_error));
+            stage(written, path, Some(StagedHashOwner::Board(*file)), &mut staged)?;
+            new_board.insert(*file, (held.clone(), bytes));
         }
         // plugins' layers' data, each whole, unless its file there has it already
         for (id, data) in &layer_data {
@@ -2540,7 +2568,30 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
         }
         // A replacement observed while other members were flushing, or
         // while history was being checked, is not an admitted staged file.
-        staged.iter().try_for_each(|file| file.tmp.verify())
+        staged.iter().try_for_each(|file| file.tmp.verify())?;
+        for (_, _, owner) in pictures.iter() {
+            owner.verify().map_err(board_error)?;
+        }
+        // Refuse a destination that appeared during encoding/flush before
+        // ANY artwork member takes its place. The actual publication below
+        // is also no-clobber, for a still-later arrival.
+        for staged in &staged {
+            if let Some(StagedHashOwner::Board(id)) = staged.owner {
+                match fs::symlink_metadata(&staged.to) {
+                    Ok(_) => {
+                        let (_, bytes) = new_board
+                            .get(&id)
+                            .ok_or_else(|| board_error(std::io::Error::other("staged board source missing")))?; // i18n: literal — internal custody diagnostic
+                        native_backup::verify_named_board_bytes(&staged.to, bytes.as_slice())
+                            .map_err(std::io::Error::other)
+                            .map_err(board_error)?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(board_error(e)),
+                }
+            }
+        }
+        Ok(())
     });
     // In place, in the order written (the document last). An OS rename failure can
     // leave a successfully published prefix even though the whole save has failed.
@@ -2548,8 +2599,34 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     let placed = written.and_then(|()| {
         staged.iter().try_for_each(|file| {
             file.tmp.verify()?;
-            fs::rename(&file.tmp.path, &file.to).map_err(|e| file_error(crate::message!("saving"), e))?;
-            published += 1;
+            if let Some(StagedHashOwner::Board(id)) = file.owner {
+                // An immutable name may be adopted only if the actual
+                // bytes match; otherwise no replacement is permitted.
+                if let Some(retained) =
+                    crate::gallery::publish_first_save_member(&file.tmp.path, &file.to, false).map_err(board_error)?
+                {
+                    retained_board.push(retained);
+                }
+                published += 1;
+                let (source, bytes) = new_board
+                    .remove(&id)
+                    .ok_or_else(|| board_error(std::io::Error::other("staged board source missing")))?; // i18n: literal — internal custody diagnostic
+                let owner = native_backup::verify_named_board_bytes(&file.to, bytes.as_slice())
+                    .map_err(std::io::Error::other)
+                    .map_err(board_error)?;
+                pictures.push((id, source, owner));
+            } else {
+                if file.to.file_name() == Some(std::ffi::OsStr::new("artwork.json")) && file.to.parent() == Some(dir) {
+                    for (_, _, owner) in pictures.iter() {
+                        owner.verify().map_err(board_error)?;
+                    }
+                    for retained in &retained_board {
+                        retained.verify().map_err(board_error)?;
+                    }
+                }
+                fs::rename(&file.tmp.path, &file.to).map_err(|e| file_error(crate::message!("saving"), e))?;
+                published += 1;
+            }
             cut_short::step();
             Ok(())
         })
@@ -2568,6 +2645,9 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
             log::warn!("leaving changed history path alone: {cleanup}");
         }
         return Err(e);
+    }
+    for retained in retained_board {
+        retained.release_after_publication();
     }
     // an artwork's folder now, no longer a new canvas's (see `gallery::UNSAVED`)
     crate::gallery::artwork_made(dir);
@@ -4950,6 +5030,11 @@ fn write_staged_png(
 }
 
 #[cfg(test)]
+pub(crate) fn with_before_artwork_flush<T>(hook: impl FnOnce() + 'static, run: impl FnOnce() -> T) -> T {
+    artwork_stage_tests::with_before_flush(move |_| hook(), run)
+}
+
+#[cfg(test)]
 mod artwork_stage_tests {
     use super::*;
     use std::cell::RefCell;
@@ -4969,7 +5054,7 @@ mod artwork_stage_tests {
         }
     }
 
-    fn with_before_flush<T>(hook: impl FnOnce(&[StagedFile]) + 'static, run: impl FnOnce() -> T) -> T {
+    pub(super) fn with_before_flush<T>(hook: impl FnOnce(&[StagedFile]) + 'static, run: impl FnOnce() -> T) -> T {
         struct Clear;
         impl Drop for Clear {
             fn drop(&mut self) {

@@ -335,12 +335,10 @@ impl Board {
 
     fn keep(&mut self, file: u64, bytes: Arc<Vec<u8>>) {
         self.bad.remove(&file);
-        // (a file already written is as good)
-        let there = match self.files.get(&file) {
-            Some(Held::Bytes(_)) => true,
-            Some(Held::File(path)) => path.is_file(),
-            None => false,
-        };
+        // A fresh encoded source is authoritative even if an earlier
+        // named File is present. Keep it until the actual save verifies
+        // that destination, rather than trusting the pathname on import.
+        let there = matches!(self.files.get(&file), Some(Held::Bytes(_)));
         if !there {
             self.files.insert(file, Held::Bytes(bytes));
         }
@@ -362,11 +360,24 @@ impl Board {
         self.files.iter().map(|(file, held)| (*file, held.clone())).collect()
     }
 
-    /// The files `written` are in `dir` now: their bytes needn't be held.
-    pub(crate) fn saved(&mut self, dir: &Path, written: &[u64]) {
-        for file in written {
+    /// Release only the captured source actually matched to a published
+    /// target. A newer in-memory owner or changed named file is not a
+    /// receipt for these authoritative bytes.
+    pub(crate) fn saved(&mut self, dir: &Path, written: &[(u64, Held, crate::storage::OwnedPath)]) {
+        for (file, captured, owner) in written {
             if let Some(held) = self.files.get_mut(file) {
-                *held = Held::File(picture_path(dir, *file));
+                let same = match (&*held, captured) {
+                    (Held::Bytes(now), Held::Bytes(before)) => Arc::ptr_eq(now, before),
+                    (Held::File(now), Held::File(before)) => now == before,
+                    _ => false,
+                };
+                if same {
+                    if let Err(e) = owner.verify() {
+                        log::warn!("keeping board picture {file:016x} in its original owner: {e}");
+                    } else {
+                        *held = Held::File(picture_path(dir, *file));
+                    }
+                }
             }
         }
     }

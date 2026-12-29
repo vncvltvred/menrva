@@ -363,6 +363,32 @@ pub(super) fn verify_first_save_reference(
     }
     Ok(owner)
 }
+/// Match the actual byte authority of a retained board picture against
+/// an existing named companion, with a single bounded streaming window.
+/// The whole-file identity must remain unchanged through this read.
+pub(super) fn verify_named_board_bytes(path: &Path, expected: &[u8]) -> Result<crate::storage::OwnedPath> {
+    #[cfg(test)]
+    super::recovery_read_hook::reading(path)?;
+    let before = fs::symlink_metadata(path)?;
+    let size = expected.len() as u64;
+    let mut source = OpenedSavedFile::open(path, &before, size)?;
+    if source.opened.len() != size {
+        return Err(NativeBackupError::Changed);
+    }
+    let owner = crate::storage::OwnedPath::from_open_file(path, &source.file)?;
+    owner.verify()?;
+    let mut output = vec![0; expected.len().min(VERIFY_FILE_WINDOW)];
+    for chunk in expected.chunks(VERIFY_FILE_WINDOW) {
+        source.file.read_exact(&mut output[..chunk.len()])?;
+        if &output[..chunk.len()] != chunk {
+            return Err(NativeBackupError::Changed);
+        }
+    }
+    source.finish_exact(size)?;
+    owner.verify()?;
+    Ok(owner)
+}
+
 pub(super) fn ordinary_document(doc: &Document) -> bool {
     let (w, h) = (doc.width(), doc.height());
     w > 0
