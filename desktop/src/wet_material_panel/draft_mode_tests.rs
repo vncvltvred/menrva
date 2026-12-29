@@ -500,7 +500,7 @@ fn native_retained_time_button_disables_for_hidden_owner_and_reenables_on_reveal
                 assert!(session.set_layer_visible(child, true));
                 assert!(session.set_solo(Some(outside)));
             }
-            _ => unreachable!(),
+            _ => panic!("unexpected hidden-by witness"),
         }
         assert_eq!(session.hidden_by(), Some(by));
         let own = session.layers().into_iter().find(|l| l.id == child).unwrap();
@@ -985,8 +985,8 @@ fn native_retained_time_press_cannot_follow_current_selection_to_ordinary_or_hid
     assert!(session.wet_optical_capture_current(&original_source));
     let original_owner_image = session.layer_thumbnail(owner, 64).unwrap();
     let original_other_image = session.layer_thumbnail(other, 64).unwrap();
-    assert!(original_owner_image.rgba.chunks_exact(4).any(|p| p[3] > 0));
-    assert!(original_other_image.rgba.chunks_exact(4).all(|p| p[3] == 255));
+    assert!(original_owner_image.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    assert!(original_other_image.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     let painted_versions = [layer_version(owner), layer_version(other)];
 
     let ctx = Context::default();

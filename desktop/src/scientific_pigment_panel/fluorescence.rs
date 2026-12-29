@@ -75,15 +75,16 @@ impl Default for FluorescencePanel {
         }
     }
 }
+#[cfg(test)]
+pub(super) type Evidence<'a> =
+    (Option<&'a Result<Comparison, lab::Error>>, Option<Result<RadiancePreview, lab::Error>>, [usize; 2]);
 impl FluorescencePanel {
     #[cfg(test)]
     pub(super) fn button_rect(&self, i: usize) -> Option<egui::Rect> {
         self.buttons.get(i).copied().flatten()
     }
     #[cfg(test)]
-    pub(super) fn evidence(
-        &self,
-    ) -> (Option<&Result<Comparison, lab::Error>>, Option<Result<RadiancePreview, lab::Error>>, [usize; 2]) {
+    pub(super) fn evidence(&self) -> Evidence<'_> {
         (self.result.as_ref().map(|r| &r.result), self.preview, self.rebuilds)
     }
     fn clear(&mut self) {
@@ -160,11 +161,11 @@ impl FluorescencePanel {
         light: Option<&Illuminant>,
         observer: Option<&Observer>,
     ) {
-        let enable = ui.checkbox(&mut self.enabled, tr("Explore visible fluorescence (virtual photon budget)"));
+        let _enable = ui.checkbox(&mut self.enabled, tr("Explore visible fluorescence (virtual photon budget)"));
         #[cfg(test)]
         {
             self.buttons = [None; 7];
-            self.buttons[0] = Some(enable.rect);
+            self.buttons[0] = Some(_enable.rect);
         }
         if !self.enabled {
             self.clear();
@@ -429,7 +430,7 @@ mod tests {
         // Only synthetic numerical lights, not named or inferred CIE inputs.
         let default = Settings::default();
         let nonuniform_base = std::array::from_fn(|i| ((i * 13) % N) as f64 / (N - 1) as f64);
-        let weighted = std::array::from_fn(|i| if i % 7 == 0 { 0. } else { ((i * 19) % N + 1) as f64 });
+        let weighted = std::array::from_fn(|i| if i.is_multiple_of(7) { 0. } else { ((i * 19) % N + 1) as f64 });
         let only_excitation = std::array::from_fn(|i| if i == 4 { 1. } else { 0. }); // 400 nm
         let cases = [
             lab::compare(&[0.25; N], &Light::synthetic(&[1.; N]).unwrap(), default).unwrap(),

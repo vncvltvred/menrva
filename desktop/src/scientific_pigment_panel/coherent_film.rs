@@ -35,15 +35,16 @@ pub(super) struct CoherentFilmPanel {
     #[cfg(test)]
     buttons: [Option<egui::Rect>; 8],
 }
+#[cfg(test)]
+pub(super) type Evidence<'a> =
+    (Input, Option<&'a Result<Comparison, lab::Error>>, Option<Result<[Preview; 2], lab::Error>>, [usize; 2]);
 impl CoherentFilmPanel {
     #[cfg(test)]
     pub(super) fn button_rect(&self, i: usize) -> Option<egui::Rect> {
         self.buttons.get(i).copied().flatten()
     }
     #[cfg(test)]
-    pub(super) fn evidence(
-        &self,
-    ) -> (Input, Option<&Result<Comparison, lab::Error>>, Option<Result<[Preview; 2], lab::Error>>, [usize; 2]) {
+    pub(super) fn evidence(&self) -> Evidence<'_> {
         (self.input, self.result.as_ref().map(|(_, r)| r), self.display.as_ref().map(|r| r.result), self.rebuilds)
     }
     fn refresh(&mut self, light: Option<&Illuminant>, observer: Option<&Observer>) {
@@ -106,11 +107,11 @@ impl CoherentFilmPanel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, light: Option<&Illuminant>, observer: Option<&Observer>) {
-        let enable = ui.checkbox(&mut self.enabled, tr("Explore coherent thin-film color (ideal optics)"));
+        let _enable = ui.checkbox(&mut self.enabled, tr("Explore coherent thin-film color (ideal optics)"));
         #[cfg(test)]
         {
             self.buttons = [None; 8];
-            self.buttons[0] = Some(enable.rect);
+            self.buttons[0] = Some(_enable.rect);
         }
         if !self.enabled {
             self.result = None;
@@ -286,8 +287,8 @@ fn plot(ui: &mut Ui, a: &Spectrum, b: &Spectrum, ra: f64, rb: f64) {
         for i in (0..N - 1).step_by(4) {
             painter.line_segment([at(i, reference), at((i + 2).min(N - 1), reference)], Stroke::new(1., color));
         }
-        for (i, pair) in s.windows(2).enumerate() {
-            painter.line_segment([at(i, pair[0]), at(i + 1, pair[1])], Stroke::new(1.6, color));
+        for (i, (&left, &right)) in s.iter().zip(s.iter().skip(1)).enumerate() {
+            painter.line_segment([at(i, left), at(i + 1, right)], Stroke::new(1.6, color));
         }
     }
 }
