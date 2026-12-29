@@ -1479,14 +1479,33 @@ impl DocumentSession {
         next: Next,
         host: HostWork,
     ) -> Result<Option<SessionToken>, Error> {
+        self.commit_checked(stamp, leave, next, host, None, || Ok(()))
+    }
+
+    // The staged owner may take time to open. Recheck the original authority
+    // after the old document's final blocking reads, before disposing of it.
+    pub(crate) fn commit_checked(
+        &mut self,
+        stamp: Stamp,
+        leave: Leave,
+        next: Next,
+        host: HostWork,
+        original: Option<&Weak<CanvasSession>>,
+        mut check: impl FnMut() -> Result<(), Error>,
+    ) -> Result<Option<SessionToken>, Error> {
         let live = self.get(stamp.token)?;
         live.check_leave(stamp, &self.gallery.store, host, leave)?;
+        if original.is_some_and(|source| !source.ptr_eq(&Arc::downgrade(&live.session))) {
+            return Err(Error::StaleReview);
+        }
+        check()?;
         let replacement = match next {
             Next::Close => None,
             Next::Replace(start) => Some(self.gallery.prepare(start)?),
             Next::Reopen => Some(self.gallery.reopen(live.binding.as_ref().ok_or(Error::DestinationRequired)?)?),
         };
         live.check_leave(stamp, &self.gallery.store, host, leave)?;
+        check()?;
         live.session.stop_autosave();
         live.session.detach_window();
         live.session.release_canvas();

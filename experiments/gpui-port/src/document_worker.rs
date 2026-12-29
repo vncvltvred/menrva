@@ -303,8 +303,21 @@ fn wand_host<'a, H: WorkerHost>(
     Ok(WandHost { host, token, permit })
 }
 
+/// Consumed Gallery row, bound to the reviewing owner and the original
+/// exclusive ticket. A cancelled command cannot be reticketed.
+#[cfg(unix)]
+pub struct GalleryReplacement {
+    issued: Ticket,
+    stamp: Stamp,
+    row: crate::gallery_model::OpenRequest,
+    work: HostWork,
+}
+
 pub enum Command<J> {
     Open(Start),
+    /// Use submit_gallery_open for a clean document already in review.
+    #[cfg(unix)]
+    OpenReviewed(Arc<GalleryReplacement>),
     Snapshot,
     /// Context::Ready is supplied only after verifying UI work and editors.
     Layers(Stamp, flat::Context),
@@ -435,6 +448,30 @@ impl<H: WorkerHost> Owner<H> {
                 let token = doc.token().ok_or(Reject::Detached)?;
                 self.doc = Some(doc);
                 Ok(Event::Opened(token))
+            }
+            #[cfg(unix)]
+            Command::OpenReviewed(open) => {
+                let doc = doc.ok_or(Reject::Detached)?;
+                let original = self.retiring.as_ref().ok_or(Reject::Transition)?;
+                let work = handoff(open.work);
+                if work != HostWork::Settled {
+                    return Err(Error::Busy);
+                }
+                // All filesystem checks and the one-shot native open belong
+                // to this worker's store. Keep the pinned row, never a path.
+                let start = Start::reviewed(&config.store, || open.row.reviewed_path())?;
+                let stamp = open.stamp;
+                let next =
+                    doc.commit_checked(stamp, Leave::OnlyIfClean, Next::Replace(start), work, Some(original), || {
+                        open.row.reviewed_path().ok_or(Error::LocationChanged)?;
+                        if handoff(work) != HostWork::Settled {
+                            return Err(Error::Busy);
+                        }
+                        Ok(())
+                    })?;
+                self.retiring = None;
+                self.sink = None;
+                Ok(Event::Committed { stamp, next })
             }
             Command::Stop if token.is_none() => Ok(Event::Stopped),
             Command::Stop => Err(Error::Busy),
@@ -616,6 +653,9 @@ type Channel<J, D> = Link<Option<SessionToken>, Command<J>, (Result<Event<J, D>,
 #[must_use]
 pub struct DocumentWorker<J, D> {
     link: Channel<J, D>,
+    // Hold the original row through receipt delivery, even after a late cancel.
+    #[cfg(unix)]
+    opening: Option<Arc<GalleryReplacement>>,
     // Exclusive commands cannot overlap. Keep just their weak custody
     // through polling and one synchronous publication on the issuing UI.
     publication: Option<(Ticket, PublicationOrigin)>,
@@ -623,6 +663,23 @@ pub struct DocumentWorker<J, D> {
     scene_review: Option<scene::Review>,
     #[cfg(feature = "native-viewport")]
     scene_draw: Option<(Ticket, Arc<()>)>,
+}
+
+#[cfg(all(unix, feature = "native-viewport"))]
+impl<J: crate::viewport_runtime::native::Job> crate::viewport_runtime::native::Worker<J> {
+    /// After validating the original Gallery mount, use the worker ticket
+    /// captured with that selection and this connection's retired viewport.
+    /// Poll the same worker through cancellation. Only a matching Committed
+    /// receipt with a new token permits binding a replacement viewport.
+    pub fn submit_gallery_open(
+        &mut self,
+        issued: Ticket,
+        review: &Snapshot,
+        row: crate::gallery_model::OpenRequest,
+        retired: &crate::viewport_runtime::native::Retired,
+    ) -> Result<(), Refusal> {
+        self.admit_gallery_open(issued, review, row, retired.work(self))
+    }
 }
 
 impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
@@ -645,6 +702,8 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
         })?;
         Ok(Self {
             link,
+            #[cfg(unix)]
+            opening: None,
             publication: None,
             #[cfg(feature = "native-viewport")]
             scene_review: None,
@@ -663,11 +722,36 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
         self.link.pending()
     }
 
+    #[cfg(all(unix, any(test, feature = "native-viewport")))]
+    fn admit_gallery_open(
+        &mut self,
+        issued: Ticket,
+        review: &Snapshot,
+        row: crate::gallery_model::OpenRequest,
+        work: HostWork,
+    ) -> Result<(), Refusal> {
+        if self.ticket() != issued || issued.generation() != Some(review.stamp.token()) {
+            return Err(Refusal::Stale);
+        }
+        if review.phase != crate::document_session::Phase::Reviewing || review.dirty || work != HostWork::Settled {
+            return Err(Refusal::Busy);
+        }
+        let open = Arc::new(GalleryReplacement { issued, stamp: review.stamp, row, work });
+        self.submit(issued, Command::OpenReviewed(open)).map_err(|(why, _)| why)
+    }
+
     pub fn submit(&mut self, ticket: Ticket, mut command: Command<J>) -> Result<(), (Refusal, Command<J>)> {
         if ticket != self.ticket() {
             return Err((Refusal::Stale, command));
         }
         let reviewed = match &command {
+            #[cfg(unix)]
+            Command::OpenReviewed(open) => {
+                if open.issued != ticket {
+                    return Err((Refusal::Stale, command));
+                }
+                Some(open.stamp)
+            }
             Command::Deselect(stamp, _)
             | Command::History(stamp, _)
             | Command::ModelLayers(stamp, _)
@@ -698,6 +782,8 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             Command::Frame(_) => Mode::Frame,
             Command::BeginRetirement => Mode::Barrier,
             Command::Stop => Mode::Stop,
+            #[cfg(unix)]
+            Command::OpenReviewed(_) => Mode::Exclusive,
             Command::Open(_)
             | Command::Layers(..)
             | Command::ModelLayers(..)
@@ -726,7 +812,16 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             return Err((Refusal::Stale, command));
         }
         // Only an accepted command can supersede an unspent receipt.
+        #[cfg(unix)]
+        let opening = match &command {
+            Command::OpenReviewed(open) => Some(Arc::clone(open)),
+            _ => None,
+        };
         self.link.submit(ticket, mode, command)?;
+        #[cfg(unix)]
+        {
+            self.opening = opening;
+        }
         #[cfg(feature = "native-viewport")]
         {
             self.scene_review = None;
@@ -805,6 +900,21 @@ impl<J: Send + 'static, D: Send + 'static> DocumentWorker<J, D> {
             && !matches!(&outcome, Outcome::Ran(Ok(Event::Frame(_))))
         {
             self.scene_draw = None;
+        }
+        #[cfg(unix)]
+        if let Some(open) = self.opening.take() {
+            let old = Some(open.stamp.token());
+            let valid = match &outcome {
+                Outcome::Ran(Ok(Event::Committed { stamp, next: Some(next) })) => {
+                    *stamp == open.stamp && current == Some(*next) && current != old
+                }
+                Outcome::Ran(Err(_)) => current == old,
+                Outcome::Returned(_, Command::OpenReviewed(returned)) => current == old && Arc::ptr_eq(returned, &open),
+                _ => false,
+            };
+            if ticket != open.issued || !valid {
+                return Err(Refusal::Protocol);
+            }
         }
         Ok(Some(Reply { ticket, current, outcome }))
     }
@@ -2162,6 +2272,110 @@ mod document_tests {
         close(&mut worker, stamp)?;
         assert!(source.upgrade().is_none());
         Ok(())
+    }
+
+    // The normal Gallery view issues one reviewed row. No construction of
+    // document markers, synthetic history or renderer-side document access.
+    #[cfg(unix)]
+    #[test]
+    fn reviewed_gallery_open_replaces_only_the_clean_retired_owner() -> Result<(), String> {
+        use crate::gallery_view::GalleryView;
+        let (_scratch, config) = scratch_config()?;
+        let store = Arc::clone(&config.store);
+        let mut worker = DocumentWorker::spawn(config, || DirectCoreOnly).map_err(|e| e.to_string())?;
+        let snapshot = |worker: &mut Worker| -> Result<Box<Snapshot>, String> {
+            match call(worker, Command::Snapshot)? {
+                Ok(Event::Snapshot(s)) => Ok(s),
+                _ => Err("expected a snapshot".into()),
+            }
+        };
+        let save = |worker: &mut Worker, stamp| -> Result<String, String> {
+            let dest = store.capture_new_artwork_destination(None).ok_or("missing destination")?;
+            match call(worker, Command::Save(stamp, Save::As(dest), HostWork::Settled))? {
+                Ok(Event::Saved(SaveResult::Saved { directory, .. })) => Ok(directory),
+                _ => Err("expected a native save".into()),
+            }
+        };
+        let choose = || -> Result<crate::gallery_model::OpenRequest, String> {
+            let mut view = GalleryView::new(store.root());
+            let listing = view.refresh().read();
+            assert!(view.publish(listing));
+            while let Some(job) = view.next_thumbnail() {
+                assert!(view.publish_thumbnail(job.read()));
+            }
+            let token = view.rows().find(|row| row.artwork.dimensions() == (24, 18)).ok_or("missing row")?.token;
+            assert!(view.select(&token));
+            let row = view.take_open(&token).map_err(|_| "missing review")?;
+            assert!(view.take_open(&token).is_err());
+            Ok(row)
+        };
+        let first = open(&mut worker)?;
+        let initial = snapshot(&mut worker)?.stamp;
+        let file = save(&mut worker, initial)?;
+        let first_review = review(&mut worker)?;
+        let other = Next::Replace(Start::New { width: 16, height: 12 });
+        let Ok(Event::Committed { next: Some(second), .. }) =
+            call(&mut worker, Command::Commit(first_review, Leave::OnlyIfClean, other, HostWork::Settled))?
+        else {
+            return Err("failed to switch to the second document".into());
+        };
+        assert_ne!(first, second);
+        let active = snapshot(&mut worker)?;
+        let issued = worker.ticket();
+        assert_eq!(worker.admit_gallery_open(issued, &active, choose()?, HostWork::Settled), Err(Refusal::Busy));
+        assert_eq!(worker.ticket(), issued);
+        let stamp = review(&mut worker)?;
+        let dirty = snapshot(&mut worker)?;
+        assert!(dirty.dirty);
+        assert_eq!(
+            worker.admit_gallery_open(worker.ticket(), &dirty, choose()?, HostWork::Settled),
+            Err(Refusal::Busy)
+        );
+        let saved = save(&mut worker, stamp)?;
+        let clean = snapshot(&mut worker)?;
+        assert!(!clean.dirty);
+        let stale = worker.ticket();
+        let current = snapshot(&mut worker)?;
+        assert_eq!(worker.admit_gallery_open(stale, &clean, choose()?, HostWork::Settled), Err(Refusal::Stale));
+        let ticket = worker.ticket();
+        assert_eq!(worker.admit_gallery_open(ticket, &current, choose()?, HostWork::Outstanding), Err(Refusal::Busy));
+        assert_eq!(worker.ticket(), ticket);
+
+        // Replace the marker with identical bytes under a new identity.
+        let stale_row = choose()?;
+        let marker = PathBuf::from(&file).join("artwork.json");
+        let old = marker.with_extension("held");
+        fs::rename(&marker, &old).map_err(|e| e.to_string())?;
+        fs::copy(&old, &marker).map_err(|e| e.to_string())?;
+        worker.admit_gallery_open(ticket, &current, stale_row, HostWork::Settled).map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(receive(&mut worker, ticket)?, Err(Error::LocationChanged)));
+        let retained = snapshot(&mut worker)?;
+        assert_eq!(retained.stamp, current.stamp);
+        assert_eq!(retained.directory.as_deref(), Some(saved.as_str()));
+        assert_eq!(worker.ticket().generation(), Some(second));
+
+        let ticket = worker.ticket();
+        worker.admit_gallery_open(ticket, &retained, choose()?, HostWork::Settled).map_err(|e| format!("{e:?}"))?;
+        assert!(matches!(worker.submit(worker.ticket(), Command::Snapshot), Err((Refusal::Busy, _))));
+        let Ok(Event::Committed { stamp: accepted, next: Some(third) }) = receive(&mut worker, ticket)? else {
+            return Err("missing replacement receipt".into());
+        };
+        assert_eq!(accepted, retained.stamp);
+        assert_ne!(third, first);
+        assert_ne!(third, second);
+        assert_eq!(worker.ticket().generation(), Some(third));
+        assert!(matches!(worker.submit(ticket, Command::Snapshot), Err((Refusal::Stale, _))));
+        assert!(matches!(
+            worker.submit(worker.ticket(), Command::History(retained.stamp, History::Undo)),
+            Err((Refusal::Stale, _))
+        ));
+        let now = snapshot(&mut worker)?;
+        assert_eq!(now.directory.as_deref(), Some(file.as_str()));
+        assert_eq!((now.width, now.height), (24, 18));
+        assert_eq!(now.phase, crate::document_session::Phase::Active);
+        assert!(!now.dirty);
+        let stamp = review(&mut worker)?;
+        close(&mut worker, stamp)
     }
 
     #[test]
