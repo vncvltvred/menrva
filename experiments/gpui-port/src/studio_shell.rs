@@ -1222,3 +1222,52 @@ mod settings_tests {
         Ok(())
     }
 }
+
+/// Abnormal loss is never a drained worker receipt. Only a new explicit
+/// answer for this very failure may abandon the retained session.
+#[derive(Default)]
+pub struct Abandonment {
+    pending: Option<std::rc::Rc<()>>,
+}
+
+impl Abandonment {
+    pub fn ask(&mut self) -> Option<std::rc::Rc<()>> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let ticket = std::rc::Rc::new(());
+        self.pending = Some(ticket.clone());
+        Some(ticket)
+    }
+
+    pub fn answer(&mut self, ticket: &std::rc::Rc<()>, response: Option<usize>, idle: bool) -> bool {
+        if !self.pending.as_ref().is_some_and(|active| std::rc::Rc::ptr_eq(active, ticket)) {
+            return false;
+        }
+        self.pending = None;
+        response == Some(1) && idle
+    }
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+    #[test]
+    fn abandoning_an_unreviewed_session_requires_fresh_explicit_consent() -> Result<(), &'static str> {
+        let mut first = Abandonment::default();
+        let old = first.ask().ok_or("no initial prompt")?;
+        assert!(first.ask().is_none());
+        assert!(!first.answer(&old, None, true));
+        for (response, idle) in [(Some(0), true), (Some(1), false), (Some(2), true)] {
+            let retry = first.ask().ok_or("no retry")?;
+            assert!(!first.answer(&old, Some(1), true));
+            assert!(!first.answer(&retry, response, idle));
+        }
+        let mut next = Abandonment::default();
+        let current = next.ask().ok_or("no new prompt")?;
+        assert!(!next.answer(&old, Some(1), true));
+        assert!(next.answer(&current, Some(1), true));
+        assert!(!next.answer(&current, Some(1), true));
+        Ok(())
+    }
+}

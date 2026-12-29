@@ -54,6 +54,8 @@ pub struct Studio {
     #[cfg(feature = "native-viewport")]
     scheduled: bool,
     #[cfg(all(feature = "native-viewport", unix))]
+    lost: Option<Box<native::session::Lost>>,
+    #[cfg(all(feature = "native-viewport", unix))]
     selecting: Option<gpui::Task<()>>,
     #[cfg(all(feature = "native-viewport", unix))]
     document_task: Option<gpui::Task<()>>,
@@ -108,6 +110,8 @@ impl Studio {
             #[cfg(feature = "native-viewport")]
             scheduled: false,
             #[cfg(all(feature = "native-viewport", unix))]
+            lost: None,
+            #[cfg(all(feature = "native-viewport", unix))]
             selecting: None,
             #[cfg(all(feature = "native-viewport", unix))]
             document_task: None,
@@ -131,6 +135,11 @@ impl Studio {
         #[cfg(feature = "native-viewport")]
         if self.canvas.is_some() {
             self.close(cx);
+            return;
+        }
+        #[cfg(all(feature = "native-viewport", unix))]
+        if self.lost.is_some() {
+            self.confirm_abandonment(window, cx);
             return;
         }
         #[cfg(all(feature = "native-viewport", unix))]
@@ -1123,7 +1132,7 @@ pub mod native {
             cx: &mut Context<Self>,
         ) -> Result<(), Box<Connection>> {
             #[cfg(unix)]
-            if self.selecting.is_some() {
+            if self.selecting.is_some() || self.lost.is_some() || self.document_status.is_some() {
                 return Err(next);
             }
             if self.canvas.is_some() {
@@ -1436,23 +1445,32 @@ pub mod native {
                 }
                 Ok(None) => {}
             }
-            if barrier != Barrier::Drained || window.has_active_prompt() {
+            if barrier != Barrier::Drained || link.token != stamp.token() {
                 return false;
             }
-            if let Err(error) = link.view.attach(None) {
-                eprintln!("Menrva GPUI viewport retirement failed: {error:?}");
-                link.fault("Viewport retirement failed");
-                cx.notify();
-                return false;
-            }
+            // The reviewed document is irrevocably closed. Retire its port
+            // even when presentation cleanup or window permission fails.
             let Some(permission) = link.permission.take() else { return false };
+            let detached = link.view.attach(None);
             self.canvas = None;
-            self.reset_owner(window, cx);
-            if let Err(error) = self.services.finish_exit(window, cx, current, permission, barrier) {
-                eprintln!("Menrva GPUI close permission expired: {error:?}");
-                self.message = Some("Artwork closed · window remains open");
-                cx.notify();
+            #[cfg(unix)]
+            {
+                self.document_task = None;
             }
+            self.reset_owner(window, cx);
+            match detached {
+                Ok(()) => {
+                    if self.services.finish_exit(window, cx, current, permission, barrier).is_ok() {
+                        return true;
+                    }
+                    self.message = Some("Artwork closed · close the window again");
+                }
+                Err(error) => {
+                    eprintln!("Menrva GPUI viewport retirement failed: {error:?}");
+                    self.message = Some("Artwork closed · viewport release failed");
+                }
+            }
+            cx.notify();
             true
         }
     }
@@ -1490,6 +1508,67 @@ pub mod native {
         };
         use studio_shell::developer;
         use studio_shell::launch::{self, Action, Selection};
+
+        /// Retain the actual failed owner until the user explicitly abandons
+        /// it. There is no command consumer left and no reviewable drain stamp.
+        pub(crate) struct Lost {
+            _worker: Worker<Job>,
+            _connection: Option<Connection>,
+            consent: studio_shell::Abandonment,
+            prompt: Option<gpui::Task<()>>,
+        }
+
+        impl Studio {
+            pub(crate) fn confirm_abandonment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+                let Some(lost) = &mut self.lost else { return };
+                let Some(ticket) = lost.consent.ask() else { return };
+                let reply = window.prompt(
+                    gpui::PromptLevel::Warning,
+                    "Close after document worker failure?",
+                    Some("Menrva could not verify that work finished. Any unsaved changes may be lost."),
+                    &[
+                        gpui::PromptButton::cancel("Keep window open"),
+                        gpui::PromptButton::new("Close and abandon changes"),
+                    ],
+                    cx,
+                );
+                lost.prompt = Some(cx.spawn_in(window, async move |weak, app| {
+                    let response = reply.await.ok();
+                    let _ = weak.update_in(app, move |s, w, c| {
+                        let Some(lost) = &mut s.lost else { return };
+                        lost.prompt = None;
+                        let idle =
+                            s.canvas.is_none() && s.save.is_none() && !s.services.busy() && !w.has_active_prompt();
+                        if lost.consent.answer(&ticket, response, idle) {
+                            w.remove_window();
+                        } else {
+                            c.notify();
+                        }
+                    });
+                }));
+            }
+
+            fn driver_failed(&mut self, worker: Worker<Job>, window: &mut Window, cx: &mut Context<Self>) {
+                self.document_task = None;
+                let mut connection = self.canvas.take();
+                if let Some(link) = &mut connection {
+                    link.prompt = None;
+                    link.permission = None;
+                }
+                self.services.cancel();
+                self.lost = Some(Box::new(Lost {
+                    _worker: worker,
+                    _connection: connection,
+                    consent: Default::default(),
+                    prompt: None,
+                }));
+                self.reset_owner(window, cx);
+                self.document_status = Some(Status::Fatal(
+                    "Document worker stopped. Close the window to review the risk of losing changes.",
+                ));
+                cx.notify();
+            }
+        }
 
         enum Ready {
             Gallery(String),
@@ -2053,6 +2132,16 @@ pub mod native {
         }
 
         impl Studio {
+            fn open_failed(&mut self, reason: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+                self.document_task = None;
+                self.document_status = None;
+                self.message = Some(reason);
+                if std::mem::take(&mut self.close_when_ready) {
+                    self.close_window(window, cx);
+                }
+                cx.notify();
+            }
+
             pub(crate) fn start_document(
                 &mut self,
                 config: Config,
@@ -2071,7 +2160,19 @@ pub mod native {
                             runtime::Renderer::<_, Job, _>::new(DirectCoreOnly, Gpu::headless, LIMITS, pool.clone())
                         })
                         .map_err(|_| Protocol("Document worker unavailable"))?;
-                        Driver { worker, ui: ui.clone(), cx: app }.drive(view, input, start).await
+                        let mut driver = Driver { worker, ui: ui.clone(), cx: app };
+                        if let Err(error) = driver.drive(view, input, start).await {
+                            let Driver { worker, ui, cx } = driver;
+                            eprintln!("Menrva GPUI driver stopped: {error:?}");
+                            let _ = ui.update_in(cx, move |s, w, c| {
+                                if s.canvas.is_some() || worker.ticket().generation().is_some() {
+                                    s.driver_failed(worker, w, c);
+                                } else {
+                                    s.open_failed("Could not open the document", w, c);
+                                }
+                            });
+                        }
+                        Ok::<(), Fault>(())
                     }
                     .await;
                     if let Err(error) = run {
@@ -2081,15 +2182,7 @@ pub mod native {
                             Fault::Owner(_) => "Document owner failed",
                         };
                         let _ = ui.update_in(app, |s, w, c| {
-                            if let Some(link) = &s.canvas {
-                                s.fatal(link.token, reason, w, c);
-                            } else {
-                                s.document_status = Some(Status::Fatal(reason));
-                                if s.close_when_ready {
-                                    w.remove_window();
-                                }
-                                c.notify();
-                            }
+                            s.open_failed(reason, w, c);
                         });
                     }
                 }));
