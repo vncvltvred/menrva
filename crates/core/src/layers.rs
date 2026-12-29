@@ -1689,16 +1689,19 @@ impl CanvasSession {
         let id = LayerId(id);
         // (an artwork of big layers takes a while to make its canvas of: the Layers panel shows
         // them meanwhile as they were saved)
-        let (kept, queue) = {
+        let (kept, queue, software) = {
             let st = self.shared.lock();
             let kept = if st.canvas.is_none() { st.opened_thumbnails.get(&id).cloned() } else { None };
-            (kept, st.gpu.as_ref().map(|gpu| gpu.queue.clone()))
+            (kept, st.gpu.as_ref().map(|gpu| gpu.queue.clone()), crate::pick::SoftwareRead::capture(&st))
         };
         if let Some(path) = kept {
             return crate::project::read_layer_thumbnail(&path, max_side);
         }
         // the GPU's backlog that the read's own submissions would wait for in its hold of the
         // canvas waited for first, with it let go
+        if let Some(source) = &software {
+            source.wait();
+        }
         if let Some(queue) = queue {
             queue.catch_up();
         }
@@ -1712,6 +1715,9 @@ impl CanvasSession {
             let first = {
                 let (mut guard, laid) = self.shared.lock_beside_frames();
                 let st = &mut *guard;
+                if software.as_ref().is_some_and(|source| !source.still(st)) {
+                    return Ok(None);
+                }
                 let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return Err(no_canvas()) };
                 if !laid {
                     return Ok(None);
@@ -1725,6 +1731,9 @@ impl CanvasSession {
             let fine = {
                 let mut guard = self.shared.lock();
                 let st = &mut *guard;
+                if software.as_ref().is_some_and(|source| !source.still(st)) {
+                    return Ok(None);
+                }
                 let (Some(canvas), Some(gpu)) = (st.canvas.as_mut(), st.gpu.as_ref()) else { return Err(no_canvas()) };
                 // (a stroke ended meanwhile being laid again: none, as above)
                 if canvas.relaying() {

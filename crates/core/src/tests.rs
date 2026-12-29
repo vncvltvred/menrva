@@ -1827,6 +1827,7 @@ fn a_dropped_colour_reads_its_layer_with_the_canvas_let_go() {
         }
     });
     let mut waited = 0.0f64;
+    let _ = crate::held::take_longest_wait();
     while !fill.is_finished() {
         let t = Instant::now();
         drop(s.shared.lock());
@@ -1835,6 +1836,10 @@ fn a_dropped_colour_reads_its_layer_with_the_canvas_let_go() {
     }
     assert!(fill.join().unwrap(), "poured");
     println!("the GPU busy {busy_ms:.0} ms ({passes} clears): the canvas waited for at most {waited:.1} ms meanwhile");
+    report_read_contention();
+    let current = s.shared.lock().doc.current().0;
+    let pixels = layer_rgba(&s, current);
+    assert_eq!(differ(&pixels, &[230, 51, 26, 255].repeat(512 * 512)), (0, 0), "the whole layer filled");
     assert!(waited < busy_ms / 2.0, "waited {waited:.1} ms on the canvas with the GPU busy {busy_ms:.0} ms");
     assert_eq!(gpu.errors(), 0);
 }
@@ -10646,6 +10651,16 @@ fn a_cmyk_canvas_s_reference_window_shows_its_colours_as_the_canvas_does() {
     assert_eq!(rgb_window, purple, "an RGB canvas's window keeps its numbers");
 }
 
+/// Separate the sampled wall time (which includes scheduling) from the
+/// thread's recorded contended take and its previous holder.
+fn report_read_contention() {
+    if let Some((wait, _)) = crate::held::take_longest_wait() {
+        println!("longest contended take {wait:?} behind {}", crate::held::longest_wait_behind());
+    } else {
+        println!("no contended take recorded");
+    }
+}
+
 /// Watches `s`'s canvas from a thread of its own until `done`: how long each take of it waited, at
 /// most (a touch on the app's thread waits so).
 fn watch_waits(
@@ -10661,6 +10676,7 @@ fn watch_waits(
             most = most.max(asked.elapsed());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        report_read_contention();
         most
     })
 }
@@ -10936,13 +10952,30 @@ fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
         }
         renders *= 2;
     }
-    type Read = Box<dyn Fn(&CanvasSession) -> bool + Send + Sync>;
+    struct Image {
+        size: (u32, u32),
+        pick: Option<(Option<u32>, bool)>,
+        pixels: Vec<u8>,
+    }
+    type Read = Box<dyn Fn(&CanvasSession) -> Option<Image> + Send + Sync>;
     let reads: [(&str, Read); 2] = [
-        ("the eyedropper's read", Box::new(|s| s.pick(500.0, 500.0, 64).is_some())),
-        ("a layer's thumbnail", Box::new(move |s| s.layer_thumbnail(current, 64).is_some())),
+        (
+            "the eyedropper's read",
+            Box::new(|s| {
+                let p = s.pick(500.0, 500.0, 64)?;
+                Some(Image { size: (p.side, p.side), pick: Some((p.rgb, p.from_layer)), pixels: p.pixels })
+            }),
+        ),
+        (
+            "a layer's thumbnail",
+            Box::new(move |s| {
+                let t = s.layer_thumbnail(current, 64)?;
+                Some(Image { size: (t.width, t.height), pick: None, pixels: t.rgba })
+            }),
+        ),
     ];
     for (name, read) in reads {
-        assert!(read(&s), "{name} read nothing");
+        let expected = read(&s).expect("warm read");
         let read = Arc::new(read);
         let _ = keep_gpu_busy(&s, renders);
         let done = Arc::new(AtomicBool::new(false));
@@ -10952,15 +10985,15 @@ fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
             let (s, read) = (Arc::clone(&s), Arc::clone(&read));
             std::thread::spawn(move || {
                 let started = Instant::now();
-                let ok = read(&s);
-                (ok, started.elapsed())
+                let image = read(&s);
+                (image, started.elapsed())
             })
         };
         while !reader.is_finished() {
             let _ = gpu.device.poll(menrva_gpu::wgpu::PollType::Poll);
             std::thread::sleep(Duration::from_millis(1));
         }
-        let (ok, took) = reader.join().unwrap();
+        let (image, took) = reader.join().unwrap();
         done.store(true, Ordering::Relaxed);
         let waited = watcher.join().unwrap();
         println!(
@@ -10968,7 +11001,10 @@ fn reads_wait_for_the_gpus_copy_with_the_canvas_let_go() {
             took.as_secs_f64() * 1000.0,
             waited.as_secs_f64() * 1000.0
         );
-        assert!(ok, "{name} read nothing");
+        let actual = image.expect("read under load");
+        assert_eq!(actual.size, expected.size, "{name} size");
+        assert_eq!(actual.pick, expected.pick, "{name} colour and source");
+        assert_eq!(differ(&expected.pixels, &actual.pixels), (0, 0), "{name} pixels");
         if took >= Duration::from_millis(20) {
             assert!(waited * 2 <= took, "{name} held the canvas through the GPU's wait: {waited:?} of {took:?}");
         }
