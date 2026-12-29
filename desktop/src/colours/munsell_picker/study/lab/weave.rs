@@ -38,17 +38,19 @@ struct Hits {
 /// interpolation between different source sRGB codes.
 fn paint(ui: &Ui, grid: DevicePlate<SIDE>, cells: &[Cell; CELLS], s: &Study) {
     let mut mesh = egui::Mesh::default();
-    let colors = s.rgb().map(|code| srgb(of_hex(code)));
-    for y in 0..SIDE {
+    let [a, b, center] = s.rgb().map(|code| srgb(of_hex(code)));
+    for (y, row) in cells.as_chunks::<SIDE>().0.iter().enumerate() {
         let mut x = 0;
-        while x < SIDE {
-            let role = cells[y * SIDE + x];
+        for run in row.chunk_by(|a, b| a == b) {
+            let Some(role) = run.first() else { return };
+            let color = match role {
+                Cell::GroundA => a,
+                Cell::GroundB => b,
+                Cell::Center => center,
+            };
             let left = x;
-            x += 1;
-            while x < SIDE && cells[y * SIDE + x] == role {
-                x += 1;
-            }
-            mesh.add_colored_rect(grid.span(left, y, x, y + 1), colors[role.index()]);
+            x += run.len();
+            mesh.add_colored_rect(grid.span(left, y, x, y + 1), color);
         }
     }
     ui.painter().add(egui::Shape::mesh(mesh));
@@ -118,8 +120,8 @@ impl State {
         } else {
             false
         };
-        for (i, title) in [tr("Ground A"), tr("Ground B"), tr("Identical center")].into_iter().enumerate() {
-            sample_label(ui, width, title, ids[i]);
+        for (title, id) in [tr("Ground A"), tr("Ground B"), tr("Identical center")].into_iter().zip(ids) {
+            sample_label(ui, width, title, id);
         }
         line(ui, width, 17., tr("Each plate: 64 A + 64 B + 16 center cells."), 10.5, Weight::Regular);
         line(
@@ -222,7 +224,7 @@ mod tests {
             raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
             let out = ctx.run_ui(raw, |ui| {
                 ui.ctx().set_transform_layer(ui.layer_id(), transform);
-                state.show(ui, width, Id::new("native weave device pixel grid"), ids);
+                state.show(ui, width, Id::unique("native weave device pixel grid"), ids);
             });
             assert_eq!(out.pixels_per_point, ppp);
             let rects = state.hits.plates.expect("complete matched-area pair");
@@ -283,13 +285,13 @@ mod tests {
         let mut state = State { open: true, pattern: Pattern::Columns, pitch: Pitch::Medium, ..Default::default() };
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(420., 640.));
         let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            state.show(ui, 300., Id::new("native weave clipping"), ids)
+            state.show(ui, 300., Id::unique("native weave clipping"), ids)
         });
         let clip = Rect::from_min_max(pos2(0., state.hits.plates.unwrap()[0].center().y), screen.max);
         let source = study(ids, state.pattern, state.pitch).unwrap().receipt();
         let clipped = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             ui.set_clip_rect(clip);
-            state.show(ui, 300., Id::new("native weave clipping"), ids);
+            state.show(ui, 300., Id::unique("native weave clipping"), ids);
         });
         // There must be no source-color grid mesh at all, not merely a
         // missing test handle on a cropped stimulus.
@@ -301,11 +303,11 @@ mod tests {
         assert!(clipped_fills.iter().all(|(_, c)| !codes.contains(c)));
         assert!(state.hits.plates.is_none());
         let _ = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            state.show(ui, 30., Id::new("native weave clipping"), ids)
+            state.show(ui, 30., Id::unique("native weave clipping"), ids)
         });
         assert!(state.hits.plates.is_none());
         let out = ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            state.show(ui, 300., Id::new("native weave clipping"), ids)
+            state.show(ui, 300., Id::unique("native weave clipping"), ids)
         });
         assert!(state.hits.plates.is_some());
         let mut fills = Vec::new();
@@ -333,7 +335,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| s.show(ui, 300., Id::new("native weave"), ids),
+                |ui| s.show(ui, 300., Id::unique("native weave"), ids),
             )
         };
         let pointer = |at, pressed| {

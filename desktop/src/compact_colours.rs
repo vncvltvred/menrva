@@ -560,7 +560,7 @@ mod reference_lab_tests {
                 let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive else {
                     panic!("unexpected paint callback")
                 };
-                for indices in mesh.indices.chunks_exact(3) {
+                for indices in mesh.indices.as_chunks::<3>().0 {
                     triangles.push((
                         primitive.clip_rect,
                         mesh.texture_id,

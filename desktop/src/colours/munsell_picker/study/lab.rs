@@ -90,7 +90,7 @@ fn admitted(index: usize) -> bool {
 }
 fn neutral_index(value: u8) -> Option<usize> {
     static NEUTRALS: std::sync::OnceLock<[Option<usize>; 11]> = std::sync::OnceLock::new();
-    if value % 10 != 0 {
+    if !value.is_multiple_of(10) {
         return None;
     }
     NEUTRALS
@@ -726,7 +726,7 @@ mod tests {
                     if let Some(c) = clip {
                         ui.set_clip_rect(c);
                     }
-                    picker.context_lab(ui, width, Id::new("native circular device phase"), id, 0x35547B);
+                    picker.context_lab(ui, width, Id::unique("native circular device phase"), id, 0x35547B);
                 })
             };
             let mut out = frame(&mut picker, None);
@@ -907,8 +907,7 @@ mod tests {
 
         let candidate = lookup_notation("N 0/").unwrap();
         assert_eq!(chips()[candidate].rgb, 0);
-        let mut picker = MunsellPicker::default();
-        picker.candidate = Some(candidate);
+        let mut picker = MunsellPicker { candidate: Some(candidate), ..Default::default() };
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
         for (rgb, conditions, expected, label) in [
@@ -928,7 +927,7 @@ mod tests {
                     // The new compact values must also remain legible in
                     // a narrow color dock, not only this large test stage.
                     let width = if conditions == high { 320. } else { 700. };
-                    picker.appearance_lab(ui, width, Id::new("R86 native hue display"), candidate, rgb, None)
+                    picker.appearance_lab(ui, width, Id::unique("R86 native hue display"), candidate, rgb, None)
                 },
             );
             out.textures_delta.clear();
@@ -969,7 +968,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| picker.appearance_lab(ui, 700., Id::new("native source coordinates"), id, 0x35547B, None),
+                |ui| picker.appearance_lab(ui, 700., Id::unique("native source coordinates"), id, 0x35547B, None),
             )
         };
         for (notation, source_xy, sample_xy, basis) in [
@@ -1088,8 +1087,7 @@ mod tests {
         let raw = 0xFFFFFF; // the actual existing ICC nominal display-white rule
         let session = CanvasSession::new(32, 32);
         assert!(session.set_new_profile(Profile::DisplayP3.name().to_owned()));
-        let mut c = Colours::default();
-        c.mode = Mode::Munsell;
+        let mut c = Colours { mode: Mode::Munsell, ..Default::default() };
         c.set_rgb(&session, raw);
         session.set_brush_opacity(0.37);
         let snapshot = |c: &Colours| {
@@ -1267,24 +1265,20 @@ mod tests {
         let base = chips()[id];
         let steps = s.neighbors(id);
         assert!(steps.iter().all(Option::is_some));
-        for (i, step) in steps.into_iter().enumerate() {
-            let c = chips()[step.unwrap()];
-            assert!(c.in_gamut);
-            match i {
-                0 | 1 => {
-                    assert_eq!((c.hue, c.chroma), (base.hue, base.chroma));
-                    assert_eq!(c.value_tenths > base.value_tenths, i == 1);
-                }
-                2 | 3 => {
-                    assert_eq!((c.hue, c.value_tenths), (base.hue, base.value_tenths));
-                    assert_eq!(c.chroma > base.chroma, i == 3);
-                }
-                4 | 5 => {
-                    assert_eq!((c.value_tenths, c.chroma), (base.value_tenths, base.chroma));
-                    assert_eq!(c.hue, Some((base.hue.unwrap() + if i == 4 { 39 } else { 1 }) % 40));
-                }
-                _ => unreachable!(),
-            }
+        let neighbors = steps.map(|step| chips()[step.unwrap()]);
+        assert!(neighbors.iter().all(|c| c.in_gamut));
+        let [darker, lighter, duller, brighter, previous, next] = neighbors;
+        for (c, up) in [(darker, false), (lighter, true)] {
+            assert_eq!((c.hue, c.chroma), (base.hue, base.chroma));
+            assert_eq!(c.value_tenths > base.value_tenths, up);
+        }
+        for (c, up) in [(duller, false), (brighter, true)] {
+            assert_eq!((c.hue, c.value_tenths), (base.hue, base.value_tenths));
+            assert_eq!(c.chroma > base.chroma, up);
+        }
+        for (c, delta) in [(previous, 39), (next, 1)] {
+            assert_eq!((c.value_tenths, c.chroma), (base.value_tenths, base.chroma));
+            assert_eq!(c.hue, Some((base.hue.unwrap() + delta) % 40));
         }
         s.side = Side::B;
         assert!(s.assign(other));
@@ -1384,8 +1378,7 @@ mod tests {
             (Context::default(), crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
         crate::look::install_fonts(&ctx);
         let session = CanvasSession::new(64, 64);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Munsell;
+        let mut colours = Colours { mode: Mode::Munsell, ..Default::default() };
         let current = 0x35547B;
         colours.set_rgb(&session, current);
         session.set_brush_opacity(0.37);

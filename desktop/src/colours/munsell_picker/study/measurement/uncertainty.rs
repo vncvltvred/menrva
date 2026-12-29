@@ -98,12 +98,11 @@ impl UncertaintyState {
         ui.label("Enter both nonnegative standard uncertainties (0..1000000 numerical pilot) and their dimensionless correlation (-1..+1). An empty field is unknown, not zero; enter 0 correlation only if you explicitly assume it.");
         let previous = self.coordinate;
         ui.horizontal_wrapped(|ui| {
-            for (_i, coordinate) in Coordinate::ALL.into_iter().enumerate() {
-                let _r = ui.selectable_value(&mut self.coordinate, coordinate, coordinate.label());
-                #[cfg(test)]
-                {
-                    self.hits.coordinates[_i] = Some(_r.rect);
-                }
+            let _rects = Coordinate::ALL
+                .map(|coordinate| ui.selectable_value(&mut self.coordinate, coordinate, coordinate.label()).rect);
+            #[cfg(test)]
+            {
+                self.hits.coordinates = _rects.map(Some);
             }
         });
         if self.coordinate != previous {
@@ -114,13 +113,14 @@ impl UncertaintyState {
         }
         ui.label("Changing the admitted sample pair or coordinate clears the uncertainty declarations.");
         ui.push_id(("scalar uncertainty fields", self.generation), |ui| {
-            for (i, name) in
-                ["Standard uncertainty u(A)", "Standard uncertainty u(B)", "Correlation rho"].into_iter().enumerate()
-            {
-                let _r = numeric_field(ui, name, &mut self.values[i], &mut self.refusals[i]);
+            let names = ["Standard uncertainty u(A)", "Standard uncertainty u(B)", "Correlation rho"];
+            #[cfg(test)]
+            let mut hits = self.hits.fields.iter_mut();
+            for ((name, value), refusal) in names.into_iter().zip(&mut self.values).zip(&mut self.refusals) {
+                let _r = numeric_field(ui, name, value, refusal);
                 #[cfg(test)]
-                {
-                    self.hits.fields[i] = Some(_r.rect);
+                if let Some(hit) = hits.next() {
+                    *hit = Some(_r.rect);
                 }
             }
         });

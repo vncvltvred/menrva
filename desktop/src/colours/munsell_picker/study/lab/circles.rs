@@ -126,7 +126,9 @@ fn fit(plate: Rect, requested: f32, ppp: f32, transform: TSTransform, edge: f32)
     let (bx, pb) = pixel_center(px.left() + px.width() * 0.75, scale, transform.translation.x, ppp)?;
     let centers = [pos2(ax, ay), pos2(bx, ay)];
     let physical = [pos2(pa, py), pos2(pb, py)];
-    if !(pa < pb) || centers.into_iter().zip(physical).any(|(local, expected)| (transform * local) * ppp != expected) {
+    if pa.partial_cmp(&pb) != Some(std::cmp::Ordering::Less)
+        || centers.into_iter().zip(physical).any(|(local, expected)| (transform * local) * ppp != expected)
+    {
         return None;
     }
     let mid = px.center().x;
@@ -227,7 +229,7 @@ mod tests {
         let (radius, height) = layout(100., 104., 1., 2.).unwrap();
         let compact =
             fit(Rect::from_min_size(Pos2::ZERO, vec2(100., height)), radius, 1., TSTransform::IDENTITY, 2.).unwrap();
-        assert!(26. * 2. > 100. * 0.5); // actual old minimum radius overlaps
+        assert!(26. * 2. > compact.centers[1].x - compact.centers[0].x); // old minimum radius overlaps
         assert!(compact.centers[1].x - compact.centers[0].x > 2. * compact.padded_radius);
         let (_, height) = layout(301., 104., 1., 2.).unwrap();
         assert!(112. > 104. && height <= 100.);

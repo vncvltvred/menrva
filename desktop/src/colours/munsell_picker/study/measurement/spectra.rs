@@ -37,15 +37,26 @@ impl Slot {
         Self::ReferenceObserver,
         Self::AlternateObserver,
     ];
-    fn index(self) -> usize {
+    // The drafts and notices use six slots. Each admitted source type has
+    // its own two slots, in the same reference/alternate (or A/B) order.
+    fn field<T>(self, [a, b, light, alt_light, observer, alt_observer]: [T; 6]) -> T {
         match self {
-            Self::A => 0,
-            Self::B => 1,
-            Self::ReferenceLight => 2,
-            Self::AlternateLight => 3,
-            Self::ReferenceObserver => 4,
-            Self::AlternateObserver => 5,
+            Self::A => a,
+            Self::B => b,
+            Self::ReferenceLight => light,
+            Self::AlternateLight => alt_light,
+            Self::ReferenceObserver => observer,
+            Self::AlternateObserver => alt_observer,
         }
+    }
+    fn in_pair<T>(self, [first, second]: [T; 2]) -> T {
+        match self {
+            Self::A | Self::ReferenceLight | Self::ReferenceObserver => first,
+            Self::B | Self::AlternateLight | Self::AlternateObserver => second,
+        }
+    }
+    fn index(self) -> usize {
+        self.field([0, 1, 2, 3, 4, 5])
     }
     fn label(self) -> &'static str {
         match self {
@@ -281,25 +292,24 @@ fn select<T: Copy + PartialEq>(ui: &mut Ui, id: &str, value: &mut T, all: &[T], 
 
 impl SpectralState {
     fn import(&mut self, slot: Slot) -> Result<(), String> {
-        let i = slot.index();
-        let d = &mut self.drafts[i];
+        let d = slot.field(self.drafts.each_mut());
         let err = |e: Error| e.message().to_owned();
         // Construct the entire newly admitted typed value before assigning.
         match slot {
             Slot::A | Slot::B => {
                 let (bytes, method) = d.confirmed_reflectance()?;
                 let value = Reflectance::from_csv(&d.name, &bytes, method, d.origin, true).map_err(err)?;
-                self.samples[i] = Some(value);
+                *slot.in_pair(self.samples.each_mut()) = Some(value);
             }
             Slot::ReferenceLight | Slot::AlternateLight => {
                 let bytes = read_file(&d.path()).map_err(err)?;
                 let value = Illuminant::from_csv(&d.name, &bytes).map_err(err)?;
-                self.lights[i - 2] = Some(value);
+                *slot.in_pair(self.lights.each_mut()) = Some(value);
             }
             Slot::ReferenceObserver | Slot::AlternateObserver => {
                 let bytes = read_file(&d.path()).map_err(err)?;
                 let value = Observer::from_csv(&d.name, &bytes).map_err(err)?;
-                self.observers[i - 4] = Some(value);
+                *slot.in_pair(self.observers.each_mut()) = Some(value);
             }
         }
         self.report = None;
@@ -309,25 +319,23 @@ impl SpectralState {
         Ok(())
     }
     fn clear(&mut self, slot: Slot) {
-        let i = slot.index();
         match slot {
-            Slot::A | Slot::B => self.samples[i] = None,
-            Slot::ReferenceLight | Slot::AlternateLight => self.lights[i - 2] = None,
-            Slot::ReferenceObserver | Slot::AlternateObserver => self.observers[i - 4] = None,
+            Slot::A | Slot::B => *slot.in_pair(self.samples.each_mut()) = None,
+            Slot::ReferenceLight | Slot::AlternateLight => *slot.in_pair(self.lights.each_mut()) = None,
+            Slot::ReferenceObserver | Slot::AlternateObserver => *slot.in_pair(self.observers.each_mut()) = None,
         }
-        self.notice[i] = None;
-        self.drafts[i] = Draft::default();
+        *slot.field(self.notice.each_mut()) = None;
+        *slot.field(self.drafts.each_mut()) = Draft::default();
         self.report = None;
         self.appearance_report = None;
         self.resolution.source_changed(slot);
         self.mismatch.source_changed(slot);
     }
     fn source(&self, slot: Slot) -> Option<String> {
-        let i = slot.index();
         match slot {
-            Slot::A | Slot::B => Some(self.samples[i].as_ref()?.description()),
+            Slot::A | Slot::B => Some(slot.in_pair(self.samples.each_ref()).as_ref()?.description()),
             Slot::ReferenceLight | Slot::AlternateLight => {
-                let light = self.lights[i - 2].as_ref()?;
+                let light = slot.in_pair(self.lights.each_ref()).as_ref()?;
                 Some(format!(
                     "{}\nSPD diagram maximum (relative, 380–780 nm): {}", // i18n: literal — canonical calculation receipt.
                     light.receipt().description(),
@@ -335,16 +343,15 @@ impl SpectralState {
                 ))
             }
             Slot::ReferenceObserver | Slot::AlternateObserver => {
-                Some(self.observers[i - 4].as_ref()?.receipt().description())
+                Some(slot.in_pair(self.observers.each_ref()).as_ref()?.receipt().description())
             }
         }
     }
     fn present(&self, slot: Slot) -> bool {
-        let i = slot.index();
         match slot {
-            Slot::A | Slot::B => self.samples[i].is_some(),
-            Slot::ReferenceLight | Slot::AlternateLight => self.lights[i - 2].is_some(),
-            Slot::ReferenceObserver | Slot::AlternateObserver => self.observers[i - 4].is_some(),
+            Slot::A | Slot::B => slot.in_pair(self.samples.each_ref()).is_some(),
+            Slot::ReferenceLight | Slot::AlternateLight => slot.in_pair(self.lights.each_ref()).is_some(),
+            Slot::ReferenceObserver | Slot::AlternateObserver => slot.in_pair(self.observers.each_ref()).is_some(),
         }
     }
     fn calculate(&self) -> Option<Results> {
@@ -498,10 +505,10 @@ impl SpectralState {
         ui.horizontal_wrapped(|ui| {
             for slot in Slot::ALL {
                 let text = format!("{} {}", if self.present(slot) { "✓" } else { "○" }, slot.label());
-                let r = ui.selectable_value(&mut self.active, slot, text);
+                let _r = ui.selectable_value(&mut self.active, slot, text);
                 #[cfg(test)]
                 {
-                    self.hits.slots[slot.index()] = Some(r.rect);
+                    *slot.field(self.hits.slots.each_mut()) = Some(_r.rect);
                 }
             }
         });
@@ -509,20 +516,21 @@ impl SpectralState {
         let i = slot.index();
         ui.push_id(("spectral import",i),|ui|{
             ui.strong(slot.label());ui.label(slot.help());
-            let d=&mut self.drafts[i];
+            let d = slot.field(self.drafts.each_mut());
+            let status = slot.field(self.notice.each_mut());
             if ui.button(tr("Choose local CSV")).clicked() &&
                 d.accept_choice(crate::files::pick_path(tr("Import local spectral CSV"))){
-                self.notice[i]=None;
+                *status=None;
             }
             let path=field(ui,tr("File path (local only)"),&mut d.path,4096);
             #[cfg(test)]{self.hits.path=Some(path.rect);}
             if path.changed(){
-                d.manual_path_changed();self.notice[i]=None;
+                d.manual_path_changed();*status=None;
             }
             let name=field(ui,tr("Source label"),&mut d.name,64);
             #[cfg(test)]{self.hits.name=Some(name.rect);}
             if name.changed(){
-                d.auto_name=None;self.notice[i]=None;
+                d.auto_name=None;*status=None;
             }
             if slot.reflectance(){
                 let old=(d.origin,d.geometry,d.backing,d.uv);
@@ -537,7 +545,7 @@ impl SpectralState {
                 ui.label(tr("UV"));select(ui,"uv",&mut d.uv,&Uv::ALL,Uv::label);
                 let setup=d.edit_setup(ui);
                 if old!=(d.origin,d.geometry,d.backing,d.uv) || setup.changed(){
-                    d.confirmation=None;self.notice[i]=None;
+                    d.confirmation=None;*status=None;
                 }
                 let mut confirmed=d.confirmation.is_some();
                 let check=ui.add_enabled(d.setup_refusal.is_none(), egui::Checkbox::new(
@@ -546,12 +554,12 @@ impl SpectralState {
                 #[cfg(test)]{self.hits.confirm=Some(check.rect);}
                 if check.changed(){
                     if confirmed {
-                        self.notice[i]=Some(match d.confirm_source(){
+                        *status=Some(match d.confirm_source(){
                             Ok(())=>tr("Scope confirmed for the exact selected file bytes and declared protocol. Import still validates the CSV.").into(),
                             Err(e)=>e,
                         });
                     }else{
-                        d.confirmation=None;self.notice[i]=None;
+                        d.confirmation=None;*status=None;
                     }
                     ui.ctx().request_repaint();
                 }
@@ -565,12 +573,12 @@ impl SpectralState {
                     Ok(())=>"Admitted replacement. Calculate the new pair explicitly.".into(),
                     Err(e)=>e,
                 };
-                self.notice[i]=Some(notice);
+                *slot.field(self.notice.each_mut()) = Some(notice);
             }
             let clear=ui.button("Clear this source");
             #[cfg(test)]{self.hits.clear=Some(clear.rect);}
             if clear.clicked(){self.clear(slot);}
-            if let Some(n)=&self.notice[i]{ui.label(n);}
+            if let Some(n) = slot.field(self.notice.each_ref()) { ui.label(n); }
         });
         ui.separator();
         ui.strong("Current admitted source (not the draft)");
@@ -720,15 +728,11 @@ impl SpectralState {
             });
             let rect = plot_rect(ui);
             let max = o.values().iter().flatten().copied().fold(0.0_f64, f64::max);
-            for (j, c) in
-                [Color32::from_rgb(252, 115, 104), Color32::from_rgb(121, 231, 141), Color32::from_rgb(116, 161, 255)]
-                    .into_iter()
-                    .enumerate()
-            {
-                // Project this channel directly from the admitted observer's
-                // triples; the path owns its points, not a scratch spectrum.
-                plot_values(ui, rect, o.values().iter().map(|row| row[j]), max, c);
-            }
+            // Project each admitted channel directly, without a scratch spectrum.
+            let rows = o.values();
+            plot_values(ui, rect, rows.iter().map(|row| row[0]), max, Color32::from_rgb(252, 115, 104));
+            plot_values(ui, rect, rows.iter().map(|row| row[1]), max, Color32::from_rgb(121, 231, 141));
+            plot_values(ui, rect, rows.iter().map(|row| row[2]), max, Color32::from_rgb(116, 161, 255));
         }
     }
 }

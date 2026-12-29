@@ -2360,7 +2360,7 @@ impl Colours {
     }
     fn palette_note_dialog(&mut self, ctx: &egui::Context) {
         let Some(editor) = self.palette_note.as_mut() else { return };
-        let response = egui::Modal::new(egui::Id::new("palette notes")).show(ctx, |ui| {
+        let response = egui::Modal::new(egui::Id::unique("palette notes")).show(ctx, |ui| {
             ui.set_min_width(260.0);
             ui.set_max_width(420.0);
             ui.heading(tr("Palette notes"));
@@ -2698,11 +2698,7 @@ fn palette_card_filled(colors: &[Option<u32>], cards: bool) -> Vec<(usize, u32)>
 /// whole-row omission for any malformed short snapshot. Paint all cells in
 /// a row before registering their same ordered touch actions.
 fn compact_palette_grid(ui: &Ui, below: Rect, colors: &[Option<u32>], mut visit: impl FnMut(Rect, usize, Option<u32>)) {
-    let cells = &colors[..colors.len().min(30)];
-    for row in 0..3 {
-        let Some(part) = cells.get(row * 10..row * 10 + 10).and_then(|part| part.try_into().ok()) else {
-            continue;
-        };
+    for (row, part) in colors.as_chunks::<10>().0.iter().take(3).enumerate() {
         let line = Rect::from_min_size(pos2(below.left(), below.top() + 36.0 * row as f32), vec2(below.width(), 36.0));
         let corners = match row {
             0 => [8.0, 8.0, 0.0, 0.0],
@@ -2832,12 +2828,13 @@ pub(crate) fn paint_fixed_row<const N: usize>(
 ) -> [(Rect, Option<u32>); N] {
     let n = N.max(1);
     let w = rect.width() / n as f32;
-    std::array::from_fn(|i| {
-        let cell = swatch_cell(rect, w, i);
-        let rgb = cells[i];
+    let mut column = 0;
+    cells.map(|rgb| {
+        let cell = swatch_cell(rect, w, column);
         if paint {
-            paint_swatch_cell(ui, cell, i == 0, i + 1 == n, rgb, empty, corners);
+            paint_swatch_cell(ui, cell, column == 0, column + 1 == n, rgb, empty, corners);
         }
+        column += 1;
         (cell, rgb)
     })
 }

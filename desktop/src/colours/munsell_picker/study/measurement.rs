@@ -208,7 +208,7 @@ impl Slot {
         // Declared White route. Retain their edits/refusals when hidden,
         // without blocking an independent, currently valid Atlas C/2 record.
         let count = if self.draft.basis == Some(Basis::DeclaredWhite) { 5 } else { 3 };
-        self.numeric_refusals[..count].iter().any(Option::is_some)
+        self.numeric_refusals.iter().take(count).any(Option::is_some)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -578,13 +578,13 @@ impl MeasurementState {
             self.hits.demo = Some(demo.rect);
         }
         if demo.clicked() {
-            for i in 0..2 {
+            for (i, slot) in self.slots.iter_mut().enumerate() {
                 let draft = Draft::example(i);
                 let (record, error) = match draft.record() {
                     Ok(m) => (Some(m), None),
                     Err(e) => (None, Some(e)),
                 };
-                self.slots[i] = Slot { draft, record, error, ..Slot::default() };
+                *slot = Slot { draft, record, error, ..Slot::default() };
             }
             self.active = 0;
             self.report = None;
@@ -594,12 +594,12 @@ impl MeasurementState {
         }
         ui.horizontal_wrapped(|ui| {
             for i in 0..2 {
-                let r = ui.selectable_value(&mut self.active, i, if i == 0 { "Sample A" } else { "Sample B" });
+                let _r = ui.selectable_value(&mut self.active, i, if i == 0 { "Sample A" } else { "Sample B" });
                 #[cfg(test)]
                 if i == 1 {
-                    self.hits.b = Some(r.rect);
+                    self.hits.b = Some(_r.rect);
                 } else {
-                    self.hits.a = Some(r.rect);
+                    self.hits.a = Some(_r.rect);
                 }
             }
         });
@@ -607,9 +607,9 @@ impl MeasurementState {
             self.report = None;
         }
         let i = self.active;
+        let Some(slot) = self.slots.get_mut(i) else { return };
         ui.push_id(("measurement slot",i),|ui|{
-            if ui.button("Clear this draft/sample").clicked(){self.slots[i]=Slot::default();self.report=None;}
-            let slot=&mut self.slots[i];
+            if ui.button("Clear this draft/sample").clicked(){*slot=Slot::default();self.report=None;}
             let before=slot.draft.clone();
             let d=&mut slot.draft;
             ui.strong(d.origin.label());
@@ -627,11 +627,17 @@ impl MeasurementState {
                 slot.numeric_refusals[..3].fill(None);
             }
             let names=match d.format{Format::Xyz=>["X (relative)","Y (relative)","Z (relative)"],Format::Lab=>["L*","a*","b*"]};
-            for j in 0..3{
-                let _r=numeric_field(ui,names[j],&mut d.values[j], &mut slot.numeric_refusals[j]);
-                #[cfg(test)]{
-                    self.hits.values[j]=Some(_r.rect);
-                    if j==0{self.hits.first_value=Some(_r.rect);self.hits.first_value_id=Some(_r.id);}
+            #[cfg(test)]
+            let mut hits = self.hits.values.iter_mut().enumerate();
+            for ((name, value), refusal) in names.into_iter().zip(&mut d.values).zip(&mut slot.numeric_refusals) {
+                let _r = numeric_field(ui, name, value, refusal);
+                #[cfg(test)]
+                if let Some((j, hit)) = hits.next() {
+                    *hit = Some(_r.rect);
+                    if j == 0 {
+                        self.hits.first_value = Some(_r.rect);
+                        self.hits.first_value_id = Some(_r.id);
+                    }
                 }
             }
             ui.separator();
@@ -778,11 +784,12 @@ impl MeasurementState {
         ui.separator();
         ui.strong("Unadapted C / 1931 atlas comparison");
         ui.label("The atlas reference is an estimated numerical target (or ideal neutral), not a measured modern card. Selected and nearest results include outside-sRGB references. Signed differences are target minus sample.");
-        if self.slots[i].numeric_refused() {
+        let Some(slot) = self.slots.get(i) else { return };
+        if slot.numeric_refused() {
             ui.label(menrva_core::tr("Correct the rejected numeric field before comparing or copying this numerical atlas report. Previous admitted results are retained."));
-        } else if self.slots[i].setup_refusal.is_some() {
+        } else if slot.setup_refusal.is_some() {
             ui.label(menrva_core::tr("Correct the rejected setup ID before comparing or copying this numerical atlas report. Previous admitted results are retained."));
-        } else if let Some(m) = &self.slots[i].record {
+        } else if let Some(m) = &slot.record {
             if let Some(c) = chips().get(candidate) {
                 ui.label(format!("Selected atlas target: {}", notation(c)));
             }
@@ -871,11 +878,11 @@ mod tests {
         // Even very large exponent digits do not describe a nonzero
         // significand. Keep the standard parser's admission and sign.
         for token in ["0e99999999999999999999999999999999", "-0e-99999999999999999999999999999999"] {
-            if let Ok(parsed) = token.parse::<f64>() {
-                if parsed.is_finite() {
-                    assert_eq!(parsed, 0.);
-                    assert_eq!(number(token, Error::Input).unwrap().to_bits(), parsed.to_bits());
-                }
+            if let Ok(parsed) = token.parse::<f64>()
+                && parsed.is_finite()
+            {
+                assert_eq!(parsed, 0.);
+                assert_eq!(number(token, Error::Input).unwrap().to_bits(), parsed.to_bits());
             }
         }
         for (token, bits) in [("3e-324", 1), ("5e-324", 1), ("-5e-324", (1_u64 << 63) | 1), ("1e-323", 2)] {
@@ -1484,10 +1491,10 @@ mod tests {
         assert_ne!(full_a, full_b);
         let legacy_paste = |offered: &str| {
             let ctx = Context::default();
-            let id = Id::new("former measurement setup edit");
+            let id = Id::unique("former measurement setup edit");
             let mut value = String::new();
             for (i, events) in [vec![], vec![Event::Paste(offered.to_owned())]].into_iter().enumerate() {
-                let _ = ctx.run_ui(
+                let mut out = ctx.run_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 200.))),
                         time: Some((i + 1) as f64 / 60.),
@@ -1498,6 +1505,7 @@ mod tests {
                         ui.add(TextEdit::singleline(&mut value).id(id).char_limit(SETUP_CHARS)).request_focus();
                     },
                 );
+                out.textures_delta.clear();
             }
             value
         };
