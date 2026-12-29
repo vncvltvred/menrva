@@ -1,7 +1,7 @@
 use super::*;
-use crate::colour_panel::{Channel, Selection};
+use crate::colour_panel::{AtlasChoice, Channel, Selection};
 use menrva_core::{
-    NativeAtlasStudyReference, NativeAtlasStudyRoute,
+    NativeAtlasStudyReference, NativeAtlasStudyRoute, munsell,
     viewing_conditions::{Appearance, Surround, ViewingConditions, compact_correlate},
 };
 
@@ -21,6 +21,49 @@ fn paint_space(route: NativeAtlasStudyRoute, profile: &str) -> String {
 
 fn atlas_source(clipped: bool) -> &'static str {
     if clipped { "Atlas source · clipped sRGB" } else { "Atlas source · sRGB" }
+}
+
+fn source_detail(a: &AtlasChoice) -> String {
+    let s = &a.source;
+    let provenance = if a.chip.hue.is_some() { "Renotation" } else { "Ideal neutral · hue undefined" };
+    let chromaticity = match s.illuminant_c_sample_xy() {
+        Some([x, y]) => format!("Illuminant C · x {x:.5}   y {y:.5}"),
+        None => {
+            let [x, y] = s.illuminant_c_xy;
+            format!("Sample xy undefined\nIlluminant C white · x {x:.5}   y {y:.5}")
+        }
+    };
+    let raw = s.raw_y_percent_mgo.map_or_else(|| "n/a".to_owned(), |y| format!("{y:.4}%"));
+    let [x, y, z] = s.d65_xyz;
+    let [l, a, b] = s.d65_lab;
+    format!(
+        "{provenance}\n{chromaticity}\nRaw Y (MgO) {raw}\nNormalized Y {:.4} · Yw 100\nBradford D65 · Yw 100\nXYZ {x:.4}  {y:.4}  {z:.4}\nLab {l:.4}  {a:.4}  {b:.4}",
+        s.normalized_y_percent
+    )
+}
+
+fn lower_alternative(a: &AtlasChoice) -> Option<(usize, String)> {
+    let id = a.lower_chroma?;
+    let c = munsell::chips().get(id)?;
+    if !c.in_gamut
+        || c.hue.is_none()
+        || c.hue != a.chip.hue
+        || c.value_tenths != a.chip.value_tenths
+        || c.chroma >= a.chip.chroma
+    {
+        return None;
+    }
+    let reduction = a.chip.chroma - c.chroma;
+    Some((id, format!("{} · #{:06X}\nSame H/V · ΔC −{reduction}", munsell::notation(c), c.rgb)))
+}
+
+fn source_alternative(a: &AtlasChoice) -> Option<(usize, String)> {
+    let (id, d) = a.nearest_reference?;
+    let c = munsell::chips().get(id)?;
+    if !c.in_gamut || !d.is_finite() || d < 0.0 {
+        return None;
+    }
+    Some((id, format!("{} · #{:06X}\nNearest source · ΔE₀₀ {d:.4}", munsell::notation(c), c.rgb)))
 }
 
 impl Inspector {
@@ -169,7 +212,7 @@ impl Inspector {
         if let Some((index, delta)) = v.closest_display {
             panel = panel.child(self.button(
                 "nearest-display",
-                format!("Match preview · ΔE₀₀ {delta:.2}"),
+                format!("Current paint · display ΔE₀₀ {delta:.2}"),
                 ColourIntent::Atlas(index),
                 cx,
             ));
@@ -187,25 +230,28 @@ impl Inspector {
         }
         panel =
             panel.child(nav).child(self.button("copy-notation", "Copy notation", Action::Copy(a.notation.clone()), cx));
-        let provenance =
-            if a.chip.hue.is_some() { "Renotation · Illuminant C" } else { "Ideal neutral · hue undefined" };
-        panel =
-            panel.child(self.note(format!("{provenance}\nRelative Y {:.4} · Yw 100", a.source.normalized_y_percent)));
-        if let Some([x, y]) = a.source.illuminant_c_sample_xy() {
-            panel = panel.child(self.note(format!("x {x:.5}   y {y:.5}")));
-        } else {
-            panel = panel.child(self.note("Chromaticity undefined"));
-        }
+        panel = panel.child(self.note(source_detail(a)));
         if !a.chip.in_gamut {
-            panel = panel.child(self.note("Outside sRGB. The source chip shows a clipped approximation."));
-            if let Some(i) = a.lower_chroma {
-                panel = panel.child(self.button("less-chroma", "Lower chroma · same H/V", ColourIntent::Atlas(i), cx));
-            }
-            if let Some((i, d)) = a.nearest_reference {
-                panel = panel
-                    .child(self.button("near-reference", format!("In gamut · ΔE₀₀ {d:.2}"), ColourIntent::Atlas(i), cx))
-                    .child(self.note("Nearest source in D65 Lab. Hue or value may differ."));
-            }
+            panel = panel.child(self.note(
+                "Outside sRGB · clipped preview. Select an in-gamut reference to stage it. HEX shows nominal sRGB.",
+            ));
+            let lower = lower_alternative(a);
+            panel = panel.child(match &lower {
+                Some((id, label)) => {
+                    row().child(self.button("less-chroma", label.clone(), ColourIntent::Atlas(*id), cx))
+                }
+                None if a.lower_chroma.is_none() => self.note("No lower chroma in sRGB at this exact hue and value."),
+                None => self.note("Lower chroma reference unavailable."),
+            });
+            panel = panel
+                .child(self.note("Nearest source uses unquantized Bradford D65 Lab. Hue, value or chroma may change."));
+            panel = panel.child(match source_alternative(a) {
+                Some((id, label)) if lower.is_some_and(|(i, _)| i == id) => {
+                    self.note(format!("Same alternative · {label}"))
+                }
+                Some((id, label)) => row().child(self.button("near-reference", label, ColourIntent::Atlas(id), cx)),
+                None => self.note("Nearest in-gamut source unavailable."),
+            });
         }
         panel
     }
@@ -288,5 +334,53 @@ mod tests {
         );
         assert_eq!(paint_space(NativeAtlasStudyRoute::OwnedRgbIcc, "Artist RGB"), "Paint RGB · Artist RGB");
         assert_ne!(atlas_source(true), atlas_source(false));
+    }
+}
+
+#[cfg(test)]
+mod atlas_card_tests {
+    use super::{AtlasChoice, lower_alternative, source_alternative, source_detail};
+    use crate::colour_panel::ColourError;
+
+    #[test]
+    fn clipped_source_keeps_two_distinct_alternatives() -> Result<(), ColourError> {
+        let a = AtlasChoice::lookup("10RP 1/12")?;
+        let (lower, label) = lower_alternative(&a).ok_or(ColourError::InvalidReference)?;
+        let (near, nearest) = source_alternative(&a).ok_or(ColourError::InvalidReference)?;
+        assert_eq!((a.index, lower, near), (2684, 2681, 2455));
+        assert!(label.contains("10RP 1/6 · #") && label.contains("ΔC −6"));
+        assert!(nearest.contains("2.5RP 2/10 · #") && nearest.contains("ΔE₀₀ 8.0974"));
+        assert!(!a.chip.in_gamut);
+        Ok(())
+    }
+
+    #[test]
+    fn same_source_id_keeps_source_distance_and_rejects_bad_ids() -> Result<(), ColourError> {
+        let mut a = AtlasChoice::lookup("10P 4/18")?;
+        let (lower, _) = lower_alternative(&a).ok_or(ColourError::InvalidReference)?;
+        let (near, label) = source_alternative(&a).ok_or(ColourError::InvalidReference)?;
+        assert_eq!((lower, near), (2386, 2386));
+        assert!(label.contains("ΔE₀₀ 2.2201"));
+        a.lower_chroma = None;
+        a.nearest_reference = None;
+        assert!(lower_alternative(&a).is_none() && source_alternative(&a).is_none());
+        a.lower_chroma = Some(usize::MAX);
+        a.nearest_reference = Some((near, f64::NAN));
+        assert!(lower_alternative(&a).is_none() && source_alternative(&a).is_none());
+        a.lower_chroma = Some(2455);
+        a.nearest_reference = Some((a.index, 1.));
+        assert!(lower_alternative(&a).is_none() && source_alternative(&a).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn black_keeps_white_separate_from_missing_sample_xy() -> Result<(), ColourError> {
+        let black = source_detail(&AtlasChoice::lookup("N 0/")?);
+        assert!(black.contains("Sample xy undefined"));
+        assert!(black.contains("Illuminant C white · x 0.31006   y 0.31616"));
+        assert!(black.contains("Raw Y (MgO) n/a") && black.contains("Normalized Y 0.0000"));
+        let red = source_detail(&AtlasChoice::lookup("5R 5/4")?);
+        assert!(!red.contains("n/a") && !red.contains("Illuminant C white"));
+        Ok(())
     }
 }
