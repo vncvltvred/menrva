@@ -363,19 +363,28 @@ fn unshown_history_is_not_advertised_and_real_noops_preserve_content() -> Contra
     Ok(())
 }
 
+#[cfg(feature = "native-viewport")]
 fn assert_history_host(inspector: &mut Inspector<CanvasSession>, action: PanelAction) -> ContractResult {
     let snap = checked(inspector.refresh(Context::Ready))?;
     assert!(matches!(snap.panel_request(action), Err(Disabled::HostRequired(HostRoute::History))));
     Ok(())
 }
 
+#[cfg(feature = "native-viewport")]
 #[test]
-#[ignore = "requires a qualified actual offscreen GPU device; run explicitly, no silent skip"]
+#[ignore = "requires a qualified actual editable offscreen GPU device; run explicitly, no silent skip"]
 fn offscreen_real_history_undo_redo_round_trips_layer_stack_and_pixel_members() -> ContractResult {
     let root = Scratch::new()?;
     let dir = root.path("offscreen");
     let (session, base) = fixture()?;
-    assert!(session.prepare_offscreen(), "explicit offscreen history qualification requires a real GPU canvas");
+    // prepare_offscreen() enables the export/preview picture-only canvas,
+    // not an editable host target. Use the actual native host entry point.
+    let gpu = menrva_gpu::Gpu::headless().map_err(|e| format!("editable offscreen device unavailable: {e:?}"))?;
+    session.use_gpu(gpu.clone());
+    session.show_in(W, H);
+    session.fit_view();
+    assert!(session.info().error.is_none(), "core canvas creation failed");
+    assert!(session.canvas_thumbnail(16).is_some(), "editable canvas is unavailable");
     // Ensure release on early return or panic, before the fixture directory
     // disappears. Offscreen state is this test's own disposable artwork.
     struct Release(Arc<CanvasSession>);
@@ -448,6 +457,7 @@ fn offscreen_real_history_undo_redo_round_trips_layer_stack_and_pixel_members() 
     assert_eq!(session.edits_saved(), Some(session.edits()));
     check_pixels(&dir, base, copy, blank)?;
     let final_rows = session.layers();
+    assert_eq!(gpu.errors(), 0, "GPU errors during editable history qualification");
     drop(panel);
     drop(release);
     drop(session);

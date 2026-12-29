@@ -10,15 +10,17 @@ cargo test --features core-adapter --test layer_history_contract -- --test-threa
 
 Three tests use small real unshown CanvasSessions, the actual public GPUI
 Inspector and native document data. They do not ask for a window or a GPU.
-The fourth test explicitly requires an offscreen GPU canvas for real
-undo/redo. Run it as an additional required history qualification on a
+The fourth test is additionally gated by the native-viewport feature and
+explicitly requires a real editable offscreen GPU canvas for undo/redo. Run it as an additional required history qualification on a
 machine with an admitted backend:
 
 ```sh
-cargo test --features core-adapter --test layer_history_contract offscreen_real_history_undo_redo_round_trips_layer_stack_and_pixel_members -- --ignored --exact --test-threads=1
+cargo test --features core-adapter,native-viewport --test layer_history_contract offscreen_real_history_undo_redo_round_trips_layer_stack_and_pixel_members -- --ignored --exact --test-threads=1
 ```
 
-The explicit test fails if actual canvas preparation fails; it never returns
+The explicit test uses the actual editable host path (Gpu::headless() and
+CanvasSession::use_gpu/show_in/fit_view), not the export/preview-only
+prepare_offscreen() API. It fails if actual canvas preparation fails; it never returns
 early as a success when the backend is unavailable. Ordinary headless success
 therefore leaves offscreen history **unqualified**, not passed. A
 feature-disabled target is intentionally empty. Add `--locked` after the
