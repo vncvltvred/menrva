@@ -199,9 +199,19 @@ mod ingress {
             if !press && previous != Some(pen.eraser) {
                 return Err(DeviceChanged);
             }
+            // Seat::poll can be used without the host's dispatcher guard.
+            // Only one physical tip may own the core pen stroke.
+            if self.input.count() != 0 {
+                return Ok(None);
+            }
             let device = Device { slot: Self::slot(id), tool: Tool::Pen(pen) };
             match self.input.down(self.active.ok_or(Stale)?, device, hit(at), at) {
-                Ok((_, cmd)) => Ok(Some(cmd)),
+                Ok((_, cmd)) => {
+                    // A competing tip may stay still until after lift. Require
+                    // a fresh press even if it sent no motion during capture.
+                    self.waiting.clear();
+                    Ok(Some(cmd))
+                }
                 Err(Reject::Admission(Rejection::HoverOnly | Rejection::MissingPenPressure)) => {
                     self.waiting.insert(id, pen.eraser);
                     Ok(None)
@@ -753,6 +763,53 @@ mod tests {
         assert!(matches!(s.land(7, true, false, ink, canvas), Ok(Some(Command::Down { .. }))));
         assert_eq!(s.leave(7), Err(CaptureLost));
         assert_eq!(s.detach(), Ok(Some(Command::CancelAll)));
+    }
+
+    #[test]
+    fn winning_tip_retires_other_presses_waiting_for_pressure() {
+        let mut s = Session::new().unwrap();
+        s.arm(geometry()).unwrap();
+        let canvas = |_: Point| Hit::Canvas;
+        assert_eq!(s.land(7, true, false, || Ok(reading(true, None, 1)), canvas), Ok(None));
+        assert_eq!(s.land(8, true, false, || Ok(reading(false, Some(0.), 2)), canvas), Ok(None));
+        let down = s.land(7, false, true, || Ok(reading(true, Some(512.), 3)), canvas).unwrap();
+        let Some(Command::Down { id, .. }) = down else { panic!() };
+        let cap = s.capture(7).unwrap();
+        let (lift, at) = reading(true, None, 4);
+        let d = Device { slot: Session::slot(7), tool: Tool::Pen(lift) };
+        assert_eq!(s.input.up(cap, d, Some(at)), Ok(Command::Up { id, sample: None }));
+
+        // The second tip stayed still throughout the eraser stroke. Its
+        // original press cannot start another stroke on a later held motion.
+        assert_eq!(s.land(8, false, true, || Ok(reading(false, Some(512.), 5)), canvas), Ok(None));
+        assert_eq!(s.land(8, false, false, || panic!(), canvas), Ok(None));
+        let fresh = s.land(8, true, false, || Ok(reading(false, Some(512.), 6)), canvas);
+        assert!(matches!(fresh, Ok(Some(Command::Down { id: next, .. })) if next > id));
+    }
+
+    #[test]
+    fn seat_rejects_competing_tip_and_held_motion_after_rearm() {
+        let mut s = Session::new().unwrap();
+        let old = s.arm(geometry()).unwrap();
+        let canvas = |_: Point| Hit::Canvas;
+        let ink = || Ok(reading(false, Some(512.), 1));
+        let down = s.land(7, true, false, ink, canvas).unwrap();
+        let Some(Command::Down { id, .. }) = down else { panic!() };
+        let owner = s.capture(7).unwrap();
+        assert_eq!(s.land(8, true, false, || Ok(reading(true, Some(512.), 2)), canvas), Ok(None));
+        assert_eq!(s.land(9, true, false, || Ok(reading(false, None, 3)), canvas), Ok(None));
+        assert_eq!(s.input.count(), 1);
+        assert_eq!(s.capture(7), Some(owner));
+        assert_eq!(s.detach(), Ok(Some(Command::CancelAll)));
+        assert_eq!(s.detach(), Ok(None));
+        s.arm(geometry()).unwrap();
+        assert_eq!(s.check(old), Err(Stale));
+        for device in [7, 8, 9] {
+            assert_eq!(s.land(device, false, true, || panic!(), canvas), Ok(None));
+            assert_eq!(s.land(device, false, false, || panic!(), canvas), Ok(None));
+        }
+        let fresh = s.land(7, true, false, ink, canvas);
+        assert!(matches!(fresh, Ok(Some(Command::Down { id: next, .. })) if next > id));
     }
 
     #[test]
