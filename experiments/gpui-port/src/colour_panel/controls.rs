@@ -21,6 +21,14 @@ const MUTED: u32 = 0xbbb2b5;
 const TEAL: u32 = 0x50b8aa;
 const CRIMSON: u32 = 0x73313a;
 
+/// The standalone inspector owns its own keyboard handlers. A mounted
+/// widget instead receives only a builder for the shell's scoped controls.
+pub(crate) enum Buttons<'a, 'cx, T> {
+    Local(&'a Context<'cx, T>),
+    #[cfg(feature = "native-viewport")]
+    Shared(&'a study_view::focus::Builder<'a>),
+}
+
 pub enum Pane {
     Colour(Box<ColourView>),
     Brush(Box<BrushReadout>),
@@ -199,21 +207,30 @@ impl Inspector {
         id: impl Into<String>,
         label: impl Into<String>,
         action: impl Into<Action>,
-        cx: &Context<Self>,
+        cx: &Buttons<'_, '_, Self>,
     ) -> Stateful<Div> {
         let label = label.into();
+        self.named_button(id, label.clone(), label, action, cx)
+    }
+
+    fn named_button(
+        &self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        name: impl Into<String>,
+        action: impl Into<Action>,
+        cx: &Buttons<'_, '_, Self>,
+    ) -> Stateful<Div> {
+        let label = label.into();
+        let name = name.into();
         let action = action.into();
         let revision = self.revision;
         let id: String = id.into();
         #[cfg(feature = "native-viewport")]
         if self.preview_only && study_view::inactive(&action) {
-            return div().id(id).opacity(0.52).aria_label(format!("{label} · unavailable in study")).child(label);
+            return div().id(id).opacity(0.52).aria_label(format!("{name} · unavailable in study")).child(label);
         }
-        div()
-            .id(id)
-            .tab_index(0)
-            .role(Role::Button)
-            .aria_label(label.clone())
+        let base = div()
             .flex_shrink_0()
             .px_2()
             .py_1()
@@ -224,22 +241,30 @@ impl Inspector {
             .border_color(rgb(EDGE))
             .rounded_sm()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(EDGE)))
-            .focus_visible(|s| s.border_color(rgb(TEAL)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                if this.revision == revision {
-                    this.act(&action, cx);
-                }
-            }))
-            .child(label)
+            .hover(|s| s.bg(rgb(EDGE)));
+        match cx {
+            #[cfg(feature = "native-viewport")]
+            Buttons::Shared(build) => build(base, id, name, study_view::focus::Choice::inspect(action)),
+            Buttons::Local(cx) => base
+                .id(id)
+                .tab_index(0)
+                .role(Role::Button)
+                .aria_label(name)
+                .focus_visible(|s| s.border_color(rgb(TEAL)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.revision == revision {
+                        this.act(&action, cx);
+                    }
+                })),
+        }
+        .child(label)
     }
 
-    fn fold(&self, group: Group, cx: &Context<Self>) -> Stateful<Div> {
+    fn fold(&self, group: Group, cx: &Buttons<'_, '_, Self>) -> Stateful<Div> {
         let open = self.group == Some(group);
         let title = group.title();
-        self.button(title, format!("{}  {title}", if open { "−" } else { "+" }), Action::Toggle(group), cx)
-            .aria_label(title)
+        self.named_button(title, format!("{}  {title}", if open { "−" } else { "+" }), title, Action::Toggle(group), cx)
             .aria_expanded(open)
             .w_full()
     }
@@ -261,25 +286,8 @@ fn chip(code: u32) -> Div {
 
 impl Render for Inspector {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (body, footer) = match &self.pane {
-            Pane::Colour(v) => self.colour(v, cx),
-            Pane::Brush(b) => self.brush(b, cx),
-            Pane::Unavailable(reason) => (stack().child(note(reason.clone())), stack()),
-        };
-        // GPUI supplies keyboard click on Enter/Space release, tied to the focus
-        // generation. A second activation handler would double the command.
-        div()
-            .id("paint-inspector")
-            .key_context("PaintInspector")
-            .tab_group()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .min_w_0()
-            .h_full()
-            .gap_2()
-            .text_color(rgb(INK))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+        let root = div().id("paint-inspector").key_context("PaintInspector").tab_group().on_key_down(cx.listener(
+            |this, event: &gpui::KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
                 let m = &key.modifiers;
                 if key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
@@ -297,7 +305,25 @@ impl Render for Inspector {
                 } else if matches!(key.key.as_str(), "enter" | "space") && !m.modified() {
                     cx.stop_propagation();
                 }
-            }))
+            },
+        ));
+        self.content(root, &Buttons::Local(cx))
+    }
+}
+impl Inspector {
+    pub(crate) fn content(&self, root: Stateful<Div>, cx: &Buttons<'_, '_, Self>) -> Stateful<Div> {
+        let (body, footer) = match &self.pane {
+            Pane::Colour(v) => self.colour(v, cx),
+            Pane::Brush(b) => self.brush(b, cx),
+            Pane::Unavailable(reason) => (stack().child(note(reason.clone())), stack()),
+        };
+        root.flex()
+            .flex_col()
+            .min_h_0()
+            .min_w_0()
+            .h_full()
+            .gap_2()
+            .text_color(rgb(INK))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div().id("paint-scroll").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(body),

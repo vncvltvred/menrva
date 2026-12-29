@@ -729,12 +729,13 @@ impl Port {
 }
 
 // BEGIN GPUI
+use crate::paint_controls::Buttons;
 use crate::panel_chrome::PanelTokens;
 use gpui::{Div, Role, ScrollHandle, Stateful, Window, div, prelude::*, rgb};
 use menrva_core::scientific_analysis::{Encoding, Region, RegionSummary};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
+pub(crate) enum Section {
     Value,
     Atlas,
     Material,
@@ -749,7 +750,7 @@ impl Section {
     }
 }
 #[derive(Clone, Copy)]
-enum Action {
+pub(crate) enum Action {
     Fold(Section),
     Areas(Areas),
     Ground(Ground),
@@ -831,7 +832,11 @@ impl ScienceStudio {
         self.colors = colors;
         cx.notify();
     }
-    fn act(&mut self, a: Action, cx: &mut Context<Self>) {
+    #[cfg(feature = "native-viewport")]
+    pub(crate) fn pending(&self) -> bool {
+        self.port.pending()
+    }
+    pub(crate) fn act(&mut self, a: Action, cx: &mut Context<Self>) {
         match a {
             Action::Fold(section) => self.section = (self.section != Some(section)).then_some(section),
             Action::Areas(areas) => self.areas = areas,
@@ -854,18 +859,17 @@ impl ScienceStudio {
         title: impl Into<String>,
         action: Action,
         selected: bool,
-        cx: &Context<Self>,
+        cx: &Buttons<'_, '_, Self>,
     ) -> Stateful<Div> {
         let id: String = key.into();
         let label: String = title.into();
         let c = self.colors;
         let issue = self.port.published.edition.clone();
-        div()
-            .id(id)
-            .role(Role::Button)
-            .tab_index(0)
-            .aria_label(label.clone())
-            .aria_selected(selected)
+        let name = match action {
+            Action::Fold(section) => section.title().to_owned(),
+            _ => label.clone(),
+        };
+        let base = div()
             .text_sm()
             .px_2()
             .py_1()
@@ -874,19 +878,31 @@ impl ScienceStudio {
             .border_color(rgb(c.divider))
             .cursor_pointer()
             .bg(rgb(c.recessed))
-            .hover(move |s| s.border_color(rgb(c.focus)))
-            .focus_visible(move |s| s.border_color(rgb(c.focus)).bg(rgb(c.surface)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                if this.port.published.edition.matches(&issue) {
-                    this.act(action, cx);
-                    cx.notify();
-                }
-            }))
-            .child(if selected { format!("✓ {label}") } else { label })
+            .hover(move |s| s.border_color(rgb(c.focus)));
+        match cx {
+            #[cfg(feature = "native-viewport")]
+            Buttons::Shared(build) => {
+                build(base, id, name, crate::paint_controls::study_view::focus::Choice::study(action))
+            }
+            Buttons::Local(cx) => base
+                .id(id)
+                .role(Role::Button)
+                .tab_index(0)
+                .aria_label(name)
+                .focus_visible(move |s| s.border_color(rgb(c.focus)).bg(rgb(c.surface)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.port.published.edition.matches(&issue) {
+                        this.act(action, cx);
+                        cx.notify();
+                    }
+                })),
+        }
+        .aria_selected(selected)
+        .child(if selected { format!("✓ {label}") } else { label })
     }
 
-    fn regions(&self, v: &Available, cx: &Context<Self>) -> Div {
+    fn regions(&self, v: &Available, cx: &Buttons<'_, '_, Self>) -> Div {
         let mut areas = row();
         for a in [Areas::Full, Areas::LeftRight, Areas::TopBottom, Areas::Centre] {
             areas = areas.child(self.button(a.label(), a.label(), Action::Areas(a), self.areas == a, cx));
@@ -1019,7 +1035,7 @@ impl ScienceStudio {
         self.note(wrapped)
     }
 
-    fn material(&self, v: &Available, cx: &Context<Self>) -> Div {
+    fn material(&self, v: &Available, cx: &Buttons<'_, '_, Self>) -> Div {
         let status = &v.document.material;
         let mut pane = column()
             .child(self.note("One settled cell of the selected layer. A prepared palette alone supplies no cell."));
@@ -1107,6 +1123,33 @@ impl ScienceStudio {
 
 impl Render for ScienceStudio {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div().id("science-studio").key_context("ScienceStudio").tab_group().on_key_down(cx.listener(
+            |this, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                let m = &key.modifiers;
+                if key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    if m.shift { window.focus_prev(cx) } else { window.focus_next(cx) }
+                } else if matches!(key.key.as_str(), "pageup" | "pagedown") && !m.modified() {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    let mut at = this.scroll.offset();
+                    let page = this.scroll.bounds().size.height * 0.8;
+                    at.y += if key.key == "pageup" { page } else { -page };
+                    this.scroll.set_offset(at);
+                    cx.notify();
+                } else if matches!(key.key.as_str(), "enter" | "space") && !m.modified() {
+                    // GPUI generates one click on release.
+                    cx.stop_propagation();
+                }
+            },
+        ));
+        self.content(root, &Buttons::Local(cx))
+    }
+}
+impl ScienceStudio {
+    pub(crate) fn content(&self, root: Stateful<Div>, cx: &Buttons<'_, '_, Self>) -> Stateful<Div> {
         let v = &self.port.published.available;
         let doc = &v.document;
         let [w, h] = doc.size;
@@ -1128,7 +1171,6 @@ impl Render for ScienceStudio {
                     false,
                     cx,
                 )
-                .aria_label(title)
                 .aria_expanded(open)
                 .w_full(),
             );
@@ -1140,10 +1182,7 @@ impl Render for ScienceStudio {
                 });
             }
         }
-        let mut panel = div()
-            .id("science-studio")
-            .key_context("ScienceStudio")
-            .tab_group()
+        let mut panel = root
             .flex()
             .flex_col()
             .min_h_0()
@@ -1151,26 +1190,6 @@ impl Render for ScienceStudio {
             .h_full()
             .text_color(rgb(self.colors.text))
             .bg(rgb(self.colors.surface))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                let key = &event.keystroke;
-                let m = &key.modifiers;
-                if key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    if m.shift { window.focus_prev(cx) } else { window.focus_next(cx) }
-                } else if matches!(key.key.as_str(), "pageup" | "pagedown") && !m.modified() {
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    let mut at = this.scroll.offset();
-                    let page = this.scroll.bounds().size.height * 0.8;
-                    at.y += if key.key == "pageup" { page } else { -page };
-                    this.scroll.set_offset(at);
-                    cx.notify();
-                } else if matches!(key.key.as_str(), "enter" | "space") && !m.modified() {
-                    // GPUI generates one click on release.
-                    cx.stop_propagation();
-                }
-            }))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div().id("science-body").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll).child(body),

@@ -23,7 +23,7 @@ impl BrushReadout {
 }
 
 impl Inspector {
-    pub(super) fn brush(&self, v: &BrushReadout, cx: &Context<Self>) -> (Div, Div) {
+    pub(super) fn brush(&self, v: &BrushReadout, cx: &Buttons<'_, '_, Self>) -> (Div, Div) {
         let p = &v.panel;
         let mut body = stack()
             .child(p.current.name.clone())
@@ -112,7 +112,7 @@ impl Inspector {
         (body, footer)
     }
 
-    fn slider(&self, title: &str, value: f32, make: fn(f32) -> BrushIntent, cx: &Context<Self>) -> Div {
+    fn slider(&self, title: &str, value: f32, make: fn(f32) -> BrushIntent, cx: &Buttons<'_, '_, Self>) -> Div {
         let mut actions = row();
         for amount in [-10_i16, -1, 1, 10] {
             let next = (value + f32::from(amount) / 100.).clamp(0., 1.);
@@ -126,7 +126,7 @@ impl Inspector {
         stack().child(note(format!("{title}  {:.1}%", value * 100.))).child(actions)
     }
 
-    fn library(&self, v: &BrushReadout, cx: &Context<Self>) -> Div {
+    fn library(&self, v: &BrushReadout, cx: &Buttons<'_, '_, Self>) -> Div {
         if v.sets.is_empty() {
             return note("The brush library is unavailable.");
         }
@@ -155,7 +155,7 @@ impl Inspector {
         list
     }
 
-    fn sources(&self, role: TextureRole, choices: &[String], cx: &Context<Self>) -> Div {
+    fn sources(&self, role: TextureRole, choices: &[String], cx: &Buttons<'_, '_, Self>) -> Div {
         const COUNT: usize = 6;
         if choices.is_empty() {
             return note("No library sources available.");
@@ -179,7 +179,7 @@ impl Inspector {
         panel.child(nav)
     }
 
-    fn wet(&self, p: &BrushPanel, cx: &Context<Self>) -> Div {
+    fn wet(&self, p: &BrushPanel, cx: &Buttons<'_, '_, Self>) -> Div {
         let mut panel = stack().child(note("Finite virtual stock per stroke. Amounts are model units."));
         if p.spectral {
             panel = panel.child(note("Science Studio is read-only. Slot and aging edits are unavailable here."));

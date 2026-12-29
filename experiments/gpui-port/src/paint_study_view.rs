@@ -1,6 +1,9 @@
 //! Mount the existing inspector and Science Studio on the shell's exclusive
 //! document route. The shell owns the stage, action host and worker ticket.
 
+#[path = "paint_focus.rs"]
+pub mod focus;
+
 mod lifecycle {
     use std::{
         rc::{Rc, Weak},
@@ -286,6 +289,7 @@ pub struct Presentation {
     owner: Origin<PaintStage, RefCell<ActionView>, ActionSnapshot>,
     colors: PanelTokens,
     widgets: Option<Widgets>,
+    publications: focus::Publications,
 }
 
 impl Presentation {
@@ -305,6 +309,7 @@ impl Presentation {
             owner: Origin::new(host.stage, host.actions, latest.as_ref()),
             colors,
             widgets: None,
+            publications: focus::Publications::default(),
         };
         let outgoing = host.outgoing(request, &view.binding);
         Ok((view, outgoing))
@@ -312,6 +317,7 @@ impl Presentation {
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.state = State::Closed;
+        self.publications = focus::Publications::default();
         self.widgets = None;
         if let Some(client) = self.client.take() {
             client.cancel();
@@ -371,6 +377,7 @@ impl Presentation {
     /// Call on the matching exclusive receipt before admitting another
     /// worker command. A rejected delivery tears down both controls.
     pub fn accept(&mut self, mut host: Host<'_>, reply: Reply, cx: &mut Context<Self>) -> Result<(), Error> {
+        self.publications = focus::Publications::default();
         let result = self.deliver(&mut host, reply, cx);
         if result.is_err() {
             self.close(cx);
@@ -450,37 +457,30 @@ impl Presentation {
         cx.notify();
     }
 
-    /// Render only the actual mounted panel. Rebuild this element each
-    /// shell turn. No editable controls are mounted while awaiting a reply.
+    fn supports(&self, panel: Panel) -> bool {
+        matches!(
+            (panel, self.focus.panel),
+            (Panel::ScientificStudy, _) | (Panel::Colour, InspectorKind::Colour) | (Panel::Brush, InspectorKind::Brush)
+        )
+    }
+
+    /// Pending placeholder only. Idle panels require the window's actual
+    /// bindings via prepare and focus::View::render, never raw entities.
     pub fn element(&self, panel: Panel) -> Option<Div> {
-        if self.state == State::Closed || !self.owner.attached() || !self.binding.live(self.stamp.token()) {
+        if !matches!(self.state, State::Pending(_) | State::Queued(_))
+            || !self.supports(panel)
+            || !self.owner.attached()
+            || !self.binding.live(self.stamp.token())
+        {
             return None;
         }
-        let science = match (panel, self.focus.panel) {
-            (Panel::ScientificStudy, _) => true,
-            (Panel::Colour, InspectorKind::Colour) | (Panel::Brush, InspectorKind::Brush) => false,
-            _ => return None,
-        };
-        let container = div().flex().flex_col().h_full().min_h_0().min_w_0().bg(rgb(self.colors.surface));
-        let content = if let Some(widgets) = &self.widgets
-            && self.state == State::Idle
-        {
-            if science {
-                container.child(widgets.studio.clone())
-            } else {
-                container
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(self.colors.secondary))
-                            .child("Read-only study · brush and paint changes unavailable"),
-                    )
-                    .child(div().flex_1().min_h_0().child(widgets.inspector.clone()))
-            }
-        } else {
-            container.child(div().text_sm().text_color(rgb(self.colors.secondary)).child("Waiting for the document…"))
-        };
-        Some(content)
+        Some(
+            div()
+                .bg(rgb(self.colors.surface))
+                .text_sm()
+                .text_color(rgb(self.colors.secondary))
+                .child("Waiting for the document…"),
+        )
     }
 }
 

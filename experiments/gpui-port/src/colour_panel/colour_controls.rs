@@ -13,7 +13,7 @@ fn correlates(a: Option<Appearance>) -> String {
 }
 
 impl Inspector {
-    pub(super) fn colour(&self, v: &ColourView, cx: &Context<Self>) -> (Div, Div) {
+    pub(super) fn colour(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> (Div, Div) {
         let mut body = stack()
             .child(row().children(v.current.as_ref().map(|s| chip(s.srgb))).child(format!("#{:06X}", v.paint.code())))
             .child(note(format!("Canvas RGB · {}", v.profile)));
@@ -68,17 +68,16 @@ impl Inspector {
         (body, footer)
     }
 
-    fn palette(&self, v: &ColourView, cx: &Context<Self>) -> Div {
+    fn palette(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> Div {
         let Some(page) = &v.palette else { return note("No palette available.") };
         let mut pages = row();
         if let Some(i) = page.index.checked_sub(1) {
-            pages = pages
-                .child(self.button("prev-palette", "‹", ColourIntent::Browse(i), cx).aria_label("Previous palette"));
+            pages =
+                pages.child(self.named_button("prev-palette", "‹", "Previous palette", ColourIntent::Browse(i), cx));
         }
         pages = pages.child(note(format!("{} / {}", u64::from(page.index) + 1, page.count)));
         if let Some(i) = page.index.checked_add(1).filter(|i| (*i as usize) < page.count) {
-            pages =
-                pages.child(self.button("next-palette", "›", ColourIntent::Browse(i), cx).aria_label("Next palette"));
+            pages = pages.child(self.named_button("next-palette", "›", "Next palette", ColourIntent::Browse(i), cx));
         }
         let mut slots = row();
         for (slot, (&code, &display)) in page.row.colors.iter().zip(&page.display).enumerate() {
@@ -88,9 +87,14 @@ impl Inspector {
             };
             let selected = matches!(v.staged.as_ref(),Some(Selection::Swatch{slot:s,..}) if *s==slot);
             let mut swatch = self
-                .button(format!("swatch-{}-{slot}-{code}", page.index), "", ColourIntent::Swatch(slot), cx)
+                .named_button(
+                    format!("swatch-{}-{slot}-{code}", page.index),
+                    "",
+                    format!("{} swatch {} · RGB #{code:06X}", page.row.name, slot + 1),
+                    ColourIntent::Swatch(slot),
+                    cx,
+                )
                 .p_1()
-                .aria_label(format!("{} swatch {} · RGB #{code:06X}", page.row.name, slot + 1))
                 .aria_selected(selected);
             if selected {
                 swatch = swatch.bg(rgb(TEAL));
@@ -104,7 +108,7 @@ impl Inspector {
         stack().child(page.row.name.clone()).child(pages).child(slots)
     }
 
-    fn channels(&self, v: &ColourView, cx: &Context<Self>) -> Div {
+    fn channels(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> Div {
         let [_, r, g, b] = v.channels().code().to_be_bytes();
         let mut panel = stack().child(note("Edit the current canvas code. Other channels keep their precision."));
         for (channel, name, value) in
@@ -114,15 +118,13 @@ impl Inspector {
             for step in [-16i16, -1, 1, 16] {
                 let next = i16::from(value) + step;
                 if let Ok(next) = u8::try_from(next) {
-                    steps = steps.child(
-                        self.button(
-                            format!("{name}-{step}"),
-                            format!("{step:+}"),
-                            ColourIntent::Channel(channel, next),
-                            cx,
-                        )
-                        .aria_label(format!("{name} {value}, change to {next}")),
-                    );
+                    steps = steps.child(self.named_button(
+                        format!("{name}-{step}"),
+                        format!("{step:+}"),
+                        format!("{name} {value}, change to {next}"),
+                        ColourIntent::Channel(channel, next),
+                        cx,
+                    ));
                 }
             }
             panel = panel.child(note(format!("{name}  {value}"))).child(steps);
@@ -130,7 +132,7 @@ impl Inspector {
         panel
     }
 
-    fn atlas(&self, v: &ColourView, cx: &Context<Self>) -> Div {
+    fn atlas(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> Div {
         let mut panel = stack().child(self.button("paste-atlas", "Paste notation", Action::PasteNotation, cx));
         if let Some((index, delta)) = v.closest_display {
             panel = panel.child(self.button(
@@ -145,12 +147,11 @@ impl Inspector {
         };
         let mut nav = row();
         if let Some(index) = a.index.checked_sub(1) {
-            nav = nav
-                .child(self.button("prev-chip", "‹", ColourIntent::Atlas(index), cx).aria_label("Previous reference"));
+            nav = nav.child(self.named_button("prev-chip", "‹", "Previous reference", ColourIntent::Atlas(index), cx));
         }
         nav = nav.child(a.notation.clone());
         if let Some(index) = a.next {
-            nav = nav.child(self.button("next-chip", "›", ColourIntent::Atlas(index), cx).aria_label("Next reference"));
+            nav = nav.child(self.named_button("next-chip", "›", "Next reference", ColourIntent::Atlas(index), cx));
         }
         panel =
             panel.child(nav).child(self.button("copy-notation", "Copy notation", Action::Copy(a.notation.clone()), cx));
@@ -176,7 +177,7 @@ impl Inspector {
         panel
     }
 
-    fn appearance(&self, v: &ColourView, cx: &Context<Self>) -> Div {
+    fn appearance(&self, v: &ColourView, cx: &Buttons<'_, '_, Self>) -> Div {
         let c = v.conditions;
         let mut panel = stack()
             .child(note("Hypothetical sRGB D65 study. No display calibration."))
@@ -206,15 +207,13 @@ impl Inspector {
                     next.background_luminance += change;
                 }
                 if next.valid() {
-                    actions = actions.child(
-                        self.button(
-                            format!("{field}-{change}"),
-                            format!("{change:+}"),
-                            ColourIntent::Conditions(next),
-                            cx,
-                        )
-                        .aria_label(format!("{field} {value}, change by {change:+}")),
-                    );
+                    actions = actions.child(self.named_button(
+                        format!("{field}-{change}"),
+                        format!("{change:+}"),
+                        format!("{field} {value}, change by {change:+}"),
+                        ColourIntent::Conditions(next),
+                        cx,
+                    ));
                 }
             }
             panel = panel.child(note(format!("{field}   {value}"))).child(actions);
