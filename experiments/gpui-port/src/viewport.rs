@@ -104,9 +104,20 @@ impl Geometry {
     /// New presses must be inside the half-open viewport. GPUI window points
     /// become viewport-local target pixels, not document pixel positions.
     pub fn hit(self, x: f64, y: f64) -> Option<(f32, f32)> {
-        let local_x = x - self.bounds.left;
-        let local_y = y - self.bounds.top;
-        if !(0.0..self.bounds.width).contains(&local_x) || !(0.0..self.bounds.height).contains(&local_y) {
+        // Compare in window coordinates. Subtracting a fractional origin can
+        // move an exact edge inside or reject the last interior point.
+        let scale = f64::from(self.display_scale);
+        let end = |origin: f64, span: f64, pixels: u32| {
+            // Native bounds divide the snapped origin and span separately.
+            // Recover the original far edge only if both round-trip exactly.
+            let start = (origin * scale).round();
+            let length = f64::from(pixels);
+            if start / scale == origin && length / scale == span { (start + length) / scale } else { origin + span }
+        };
+        let LogicalRect { left, top, width, height } = self.bounds;
+        if !(left..end(left, width, self.extent.width)).contains(&x)
+            || !(top..end(top, height, self.extent.height)).contains(&y)
+        {
             return None;
         }
         // Narrowing to f32 can round the last inside point up to the exclusive
@@ -380,6 +391,30 @@ mod tests {
         assert!(last.0 < 125.0);
         assert!(g.captured(20.0, 72.125).is_some_and(|(x, _)| x < 0.0));
         assert!(g.captured(1e300, 0.0).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn snapped_press_edges_are_half_open_before_mapping() -> Check {
+        // NativeViewport supplies separately divided origins and spans.
+        // The final two cases round origin + span above and below the edge.
+        for (start, end) in [(200., 801.), (-4., 3.), (1., 5.)] {
+            for scale in [1., 1.25, 1.5, 1.75, 2., 2.5, 3.] {
+                let origin = start / scale;
+                let span = (end - start) / scale;
+                let bounds = LogicalRect { left: origin, top: origin, width: span, height: span };
+                let g = Geometry::new(bounds, scale, LIMITS).map_err(detail)?;
+                let edge = end / scale;
+                assert_eq!(g.hit(origin, origin), Some((0., 0.)));
+                assert_eq!(g.hit(origin.next_down(), origin), None);
+                assert_eq!(g.hit(origin, origin.next_down()), None);
+                assert_eq!(g.hit(edge, origin), None);
+                assert_eq!(g.hit(origin, edge), None);
+                let last = ((end - start) as f32).next_down();
+                assert_eq!(g.hit(edge.next_down(), edge.next_down()), Some((last, last)));
+                assert_eq!(g.captured(edge, edge), Some(((end - start) as f32, (end - start) as f32)));
+            }
+        }
         Ok(())
     }
 
