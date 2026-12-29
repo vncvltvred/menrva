@@ -649,47 +649,155 @@ fn name_of(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// An import under way in a folder (see [`MAKING`]).
+/// An import under way. Keep the actual directory and both admitted
+/// markers, not a pathname that a later operation may also have used.
 pub(crate) struct Importing {
-    mark: PathBuf,
-    /// The note, held open (see [`note_held`]) until the import ends, however it ends (the run of
-    /// the app with it): no other run sweeping the gallery takes its folder away meanwhile.
-    held: Option<fs::File>,
+    dir: Arc<DuplicateDir>,
+    mark: crate::storage::OwnedPath,
+    // Retain the actual native file even after unlocking at completion.
+    held: fs::File,
+    unsaved: Option<(crate::storage::OwnedPath, fs::File)>,
 }
 
 impl Importing {
-    /// An import into the folder `dir` begins (made if it isn't there). Its note is held once it is
-    /// written (shared: it still reads); one that can't be held is left to its folder's times.
-    pub(crate) fn begin(dir: &Path) -> Importing {
-        let mark = dir.join(MAKING);
-        let _ = fs::create_dir_all(dir);
-        if let Err(e) = crate::storage::write(&mark, std::process::id().to_string()) {
-            log::warn!("noting an import: {e}");
+    /// A fresh exclusive journal is written and held before any importer
+    /// starts writing. A competing or legacy journal is not ours to change.
+    pub(crate) fn begin(dir: &Path) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        fs::create_dir_all(dir)?;
+        let dir = Arc::new(DuplicateDir::capture(dir)?);
+        if !duplicate_missing(&dir.path.join(IMPORTING)) {
+            return Err(duplicate_error("existing legacy import journal")); // i18n: literal — internal custody diagnostic
         }
-        let held = fs::File::open(&mark).ok().filter(|f| f.try_lock_shared().is_ok());
-        Importing { mark, held }
+        let unsaved = match dir.regular(UNSAVED) {
+            Ok(file) => {
+                let owner = crate::storage::OwnedPath::from_open_file(&dir.path.join(UNSAVED), &file)?;
+                owner.verify()?;
+                Some((owner, file))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        dir.verify()?;
+        let path = dir.path.join(MAKING);
+        #[cfg(unix)]
+        let held = {
+            use rustix::fs::{Mode, OFlags, openat};
+            fs::File::from(
+                openat(
+                    &dir._file,
+                    MAKING,
+                    OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(0o666),
+                )
+                .map_err(|e| crate::storage::noted(e.into()))?,
+            )
+        };
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .custom_flags(0x0020_0000)
+                .open(&path)
+                .map_err(crate::storage::noted)?
+        };
+        #[cfg(not(any(unix, windows)))]
+        return Err(duplicate_error("import journal ownership unavailable")); // i18n: literal — internal custody diagnostic
+        #[cfg(any(unix, windows))]
+        {
+            let mut writer = crate::storage::File::from_exclusive_open(held.try_clone()?, &path);
+            let written =
+                writer.write_all(std::process::id().to_string().as_bytes()).and_then(|_| writer.sync_new(&path));
+            let mark = crate::storage::OwnedPath::from_open_file(&path, &held)?;
+            if let Err(e) = written {
+                if dir.verify().is_ok() {
+                    #[cfg(unix)]
+                    let _ = mark.remove_relative(&dir._file, std::ffi::OsStr::new(MAKING));
+                    #[cfg(windows)]
+                    let _ = mark.remove();
+                }
+                return Err(e);
+            }
+            let importing = Self { dir, mark, held, unsaved };
+            importing.verify()?;
+            importing.held.try_lock_shared().map_err(|e| std::io::Error::other(e.to_string()))?;
+            importing.verify()?;
+            Ok(importing)
+        }
     }
 
-    /// The import is whole: its folder is an artwork, no longer a new canvas's either (see
-    /// [`artwork_made`]). (One that fails leaves its note: its folder is taken away by the app, or
-    /// else by the gallery a day on.) A note that can't be taken away at once (something else
-    /// reading it a moment) is tried again: left, the folder would be hidden, then taken away.
-    pub(crate) fn done(mut self) {
-        // let go first: a note held open isn't taken away at once everywhere
-        drop(self.held.take());
-        if let Some(dir) = self.mark.parent() {
-            artwork_made(dir);
+    fn verify(&self) -> std::io::Result<()> {
+        self.dir.verify()?;
+        if !duplicate_missing(&self.dir.path.join(IMPORTING)) {
+            return Err(duplicate_error("legacy import journal appeared")); // i18n: literal — internal custody diagnostic
         }
-        let mut waits = [10, 50, 200].into_iter();
-        loop {
-            match fs::remove_file(&self.mark) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("an import's note: {e}");
-                    let Some(ms) = waits.next() else { return };
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
+        self.mark.verify()?;
+        self.dir.verify()
+    }
+
+    fn remove_marker(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, unlinkat};
+            unlinkat(&self.dir._file, MAKING, AtFlags::empty()).map_err(std::io::Error::from)
+        }
+        #[cfg(windows)]
+        {
+            fs::remove_file(self.dir.path.join(MAKING))
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(duplicate_error("import journal removal unavailable")) // i18n: literal — internal custody diagnostic
+    }
+
+    /// Completion may retry removal, but never switches marker identity.
+    /// Any already-published but uncertain artwork is retained for recovery.
+    pub(crate) fn done(self) -> bool {
+        self.done_with(Self::remove_marker, std::thread::sleep)
+    }
+
+    fn done_with(
+        mut self,
+        mut remove: impl FnMut(&Self) -> std::io::Result<()>,
+        mut wait: impl FnMut(Duration),
+    ) -> bool {
+        let result = (|| -> std::io::Result<()> {
+            self.verify()?;
+            // Release the lock, not the original file identity.
+            self.held.unlock()?;
+            if let Some((unsaved, _held)) = self.unsaved.take() {
+                // A normal canvas save may have removed its first-save note
+                // already. An unexpectedly replaced one is never ours.
+                if !duplicate_missing(&self.dir.path.join(UNSAVED)) {
+                    self.verify()?;
+                    unsaved.verify()?;
+                    #[cfg(unix)]
+                    unsaved.remove_relative(&self.dir._file, std::ffi::OsStr::new(UNSAVED))?;
+                    #[cfg(windows)]
+                    unsaved.remove()?;
                 }
-                _ => return,
+            } else if !duplicate_missing(&self.dir.path.join(UNSAVED)) {
+                return Err(duplicate_error("new first-save marker appeared during import")); // i18n: literal — internal custody diagnostic
             }
+            let mut waits = [10, 50, 200].into_iter();
+            loop {
+                self.verify()?;
+                match remove(&self) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        let Some(ms) = waits.next() else { return Err(e) };
+                        wait(Duration::from_millis(ms));
+                    }
+                }
+            }
+        })();
+        if let Err(e) = result {
+            log::warn!("retaining unconfirmed import journal: {e}");
+            false
+        } else {
+            true
         }
     }
 }
@@ -7920,7 +8028,7 @@ pub fn unpack_artwork_file(path: String, dir: String) -> bool {
     }
     let root = Path::new(&dir);
     // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
-    let importing = Importing::begin(root);
+    let Ok(importing) = Importing::begin(root) else { return false };
     // the document last: there and whole, all the rest is (see `made_whole`)
     let (doc, rest): (Vec<&str>, Vec<&str>) =
         zip.names().filter(|n| artwork_file_entry(n)).partition(|n| *n == ARTWORK_FILE);
@@ -7942,13 +8050,107 @@ pub fn unpack_artwork_file(path: String, dir: String) -> bool {
         }
         return false;
     }
-    importing.done();
-    true
+    importing.done()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_journal_rechecks_original_marker_and_directory_at_every_completion_retry() {
+        use std::cell::Cell;
+        let root = std::env::temp_dir().join(format!("menrva-import-journal-{}", fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let normal = root.join("normal");
+        fs::create_dir_all(&normal).unwrap();
+        fs::write(normal.join(UNSAVED), b"original first-save").unwrap();
+        let importing = Importing::begin(&normal).unwrap();
+        fs::write(normal.join(ARTWORK_FILE), b"saved artwork").unwrap();
+        let count = Cell::new(0);
+        assert!(importing.done_with(
+            |owner| {
+                count.set(count.get() + 1);
+                if count.get() == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    owner.remove_marker()
+                }
+            },
+            |_| {},
+        ));
+        assert_eq!(count.get(), 2);
+        assert!(!normal.join(MAKING).exists() && !normal.join(UNSAVED).exists());
+        assert_eq!(fs::read(normal.join(ARTWORK_FILE)).unwrap(), b"saved artwork");
+
+        let replaced = root.join("replaced");
+        let importing = Importing::begin(&replaced).unwrap();
+        let written = fs::read(replaced.join(MAKING)).unwrap();
+        let attempts = Cell::new(0);
+        assert!(!importing.done_with(
+            |owner| {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+                } else {
+                    owner.remove_marker()
+                }
+            },
+            |_| {
+                fs::rename(replaced.join(MAKING), replaced.join("retired-marker")).unwrap();
+                // Same bytes still aren't the original marker.
+                fs::write(replaced.join(MAKING), &written).unwrap();
+            },
+        ));
+        assert_eq!(attempts.get(), 1, "replacement was never a removal target");
+        assert_eq!(fs::read(replaced.join(MAKING)).unwrap(), written);
+        assert_eq!(fs::read(replaced.join("retired-marker")).unwrap(), written);
+
+        let legacy = root.join("legacy");
+        let importing = Importing::begin(&legacy).unwrap();
+        fs::write(legacy.join(IMPORTING), b"another import").unwrap();
+        assert!(!importing.done());
+        assert_eq!(fs::read(legacy.join(IMPORTING)).unwrap(), b"another import");
+        assert!(legacy.join(MAKING).is_file());
+
+        let changed_unsaved = root.join("changed-first-save");
+        fs::create_dir_all(&changed_unsaved).unwrap();
+        fs::write(changed_unsaved.join(UNSAVED), b"original").unwrap();
+        let importing = Importing::begin(&changed_unsaved).unwrap();
+        fs::rename(changed_unsaved.join(UNSAVED), changed_unsaved.join("old-first-save")).unwrap();
+        fs::write(changed_unsaved.join(UNSAVED), b"replacement").unwrap();
+        assert!(!importing.done());
+        assert_eq!(fs::read(changed_unsaved.join(UNSAVED)).unwrap(), b"replacement");
+        assert!(changed_unsaved.join(MAKING).is_file());
+
+        #[cfg(unix)]
+        {
+            let path = root.join("replaced-folder");
+            let importing = Importing::begin(&path).unwrap();
+            let parked = root.join("original-folder");
+            fs::rename(&path, &parked).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(MAKING), b"replacement journal").unwrap();
+            fs::write(path.join("sentinel"), b"replacement contents").unwrap();
+            assert!(!importing.done());
+            assert_eq!(fs::read(path.join(MAKING)).unwrap(), b"replacement journal");
+            assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"replacement contents");
+            assert!(parked.join(MAKING).is_file());
+        }
+
+        let collision = root.join("collision");
+        fs::create_dir_all(&collision).unwrap();
+        fs::write(collision.join(MAKING), b"not ours").unwrap();
+        assert!(Importing::begin(&collision).is_err());
+        assert_eq!(fs::read(collision.join(MAKING)).unwrap(), b"not ours");
+    }
 
     #[test]
     fn an_artwork_file_unzips_only_an_artworks_files() {

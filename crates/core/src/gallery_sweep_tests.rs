@@ -286,10 +286,10 @@ fn an_import_takes_the_new_canvas_note_away_as_it_ends() {
     let root = root("import-note");
     let store = open(&root);
     let dir = PathBuf::from(store.new_folder(None));
-    let importing = crate::gallery::Importing::begin(&dir);
+    let importing = crate::gallery::Importing::begin(&dir).unwrap();
     put(&dir, "artwork.json", doc("Imported").as_bytes());
     assert!(dir.join(UNSAVED).exists());
-    importing.done();
+    assert!(importing.done());
     assert!(!dir.join(UNSAVED).exists() && !dir.join("making.run").exists());
     let _ = fs::remove_dir_all(&root);
 }
@@ -654,13 +654,13 @@ fn an_import_holds_its_note_from_its_start_to_its_end() {
         fs::File::open(dir.join("making.run")).is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
     };
     let done = root.join("done");
-    let importing = crate::gallery::Importing::begin(&done);
+    let importing = crate::gallery::Importing::begin(&done).unwrap();
     assert!(held(&done), "not held as it goes on");
     assert_eq!(fs::read_to_string(done.join("making.run")).unwrap(), std::process::id().to_string(), "doesn't read");
-    importing.done();
+    assert!(importing.done());
     assert!(!done.join("making.run").exists());
     let given_up = root.join("given-up");
-    let importing = crate::gallery::Importing::begin(&given_up);
+    let importing = crate::gallery::Importing::begin(&given_up).unwrap();
     drop(importing);
     assert!(given_up.join("making.run").exists() && !held(&given_up), "held once given up");
     fs::remove_dir_all(&given_up).unwrap();

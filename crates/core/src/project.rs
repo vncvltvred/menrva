@@ -6561,7 +6561,13 @@ pub fn import_pages(
     // the first page is the gallery's thumbnail until the artwork is opened
     let first = pixels.first().map(|(_, p)| thumbnail(p, w, h, THUMBNAIL_SIDE));
     // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
-    let importing = crate::gallery::Importing::begin(Path::new(&dir));
+    let importing = match crate::gallery::Importing::begin(Path::new(&dir)) {
+        Ok(importing) => importing,
+        Err(e) => {
+            log::error!("admitting page import journal: {e}");
+            return PagesOutcome::Unreadable;
+        }
+    };
     let session = CanvasSession::with_document_title(doc, name, generated, pixels);
     if let Err(e) = session.save(dir.clone()) {
         log::error!("saving imported pages: {e}");
@@ -6572,8 +6578,7 @@ pub fn import_pages(
     {
         log::error!("imported pages' thumbnail: {e}");
     }
-    importing.done();
-    PagesOutcome::Imported
+    if importing.done() { PagesOutcome::Imported } else { PagesOutcome::Unreadable }
 }
 
 /// How bringing in a PSD went.
@@ -6700,10 +6705,18 @@ pub fn import_psd(path: String, dir: String, name: String) -> PsdOutcome {
         art.document.layers().len()
     );
     // the folder isn't an artwork until it is whole (taken away if the app stops meanwhile)
-    let importing = crate::gallery::Importing::begin(Path::new(&dir));
+    let importing = match crate::gallery::Importing::begin(Path::new(&dir)) {
+        Ok(importing) => importing,
+        Err(e) => {
+            log::error!("admitting PSD import journal: {e}");
+            return PsdOutcome::Unreadable;
+        }
+    };
     match write_psd_artwork(&art, Path::new(&dir), name) {
         Ok(()) => {
-            importing.done();
+            if !importing.done() {
+                return PsdOutcome::Unreadable;
+            }
             let approximations = art.blend_approximations();
             if !approximations.is_empty() {
                 log::warn!(

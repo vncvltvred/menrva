@@ -1493,17 +1493,19 @@ fn bring_package_inner(
 ) -> Result<(PathBuf, Option<crate::gallery::ImportPublication>), String> {
     let folder = (into != Path::new(&store.root())).then(|| into.to_string_lossy().into_owned());
     let dir = PathBuf::from(store.new_folder(folder));
-    let importing = crate::gallery::Importing::begin(&dir);
+    let importing = crate::gallery::Importing::begin(&dir).map_err(|e| e.to_string())?;
     match import_package(source, &dir, naming) {
         Ok(()) => {
             let publication = receipt.then(|| store.capture_import_publication(&dir)).flatten();
-            importing.done();
+            if !importing.done() {
+                return Err(crate::tr("This artwork couldn't be saved.").to_owned());
+            }
             Ok((dir, publication))
         }
         Err(e) => {
-            // (its note let go first: one held open isn't taken away at once everywhere)
+            // The journal can recover this partial import. Its pathname
+            // alone is not permission to recursively erase its contents.
             drop(importing);
-            let _ = std::fs::remove_dir_all(&dir);
             Err(e)
         }
     }

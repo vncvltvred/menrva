@@ -482,9 +482,8 @@ impl OwnedPath {
 }
 
 impl File {
-    /// Adopt a known exclusive handle opened relative to a pinned directory.
+    /// Adopt a known exclusive handle (directory-relative where supported).
     /// The path is only the simulated disk hint, not a second open.
-    #[cfg(unix)]
     pub(crate) fn from_exclusive_open(file: std::fs::File, path: &Path) -> Self {
         #[cfg(test)]
         simulated::stall(path);
