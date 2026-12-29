@@ -22,12 +22,19 @@ runuser -u builder -- bash -c 'cd "$1" && makepkg --nodeps --noconfirm --clean' 
 # Confirm the same admitted recipe/archive bytes after the builder exits.
 test "$(sha256sum -- "$build/PKGBUILD" "$build/$(basename -- "$archive")")" = "$recipe_receipt"
 # Query and admit both exact headers and filenames before the first install.
-packages="$(python3 -B "$HERE/verify-output.py" verify --version "$expected" --directory "$build")"
+packages="$(python3 -B "$HERE/verify-output.py" verify --version "$expected" --directory "$build" --with-receipts)"
 mapfile -t pair <<<"$packages"
 test "${#pair[@]}" -eq 2
-main="${pair[0]}"
-web="${pair[1]}"
-test -f "$main" && test -f "$web"
+IFS=$'\t' read -r main_owner main <<<"${pair[0]}"
+IFS=$'\t' read -r web_owner web <<<"${pair[1]}"
+test -n "$main_owner" && test -n "$web_owner" && test -f "$main" && test -f "$web"
+pair_owner="$(printf '%s\n' "$main_owner" "$web_owner")"
+review_pair() {
+  local observed
+  observed="$(python3 -B "$HERE/verify-output.py" receipt "$main" "$web")" || return 1
+  test "$observed" = "$pair_owner"
+}
+review_pair
 pacman -U --noconfirm "$main"
 installed="$(pacman -Qq)"
 # A successful empty/corrupt inventory is not proof of package absence.
@@ -37,6 +44,7 @@ if grep -Fxq menrva-webview-bin <<<"$installed"; then echo 'optional webview ins
 menrva --verify-release "$version"
 desktop-file-validate /usr/share/applications/hex.vncvltvred.menrva.desktop
 [[ ! -e /usr/bin/procraft && ! -L /usr/bin/procraft ]]
+review_pair
 pacman -U --noconfirm "$web"
 test -f /usr/lib/menrva/libprocraft_web_view.so
 ldd /usr/lib/menrva/libprocraft_web_view.so >"$out/webview-dependencies.txt"
@@ -67,8 +75,21 @@ fi
 for path in "${owned_files[@]}"; do
   [[ ! -e "$path" && ! -L "$path" ]] || { echo "owned path remains after removal: $path" >&2; exit 1; }
 done
-cp -- "$main" "$web" "$out/"
-(cd "$out" && sha256sum -- "$(basename -- "$main")" "$(basename -- "$web")" >SHA256SUMS.txt)
+review_pair
+for name in "$(basename -- "$main")" "$(basename -- "$web")" SHA256SUMS.txt qualification.txt; do
+  [[ ! -e "$out/$name" && ! -L "$out/$name" ]] || { echo "occupied Arch output: $name" >&2; exit 1; }
+done
+cp --no-clobber -- "$main" "$web" "$out/"
+review_pair
+# Publish only if copied regular-file bytes equal the exact pre-install pair.
+main_copy="$out/$(basename -- "$main")"
+web_copy="$out/$(basename -- "$web")"
+copy_owner="$(python3 -B "$HERE/verify-output.py" receipt "$main_copy" "$web_copy")"
+mapfile -t copied <<<"$copy_owner"
+test "${#copied[@]}" -eq 2
+test "${copied[0]%%:*}" = "${main_owner%%:*}"
+test "${copied[1]%%:*}" = "${web_owner%%:*}"
+(cd "$out" && printf '%s  %s\n' "${main_owner%%:*}" "$(basename -- "$main")" "${web_owner%%:*}" "$(basename -- "$web")" >SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
 {
   printf 'Exact Arch package pair: %s (%s).\n' "$expected" x86_64
   echo 'Native x86_64 Arch package install, optional library dependency closure and remove passed. GUI/upgrade not tested.'

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify the complete Arch binary package pair from its selected release recipe."""
 import argparse
+import hashlib
+import stat
 import os
 from pathlib import Path
 import re
@@ -88,7 +90,25 @@ def package_header(path):
     return tuple(fields[field] for field in FIELDS)
 
 
-def verify_packages(directory, expected):
+def package_receipt(path):
+    """Capture bytes and regular-file identity, rejecting replacement during hashing."""
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns, info.st_uid, info.st_mode)
+    digest = hashlib.sha256()
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"non-regular Arch package: {path.name}")
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        if identity(before) != identity(os.fstat(stream.fileno())) or identity(before) != identity(path.lstat()):
+            raise ValueError(f"Arch package changed during receipt: {path.name}")
+    return digest.hexdigest() + ":" + ":".join(map(str, identity(before)))
+
+
+def verify_packages(directory, expected, receipts=False):
     if not re.fullmatch(f"{PKGVER}-{PKGREL}", expected):
         raise ValueError("invalid expected Arch package version")
     # A detached signature is not a third package. Retain every documented
@@ -98,17 +118,22 @@ def verify_packages(directory, expected):
     if len(files) != len(NAMES):
         raise ValueError("incomplete or unexpected Arch binary package pair")
     packages = {}
+    admitted = {}
     for path in files:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"non-regular Arch package: {path.name}")
+        receipt = package_receipt(path)
         name, version, arch = package_header(path)
+        if package_receipt(path) != receipt:
+            raise ValueError(f"Arch package changed during identity query: {path.name}")
         if name not in NAMES or name in packages or (version, arch) != (expected, ARCH):
             raise ValueError(f"unexpected Arch package header: {path.name}")
         basename = f"{name}-{expected}-{ARCH}.pkg.tar"
         if path.name not in tuple(basename + suffix for suffix in SUFFIXES):
             raise ValueError(f"unexpected Arch package filename: {path.name}")
         packages[name] = path
-    return tuple(packages[name] for name in NAMES)
+        admitted[name] = receipt
+    return tuple((packages[name], admitted[name]) if receipts else packages[name] for name in NAMES)
 
 
 def main():
@@ -123,9 +148,18 @@ def main():
     verify = commands.add_parser("verify")
     verify.add_argument("--version", required=True)
     verify.add_argument("--directory", type=Path, required=True)
+    verify.add_argument("--with-receipts", action="store_true")
+    receipt = commands.add_parser("receipt")
+    receipt.add_argument("paths", nargs="+", type=Path)
     args = parser.parse_args()
     if args.command == "expected":
         print(expected_version(args.version, args.source, args.recipe, args.archive, args.checksums))
+    elif args.command == "receipt":
+        for path in args.paths:
+            print(package_receipt(path))
+    elif args.with_receipts:
+        for path, owner in verify_packages(args.directory, args.version, receipts=True):
+            print(f"{owner}\t{path}")
     else:
         for path in verify_packages(args.directory, args.version):
             print(path)

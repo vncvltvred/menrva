@@ -236,7 +236,7 @@ print(f"Arch output admission: {cases} actual pre-install gate cases (stub makep
 
 # Run the actual post-install ownership and removal shell gate within an
 # isolated fixture namespace. Fake pacman handles only its explicit commands.
-removal_gate = script[script.index("pacman -Qk menrva-bin menrva-webview-bin"):script.index('\ncp -- "$main" "$web"')]
+removal_gate = script[script.index("pacman -Qk menrva-bin menrva-webview-bin"):script.index('\nreview_pair\nfor name in')]
 with tempfile.TemporaryDirectory(prefix="menrva-arch-removal-") as td:
     root = Path(td)
     count = 0
@@ -323,3 +323,55 @@ esac
                                 capture_output=True, text=True)
         assert (result.returncode == 0) == (mode == "good"), (mode, result.stderr)
 print("Arch optional installation database: six actual gate controls (stub pacman).")
+
+# Exercise the actual post-removal publication gate using independently
+# inspected package bytes; no package manager or install runs here.
+publication = script[script.index("\nreview_pair\nfor name in"):].strip()
+with tempfile.TemporaryDirectory(prefix="menrva-arch-receipt-") as td:
+    base=Path(td)
+    for mode in ("exact","changed-main","changed-web","replaced-same-bytes","symlink-source",
+                 "missing-source","changed-copy","symlink-copy","occupied-output"):
+        case=base/mode;case.mkdir()
+        out=case/"out";out.mkdir()
+        main=case/"main.pkg.tar.zst";web=case/"web.pkg.tar.zst"
+        main.write_bytes(b"main package");web.write_bytes(b"web package")
+        receipt=subprocess.check_output(["python3","-B",str(p.with_name("verify-output.py")),"receipt",str(main),str(web)],text=True).splitlines()
+        for item, owner in zip((main,web),receipt):
+            assert owner.split(":")[0] == hashlib.sha256(item.read_bytes()).hexdigest()
+        if mode=="changed-main": main.write_bytes(b"changed main")
+        elif mode=="changed-web": web.write_bytes(b"changed adapter")
+        elif mode=="replaced-same-bytes":
+            replacement=case/"replacement";replacement.write_bytes(main.read_bytes());replacement.replace(main)
+        elif mode=="symlink-source":
+            target=case/"target";target.write_bytes(main.read_bytes());main.unlink();main.symlink_to(target)
+        elif mode=="missing-source": web.unlink()
+        elif mode=="occupied-output": (out/main.name).write_bytes(b"foreign")
+        mock=case/"bin";mock.mkdir()
+        executable(mock/"cp", '''#!/bin/sh
+set -eu
+/bin/cp "$@"
+case "$MODE" in
+  changed-copy) printf 'changed copied package' >"$MOCK_OUT/main.pkg.tar.zst" ;;
+  symlink-copy) rm -- "$MOCK_OUT/web.pkg.tar.zst"; ln -s -- "$MOCK_WEB" "$MOCK_OUT/web.pkg.tar.zst" ;;
+esac
+''')
+        env=dict(os.environ,PATH=str(mock)+os.pathsep+os.defpath,MOCK_MAIN=str(main),MOCK_WEB=str(web),MOCK_OUT=str(out),MODE=mode,MOCK_HERE=str(p.parent),MAIN_OWNER=receipt[0],WEB_OWNER=receipt[1])
+        runner='''set -euo pipefail
+HERE="$MOCK_HERE"; main="$MOCK_MAIN"; web="$MOCK_WEB"; out="$MOCK_OUT"; expected=1.2.3-1
+main_owner="$MAIN_OWNER"; web_owner="$WEB_OWNER"
+pair_owner="$(printf '%s\\n' "$main_owner" "$web_owner")"
+review_pair() {
+  local observed
+  observed="$(python3 -B "$HERE/verify-output.py" receipt "$main" "$web")" || return 1
+  test "$observed" = "$pair_owner"
+}
+'''+publication
+        result=subprocess.run(["bash","-c",runner],env=env,capture_output=True,text=True)
+        assert (result.returncode==0)==(mode=="exact"),(mode,result.stdout,result.stderr)
+        assert (out/"qualification.txt").exists()==(mode=="exact"), mode
+        if mode=="exact":
+            subprocess.run(["sha256sum","-c","SHA256SUMS.txt"],cwd=out,check=True,capture_output=True)
+            assert (out/main.name).read_bytes()==main.read_bytes()
+            assert (out/web.name).read_bytes()==web.read_bytes()
+        if mode=="occupied-output": assert (out/main.name).read_bytes()==b"foreign"
+print("Arch pre-install package receipt and post-removal publication: nine actual gate controls passed.")
