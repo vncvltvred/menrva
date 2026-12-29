@@ -1184,8 +1184,7 @@ private struct HeaderCapsule: View {
         }
         // its edge outside the buttons: 208 round Select, Import and Photo, as measured
         .padding(.horizontal, 1)
-        .background(Capsule().fill(Pc.capsule))
-        .overlay(Capsule().strokeBorder(Pc.capsuleEdge, lineWidth: 1))
+        .galleryControlSurface(in: Capsule(), outline: true, interactive: false)
     }
 }
 
@@ -1238,16 +1237,15 @@ private struct GalleryHeader: View {
                 Spacer()
                 HeaderCapsule(fit: fit, ink: Pc.galleryText, onAction: onAction)
                 // as measured: a circle 44 across
-                ZStack {
-                    Circle().fill(Pc.capsule).frame(width: 44, height: 44)
-                    Circle().strokeBorder(Pc.capsuleEdge, lineWidth: 1).frame(width: 44, height: 44)
-                    PcIconView(PcIcons.add, size: 40, color: Pc.galleryText)
-                }
-                .frame(width: 44, height: 45)
-                .contentShape(Rectangle())
-                .onTapGesture(perform: onNew)
-                .padding(.leading, 12)
+                PcIconView(PcIcons.add, size: 40, color: Pc.galleryText)
+                    .frame(width: 44, height: 44)
+                    .galleryControlSurface(in: Circle(), outline: true)
+                    .frame(width: 44, height: 45)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onNew)
+                    .padding(.leading, 12)
             }
+            .galleryControlGroup()
             .padding(.top, 10)
             .padding(.trailing, 20)
         }
@@ -1282,6 +1280,7 @@ private struct SelectHeader: View {
                     .onTapGesture(perform: onDone)
                     .padding(.leading, 13)
             }
+            .galleryControlGroup()
             .padding(.top, 10)
             .padding(.trailing, 20)
         }

@@ -75,22 +75,24 @@ struct MiniGalleryToolbar: View {
                 HStack(spacing: metrics.gap) {
                     ForEach(Array(list[first ..< min(first + count, list.count)]), id: \.self) { command in
                         let accent = command == .done
+                        let enabled = canAct(command)
                         Button { action(command) } label: {
                             Image(systemName: command.glyph)
                                 .font(.system(size: 22 * metrics.unit, weight: .medium))
-                                .foregroundStyle(accent ? Color.white : canAct(command) ? Pc.galleryTitle : Pc.gallerySize)
+                                .foregroundStyle(accent ? Color.white : enabled ? Pc.galleryTitle : Pc.gallerySize)
                                 .frame(width: metrics.target, height: metrics.target)
-                                .background(Circle().fill(accent ? Pc.accent : Pc.capsule))
+                                .galleryControlSurface(in: Circle(), accent: accent, enabled: enabled)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .disabled(!canAct(command))
+                        .disabled(!enabled)
                         .accessibilityLabel(command.title)
                         .accessibilityIdentifier("pocket.gallery.\(command.rawValue)")
                     }
                 }
             }
         }
+        .galleryControlGroup()
         .padding(.horizontal, metrics.margin)
         .padding(.vertical, metrics.gap)
         .frame(maxWidth: .infinity, alignment: .trailing)

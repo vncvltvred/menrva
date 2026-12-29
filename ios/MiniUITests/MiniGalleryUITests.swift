@@ -38,9 +38,18 @@ final class MiniGalleryUITests: XCTestCase {
         reach("pocket.gallery.about")
         reach("pocket.gallery.select", tap: true)
         reach("pocket.gallery.done")
+        let selectingActions = ["preview", "share", "duplicate", "delete"].map { "pocket.gallery.\($0)" }
+        for id in selectingActions {
+            let button = app.buttons[id]
+            XCTAssertTrue(button.waitForExistence(timeout: 5), id)
+            XCTAssertFalse(button.isEnabled, id)
+        }
         let artwork = app.buttons.matching(identifier: "pocket.gallery.artwork").firstMatch
         XCTAssertTrue(artwork.waitForExistence(timeout: 10))
         artwork.tap()
+        for id in selectingActions {
+            XCTAssertTrue(app.buttons[id].isEnabled, id)
+        }
         reach("pocket.gallery.preview")
         reach("pocket.gallery.share")
         reach("pocket.gallery.duplicate")
