@@ -794,7 +794,7 @@ impl Studio {
         if !text.leading.is_empty() {
             line = line.child(div().flex_shrink_0().child(text.leading));
         }
-        if let Some(feedback) = controls::feedback(self.feedback, colours) {
+        if let Some(feedback) = controls::feedback_with_density(self.feedback, colours, compact) {
             line = line.child(div().flex_shrink_0().child(feedback));
         }
         if !text.trailing.is_empty() {
