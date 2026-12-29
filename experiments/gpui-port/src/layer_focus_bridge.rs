@@ -1211,6 +1211,7 @@ mod tests {
         let permit = EditorPermit::new(editor_id);
         let (old, contribution) = RenameMount::prepare(permit.clone(), NonZeroU64::MIN, 20).unwrap();
         assert_eq!(old.editor_id(), editor_id);
+        assert!(!old.spent());
         let controls = contribution.controls().collect::<Vec<_>>();
         assert_eq!(controls.len(), 3);
         assert!(controls.iter().any(|c| c.id == editor_id && c.role == Role::TextField && c.enabled));
@@ -1225,6 +1226,7 @@ mod tests {
             .unwrap();
         assert_eq!(receipt.kind(), RenameAction::Commit);
         assert!(old.accepts(&receipt, RenameAction::Commit));
+        assert!(old.spent());
         assert!(matches!(
             old.intent(Activated {
                 panel: Panel::Layers,
@@ -1238,12 +1240,14 @@ mod tests {
         old.supersede();
         let (next, contribution) = RenameMount::prepare(permit.clone(), NonZeroU64::new(2).unwrap(), 20).unwrap();
         assert!(old.same_editor(&next) && next.permit().is_live());
+        assert!(!next.spent());
         assert!(!old.publication_live() && !next.accepts(&receipt, RenameAction::Commit));
         let action = take_action(contribution, next.cancel_id());
         let cancel = next
             .intent(Activated { panel: Panel::Layers, stamp: next.stamp(), control: next.cancel_id(), action })
             .unwrap();
         assert!(next.accepts(&cancel, RenameAction::Cancel));
+        assert!(next.spent());
         next.retire();
         assert!(!permit.is_live());
         assert!(matches!(RenameMount::prepare(permit, NonZeroU64::new(3).unwrap(), 20), Err(Error::Stale)));
