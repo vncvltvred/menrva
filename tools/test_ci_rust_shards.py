@@ -8,7 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from ci_rust_shards import GateError, SHARDS, shard_of, test_statuses, verify_receipts
+from ci_rust_shards import (
+    GateError, SHARDS, complete_lane, other_inventory_path, other_units, shard_of,
+    test_statuses, verify_receipts,
+)
 
 
 class ShardGateTest(unittest.TestCase):
@@ -111,6 +114,33 @@ fn ignored_expected() { panic!("wrong text"); }
                   "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.1s\n")
         self.assertEqual(test_statuses(output, ["a"], set(), 1), {"a": "FAILED"})
 
+    def test_other_lists_core_from_one_build_and_only_publishes_at_completion(self):
+        core = ({"name": "menrva-core"}, {"target": {"name": "menrva_core"}, "features": ["z", "a"]}, None)
+        other = ({"name": "other"}, {}, None)
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
+            "RUNNER_TEMP": temporary, "GITHUB_SHA": "source", "GITHUB_RUN_ID": "run",
+        }):
+            receipt = Path(temporary) / "lane-other.json"
+            with self.assertRaises(FileNotFoundError):
+                complete_lane("other", receipt)
+            with patch("ci_rust_shards.build_units", return_value=([core, other], {})) as build, \
+                    patch("ci_rust_shards.inventory", side_effect=[["a", "b"], ["b"], ["c"], []]) as listed, \
+                    patch("ci_rust_shards.run_unit", return_value=({"c": "ok"}, 0)) as ran:
+                other_units()
+                build.assert_called_once_with()
+                self.assertEqual([c.args[0] for c in listed.call_args_list], [core, core, other, other])
+                self.assertTrue(listed.call_args_list[1].kwargs["ignored"])
+                ran.assert_called_once_with(other, {}, ["c"], [], ["c"], exact=False)
+            self.assertFalse(receipt.exists())
+            with patch.dict(os.environ, {"GITHUB_RUN_ID": "new-run"}), self.assertRaisesRegex(GateError, "stale"):
+                complete_lane("other", receipt)
+            self.assertFalse(receipt.exists())
+            complete_lane("other", receipt)
+            expected = dict(lane="other", commit="source", run_id="run", features=["a", "z"],
+                            inventory=["a", "b"], ignored=["b"])
+            self.assertEqual(json.loads(receipt.read_text()), expected)
+            self.assertEqual(json.loads(other_inventory_path().read_text()), expected)
+
     def test_receipts_require_same_inventory_identity_and_exact_assignment(self):
         names = sorted(f"module::case_{i}" for i in range(40))
         ignored = names[::7]
@@ -125,8 +155,38 @@ fn ignored_expected() { panic!("wrong text"); }
                     (directory / f"core-{i}.json").write_text(json.dumps(item))
 
             write(records)
-            for lane in ("other", "integration"):
-                (directory / f"lane-{lane}.json").write_text(json.dumps(dict(lane=lane, commit="source", run_id="run")))
+            other = directory / "lane-other.json"
+            witness = dict(lane="other", commit="source", run_id="run", features=["actual"],
+                           inventory=names, ignored=ignored)
+            other.write_text(json.dumps(witness))
+            complete_lane("integration", directory / "lane-integration.json")
+            with patch.dict(os.environ, {"GITHUB_RUN_ATTEMPT": "2"}):
+                verify_receipts(directory)
+
+            # Every shard agrees and remains locally complete after losing this test.
+            changed = copy.deepcopy(records)
+            omitted = names[1]
+            for record in changed:
+                record["inventory"] = [n for n in names if n != omitted]
+                record["statuses"].pop(omitted, None)
+            write(changed)
+            with self.assertRaisesRegex(GateError, "inventory for other"):
+                verify_receipts(directory)
+            write(records)
+            for field in ("features", "ignored", "inventory"):
+                other.write_text(json.dumps({**witness, field: []}))
+                with self.assertRaisesRegex(GateError, "inventory for other"):
+                    verify_receipts(directory)
+            other.write_text('{"run_id":"old",' + json.dumps(witness)[1:])
+            with self.assertRaisesRegex(GateError, "duplicate JSON key"):
+                verify_receipts(directory)
+            other.write_text(json.dumps(witness))
+            key = next(iter(records[0]["statuses"]))
+            bad = json.dumps(records[0]).replace('"statuses": {', '"statuses": {' + json.dumps(key) + ': "FAILED",')
+            (directory / "core-0.json").write_text(bad)
+            with self.assertRaisesRegex(GateError, "duplicate JSON key"):
+                verify_receipts(directory)
+            write(records)
             verify_receipts(directory)
             for mutation in ("missing", "foreign", "failed", "exit-code", "wrong-commit", "wrong-run", "different-inventory", "different-features", "different-ignored"):
                 changed = copy.deepcopy(records)

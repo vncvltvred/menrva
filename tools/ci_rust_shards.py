@@ -200,29 +200,55 @@ def write_receipt(path, record):
     path.write_text(json.dumps(record, sort_keys=True) + "\n")
 
 
-def core_shard(index, receipt):
-    require(0 <= index < SHARDS, "invalid core shard")
-    artifacts, env = build_units()
+def read_receipt(path):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), f"duplicate JSON key in {path}")
+        return obj
+
+    record = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+    require(isinstance(record, dict), f"invalid receipt object in {path}")
+    return record
+
+
+def core_inventory(artifacts, env):
     core = [a for a in artifacts if a[0]["name"] == "menrva-core" and a[1]["target"]["name"] == "menrva_core"]
     require(len(core) == 1, "missing exact core library test executable")
     artifact = core[0]
     names = inventory(artifact, env)
     ignored = inventory(artifact, env, ignored=True)
+    require(names and set(ignored) <= set(names), "invalid core inventory")
+    return artifact, dict(features=sorted(artifact[1]["features"]), inventory=names, ignored=ignored)
+
+
+def core_shard(index, receipt):
+    require(0 <= index < SHARDS, "invalid core shard")
+    artifacts, env = build_units()
+    artifact, listing = core_inventory(artifacts, env)
+    names = listing["inventory"]
     selected = [n for n in names if shard_of(n) == index]
-    require(names and selected, "empty core inventory or shard")
-    statuses, code = run_unit(artifact, env, names, ignored, selected, exact=True)
-    record = dict(shard=index, **run_identity(), exit_code=code,
-                  features=sorted(artifact[1]["features"]), inventory=names, ignored=ignored, statuses=statuses)
+    require(selected, "empty core shard")
+    statuses, code = run_unit(artifact, env, names, listing["ignored"], selected, exact=True)
+    record = dict(shard=index, **run_identity(), exit_code=code, **listing, statuses=statuses)
     # Retain a complete red result too; the job and aggregate fail on it.
     write_receipt(receipt, record)
     require_success(statuses, code)
     print(f"Core shard {index}: checked {len(selected)} of {len(names)} names", flush=True)
 
 
+def other_inventory_path():
+    temp = Path(os.environ["RUNNER_TEMP"])
+    require(temp.is_absolute(), "expected an absolute runner temp directory")
+    return temp / "menrva-other-core-inventory.json"
+
+
 def other_units():
     artifacts, env = build_units()
-    others = [a for a in artifacts if a[0]["name"] != "menrva-core" or a[1]["target"]["name"] != "menrva_core"]
-    require(len(others) + 1 == len(artifacts) and others, "missing core or other unit targets")
+    # This runner already builds the core executable. List it independently
+    # of all four partitions, without another Cargo invocation or core run.
+    core, listing = core_inventory(artifacts, env)
+    others = [a for a in artifacts if a is not core]
+    require(others, "missing other unit targets")
     failures = []
     for artifact in others:
         try:
@@ -234,13 +260,25 @@ def other_units():
             print(error, file=sys.stderr, flush=True)
             failures.append(artifact[0]["name"])
     require(not failures, f"other unit failures: {failures}")
+    # Keep this local to the job until docs and examples have also succeeded.
+    with other_inventory_path().open("x", encoding="utf-8") as stream:
+        json.dump(dict(lane="other", **run_identity(), **listing), stream, sort_keys=True)
+
+
+def complete_lane(lane, receipt):
+    record = dict(lane=lane, **run_identity())
+    if lane == "other":
+        staged = read_receipt(other_inventory_path())
+        require(all(staged.get(k) == v for k, v in record.items()), "stale other-unit inventory")
+        record.update({k: staged[k] for k in ("features", "inventory", "ignored")})
+    write_receipt(receipt, record)
 
 
 def verify_receipts(directory):
     records = []
     for index in range(SHARDS):
         path = directory / f"core-{index}.json"
-        record = json.loads(path.read_text())
+        record = read_receipt(path)
         require(record["shard"] == index, f"wrong shard identity {path}")
         records.append(record)
     require({p.name for p in directory.glob("core-*.json")} == {f"core-{i}.json" for i in range(SHARDS)},
@@ -266,8 +304,13 @@ def verify_receipts(directory):
     require({p.name for p in directory.glob("lane-*.json")} == {f"lane-{lane}.json" for lane in lanes},
             "missing or extra non-core lane receipt")
     for lane in lanes:
-        record = json.loads((directory / f"lane-{lane}.json").read_text())
-        require(record == dict(lane=lane, **identity), f"wrong run or identity for {lane} lane")
+        record = read_receipt(directory / f"lane-{lane}.json")
+        expected = dict(lane=lane, **identity)
+        if lane == "other":
+            # The four shards already agree. An omission shared by all four
+            # must still disagree with the unpartitioned executable listing.
+            expected.update(features=first["features"], inventory=names, ignored=ignored)
+        require(record == expected, f"wrong run, identity or inventory for {lane} lane")
     print(f"All {SHARDS} core shards cover {len(names)} names exactly once ({len(ignored)} ignored); "
           "both other test lanes completed.")
 
@@ -288,7 +331,7 @@ def main():
     if args.mode == "verify":
         verify_receipts(args.directory)
     elif args.mode == "complete-lane":
-        write_receipt(args.receipt, dict(lane=args.lane, **run_identity()))
+        complete_lane(args.lane, args.receipt)
     else:
         require(os.environ.get("WGPU_BACKEND") == "vulkan" and
                 os.environ.get("PROCRAFT_REQUIRE_SOFTWARE_VULKAN") == "1" and
