@@ -80,25 +80,35 @@ pub struct GalleryView {
     // An abandoned task or completion releases its permit. Even an old page
     // still decoding counts toward the global one-in-flight limit for this view.
     busy: Weak<()>,
+    #[cfg(target_os = "linux")]
+    epoch: Option<Arc<()>>,
 }
 
 impl GalleryView {
     #[cfg(unix)]
     pub(crate) fn browse(origin: BrowseOrigin) -> Self {
-        Self::from_model(GalleryModel::browse(origin))
+        Self::from_model(GalleryModel::browse(origin), true)
     }
 
     pub fn new(root: String) -> Self {
-        Self::from_model(GalleryModel::new(root))
+        Self::from_model(GalleryModel::new(root), false)
     }
 
     /// Use core-held document receipts without opening optional preview files.
     pub fn reviewed_rows(root: String) -> Self {
-        Self::from_model(GalleryModel::with_policy(root, true))
+        Self::from_model(GalleryModel::with_policy(root, true), false)
     }
 
-    fn from_model(model: GalleryModel) -> Self {
-        Self { model, first: 0, page: Arc::new(AtomicBool::new(false)), cells: Vec::new(), busy: Weak::new() }
+    fn from_model(model: GalleryModel, _scoped: bool) -> Self {
+        Self {
+            model,
+            first: 0,
+            page: Arc::new(AtomicBool::new(false)),
+            cells: Vec::new(),
+            busy: Weak::new(),
+            #[cfg(target_os = "linux")]
+            epoch: _scoped.then(|| Arc::new(())),
+        }
     }
 
     pub fn state(&self) -> State {
@@ -183,6 +193,10 @@ impl GalleryView {
     }
 
     fn replace_page(&mut self, first: usize) {
+        #[cfg(target_os = "linux")]
+        if let Some(epoch) = self.epoch.as_mut() {
+            *epoch = Arc::new(());
+        }
         self.page.store(true, Ordering::Release);
         self.page = Arc::new(AtomicBool::new(false));
         self.first = first;
@@ -200,7 +214,16 @@ impl GalleryView {
         }
         let Some(cell) = self.cells.get_mut(token.index) else { return false };
         let Some(at) = self.first.checked_add(token.index) else { return false };
+        #[cfg(target_os = "linux")]
+        let changed = self.model.selected() != Some(cell.row.id());
         let selected = self.model.select_row(at, cell.review.as_ref());
+        #[cfg(target_os = "linux")]
+        if selected
+            && changed
+            && let Some(epoch) = self.epoch.as_mut()
+        {
+            *epoch = Arc::new(());
+        }
         if !selected && self.model.requires_review() && cell.review.take().is_some() {
             cell.preview = Preview::Changed;
         }
@@ -273,6 +296,62 @@ impl GalleryView {
         // An unusable or missing optional thumbnail cannot veto a valid open.
         cell.review = Some(review);
         !matches!(cell.preview, Preview::Changed)
+    }
+}
+
+/// Separate from row activation. A roster may compare visually equal
+/// after A -> B -> A. Only the pane holds a strong selection epoch.
+#[cfg(all(target_os = "linux", any(feature = "core-adapter", test)))]
+pub(crate) struct BrowsePick {
+    row: RowToken,
+    epoch: Weak<()>,
+    artwork: ArtworkId,
+}
+
+#[cfg(all(target_os = "linux", any(feature = "core-adapter", test)))]
+impl GalleryView {
+    fn mounted_at(&self, root: &Path) -> bool {
+        self.epoch.is_some() && Path::new(&*self.model.root()).as_os_str() == root.as_os_str()
+    }
+
+    fn browse_pick(&self, root: &Path) -> Option<BrowsePick> {
+        if !self.mounted_at(root) {
+            return None;
+        }
+        let row = self.rows().find(|row| row.can_open)?;
+        Some(BrowsePick {
+            row: row.token,
+            epoch: Arc::downgrade(self.epoch.as_ref()?),
+            artwork: row.artwork.id().clone(),
+        })
+    }
+
+    fn take_browse(
+        &mut self,
+        pick: BrowsePick,
+        root: &Path,
+    ) -> io::Result<(OpenRequest, crate::gallery_open_bridge::selected::Source)> {
+        let stale = || io::Error::other("Gallery selection changed");
+        if !self.mounted_at(root)
+            || !Arc::ptr_eq(&self.page, &pick.row.page)
+            || pick.epoch.strong_count() == 0
+            || self.selected() != Some(&pick.artwork)
+        {
+            return Err(stale());
+        }
+        let review = self.cells.get(pick.row.index).and_then(|cell| cell.review.as_ref()).ok_or_else(stale)?;
+        if review.id() != &pick.artwork {
+            return Err(stale());
+        }
+        let path = Path::new(review.reviewed_path().ok_or_else(stale)?);
+        let source = crate::gallery_open_bridge::selected::Source::arm(root, path, pick.epoch)?;
+        // Transfer the exact original review once, checking it again
+        // after installing the watches. Never acquire a fresh review here.
+        let request = self.take_open(&pick.row).map_err(|_| stale())?;
+        if !source.current() {
+            return Err(stale());
+        }
+        Ok((request, source))
     }
 }
 
@@ -1029,6 +1108,43 @@ pub mod native {
             .detach();
         }
 
+        #[cfg(target_os = "linux")]
+        pub(crate) fn mounted_at(&self, root: &Path) -> bool {
+            self.open.is_none() && self.view.mounted_at(root)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn browse_pick(&self, root: &Path) -> Option<(BrowseRoster, BrowsePick)> {
+            Some((self.browse_roster()?, self.view.browse_pick(root)?))
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn take_browse(
+            &mut self,
+            expected: &BrowseRoster,
+            pick: BrowsePick,
+            root: &Path,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> io::Result<(OpenRequest, crate::gallery_open_bridge::selected::Source)> {
+            if self.browse_roster().as_ref() != Some(expected) {
+                return Err(io::Error::other("Gallery controls changed"));
+            }
+            let id = pick.artwork.clone();
+            let result = self.view.take_browse(pick, root);
+            if self
+                .view
+                .cells
+                .iter()
+                .any(|cell| cell.row.id() == &id && matches!(cell.preview, Preview::Changed | Preview::HandedOff))
+                && let Some(image) = self.images.remove(&id)
+            {
+                cx.drop_image(image, Some(window));
+            }
+            cx.notify();
+            result
+        }
+
         /// Only the ordinary read-only pane can contribute this route.
         pub fn browse_roster(&self) -> Option<BrowseRoster> {
             BrowseRoster::capture(&self.view, self.reading, self.open.is_some(), self.flow)
@@ -1583,6 +1699,133 @@ mod tests {
             writer.write_image_data(&[r, 45, 67, 255])?;
         }
         fs::write(path.join("thumbnail.png"), bytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn armed() -> io::Result<(Root, GalleryView, PathBuf, RowToken, RowToken)> {
+        let root = Root::new()?;
+        let gallery = root.0.canonicalize()?.join("gallery");
+        root.art("gallery/a", "Same name")?;
+        root.art("gallery/b", "Same name")?;
+        let origin = BrowseOrigin::accept(&gallery).map_err(|_| io::Error::other("original Browse choice"))?;
+        let mut view = GalleryView::browse(origin);
+        refresh(&mut view);
+        let a = token(&view, 0)?;
+        let b = token(&view, 1)?;
+        assert!(view.select(&a));
+        assert!(view.browse_pick(&gallery).is_none());
+        while let Some(job) = view.next_thumbnail() {
+            assert!(view.publish_thumbnail(job.read()));
+        }
+        Ok((root, view, gallery, a, b))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pick(view: &GalleryView, path: &Path) -> io::Result<BrowsePick> {
+        view.browse_pick(path).ok_or_else(|| io::Error::other("expected original selected review"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_requires_the_original_scoped_view_and_same_selection_even_when_rows_compare_equal() -> io::Result<()> {
+        let (_root, mut view, gallery, a, b) = armed()?;
+        let mut unscoped = GalleryView::new(gallery.to_string_lossy().into_owned());
+        refresh(&mut unscoped);
+        assert!(unscoped.select(&token(&unscoped, 0)?));
+        while let Some(job) = unscoped.next_thumbnail() {
+            assert!(unscoped.publish_thumbnail(job.read()));
+        }
+        assert!(unscoped.browse_pick(&gallery).is_none());
+        assert!(view.browse_pick(&gallery.with_file_name("other")).is_none());
+        let old = pick(&view, &gallery)?;
+        assert!(view.select(&b));
+        assert!(view.select(&a));
+        assert!(view.take_browse(old, &gallery).is_err());
+        let first = pick(&view, &gallery)?;
+        let second = pick(&view, &gallery)?;
+        let selected = first.artwork.clone();
+        let (original, source) = view.take_browse(first, &gallery)?;
+        assert_eq!(original.id(), &selected);
+        assert!(original.reviewed_path().is_some() && source.current());
+        assert!(view.take_browse(second, &gallery).is_err());
+        assert!(view.select(&b));
+        assert!(view.select(&a));
+        assert!(original.reviewed_path().is_some());
+        assert!(!source.current());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reply_cannot_survive_view_replacement_refresh_or_dismissal() -> io::Result<()> {
+        for refresh_first in [true, false] {
+            let (_root, mut view, gallery, _, _) = armed()?;
+            let origin = BrowseOrigin::accept(&gallery).map_err(|_| io::Error::other("second view"))?;
+            let mut replacement = GalleryView::browse(origin);
+            refresh(&mut replacement);
+            assert!(replacement.select(&token(&replacement, 0)?));
+            while let Some(job) = replacement.next_thumbnail() {
+                assert!(replacement.publish_thumbnail(job.read()));
+            }
+            assert!(replacement.take_browse(pick(&view, &gallery)?, &gallery).is_err());
+            let (row, source) = view.take_browse(pick(&view, &gallery)?, &gallery)?;
+            if refresh_first {
+                let _scan = view.refresh();
+                view.cancel_refresh();
+                assert!(!source.current());
+            }
+            drop(view);
+            assert!(row.reviewed_path().is_some());
+            assert!(!source.current());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_returned_directory_or_marker_does_not_restore_the_in_flight_open() -> io::Result<()> {
+        for which in 0..3 {
+            let (_root, mut view, gallery, _, _) = armed()?;
+            let (row, source) = view.take_browse(pick(&view, &gallery)?, &gallery)?;
+            let member = Path::new(row.reviewed_path().ok_or_else(|| io::Error::other("original"))?);
+            let marker = member.join("artwork.json");
+            let original = match which {
+                0 => &gallery,
+                1 => member,
+                _ => &marker,
+            };
+            let aside = original.with_file_name("aside");
+            fs::rename(original, &aside)?;
+            if which == 2 {
+                fs::copy(&aside, original)?;
+                fs::remove_file(original)?;
+            } else {
+                fs::create_dir(original)?;
+                fs::remove_dir(original)?;
+            }
+            fs::rename(&aside, original)?;
+            assert!(!source.current());
+            assert!(!source.current(), "draining an event must not rearm the source");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removing_an_import_marker_does_not_renew_an_earlier_open() -> io::Result<()> {
+        let (_root, mut view, gallery, _, _) = armed()?;
+        let (row, source) = view.take_browse(pick(&view, &gallery)?, &gallery)?;
+        let member = Path::new(row.reviewed_path().ok_or_else(|| io::Error::other("original"))?);
+        fs::write(member.join("unrelated"), b"")?;
+        assert!(source.current());
+        let importing = member.join("import.run");
+        fs::write(&importing, b"")?;
+        assert!(row.reviewed_path().is_none());
+        fs::remove_file(importing)?;
+        assert!(row.reviewed_path().is_some());
+        assert!(!source.unchanged());
+        assert!(!source.current());
+        Ok(())
     }
 
     #[test]

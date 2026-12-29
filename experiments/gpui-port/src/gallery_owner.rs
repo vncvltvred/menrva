@@ -6,6 +6,7 @@ use crate::{
     dispatch::SessionToken,
     document_session::Error as SessionError,
     document_worker::{Command, Config, Refusal, Ticket},
+    gallery_open_bridge::selected::Source,
     platform_services::{
         Document,
         host_bridge::{Effect, GalleryChoice, HostBridge, Request},
@@ -154,6 +155,7 @@ impl PrivateGallery {
 struct LockWatch {
     leaf: PathBuf,
     fd: std::os::fd::OwnedFd,
+    source: Option<Source>,
 }
 
 impl LockWatch {
@@ -166,7 +168,13 @@ impl LockWatch {
             W::ONLYDIR | W::DELETE | W::MOVE | W::DELETE_SELF | W::MOVE_SELF,
         )?;
         profile.check_leaf(leaf, false)?;
-        Ok(Self { leaf: leaf.to_owned(), fd })
+        Ok(Self { leaf: leaf.to_owned(), fd, source: None })
+    }
+
+    fn admits(&self, profile: &PrivateGallery) -> bool {
+        profile.check_leaf(&self.leaf, true).is_ok()
+            && self.unchanged()
+            && self.source.as_ref().is_none_or(Source::current)
     }
 
     fn unchanged(&self) -> bool {
@@ -210,6 +218,7 @@ pub struct Preparation {
     live: Arc<AtomicBool>,
     leaf: PathBuf,
     choice: GalleryChoice,
+    source: Option<Source>,
 }
 
 #[must_use]
@@ -217,20 +226,21 @@ pub struct Ready {
     live: Arc<AtomicBool>,
     leaf: PathBuf,
     request: Request,
+    source: Option<Source>,
 }
 
 impl Preparation {
     pub fn run(self) -> Result<Ready, Failure> {
-        let Self { profile, live, leaf, choice } = self;
-        if !live.load(Ordering::Acquire) {
+        let Self { profile, live, leaf, choice, source } = self;
+        if !live.load(Ordering::Acquire) || source.as_ref().is_some_and(|s| !s.current()) {
             return Err(Failure::Stale);
         }
         profile.check_leaf(&leaf, false)?;
         let request = choice.prepare(&profile.store).map_err(Failure::Document)?;
-        if !live.load(Ordering::Acquire) {
+        if !live.load(Ordering::Acquire) || source.as_ref().is_some_and(|s| !s.current()) {
             return Err(Failure::Stale);
         }
-        Ok(Ready { live, leaf, request })
+        Ok(Ready { live, leaf, request, source })
     }
 }
 
@@ -267,6 +277,8 @@ pub struct GalleryOwner<J, D> {
     finder: Option<native::Finder>,
     #[cfg(feature = "core-adapter")]
     window: Option<gpui::AnyWindowHandle>,
+    #[cfg(feature = "core-adapter")]
+    browse: Option<gpui::WeakEntity<crate::gallery_view::native::GalleryPane>>,
 }
 
 impl<J: Send + 'static, D: Send + 'static> GalleryOwner<J, D> {
@@ -287,7 +299,7 @@ impl<J: Send + 'static, D: Send + 'static> GalleryOwner<J, D> {
 
     fn accept(&self, ready: &Ready) -> Result<LockWatch, Failure> {
         self.available()?;
-        if !Arc::ptr_eq(&self.live, &ready.live) {
+        if !Arc::ptr_eq(&self.live, &ready.live) || ready.source.as_ref().is_some_and(|s| !s.current()) {
             return Err(Failure::Stale);
         }
         Ok(LockWatch::arm(&self.profile, &ready.leaf)?)
@@ -305,6 +317,11 @@ impl<J: Send + 'static, D: Send + 'static> GalleryOwner<J, D> {
     }
 
     pub fn poll(&mut self) -> Result<Option<Completion>, Refusal> {
+        // A cancelled command can still have won the worker claim.
+        // Always drain its matching reply, even after selection revocation.
+        if self.pending.as_ref().and_then(|w| w.source.as_ref()).is_some_and(|s| !s.unchanged()) {
+            self.cancel();
+        }
         let watch = self.pending.as_ref().ok_or(Refusal::Invalid)?;
         let Some((ticket, document, effect, revoked)) =
             self.pump.poll(|ticket, document, effect, revoked| (ticket, document, effect, revoked))?
@@ -317,7 +334,7 @@ impl<J: Send + 'static, D: Send + 'static> GalleryOwner<J, D> {
             Effect::Returned(reason) => Completion::Unstarted(reason),
             Effect::Failed(error) => Completion::Failed(error),
             Effect::Opened { token, source: None } => {
-                if admitted && self.profile.check_leaf(&watch.leaf, true).is_ok() && watch.unchanged() {
+                if admitted && watch.admits(&self.profile) {
                     Completion::Bind(token)
                 } else {
                     let worker = self.pump.idle_worker()?;
@@ -350,7 +367,7 @@ impl<J: Send + 'static, D: Send + 'static> GalleryOwner<J, D> {
 }
 
 #[cfg(feature = "core-adapter")]
-pub use native::Click;
+pub use native::{BrowseAction, Click};
 
 #[cfg(feature = "core-adapter")]
 mod native {
@@ -361,7 +378,7 @@ mod native {
         gallery_finder::native::FinderPanel,
         gallery_model::OpenRequest,
         gallery_open_bridge::{self, Host},
-        gallery_view::native::GalleryPane,
+        gallery_view::{BrowsePick, browse::BrowseRoster, native::GalleryPane},
         platform_services::{Services, host_bridge::Denied},
         search_editor::{EditorPermit, SearchEditor},
         studio_theme::Theme,
@@ -371,6 +388,13 @@ mod native {
 
     #[must_use]
     pub struct Click(Document, OpenRequest);
+
+    #[must_use]
+    pub struct BrowseAction {
+        document: Document,
+        expected: BrowseRoster,
+        pick: BrowsePick,
+    }
 
     pub(super) struct Finder(Entity<FinderPanel>, EditorPermit);
 
@@ -408,6 +432,7 @@ mod native {
                 pending: None,
                 finder: None,
                 window: None,
+                browse: None,
             })
         }
 
@@ -437,6 +462,75 @@ mod native {
             }))
         }
 
+        /// Attach the existing chooser-backed pane once, only on an
+        /// independently authorised private owner. Never construct a second view.
+        pub fn mount_browse(&mut self, pane: &Entity<GalleryPane>, window: &Window, app: &App) -> Result<(), Failure> {
+            self.available()?;
+            if self.window.is_some() || self.ticket.generation().is_some() {
+                return Err(Failure::Busy);
+            }
+            if !pane.read(app).mounted_at(&self.profile.root) {
+                return Err(Failure::Stale);
+            }
+            self.window = Some(window.window_handle());
+            self.browse = Some(pane.downgrade());
+            Ok(())
+        }
+
+        /// Capture alongside the root's control publication, never in the
+        /// activation listener. Roster equality alone cannot prove continuity.
+        pub fn browse_action(&self, pane: &Entity<GalleryPane>, window: &Window, app: &App) -> Option<BrowseAction> {
+            if !self.live.load(Ordering::Acquire)
+                || self.pending.is_some()
+                || self.finder.is_some()
+                || self.window != Some(window.window_handle())
+                || pane != self.browse.as_ref()?
+            {
+                return None;
+            }
+            let (expected, pick) = pane.read(app).browse_pick(&self.profile.root)?;
+            Some(BrowseAction { document: self.document, expected, pick })
+        }
+
+        /// Only for a separately admitted Open action on the original Studio
+        /// publication. Row selection is never an Open. Dismissal must call cancel.
+        pub fn begin_browse(
+            &self,
+            action: BrowseAction,
+            pane: &Entity<GalleryPane>,
+            services: &mut Services,
+            window: &mut Window,
+            app: &mut App,
+            work: HostWork,
+        ) -> Result<Preparation, Failure> {
+            self.action_allowed(services, window)?;
+            if self.finder.is_some() || work != HostWork::Settled {
+                return Err(Failure::Busy);
+            }
+            if action.document != self.document || self.browse.as_ref().is_none_or(|original| pane != original) {
+                return Err(Failure::Stale);
+            }
+            let (row, source) = pane
+                .update(app, |gallery, cx| {
+                    gallery.take_browse(&action.expected, action.pick, &self.profile.root, window, cx)
+                })
+                .map_err(|_| Failure::Stale)?;
+            self.reserve(row, Some(source), services, window)
+        }
+
+        fn reserve(
+            &self,
+            row: OpenRequest,
+            source: Option<Source>,
+            services: &mut Services,
+            window: &Window,
+        ) -> Result<Preparation, Failure> {
+            self.available()?;
+            let leaf = self.profile.lock_leaf(row.reviewed_path().ok_or(Failure::Stale)?)?;
+            let choice = services.worker_open(window, self.ticket, self.document, row).map_err(Failure::Window)?;
+            Ok(Preparation { profile: self.profile.clone(), live: self.live.clone(), leaf, choice, source })
+        }
+
         pub fn begin(
             &self,
             click: Click,
@@ -445,15 +539,13 @@ mod native {
             work: HostWork,
         ) -> Result<Preparation, Failure> {
             self.available()?;
-            if click.0 != self.document || self.window != Some(window.window_handle()) {
+            if self.browse.is_some() || click.0 != self.document || self.window != Some(window.window_handle()) {
                 return Err(Failure::Stale);
             }
             if self.finder.is_some() || work != HostWork::Settled {
                 return Err(Failure::Busy);
             }
-            let leaf = self.profile.lock_leaf(click.1.reviewed_path().ok_or(Failure::Stale)?)?;
-            let choice = services.worker_open(window, self.ticket, self.document, click.1).map_err(Failure::Window)?;
-            Ok(Preparation { profile: self.profile.clone(), live: self.live.clone(), leaf, choice })
+            self.reserve(click.1, None, services, window)
         }
 
         /// Call on the same window after background preparation. The Services
@@ -465,7 +557,15 @@ mod native {
             window: &Window,
             work: HostWork,
         ) -> Result<(), Failure> {
-            let watch = self.accept(&ready)?;
+            if self.window != Some(window.window_handle()) || self.browse.is_some() != ready.source.is_some() {
+                return Err(Failure::Stale);
+            }
+            let mut watch = self.accept(&ready)?;
+            watch.source = ready.source;
+            // Arming the lock watch may itself have blocked on metadata.
+            if watch.source.as_ref().is_some_and(|s| !s.current()) {
+                return Err(Failure::Stale);
+            }
             if self.finder.is_some() {
                 return Err(Failure::Busy);
             }
@@ -478,7 +578,7 @@ mod native {
             Ok(())
         }
 
-        fn finder_allowed(&self, services: &Services, window: &Window) -> Result<(), Failure> {
+        fn action_allowed(&self, services: &Services, window: &Window) -> Result<(), Failure> {
             self.available()?;
             if self.window != Some(window.window_handle()) {
                 return Err(Failure::Stale);
@@ -497,7 +597,7 @@ mod native {
             window: &Window,
             app: &mut App,
         ) -> Result<Entity<FinderPanel>, Failure> {
-            self.finder_allowed(services, window)?;
+            self.action_allowed(services, window)?;
             if self.finder.is_some() {
                 return Err(Failure::Busy);
             }
@@ -515,7 +615,7 @@ mod native {
             window: &Window,
             app: &mut App,
         ) -> Result<bool, Failure> {
-            self.finder_allowed(services, window)?;
+            self.action_allowed(services, window)?;
             let finder = self.finder.as_ref().ok_or(Failure::Stale)?;
             gallery_open_bridge::public_preview(source, &finder.0, Host::ReadOnly, app).map_err(|_| Failure::Stale)
         }
@@ -631,6 +731,29 @@ mod tests {
         replacement.try_lock().map_err(|e| io::Error::other(format!("{e:?}")))?;
         profile.check_leaf(&leaf, true)?;
         assert!(!watch.unchanged());
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_lock_receipt_needs_the_same_live_browse_selection() -> io::Result<()> {
+        let root = Root::new()?;
+        fs::create_dir(root.0.join("open"))?;
+        let profile = root.profile()?;
+        let member = profile.root.join("Ink");
+        fs::create_dir(&member)?;
+        fs::write(member.join("artwork.json"), br#"{"name":"Ink","document":{"width":12,"height":20}}"#)?;
+        let selection = Arc::new(());
+        let source = Source::arm(&profile.root, &member, Arc::downgrade(&selection))?;
+        let leaf = profile.lock_leaf(member.to_str().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let mut watch = LockWatch::arm(&profile, &leaf)?;
+        watch.source = Some(source);
+        assert!(!watch.admits(&profile));
+        let held = File::create_new(&leaf)?;
+        held.try_lock().map_err(|e| io::Error::other(format!("{e:?}")))?;
+        assert!(watch.admits(&profile));
+        drop(selection);
+        assert!(!watch.admits(&profile));
+        profile.check_leaf(&leaf, true)?;
         Ok(())
     }
 

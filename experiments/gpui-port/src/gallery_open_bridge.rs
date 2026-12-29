@@ -8,6 +8,93 @@
 pub const GALLERY_OPEN: bool = cfg!(unix);
 pub const FINDER_PREVIEW: bool = cfg!(target_os = "linux");
 
+// Only the original accepted Browse view can create this selection. It
+// never supplies a store or an editing lock. The owner supplies both.
+#[cfg(target_os = "linux")]
+pub(crate) mod selected {
+    use rustix::fs::inotify::{self, CreateFlags as C, WatchFlags as W};
+    use std::{
+        io,
+        os::fd::OwnedFd,
+        path::{Component, Path, PathBuf},
+        sync::{
+            Weak,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    /// Observe the admitted root, optional stack, member and marker from
+    /// explicit activation through the terminal report. A rename away and
+    /// back can fool a final path comparison even with the original held.
+    pub(crate) struct Source {
+        epoch: Weak<()>,
+        events: OwnedFd,
+        member: PathBuf,
+        revoked: AtomicBool,
+    }
+
+    impl Source {
+        pub(crate) fn arm(root: &Path, member: &Path, epoch: Weak<()>) -> io::Result<Self> {
+            let local = member.strip_prefix(root).map_err(|_| io::ErrorKind::InvalidInput)?;
+            if epoch.strong_count() == 0
+                || !(1..=2).contains(&local.components().count())
+                || !local.components().all(|part| matches!(part, Component::Normal(_)))
+                || member.canonicalize()?.as_os_str() != member.as_os_str()
+            {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let events = inotify::init(C::NONBLOCK | C::CLOEXEC)?;
+            let moved = W::DONT_FOLLOW | W::DELETE_SELF | W::MOVE_SELF;
+            let mut dir = root.to_owned();
+            inotify::add_watch(&events, &dir, moved | W::ONLYDIR)?;
+            for component in local.components() {
+                dir.push(component);
+                // Include the member's and optional stack's listing controls.
+                inotify::add_watch(&events, &dir, moved | W::ONLYDIR | W::MOVE | W::DELETE | W::CREATE)?;
+            }
+            inotify::add_watch(&events, member.join("artwork.json"), moved | W::MODIFY | W::ATTRIB | W::CLOSE_WRITE)?;
+            Ok(Self { epoch, events, member: dir, revoked: AtomicBool::new(false) })
+        }
+
+        fn live(&self) -> bool {
+            self.epoch.strong_count() != 0 && !self.revoked.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn current(&self) -> bool {
+            if !self.live() {
+                return false;
+            }
+            if !self.member.canonicalize().is_ok_and(|p| p.as_os_str() == self.member.as_os_str()) {
+                self.revoked.store(true, Ordering::Release);
+                return false;
+            }
+            self.unchanged()
+        }
+
+        /// The pump may poll without another filesystem walk. Ignore names
+        /// unrelated to the core listing. Watch loss and overflow fail closed.
+        pub(crate) fn unchanged(&self) -> bool {
+            if !self.live() {
+                return false;
+            }
+            let mut buf = [std::mem::MaybeUninit::uninit(); 1024];
+            let mut reader = inotify::Reader::new(&self.events, &mut buf);
+            for _ in 0..64 {
+                match reader.next() {
+                    Err(rustix::io::Errno::WOULDBLOCK) => return self.live(),
+                    Ok(event)
+                        if event.file_name().is_some_and(|name| {
+                            !matches!(name.to_bytes(), b"artwork.json" | b"stack.json" | b"making.run" | b"import.run")
+                        }) => {}
+                    _ => break,
+                }
+            }
+            self.revoked.store(true, Ordering::Release);
+            false
+        }
+    }
+}
+
 #[cfg(unix)]
 pub use ordinary::*;
 
