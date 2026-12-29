@@ -683,6 +683,8 @@ pub struct MeshView {
     #[cfg(test)]
     former_projection_ranges: bool,
     #[cfg(test)]
+    former_seen_hiding_ranges: bool,
+    #[cfg(test)]
     projection_range_work: ProjectionRangeWork,
     /// Strokes are carried on whole each time, and an albedo's levels all made again: for tests
     /// comparing the two.
@@ -1387,6 +1389,8 @@ impl MeshView {
             corner_clip_work: CornerClipWork::default(),
             #[cfg(test)]
             former_projection_ranges: false,
+            #[cfg(test)]
+            former_seen_hiding_ranges: false,
             #[cfg(test)]
             projection_range_work: ProjectionRangeWork::default(),
             carries_whole: false,
@@ -2355,6 +2359,51 @@ fn without(range: std::ops::Range<u32>, runs: &[std::ops::Range<u32>]) -> Vec<st
     out
 }
 
+/// Subtract only the verified, nonempty, ordered disjoint index runs
+/// where each editable run lies within exactly one visible run. The
+/// monotonic cursor visits at most one next-run boundary per visible
+/// range plus one visit per consumed editable range. Preserve each
+/// resulting run's ordering and original visible boundary; never merge.
+fn subtract_contained_runs(
+    shown: &[std::ops::Range<u32>],
+    painted: &[std::ops::Range<u32>],
+) -> Option<Vec<std::ops::Range<u32>>> {
+    let ordered = |runs: &[std::ops::Range<u32>]| {
+        runs.iter().all(|r| r.start < r.end) && runs.windows(2).all(|r| r[0].end <= r[1].start)
+    };
+    if !ordered(shown) || !ordered(painted) {
+        return None;
+    }
+    let (mut out, mut next) = (Vec::new(), 0);
+    for visible in shown {
+        let mut at = visible.start;
+        while let Some(run) = painted.get(next) {
+            if run.start >= visible.end {
+                break;
+            }
+            if run.start < visible.start || run.end > visible.end {
+                return None;
+            }
+            if at < run.start {
+                out.push(at..run.start);
+            }
+            at = run.end;
+            next += 1;
+        }
+        if at < visible.end {
+            out.push(at..visible.end);
+        }
+    }
+    (next == painted.len()).then_some(out)
+}
+
+/// Keep the original per-visible-run calculation for any unverified
+/// range topology (including unusual ordering and overlaps).
+fn hiding_ranges(shown: &[std::ops::Range<u32>], painted: &[std::ops::Range<u32>]) -> Vec<std::ops::Range<u32>> {
+    subtract_contained_runs(shown, painted)
+        .unwrap_or_else(|| shown.iter().cloned().flat_map(|r| without(r, painted)).collect())
+}
+
 /// The selection as it shows on a model: its coverage in part `part`'s texture, a byte a texel,
 /// and how it looks.
 #[derive(Clone, Debug)]
@@ -2629,7 +2678,15 @@ impl MeshView {
         let view_proj = self.orbit.view_proj(width as f32 / height as f32);
         let (painted, shown) = self.projection_ranges(part);
         // what hides it: every shown surface that isn't it, in the same order
-        let hiding: Vec<std::ops::Range<u32>> = shown.into_iter().flat_map(|r| without(r, &painted)).collect();
+        #[cfg(test)]
+        let former = self.former_seen_hiding_ranges;
+        #[cfg(not(test))]
+        let former = false;
+        let hiding = if former {
+            shown.iter().cloned().flat_map(|r| without(r, &painted)).collect()
+        } else {
+            hiding_ranges(&shown, &painted)
+        };
         let depth_view = self.seen_depth(gpu, width, height, !gpu.is_lost() && gpu.errors() == 0);
         let projector = self.projector.get_or_insert_with(|| Projector::new(gpu));
         gpu.queue.write_buffer(
@@ -7572,6 +7629,180 @@ mod tests {
     }
 
     #[test]
+    fn native_hidden_range_sweep_keeps_seen_occlusion_and_laid_smudge_bytes() {
+        use crate::{Canvas, StrokeStyle, StrokeTool};
+        use menrva_engine::document::Document;
+        use menrva_engine::geom::Vec2;
+        use menrva_engine::mesh::{Part, Submesh, Vertex};
+        use menrva_engine::stroke::Stamp;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE SEEN HIDDEN RANGE SWEEP");
+        };
+        const SIDE: u32 = 32;
+        const W: u32 = 96;
+        const H: u32 = 80;
+        let mut mesh = Mesh::default();
+        // Three independently lockable back runs and a separate nearer
+        // right surface. All real index ranges remain valid in the
+        // unusual-order/overlap fixture below.
+        for (index, (left, right, z, part)) in
+            [(-2.2, -0.7, 0.0, 0), (-0.7, 0.7, 0.0, 0), (0.7, 2.2, 0.0, 0), (0.7, 2.2, 0.6, 1)].into_iter().enumerate()
+        {
+            let u0 = if part == 0 { index as f32 / 3.0 } else { 0.0 };
+            let u1 = if part == 0 { (index + 1) as f32 / 3.0 } else { 1.0 };
+            let base = mesh.vertices.len() as u32;
+            for (position, uv) in [
+                ([left, -1.0, z], [u0, 0.0]),
+                ([right, -1.0, z], [u1, 0.0]),
+                ([right, 1.0, z], [u1, 1.0]),
+                ([left, 1.0, z], [u0, 1.0]),
+            ] {
+                mesh.vertices.push(Vertex { position, normal: [0.0, 0.0, 1.0], uv });
+            }
+            mesh.submeshes.push(Submesh {
+                name: format!("seen run {index}"),
+                part,
+                first: mesh.triangles.len(),
+                count: 2,
+            });
+            mesh.triangles.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]]);
+        }
+        mesh.parts.push(Part { material: "back".into(), first: 0, count: 6 });
+        mesh.parts.push(Part { material: "front".into(), first: 6, count: 2 });
+        let mut view = MeshView::with_samples(&gpu, &mesh, SIDE, ALBEDO, 1);
+        view.orbit = Orbit { target: [0.0; 3], rotation: UNTURNED, distance: 6.0, fov: 0.9 };
+        let pattern: Vec<u8> = (0..SIDE)
+            .flat_map(|y| {
+                (0..SIDE).flat_map(move |x| {
+                    if x < SIDE / 2 { [220, 23 + 5 * y as u8, 18, 255] } else { [18, 23 + 5 * y as u8, 220, 255] }
+                })
+            })
+            .collect();
+        let tex = gpu.texture_with_data(
+            &wgpu::TextureDescriptor {
+                label: Some("hidden sweep exact layer"),
+                size: wgpu::Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: ALBEDO,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            &pattern,
+        );
+        let layer = tex.create_view(&Default::default());
+        let run = |view: &mut MeshView, former: bool| {
+            view.former_seen_hiding_ranges = former;
+            let seen = gpu.texture(&wgpu::TextureDescriptor {
+                label: Some("hidden sweep seen output"),
+                size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SEEN,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let was = seen.create_view(&Default::default());
+            let mut e =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("exact seen sweep") });
+            view.draw_seen(&gpu, &mut e, 0, &layer, &was, W, H);
+            gpu.submit_proved(e).unwrap();
+            let base = read_texture(&gpu, &seen, W, H).unwrap();
+            // Real in-place screen smudge, not simulated arithmetic.
+            let mut screen_doc = Document::new(W, H);
+            let screen_id = screen_doc.current();
+            let mut screen = Canvas::new(&gpu, &screen_doc).unwrap();
+            screen.upload_layer(&gpu, screen_id, &base).unwrap();
+            let stamps: Vec<_> =
+                (0..18).map(|i| Stamp::round(Vec2::new(32.0 + i as f32 * 1.8, 40.0), 10.0, 1.0)).collect();
+            screen.begin_stroke(screen_id, StrokeStyle::new(StrokeTool::Smudge, [0.0; 3], 1.0));
+            screen.add_stamps(&stamps);
+            screen.end_stroke();
+            screen.render(&gpu, &mut screen_doc, None);
+            let changed = screen.read_layer(&gpu, screen_id).unwrap();
+            // The actual model's Laid projection consumes that exact
+            // original seen view and the smudged screen layer.
+            let mut doc = Document::new(SIDE, SIDE);
+            let id = doc.current();
+            let mut paint = Canvas::new(&gpu, &doc).unwrap();
+            paint.upload_layer(&gpu, id, &pattern).unwrap();
+            paint.begin_drawn_stroke(id, StrokeStyle::new(StrokeTool::Laid, [0.0; 3], 1.0));
+            view.invalidate_carried_stroke();
+            let mut e =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("exact laid sweep") });
+            let carry = StrokeCarry {
+                part: 0,
+                stroke: screen.layer_view(screen_id).unwrap(),
+                was: Some(&was),
+                size: (W, H),
+                bounds: IRect::from_size(W, H),
+                fresh: None,
+            };
+            let carried = view.carry_stroke_checked(&gpu, &mut e, &carry, paint.stroke_target()).unwrap();
+            assert!(carried.drew);
+            gpu.submit_proved(e).unwrap();
+            paint.stroke_drawn_in(&carried.parts);
+            let reach = view.carried_parts().into_iter().fold(IRect::EMPTY, IRect::union);
+            let footprint = view.footprint(&gpu, paint.stroke_view(), reach).unwrap();
+            paint.end_stroke_within(footprint.clone());
+            paint.render(&gpu, &mut doc, None);
+            let after = paint.read_layer(&gpu, id).unwrap();
+            if paint.undo_step().is_some() {
+                paint.undo();
+                paint.render(&gpu, &mut doc, None);
+                assert_eq!(paint.read_layer(&gpu, id).unwrap(), pattern);
+                paint.redo();
+                paint.render(&gpu, &mut doc, None);
+                assert_eq!(paint.read_layer(&gpu, id).unwrap(), after);
+            }
+            (base, changed, carried.parts, footprint, after)
+        };
+        let paired = |view: &mut MeshView, fallback: bool| {
+            let (painted, shown) = view.projection_ranges(0);
+            assert_eq!(subtract_contained_runs(&shown, &painted).is_none(), fallback);
+            let former = run(view, true);
+            let current = run(view, false);
+            assert_eq!(former, current, "actual seen, screen smudge, ordered laid regions, footprint and layer bytes");
+            current
+        };
+        view.set_painted(1, false);
+        let locked = paired(&mut view, false);
+        let alpha = |p: &[u8], x: u32| p[((H / 2 * W + x) * 4 + 3) as usize];
+        assert_eq!(alpha(&locked.0, 34), 255);
+        assert_eq!(alpha(&locked.0, 48), 0, "middle locked back surface");
+        assert_eq!(alpha(&locked.0, 61), 0, "separate nearer material");
+        assert_ne!(locked.1, locked.0, "actual screen smudge changes the seen bytes");
+        assert_ne!(locked.4, pattern, "actual laid smudge changes model texels");
+        view.set_painted(1, true);
+        view.set_hidden(3, true);
+        let revealed = paired(&mut view, false);
+        assert_eq!(alpha(&revealed.0, 61), 255);
+        assert_ne!(revealed.0, locked.0);
+
+        let original = view.submeshes.clone();
+        // Unordered visible and editable runs from otherwise valid GPU
+        // index spans. A hidden middle run forces per-submesh ranges.
+        view.submeshes.swap(0, 2);
+        view.hidden = vec![false, true, false, false];
+        view.unpainted = vec![false, false, false, true];
+        view.draw_ranges.visibility = None;
+        paired(&mut view, true);
+        // Overlapping, still in-bounds index spans: preserve the former
+        // traversal, including its duplicate draw order, via fallback.
+        view.submeshes = original;
+        view.submeshes[0].2 = 12;
+        view.hidden = vec![false, false, false, true];
+        view.unpainted = vec![false, false, true, false];
+        view.draw_ranges.visibility = None;
+        paired(&mut view, true);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
     fn native_seen_reuses_only_exact_depth_without_overwriting_measured_distance_or_visibility() {
         use menrva_engine::mesh::{Part, Submesh, Vertex};
         let Ok(gpu) = Gpu::headless() else {
@@ -9721,6 +9952,77 @@ mod tests {
         assert_eq!(ends(without(0..10, std::slice::from_ref(&whole))), []);
         assert_eq!(ends(without(0..10, &[6..8, 2..4])), [(0, 2), (4, 6), (8, 10)]);
         assert_eq!(ends(without(0..10, std::slice::from_ref(&apart))), [(0, 10)]);
+    }
+
+    #[test]
+    fn hidden_range_sweep_preserves_every_visible_boundary_and_exact_fallback() {
+        let make = |mask: u16, breaks: u16| {
+            let mut ranges = Vec::<std::ops::Range<u32>>::new();
+            for x in 0..8u32 {
+                if mask & (1 << x) == 0 {
+                    continue;
+                }
+                if let Some(last) = ranges.last_mut()
+                    && last.end == x
+                    && breaks & (1 << x) == 0
+                {
+                    last.end = x + 1;
+                } else {
+                    ranges.push(x..x + 1);
+                }
+            }
+            ranges
+        };
+        let former = |shown: &[std::ops::Range<u32>], painted: &[std::ops::Range<u32>]| {
+            shown.iter().cloned().flat_map(|r| without(r, painted)).collect::<Vec<_>>()
+        };
+        let mut cases = 0;
+        for visible in 0..=255u16 {
+            let mut editable = visible;
+            loop {
+                for broken in [0, 0b0101_0101, 0xff] {
+                    let shown = make(visible, broken);
+                    let painted = make(editable, broken | 0b0010_1000);
+                    assert_eq!(subtract_contained_runs(&shown, &painted), Some(former(&shown, &painted)));
+                    cases += 1;
+                }
+                if editable == 0 {
+                    break;
+                }
+                editable = (editable - 1) & visible;
+            }
+        }
+        assert_eq!(cases, 19_683);
+        let exceptional = [
+            (vec![6..12, 0..6], vec![0..3]),
+            (vec![0..12], vec![6..9, 0..3]),
+            (vec![0..9, 6..12], vec![0..3]),
+            (vec![0..12], vec![0..9, 6..12]),
+            (vec![0..6, 6..12], vec![3..9]),
+            (vec![0..3, 6..9], vec![3..6]),
+            (vec![0..0, 3..9], vec![3..6]),
+            (vec![0..12], vec![6..6]),
+            (vec![0..12], vec![9..3]),
+            (vec![0..3], vec![6..9]),
+            (vec![], vec![6..9]),
+        ];
+        for (shown, painted) in exceptional {
+            assert!(subtract_contained_runs(&shown, &painted).is_none());
+            assert_eq!(hiding_ranges(&shown, &painted), former(&shown, &painted));
+        }
+        let high = u32::MAX;
+        assert_eq!(
+            subtract_contained_runs(&[high - 12..high], &[high - 9..high - 3]),
+            Some(vec![high - 12..high - 9, high - 3..high])
+        );
+        // 8,388,608 overlap predicates in the former actual nested
+        // scan. After admission, the monotonic sweep can visit at most
+        // 4,096 visible boundaries and 2,048 consumed editable runs.
+        let shown = (0..4096).map(|k| k * 4..k * 4 + 3).collect::<Vec<_>>();
+        let painted = (0..2048).map(|k| k * 8 + 1..k * 8 + 2).collect::<Vec<_>>();
+        assert_eq!(shown.len() * painted.len(), 8_388_608);
+        assert_eq!(shown.len() + painted.len(), 6144);
+        assert_eq!(subtract_contained_runs(&shown, &painted).unwrap(), former(&shown, &painted));
     }
 
     #[test]
