@@ -2,6 +2,7 @@
 //! depolarized-return budget is not the adjacent normal-interface stack.
 use egui::{Color32, Sense, Stroke, Ui, pos2, vec2};
 use menrva_core::{
+    munsell::spectral::sampled_metric_text,
     paint_film_lab::fresnel_polarization::{
         self as lab, Angles, Incident, Input, MAX_INCIDENCE, Observation, PROFILE_SAMPLES,
     },
@@ -22,6 +23,10 @@ pub(super) struct AngularInterfacePanel {
     rebuilds: usize,
     #[cfg(test)]
     buttons: [Option<egui::Rect>; 10],
+    #[cfg(test)]
+    analyzer_id: Option<egui::Id>,
+    #[cfg(test)]
+    copy_rect: Option<egui::Rect>,
 }
 impl AngularInterfacePanel {
     #[cfg(test)]
@@ -50,6 +55,8 @@ impl AngularInterfacePanel {
         {
             self.buttons = [None; 10];
             self.buttons[0] = Some(enable.rect);
+            self.analyzer_id = None;
+            self.copy_rect = None;
         }
         if !self.enabled {
             self.curve = None;
@@ -140,7 +147,20 @@ impl AngularInterfacePanel {
         );
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Analyzer axis from reflected s °"));
-            ui.add(egui::DragValue::new(&mut self.input.analyzer).range(0.0..=180.).speed(0.1).max_decimals(3));
+            let former = ui.style().number_formatter.clone();
+            let _axis = ui.add(
+                egui::DragValue::new(&mut self.input.analyzer)
+                    .range(0.0..=180.)
+                    .speed(0.1)
+                    .max_decimals(3)
+                    .custom_formatter(move |value, decimals| {
+                        analyzer_angle_text(value, former.format(value, decimals))
+                    }),
+            );
+            #[cfg(test)]
+            {
+                self.analyzer_id = Some(_axis.id);
+            }
             let s = ui.button(tr("Analyzer s (0°)"));
             #[cfg(test)]
             {
@@ -226,7 +246,15 @@ impl AngularInterfacePanel {
         } else {
             ui.small(tr("Degree of linear polarization is undefined without returned power."));
         }
-        ui.small(tr("The two ideal analyzer readings sum to the modeled return. With pure incident s or p the crossed axis removes that specular term; with unpolarized incidence either reflected component can survive. Real paint can depolarize or retain polarization differently, and rough multi-angle surfaces and nonideal cameras are not modeled."));
+        ui.small(tr("The two ideal analyzer readings sum to the modeled return. Exact crossed axes remove the corresponding specular term, while a representable small departure can yield nonzero numerical power. With unpolarized incidence either reflected component can survive. Real paint can depolarize or retain polarization differently, and rough multi-angle surfaces and nonideal cameras are not modeled."));
+        let copy = ui.button(tr("Copy current ideal analyzer observation"));
+        #[cfg(test)]
+        {
+            self.copy_rect = Some(copy.rect);
+        }
+        if copy.clicked() {
+            ui.ctx().copy_text(observation_receipt(indices, self.input, result));
+        }
         ui.hyperlink_to(
             tr("Oil-painting polarization measurements · Grillini et al. (2024)"),
             "https://doi.org/10.1371/journal.pone.0303018",
@@ -247,8 +275,51 @@ fn error(e: lab::Error) -> &'static str {
         lab::Error::Numerical => tr("Angular interface calculation outside the admitted numerical bounds."),
     }
 }
+// Preserve the ordinary angle control's format but do not display an
+// actually near-cardinal angle as an exact axis. Use the shorter
+// round-trip representation, including scientific notation if needed.
+fn analyzer_angle_text(value: f64, ordinary: String) -> String {
+    if ordinary.parse::<f64>().ok().is_some_and(|v| v != value && [0., 45., 90., 135., 180.].contains(&v)) {
+        let decimal = value.to_string();
+        let exponent = format!("{value:e}");
+        if exponent.len() < decimal.len() { exponent } else { decimal }
+    } else {
+        ordinary
+    }
+}
+fn observation_receipt(indices: [f64; 2], input: Input, result: Observation) -> String {
+    let incident = match input.incident {
+        Incident::S => "s",
+        Incident::P => "p",
+        Incident::Unpolarized => "unpolarized",
+    };
+    let optional = |v: Option<f64>| v.map(|v| format!("{v:.17e}")).unwrap_or_else(|| "undefined".into());
+    format!(
+        "menrva_virtual_ideal_angular_analyzer_v1\nscope\tideal_smooth_lossless_boundary_independent_depolarized_budget_no_measurement_or_camera_calibration\nincident_index\t{:.17e}\ntransmitted_index\t{:.17e}\nincidence_degrees\t{:.17e}\nincident_polarization\t{incident}\nanalyzer_degrees_from_s\t{:.17e}\nescaped_share\t{:.17e}\nrefraction_degrees\t{}\ncritical_or_beyond\t{}\nboundary_s_reflectance\t{:.17e}\nboundary_p_reflectance\t{:.17e}\nboundary_s_transmittance\t{:.17e}\nboundary_p_transmittance\t{:.17e}\nweighted_specular_s\t{:.17e}\nweighted_specular_p\t{:.17e}\nfirst_pass_transmitted\t{:.17e}\nescaped_return\t{:.17e}\nunreturned\t{:.17e}\nreturned\t{:.17e}\nselected_analyzer_power\t{:.17e}\northogonal_analyzer_power\t{:.17e}\nideal_linear_polarization\t{}\n", // i18n: literal — canonical numerical clipboard receipt.
+        indices[0],
+        indices[1],
+        input.incidence,
+        input.analyzer,
+        input.escaped_share,
+        optional(result.boundary.refraction),
+        result.boundary.critical_or_beyond,
+        result.boundary.reflected[0],
+        result.boundary.reflected[1],
+        result.boundary.transmitted[0],
+        result.boundary.transmitted[1],
+        result.specular[0],
+        result.specular[1],
+        result.transmitted,
+        result.escaped_return,
+        result.unreturned,
+        result.returned,
+        result.analyzer_pair[0],
+        result.analyzer_pair[1],
+        optional(result.linear_polarization)
+    )
+}
 fn metric(ui: &mut Ui, label: &str, value: f64) {
-    ui.label(format!("{label}: {value:.8}"));
+    ui.label(format!("{label}: {}", sampled_metric_text(value, 8)));
 }
 fn chart(ui: &mut Ui, profile: &[[f64; 2]; PROFILE_SAMPLES], incidence: f64, current: Observation, angles: Angles) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 480.), 128.), Sense::hover());
@@ -286,6 +357,143 @@ mod tests {
         std::array::from_fn(|i| {
             lab::boundary(indices, i as f64 * MAX_INCIDENCE / (PROFILE_SAMPLES - 1) as f64).unwrap().reflected
         })
+    }
+
+    #[test]
+    fn native_fresnel_analyzer_tiny_direct_power_visible_and_exact_current_clipboard() {
+        use egui::{
+            FullOutput, OutputCommand,
+            accesskit::{Action, ActionData, ActionRequest, TreeId},
+        };
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let indices = [1., 1.5];
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1050., 2100.));
+        let mut panel = AngularInterfacePanel { enabled: true, ..Default::default() };
+        let mut time = 0.;
+        let mut frame = |p: &mut AngularInterfacePanel, events| {
+            time += 1. / 60.;
+            let mut out = ctx
+                .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
+                    p.show(ui, indices)
+                });
+            out.textures_delta.clear();
+            out
+        };
+        let click = |p: &mut AngularInterfacePanel,
+                     at: Pos2,
+                     frame: &mut dyn FnMut(&mut AngularInterfacePanel, Vec<Event>) -> FullOutput| {
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let _ = frame(p, pointer(true));
+            let out = frame(p, pointer(false));
+            let _ = frame(p, vec![]);
+            out
+        };
+        let set = |p: &mut AngularInterfacePanel,
+                   value: f64,
+                   frame: &mut dyn FnMut(&mut AngularInterfacePanel, Vec<Event>) -> FullOutput| {
+            let id = p.analyzer_id.unwrap();
+            let _ = frame(
+                p,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetValue,
+                    target_tree: TreeId::ROOT,
+                    target_node: id.accesskit_id(),
+                    data: Some(ActionData::NumericValue(value)),
+                })],
+            );
+            frame(p, vec![])
+        };
+        let copy = |p: &mut AngularInterfacePanel,
+                    frame: &mut dyn FnMut(&mut AngularInterfacePanel, Vec<Event>) -> FullOutput| {
+            let at = p.copy_rect.unwrap().center();
+            click(p, at, frame)
+                .platform_output
+                .commands
+                .into_iter()
+                .find_map(|cmd| match cmd {
+                    OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                })
+                .expect("actual angular analyzer clipboard")
+        };
+        fn contains(s: &Shape, needle: &str, clip: Rect) -> bool {
+            match s {
+                Shape::Text(t) => {
+                    t.galley.text().contains(needle) && clip.intersects(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                Shape::Vec(v) => v.iter().any(|s| contains(s, needle, clip)),
+                _ => false,
+            }
+        }
+        let field = |text: &str, key: &str| {
+            text.lines()
+                .filter_map(|line| line.split_once('\t'))
+                .find(|(name, _)| *name == key)
+                .unwrap()
+                .1
+                .parse::<f64>()
+                .unwrap()
+        };
+        for _ in 0..3 {
+            let _ = frame(&mut panel, vec![]);
+        }
+        for index in [1, 5, 9] {
+            let at = panel.button_rect(index).unwrap().center();
+            click(&mut panel, at, &mut frame);
+        }
+        assert_eq!((panel.input.incidence, panel.input.incident, panel.input.escaped_share), (0., Incident::P, 0.));
+        let prior_curve = panel.curve;
+        let builds = panel.rebuilds;
+        for (angle, expected, label) in [
+            (0.001, 1.2184696790231124e-11_f64, "Selected analyzer: 1.21846968e-11"),
+            (1e-7, 1.2184696791468344e-19, "Selected analyzer: 1.21846968e-19"),
+        ] {
+            let out = set(&mut panel, angle, &mut frame);
+            assert_eq!(panel.input.analyzer.to_bits(), angle.to_bits());
+            assert!(out.shapes.iter().any(|s| contains(&s.shape, label, s.clip_rect)));
+            if angle == 1e-7 {
+                assert!(out.shapes.iter().any(|s| contains(&s.shape, "1e-7", s.clip_rect)));
+            }
+            let result = lab::observe(indices, panel.input).unwrap();
+            assert!((result.analyzer_pair[0] / expected - 1.).abs() < 1e-14);
+            let text = copy(&mut panel, &mut frame);
+            assert_eq!(field(&text, "analyzer_degrees_from_s").to_bits(), angle.to_bits());
+            assert_eq!(field(&text, "selected_analyzer_power").to_bits(), result.analyzer_pair[0].to_bits());
+            assert_eq!(field(&text, "orthogonal_analyzer_power").to_bits(), result.analyzer_pair[1].to_bits());
+            assert_eq!(field(&text, "returned").to_bits(), result.returned.to_bits());
+            assert_eq!(panel.curve, prior_curve);
+            assert_eq!(panel.rebuilds, builds);
+        }
+        // The actual exact-axis buttons still give true extinction
+        // and the independent current report reflects that change.
+        let at = panel.button_rect(7).unwrap().center();
+        let out = click(&mut panel, at, &mut frame);
+        assert!(out.shapes.iter().any(|s| contains(&s.shape, "Selected analyzer: 0.00000000", s.clip_rect)));
+        assert_eq!(field(&copy(&mut panel, &mut frame), "selected_analyzer_power").to_bits(), 0_f64.to_bits());
+        let at = panel.button_rect(8).unwrap().center();
+        click(&mut panel, at, &mut frame);
+        assert_eq!(field(&copy(&mut panel, &mut frame), "orthogonal_analyzer_power").to_bits(), 0_f64.to_bits());
+        assert_eq!(panel.curve, prior_curve);
+        assert_eq!(panel.rebuilds, builds);
+        let mut out =
+            ctx.run_ui(RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| panel.show(ui, [0.99, 1.]));
+        assert!(panel.copy_rect.is_none());
+        assert!(!out.platform_output.commands.iter().any(|c| matches!(c, OutputCommand::CopyText(_))));
+        out.textures_delta.clear();
+        eprintln!(
+            "NATIVE FRESNEL DIRECT TINY ANALYZER POWER VISIBLE EXACT CURRENT COPY AND CARDINAL CONTROLS EXECUTED"
+        );
     }
 
     #[test]

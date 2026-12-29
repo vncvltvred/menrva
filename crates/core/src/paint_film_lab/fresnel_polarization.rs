@@ -157,6 +157,30 @@ fn boundary_at([n1, n2]: [f64; 2], incidence: f64, special: Angles) -> Result<Bo
     Ok(Boundary { reflected, transmitted: reflected.map(|r| 1. - r), refraction, critical_or_beyond })
 }
 
+/// Separate ideal Malus-law weights. Never form the smaller squared
+/// projection as one minus the larger: it can be genuinely positive
+/// even while the larger alone rounds to one.
+fn analyzer_weights(angle: f64) -> [f64; 2] {
+    if angle == 0. || angle == 180. {
+        return [1., 0.];
+    }
+    if angle == 90. {
+        return [0., 1.];
+    }
+    if angle == 45. || angle == 135. {
+        return [0.5, 0.5];
+    }
+    // Period 180°, symmetric about 90°. Subtract in degrees from
+    // the nearest exact cardinal before converting to radians, so
+    // a represented tiny departure from 90°/180° is retained.
+    let half = if angle > 90. { 180. - angle } else { angle };
+    let swap = half > 45.;
+    let deviation = if swap { 90. - half } else { half };
+    let (sin, cos) = deviation.to_radians().sin_cos();
+    let squared = [cos.powi(2), sin.powi(2)];
+    if swap { [squared[1], squared[0]] } else { squared }
+}
+
 pub fn observe(indices: [f64; 2], input: Input) -> Result<Observation, Error> {
     let boundary = boundary(indices, input.incidence)?;
     if !bounded(input.escaped_share, 0., 1.) {
@@ -174,14 +198,8 @@ pub fn observe(indices: [f64; 2], input: Input) -> Result<Observation, Error> {
     let escaped_return = transmitted * input.escaped_share;
     let unreturned = transmitted - escaped_return;
     let returned = reflected + escaped_return;
-    let a = if input.analyzer == 0. || input.analyzer == 180. {
-        1.
-    } else if input.analyzer == 90. {
-        0.
-    } else {
-        input.analyzer.to_radians().cos().powi(2)
-    };
-    let analyzer_pair = [s * a + p * (1. - a) + escaped_return * 0.5, s * (1. - a) + p * a + escaped_return * 0.5];
+    let [cos2, sin2] = analyzer_weights(input.analyzer);
+    let analyzer_pair = [s * cos2 + p * sin2 + escaped_return * 0.5, s * sin2 + p * cos2 + escaped_return * 0.5];
     let linear_polarization = (returned > 0.).then(|| (s - p).abs() / returned);
     if [transmitted, escaped_return, unreturned, returned]
         .into_iter()
@@ -287,6 +305,47 @@ mod tests {
         assert_eq!(tir.transmitted, 0.);
         assert_eq!(tir.escaped_return, 0.);
         assert_eq!(tir.analyzer_pair, [1., 0.]);
+    }
+
+    #[test]
+    fn ideal_analyzer_near_crossed_direct_squared_weights_preserve_positive_power() {
+        let input = Input { incidence: 0., incident: Incident::P, escaped_share: 0., analyzer: 0. };
+        let indices = [1., 1.5];
+        let r = boundary(indices, 0.).unwrap().reflected[1];
+        assert_eq!(observe(indices, input).unwrap().analyzer_pair, [0., r]);
+        assert_eq!(observe(indices, Input { analyzer: 90., ..input }).unwrap().analyzer_pair, [r, 0.]);
+        assert_eq!(observe(indices, Input { analyzer: 180., ..input }).unwrap().analyzer_pair, [0., r]);
+        assert_eq!(1. - 1e-7_f64.to_radians().cos().powi(2), 0., "old subtractive weight");
+        for (angle, wanted) in [(0.001, 1.2184696790231124e-11_f64), (1e-7, 1.2184696791468344e-19)] {
+            let p = observe(indices, Input { analyzer: angle, ..input }).unwrap();
+            assert!(p.analyzer_pair[0] > 0.);
+            assert!((p.analyzer_pair[0] / wanted - 1.).abs() < 1e-14);
+            near(p.analyzer_pair[0] + p.analyzer_pair[1], p.returned);
+            let s = observe(indices, Input { analyzer: angle, incident: Incident::S, ..input }).unwrap();
+            assert_eq!(s.analyzer_pair, [p.analyzer_pair[1], p.analyzer_pair[0]]);
+            assert_eq!(s.returned, p.returned);
+        }
+        // Near 90/180, reduce the actual represented degree distance
+        // before evaluating the small projection, not a rounded radian
+        // distance from pi/2 or pi.
+        for (angle, side, wanted) in [
+            (90_f64.next_down(), 1, 2.4606799208348864e-33_f64),
+            (90_f64.next_up(), 1, 2.4606799208348864e-33),
+            (180_f64.next_down(), 0, 9.842719683339545e-33),
+        ] {
+            let observed = observe(indices, Input { analyzer: angle, ..input }).unwrap();
+            assert!((observed.analyzer_pair[side] / wanted - 1.).abs() < 1e-14);
+            near(observed.analyzer_pair[0] + observed.analyzer_pair[1], observed.returned);
+        }
+        for a in [0.125, 37., 44.5] {
+            let p = observe(indices, Input { analyzer: a, ..input }).unwrap();
+            let q = observe(indices, Input { analyzer: a + 90., ..input }).unwrap();
+            assert_eq!(q.analyzer_pair, [p.analyzer_pair[1], p.analyzer_pair[0]]);
+        }
+        for a in [45., 135.] {
+            assert_eq!(observe(indices, Input { analyzer: a, ..input }).unwrap().analyzer_pair, [r * 0.5; 2]);
+        }
+        eprintln!("FRESNEL IDEAL DIRECT NEAR-CROSSED PROJECTIONS EXECUTED exact cardinal and tiny positive power");
     }
 
     #[test]
