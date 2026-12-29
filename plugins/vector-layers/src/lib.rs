@@ -885,6 +885,54 @@ mod tests {
     }
 
     #[test]
+    fn svg_masks_wrap_only_earlier_items_and_keep_their_ids_across_layers() {
+        let mut first = Vectors::new(0);
+        let paint = |x, colour| Item::fill(&[vec![(x, 10.0), (x + 2.0, 10.0), (x + 2.0, 12.0)]], colour, 1.0);
+        let mask = || stroke(1, 6.0, b"eraser", &[(10.0, 50.0), (90.0, 50.0)]);
+        for item in [
+            mask(),
+            paint(10.0, [1.0, 0.0, 0.0]),
+            mask(),
+            mask(),
+            paint(20.0, [0.0, 1.0, 0.0]),
+            mask(),
+            paint(30.0, [0.0, 0.0, 1.0]),
+        ] {
+            let kept = first.kept(&item, None).unwrap();
+            first.items.push(kept);
+        }
+        let mut second = Vectors::new(0);
+        for item in [paint(40.0, [0.0, 0.0, 0.0]), mask()] {
+            let kept = second.kept(&item, None).unwrap();
+            second.items.push(kept);
+        }
+        let export = kit::layer::Export {
+            export: 0,
+            kind: 0,
+            width: 100,
+            height: 100,
+            layers: vec![
+                kit::layer::ExportedLayer { name: "First".into(), shown: true, opacity: 1.0, data: first.save() },
+                kit::layer::ExportedLayer { name: "Second".into(), shown: false, opacity: 0.5, data: second.save() },
+            ],
+        };
+        let text = String::from_utf8(Vectors::export(&export).unwrap()).unwrap();
+        let red = r##"<path d="M10 10 L12 10 L12 12 Z " fill-rule="evenodd" fill="#ff0000"/>"##;
+        let green = r##"<path d="M20 10 L22 10 L22 12 Z " fill-rule="evenodd" fill="#00ff00"/>"##;
+        let blue = r##"<path d="M30 10 L32 10 L32 12 Z " fill-rule="evenodd" fill="#0000ff"/>"##;
+        let black = r##"<path d="M40 10 L42 10 L42 12 Z " fill-rule="evenodd" fill="#000000"/>"##;
+        let expected = format!(
+            r#"<g id="layer-1" data-name="First"><g mask="url(#m4)"><g mask="url(#m3)"><g mask="url(#m2)"><g mask="url(#m1)"></g>{red}</g></g>{green}</g>{blue}</g>"#
+        );
+        assert!(text.contains(&expected), "{text}");
+        let expected = format!(
+            r#"<g id="layer-2" data-name="Second" opacity="0.5" display="none"><g mask="url(#m5)">{black}</g></g>"#
+        );
+        assert!(text.contains(&expected), "{text}");
+        assert_eq!(text.matches("<mask id=").count(), 5);
+    }
+
+    #[test]
     fn a_smudge_nudges_the_strokes_under_it_along_bending_them() {
         let mut layer = Vectors::new(0);
         layer.add(stroke(0, 4.0, b"pen", &line(50.0)));

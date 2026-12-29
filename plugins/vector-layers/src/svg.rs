@@ -25,27 +25,8 @@ pub(crate) fn picture(export: &Export) -> Vec<u8> {
         let items = if layer.data.is_empty() {
             Vec::new()
         } else {
-            Vectors::load(export.kind, &layer.data)
-                .map(|v| v.items.iter().map(|k| k.item()).collect())
-                .unwrap_or_default()
+            Vectors::load(export.kind, &layer.data).map(|v| v.items).unwrap_or_default()
         };
-        // what is drawn so far, a mask wrapping it as it comes
-        let mut drawn = String::new();
-        for item in &items {
-            match item.tool() {
-                Tool::Smudge => {}
-                Tool::Mask => {
-                    masks += 1;
-                    let _ = write!(
-                        defs,
-                        r#"<mask id="m{masks}" maskUnits="userSpaceOnUse" x="0" y="0" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="white"/><path d="{}" fill="black"/></mask>"#,
-                        stroke_path(item)
-                    );
-                    drawn = format!(r#"<g mask="url(#m{masks})">{drawn}</g>"#);
-                }
-                Tool::Paint => drawn.push_str(&shape_of(item)),
-            }
-        }
         let mut group = format!(r#"<g id="layer-{}" data-name="{}""#, n + 1, escaped(&layer.name));
         if layer.opacity < 1.0 {
             let _ = write!(group, r#" opacity="{}""#, num(layer.opacity));
@@ -53,7 +34,32 @@ pub(crate) fn picture(export: &Export) -> Vec<u8> {
         if !layer.shown {
             group.push_str(r#" display="none""#);
         }
-        let _ = write!(body, "{group}>{drawn}</g>\n");
+        let _ = write!(body, "{group}>");
+
+        // Each mask applies to everything before it in this layer, not to later paint.
+        // Open the groups from last to first, then close them in drawing order. This
+        // reproduces the old nesting without copying the entire growing SVG at every mask.
+        let count = items.iter().filter(|kept| kept.tool == Tool::Mask).count();
+        for id in (masks + 1..=masks + count).rev() {
+            let _ = write!(body, r#"<g mask="url(#m{id})">"#);
+        }
+        for kept in items {
+            match kept.tool {
+                Tool::Smudge => {}
+                Tool::Mask => {
+                    masks += 1;
+                    let item = Item::from_record(kept.record);
+                    let _ = write!(
+                        defs,
+                        r#"<mask id="m{masks}" maskUnits="userSpaceOnUse" x="0" y="0" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="white"/><path d="{}" fill="black"/></mask>"#,
+                        stroke_path(&item)
+                    );
+                    body.push_str("</g>");
+                }
+                Tool::Paint => body.push_str(&shape_of(&Item::from_record(kept.record))),
+            }
+        }
+        body.push_str("</g>\n");
     }
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -158,6 +164,20 @@ fn outline(points: &[(f32, f32)], radii: &[f32]) -> String {
 /// `v` written short: two places at most, no trailing zeros.
 fn num(v: f32) -> String {
     let v = if v.is_finite() { v } else { 0.0 };
+    // Coordinates and opacities ordinarily fit this range. The f32 significand
+    // times 100 fits exactly in f64, so ties-to-even agrees with fixed-decimal
+    // formatting. Avoid expensive floating-point formatting in the Wasm hot path.
+    if v.abs() <= 1_000_000.0 {
+        let cents = (f64::from(v) * 100.0).round_ties_even() as i64;
+        let sign = if cents < 0 { "-" } else { "" };
+        let magnitude = cents.unsigned_abs();
+        let (whole, fraction) = (magnitude / 100, magnitude % 100);
+        return match fraction {
+            0 => format!("{sign}{whole}"),
+            f if f % 10 == 0 => format!("{sign}{whole}.{}", f / 10),
+            f => format!("{sign}{whole}.{f:02}"),
+        };
+    }
     let text = format!("{v:.2}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     if text == "-0" { "0".to_owned() } else { text.to_owned() }
@@ -180,6 +200,38 @@ mod tests {
             ("1".into(), "2.5".into(), "0".into(), "3.14".into())
         );
         assert_eq!(escaped(r#"A & "B" <c>"#), "A &amp; &quot;B&quot; &lt;c&gt;");
+    }
+
+    #[test]
+    fn short_numbers_match_fixed_decimal_formatting_at_rounding_boundaries() {
+        let reference = |v: f32| {
+            let v = if v.is_finite() { v } else { 0.0 };
+            let text = format!("{v:.2}");
+            let text = text.trim_end_matches('0').trim_end_matches('.');
+            if text == "-0" { "0".to_owned() } else { text.to_owned() }
+        };
+        let mut seed = 0x8c7a_2d21_u32;
+        for _ in 0..100_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let v = f32::from_bits(seed);
+            assert_eq!(num(v), reference(v), "{v:?}");
+        }
+        for v in [
+            -1_000_000.0,
+            -0.125,
+            -0.005,
+            -0.0,
+            0.0,
+            0.005,
+            0.125,
+            999_999.9,
+            1_000_000.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            assert_eq!(num(v), reference(v), "{v:?}");
+        }
     }
 
     #[test]

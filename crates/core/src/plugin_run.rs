@@ -2292,7 +2292,10 @@ impl Running {
     /// The file it makes of the layers `request` hands it (a record), at most `most` bytes: none if
     /// it makes none.
     pub(crate) fn layer_export(&mut self, request: &[u8], most: usize) -> Result<Option<Vec<u8>>, Stop> {
-        let (mut left, until) = (LAYER_FUEL, Instant::now() + MOST_LAYER_TIME);
+        // Share is an explicit file operation, not an interactive layer edit.
+        // Give it the existing bounded file-processing budget; keep all layer
+        // memory, output and cancellation limits unchanged.
+        let (mut left, until) = (FILE_FUEL, Instant::now() + MOST_FILL_TIME);
         let len = self.layer_in(request, &mut left, until)?;
         let Running { store, layers, memory, .. } = self;
         let (Some(calls), Some(memory)) = (layers.as_ref(), memory.as_ref()) else { return Err(Stop::Damaged) };
@@ -4075,6 +4078,53 @@ pub(crate) mod tests {
         r.field(1, &floats(&[x])).field(2, &floats(&[y])).field(3, &floats(&[0.0; 3]));
         r.field(4, &floats(&[0.1])).field(5, &floats(&[1.0])).field(6, &area.bytes());
         r.bytes()
+    }
+
+    #[test]
+    fn vector_svg_exports_a_complex_artwork_under_the_bounded_file_budget() {
+        use crate::plugin_layers::Record;
+        // Valid saved vector records, with alternating paint and masks. The
+        // former interactive-layer fuel cap is insufficient for this export.
+        let mut kept = Record::default();
+        kept.field(1, &2u32.to_le_bytes());
+        for i in 0..1_000u32 {
+            let mut samples = Vec::new();
+            for j in 0..32u32 {
+                let values = [j as f32 * 3.0, (i % 800) as f32 + (j % 3) as f32, 1.0, 0.0, 0.0, 0.0];
+                for value in values {
+                    samples.extend_from_slice(&value.to_le_bytes());
+                }
+                samples.extend_from_slice(&(f64::from(j) * 8.0).to_le_bytes());
+            }
+            let mut stroke = Record::default();
+            stroke.field(1, &[(i % 2) as u8]).field(2, &samples).field(7, &6.0f32.to_le_bytes());
+            let mut item = Record::default();
+            item.field(1, &0u32.to_le_bytes()).field(3, &stroke.bytes()).field(4, &i.to_le_bytes());
+            kept.field(3, &item.bytes());
+        }
+        let data = [b"PCVL".as_slice(), &kept.bytes()].concat();
+        let mut layer = Record::default();
+        layer.field(1, b"Ink").field(2, &[1]).field(3, &1.0f32.to_le_bytes()).field(4, &data);
+        let mut request = Record::default();
+        request.field(1, &0u32.to_le_bytes()).field(2, &0u32.to_le_bytes());
+        request.field(3, &1_000u32.to_le_bytes()).field(4, &1_000u32.to_le_bytes()).field(5, &layer.bytes());
+        let (_, file) = crate::bundled::BUNDLED.iter().find(|(name, _)| *name == "vector-layers").unwrap();
+        let package = crate::plugin_file::read_package(file).unwrap();
+        // Exercise the same interpreter used on devices where JIT is unavailable.
+        let mut running = Running::start_within_on(
+            &checker(),
+            package.file(MODULE).unwrap(),
+            &[0.0, 0.0, 1.0, 6.0, 1.0],
+            memory_on(&package.manifest.hooks),
+            &[],
+        )
+        .unwrap();
+        let svg = running.layer_export(&request.bytes(), 256 << 20).unwrap().unwrap();
+        let text = std::str::from_utf8(&svg).unwrap();
+        assert!(text.starts_with("<?xml") && text.ends_with("</svg>\n"));
+        assert_eq!(text.matches("<mask id=").count(), 500);
+        assert_eq!(text.matches("<path ").count(), 1_000);
+        assert_eq!(text.matches("<g mask=").count(), 500);
     }
 
     /// A layer's fill of `drop` as [`Running::layer_fill`] calls it, on as many steps as it needs:
