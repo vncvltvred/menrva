@@ -9,8 +9,8 @@ use menrva_gpui_experiment::focus_accessibility;
 pub mod registry;
 
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, KeyDownEvent, QuitMode, Role, ScrollHandle, Subscription, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Context, KeyDownEvent, QuitMode, Role, ScrollHandle, Subscription, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size,
 };
 use menrva_gpui_experiment::{
     dock_panel_host::{DockPlan, Slot, SlotContent, native::compose},
@@ -57,7 +57,8 @@ pub struct Studio {
     services: Services,
     feedback: PreferenceFeedback,
     _subscriptions: Vec<Subscription>,
-    gallery: Option<AnyView>,
+    #[cfg(all(feature = "native-viewport", unix))]
+    gallery: Option<browse::Gallery>,
     #[cfg(feature = "native-viewport")]
     search: native::Search,
     #[cfg(feature = "native-viewport")]
@@ -128,6 +129,7 @@ impl Studio {
             services: Services::new(window),
             feedback,
             _subscriptions: subscriptions,
+            #[cfg(all(feature = "native-viewport", unix))]
             gallery: None,
             #[cfg(feature = "native-viewport")]
             search: Default::default(),
@@ -196,24 +198,6 @@ impl Studio {
         self.nav.layout
     }
 
-    /// A real gallery can be mounted before any document is attached.
-    pub fn set_gallery(&mut self, view: Option<AnyView>, cx: &mut Context<Self>) {
-        self.gallery = view;
-        #[cfg(all(feature = "native-viewport", unix))]
-        self.gallery_theme(cx);
-        cx.notify();
-    }
-
-    #[cfg(all(feature = "native-viewport", unix))]
-    fn gallery_theme(&self, cx: &mut Context<Self>) {
-        use menrva_gpui_experiment::gallery_view::native::GalleryPane;
-        if let Some(view) = self.gallery.clone()
-            && let Ok(pane) = view.downcast::<GalleryPane>()
-        {
-            pane.update(cx, |gallery, c| gallery.set_theme(self.settings.theme, c));
-        }
-    }
-
     fn access(view: &mut Self) -> &mut NativeFocus {
         &mut view.focus
     }
@@ -226,6 +210,7 @@ impl Studio {
         {
             self.launch_scroll.unmount();
             self.inspector.unmount_property_lists();
+            self.hide_browse();
         }
     }
 
@@ -273,11 +258,11 @@ impl Studio {
         if self.controller(panel).is_some() {
             return Availability::Available;
         }
-        if panel == Panel::Settings
-            || (panel == Panel::Files
-                && self.gallery.is_some()
-                && !matches!(self.status(), Status::Closing | Status::Fatal(_)))
-        {
+        #[cfg(all(feature = "native-viewport", unix))]
+        if panel == Panel::Files && self.gallery.is_some() && self.status() == Status::Disconnected {
+            return Availability::Available;
+        }
+        if panel == Panel::Settings {
             Availability::Available
         } else {
             Availability::Unavailable("No native controller")
@@ -291,6 +276,10 @@ impl Studio {
         }
         #[cfg(feature = "native-viewport")]
         if self.focus.scope() == Scope::Workspace {
+            #[cfg(unix)]
+            if self.nav.feature == Some(Panel::Files) {
+                return self.browse_key(_id, event, _window, _cx);
+            }
             #[cfg(unix)]
             if self.opacity_key(_id, event, _window, _cx) {
                 return true;
@@ -332,6 +321,12 @@ impl Studio {
                 if let Some(owner) = modal {
                     focus::reveal_workspace_focus(&self.focus, owner, &mut self.nav.chooser, &self.scroll);
                 }
+                #[cfg(all(feature = "native-viewport", unix))]
+                if self.nav.feature == Some(Panel::Files) && modal.is_none() {
+                    self.cancel_browse_reveal();
+                    self.focus_changed(window, cx);
+                    return;
+                }
                 #[cfg(feature = "native-viewport")]
                 if let Some(id) = _target
                     && modal.is_none()
@@ -349,6 +344,11 @@ impl Studio {
                 if modal.is_none() {
                     #[cfg(feature = "native-viewport")]
                     if id.owner != self.owner {
+                        #[cfg(unix)]
+                        if self.nav.feature == Some(Panel::Files) {
+                            self.browse_activate(id, window, cx);
+                            return;
+                        }
                         #[cfg(unix)]
                         if self.study_activation(id, window, cx) || self.layer_activation(id, window, cx) {
                             return;
@@ -561,7 +561,7 @@ impl Studio {
             return None;
         }
         if panel == Panel::Files {
-            return self.gallery.clone().map(IntoElement::into_any_element);
+            return None;
         }
         #[cfg(all(feature = "native-viewport", unix))]
         if matches!(panel, Panel::Colour | Panel::Brush | Panel::ScientificStudy) {
@@ -587,7 +587,7 @@ impl Studio {
         None
     }
 
-    fn destination(&mut self, panel: Panel, cx: &Context<Self>) -> AnyElement {
+    fn destination(&mut self, panel: Panel, pane: Option<AnyElement>, cx: &Context<Self>) -> AnyElement {
         let mut content = div()
             .size_full()
             .min_h_0()
@@ -625,7 +625,8 @@ impl Studio {
             }
             content = content.child(tabs);
         }
-        if let Some(view) = self.panel_view(panel, cx) {
+        let view = if panel == Panel::Files { pane } else { self.panel_view(panel, cx) };
+        if let Some(view) = view {
             content = content.child(view);
         } else {
             content = content.child(div().text_sm().child(panel.label())).child(notice(
@@ -1003,7 +1004,7 @@ impl Studio {
                     Some(view) => SlotContent::Available(view),
                     None => SlotContent::Unavailable("Not yet\nready"),
                 },
-                Slot::Dock(target) => SlotContent::Available(self.destination(target.panel, cx)),
+                Slot::Dock(target) => SlotContent::Available(self.destination(target.panel, None, cx)),
             })
         });
         match bound {
@@ -1017,7 +1018,7 @@ impl Studio {
         dock: &DockPlan,
         _window: &Window,
         cx: &mut Context<Self>,
-    ) -> (bool, Vec<settings::Row>) {
+    ) -> (bool, Vec<settings::Row>, Option<AnyElement>) {
         let plan = dock.layout_plan();
         let retained = self.focus.binding(studio_shell::canvas(self.owner)).and_then(|b| b.handle).is_some();
         let canvas_target = self.nav.canvas_target(status, self.focus.scope(), plan, retained);
@@ -1042,17 +1043,37 @@ impl Studio {
             // Keep covered launcher identities only for focus restoration.
             // A stopped document has no panel, editor or canvas routes.
             entries.extend(controls);
-            return (self.focus.replace_frame(self.frame, entries, cx).is_ok(), settings_rows);
+            return (self.focus.replace_frame(self.frame, entries, cx).is_ok(), settings_rows, None);
         }
         #[cfg(feature = "native-viewport")]
         self.project_menu(_window, &mut entries);
         #[cfg(feature = "native-viewport")]
         self.project_search(_window, &mut entries);
         #[cfg(all(feature = "native-viewport", unix))]
-        let installed = self.install_panels(dock, entries, _window, cx);
+        let (installed, pane) = {
+            let base = entries.len();
+            let browse = self.register_browse(_window, cx, &mut entries);
+            let fallback = browse.then(|| entries.iter().take(base).cloned().collect());
+            if !self.install_panels(dock, entries, _window, cx) {
+                self.hide_browse();
+                (false, None)
+            } else if let Some(shell) = fallback {
+                if let Some(pane) = self.render_browse_pane(cx) {
+                    (true, Some(pane))
+                } else {
+                    // Reject the entire partial binding set. Keep Back reachable.
+                    self.focus.cancel();
+                    self.hide_browse();
+                    self.frame = self.frame.saturating_add(1);
+                    (self.install_panels(dock, shell, _window, cx), None)
+                }
+            } else {
+                (true, None)
+            }
+        };
         #[cfg(not(all(feature = "native-viewport", unix)))]
-        let installed = self.focus.replace_frame(self.frame, entries, cx).is_ok();
-        (installed, settings_rows)
+        let (installed, pane) = (self.focus.replace_frame(self.frame, entries, cx).is_ok(), None);
+        (installed, settings_rows, pane)
     }
 }
 
@@ -1081,9 +1102,9 @@ impl Render for Studio {
         let geometry = ControlGeometry::for_body(dock.context().width, dock.context().height);
         let before = self.focus.focused();
         let status = self.status();
-        let (installed, settings_rows) = self.install_frame(status, &dock, window, cx);
+        let (installed, settings_rows, pane) = self.install_frame(status, &dock, window, cx);
         #[cfg(all(feature = "native-viewport", unix))]
-        let (status, installed, settings_rows) = {
+        let (status, installed, settings_rows, pane) = {
             // Layer or Study validation can synchronously revoke the device
             // while installing the frame. Invalidate its focus stamp before
             // exposing any controls. A stopped link admits no further reads.
@@ -1091,11 +1112,11 @@ impl Render for Studio {
             if current != status {
                 self.focus.cancel();
                 self.canvas_observers = None;
-                let (ok, rows) = self.install_frame(current, &dock, window, cx);
+                let (ok, rows, next_pane) = self.install_frame(current, &dock, window, cx);
                 cx.notify();
-                (current, ok, rows)
+                (current, ok, rows, next_pane)
             } else {
-                (status, installed, settings_rows)
+                (status, installed, settings_rows, pane)
             }
         };
         if !installed {
@@ -1160,7 +1181,7 @@ impl Render for Studio {
                 let body = if self.nav.feature == Some(Panel::Settings) {
                     self.settings_view(settings_rows, cx)
                 } else if let Some(panel) = self.nav.feature {
-                    div().flex_1().min_h_0().child(self.destination(panel, cx)).into_any_element()
+                    div().flex_1().min_h_0().child(self.destination(panel, pane, cx)).into_any_element()
                 } else {
                     self.work(&dock, cx)
                 };
@@ -1191,6 +1212,328 @@ impl Render for Studio {
             cx,
         )
         .into_any_element()
+    }
+}
+
+#[cfg(all(feature = "native-viewport", unix))]
+mod browse {
+    use super::*;
+    use gpui::{Entity, FocusHandle};
+    use menrva_gpui_experiment::{
+        focus_accessibility::{Control, EventStamp, Origin},
+        gallery_view::{
+            browse::{BrowseKey, BrowseRoster},
+            native::{BrowseCurrent, BrowseHost, BrowseScroll, GalleryPane, render_browse},
+        },
+    };
+    use std::cell::RefCell;
+    use studio_shell::browse::Projection;
+
+    // Back may retain the original bounded inventory, never its old routes.
+    pub(super) struct Gallery {
+        pane: Entity<GalleryPane>,
+        _watch: Subscription,
+        surface: Option<Surface>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Geometry {
+        window: gpui::AnyWindowHandle,
+        size: gpui::Size<gpui::Pixels>,
+        scale: f32,
+        rem: gpui::Pixels,
+        layout: u64,
+        bounds: u64,
+    }
+
+    struct Publication {
+        reveal_live: std::cell::Cell<bool>,
+        stamp: EventStamp,
+        focused: Option<FocusId>,
+    }
+
+    #[derive(Default)]
+    struct Lists {
+        tools: focus::DirectListReveal,
+        rows: focus::DirectListReveal,
+        pager: focus::DirectListReveal,
+        flow: ScrollHandle,
+        last_focus: Option<FocusId>,
+        last_selection: Option<FocusId>,
+        last_revision: Option<u64>,
+    }
+
+    struct Surface {
+        projection: Projection,
+        geometry: Geometry,
+        revision: u64,
+        lists: Lists,
+        live: Option<Rc<Publication>>,
+        restore: Option<FocusId>,
+    }
+
+    impl Surface {
+        fn matches(&self, next: &BrowseRoster) -> bool {
+            self.projection.roster.same_live_page(next) && &self.projection.roster == next
+        }
+
+        fn render(&mut self, studio: &Studio, pane: &Entity<GalleryPane>, cx: &Context<Studio>) -> Option<AnyElement> {
+            let projection = &self.projection;
+            let publication = Rc::new(Publication {
+                reveal_live: std::cell::Cell::new(true),
+                stamp: studio.focus.stamp(),
+                focused: studio.focus.focused(),
+            });
+            let frame = publication.clone();
+            let weak = cx.weak_entity();
+            let original = pane.downgrade();
+            let current: Rc<BrowseCurrent> = Rc::new(move |window, app| {
+                weak.read_with(app, |studio, app| {
+                    studio.visible_browse(window, app).is_some_and(|(gallery, surface)| {
+                        frame.reveal_live.get()
+                            && gallery.pane == original
+                            && studio.focus.focused() == frame.focused
+                            && surface.live.as_ref().is_some_and(|p| Rc::ptr_eq(p, &frame))
+                    })
+                })
+                .unwrap_or(false)
+            });
+
+            let t = studio.settings.theme.tokens();
+            let seen_handles = RefCell::new(Vec::<FocusHandle>::new());
+            let dispatch: focus::Dispatch<Studio> = Rc::new(Studio::dispatch);
+            let decorate = |base: gpui::Div, key: &BrowseKey| {
+                let item = projection.find(key)?;
+                let binding = studio.focus.binding(item.control.id)?;
+                let handle = binding.handle.as_ref()?;
+                let mut handles = seen_handles.borrow_mut();
+                if binding.stamp != publication.stamp || binding.control != item.control || handles.contains(handle) {
+                    return None;
+                }
+                handles.push(handle.clone());
+                let edge = if item.selected == Some(true) { EdgeRole::Selected } else { EdgeRole::Control };
+                let presentation = focus::Presentation {
+                    role: if item.selected.is_some() { Role::ListBoxOption } else { Role::Button },
+                    selected: item.selected,
+                    disabled_description: None,
+                    colours: focus::FocusColours {
+                        normal_edge: t.edge(edge).hex(),
+                        focused_edge: t.edge(EdgeRole::Focus).hex(),
+                    },
+                };
+                let element = focus::control(base, &binding, presentation, Studio::access, dispatch.clone(), cx);
+                Some(element.when_some(item.description.clone(), |e, text| e.aria_description(text)))
+            };
+
+            let lists = &mut self.lists;
+            let focus = projection.focused(publication.focused);
+            let selected = projection.selected();
+            let focused = focus.map(|i| i.control.id);
+            let selection = selected.map(|i| i.control.id);
+            let resized = lists.last_revision != Some(self.revision);
+            let target = if let Some(item) = focus {
+                (resized || lists.last_focus != focused).then_some(item)
+            } else {
+                selected.filter(|_| resized || lists.last_selection != selection)
+            };
+            let expected = &projection.roster;
+            let (tools, rows, pager);
+            let scroll = if expected.single_flow() {
+                BrowseScroll::Flow { pane: &lists.flow, reveal: target.map(|i| &i.key) }
+            } else {
+                let [top, options, bottom] = projection.lists();
+                let revision = [self.revision, self.geometry.bounds];
+                tools = lists.tools.mounted(&studio.focus, &top, revision);
+                rows = lists.rows.mounted(&studio.focus, &options, revision);
+                pager = lists.pager.mounted(&studio.focus, &bottom, revision);
+                if focus.is_none()
+                    && let Some(item) = target
+                    && let Some(index) = options.iter().position(|id| *id == Some(item.control.id))
+                {
+                    rows.scroll_to_item(index);
+                }
+                BrowseScroll::Split { tools: &tools, rows: &rows, pager: &pager }
+            };
+            let element = render_browse(pane, BrowseHost { expected, decorate: &decorate, scroll, current }, cx)?;
+            if seen_handles.borrow().len() != projection.items.len() {
+                return None;
+            }
+            lists.last_focus = focused;
+            lists.last_selection = selection;
+            lists.last_revision = Some(self.revision);
+            self.live = Some(publication);
+            Some(element)
+        }
+    }
+
+    impl Studio {
+        pub(super) fn set_gallery(&mut self, pane: Option<Entity<GalleryPane>>, cx: &mut Context<Self>) {
+            self.focus.cancel();
+            self.gallery = pane.map(|pane| {
+                // Preview-only notifications still repaint the borrowed element.
+                let watch = cx.observe(&pane, |s, source, cx| {
+                    let Some(g) = s.gallery.as_mut().filter(|g| g.pane == source) else { return };
+                    if let Some(surface) = g.surface.as_mut()
+                        && !source.read(cx).browse_roster().is_some_and(|r| surface.matches(&r))
+                    {
+                        surface.live = None;
+                        s.focus.cancel();
+                    }
+                    cx.notify();
+                });
+                Gallery { pane, _watch: watch, surface: None }
+            });
+            self.gallery_theme(cx);
+            cx.notify();
+        }
+
+        pub(super) fn gallery_theme(&self, cx: &mut Context<Self>) {
+            if let Some(g) = &self.gallery {
+                g.pane.update(cx, |pane, c| pane.set_theme(self.settings.theme, c));
+            }
+        }
+
+        pub(super) fn cancel_browse_reveal(&self) {
+            if let Some(frame) = self.gallery.as_ref().and_then(|g| g.surface.as_ref()).and_then(|s| s.live.as_ref()) {
+                frame.reveal_live.set(false);
+            }
+        }
+
+        pub(super) fn hide_browse(&mut self) {
+            if let Some(g) = &mut self.gallery {
+                if g.surface.take().is_some() {
+                    self.focus.cancel();
+                }
+            }
+        }
+
+        fn browse_geometry(&self, w: &Window) -> Option<Geometry> {
+            (self.nav.page() == Page::Drawer(Panel::Files)
+                && self.focus.scope() == Scope::Workspace
+                && self.status() == Status::Disconnected
+                && self.canvas.is_none()
+                && self.selecting.is_none()
+                && self.lost.is_none()
+                && !self.services.busy()
+                && w.is_visible()
+                && w.is_window_active()
+                && !w.has_active_prompt())
+            .then(|| Geometry {
+                window: w.window_handle(),
+                size: w.viewport_size(),
+                scale: w.scale_factor(),
+                rem: w.rem_size(),
+                layout: self.layout_generation,
+                bounds: self.geometry_generation,
+            })
+        }
+
+        fn visible_browse(&self, w: &Window, app: &App) -> Option<(&Gallery, &Surface)> {
+            let g = self.gallery.as_ref()?;
+            let s = g.surface.as_ref()?;
+            (s.live.as_ref()?.stamp == self.focus.stamp()
+                && s.geometry == self.browse_geometry(w)?
+                && s.matches(&g.pane.read(app).browse_roster()?))
+            .then_some((g, s))
+        }
+
+        pub(super) fn register_browse(&mut self, w: &Window, cx: &Context<Self>, entries: &mut Vec<Control>) -> bool {
+            let Some(geometry) = self.browse_geometry(w) else {
+                self.hide_browse();
+                return false;
+            };
+            let Some(g) = self.gallery.as_mut() else { return false };
+
+            let previous = g.surface.take();
+            let Some(roster) = g.pane.read(cx).browse_roster() else {
+                self.focus.cancel();
+                return false;
+            };
+            let prior = previous.as_ref().filter(|p| p.projection.roster.same_live_page(&roster));
+            let same_mode = prior.filter(|p| p.projection.roster.single_flow() == roster.single_flow());
+            let owner = if let Some(p) = same_mode {
+                p.projection.owner
+            } else {
+                let Some(epoch) = self.epoch.checked_add(1) else {
+                    self.focus.cancel();
+                    return false;
+                };
+                self.epoch = epoch;
+                OwnerEpoch(epoch)
+            };
+            let unchanged = same_mode.is_some_and(|p| p.geometry == geometry && p.matches(&roster));
+            if !unchanged {
+                self.focus.cancel();
+            }
+            let Some(projection) = Projection::new(roster, owner, same_mode.map(|p| &p.projection)) else {
+                self.focus.cancel();
+                return false;
+            };
+            let restore = prior
+                .filter(|p| p.projection.owner != owner)
+                .and_then(|p| p.projection.focused(self.focus.focused()))
+                .and_then(|i| projection.find(&i.key))
+                .map(|item| item.control.id);
+            let revision = same_mode.map_or(1, |p| p.revision.wrapping_add(u64::from(!unchanged)));
+            let lists = previous.filter(|p| p.projection.owner == owner).map(|p| p.lists).unwrap_or_default();
+            entries.extend(projection.items.iter().map(|i| i.control.clone()));
+            g.surface = Some(Surface { projection, geometry, revision, lists, live: None, restore });
+            true
+        }
+
+        pub(super) fn render_browse_pane(&mut self, cx: &Context<Self>) -> Option<AnyElement> {
+            let mut surface = self.gallery.as_mut()?.surface.take()?;
+            if let Some(id) = surface.restore.take() {
+                self.focus.request_focus(self.focus.stamp(), id, Origin::Programmatic);
+            }
+            let pane = &self.gallery.as_ref()?.pane;
+            let element = surface.render(self, pane, cx)?;
+            let g = self.gallery.as_mut()?;
+            g.surface = Some(surface);
+            Some(element)
+        }
+
+        fn browse_target(&self, id: FocusId, w: &Window, app: &App) -> Option<(&Gallery, &Surface)> {
+            let pair = self.visible_browse(w, app)?;
+            let binding = self.focus.binding(id)?;
+            let handle = binding.handle?;
+            (self.focus.focused() == Some(id)
+                && handle.is_rendered(w)
+                && handle.is_focused(w)
+                && pair.1.projection.focused(Some(id))?.control == binding.control)
+                .then_some(pair)
+        }
+
+        pub(super) fn browse_key(&mut self, id: FocusId, event: &KeyDownEvent, w: &Window, cx: &Context<Self>) -> bool {
+            let key = &event.keystroke;
+            let m = key.modifiers;
+            if event.prefer_character_input
+                || event.is_held
+                || self.key_policy().composing
+                || m.shift
+                || m.alt
+                || m.control
+                || m.platform
+                || m.function
+                || !matches!(key.key.as_str(), "up" | "down")
+            {
+                return false;
+            }
+            let Some((_, surface)) = self.browse_target(id, w, cx) else { return false };
+            let Some(next) = surface.projection.adjacent(id, key.key == "up") else { return false };
+            if next != id && self.focus.binding(next).and_then(|b| b.handle).is_some_and(|h| h.is_rendered(w)) {
+                self.focus.request_focus(self.focus.stamp(), next, Origin::Keyboard);
+            }
+            true
+        }
+
+        pub(super) fn browse_activate(&mut self, id: FocusId, w: &Window, cx: &mut Context<Self>) {
+            let Some((g, surface)) = self.browse_target(id, w, cx) else { return };
+            let Some(item) = surface.projection.focused(Some(id)) else { return };
+            // Root already redeemed the event. Child resolves the original
+            // roster and private row token once. No retry or Open fallback.
+            g.pane.update(cx, |pane, c| pane.activate_browse(&surface.projection.roster, &item.key, c));
+        }
     }
 }
 
@@ -3052,7 +3395,7 @@ pub mod native {
                                 Err(reason) => s.message = Some(reason),
                                 Ok(Ready::Gallery(origin)) => {
                                     let pane = c.new(move |c| GalleryPane::browse(origin, c));
-                                    s.set_gallery(Some(pane.into()), c);
+                                    s.set_gallery(Some(pane), c);
                                     s.nav.feature = Some(Panel::Files);
                                     s.message = Some("Gallery · read only");
                                     s.remeasure(w, c);

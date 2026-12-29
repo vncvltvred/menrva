@@ -2523,3 +2523,115 @@ mod failure_dialog_tests {
         Ok(())
     }
 }
+
+/// A key is meaningful only in this pane's original, current Browse page.
+/// Visible ordinals are for direct child scrolling, never artwork authority.
+#[cfg(all(feature = "native-viewport", unix))]
+pub mod browse {
+    use super::{Control, FocusId, OwnerEpoch, Role, Scope};
+    use menrva_gpui_experiment::gallery_view::browse::{BrowseKey, BrowseRoster};
+
+    pub struct Item {
+        pub key: BrowseKey,
+        pub control: Control,
+        pub selected: Option<bool>,
+        pub description: Option<String>,
+    }
+
+    pub struct Projection {
+        pub owner: OwnerEpoch,
+        pub roster: BrowseRoster,
+        pub items: Vec<Item>,
+        last_id: u64,
+    }
+
+    impl Projection {
+        pub fn new(roster: BrowseRoster, owner: OwnerEpoch, previous: Option<&Self>) -> Option<Self> {
+            if !roster.same_live_page(&roster) {
+                return None;
+            }
+            let previous = previous.filter(|p| {
+                p.owner == owner && p.roster.same_live_page(&roster) && p.roster.single_flow() == roster.single_flow()
+            });
+            let mut last_id = previous.map_or(0, |p| p.last_id);
+            let mut items: Vec<Item> = Vec::new();
+            let mut add = |key: BrowseKey, label: &str, selected: Option<bool>, description: Option<&str>| {
+                if label.trim().is_empty() || items.iter().any(|item| item.key == key) {
+                    return None;
+                }
+                let id = match previous.and_then(|p| p.find(&key)) {
+                    Some(old) => old.control.id,
+                    None => {
+                        last_id = last_id.checked_add(1)?;
+                        FocusId { owner, control: last_id }
+                    }
+                };
+                let control = Control {
+                    id,
+                    scope: Scope::Workspace,
+                    role: Role::Button,
+                    label_key: match &key {
+                        BrowseKey::Control(id) => id,
+                        BrowseKey::Artwork(_) => "gallery-artwork",
+                    },
+                    label: label.to_owned(),
+                    tab_order: 100_u32.checked_add(u32::try_from(items.len()).ok()?)?,
+                    visible: true,
+                    enabled: true,
+                };
+                items.push(Item { key, control, selected, description: description.map(str::to_owned) });
+                Some(())
+            };
+            for b in roster.tools() {
+                add(BrowseKey::Control(b.id), b.label, None, b.hint)?;
+            }
+            for row in roster.rows() {
+                add(BrowseKey::Artwork(row.id.clone()), &row.title, Some(row.selected), Some(&row.description))?;
+            }
+            for b in roster.pager() {
+                add(BrowseKey::Control(b.id), b.label, None, b.hint)?;
+            }
+            Some(Self { owner, roster, items, last_id })
+        }
+
+        pub fn find(&self, key: &BrowseKey) -> Option<&Item> {
+            self.items.iter().find(|i| &i.key == key)
+        }
+        pub fn focused(&self, focus: Option<FocusId>) -> Option<&Item> {
+            self.items.iter().find(|i| Some(i.control.id) == focus)
+        }
+        pub fn selected(&self) -> Option<&Item> {
+            self.items.iter().find(|i| i.selected == Some(true))
+        }
+        pub fn adjacent(&self, id: FocusId, up: bool) -> Option<FocusId> {
+            let mut rows = self.items.iter().filter(|item| item.selected.is_some()).peekable();
+            let mut before = id;
+            while let Some(item) = rows.next() {
+                if item.control.id == id {
+                    return Some(if up { before } else { rows.peek().map_or(id, |next| next.control.id) });
+                }
+                before = item.control.id;
+            }
+            None
+        }
+        pub fn lists(&self) -> [Vec<Option<FocusId>>; 3] {
+            let mut tools = vec![None];
+            let mut rows = Vec::new();
+            let mut pager = Vec::new();
+            if self.roster.count_label().is_some() {
+                pager.push(None);
+            }
+            for (i, item) in self.items.iter().enumerate() {
+                let child = Some(item.control.id);
+                if item.selected.is_some() {
+                    rows.push(child);
+                } else if i < self.roster.tools().len() {
+                    tools.push(child);
+                } else {
+                    pager.push(child);
+                }
+            }
+            [tools, rows, pager]
+        }
+    }
+}
