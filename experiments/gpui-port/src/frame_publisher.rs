@@ -162,6 +162,7 @@ impl<S, T> FramePublisher<S, T> {
         self.wake
     }
 
+    /// The current image's ticket only if its latest paint attempt succeeded.
     pub fn acknowledged(&self) -> Option<FrameTicket> {
         self.acknowledged
     }
@@ -170,6 +171,8 @@ impl<S, T> FramePublisher<S, T> {
     /// own storage before returning or retain the entire lease separately.
     pub fn paint<E>(&mut self, paint: impl FnOnce(&T) -> Result<(), E>) -> Result<Option<FrameTicket>, E> {
         let Some(frame) = self.viewport.presented() else { return Ok(None) };
+        // A failed repaint revokes scene acceptance, but keeps the front and its lease.
+        self.acknowledged = None;
         paint(frame.payload.payload())?;
         self.acknowledged = Some(frame.ticket);
         Ok(self.acknowledged)
@@ -274,6 +277,36 @@ mod tests {
         p.set_geometry(None).map_err(problem)?;
         assert_eq!(p.acknowledged(), None);
         assert_eq!(source.0.in_use().frames, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_repaint_revokes_ack_but_keeps_the_same_front() -> TestResult {
+        let mut p = FramePublisher::new().map_err(problem)?;
+        let mut source = Bytes(StagingPool::new(1, 8));
+        p.attach(Some(Arc::new(43))).map_err(problem)?;
+        p.set_geometry(Some(rect(2, 1).map_err(problem)?)).map_err(problem)?;
+        let task = p.begin().map_err(problem)?.ok_or("missing frame")?;
+        let ticket = task.ticket();
+        let reply = task.run(&mut source);
+        let address = reply.result.as_ref().map_err(problem)?.payload.pixels.bgra().as_ptr();
+        assert_eq!(p.publish(reply, keep), Ok(Completion::Accepted));
+        let inspect = |pixels: &Vec<u8>| {
+            assert_eq!(pixels.as_ptr(), address);
+            assert_eq!(pixels.as_slice(), [0, 0, 43, 255, 17, 1, 43, 255]);
+            Ok::<_, ()>(())
+        };
+        assert_eq!(p.paint(inspect), Ok(Some(ticket)));
+        assert_eq!(p.acknowledged(), Some(ticket));
+        assert_eq!(p.paint(|_| Err("scene rejected")), Err("scene rejected"));
+        assert_eq!(p.acknowledged(), None);
+        assert_eq!(source.0.in_use(), crate::staging::InUse { frames: 1, bytes: 8 });
+        assert_eq!(p.wake(), Some(Wake { due: None, wants_frame: true }));
+        assert!(p.begin().map_err(problem)?.is_none());
+        assert_eq!(p.paint(inspect), Ok(Some(ticket)));
+        assert_eq!(p.acknowledged(), Some(ticket));
+        p.attach(None).map_err(problem)?;
+        assert_eq!(source.0.in_use(), crate::staging::InUse { frames: 0, bytes: 0 });
         Ok(())
     }
 
