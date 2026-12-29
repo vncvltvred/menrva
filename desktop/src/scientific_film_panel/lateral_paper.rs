@@ -36,6 +36,8 @@ impl Map {
         }
     }
     fn color(self, c: lab::Cell, threshold: u32) -> Color32 {
+        #[cfg(test)]
+        MAP_COLOR_CALLS.with(|n| n.set(n.get() + 1));
         if c.capacity == 0 {
             return BARRIER;
         }
@@ -120,6 +122,7 @@ struct StatsOwner {
 #[cfg(test)]
 std::thread_local! {
     static STATS_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MAP_COLOR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 fn comparison_stats(study: &Comparison, threshold: u32) -> [Stats; 3] {
     let [a, b] = study.fields();
@@ -130,10 +133,62 @@ fn comparison_stats(study: &Comparison, threshold: u32) -> [Stats; 3] {
         stats
     })
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MapColorKey {
+    setup: Setup,
+    pulses: Option<u32>,
+    map: Map,
+    threshold: Option<u32>,
+}
+impl MapColorKey {
+    fn new(study: &Comparison, map: Map, threshold: u32) -> Self {
+        Self {
+            setup: study.setup(),
+            // The solver changes water/label stocks, never capacities.
+            // A capacity map therefore depends only on the loaded setup.
+            pulses: (map != Map::Capacity).then_some(study.pulses()),
+            map,
+            threshold: (map == Map::WetThreshold).then_some(threshold),
+        }
+    }
+}
+struct MapColorOwner {
+    key: MapColorKey,
+    planes: [Vec<Color32>; 2],
+}
+fn current_map_colors<'a>(
+    slot: &'a mut Option<MapColorOwner>,
+    key: MapColorKey,
+    trial: usize,
+    grid: &Grid,
+) -> &'a [Color32] {
+    let owner = slot.get_or_insert_with(|| MapColorOwner { key, planes: [Vec::new(), Vec::new()] });
+    if owner.key != key {
+        owner.key = key;
+        for plane in &mut owner.planes {
+            plane.clear();
+        }
+    }
+    let colors = &mut owner.planes[trial];
+    let cells = grid.cells();
+    if colors.len() != cells.len() {
+        // Reuse the old capacity when possible. A larger valid source
+        // requests only its actual bounded size (at most 31² each).
+        if colors.capacity() < cells.len() {
+            *colors = Vec::with_capacity(cells.len());
+        } else {
+            colors.clear();
+        }
+        colors.extend(cells.iter().copied().map(|c| key.map.color(c, key.threshold.unwrap_or(0))));
+    }
+    colors
+}
+
 pub(super) struct LateralPaperPanel {
     draft: Setup,
     study: Comparison,
     stats: Option<StatsOwner>,
+    colors: Option<MapColorOwner>,
     requested: u32,
     threshold: u32,
     map: Map,
@@ -154,6 +209,7 @@ impl Default for LateralPaperPanel {
             draft,
             study: Comparison::new(draft).expect("bounded lateral paper example"), // i18n: literal
             stats: None,
+            colors: None,
             requested: 0,
             threshold: 256,
             map: Map::Saturation,
@@ -317,6 +373,9 @@ impl LateralPaperPanel {
         self.show_with_stats(ui, Self::loaded_stats);
     }
     fn show_with_stats(&mut self, ui: &mut Ui, get_stats: impl FnOnce(&mut Self) -> [Stats; 3]) {
+        self.show_with_paint::<true>(ui, get_stats);
+    }
+    fn show_with_paint<const CACHED: bool>(&mut self, ui: &mut Ui, get_stats: impl FnOnce(&mut Self) -> [Stats; 3]) {
         #[cfg(test)]
         {
             self.source_hits = SourceHits::default();
@@ -503,41 +562,59 @@ impl LateralPaperPanel {
         }
         let titles = [tr("Directional"), tr("Isotropic control")];
         let cumulative = self.study.transfers();
+        let key = MapColorKey::new(&self.study, self.map, self.threshold);
         if ui.available_width() >= 520. {
             ui.columns(2, |columns| {
                 for i in 0..2 {
-                    trial(
+                    let paint = FieldColors { owner: &mut self.colors, key, trial: i };
+                    trial::<CACHED>(
                         &mut columns[i],
                         titles[i],
                         &self.study.fields()[i],
                         stats[i + 1],
                         cumulative[i],
-                        self.map,
-                        self.threshold,
+                        paint,
                     );
                 }
             });
         } else {
             for i in 0..2 {
-                trial(ui, titles[i], &self.study.fields()[i], stats[i + 1], cumulative[i], self.map, self.threshold);
+                let paint = FieldColors { owner: &mut self.colors, key, trial: i };
+                trial::<CACHED>(ui, titles[i], &self.study.fields()[i], stats[i + 1], cumulative[i], paint);
             }
         }
         ui.small(tr("Water amounts are conserved integer quanta with closed edges. Old surface water is admitted into old pore headroom. Each lateral face uses old normalized occupancy and a bounded share of remaining old receiver headroom. New arrivals cannot relay in that pulse. A deterministic prefix allocates old labelled volume across admitted faces, which can produce one-quantum directional label asymmetries."));
         ui.small(tr("Label displacement is a mean-square distance of labelled pore water from the initial central source, in virtual cell². It excludes surface stock; the two trials can admit different labelled pore volume. It is not measured diffusivity. No evaporation, shallow-water or pigment flow, adsorption, swelling, dry stain, actual time, real fibre calibration, treatment or artwork change is predicted."));
     }
 }
-fn trial(ui: &mut Ui, title: &str, g: &Grid, stats: Stats, flux: Transfer, map: Map, threshold: u32) {
+struct FieldColors<'a> {
+    owner: &'a mut Option<MapColorOwner>,
+    key: MapColorKey,
+    trial: usize,
+}
+fn trial<const CACHED: bool>(ui: &mut Ui, title: &str, g: &Grid, stats: Stats, flux: Transfer, paint: FieldColors<'_>) {
     ui.strong(title);
-    field_map(ui, g, map, threshold);
+    field_map::<CACHED>(ui, g, paint);
     metrics(ui, stats, flux);
 }
-fn field_map(ui: &mut Ui, g: &Grid, map: Map, threshold: u32) {
-    let (w, h) = g.extent();
+fn field_map<const CACHED: bool>(ui: &mut Ui, g: &Grid, paint: FieldColors<'_>) {
     let side = ui.available_width().clamp(1., 300.);
     let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
     if side < 2. {
         return;
     }
+    if CACHED {
+        // Only a cell map that will actually draw admits its color plane.
+        let colors = current_map_colors(paint.owner, paint.key, paint.trial, g);
+        draw_field(ui, g, rect, |i, _| colors[i]);
+    } else {
+        // The native paired fixture keeps the exact former direct per-cell
+        // projection, without constructing or retaining a color plane.
+        draw_field(ui, g, rect, |_, c| paint.key.map.color(c, paint.key.threshold.unwrap_or(0)));
+    }
+}
+fn draw_field(ui: &Ui, g: &Grid, rect: Rect, color: impl Fn(usize, lab::Cell) -> Color32) {
+    let (w, h) = g.extent();
     let cw = rect.width() / w as f32;
     let ch = rect.height() / h as f32;
     let painter = ui.painter();
@@ -550,12 +627,13 @@ fn field_map(ui: &mut Ui, g: &Grid, map: Map, threshold: u32) {
             pos2(rect.left() + x as f32 * cw, rect.top() + y as f32 * ch),
             pos2(rect.left() + (x + 1) as f32 * cw, rect.top() + (y + 1) as f32 * ch),
         );
-        painter.rect_filled(r, 0., map.color(c, threshold));
+        painter.rect_filled(r, 0., color(i, c));
         if c.surface.volume != 0 {
             painter.circle_stroke(r.center(), (cw.min(ch) * 0.3).max(1.), Stroke::new(1., SURFACE));
         }
     }
 }
+
 fn metrics(ui: &mut Ui, s: Stats, t: Transfer) {
     ui.strong(format!("{}: {} · {}: {}", tr("Total water"), s.water(), tr("Labelled water"), s.labelled()));
     ui.label(format!("{}: {} · {}: {}", tr("Pores"), s.pore, tr("Surface"), s.surface));
@@ -970,6 +1048,228 @@ mod tests {
         assert_eq!(labelled, reset.replacen("Display-only map\toccupancy\n", "Display-only map\tlabelled\n", 1));
         eprintln!(
             "NATIVE LATERAL PAPER EXACT LOADED ABSORPTION CAP, REFUSED DRAFT, ACTUAL STOCK DISCRIMINATOR AND CLIPBOARD EXECUTED"
+        );
+    }
+
+    #[test]
+    fn native_lateral_paper_color_owner_preserves_exact_live_rings_threshold_and_map_geometry() {
+        use egui::{
+            FullOutput, Shape,
+            accesskit::{Action, ActionData, ActionRequest, TreeId},
+        };
+        let contexts = [egui::Context::default(), egui::Context::default()];
+        for ctx in &contexts {
+            crate::look::install_fonts_now(ctx);
+            ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        }
+        let mut panels = [LateralPaperPanel::default(), LateralPaperPanel::default()];
+        for p in &mut panels {
+            p.draft = Setup { side: 31, pattern: Pattern::GappedBarrier, prewet: 256, source: 128, ..Setup::default() };
+            p.requested = 0;
+            p.load();
+        }
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1100., 1800.));
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(480., 2350.));
+        let time = std::cell::Cell::new(0.);
+        let cells = 2 * 31 * 31;
+        fn rings(shape: &Shape) -> usize {
+            match shape {
+                Shape::Circle(circle)
+                    if circle.stroke == Stroke::new(1., SURFACE) && circle.fill == Color32::TRANSPARENT =>
+                {
+                    1
+                }
+                Shape::Vec(children) => children.iter().map(rings).sum(),
+                _ => 0,
+            }
+        }
+        let pair = |panels: &mut [LateralPaperPanel; 2], screen: Rect, events: Vec<Event>| {
+            time.set(time.get() + 1. / 60.);
+            let outputs: [(FullOutput, usize); 2] = std::array::from_fn(|i| {
+                MAP_COLOR_CALLS.with(|n| n.set(0));
+                let ctx = &contexts[i];
+                let output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(time.get()),
+                        events: events.clone(),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if i == 0 {
+                            panels[i].show_with_paint::<false>(ui, LateralPaperPanel::loaded_stats);
+                        } else {
+                            panels[i].show(ui);
+                        }
+                    },
+                );
+                (output, MAP_COLOR_CALLS.with(std::cell::Cell::get))
+            });
+            let [(old, prior), (new, now)] = outputs;
+            assert_eq!(old.shapes, new.shapes);
+            assert_eq!(old.textures_delta, new.textures_delta);
+            assert_eq!(old.platform_output.commands, new.platform_output.commands);
+            assert_eq!(panels[0].study, panels[1].study);
+            assert!(panels[0].colors.is_none(), "former direct producer retains no color plane");
+            let p = &panels[1];
+            let owner = p.colors.as_ref().unwrap();
+            assert!(owner.key == MapColorKey::new(&p.study, p.map, p.threshold));
+            for (plane, field) in owner.planes.iter().zip(p.study.fields()) {
+                assert_eq!(plane.len(), field.cells().len());
+                assert!(plane.capacity() <= lab::MAX_SIDE * lab::MAX_SIDE);
+                assert!(plane.iter().zip(field.cells()).all(|(color, &c)| *color == p.map.color(c, p.threshold)));
+            }
+            let old_rings: usize = old.shapes.iter().map(|s| rings(&s.shape)).sum();
+            let current_rings: usize = new.shapes.iter().map(|s| rings(&s.shape)).sum();
+            assert_eq!(old_rings, current_rings);
+            assert_eq!(
+                current_rings,
+                p.study.fields().iter().flat_map(|g| g.cells()).filter(|c| c.surface.volume != 0).count()
+            );
+            ([prior, now], current_rings)
+        };
+        let click = |panels: &mut [LateralPaperPanel; 2], at: Pos2| {
+            let pointer = |pressed| {
+                vec![
+                    Event::PointerMoved(at),
+                    Event::PointerButton {
+                        pos: at,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            assert_eq!(pair(panels, wide, vec![Event::PointerMoved(at)]).0, [cells, 0]);
+            assert_eq!(pair(panels, wide, pointer(true)).0, [cells, 0]);
+            pair(panels, wide, pointer(false))
+        };
+        let threshold = |panels: &mut [LateralPaperPanel; 2], value: u32| {
+            let id = panels[1].source_hits.threshold.unwrap();
+            assert_eq!(panels[0].source_hits.threshold, Some(id));
+            let result = pair(
+                panels,
+                wide,
+                vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetValue,
+                    target_tree: TreeId::ROOT,
+                    target_node: id.accesskit_id(),
+                    data: Some(ActionData::NumericValue(f64::from(value))),
+                })],
+            );
+            assert_eq!(panels[1].threshold, value);
+            result
+        };
+        assert_eq!(pair(&mut panels, wide, vec![]), ([cells, cells], 2));
+        assert_eq!(pair(&mut panels, wide, vec![]), ([cells, 0], 2));
+        let initial = panels[1].evidence();
+        let mut work = [0, 0];
+        for _ in 0..120 {
+            let (n, ring_count) = pair(&mut panels, wide, vec![]);
+            assert_eq!(n, [cells, 0]);
+            assert_eq!(ring_count, 2);
+            work[0] += n[0];
+            work[1] += n[1];
+        }
+        assert_eq!(work, [230_640, 0]);
+        let owner = panels[1].colors.as_ref().unwrap();
+        assert_eq!(owner.planes.iter().map(|p| p.len() * std::mem::size_of::<Color32>()).sum::<usize>(), 7688);
+        assert_eq!(pair(&mut panels, narrow, vec![]), ([cells, 0], 2));
+        assert_eq!(pair(&mut panels, wide, vec![]), ([cells, 0], 2));
+        // Changing draft spatial pattern has no authority over loaded color
+        // owners (nor over the currently visible stripe/barrier geometry).
+        let at = panels[1].patterns[2].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, 0], 2));
+        assert_eq!(panels[1].draft.pattern, Pattern::Mottled);
+        assert_eq!(panels[1].study, initial);
+        // Occupancy and label maps never consume the display threshold.
+        assert_eq!(threshold(&mut panels, 257), ([cells, 0], 2));
+        let at = panels[1].maps[3].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, cells], 2));
+        let barrier = 31 / 2 + 2;
+        let c = &panels[1].colors.as_ref().unwrap().planes[0];
+        assert_eq!(c[0], Color32::from_rgb(24, 24, 24));
+        assert_eq!(c[barrier], BARRIER);
+        assert_eq!(threshold(&mut panels, 256), ([cells, cells], 2));
+        let c = &panels[1].colors.as_ref().unwrap().planes[0];
+        assert_eq!(c[0], Color32::from_rgb(84, 188, 217));
+        assert_eq!(c[barrier], BARRIER);
+        assert_eq!(threshold(&mut panels, 256), ([cells, 0], 2));
+        assert_eq!(threshold(&mut panels, 257), ([cells, cells], 2));
+        assert_eq!(threshold(&mut panels, 0), ([cells, cells], 2));
+        assert_eq!(threshold(&mut panels, lab::Q), ([cells, cells], 2));
+        let at = panels[1].maps[1].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, cells], 2));
+        assert_eq!(threshold(&mut panels, 256), ([cells, 0], 2));
+
+        // Capacity colors do not depend on pulse or threshold. Surface
+        // glyphs still read the currently admitted water stock: the one
+        // 128-unit source actually vanishes from surface on this pulse.
+        let at = panels[1].maps[2].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, cells], 2));
+        let capacity = panels[1].colors.as_ref().unwrap().planes.clone();
+        let pointers = panels[1].colors.as_ref().unwrap().planes.each_ref().map(|p| p.as_ptr());
+        assert_eq!(threshold(&mut panels, 257), ([cells, 0], 2));
+        let at = panels[1].buttons[1].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, 0], 0));
+        assert_eq!(panels[1].study.pulses(), 1);
+        assert_eq!(panels[1].colors.as_ref().unwrap().planes, capacity);
+        assert_eq!(panels[1].colors.as_ref().unwrap().planes.each_ref().map(|p| p.as_ptr()), pointers);
+        assert!(panels[1].study.fields().iter().all(|g| g.cells().iter().all(|c| c.surface.volume == 0)));
+        let at = panels[1].buttons[2].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, 0], 2));
+        assert_eq!(panels[1].study, initial);
+        // Explicit load at identical pulse but different admitted setup
+        // must not reuse even a capacity map's previous spatial colors.
+        let at = panels[1].buttons[0].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, cells], 2));
+        assert_eq!(panels[1].study.pulses(), 0);
+        assert_eq!(panels[1].study.setup().pattern, Pattern::Mottled);
+        assert_ne!(panels[1].colors.as_ref().unwrap().planes, capacity);
+        assert_ne!(panels[1].colors.as_ref().unwrap().planes[0][barrier], BARRIER);
+        let admitted = panels[1].evidence();
+        // A refused replay and invisible draft cannot retire the coherent
+        // color owner. Returning to a pulse-dependent map changes it.
+        for p in &mut panels {
+            p.draft.side = 10;
+        }
+        assert_eq!(pair(&mut panels, wide, vec![]), ([cells, 0], 2));
+        let at = panels[1].buttons[0].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, 0], 2));
+        assert_eq!(panels[1].notice, Some(lab::Error::Setup));
+        assert_eq!(panels[1].study, admitted);
+        let at = panels[1].maps[0].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, cells], 2));
+        let at = panels[1].buttons[1].unwrap().center();
+        assert_eq!(click(&mut panels, at), ([cells, cells], 0));
+        assert_eq!(panels[1].study.pulses(), 1);
+
+        // The existing less-than-two-point visual refusal never constructs
+        // colors even when a new source key is pending.
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+        let key = MapColorKey::new(&panels[1].study, panels[1].map, panels[1].threshold);
+        for cached in [false, true] {
+            let mut owner = None;
+            MAP_COLOR_CALLS.with(|n| n.set(0));
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new().max_rect(Rect::from_min_size(ui.next_widget_position(), vec2(1., 20.))),
+                );
+                assert!(child.available_width() < 2.);
+                let paint = FieldColors { owner: &mut owner, key, trial: 0 };
+                if cached {
+                    field_map::<true>(&mut child, &panels[1].study.fields()[0], paint);
+                } else {
+                    field_map::<false>(&mut child, &panels[1].study.fields()[0], paint);
+                }
+            });
+            assert!(owner.is_none());
+            assert_eq!(MAP_COLOR_CALLS.with(std::cell::Cell::get), 0);
+            out.textures_delta.clear();
+        }
+        eprintln!(
+            "NATIVE LATERAL PAPER 120 WARM MAPS, EXACT THRESHOLD COLORS, CAPACITY PULSE REUSE AND CURRENT SURFACE RINGS EXECUTED"
         );
     }
 
