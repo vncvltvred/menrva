@@ -47,3 +47,6 @@ pub mod native_focus;
 pub mod studio_toolbar;
 
 pub mod platform_services;
+
+#[cfg(feature = "core-adapter")]
+pub mod document_session;
