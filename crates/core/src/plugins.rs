@@ -5863,7 +5863,11 @@ mod tests {
             }
             assert!(s.undo().is_some());
             let restored = snap();
-            assert_eq!(restored.0, before.0);
+            // Undo retains the allocator watermark: no future row may
+            // reuse the flattened layer's historical identity.
+            let mut expected = before.0.clone();
+            expected.keep_ids_from(&restored.0);
+            assert_eq!(restored.0, expected);
             assert_eq!((&restored.3, &restored.4), (&before.3, &before.4));
             assert!(restored.0.layer(filter).unwrap().filter.is_some());
             assert!(s.redo().is_some());
