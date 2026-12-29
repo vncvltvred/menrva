@@ -35,6 +35,7 @@ android {
  */
 val sharedFromApp = listOf(
     "hex/vncvltvred/menrva/I18n.kt",
+    "hex/vncvltvred/menrva/GraphicsRecovery.kt",
     "hex/vncvltvred/menrva/GallerySaveContract.kt",
     "hex/vncvltvred/menrva/canvas/JoinedTouch.kt",
     "hex/vncvltvred/menrva/canvas/PenKeys.kt",

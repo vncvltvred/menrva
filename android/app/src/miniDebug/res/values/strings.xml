@@ -2,4 +2,5 @@
 <resources>
     <!-- Distinguish Menrva Mini debug from both installed release editions. -->
     <string name="app_name" translatable="false">Menrva Mini Debug</string>
+    <string name="graphics_recovery_name" translatable="false">Menrva Mini Debug Graphics Recovery</string>
 </resources>

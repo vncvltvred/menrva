@@ -2,4 +2,5 @@
 <resources>
     <!-- a test build sits beside the released app on the same device: its own name tells them apart -->
     <string name="app_name" translatable="false">Menrva Debug</string>
+    <string name="graphics_recovery_name" translatable="false">Menrva Debug Graphics Recovery</string>
 </resources>
