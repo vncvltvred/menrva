@@ -135,6 +135,13 @@ impl ColourPanel {
         Ok(())
     }
 
+    /// Validate the exact paint destination before sharing an atlas draft.
+    pub(crate) fn staged_atlas(&self, session: &CanvasSession) -> Option<usize> {
+        let Selection::Atlas(choice) = self.view.staged.as_ref()? else { return None };
+        self.check_owner(session).ok()?;
+        Some(choice.index)
+    }
+
     fn stage(&mut self, selection: Option<Selection>) -> Result<(), ColourError> {
         let preview = match selection.as_ref() {
             Some(Selection::Atlas(a)) => Some(a.chip.rgb),
@@ -224,6 +231,8 @@ mod tests {
         let target = session.native_atlas_target();
         let index = munsell::chips().iter().position(|chip| !chip.in_gamut).ok_or(ColourError::InvalidReference)?;
         panel.apply(&session, ColourIntent::Atlas(index))?;
+        assert_eq!(panel.staged_atlas(&session), Some(index));
+        assert_eq!(panel.staged_atlas(&other), None);
         assert_eq!(panel.apply(&session, ColourIntent::Apply), Err(ColourError::ClippedPreview));
         assert_eq!(panel.apply(&other, ColourIntent::ApplyClipped), Err(ColourError::ChangedOwner));
         let conditions = panel.view().conditions;
@@ -240,6 +249,7 @@ mod tests {
         assert!(session.native_atlas_target() == target);
         panel.apply(&session, ColourIntent::Discard)?;
         assert!(panel.view().staged.is_none());
+        assert_eq!(panel.staged_atlas(&session), None);
         assert_eq!(session.color(), original);
         Ok(())
     }
@@ -254,7 +264,9 @@ mod tests {
         panel.apply(&session, ColourIntent::Apply)?;
         assert_eq!(session.color(), vec![0.1234567, 0.7654321, 1.]);
         assert_eq!(panel.apply(&session, ColourIntent::Apply), Err(ColourError::NoSelection));
+        panel.apply(&session, ColourIntent::Atlas(0))?;
         session.set_color(0., 0., 0.);
+        assert_eq!(panel.staged_atlas(&session), None);
         assert_eq!(panel.apply(&session, ColourIntent::Atlas(0)), Err(ColourError::ChangedOwner));
         Ok(())
     }

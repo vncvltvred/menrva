@@ -412,10 +412,7 @@ mod evidence {
 }
 
 // BEGIN HOST
-use crate::{
-    colour_panel::{ColourPanel, Selection},
-    dispatch::SessionToken,
-};
+use crate::{colour_panel::ColourPanel, dispatch::SessionToken};
 use evidence::Edition;
 pub use evidence::{Areas, Atlas, Ground, Material, OpticalReturn, Regional, Slot, SourceBasis};
 use menrva_core::{
@@ -493,10 +490,7 @@ impl Available {
             ScientificSource::Reference(input.reference_index),
         ]
         .map(|source| InputSource { source, stamp: s.scientific_stamp(source) });
-        let atlas = match input.colour.and_then(|c| c.view().staged.as_ref()) {
-            Some(Selection::Atlas(a)) => Atlas::read(a.index),
-            _ => None,
-        };
+        let atlas = input.colour.and_then(|c| c.staged_atlas(s)).and_then(Atlas::read);
         Self { document, sources, atlas, extent, chosen_pixel }
     }
 
