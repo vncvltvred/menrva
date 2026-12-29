@@ -3532,14 +3532,29 @@ pub mod native {
                 self.request_study(key);
                 Some(key)
             }
+            // A failed device check in Host::check detaches the viewport.
+            // Keep ordinary study refusals local, but revoke canvas admission
+            // immediately if preparing the request lost its renderer.
+            fn checked_study<T>(link: &mut Connection, result: Result<T, study::Error>) -> Option<T> {
+                match result {
+                    Ok(value) => Some(value),
+                    Err(study::Error::Study(_)) => None,
+                    Err(study::Error::View(_)) => {
+                        link.fault("Study renderer lost");
+                        None
+                    }
+                }
+            }
+
             fn study_request(&mut self, key: StudyKey, w: &Window, cx: &mut Context<Self>) -> Option<study::Outgoing> {
                 if !self.current_study(key, w) {
                     return None;
                 }
                 let reading = self.reading(key)?;
                 if let Some(entity) = self.pair(key) {
-                    let viewport = &mut self.canvas.as_mut()?.view;
-                    return entity.update(cx, |v, c| v.next(reading.host(viewport), c)).ok().flatten();
+                    let link = self.canvas.as_mut()?;
+                    let next = entity.update(cx, |v, c| v.next(reading.host(&mut link.view), c));
+                    return Self::checked_study(link, next).flatten();
                 }
                 let link = self.canvas.as_mut()?;
                 let witness = match reading.stage.publication_binding(&mut link.view) {
@@ -3549,8 +3564,8 @@ pub mod native {
                         return None;
                     }
                 };
-                let (presentation, outgoing) =
-                    study::Presentation::open(reading.host(&mut link.view), witness, key.site.colors).ok()?;
+                let opening = study::Presentation::open(reading.host(&mut link.view), witness, key.site.colors);
+                let (presentation, outgoing) = Self::checked_study(link, opening)?;
                 let entity = cx.new(|_| presentation);
                 let redraw = cx.observe(&entity, move |s, source, c| {
                     if s.pair(key).as_ref() == Some(&source) {
