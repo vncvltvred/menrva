@@ -46,7 +46,10 @@ pub struct Balance {
     pub positive: f64,
     /// Magnitude of all negative contributions, not a positive signal.
     pub negative_magnitude: f64,
-    /// Compensated sum of signed contributions.
+    /// Compensated direct signed total. For the independently normalized
+    /// middle reweight channel, its equivalent paired-difference integral
+    /// preserves the normalization identity; rounded band rows are checked
+    /// separately against that total.
     pub net: f64,
     pub activity: f64,
     /// 2 min(P,N)/(P+N), undefined for no activity. This is algebraic
@@ -68,7 +71,9 @@ pub struct BandAttribution {
     /// Signed B−A contribution under each independently normalized SPD.
     pub reference: Triple,
     pub alternate: Triple,
-    /// ΔR × (alternate weight − reference weight), computed directly.
+    /// ΔR × (alternate weight − reference weight), formed from the
+    /// original SPD cross differences and both normalizers, independently
+    /// of the separately rounded absolute weights above.
     pub reweight: Triple,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -81,7 +86,8 @@ pub struct Attribution {
     pub reweight_balance: [Balance; 3],
     /// Alternate within-condition B−A minus reference B−A, in the same
     /// observer basis but independently normalized to each diffuser white.
-    /// Direct compensated reweighting, not subtraction of rounded deltas.
+    /// Direct compensated reweighting including normalization changes,
+    /// not subtraction of rounded weights or deltas.
     pub delta_change: Triple,
     /// Difference of relative-SPD shapes after scaling each peak to one.
     pub spd_shape_max: f64,
@@ -92,10 +98,143 @@ pub struct Attribution {
     pub closure_bound: Triple,
 }
 
+// Exact positive represented product identity, without underflow or
+// rounding. Each binary64 significand has <=53 bits; the product fits
+// in u128 and the summed exponents fit in i32.
+fn product_identity(a: f64, b: f64) -> (u128, i32) {
+    let parts = |v: f64| {
+        let bits = v.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & ((1_u64 << 52) - 1);
+        if exponent == 0 {
+            (u128::from(fraction), -1074)
+        } else {
+            (u128::from(fraction | (1_u64 << 52)), exponent - 1075)
+        }
+    };
+    let (a, ea) = parts(a);
+    let (b, eb) = parts(b);
+    let product = a * b;
+    let trailing = product.trailing_zeros();
+    (product >> trailing, ea + eb + trailing as i32)
+}
+
+// Only the admitted matching-function support contributes to normalized
+// weights. Exact proportional represented SPD values on that support
+// have no reweighting even when an unobserved peak changes substantially.
+fn proportionally_weighted(r: &Illuminant, a: &Illuminant, o: &Observer) -> bool {
+    let mut anchor = None;
+    for ((&r, &a), row) in r.values().iter().zip(a.values()).zip(o.values()) {
+        if row.iter().all(|&c| c == 0.) || (r == 0. && a == 0.) {
+            continue;
+        }
+        if r == 0. || a == 0. {
+            return false;
+        }
+        let (r0, a0) = *anchor.get_or_insert((r, a));
+        if product_identity(a, r0) != product_identity(r, a0) {
+            return false;
+        }
+    }
+    anchor.is_some()
+}
+
+// Largest represented power of two <= a finite positive maximum,
+// including a subnormal maximum. Division by it avoids independent
+// rounded peak ratios in the determinant and keeps products bounded.
+fn binary_scale(max: f64) -> f64 {
+    let bits = max.to_bits();
+    let exponent = bits & (0x7ff_u64 << 52);
+    let power = if exponent == 0 { 1_u64 << (63 - bits.leading_zeros()) } else { exponent };
+    f64::from_bits(power)
+}
+
+fn product_difference(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let p = a * b;
+    let q = c * d;
+    // Symmetric high/low products, retaining cancellation and exact
+    // reversal when the original illuminants exchange roles.
+    (p - q) + (a.mul_add(b, -p) - c.mul_add(d, -q))
+}
+
+// Let R/A be the two relative SPDs and C the unchanged observer.
+// Both sums below are over the actual admitted 81-bin grid.
+//
+//   dW_i = 100 C_i ∑_j Y_j (A_i R_j - R_i A_j) / (ΣRY × ΣAY).
+//
+// This algebra incorporates the change in both normalizations without
+// subtracting separately rounded normalizers or absolute weights.
+// Each unordered determinant is evaluated once and contributes with
+// opposite sign to both rows. All arrays are bounded; this work runs
+// only on actual attribution evaluation, not in warm plot rendering.
+fn direct_reweight(r: &Illuminant, a: &Illuminant, o: &Observer, delta: &[f64; N]) -> ([[f64; 3]; N], f64) {
+    if proportionally_weighted(r, a, o) {
+        return ([[0.; 3]; N], 0.);
+    }
+    let observed = |i: usize| o.values()[i].iter().any(|&c| c > 0.);
+    let scale = |l: &Illuminant| {
+        let peak = l.values().iter().enumerate().filter(|(i, _)| observed(*i)).map(|(_, &s)| s).fold(0.0_f64, f64::max);
+        let scale = binary_scale(peak);
+        std::array::from_fn::<_, N, _>(|i| if observed(i) { l.values()[i] / scale } else { 0. })
+    };
+    let r = scale(r);
+    let a = scale(a);
+    let observer_peak = o.values().iter().flatten().copied().fold(0.0_f64, f64::max);
+    let cscale = binary_scale(observer_peak);
+    let c = o.values().map(|row| row.map(|x| x / cscale));
+    let ysum = |s: &[f64; N]| {
+        let mut sum = CompensatedSum::default();
+        for (&s, row) in s.iter().zip(&c) {
+            sum.push(s * row[1]);
+        }
+        sum.total()
+    };
+    // Admission of both existing pair results guarantees positive
+    // overlap before this independently power-of-two scaled computation.
+    let factor = 100. / (ysum(&r) * ysum(&a));
+    let mut row = [CompensatedSum::default(); N];
+    let mut middle = CompensatedSum::default();
+    for i in 0..N {
+        for j in i + 1..N {
+            let a_peak = a[i].max(a[j]);
+            let r_peak = r[i].max(r[j]);
+            if a_peak == 0. || r_peak == 0. {
+                continue;
+            }
+            // Rescale both local SPD pairs by powers of two before
+            // multiplying. E.g. minsub × 0.5 would otherwise disappear
+            // before its legitimate diffuser normalization amplifies it.
+            let a_scale = binary_scale(a_peak);
+            let r_scale = binary_scale(r_peak);
+            let cross = product_difference(a[i] / a_scale, r[j] / r_scale, r[i] / r_scale, a[j] / a_scale);
+            if cross == 0. {
+                continue;
+            }
+            let high = factor * a_scale.max(r_scale);
+            let low = a_scale.min(r_scale);
+            let forward = (cross * (high * c[j][1])) * low;
+            row[i].push(forward);
+            row[j].push(-(cross * (high * c[i][1])) * low);
+            // Middle channel has exactly the same total weight 100 in
+            // both conditions. Algebraically summing (d_i-d_j) terms
+            // retains that invariant even when each rounded band row
+            // has its own residual. Nothing is forced into an arbitrary
+            // displayed band. The literal row sum is checked separately.
+            middle.push((delta[i] - delta[j]) * (forward * c[i][1]));
+        }
+    }
+    let dw = std::array::from_fn(|i| {
+        let s = row[i].total();
+        c[i].map(|x| s * x)
+    });
+    (dw, middle.total())
+}
+
 /// Existing pair comparison supplies the two actual whites and residuals,
 /// including CIE identity gates and same-origin/method admission. Its exact
-/// underlying sampled weight producer supplies the attribution. Both
-/// illuminants are explicit records; there is no inferred lamp or spectrum.
+/// underlying sampled weight producer supplies the rounded absolute weights.
+/// Direct signed change separately retains the normalization cross terms.
+/// Both illuminants are explicit records; no inferred lamp or spectrum.
 pub fn analyze(
     a: &Reflectance,
     b: &Reflectance,
@@ -112,14 +251,11 @@ pub fn analyze(
     let mut alt_acc = [Account::default(); 3];
     let mut shift_acc = [Account::default(); 3];
     let mut weights_l1 = [CompensatedSum::default(); 3];
-    for ((((nm, &a), &b), r), s) in wavelengths().into_iter().zip(a.values()).zip(b.values()).zip(&wr.raw).zip(&wa.raw)
-    {
-        let d = b - a;
+    let delta = std::array::from_fn(|i| b.values()[i] - a.values()[i]);
+    let (weight_change, normalized_middle) = direct_reweight(reference, alternate, observer, &delta);
+    for ((((nm, d), r), s), dw) in wavelengths().into_iter().zip(delta).zip(&wr.raw).zip(&wa.raw).zip(weight_change) {
         let reference_weight = wr.normalized_row(r);
         let alternate_weight = wa.normalized_row(s);
-        let [r0, r1, r2] = reference_weight;
-        let [a0, a1, a2] = alternate_weight;
-        let dw = [a0 - r0, a1 - r1, a2 - r2];
         let reference = reference_weight.map(|x| d * x);
         let alternate = alternate_weight.map(|x| d * x);
         let reweight = dw.map(|x| d * x);
@@ -155,10 +291,12 @@ pub fn analyze(
     let weight_change_l1 = weights_l1.map(CompensatedSum::total);
     let reference_balance = ref_acc.map(Account::finish);
     let alternate_balance = alt_acc.map(Account::finish);
-    let reweight_balance = shift_acc.map(Account::finish);
-    // Directly integrate the linear reweighting. Subtracting two
-    // independently rounded, even compensated residuals would again
-    // erase a small real change in their sampled weights.
+    let mut reweight_balance = shift_acc.map(Account::finish);
+    let middle_row_sum = reweight_balance[1].net;
+    reweight_balance[1].net = normalized_middle;
+    // Directly integrate the normalized change; individually rounded
+    // weights, absolute pair responses, and the middle row sum remain
+    // independent closure controls, not sources of this signed total.
     let delta_change = reweight_balance.map(|b| b.net);
     let mut max_closure_error = 0.0_f64;
     let mut closure_bound = [0.; 3];
@@ -188,6 +326,11 @@ pub fn analyze(
         }
         max_closure_error = max_closure_error.max(re).max(ae).max(ce);
     }
+    let middle_error = (normalized_middle - middle_row_sum).abs();
+    if !middle_error.is_finite() || middle_error > closure_bound[1] {
+        return Err(AttributionError::Balance);
+    }
+    max_closure_error = max_closure_error.max(middle_error);
     Ok(Attribution {
         reference: p,
         alternate: q,
@@ -300,6 +443,99 @@ mod tests {
         assert_eq!(equal.delta_change.map(f64::to_bits), [0; 3]);
         eprintln!("SPECTRAL DIRECT PAIR AND REWEIGHT COMPENSATION EXECUTED same rounded residual and exact tiny shift");
     }
+    #[test]
+    fn spectral_mismatch_attribution_direct_normalization_residual_and_exact_diffuser_invariance() {
+        let epsilon = 2_f64.powi(-55);
+        let r = std::array::from_fn(|i| if i == 3 { 1. } else { 0. });
+        let mut a = r;
+        a[1] = epsilon;
+        let black = rho([0.; N]);
+        let white = rho([1.; N]);
+        let ref_l = lamp(r);
+        let alt_l = lamp(a);
+        let o = toy();
+        let result = analyze(&black, &white, &ref_l, &alt_l, &o).unwrap();
+        assert_eq!(result.reference.delta, [100.; 3]);
+        assert_eq!(result.alternate.delta, [100.; 3]);
+        // Former subtraction of individually rounded normalized rows
+        // reported [0,100*epsilon,0] instead. Analytically the perfect
+        // diffuser's middle response remains exactly 100.
+        let expected = -100. * epsilon / (1. + epsilon);
+        assert_eq!(result.delta_change, [expected, 0., expected]);
+        assert_eq!(result.reweight_balance.map(|b| b.net), result.delta_change);
+        assert_eq!(result.bands[3].reference_weight, [100.; 3]);
+        assert_eq!(result.bands[3].alternate_weight, [100.; 3]);
+        assert_eq!(result.bands[3].reweight, [expected; 3]);
+        assert_eq!(result.bands[1].reweight, [0., -expected, 0.]);
+        assert_eq!(result.reweight_balance[1].cancellation, Some(1.));
+        assert_eq!((result.reference.white[1], result.alternate.white[1]), (100., 100.));
+        let reverse = analyze(&black, &white, &alt_l, &ref_l, &o).unwrap();
+        assert_eq!(reverse.delta_change, result.delta_change.map(|x| -x));
+        let reverse_pair = analyze(&white, &black, &ref_l, &alt_l, &o).unwrap();
+        assert_eq!(reverse_pair.delta_change, reverse.delta_change);
+        for (p, q) in result.bands.iter().zip(&reverse.bands) {
+            assert_eq!(p.reweight, q.reweight.map(|x| -x));
+        }
+        assert_eq!((result.reference.cie, result.alternate.cie), (None, None));
+
+        // Keep the tiny added normalization even beside an existing
+        // ordinary rounding residual (1 + binary64 0.1). Independent
+        // exact rational oracle for the two original SPD sums.
+        let mut cmf = *o.values();
+        cmf[4] = [0., 1., 0.];
+        let mut source = String::from("wavelength_nm,x_bar,y_bar,z_bar\n");
+        for (nm, [x, y, z]) in wavelengths().into_iter().zip(cmf) {
+            source.push_str(&format!("{nm},{x},{y},{z}\n"));
+        }
+        let o2 = Observer::from_csv("Original authored fifth matching band", source.as_bytes()).unwrap();
+        let mut r2 = r;
+        r2[1] = 0.1;
+        let mut a2 = r2;
+        a2[4] = 2_f64.powi(-100);
+        let p = analyze(&black, &white, &lamp(r2), &lamp(a2), &o2).unwrap();
+        let expected = -100. * a2[4] / ((1. + r2[1]) * (1. + r2[1] + a2[4]));
+        assert!(p.delta_change[0] < 0.);
+        assert!((p.delta_change[0] / expected - 1.).abs() < 5e-16);
+        assert_eq!(p.delta_change[2], p.delta_change[0]);
+        assert_eq!(p.delta_change[1], 0.);
+        let a2 = a2.map(|x| x * 4.);
+        assert_eq!(analyze(&black, &white, &lamp(r2), &lamp(a2), &o2).unwrap().delta_change, p.delta_change);
+
+        // Exact proportional source on all observed bands, but a
+        // changed irrelevant peak outside all matching functions.
+        r2[1] = 0.125;
+        r2[3] = 0.5;
+        r2[4] = 0.25;
+        r2[80] = 1.;
+        let mut a2 = r2.map(|x| x * 3.);
+        a2[80] = 29.;
+        let p = analyze(&black, &white, &lamp(r2), &lamp(a2), &o2).unwrap();
+        assert!(p.spd_shape_max > 0.);
+        assert_eq!(p.delta_change.map(f64::to_bits), [0; 3]);
+        assert_eq!(p.weight_change_l1, [0.; 3]);
+        assert!(p.reweight_balance.iter().all(|v| v.activity == 0. && v.cancellation.is_none()));
+        assert_eq!(product_identity(f64::from_bits(1), 2.), product_identity(f64::from_bits(2), 1.));
+        assert_ne!(product_identity(f64::from_bits(1), 0.5), product_identity(f64::from_bits(1), 1.));
+        assert_eq!(binary_scale(f64::from_bits(3)), f64::from_bits(2));
+        assert_eq!(binary_scale(12.), 8.);
+
+        // A minimum representable SPD contribution is independently
+        // amplified by the half-peak Y normalizer. The unscaled
+        // determinant would multiply it by 0.5 and lose it prematurely.
+        let min = f64::from_bits(1);
+        let mut r3 = [0.; N];
+        r3[1] = 0.5;
+        r3[2] = 1.;
+        let mut a3 = r3;
+        a3[0] = min;
+        let p = analyze(&black, &white, &lamp(r3), &lamp(a3), &o).unwrap();
+        assert_eq!(p.delta_change.map(f64::to_bits), [200, 0, 0]);
+        assert_eq!(p.bands[0].reweight[0], 200. * min);
+        eprintln!(
+            "SPECTRAL DIRECT NORMALIZATION RESIDUAL EXECUTED tiny shifted weight, exact diffuser invariance and scale reversal"
+        );
+    }
+
     #[test]
     fn spectral_mismatch_attribution_reference_cancellation_and_signed_reweight() {
         let a = rho([0.5; N]);

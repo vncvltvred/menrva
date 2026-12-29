@@ -59,7 +59,7 @@ impl Report {
     fn text(&self) -> String {
         let p = &self.result;
         let mut s = format!(
-            "Paired-illuminant signed spectral mismatch attribution (not a standard metamerism index)\nReflectance A (B−A is signed):\n{}\nReflectance B:\n{}\nReference SPD:\n{}\nAlternate SPD:\n{}\nOne unchanged observer:\n{}\nReference within its own white:\n{}\nAlternate within its own white:\n{}\nAlternate-minus-reference signed pair-response vector: {:?}\nDirect compensated reweight contributions, not subtraction of rounded pair responses.\nRaw peak-normalized SPD shape max difference {:.17e}\nNormalized weight L1 changes {:?}\nMaximum arithmetic closure residual {:.17e}; per-component combined closure bounds {:?}\n", // i18n: literal — canonical scientific clipboard receipt.
+            "Paired-illuminant signed spectral mismatch attribution (not a standard metamerism index)\nReflectance A (B−A is signed):\n{}\nReflectance B:\n{}\nReference SPD:\n{}\nAlternate SPD:\n{}\nOne unchanged observer:\n{}\nReference within its own white:\n{}\nAlternate within its own white:\n{}\nAlternate-minus-reference signed pair-response vector: {:?}\nDirect compensated reweight contributions include the change in each SPD normalization, not subtraction of rounded weights or pair responses. The normalized middle-channel total is independently integrated by paired differences; rounded band sums are a separate closure check.\nRaw peak-normalized SPD shape max difference {:.17e}\nNormalized weight L1 changes {:?}\nMaximum arithmetic closure residual {:.17e}; per-component combined closure bounds {:?}\n", // i18n: literal — canonical scientific clipboard receipt.
             self.a.description(),
             self.b.description(),
             self.reference.receipt().description(),
@@ -252,8 +252,9 @@ impl MismatchPanel {
         }
         ui.small(format!("Signed alternate minus reference pair response: {:?}", p.delta_change));
         ui.small(tr(
-            "Direct compensated reweight contributions can retain a small change when rounded pair responses coincide.",
+            "Direct reweight contributions retain both SPD normalization changes even when rounded weights and pair responses coincide.",
         ));
+        ui.small(tr("The normalized middle-channel total uses paired differences, preserving a constant-reflectance difference's exact invariance. Rounded band sums are checked separately."));
         if report.reference.receipt().sha256() == report.alternate.receipt().sha256() {
             ui.small("Both SPD records have identical original byte digests.");
         }

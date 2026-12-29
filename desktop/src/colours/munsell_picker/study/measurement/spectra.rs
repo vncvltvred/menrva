@@ -1785,6 +1785,131 @@ mod tests {
     }
 
     #[test]
+    fn munsell_native_spectral_direct_normalization_residual_diffuser_visible_and_exact_copy() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let tick = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = Scratch(std::env::temp_dir().join(format!("menrva-normalizer-delta-{}-{tick}", std::process::id())));
+        std::fs::create_dir(&dir.0).unwrap();
+        let epsilon = 2_f64.powi(-55);
+        let r = std::array::from_fn(|i| if i == 3 { 1. } else { 0. });
+        let mut alt = r;
+        alt[1] = epsilon;
+        let mut f = [[0.; 3]; N];
+        f[0] = [1., 0., 0.];
+        f[1] = [0., 1., 0.];
+        f[2] = [0., 0., 1.];
+        f[3] = [1.; 3];
+        let files = [
+            (Slot::A, csv_scalar("wavelength_nm,reflectance_fraction", [0.; N])),
+            (Slot::B, csv_scalar("wavelength_nm,reflectance_fraction", [1.; N])),
+            (Slot::ReferenceLight, csv_scalar("wavelength_nm,relative_spd", r)),
+            (Slot::AlternateLight, csv_scalar("wavelength_nm,relative_spd", alt)),
+            (Slot::ReferenceObserver, csv_obs(f)),
+        ];
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let mut s = SpectralState::default();
+        for _ in 0..3 {
+            resolution_frame(&ctx, &mut s, vec![]);
+        }
+        for (slot, bytes) in files {
+            let i = slot.index();
+            let path = dir.0.join(format!("fixture{i}.csv"));
+            std::fs::write(&path, bytes).unwrap();
+            let at = s.hits.slots[i].unwrap().center();
+            resolution_click(&ctx, &mut s, at);
+            s.drafts[i] = Draft {
+                path: path.to_string_lossy().into_owned(),
+                name: format!("Original normalization fixture {i}"),
+                geometry: Geometry::FortyFive0,
+                backing: Backing::Opaque,
+                uv: Uv::Controlled,
+                setup: "Shared authored diffuser setup".into(),
+                origin: Origin::Synthetic,
+                ..Default::default()
+            };
+            resolution_frame(&ctx, &mut s, vec![]);
+            if slot.reflectance() {
+                let at = s.hits.confirm.unwrap().center();
+                resolution_click(&ctx, &mut s, at);
+                assert!(s.drafts[i].confirmation.is_some());
+            }
+            let at = s.hits.import.unwrap().center();
+            resolution_click(&ctx, &mut s, at);
+            assert!(s.present(slot));
+        }
+        let original = (s.samples.clone(), s.lights.clone(), s.observers.clone());
+        let at = s.hits.calculate.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let pair = s.report.unwrap();
+        assert_eq!(pair.reference.unwrap().delta, [100.; 3]);
+        assert_eq!(pair.light.unwrap().unwrap().delta, [100.; 3]);
+        let at = s.hits.mismatch_header.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        for _ in 0..12 {
+            resolution_frame(&ctx, &mut s, vec![]);
+        }
+        let at = s.mismatch.evaluate_rect.unwrap().center();
+        resolution_click(&ctx, &mut s, at);
+        let p = s.mismatch.fixture_result().unwrap();
+        // Exact rational diffuser denominator 1 + epsilon: the rounded
+        // normalized pair responses alone would conceal this change.
+        let k = -100. * epsilon / (1. + epsilon);
+        let expected = [k, 0., k];
+        assert_eq!(p.delta_change, expected);
+        assert_eq!(p.reweight_balance.map(|b| b.net), expected);
+        assert_eq!(p.bands[3].reference_weight, p.bands[3].alternate_weight);
+        assert_eq!(p.bands[3].reweight, [k; 3]);
+        fn visible(s: &egui::Shape, needle: &str, clip: Rect) -> bool {
+            match s {
+                egui::Shape::Text(t) => {
+                    t.galley.text().contains(needle) && clip.intersects(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                egui::Shape::Vec(v) => v.iter().any(|s| visible(s, needle, clip)),
+                _ => false,
+            }
+        }
+        let mut output = ctx.run_ui(
+            RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 3600.))), ..Default::default() },
+            |ui| s.show(ui),
+        );
+        let shown = format!("Signed alternate minus reference pair response: {expected:?}");
+        assert!(output.shapes.iter().any(|r| visible(&r.shape, &shown, r.clip_rect)));
+        output.textures_delta.clear();
+        let at = s.mismatch.copy_rect.unwrap().center();
+        let receipt = resolution_click(&ctx, &mut s, at)
+            .into_iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+            .expect("actual normalization residual clipboard");
+        assert_eq!(receipt, s.mismatch.fixture_text().unwrap());
+        assert!(receipt.contains("normalized middle-channel total is independently integrated by paired differences"));
+        let reweight = receipt
+            .lines()
+            .filter(|r| r.starts_with("reweight\t"))
+            .map(|row| row.split('\t').nth(4).unwrap().parse::<f64>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(reweight, expected);
+        let copied_band = |nm: &str| {
+            let row = receipt.lines().find(|r| r.split('\t').next() == Some(nm)).unwrap();
+            let columns = row.split('\t').collect::<Vec<_>>();
+            [14, 15, 16].map(|i| columns[i].parse::<f64>().unwrap())
+        };
+        assert_eq!(copied_band("385"), [0., -k, 0.]);
+        assert_eq!(copied_band("395"), [k; 3]);
+        assert_eq!((s.samples.clone(), s.lights.clone(), s.observers.clone()), original);
+        assert_eq!(s.report, Some(pair));
+        eprintln!("NATIVE SPECTRAL DIRECT NORMALIZATION RESIDUAL DIFFUSER VISIBLE AND EXACT CLIPBOARD EXECUTED");
+    }
+
+    #[test]
     fn munsell_native_spectral_mismatch_attribution_actual_sources_copy_and_independent_controls() {
         struct Scratch(PathBuf);
         impl Drop for Scratch {
