@@ -1044,6 +1044,78 @@ mod tests {
     }
 
     #[test]
+    fn native_inverse_drawdown_actual_observation_difference_determines_nominal_fit() {
+        let ctx = Context::default();
+        crate::look::install_fonts_now(&ctx);
+        let y0 = 0.75_f64;
+        let mut csv = format!("{}\n", cond::CSV_HEADER);
+        for (i, nm) in mix::wavelengths().into_iter().enumerate() {
+            let y1 = f64::from_bits(y0.to_bits() + 1528 + (i % 3) as u64);
+            csv.push_str(&format!("{nm},0.125,0.25,0.75,{y1:.17e}\n"));
+        }
+        let mut p = ConditioningPanel::default();
+        p.import("Exact threshold synthetic drawdown", csv.as_bytes()).unwrap();
+        p.d = 1.;
+        p.step = 0.;
+        for _ in 0..3 {
+            frame(&ctx, &mut p, vec![]);
+        }
+        let at = p.confirm_rect.unwrap();
+        click(&ctx, &mut p, at);
+        assert!(p.confirmed);
+        let at = p.evaluate_rect.unwrap();
+        click(&ctx, &mut p, at);
+        let report = p.report.as_ref().unwrap();
+        let bands = &report.study.bands;
+        assert_eq!(bands.len(), mix::N);
+        assert_eq!(ConditioningPanel::counts(&report.study).0, 27);
+        for (i, b) in bands.iter().enumerate() {
+            assert_eq!(b.y1.to_bits(), y0.to_bits() + 1528 + (i % 3) as u64);
+            if i % 3 == 2 {
+                assert!(b.nominal.is_ok());
+                let Bounds::Enclosure { t, .. } = b.bounds else {
+                    panic!("not a determined bound: {:?}", b.bounds);
+                };
+                assert!(t.lo >= mix::MIN_FIT_TRANSMITTANCE);
+            } else {
+                assert_eq!(b.nominal, Err(mix::Error::DrawdownIndeterminate(b.nm)));
+                let Bounds::TransmissionUnresolved { t, .. } = b.bounds else {
+                    panic!("not unresolved: {:?}", b.bounds);
+                };
+                assert!(t.hi < mix::MIN_FIT_TRANSMITTANCE);
+            }
+        }
+        let accepted = report.clone();
+        let at = p.copy_rect.unwrap();
+        let actual = click(&ctx, &mut p, at)
+            .into_iter()
+            .find_map(|cmd| match cmd {
+                OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            })
+            .expect("actual inverse diagnostic clipboard");
+        let mut rows = actual.lines().skip_while(|line| !line.starts_with("nm\t"));
+        let header = rows.next().unwrap().split('\t').collect::<Vec<_>>();
+        let nominal = header.iter().position(|s| *s == "strict nominal K,S or refusal").unwrap();
+        let mut count = 0;
+        for (i, row) in rows.enumerate() {
+            let fields = row.split('\t').collect::<Vec<_>>();
+            let b = &accepted.study.bands[i];
+            match b.nominal {
+                Ok((k, s)) => {
+                    let (kk, ss) = fields[nominal].split_once(',').unwrap();
+                    assert_eq!(kk.parse::<f64>().unwrap().to_bits(), k.to_bits());
+                    assert_eq!(ss.parse::<f64>().unwrap().to_bits(), s.to_bits());
+                }
+                Err(e) => assert_eq!(fields[nominal], e.to_string()),
+            }
+            count += 1;
+        }
+        assert_eq!(count, mix::N);
+        assert_eq!(p.report.as_ref(), Some(&accepted));
+        eprintln!("NATIVE INVERSE OBSERVATION DIFFERENCE THRESHOLD AND EXACT CLIPBOARD EXECUTED");
+    }
+    #[test]
     fn actual_inverse_diagnostic_native_evaluate_copy_import_and_refusals() {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);

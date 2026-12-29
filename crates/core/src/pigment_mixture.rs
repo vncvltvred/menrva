@@ -556,7 +556,7 @@ pub fn fit_drawdown(name: &str, protocol: Protocol, evidence: Drawdown) -> Resul
     })
 }
 
-// Shared unchanged strict point inverse used by the independent diagnostic.
+// Shared strict point inverse used by the independent diagnostic.
 fn fit_band(nm: u16, d: f64, g0: f64, g1: f64, y0: f64, y1: f64) -> Result<(f64, f64), Error> {
     let invalid = || Error::DrawdownNonPhysical(nm);
     let unknown = || Error::DrawdownIndeterminate(nm);
@@ -573,7 +573,15 @@ fn fit_band(nm: u16, d: f64, g0: f64, g1: f64, y0: f64, y1: f64) -> Result<(f64,
     }
     // Inverting R_i=r+t²*g_i/(1-r*g_i), two distinct known opaque grounds.
     let r = unit((g1 * y0 - g0 * y1) / denom).map_err(|_| invalid())?;
-    let t2 = (y1 - r) * (1. - r * g1) / g1;
+    // Subtract the two original observations, not one observation
+    // and the rounded fitted r. From the two return equations,
+    // T²=(y1-y0)(1-r*g0)(1-r*g1)/contrast. Substituting the exact
+    // expression for r gives the equivalent form below, avoiding
+    // a second cancellation through rounded r near bright grounds.
+    let delta = y1 - y0;
+    let c0 = (-g0).mul_add(y1, 1.);
+    let c1 = (-g1).mul_add(y0, 1.);
+    let t2 = delta * contrast * c0 * c1 / (denom * denom);
     if !t2.is_finite() || t2 < -EPS {
         return Err(invalid());
     }
@@ -927,6 +935,61 @@ mod tests {
         assert_eq!(fit_drawdown("bad", model(), bad), Err(Error::DrawdownNonPhysical(400)));
         let thick = drawdown(&coeff(200., 100.), 2., [0.; N], [1.; N]);
         assert_eq!(fit_drawdown("Opaque", model(), thick), Err(Error::DrawdownIndeterminate(380)));
+    }
+
+    #[test]
+    fn pigment_spectral_two_backing_transmission_determinacy_from_actual_observation_difference() {
+        let (g0, g1, y0) = (0.125_f64, 0.25_f64, 0.75_f64);
+        let observation = |n| f64::from_bits(y0.to_bits() + n);
+        let old_t = |y1: f64| {
+            let d = g1 - g0 + g0 * g1 * (y0 - y1);
+            let r = (g1 * y0 - g0 * y1) / d;
+            ((y1 - r) * (1. - r * g1) / g1).sqrt()
+        };
+        assert!(
+            old_t(observation(1529)) > MIN_FIT_TRANSMITTANCE,
+            "literal former subtractive fit admitted this exact below-threshold drawdown"
+        );
+        // Independent exact-rational threshold references for these
+        // particular stored binary64 values (not measured uncertainty).
+        for (n, expected, admitted) in [
+            (1528, 9.996488716931345e-7_f64, false),
+            (1529, 9.999759284241798e-7, false),
+            (1530, 1.0003028782215133e-6, true),
+        ] {
+            let y1 = observation(n);
+            assert_eq!(expected >= MIN_FIT_TRANSMITTANCE, admitted);
+            let data = Drawdown {
+                thickness: 1.,
+                dark: [g0; N],
+                light: [g1; N],
+                film_over_dark: [y0; N],
+                film_over_light: [y1; N],
+            };
+            if !admitted {
+                assert_eq!(
+                    fit_drawdown("Below point threshold", model(), data),
+                    Err(Error::DrawdownIndeterminate(380))
+                );
+                assert_eq!(fit_band(780, 1., g0, g1, y0, y1), Err(Error::DrawdownIndeterminate(780)));
+            } else {
+                let fitted = fit_drawdown("Admitted point threshold", model(), data.clone()).unwrap();
+                assert_eq!(fitted.route(), &Route::FittedDrawdown(Box::new(data)));
+                let k = fitted.coefficients().absorption()[0];
+                let s = fitted.coefficients().scattering()[0];
+                let isolated = slab(k, s, 1.).unwrap();
+                assert!(isolated.transmittance >= MIN_FIT_TRANSMITTANCE);
+                assert!((isolated.transmittance - expected).abs() < 1e-20);
+                assert!((backed(isolated, g0).unwrap().reflected - y0).abs() < 1e-14);
+                assert!((backed(isolated, g1).unwrap().reflected - y1).abs() < 1e-14);
+            }
+        }
+        // The old forward residual could not distinguish these cases;
+        // preserve exact-zero signal and reversed/weak source refusal.
+        assert_eq!(fit_band(380, 1., g0, g1, y0, y0), Err(Error::DrawdownIndeterminate(380)));
+        assert_eq!(fit_band(380, 1., g0, g0, y0, y0), Err(Error::DrawdownContrast(380)));
+        assert_eq!(fit_band(380, 1., g0, g1, y0, 0.5), Err(Error::DrawdownNonPhysical(380)));
+        eprintln!("PIGMENT DIRECT TWO-BACKING TRANSMISSION THRESHOLD EXECUTED 1528/1529 refusal 1530 admit");
     }
 
     #[test]
