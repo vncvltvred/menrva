@@ -703,8 +703,7 @@ impl CanvasSession {
     /// [`CanvasSession::transform_begin`], before the trail notes it.
     fn transform_begin_now(&self) -> Option<TransformBox> {
         self.keep_text_and_fill();
-        self.frames_laid_first();
-        let mut guard = self.shared.lock();
+        let mut guard = self.lock_after_stroke_frames();
         let st = &mut *guard;
         // (not under Crop and Resize or the guide editor: a picture dropped there stays where it lands)
         if st.editor_open() {
@@ -985,8 +984,7 @@ impl CanvasSession {
     /// Text it moved, scaled, turned or mirrored stays text; text it distorted, warped or cut out
     /// of is rasterized, and what to tell of that is given ("Text Layers Rasterized"), once.
     pub fn transform_end(&self, commit: bool) -> Option<String> {
-        self.frames_laid_first();
-        let mut guard = self.shared.lock();
+        let mut guard = self.lock_after_stroke_frames();
         let st = &mut *guard;
         if st.transform.is_some() {
             let (shown, all) = crate::log_notes::layers_shown(&st.doc);

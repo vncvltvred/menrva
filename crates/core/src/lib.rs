@@ -1797,11 +1797,26 @@ impl State {
 
     /// Runs the queued canvas work now (without drawing), so the document already reflects an
     /// undo or redo when the call returns.
+    #[cfg_attr(test, track_caller)]
     fn flush(&mut self) {
         // what filter layers run, before they are drawn
         self.give_layer_filters();
         if let (Some(canvas), Some(gpu)) = (self.canvas.as_mut(), self.gpu.as_ref()) {
+            #[cfg(test)]
+            let (before, age) = (canvas.laid_unshown(), self.frame_drawn_at.map(|at| at.elapsed()));
             canvas.render(gpu, &mut self.doc, None);
+            #[cfg(test)]
+            if canvas.laid_unshown() != before
+                && let Some(owner) = self.frame_thread
+                && owner != std::thread::current().id()
+            {
+                eprintln!(
+                    "flush at {} laid {} unshown stamps on {:?}, frame owner {owner:?}, age at entry {age:?}",
+                    std::panic::Location::caller(),
+                    canvas.laid_unshown() - before,
+                    std::thread::current().id(),
+                );
+            }
         }
     }
 
@@ -6194,8 +6209,7 @@ impl CanvasSession {
 
     pub fn clear_layer(&self) {
         self.keep_text_and_fill();
-        self.frames_laid_first();
-        let mut guard = self.shared.lock();
+        let mut guard = self.lock_after_stroke_frames();
         let _ = self.clear_layer_locked(&mut guard);
     }
 
@@ -6270,6 +6284,30 @@ impl CanvasSession {
 }
 
 impl CanvasSession {
+    /// A tool about to flush must check the same owner and work until it takes the canvas.
+    /// The background reader's shorter idle window can expire between two slow frames.
+    /// It also deliberately ignores an open pen's catch-up, which a tool would flush.
+    /// Take queued lifts on every lock, including the one handed straight to the tool.
+    #[track_caller]
+    fn lock_after_stroke_frames(&self) -> parking_lot::MutexGuard<'_, State> {
+        let here = std::thread::current().id();
+        let until = std::time::Instant::now() + FRAMES_LAY_MOST;
+        loop {
+            let st = self.shared.lock();
+            if st.stop
+                || st.frame_thread.is_none_or(|owner| owner == here)
+                || st.gpu.as_ref().is_none_or(menrva_gpu::Gpu::is_lost)
+                || !(st.paced_work_waiting() || st.stamps_for_frames())
+                || std::time::Instant::now() >= until
+            {
+                return st;
+            }
+            drop(st);
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            std::thread::sleep(left.min(std::time::Duration::from_millis(4)));
+        }
+    }
+
     /// Lets the frames, drawn on a thread of their own, lay what they lay a share at a time (a
     /// heavy brush's stroke's end) before what comes next runs the canvas's work, which would lay
     /// it all at once on this thread: that held the app for seconds, and a phone's Vulkan driver
