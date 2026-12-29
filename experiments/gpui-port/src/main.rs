@@ -223,7 +223,10 @@ impl Studio {
         self.header_scroll.unmount();
         self.inspector_scroll.unmount();
         #[cfg(all(feature = "native-viewport", unix))]
-        self.launch_scroll.unmount();
+        {
+            self.launch_scroll.unmount();
+            self.inspector.unmount_blend();
+        }
     }
 
     fn deactivate(&mut self) {
@@ -3151,10 +3154,28 @@ pub mod native {
         pub(crate) struct InspectorHost {
             active: panels::MountedPanels<SessionToken, SessionToken>,
             bound: Option<BoundFrame<gpui::FocusHandle>>,
+            blend: Option<BlendList>,
             study: Option<Study>,
             mounted_study: Option<StudyKey>,
             refused: Option<StudySite>,
             rows: RefCell<Vec<(Panel, gpui::Div)>>,
+        }
+
+        // Only this exact expanded publication can reuse an inner scroll queue.
+        // Dropping it revokes the handle, including a request pending prepaint.
+        struct BlendList {
+            mount: std::rc::Weak<rows::LayerMount>,
+            placement: Placement,
+            rem: gpui::Pixels,
+            event: menrva_gpui_experiment::focus_accessibility::EventStamp,
+            reveal: focus::DirectListReveal,
+            handle: ScrollHandle,
+        }
+
+        impl InspectorHost {
+            pub(crate) fn unmount_blend(&mut self) {
+                self.blend = None;
+            }
         }
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3471,6 +3492,7 @@ pub mod native {
                             self.study_error(key, error, cx);
                         } else {
                             self.inspector.mounted_study = key;
+                            self.inspector.blend = self.prepare_blend(dock, w);
                             return true;
                         }
                     }
@@ -3484,6 +3506,25 @@ pub mod native {
                     port.borrow_mut().hide_layers();
                 }
                 false
+            }
+            fn prepare_blend(&mut self, dock: &DockPlan, w: &Window) -> Option<BlendList> {
+                let mount = self.inspector.active.layers()?;
+                let bound = self.inspector.bound.as_ref()?.panel(Panel::Layers)?;
+                let children = rows::native::blend_reveal_roster(&mount, Some(bound), &self.focus)?;
+                let placement = self.placement(dock, w)?;
+                let rem = w.rem_size();
+                let mount = Rc::downgrade(&mount);
+                let mut reveal = self
+                    .inspector
+                    .blend
+                    .take()
+                    .filter(|old| old.mount.ptr_eq(&mount) && old.placement == placement && old.rem == rem)
+                    .map(|old| old.reveal)
+                    .unwrap_or_default();
+                // Use the exact renderer roster, including holes for disabled
+                // siblings. The property body is a separate scroll container.
+                let handle = reveal.mounted(&self.focus, &children, [placement.layout, placement.bounds]);
+                Some(BlendList { mount, placement, rem, event: self.focus.stamp(), reveal, handle })
             }
             pub(crate) fn layer_rows(&self, cx: &Context<Self>) -> Option<AnyElement> {
                 let LayerPort(port) = self.canvas.as_ref()?.host.layer_port()?;
@@ -3518,11 +3559,17 @@ pub mod native {
                 // ticket, not a stamp sampled from a later visible layer.
                 let deliver: rows::native::Deliver<Self> =
                     Rc::new(move |s, ticket, w, c| s.commit_property(stamp, ticket, w, c));
-                let Some(properties) = rows::native::properties(
+                let blend = self
+                    .inspector
+                    .blend
+                    .as_ref()
+                    .filter(|list| list.event == self.focus.stamp() && list.mount.ptr_eq(&Rc::downgrade(&mount)));
+                let Some(properties) = rows::native::properties_with_blend_scroll(
                     &mount,
                     bound,
                     tokens,
                     None,
+                    blend.map(|list| &list.handle),
                     Self::access,
                     dispatch,
                     validate,
