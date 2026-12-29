@@ -3357,7 +3357,14 @@ version = "0.0.1"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "image",
  "menrva-core",
+ "menrva-engine",
+ "menrva-gpu",
+ "png",
+ "rustix",
+ "unicode-segmentation",
+ "wayland-protocols",
 ]
 
 [[package]]
