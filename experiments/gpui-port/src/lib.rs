@@ -10,3 +10,6 @@ pub mod dispatch;
 
 #[cfg(feature = "core-adapter")]
 pub mod canvas_adapter;
+
+#[cfg(feature = "core-adapter")]
+pub mod app_actions;
