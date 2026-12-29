@@ -56,3 +56,5 @@ pub mod layer_inspector_view;
 pub mod command_palette_view;
 
 pub mod studio_theme;
+
+pub mod workspace_splitter;
