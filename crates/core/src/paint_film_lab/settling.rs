@@ -206,8 +206,9 @@ impl Column {
         let mut receipt = PulseReceipt::default();
         let mut faces = Vec::with_capacity(self.cells.len() - 1);
         for (i, pair) in self.cells.windows(2).enumerate() {
-            let p = pair[0].pigment;
-            let r = pair[1].pigment;
+            let [upper, lower] = pair else { return Err(Error::Custody) };
+            let p = upper.pigment;
+            let r = lower.pigment;
             // Signed integer division truncates toward zero on both sides,
             // so reversed gradients give exactly reversed diffusion offers.
             let diffusion = (i32::from(p) - i32::from(r)) * i32::from(rates.diffusion) / i32::from(ONE);
@@ -219,8 +220,8 @@ impl Column {
             receipt.net_offered += amount;
             if net != 0 {
                 let (donor, receiver) = endpoints(i, net);
-                outgoing[donor] += amount;
-                incoming[receiver] += amount;
+                *outgoing.get_mut(donor).ok_or(Error::Custody)? += amount;
+                *incoming.get_mut(receiver).ok_or(Error::Custody)? += amount;
             }
             faces.push(face);
         }
@@ -239,16 +240,18 @@ impl Column {
             }
             let amount = net.unsigned_abs();
             let (d, r) = endpoints(i, net);
-            let from = self.cells[d];
-            let to = self.cells[r];
+            let from = self.cells.get(d).ok_or(Error::Custody)?;
+            let to = self.cells.get(r).ok_or(Error::Custody)?;
             let donor = u32::from(from.pigment).min(u32::from(ONE - from.carrier));
             let receiver = u32::from(self.packing - to.pigment).min(u32::from(to.carrier));
-            let accepted = amount.min(amount * donor / outgoing[d]).min(amount * receiver / incoming[r]);
+            let accepted = amount
+                .min(amount * donor / *outgoing.get(d).ok_or(Error::Custody)?)
+                .min(amount * receiver / *incoming.get(r).ok_or(Error::Custody)?);
             face.accepted = if net > 0 { accepted as i32 } else { -(accepted as i32) };
-            pigment_delta[d] -= accepted as i32;
-            pigment_delta[r] += accepted as i32;
-            carrier_delta[d] += accepted as i32;
-            carrier_delta[r] -= accepted as i32;
+            *pigment_delta.get_mut(d).ok_or(Error::Custody)? -= accepted as i32;
+            *pigment_delta.get_mut(r).ok_or(Error::Custody)? += accepted as i32;
+            *carrier_delta.get_mut(d).ok_or(Error::Custody)? += accepted as i32;
+            *carrier_delta.get_mut(r).ok_or(Error::Custody)? -= accepted as i32;
             if net > 0 {
                 receipt.down += accepted;
             } else {
@@ -261,8 +264,10 @@ impl Column {
             // Keep both transported stocks, not an overwritten carrier
             // inferred from a newly clamped pigment fraction.
             cells.push(Cell {
-                pigment: u16::try_from(i32::from(c.pigment) + pigment_delta[i]).map_err(|_| Error::Custody)?,
-                carrier: u16::try_from(i32::from(c.carrier) + carrier_delta[i]).map_err(|_| Error::Custody)?,
+                pigment: u16::try_from(i32::from(c.pigment) + *pigment_delta.get(i).ok_or(Error::Custody)?)
+                    .map_err(|_| Error::Custody)?,
+                carrier: u16::try_from(i32::from(c.carrier) + *carrier_delta.get(i).ok_or(Error::Custody)?)
+                    .map_err(|_| Error::Custody)?,
             });
         }
         let after = Self::new(self.packing, cells)?;

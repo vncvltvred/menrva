@@ -40,9 +40,7 @@ final class MiniWindowInsets {
     }
 
     private func insets(_ place: GeometryProxy, scale: CGFloat) -> EdgeInsets {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-        let window = scene?.windows.first { $0.isKeyWindow }
+        let window = menrvaApplicationScene()?.keyWindow
         let safe = window?.safeAreaInsets ?? .zero
         let geometry = place.safeAreaInsets
         var keyboard: CGFloat = 0

@@ -531,8 +531,8 @@ fn arrange_by<T>(present: &[(String, T)], saved: &[String], mut when: impl FnMut
 /// Retain the same owned directory order and names; never use this pure
 /// projection as a substitute for a caller's complete identity inventory.
 fn arrange_folders(dirs: &[PathBuf], saved: &[String], mut when: impl FnMut(&Path) -> i64) -> Vec<String> {
-    let present: Vec<_> = dirs.iter().enumerate().map(|(i, dir)| (name_of(dir), i)).collect();
-    arrange_by(&present, saved, |&i| when(&dirs[i]))
+    let present: Vec<_> = dirs.iter().map(|dir| (name_of(dir), dir.as_path())).collect();
+    arrange_by(&present, saved, |dir| when(dir))
 }
 
 #[cfg(test)]
@@ -1322,11 +1322,13 @@ pub(crate) mod listing_hook {
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
 
+    type PendingChange = RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>>;
+
     thread_local! {
         static MISSING: RefCell<Option<(PathBuf, OsString)>> = const { RefCell::new(None) };
-        static AFTER_INVENTORY: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = RefCell::new(None);
+        static AFTER_INVENTORY: PendingChange = RefCell::new(None);
         #[cfg(unix)]
-        static AFTER_ORDER_STAGE: RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = RefCell::new(None);
+        static AFTER_ORDER_STAGE: PendingChange = RefCell::new(None);
     }
 
     /// Exercise the production partial-enumeration path without depending on chmod/root or timing.
@@ -3322,7 +3324,8 @@ impl GalleryArtworkReservation {
             use rustix::fs::{AtFlags, unlinkat};
             let parent = self.parent();
             let leaf = child.path.file_name().ok_or_else(|| duplicate_error("missing reserved child name"))?; // i18n: literal — internal custody diagnostic
-            marker.take().unwrap().remove_relative(&child._file, std::ffi::OsStr::new(UNSAVED))?;
+            let owned = marker.take().ok_or_else(|| duplicate_error("Gallery import reservation marker retired"))?; // i18n: literal — internal custody diagnostic
+            owned.remove_relative(&child._file, std::ffi::OsStr::new(UNSAVED))?;
             let removed = self
                 .verify_directory(store)
                 .and_then(|_| unlinkat(&parent._file, leaf, AtFlags::REMOVEDIR).map_err(std::io::Error::from));
@@ -3353,7 +3356,8 @@ impl GalleryArtworkReservation {
         {
             // The held identity is checked immediately before every operation;
             // removal is nonrecursive and refuses all unknown contents.
-            marker.take().unwrap().remove()?;
+            let owned = marker.take().ok_or_else(|| duplicate_error("Gallery import reservation marker retired"))?; // i18n: literal — internal custody diagnostic
+            owned.remove()?;
             let removed = self.verify_directory(store).and_then(|_| fs::remove_dir(&child.path));
             if let Err(e) = removed {
                 if self.verify_directory(store).is_ok() {
@@ -3899,9 +3903,12 @@ fn same_first_save_bytes(a: &mut fs::File, b: &mut fs::File) -> std::io::Result<
     let mut right = vec![0; window];
     while remaining != 0 {
         let n = remaining.min(left.len() as u64) as usize;
-        a.read_exact(&mut left[..n])?;
-        b.read_exact(&mut right[..n])?;
-        if left[..n] != right[..n] {
+        // Only the final block can be shorter than the current buffers.
+        left.truncate(n);
+        right.truncate(n);
+        a.read_exact(&mut left)?;
+        b.read_exact(&mut right)?;
+        if left != right {
             return Ok(false);
         }
         remaining -= n as u64;
@@ -4599,7 +4606,7 @@ fn stack_title_range(bytes: &[u8]) -> Option<std::ops::Range<usize>> {
                 let colon = after_space(bytes, end);
                 if depth == 1
                     && bytes.get(colon) == Some(&b':')
-                    && serde_json::from_slice::<String>(&bytes[at..end]).ok()?.as_str() == "name"
+                    && serde_json::from_slice::<String>(bytes.get(at..end)?).ok()?.as_str() == "name"
                 {
                     let start = after_space(bytes, colon + 1);
                     let finish = quoted_end(bytes, start)?;
@@ -5198,10 +5205,10 @@ impl ArtworkStore {
         }
         if listing_dir(dir) {
             for (path, bytes) in files.iter().take(removed) {
-                if listing_control(path) == Some(false) {
-                    if let Err(e) = crate::storage::create_new(path).and_then(|mut f| f.write_all(bytes)) {
-                        log::warn!("empty stack metadata could not be restored: {e}");
-                    }
+                if listing_control(path) == Some(false)
+                    && let Err(e) = crate::storage::create_new(path).and_then(|mut f| f.write_all(bytes))
+                {
+                    log::warn!("empty stack metadata could not be restored: {e}");
                 }
             }
         }
@@ -5703,7 +5710,7 @@ impl ArtworkStore {
         let approved: Option<std::collections::HashMap<&Path, &GalleryStackPick>> =
             reviewed.map(|receipts| receipts.iter().map(|receipt| (receipt.stack.path.as_path(), *receipt)).collect());
         if let (Some(receipts), Some(input)) = (&approved, reviewed) {
-            let wanted: std::collections::HashSet<&Path> = dirs.iter().map(|dir| Path::new(dir)).collect();
+            let wanted: std::collections::HashSet<&Path> = dirs.iter().map(Path::new).collect();
             if wanted.len() != dirs.len()
                 || picked.len() != dirs.len()
                 || picked.len() < 2
@@ -5733,15 +5740,14 @@ impl ArtworkStore {
         // exactly the displayed membership and owners. Keep these very same
         // snapshots for the actual merge, under KEEPING, rather than doing a
         // separate validation followed by a fresh physical scan.
-        if let Some(receipts) = &approved {
-            if !receipts.get(into.as_path()).is_some_and(|receipt| receipt.matches(&into_snapshot))
+        if let Some(receipts) = &approved
+            && (!receipts.get(into.as_path()).is_some_and(|receipt| receipt.matches(&into_snapshot))
                 || !source_orders.iter().all(|(path, snapshot)| {
                     receipts.get(path.as_path()).is_some_and(|receipt| receipt.matches(snapshot))
                 })
-                || root_snapshot.admission.still_matches(order, None).is_err()
-            {
-                return None;
-            }
+                || root_snapshot.admission.still_matches(order, None).is_err())
+        {
+            return None;
         }
         // Check every selected original row again after the actual source and
         // target order snapshots, before any physical move or pruning.
@@ -6763,10 +6769,7 @@ impl NativeRestoreStage {
         let mut entries = fs::read_dir(self.path())?;
         match (entries.next(), entries.next()) {
             (Some(Ok(entry)), None)
-                if entry.file_name() == std::ffi::OsStr::new(MAKING) && entry.file_type()?.is_file() =>
-            {
-                ()
-            }
+                if entry.file_name() == std::ffi::OsStr::new(MAKING) && entry.file_type()?.is_file() => {}
             _ => return Err(duplicate_error("restore stage is not empty apart from its journal")), // i18n: literal — internal custody diagnostic
         }
         drop(entries);
@@ -7066,14 +7069,16 @@ impl ArtworkStore {
             if entries.is_empty() && root.verify().is_ok() {
                 // Inventory completeness is not proof that every header was readable. A
                 // malformed artwork remains a real child, not permission to close its stack.
-                if complete && self.owns_listing(&at) && listing_stack_named(&at) {
-                    if let Some(stack) = &stack {
-                        let children = listing_folders(&at);
-                        empty_stack = children.complete
-                            && children.dirs.is_empty()
-                            && stack.verify().is_ok()
-                            && root.verify().is_ok();
-                    }
+                if complete
+                    && self.owns_listing(&at)
+                    && listing_stack_named(&at)
+                    && let Some(stack) = &stack
+                {
+                    let children = listing_folders(&at);
+                    empty_stack = children.complete
+                        && children.dirs.is_empty()
+                        && stack.verify().is_ok()
+                        && root.verify().is_ok();
                 }
                 if !complete {
                     #[cfg(unix)]
@@ -8234,7 +8239,7 @@ impl LegacyImportWrites {
             let owner = writer.owned_path(&path)?;
             self.outputs.push((parent.clone(), leaf, owner));
             result?;
-            self.outputs.last().unwrap().2.verify()?;
+            self.outputs.last().ok_or(std::io::ErrorKind::InvalidData)?.2.verify()?;
             parent.verify()?;
             importing.verify()
         }
@@ -8934,26 +8939,22 @@ mod tests {
 
     #[test]
     fn indexed_gallery_projects_first_matching_entry_even_if_a_name_repeats() {
-        let artwork = |dir: &str, name: &str| GalleryEntry::Artwork {
-            artwork: GalleryArtwork {
-                dir: dir.to_owned(),
-                name: name.to_owned(),
-                generated_untitled: false,
-                width: 9,
-                height: 12,
-                modified_ms: 7,
-                turns: 0,
-            },
+        let row = |dir: &str, name: &str| GalleryArtwork {
+            dir: dir.to_owned(),
+            name: name.to_owned(),
+            generated_untitled: false,
+            width: 9,
+            height: 12,
+            modified_ms: 7,
+            turns: 0,
         };
+        let artwork = |dir: &str, name: &str| GalleryEntry::Artwork { artwork: row(dir, name) };
         let read = vec![
             artwork("/one/a", "first"),
             GalleryEntry::Stack {
                 dir: "/one/stack".into(),
                 name: "Stack".into(),
-                artworks: vec![match artwork("/one/stack/p", "Inside") {
-                    GalleryEntry::Artwork { artwork } => artwork,
-                    _ => unreachable!(),
-                }],
+                artworks: vec![row("/one/stack/p", "Inside")],
             },
             artwork("/two/a", "second"),
             artwork("/one/b", "third"),

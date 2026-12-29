@@ -1,7 +1,9 @@
 //! Independent mass-coordinate / declared bulk-volume comparison.
 //! Both conditions use the same existing volume-basis K/S film.
 use super::{EvaluatedSource, SLOTS, receipt_number};
-use egui::{Color32, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Shape, Stroke, Ui, pos2, vec2};
 use menrva_core::{
     pigment_mixture::{
         self as mix, Pigment, Units,
@@ -42,6 +44,12 @@ impl Source {
             Self::Slots { slots, .. } => [slots[0].pigment(), slots[1].pigment()],
         }
     }
+    fn receipts(&self) -> [Option<&EvaluatedSource>; 2] {
+        match self {
+            Self::Example(_) => [None, None],
+            Self::Slots { receipts, .. } => receipts.each_ref().map(Some),
+        }
+    }
     fn current(&self, mode: Mode, indices: [usize; 2], pair: Option<[&Slot; 2]>) -> bool {
         match self {
             Self::Example(_) => mode == Mode::Example,
@@ -62,79 +70,80 @@ impl Loaded {
         let study = lab::compare(input, source.pigments())?;
         Ok(Self { source, study })
     }
-    fn text(&self) -> String {
+    fn text(&self) -> Result<String, std::fmt::Error> {
         let r = &self.study;
         let i = r.input;
         let p = self.source.pigments();
         let protocol = p[0].protocol();
         let mut t = String::new();
-        writeln!(&mut t, "menrva_declared_mass_vs_volume_coefficients_v1").unwrap();
-        writeln!(&mut t,"scope\tadditive_whole_constituent_volume_KS_model_not_calibrated_mass_fit\ndensity_source\tuser_authored_whole_constituent_bulk_density_not_authenticated\n{}\n{}\nMedium/state: {}\nProtocol: {}",protocol.origin().label(),protocol.units().label(),protocol.medium_state(),protocol.method_id()).unwrap();
-        for (j, pigment) in p.iter().enumerate() {
-            writeln!(&mut t, "Constituent {}: {}", ["A", "B"][j], pigment.name()).unwrap();
-            match &self.source {
-                Source::Example(_) => writeln!(&mut t, "Original authored uniform optical control (no CSV)").unwrap(),
-                Source::Slots { receipts, .. } => t.push_str(&receipts[j].text()),
+        writeln!(&mut t, "menrva_declared_mass_vs_volume_coefficients_v1")?;
+        writeln!(
+            &mut t,
+            "scope\tadditive_whole_constituent_volume_KS_model_not_calibrated_mass_fit\ndensity_source\tuser_authored_whole_constituent_bulk_density_not_authenticated\n{}\n{}\nMedium/state: {}\nProtocol: {}",
+            protocol.origin().label(),
+            protocol.units().label(),
+            protocol.medium_state(),
+            protocol.method_id()
+        )?;
+        for ((label, pigment), receipt) in ["A", "B"].into_iter().zip(p).zip(self.source.receipts()) {
+            writeln!(&mut t, "Constituent {}: {}", label, pigment.name())?;
+            match receipt {
+                None => writeln!(&mut t, "Original authored uniform optical control (no CSV)")?,
+                Some(receipt) => t.push_str(&receipt.text()),
             }
         }
         writeln!(
             &mut t,
             "constituent\tmass_mg\tdeclared_bulk_density_mg_per_ml\tnominal_volume_ml_exact\tnominal_volume_ml_f64"
-        )
-        .unwrap();
-        for j in 0..2 {
-            writeln!(
-                &mut t,
-                "{}\t{}\t{}\t{}/{}\t{}",
-                ["A", "B"][j],
-                i.mass_mg[j],
-                i.density_mg_ml[j],
-                i.mass_mg[j],
-                i.density_mg_ml[j],
-                receipt_number(r.nominal_volume_ml[j])
-            )
-            .unwrap();
+        )?;
+        for (((label, mass), density), nominal) in
+            ["A", "B"].into_iter().zip(i.mass_mg).zip(i.density_mg_ml).zip(r.nominal_volume_ml)
+        {
+            writeln!(&mut t, "{}\t{}\t{}\t{}/{}\t{}", label, mass, density, mass, density, receipt_number(nominal))?;
         }
         writeln!(
             &mut t,
             "common_depth_milli_declared_length\t{}\ncommon_uniform_backing_permille\t{}",
             i.depth_milli, i.backing_permille
-        )
-        .unwrap();
-        writeln!(&mut t, "basis\texact_relative_part_a\texact_relative_part_b\tvolume_fraction_a\tvolume_fraction_b")
-            .unwrap();
+        )?;
+        writeln!(&mut t, "basis\texact_relative_part_a\texact_relative_part_b\tvolume_fraction_a\tvolume_fraction_b")?;
         for (basis, c) in [
             ("mass_numbers_as_volume_proxy", &r.mass_as_volume_proxy),
             ("density_converted_volume", &r.density_converted),
         ] {
             let [a, b] = c.parts.values();
             let [fa, fb] = c.parts.fractions();
-            writeln!(&mut t, "{basis}\t{a}\t{b}\t{}\t{}", receipt_number(fa), receipt_number(fb)).unwrap();
+            writeln!(&mut t, "{basis}\t{a}\t{b}\t{}\t{}", receipt_number(fa), receipt_number(fb))?;
         }
-        writeln!(&mut t,"nm\tA_K\tA_S\tB_K\tB_S\tmass_proxy_K\tmass_proxy_S\tmass_proxy_R\tmass_proxy_film_loss\tmass_proxy_backing_loss\tconverted_K\tconverted_S\tconverted_R\tconverted_film_loss\tconverted_backing_loss").unwrap();
+        writeln!(
+            &mut t,
+            "nm\tA_K\tA_S\tB_K\tB_S\tmass_proxy_K\tmass_proxy_S\tmass_proxy_R\tmass_proxy_film_loss\tmass_proxy_backing_loss\tconverted_K\tconverted_S\tconverted_R\tconverted_film_loss\tconverted_backing_loss"
+        )?;
         for (j, nm) in mix::wavelengths().into_iter().enumerate() {
-            write!(&mut t, "{nm}").unwrap();
+            write!(&mut t, "{nm}")?;
             for pigment in p {
                 let c = pigment.coefficients();
-                for v in [c.absorption()[j], c.scattering()[j]] {
-                    write!(&mut t, "\t{}", receipt_number(v)).unwrap();
+                for v in
+                    [*c.absorption().get(j).ok_or(std::fmt::Error)?, *c.scattering().get(j).ok_or(std::fmt::Error)?]
+                {
+                    write!(&mut t, "\t{}", receipt_number(v))?;
                 }
             }
             for c in [&r.mass_as_volume_proxy, &r.density_converted] {
                 let k = c.mixture.coefficients();
                 for v in [
-                    k.absorption()[j],
-                    k.scattering()[j],
-                    c.film.reflectance[j],
-                    c.film.film_absorption[j],
-                    c.film.backing_absorption[j],
+                    *k.absorption().get(j).ok_or(std::fmt::Error)?,
+                    *k.scattering().get(j).ok_or(std::fmt::Error)?,
+                    *c.film.reflectance.get(j).ok_or(std::fmt::Error)?,
+                    *c.film.film_absorption.get(j).ok_or(std::fmt::Error)?,
+                    *c.film.backing_absorption.get(j).ok_or(std::fmt::Error)?,
                 ] {
-                    write!(&mut t, "\t{}", receipt_number(v)).unwrap();
+                    write!(&mut t, "\t{}", receipt_number(v))?;
                 }
             }
             t.push('\n');
         }
-        t
+        Ok(t)
     }
 }
 
@@ -155,7 +164,7 @@ pub(super) struct BasisPanel {
     indices: [usize; 2],
     draft: Input,
     declaration: Option<Declaration>,
-    loaded: Loaded,
+    loaded: Option<Loaded>,
     notice: Option<String>,
     #[cfg(test)]
     hits: Hits,
@@ -163,15 +172,24 @@ pub(super) struct BasisPanel {
 impl Default for BasisPanel {
     fn default() -> Self {
         let input = Input::default();
-        let source = Source::Example(lab::example().expect("fixed source example")); // i18n: literal — invariant.
+        let result = lab::example().and_then(|p| Loaded::new(Source::Example(p), input));
+        Self::with_initial(input, result)
+    }
+}
+impl BasisPanel {
+    fn with_initial(input: Input, result: Result<Loaded, Error>) -> Self {
+        let (loaded, notice) = match result {
+            Ok(loaded) => (Some(loaded), None),
+            Err(error) => (None, Some(Self::error(error))),
+        };
         Self {
             enabled: false,
             mode: Mode::Example,
             indices: [0, 1],
             draft: input,
             declaration: None,
-            loaded: Loaded::new(source, input).expect("bounded concentration comparison"), // i18n: literal — invariant.
-            notice: None,
+            loaded,
+            notice,
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -184,7 +202,7 @@ impl BasisPanel {
     }
     #[cfg(test)]
     pub(super) fn fixture_study(&self) -> &Study {
-        &self.loaded.study
+        &self.loaded.as_ref().expect("admitted test study").study // i18n: literal — test diagnostic.
     }
     fn pair<'a>(&self, admitted: bool, slots: &'a [Option<Slot>; SLOTS]) -> Option<[&'a Slot; 2]> {
         if !admitted || self.indices[0] == self.indices[1] {
@@ -232,7 +250,7 @@ impl BasisPanel {
         })();
         match result {
             Ok(loaded) => {
-                self.loaded = loaded;
+                self.loaded = Some(loaded);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
@@ -269,8 +287,10 @@ impl BasisPanel {
         if self.mode == Mode::Example {
             ui.small(tr("Original virtual example: constituent A has K=S=0, B has K=0 and S=3 on all 81 bands. Densities are hypothetical, not nominated real pigments."));
         } else {
-            for (j, label) in [tr("Source slot A"), tr("Source slot B")].into_iter().enumerate() {
-                let before = self.indices[j];
+            for (j, (label, selected)) in
+                [tr("Source slot A"), tr("Source slot B")].into_iter().zip(&mut self.indices).enumerate()
+            {
+                let before = *selected;
                 let caption = slots
                     .get(before)
                     .and_then(Option::as_ref)
@@ -283,17 +303,13 @@ impl BasisPanel {
                         |ui| {
                             for (index, slot) in slots.iter().enumerate() {
                                 if let Some(slot) = slot {
-                                    ui.selectable_value(
-                                        &mut self.indices[j],
-                                        index,
-                                        format!("{} · {}", index + 1, slot.name()),
-                                    );
+                                    ui.selectable_value(selected, index, format!("{} · {}", index + 1, slot.name()));
                                 }
                             }
                         },
                     );
                 });
-                if before != self.indices[j] {
+                if before != *selected {
                     self.declaration = None;
                 }
             }
@@ -304,18 +320,21 @@ impl BasisPanel {
             }
         }
         ui.strong(tr("Declared basis and shared film (draft)"));
-        for (j, label) in [tr("Constituent A"), tr("Constituent B")].into_iter().enumerate() {
+        for (((_j, label), mass), density) in [(0, tr("Constituent A")), (1, tr("Constituent B"))]
+            .into_iter()
+            .zip(&mut self.draft.mass_mg)
+            .zip(&mut self.draft.density_mg_ml)
+        {
             ui.horizontal_wrapped(|ui| {
                 ui.label(label);
                 ui.label(tr("Mass (mg)"));
-                let _m = ui.add(egui::DragValue::new(&mut self.draft.mass_mg[j]).range(0..=lab::MAX_MASS_MG));
+                let _m = ui.add(egui::DragValue::new(mass).range(0..=lab::MAX_MASS_MG));
                 ui.label(tr("Bulk density (mg/mL)"));
-                let _d =
-                    ui.add(egui::DragValue::new(&mut self.draft.density_mg_ml[j]).range(0..=lab::MAX_DENSITY_MG_ML));
+                let _d = ui.add(egui::DragValue::new(density).range(0..=lab::MAX_DENSITY_MG_ML));
                 #[cfg(test)]
                 {
-                    self.hits.fields[2 * j] = Some(_m.id);
-                    self.hits.fields[2 * j + 1] = Some(_d.id);
+                    self.hits.fields[2 * _j] = Some(_m.id);
+                    self.hits.fields[2 * _j + 1] = Some(_d.id);
                 }
             });
         }
@@ -375,40 +394,38 @@ impl BasisPanel {
             self.evaluate(admitted, slots);
         }
         if let Some(e) = &self.notice {
-            ui.colored_label(ui.visuals().warn_fg_color, format!("{}: {e}", tr("Evaluated basis unchanged")));
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                if self.loaded.is_some() { format!("{}: {e}", tr("Evaluated basis unchanged")) } else { e.clone() },
+            );
         }
-        if self.draft != self.loaded.study.input || !self.loaded.source.current(self.mode, self.indices, candidate) {
+        let Some(loaded) = &self.loaded else { return };
+        if self.draft != loaded.study.input || !loaded.source.current(self.mode, self.indices, candidate) {
             ui.small(tr("Draft or current source changed. Chart and Copy retain the last admitted evaluated conditions; calculate again to use the new draft."));
         }
         ui.separator();
         ui.strong(tr("Evaluated concentration basis (frozen)"));
-        let loaded = &self.loaded;
         let r = &loaded.study;
         let i = r.input;
         let p = loaded.source.pigments();
         let protocol = p[0].protocol();
         ui.small(protocol.origin().label());
         ui.small(protocol.units().label());
-        for (j, pigment) in p.iter().enumerate() {
-            ui.strong([tr("Evaluated constituent A"), tr("Evaluated constituent B")][j]);
+        let constituents = [tr("Evaluated constituent A"), tr("Evaluated constituent B")]
+            .into_iter()
+            .zip(p)
+            .zip(loaded.source.receipts())
+            .zip(i.mass_mg)
+            .zip(i.density_mg_ml)
+            .zip(r.nominal_volume_ml);
+        for (((((label, pigment), receipt), mass), density), nominal) in constituents {
+            ui.strong(label);
             ui.small(pigment.name());
-            if let Source::Slots { receipts, .. } = &loaded.source {
-                receipts[j].show(ui);
+            if let Some(receipt) = receipt {
+                receipt.show(ui);
             }
-            ui.monospace(format!(
-                "{} {} mg · {} {} mg/mL",
-                tr("Mass"),
-                i.mass_mg[j],
-                tr("Declared bulk density"),
-                i.density_mg_ml[j]
-            ));
-            ui.monospace(format!(
-                "{} {}/{} mL ≈ {:.8e} mL",
-                tr("Nominal volume"),
-                i.mass_mg[j],
-                i.density_mg_ml[j],
-                r.nominal_volume_ml[j]
-            ));
+            ui.monospace(format!("{} {} mg · {} {} mg/mL", tr("Mass"), mass, tr("Declared bulk density"), density));
+            ui.monospace(format!("{} {}/{} mL ≈ {:.8e} mL", tr("Nominal volume"), mass, density, nominal));
         }
         ui.monospace(format!(
             "{} {}/1000 · {} {}/1000",
@@ -447,7 +464,12 @@ impl BasisPanel {
             self.hits.copy = Some(copy.rect);
         }
         if copy.clicked() {
-            ui.ctx().copy_text(loaded.text());
+            match loaded.text() {
+                Ok(text) => ui.ctx().copy_text(text),
+                Err(error) => {
+                    ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+                }
+            }
         }
         ui.small(tr("Constituent volumes are assumed additive; concentrations, binder content, packing, oil absorption, interactions and empirical coefficient fits can invalidate that assumption for real paint. Dichter's particular opaque paint study refit coefficients for each concentration proxy and did not find a significant improvement from density normalization. This controlled comparison does not establish which basis is more accurate for a real paint. No material or color is applied."));
         ui.hyperlink_to(
@@ -610,7 +632,10 @@ mod tests {
         let out = n.frame(vec![]);
         let p = paths(&out);
         assert_eq!(p[0].points, p[1].points);
-        assert_eq!(n.panel.loaded.study.mass_as_volume_proxy, n.panel.loaded.study.density_converted);
+        assert_eq!(
+            n.panel.loaded.as_ref().unwrap().study.mass_as_volume_proxy,
+            n.panel.loaded.as_ref().unwrap().study.density_converted
+        );
         n.set(3, 0);
         n.run();
         assert!(n.panel.notice.is_some());
@@ -645,7 +670,7 @@ mod tests {
         let _ = n.click(n.panel.hits.slots.unwrap());
         n.run();
         assert!(n.panel.notice.is_some());
-        assert!(matches!(&n.panel.loaded.source, Source::Example(_)));
+        assert!(matches!(&n.panel.loaded.as_ref().unwrap().source, Source::Example(_)));
         let _ = n.click(n.panel.hits.confirm.unwrap());
         n.run();
         assert!(n.panel.notice.is_none());
@@ -653,7 +678,7 @@ mod tests {
         let sha_a = "378755005a7be8d5ceb7d45ad2f2f60ea40e243ccf566e367b771420c35aa364";
         let sha_b = "f3fbb9c30f582f0c83c2868d36c4e8693c012c4b710640c66adcd34401415df7";
         assert!(first.contains(sha_a));
-        let optical = n.panel.loaded.study.clone();
+        let optical = n.panel.loaded.as_ref().unwrap().study.clone();
         // New raw source under identical label, protocol and numeric K/S:
         // old declaration must no longer allow calculation.
         n.slots[0] = Some(Slot::csv("Same.csv", p.clone(), b.as_bytes()).unwrap());
@@ -662,12 +687,12 @@ mod tests {
         n.run();
         assert!(n.panel.notice.is_some());
         assert_eq!(n.copy(), first);
-        assert_eq!(n.panel.loaded.study, optical);
+        assert_eq!(n.panel.loaded.as_ref().unwrap().study, optical);
         let _ = n.click(n.panel.hits.confirm.unwrap());
         n.run();
         let second = n.copy();
         assert!(second.contains(sha_b) && !second.contains(sha_a));
-        assert_eq!(n.panel.loaded.study, optical);
+        assert_eq!(n.panel.loaded.as_ref().unwrap().study, optical);
         // Editing the declared density also invalidates the old declaration.
         n.set(3, 1500);
         assert!(n.panel.declaration.is_none());
@@ -680,5 +705,34 @@ mod tests {
         n.admitted = false;
         let _ = n.frame(vec![]);
         assert!(n.panel.declaration.is_none());
+    }
+
+    #[test]
+    fn default_failure_recovery_retention() {
+        let i = Input::default();
+        let p = BasisPanel::default();
+        let expected = Loaded::new(Source::Example(lab::example().unwrap()), i).unwrap();
+        assert_eq!(p.loaded.as_ref().unwrap().study, expected.study);
+        assert_eq!(p.loaded.as_ref().unwrap().text().unwrap(), expected.text().unwrap());
+        assert!(p.notice.is_none());
+        let mut q = BasisPanel::with_initial(i, Err(Error::Mass));
+        assert!(q.loaded.is_none());
+        assert_eq!(q.notice, Some(BasisPanel::error(Error::Mass)));
+        let slots = [None, None, None, None];
+        q.enabled = true;
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| q.show(ui, true, &slots));
+        assert!(q.hits.evaluate.is_some() && q.hits.copy.is_none());
+        q.draft.mass_mg = [0, 0];
+        q.evaluate(true, &slots);
+        assert!(q.loaded.is_none());
+        q.draft = i;
+        q.evaluate(true, &slots);
+        assert_eq!(q.loaded.as_ref().unwrap().text().unwrap(), expected.text().unwrap());
+        assert!(q.notice.is_none());
+        q.draft.density_mg_ml[0] = 0;
+        q.evaluate(true, &slots);
+        assert!(q.notice.is_some());
+        assert_eq!(q.loaded.as_ref().unwrap().text().unwrap(), expected.text().unwrap());
     }
 }

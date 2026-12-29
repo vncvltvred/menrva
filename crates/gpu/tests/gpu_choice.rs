@@ -8,6 +8,7 @@ use menrva_gpu::{Gpu, GpuMemory, wgpu};
 #[test]
 #[ignore = "adapter report for CI"]
 fn report_headless_adapter() {
+    let require_software = std::env::var_os("PROCRAFT_REQUIRE_SOFTWARE_VULKAN").is_some();
     match Gpu::headless() {
         Ok(gpu) => {
             let info = gpu.adapter.get_info();
@@ -15,8 +16,16 @@ fn report_headless_adapter() {
                 "Headless adapter: {} ({:?}, {:?}), {} {}",
                 info.name, info.backend, info.device_type, info.driver, info.driver_info
             );
+            if require_software {
+                assert_eq!(info.backend, wgpu::Backend::Vulkan, "CI requires a real Vulkan device");
+                assert_eq!(info.device_type, wgpu::DeviceType::Cpu, "CI requires the software GPU");
+                assert_eq!(gpu.errors(), 0, "fresh CI device must have no validation errors");
+            }
         }
-        Err(error) => println!("No headless adapter: {error}"),
+        Err(error) => {
+            println!("No headless adapter: {error}");
+            assert!(!require_software, "CI software Vulkan device is unavailable: {error}");
+        }
     }
 }
 

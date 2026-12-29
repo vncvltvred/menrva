@@ -601,29 +601,23 @@ impl Layer {
                 continue;
             }
             let total = accum.total();
-            for channel in 0..CHANNELS {
-                let due = cohort
-                    .phase
-                    .target(total[channel], cohort.phase.fixed[channel], q)?
-                    .checked_sub(accum.fixed[channel])
-                    .ok_or(Error::Custody)?;
+            for (channel, (((total, base), (mobile, fixed)), gain)) in total
+                .into_iter()
+                .zip(cohort.phase.fixed)
+                .zip(accum.mobile.iter_mut().zip(&mut accum.fixed))
+                .zip(&mut receipt.fixed_gain)
+                .enumerate()
+            {
+                let due = cohort.phase.target(total, base, q)?.checked_sub(*fixed).ok_or(Error::Custody)?;
                 if due == 0 {
                     continue;
                 }
                 // Per-channel deadlines use actual mobile+fixed quantities.
                 // This cannot borrow from another channel or old fixed stock.
-                apportion_fixed(
-                    &mut staged.fragments,
-                    indices,
-                    channel,
-                    due,
-                    accum.mobile[channel],
-                    w,
-                    &mut receipt.dirty,
-                )?;
-                accum.mobile[channel] = accum.mobile[channel].checked_sub(due).ok_or(Error::Custody)?;
-                accum.fixed[channel] = accum.fixed[channel].checked_add(due).ok_or(Error::Custody)?;
-                receipt.fixed_gain[channel] = receipt.fixed_gain[channel].checked_add(due).ok_or(Error::Custody)?;
+                apportion_fixed(&mut staged.fragments, indices, channel, due, *mobile, w, &mut receipt.dirty)?;
+                *mobile = mobile.checked_sub(due).ok_or(Error::Custody)?;
+                *fixed = fixed.checked_add(due).ok_or(Error::Custody)?;
+                *gain = gain.checked_add(due).ok_or(Error::Custody)?;
             }
         }
         staged.clock = end;
@@ -1023,7 +1017,7 @@ const FIXED_DEADLINE_LAST: u64 = 2 * FIXED_DEADLINE_SCALE;
 fn fixed_units_through(m: u16, f: u16, key: u64) -> u64 {
     let total = u64::from(m) + u64::from(f);
     // 2*k-1 <= floor(key*total/2^32). The product fits within 49 bits.
-    let max_k = (key * total / FIXED_DEADLINE_SCALE + 1) / 2;
+    let max_k = (key * total / FIXED_DEADLINE_SCALE).div_ceil(2);
     max_k.saturating_sub(u64::from(f)).min(u64::from(m))
 }
 
@@ -1064,7 +1058,11 @@ fn apportion_fixed(
             for &at in indices {
                 let p = fragments.get(at).ok_or(Error::Custody)?;
                 n = n
-                    .checked_add(fixed_units_through(p.mobile[channel], p.fixed[channel], key))
+                    .checked_add(fixed_units_through(
+                        *p.mobile.get(channel).ok_or(Error::Custody)?,
+                        *p.fixed.get(channel).ok_or(Error::Custody)?,
+                        key,
+                    ))
                     .ok_or(Error::Custody)?;
                 if n >= need {
                     break;
@@ -1082,8 +1080,8 @@ fn apportion_fixed(
     let mut assigned = 0u64;
     for &at in indices {
         let p = fragments.get_mut(at).ok_or(Error::Custody)?;
-        let m = p.mobile[channel];
-        let f = p.fixed[channel];
+        let m = *p.mobile.get(channel).ok_or(Error::Custody)?;
+        let f = *p.fixed.get(channel).ok_or(Error::Custody)?;
         let below = fixed_units_through(m, f, low);
         let at_key = fixed_units_through(m, f, high).checked_sub(below).ok_or(Error::Custody)?;
         if at_key > 1 {
@@ -1096,8 +1094,8 @@ fn apportion_fixed(
             continue;
         }
         let gain = u16::try_from(n).map_err(|_| Error::Custody)?;
-        p.mobile[channel] = m.checked_sub(gain).ok_or(Error::Custody)?;
-        p.fixed[channel] = f.checked_add(gain).ok_or(Error::Custody)?;
+        *p.mobile.get_mut(channel).ok_or(Error::Custody)? = m.checked_sub(gain).ok_or(Error::Custody)?;
+        *p.fixed.get_mut(channel).ok_or(Error::Custody)? = f.checked_add(gain).ok_or(Error::Custody)?;
         assigned = assigned.checked_add(n).ok_or(Error::Custody)?;
         mark(dirty, p.cell % width, p.cell / width);
     }

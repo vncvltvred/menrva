@@ -771,7 +771,7 @@ final class GalleryModel {
     /// How far (quarter turns clockwise) the screen is turned from upright now: a new canvas is
     /// made so (its brushes' shapes lie as the upright screen has them).
     private static func screenTurns() -> UInt32 {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let scene = menrvaApplicationScene()
         switch scene?.interfaceOrientation {
         case .landscapeRight: return 3
         case .landscapeLeft: return 1

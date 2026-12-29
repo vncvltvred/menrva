@@ -597,11 +597,11 @@ fn native_cardinal_face_quotas_exact_mixture_age_and_shifted_tile_halo() {
 }
 
 #[test]
-fn native_full_setting_dry_mobile_relief_at_both_tile_seams_equals_independent_windows() {
+fn native_full_setting_dry_mobile_relief_at_both_tile_seams_equals_independent_windows() -> Result<(), Error> {
     let extent = Extent::new(261, 261).unwrap();
     let (w, h) = extent.size();
     let cell = |x: usize, y: usize| -> Cell {
-        if (x + 2 * y) % 11 == 0 {
+        if (x + 2 * y).is_multiple_of(11) {
             return Cell::default();
         }
         let k = ((x * 3 + y * 7) % 17) as u32;
@@ -610,7 +610,8 @@ fn native_full_setting_dry_mobile_relief_at_both_tile_seams_equals_independent_w
         Cell::new(m, f).unwrap()
     };
     let mut raw = planes::empty_full(extent);
-    for r in tiles(extent) {
+    for tile in tiles(extent) {
+        let r = tile?;
         let (x, y, rw, rh) = r.xywh();
         let data = (0..rh as usize)
             .flat_map(|j| (0..rw as usize).map(move |i| cell(x as usize + i, y as usize + j)))
@@ -618,7 +619,7 @@ fn native_full_setting_dry_mobile_relief_at_both_tile_seams_equals_independent_w
         let film = Film::from_cells(rw as usize, rh as usize, data).unwrap();
         let region = Region::of_film(r, &film).unwrap();
         for (dst, src) in raw.iter_mut().zip(region.planes()) {
-            patch_rows(w, dst, r, src);
+            patch_rows(w, dst, render_rect(r), src)?;
         }
     }
     let saved = raw.clone();
@@ -667,6 +668,7 @@ fn native_full_setting_dry_mobile_relief_at_both_tile_seams_equals_independent_w
             assert_eq!(Some(*c), settled(region.rect.x + i % region.rect.w, region.rect.y + i / region.rect.w));
         }
     }
+    Ok(())
 }
 
 // Real ordinary source read and witnessed GPU material transaction. Supply

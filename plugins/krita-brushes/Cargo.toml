@@ -4,7 +4,7 @@ version = "2.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A plugin for Menrva: Krita's brush presets and bundles, drawn as Krita draws them"
+description = "A plugin for ProCraft: Krita's brush presets and bundles, drawn as Krita draws them"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

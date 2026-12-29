@@ -240,9 +240,10 @@ fn spectral_point(
     let mut a = [0.; N];
     let mut b = [0.; N];
     let g = f64::from(input.light_permille) / 1000.;
-    for (j, (a, b)) in a.iter_mut().zip(&mut b).enumerate() {
+    let coefficients = c.absorption().iter().zip(c.scattering());
+    for ((a, b), (&absorption, &scattering)) in a.iter_mut().zip(&mut b).zip(coefficients) {
         // One slab per band, identical model condition on both supports.
-        let band = super::slab(c.absorption()[j], c.scattering()[j], f64::from(d) / 1000.)?;
+        let band = super::slab(absorption, scattering, f64::from(d) / 1000.)?;
         *a = super::backed(band, 0.)?.reflected;
         *b = super::backed(band, g)?.reflected;
     }

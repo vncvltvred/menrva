@@ -1,6 +1,8 @@
 //! Detached surface-tension-gradient study. True area-weighted states are
 //! local virtual fields; no painting, brush, actual layer or file owner.
-use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Stroke, Ui, pos2, vec2};
 use menrva_core::{
     paint_film_lab::marangoni::{self as lab, Field, Geometry, Rates, Study},
     tr,
@@ -89,7 +91,32 @@ impl Draft {
         Rates { marangoni: 0, ..self.rates }
     }
 }
-pub(super) struct MarangoniPanel {
+/// The built-in example is admitted by the same checked core constructor as user drafts.
+pub(super) struct MarangoniPanel(Result<LoadedMarangoniPanel, lab::Error>);
+
+impl Default for MarangoniPanel {
+    fn default() -> Self {
+        Self(LoadedMarangoniPanel::try_new())
+    }
+}
+
+impl MarangoniPanel {
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        match &mut self.0 {
+            Ok(panel) => panel.show(ui),
+            Err(error) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn evidence(&self) -> (Field, Rates, Study, Study) {
+        self.0.as_ref().unwrap().evidence()
+    }
+}
+
+struct LoadedMarangoniPanel {
     draft: Draft,
     loaded: Draft,
     initial: Field,
@@ -107,13 +134,13 @@ pub(super) struct MarangoniPanel {
     #[cfg(test)]
     reset_rect: Option<Rect>,
 }
-impl Default for MarangoniPanel {
-    fn default() -> Self {
+impl LoadedMarangoniPanel {
+    fn try_new() -> Result<Self, lab::Error> {
         let draft = Draft::default();
-        let initial = draft.seed().expect("bounded default surface study");
-        let study = initial.replay(draft.rates, 0).expect("admitted default replay");
-        let diffusion = initial.replay(draft.diffusion_only(), 0).expect("admitted default comparison");
-        Self {
+        let initial = draft.seed()?;
+        let study = initial.replay(draft.rates, 0)?;
+        let diffusion = initial.replay(draft.diffusion_only(), 0)?;
+        Ok(Self {
             draft,
             loaded: draft,
             initial,
@@ -130,10 +157,10 @@ impl Default for MarangoniPanel {
             previous_rect: None,
             #[cfg(test)]
             reset_rect: None,
-        }
+        })
     }
 }
-impl MarangoniPanel {
+impl LoadedMarangoniPanel {
     fn load(&mut self) {
         let result = (|| {
             let seed = self.draft.seed()?;
@@ -169,10 +196,10 @@ impl MarangoniPanel {
         }
     }
     #[cfg(test)]
-    pub(super) fn evidence(&self) -> (Field, Rates, Study, Study) {
+    fn evidence(&self) -> (Field, Rates, Study, Study) {
         (self.initial.clone(), self.loaded.rates, self.study.clone(), self.diffusion.clone())
     }
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Surface-tension gradient · ridge"));
         ui.small(tr("A closed virtual film with separate finite volume and areal surface tracer. Higher tracer density lowers a bounded virtual surface-tension index; its gradient may move the film and the surface marker in the same direction. Diffusion alone moves only the tracer. This is not measured paint, pigment mixing, physical time, or a calibrated thin-film solver."));
         ui.separator();
@@ -362,25 +389,28 @@ impl MarangoniPanel {
     }
 }
 
-fn profile(ui: &mut Ui, label: &str, p: &MarangoniPanel, tracer: bool) {
+fn profile(ui: &mut Ui, label: &str, p: &LoadedMarangoniPanel, tracer: bool) {
     ui.label(label);
     let n = p.initial.cells().len();
+    if n == 0 || p.study.after.cells().len() != n || p.diffusion.after.cells().len() != n {
+        return;
+    }
     let width = ui.available_width().clamp(1., 560.);
     let (r, response) = ui.allocate_exact_size(vec2(width, 96.), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(r, 0., ui.visuals().extreme_bg_color);
     let pos = |i: usize, f: &Field| {
-        let sample = f.sample(i).expect("matched study profile");
+        let sample = f.sample(i)?;
         let value = if tracer { sample.concentration() } else { sample.height() };
-        pos2(
+        Some(pos2(
             r.left() + r.width() * (i as f32 + 0.5) / n as f32,
             r.bottom() - r.height() * (value / f64::from(lab::ONE)) as f32,
-        )
+        ))
     };
     for (field, color) in [(&p.initial, LOADED), (&p.diffusion.after, DIFFUSION), (&p.study.after, MAIN)] {
-        let mut previous = pos(0, field);
+        let Some(mut previous) = pos(0, field) else { return };
         for i in 1..n {
-            let next = pos(i, field);
+            let Some(next) = pos(i, field) else { return };
             painter.line_segment([previous, next], Stroke::new(1.8, color));
             previous = next;
         }
@@ -388,9 +418,10 @@ fn profile(ui: &mut Ui, label: &str, p: &MarangoniPanel, tracer: bool) {
     if let Some(at) = response.hover_pos() {
         let i = (((at.x - r.left()) / r.width()).clamp(0., 1.) * n as f32).floor() as usize;
         let i = i.min(n - 1);
-        let a = p.initial.sample(i).unwrap();
-        let b = p.study.after.sample(i).unwrap();
-        let d = p.diffusion.after.sample(i).unwrap();
+        let (Some(a), Some(b), Some(d)) = (p.initial.sample(i), p.study.after.sample(i), p.diffusion.after.sample(i))
+        else {
+            return;
+        };
         let measure = |s: lab::Sample| {
             format!(
                 "{} {}/{} ({:.3}) · {} {}/{} ({:.3})",
@@ -444,11 +475,11 @@ mod tests {
     use super::*;
     #[test]
     fn native_surface_study_load_replay_comparison_invalid_draft_and_idle() {
-        let mut panel = MarangoniPanel::default();
+        let mut panel = LoadedMarangoniPanel::try_new().unwrap();
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820., 1400.));
         let mut now = 0.;
-        let mut run = |p: &mut MarangoniPanel, events: Vec<egui::Event>| {
+        let mut run = |p: &mut LoadedMarangoniPanel, events: Vec<egui::Event>| {
             now += 1. / 60.;
             let mut out = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
@@ -459,9 +490,9 @@ mod tests {
         };
         run(&mut panel, vec![]);
         let original = panel.evidence();
-        let click = |p: &mut MarangoniPanel,
-                     which: fn(&MarangoniPanel) -> Option<Rect>,
-                     run: &mut dyn FnMut(&mut MarangoniPanel, Vec<egui::Event>)| {
+        let click = |p: &mut LoadedMarangoniPanel,
+                     which: fn(&LoadedMarangoniPanel) -> Option<Rect>,
+                     run: &mut dyn FnMut(&mut LoadedMarangoniPanel, Vec<egui::Event>)| {
             let at = which(p).unwrap().center();
             let pointer = |pressed| egui::Event::PointerButton {
                 pos: at,

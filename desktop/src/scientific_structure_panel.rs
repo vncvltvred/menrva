@@ -169,10 +169,10 @@ impl StructurePanel {
             ui.add(egui::DragValue::new(&mut self.options.min_chroma).range(0.0001..=1.).speed(0.005).max_decimals(4));
         });
         let key = Key { stamp: snapshot.stamp.clone(), analysis, options: self.options };
-        if let Some(read) = &mut self.reading {
-            if read.key.stamp != key.stamp {
-                read.retired = true;
-            }
+        if let Some(read) = &mut self.reading
+            && read.key.stamp != key.stamp
+        {
+            read.retired = true;
         }
         // Never display an old report under changed source identity, ROI,
         // alpha/band input or threshold controls.
@@ -258,10 +258,10 @@ impl StructurePanel {
                 };
                 ui.small(tr("False colors identify connected component IDs only; category is the value interval or quantized a,b bin. Transparent samples are absent. Click a region in the map to inspect its exact ID."));
                 let (rect, response) = picture(ui, tex, Sense::click());
-                if response.clicked() {
-                    if let Some(p) = response.interact_pointer_pos() {
-                        self.selected = at(map, r, rect, p);
-                    }
+                if response.clicked()
+                    && let Some(p) = response.interact_pointer_pos()
+                {
+                    self.selected = at(map, r, rect, p);
                 }
                 if let Some(m) = self.selected.and_then(|id| mass(map, id)) {
                     ui.strong(tr("Selected component"));
@@ -407,7 +407,7 @@ fn textures(ctx: &Context, report: &StructureReport) -> (TextureHandle, TextureH
 }
 fn picture(ui: &mut Ui, t: &TextureHandle, sense: Sense) -> (Rect, egui::Response) {
     let [w, h] = t.size();
-    let scale = (ui.available_width().min(760.).max(1.) / w.max(1) as f32).min(330. / h.max(1) as f32);
+    let scale = (ui.available_width().clamp(1., 760.) / w.max(1) as f32).min(330. / h.max(1) as f32);
     let (rect, response) = ui.allocate_exact_size(vec2(w as f32 * scale, h as f32 * scale), sense);
     ui.painter().rect_filled(rect, 0., ui.visuals().extreme_bg_color);
     ui.painter().image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), Color32::WHITE);
@@ -546,7 +546,7 @@ mod tests {
         assert_eq!(ready.work.report.value.labels, [1, 2, 0, 3]);
         assert_eq!(ready.key.stamp, snapshot.stamp);
         assert_eq!((session.edits(), session.reference_picture()), before);
-        put(vec![255, 255, 255, 255].repeat(4));
+        put([255, 255, 255, 255].repeat(4));
         let changed = Arc::new(session.scientific_snapshot(origin).unwrap());
         assert_ne!(changed.stamp, snapshot.stamp);
         let _ = frame(&mut panel, &changed, vec![]);

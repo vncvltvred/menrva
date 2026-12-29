@@ -105,7 +105,7 @@ fn hvc_text(h: Hvc) -> String {
     let hue = h.hue.map_or("neutral (no H)".into(), coordinate_text);
     format!("H {hue} · V {} · C {}", coordinate_text(h.value), coordinate_text(h.chroma))
 }
-fn report(e: &Estimate) -> String {
+fn report(e: &Estimate) -> Option<String> {
     let mut lines = vec![
         format!(
             "{}\n{}",
@@ -126,23 +126,24 @@ fn report(e: &Estimate) -> String {
         format!("Source value planes V{} and V{}", e.value_bracket[0], e.value_bracket[1]),
     ];
     if let Some(id) = e.exact_source {
-        lines.push(format!("Exact source ID {id}: {}", notation(&chips()[id])));
+        lines.push(format!("Exact source ID {id}: {}", notation(chips().get(id)?)));
     } else {
-        let names = e.vertices.map(|id| {
-            id.and_then(|i| chips().get(i).map(notation)).unwrap_or_else(|| "synthetic neutral pole".to_owned())
+        let [a, b, c, d, e, f] = e.vertices.map(|id| match id {
+            Some(i) => chips().get(i).map(notation),
+            None => Some("synthetic neutral pole".to_owned()),
         });
-        lines.push(format!("Lower plane vertices: {}", names[..3].join(" · ")));
-        lines.push(format!("Upper plane vertices: {}", names[3..].join(" · ")));
+        lines.push(format!("Lower plane vertices: {}", [a?, b?, c?].join(" · ")));
+        lines.push(format!("Upper plane vertices: {}", [d?, e?, f?].join(" · ")));
     }
-    lines.join("\n")
+    Some(lines.join("\n"))
 }
-fn map_report(m: &ChromaMap) -> String {
-    format!(
+fn map_report(m: &ChromaMap) -> Option<String> {
+    Some(format!(
         "Highest reachable same H/V sRGB boundary (continuous local model)\n{}\nReduced chroma by {:.10}\n{}",
         hvc_text(m.mapped.hvc),
         m.removed,
-        report(&m.mapped)
-    )
+        report(&m.mapped)?
+    ))
 }
 impl EstimateState {
     fn refused(&self) -> bool {
@@ -155,7 +156,10 @@ impl EstimateState {
         }
     }
     fn hvc_input(&mut self, ui: &mut Ui, i: usize, name: &str) -> bool {
-        let (_r, changed) = input(ui, name, &mut self.hvc[i], &mut self.hvc_refusals[i]);
+        let Some((value, refusal)) = self.hvc.get_mut(i).zip(self.hvc_refusals.get_mut(i)) else {
+            return false;
+        };
+        let (_r, changed) = input(ui, name, value, refusal);
         #[cfg(test)]
         {
             self.hits.hvc[i] = Some(_r.rect);
@@ -167,7 +171,10 @@ impl EstimateState {
         changed
     }
     fn inverse_input(&mut self, ui: &mut Ui, i: usize, name: &str) -> bool {
-        let (_r, changed) = input(ui, name, &mut self.xy_y[i], &mut self.xy_y_refusals[i]);
+        let Some((value, refusal)) = self.xy_y.get_mut(i).zip(self.xy_y_refusals.get_mut(i)) else {
+            return false;
+        };
+        let (_r, changed) = input(ui, name, value, refusal);
         #[cfg(test)]
         {
             self.hits.xyz[i] = Some(_r.rect);
@@ -257,7 +264,7 @@ impl EstimateState {
             }
         }
     }
-    fn to_inverse(&mut self) {
+    fn load_inverse_inputs(&mut self) {
         if self.refused() {
             return;
         }
@@ -349,16 +356,20 @@ impl EstimateState {
             return;
         }
         if let Some(e) = self.estimate {
+            let Some(text) = report(&e) else {
+                ui.label(menrva_core::tr("No tabulated references for this selection."));
+                return;
+            };
             ui.separator();
             show_hex(ui, &e);
-            ui.label(report(&e));
+            ui.label(text.as_str());
             let copy = ui.button("Copy local estimate");
             #[cfg(test)]
             {
                 self.hits.copy = Some(copy.rect);
             }
             if copy.clicked() {
-                ui.ctx().copy_text(report(&e));
+                ui.ctx().copy_text(text);
             }
             if self.mode == Direction::Forward {
                 let r = ui.button("Use this xyY for inverse study");
@@ -367,7 +378,7 @@ impl EstimateState {
                     self.hits.inverse = Some(r.rect);
                 }
                 if r.clicked() {
-                    self.to_inverse();
+                    self.load_inverse_inputs();
                     return;
                 }
             }
@@ -387,9 +398,13 @@ impl EstimateState {
             }
         }
         if let Some(m) = self.mapped {
+            let Some(text) = map_report(&m) else {
+                ui.label(menrva_core::tr("No tabulated references for this selection."));
+                return;
+            };
             ui.separator();
             show_hex(ui, &m.mapped);
-            ui.label(map_report(&m));
+            ui.label(text.as_str());
             ui.label("No clipping used for this alternative. Same H until the neutral axis (where hue is undefined), same V; not a perceptual nearest-color rendering intent.");
             let copy = ui.button("Copy boundary estimate");
             #[cfg(test)]
@@ -397,7 +412,7 @@ impl EstimateState {
                 self.hits.map_copy = Some(copy.rect);
             }
             if copy.clicked() {
-                ui.ctx().copy_text(map_report(&m));
+                ui.ctx().copy_text(text);
             }
         }
         if let Some(e) = self.error {
@@ -408,6 +423,19 @@ impl EstimateState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn estimate_report_distinguishes_missing_chips_from_neutral_vertices() {
+        let mut sample = forward(Hvc { hue: Some(0.), value: 1., chroma: 12. }).unwrap();
+        assert!(sample.exact_source.is_some() && report(&sample).is_some());
+        sample.exact_source = Some(usize::MAX);
+        assert!(report(&sample).is_none());
+        sample.exact_source = None;
+        sample.vertices = [None; 6];
+        assert!(report(&sample).unwrap().contains("synthetic neutral pole"));
+        sample.vertices[5] = Some(usize::MAX);
+        assert!(report(&sample).is_none());
+    }
+
     #[test]
     fn native_local_estimate_load_neutral_model_seed_and_sparse_source_refusal() {
         use egui::{Event, Key, Modifiers, PointerButton, Shape};
@@ -640,7 +668,7 @@ mod tests {
         let mut turn = 0;
         let mut frame = |s: &mut EstimateState, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 1500.))),
                     time: Some(f64::from(turn) / 60.),
@@ -648,7 +676,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| s.show(ui, candidate),
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         let pointer = |at, pressed| {
             vec![
@@ -741,7 +771,7 @@ mod tests {
         let _ = frame(&mut s, vec![Event::Paste(valid)]);
         assert!(!s.refused());
         let out = click!(s.hits.copy);
-        let expected = report(&two);
+        let expected = report(&two).unwrap();
         assert!(
             out.platform_output
                 .commands
@@ -790,7 +820,7 @@ mod tests {
         let mut turn = 0;
         let mut frame = |s: &mut EstimateState, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 1500.))),
                     time: Some(f64::from(turn) / 60.),
@@ -798,7 +828,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| s.show(ui, candidate),
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         let pointer = |at, pressed| {
             vec![
@@ -869,7 +901,7 @@ mod tests {
         let _ = click!(s.hits.convert);
         assert_eq!(s.estimate, Some(original));
         let out = click!(s.hits.copy);
-        let expected = report(&original);
+        let expected = report(&original).unwrap();
         assert!(
             out.platform_output
                 .commands
@@ -916,7 +948,7 @@ mod tests {
         let mut turn = 0;
         let mut frame = |s: &mut EstimateState, events| {
             turn += 1;
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 1500.))),
                     time: Some(f64::from(turn) / 60.),
@@ -924,7 +956,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| s.show(ui, candidate),
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         let pointer = |at, pressed| {
             vec![
@@ -988,7 +1022,7 @@ mod tests {
         assert_eq!(nearby.exact_source, None);
         assert_eq!(nearby.xy_y, literal.xy_y);
         assert_eq!(nearby.rgb, literal.rgb);
-        let expected = report(&nearby);
+        let expected = report(&nearby).unwrap();
         assert!(expected.contains("Local numerical estimate — not an atlas chip"));
         assert!(expected.contains(&format!("H {}", coordinate_text(f64::from_bits(1)))));
         assert!(!expected.contains("Exact source ID") && !expected.contains("H 0.00000000"));
@@ -1013,7 +1047,7 @@ mod tests {
         assert_eq!(chromatic.exact_source, None);
         assert_eq!(chromatic.hvc.hue, Some(0.));
         assert_eq!(chromatic.hvc.chroma.to_bits(), 1);
-        assert!(report(&chromatic).contains(&format!("C {}", coordinate_text(f64::from_bits(1)))));
+        assert!(report(&chromatic).unwrap().contains(&format!("C {}", coordinate_text(f64::from_bits(1)))));
         // The genuine source atlas row is untouched by every numerical
         // construction, including the legal 100 alias and rounded-code match.
         assert_eq!(source_metrics(seam), Some(source));

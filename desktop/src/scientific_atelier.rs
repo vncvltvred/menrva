@@ -138,10 +138,12 @@ fn equal_cuts(n: u32) -> Vec<f32> {
 /// not multiplication by a rounded reciprocal.
 const fn equal_cuts_array<const N: usize>() -> [f32; N] {
     let mut cuts = [0.; N];
+    let mut remaining = cuts.as_mut_slice();
     let mut i = 0;
-    while i < N {
-        cuts[i] = (i + 1) as f32 / (N + 1) as f32;
+    while let Some((cut, rest)) = remaining.split_first_mut() {
+        *cut = (i + 1) as f32 / (N + 1) as f32;
         i += 1;
+        remaining = rest;
     }
     cuts
 }
@@ -253,10 +255,11 @@ fn compute_with_full<const REUSE: bool>(
     // report already owns the exact base summary for this same rectangle.
     // A failed full report is not an answer for a potentially valid subset.
     let summary = |r: RegionBox| {
-        if REUSE && r == whole {
-            if let Ok(report) = &full {
-                return Ok(analysis::RegionSummary { included: report.included, contrasts: report.contrasts });
-            }
+        if REUSE
+            && r == whole
+            && let Ok(report) = &full
+        {
+            return Ok(analysis::RegionSummary { included: report.included, contrasts: report.contrasts });
         }
         #[cfg(test)]
         REGION_SUMMARY_ADMISSIONS.with(|probe| {
@@ -662,10 +665,10 @@ impl Atelier {
         // occurs unless the exact source actually changed or Refresh is used.
         if self.last_probe.elapsed() >= Duration::from_millis(250) {
             self.last_probe = Instant::now();
-            if let Some(snapshot) = &self.snapshot {
-                if session.scientific_stamp(self.source).ok().as_ref() != Some(&snapshot.stamp) {
-                    self.queue(true);
-                }
+            if let Some(snapshot) = &self.snapshot
+                && session.scientific_stamp(self.source).ok().as_ref() != Some(&snapshot.stamp)
+            {
+                self.queue(true);
             }
         }
         if self.queued && Instant::now() >= self.next_try && self.tab.uses_snapshot() {
@@ -927,7 +930,9 @@ impl Atelier {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Linear-Y intervals (not Munsell value)"));
-            for (_slot, (n, fixed)) in INTERVAL_PRESETS.into_iter().enumerate() {
+            #[cfg(test)]
+            let mut slots = 0..INTERVAL_PRESETS.len();
+            for (n, fixed) in INTERVAL_PRESETS {
                 let cuts = if BORROWED {
                     std::borrow::Cow::Borrowed(fixed)
                 } else {
@@ -944,7 +949,7 @@ impl Atelier {
                 #[cfg(test)]
                 PRESET_WORK.with(|probe| {
                     if let Some(mut work) = probe.get() {
-                        work.controls[_slot] = Some((response.id, response.rect));
+                        work.controls[slots.next().unwrap()] = Some((response.id, response.rect));
                         if BORROWED && response.clicked() {
                             work.vectors += 1;
                         }
@@ -961,11 +966,11 @@ impl Atelier {
             ui.label(tr("Custom internal cuts"));
             ui.add(egui::TextEdit::singleline(&mut self.custom).desired_width(190.).char_limit(160));
             let cuts = custom_cuts(&self.custom);
-            if ui.add_enabled(cuts.is_some(), egui::Button::new(tr("Apply cuts"))).clicked() {
-                if let Some(cuts) = cuts {
-                    self.config.cuts = cuts;
-                    self.queue(false);
-                }
+            if ui.add_enabled(cuts.is_some(), egui::Button::new(tr("Apply cuts"))).clicked()
+                && let Some(cuts) = cuts
+            {
+                self.config.cuts = cuts;
+                self.queue(false);
             }
         });
     }
@@ -1100,10 +1105,10 @@ impl Atelier {
         };
         mark(ui.painter(), a, "A", Color32::from_rgb(248, 190, 93));
         mark(ui.painter(), b, "B", Color32::from_rgb(108, 218, 242));
-        if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                self.drag = Some(Drag { start: pos, end: pos });
-            }
+        if response.drag_started()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            self.drag = Some(Drag { start: pos, end: pos });
         }
         if let Some(drag) = &mut self.drag {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -1278,7 +1283,7 @@ fn picture(ui: &mut Ui, t: &TextureHandle, max_w: f32, max_h: f32, sense: Sense)
     (rect, response)
 }
 fn histogram(ui: &mut Ui, weights: &[u64; 256]) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(700.).max(1.), 100.), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(1., 700.), 100.), Sense::hover());
     let max = weights.iter().copied().max().unwrap_or(0).max(1) as f32;
     let ink = ui.visuals().text_color();
     for (i, &weight) in weights.iter().enumerate() {
@@ -1458,7 +1463,7 @@ mod tests {
         // path without requiring GPU capture. This copy is not an export receipt.
         let mut premult = source.clone();
         premult.encoding = Encoding::SrgbPremultipliedRgba8;
-        for p in premult.pixels.rgba.chunks_exact_mut(4) {
+        for p in premult.pixels.rgba.as_chunks_mut::<4>().0 {
             let alpha = p[3] as u16;
             for code in &mut p[..3] {
                 *code = ((u16::from(*code) * alpha + 127) / 255) as u8;
@@ -1850,7 +1855,7 @@ mod tests {
             let ids = match tab {
                 Tab::Ground => a.ground.fixture_texture_ids(),
                 Tab::Structure => a.structure.fixture_texture_ids(),
-                _ => unreachable!(),
+                _ => panic!("not a source-owned scientific child"),
             };
             if !ids.is_empty() {
                 return ids;

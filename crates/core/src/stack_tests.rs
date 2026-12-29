@@ -57,14 +57,58 @@ fn picture(w: u32, h: u32) -> ThumbnailImage {
 fn the_sessions_state_is_small_enough_to_move() {
     let state = std::mem::size_of::<State>();
     let shared = std::mem::size_of::<crate::Shared>();
-    // (it holds two brushes by value, the studio's and the one for an empty library)
+    // The cold fallback and an open studio's owned snapshot are boxed; a brush's size is
+    // reported for comparison, not as an inline member of State.
     let brush = std::mem::size_of::<menrva_engine::brush::Brush>();
     println!(
-        "the session's state: {state} bytes ({:.1} KB), a brush {brush} of them twice; all it shares: {shared} bytes",
+        "the session's state: {state} bytes ({:.1} KB), one brush {brush} bytes (boxed fallback and studio); all it shares: {shared} bytes",
         state as f64 / 1024.0
     );
     assert!(state <= STATE_MOST, "the state takes {state} bytes, more than {STATE_MOST}");
     assert!(shared <= STATE_MOST + 4096, "the shared part takes {shared} bytes");
+}
+
+#[test]
+fn cold_brush_owners_keep_fallback_and_studio_cancel_and_keep() {
+    // No GPU or saved artwork needed. The optional snapshot is absent for
+    // an ordinary session, retained across a second Begin, then retired
+    // for both Cancel and Keep.
+    let s = CanvasSession::new(32, 32);
+    let fallback = {
+        let st = s.shared.lock();
+        assert!(st.studio.is_none());
+        std::ptr::from_ref(st.fallback.as_ref())
+    };
+    let before = s.studio_begin();
+    let snapshot = {
+        let st = s.shared.lock();
+        std::ptr::from_ref(st.studio.as_ref().unwrap().1.as_ref())
+    };
+    let renamed = "Synthetic cold studio edit".to_owned();
+    assert_eq!(s.set_studio_name(renamed.clone()), renamed);
+    s.studio_begin();
+    {
+        let st = s.shared.lock();
+        assert!(std::ptr::eq(st.studio.as_ref().unwrap().1.as_ref(), snapshot));
+        assert!(std::ptr::eq(st.fallback.as_ref(), fallback));
+    }
+    s.studio_end(false);
+    assert!(s.shared.lock().studio.is_none());
+    assert_eq!(s.studio_begin(), before);
+    assert_eq!(s.set_studio_name(renamed.clone()), renamed);
+    s.studio_end(true);
+    assert!(s.shared.lock().studio.is_none());
+    assert_eq!(s.studio_begin(), renamed);
+    s.studio_end(false);
+
+    // The empty-library safety path still returns the exact session-owned
+    // brush by reference, with no extra per-lookup cloning or allocation.
+    {
+        let mut st = s.shared.lock();
+        let library = std::mem::take(&mut st.library);
+        assert!(std::ptr::eq(st.brush(st.tool), fallback));
+        st.library = library;
+    }
 }
 
 #[test]

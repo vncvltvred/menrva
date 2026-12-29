@@ -16,7 +16,7 @@ struct Hits {
 }
 pub(super) struct SedimentEquilibriumPanel {
     draft: Input,
-    evaluated: Comparison,
+    evaluated: Option<Comparison>,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
@@ -24,10 +24,11 @@ pub(super) struct SedimentEquilibriumPanel {
 impl Default for SedimentEquilibriumPanel {
     fn default() -> Self {
         let draft = Input::default();
+        let evaluated = lab::compare(draft);
         Self {
             draft,
-            evaluated: lab::compare(draft).expect("bounded dilute sediment equilibrium example"), // i18n: literal — invariant.
-            notice: None,
+            notice: evaluated.as_ref().err().copied(),
+            evaluated: evaluated.ok(),
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -36,35 +37,34 @@ impl Default for SedimentEquilibriumPanel {
 impl SedimentEquilibriumPanel {
     #[cfg(test)]
     pub(super) fn evidence(&self) -> Comparison {
-        self.evaluated
+        self.evaluated.expect("admitted test comparison") // i18n: literal — test diagnostic.
     }
     fn evaluate(&mut self) {
         match lab::compare(self.draft) {
             Ok(c) => {
-                self.evaluated = c;
+                self.evaluated = Some(c);
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
-    fn receipt(&self) -> String {
-        let c = &self.evaluated;
+    fn receipt(&self) -> Option<String> {
+        let c = self.evaluated.as_ref()?;
         let i = c.input;
         let mut s = String::new();
-        writeln!(&mut s, "menrva_virtual_finite_column_sediment_diffusion_equilibrium_v1").unwrap();
+        writeln!(&mut s, "menrva_virtual_finite_column_sediment_diffusion_equilibrium_v1").ok()?;
         writeln!(
             &mut s,
             "scope\tindependent_dilute_noninteracting_sphere_populations_equilibrium_not_real_paint_or_time"
         )
-        .unwrap();
+        .ok()?;
         writeln!(&mut s, "accessible_center_height_over_reference_radius\t{}", lab::HEIGHT_OVER_REFERENCE_RADIUS)
-            .unwrap();
-        writeln!(&mut s, "reference_signed_buoyant_energy_over_thermal_energy_q1024\t{}", i.reference_bias).unwrap();
-        writeln!(&mut s, "particle_radius_a_b_q1024\t{}\t{}", i.radii[0], i.radii[1]).unwrap();
-        writeln!(&mut s, "common_mean_particle_volume_fraction_ppm\t{}", i.mean_ppm).unwrap();
-        writeln!(&mut s,"population\tsigned_bias_ratio\tconservative_peak_bound_ppm_ratio\tpeak_ppm\tgravitational_length_over_accessible_height\tvolume_weighted_center_height_over_accessible_height\tbottom_ppm\ttop_ppm").unwrap();
-        for (j, r) in c.rows.iter().enumerate() {
-            let name = ["A", "B"][j];
+            .ok()?;
+        writeln!(&mut s, "reference_signed_buoyant_energy_over_thermal_energy_q1024\t{}", i.reference_bias).ok()?;
+        writeln!(&mut s, "particle_radius_a_b_q1024\t{}\t{}", i.radii[0], i.radii[1]).ok()?;
+        writeln!(&mut s, "common_mean_particle_volume_fraction_ppm\t{}", i.mean_ppm).ok()?;
+        writeln!(&mut s,"population\tsigned_bias_ratio\tconservative_peak_bound_ppm_ratio\tpeak_ppm\tgravitational_length_over_accessible_height\tvolume_weighted_center_height_over_accessible_height\tbottom_ppm\ttop_ppm").ok()?;
+        for (name, r) in ["A", "B"].into_iter().zip(&c.rows) {
             let len = r.gravity_length_over_height.map_or_else(|| "unbounded".into(), |l| l.to_string());
             writeln!(
                 &mut s,
@@ -76,24 +76,21 @@ impl SedimentEquilibriumPanel {
                 r.samples_ppm[0],
                 r.samples_ppm[lab::POINTS - 1]
             )
-            .unwrap();
+            .ok()?;
         }
-        writeln!(&mut s, "population\tbottom_up_slab_index\tintegrated_particle_volume_fraction_of_population")
-            .unwrap();
-        for (j, r) in c.rows.iter().enumerate() {
-            let name = ["A", "B"][j];
+        writeln!(&mut s, "population\tbottom_up_slab_index\tintegrated_particle_volume_fraction_of_population").ok()?;
+        for (name, r) in ["A", "B"].into_iter().zip(&c.rows) {
             for (k, f) in r.fractions.iter().enumerate() {
-                writeln!(&mut s, "{name}\t{k}\t{f}").unwrap();
+                writeln!(&mut s, "{name}\t{k}\t{f}").ok()?;
             }
         }
-        writeln!(&mut s, "population\taccessible_height_fraction\tideal_local_particle_volume_ppm").unwrap();
-        for (j, r) in c.rows.iter().enumerate() {
-            let name = ["A", "B"][j];
+        writeln!(&mut s, "population\taccessible_height_fraction\tideal_local_particle_volume_ppm").ok()?;
+        for (name, r) in ["A", "B"].into_iter().zip(&c.rows) {
             for (k, v) in r.samples_ppm.iter().enumerate() {
-                writeln!(&mut s, "{name}\t{}\t{v}", k as f64 / (lab::POINTS - 1) as f64).unwrap();
+                writeln!(&mut s, "{name}\t{}\t{v}", k as f64 / (lab::POINTS - 1) as f64).ok()?;
             }
         }
-        s
+        Some(s)
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Gravity and thermal mixing · equilibrium concentration"));
@@ -113,16 +110,16 @@ impl SedimentEquilibriumPanel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            for (j, label) in
-                [tr("Particle radius A (per 1024 reference)"), tr("Particle radius B (per 1024 reference)")]
+            for ((label, _j), radius) in
+                [(tr("Particle radius A (per 1024 reference)"), 1), (tr("Particle radius B (per 1024 reference)"), 2)]
                     .into_iter()
-                    .enumerate()
+                    .zip(&mut self.draft.radii)
             {
                 ui.label(label);
-                let _r = ui.add(egui::DragValue::new(&mut self.draft.radii[j]).range(0..=lab::MAX_RADIUS));
+                let _r = ui.add(egui::DragValue::new(radius).range(0..=lab::MAX_RADIUS));
                 #[cfg(test)]
                 {
-                    self.hits.fields[j + 1] = Some(_r.id);
+                    self.hits.fields[_j] = Some(_r.id);
                 }
             }
         });
@@ -157,12 +154,12 @@ impl SedimentEquilibriumPanel {
             };
             ui.colored_label(ui.visuals().warn_fg_color, format!("{}: {why}", tr("Evaluated equilibrium unchanged")));
         }
-        if self.draft != self.evaluated.input {
+        let Some(c) = &self.evaluated else { return };
+        if self.draft != c.input {
             ui.small(tr("Draft changed; profiles, integrated slabs and Copy retain the last admitted population conditions until Evaluate succeeds."));
         }
         ui.separator();
         ui.strong(tr("Evaluated source conditions (frozen)"));
-        let c = &self.evaluated;
         ui.monospace(format!(
             "{} {}/1024 · {} {} / {} (Q10) · {} {} · {} {}",
             tr("Signed reference bias"),
@@ -177,12 +174,11 @@ impl SedimentEquilibriumPanel {
         ));
         ui.small(tr("Both curves show local ideal particle-volume fraction on one linear concentration scale, with the bottom at the lower edge of the plot and the top at the upper edge. Vertical reference line is the shared mean. Each curve contains 65 analytic samples. A thin visible tail is not a prediction of a pigment deposit."));
         concentration_diagram(ui, c);
-        for (j, name) in [tr("Population A"), tr("Population B")].into_iter().enumerate() {
-            let r = &c.rows[j];
+        for ((name, r), color) in [tr("Population A"), tr("Population B")].into_iter().zip(&c.rows).zip(COLORS) {
             ui.separator();
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(17., 7.), Sense::hover());
-                ui.painter().rect_filled(rect, 1., COLORS[j]);
+                ui.painter().rect_filled(rect, 1., color);
                 ui.strong(name);
             });
             ratio(ui, tr("Signed sphere buoyant energy / thermal energy"), r.bias);
@@ -214,8 +210,10 @@ impl SedimentEquilibriumPanel {
         {
             self.hits.copy = Some(copy.rect);
         }
-        if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+        if copy.clicked()
+            && let Some(receipt) = self.receipt()
+        {
+            ui.ctx().copy_text(receipt);
         }
         ui.small(tr("Ideal, noninteracting, uniform-temperature, dilute spherical populations at equilibrium only; the two populations are not mixed with one another. No actual sedimentation time, viscosity, agglomeration, size distribution, wall exclusion layer, surface adsorption, changing solvent, drying, granulation, colour or painting operation is inferred."));
         ui.hyperlink_to(
@@ -248,14 +246,14 @@ fn concentration_diagram(ui: &mut Ui, c: &Comparison) {
     p.line_segment([r.left_bottom(), r.right_bottom()], reference);
     let m = x(f64::from(c.input.mean_ppm));
     p.line_segment([pos2(m, r.top()), pos2(m, r.bottom())], Stroke::new(1., ui.visuals().weak_text_color()));
-    for (j, row) in c.rows.iter().enumerate() {
+    for (row, color) in c.rows.iter().zip(COLORS) {
         let points = row
             .samples_ppm
             .iter()
             .enumerate()
             .map(|(k, v)| pos2(x(*v), r.bottom() - k as f32 / (lab::POINTS - 1) as f32 * r.height()))
             .collect::<Vec<_>>();
-        p.add(Shape::line(points, Stroke::new(2., COLORS[j])));
+        p.add(Shape::line(points, Stroke::new(2., color)));
     }
     ui.monospace(format!("{} 0 – {:.6e}", tr("Local particle-volume ppm"), max));
 }
@@ -267,18 +265,20 @@ fn slab_diagram(ui: &mut Ui, c: &Comparison) {
             band as f64 / lab::BANDS as f64,
             (band + 1) as f64 / lab::BANDS as f64
         ));
-        for (j, r) in c.rows.iter().enumerate() {
+        for ((r, color), label) in c
+            .rows
+            .iter()
+            .zip(COLORS)
+            .zip([tr("Population A · integrated fraction"), tr("Population B · integrated fraction")])
+        {
+            let Some(&fraction) = r.fractions.get(band) else { continue };
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().clamp(0., 500.), 9.), Sense::hover());
             if rect.is_positive() {
-                let fill = Rect::from_min_size(rect.min, vec2(rect.width() * r.fractions[band] as f32, rect.height()));
+                let fill = Rect::from_min_size(rect.min, vec2(rect.width() * fraction as f32, rect.height()));
                 ui.painter().rect_filled(rect, 0., ui.visuals().faint_bg_color);
-                ui.painter().rect_filled(fill, 0., COLORS[j]);
+                ui.painter().rect_filled(fill, 0., color);
             }
-            number(
-                ui,
-                [tr("Population A · integrated fraction"), tr("Population B · integrated fraction")][j],
-                r.fractions[band],
-            );
+            number(ui, label, fraction);
         }
     }
 }
@@ -376,7 +376,7 @@ mod tests {
         assert!(lines[0].points[0].x < lines[1].points[0].x);
         assert!(lines[0].points[lab::POINTS - 1].x > lines[1].points[lab::POINTS - 1].x);
         assert!(lines[1].points[0].y > lines[1].points[lab::POINTS - 1].y);
-        let initial = p.evaluated;
+        let initial = p.evidence();
         let receipt = copy(&mut p, &mut frame);
         assert!(receipt.contains("particle_radius_a_b_q1024\t512\t1536\n"));
         assert!(receipt.contains("A\t1/4\t125/1\t") && receipt.contains("B\t27/4\t775/1\t"));
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(copy(&mut p, &mut frame), receipt);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Dilution));
-        assert_eq!(p.evaluated, initial);
+        assert_eq!(p.evidence(), initial);
         assert_eq!(copy(&mut p, &mut frame), receipt);
         set(&mut p, 3, 100, &mut frame);
         set(&mut p, 0, -2048, &mut frame);
@@ -401,7 +401,7 @@ mod tests {
         assert!(mirrored[1].points[0].x < mirrored[0].points[0].x);
         assert!(mirrored[1].points[lab::POINTS - 1].x > mirrored[0].points[lab::POINTS - 1].x);
         assert!(copy(&mut p, &mut frame).contains("B\t-27/4\t775/1\t"));
-        assert_eq!(p.evaluated.rows[1].center_height, 1. - initial.rows[1].center_height);
+        assert_eq!(p.evidence().rows[1].center_height, 1. - initial.rows[1].center_height);
         for (j, v) in [(0, lab::MAX_BIAS), (1, 1024), (2, 1024), (3, 1000)] {
             set(&mut p, j, v, &mut frame);
         }
@@ -409,11 +409,11 @@ mod tests {
         assert!(p.notice.is_none());
         let bound = copy(&mut p, &mut frame);
         assert!(bound.contains("A\t4/1\t5000/1\t"));
-        let admitted = p.evaluated;
+        let admitted = p.evidence();
         set(&mut p, 3, 1001, &mut frame);
         evaluate(&mut p, &mut frame);
         assert_eq!(p.notice, Some(Error::Dilution));
-        assert_eq!(p.evaluated, admitted);
+        assert_eq!(p.evidence(), admitted);
         assert_eq!(copy(&mut p, &mut frame), bound);
         set(&mut p, 0, 0, &mut frame);
         set(&mut p, 3, 5000, &mut frame);
@@ -421,6 +421,6 @@ mod tests {
         assert!(p.notice.is_none());
         let uniform = copy(&mut p, &mut frame);
         assert!(uniform.contains("A\t0/1\t5000/1\t5000\tunbounded\t0.5\t5000\t5000\n"));
-        assert_eq!(p.evaluated.rows[1].fractions, [0.125; lab::BANDS]);
+        assert_eq!(p.evidence().rows[1].fractions, [0.125; lab::BANDS]);
     }
 }

@@ -100,34 +100,35 @@ impl Draft {
             return Err(Problem::Provenance);
         }
         let mut values = [0.; 8];
-        for (i, field) in Field::ALL.into_iter().enumerate() {
-            let raw = self.values[i].trim();
+        for ((field, raw), value) in Field::ALL.into_iter().zip(&self.values).zip(&mut values) {
+            let raw = raw.trim();
             if raw.is_empty() {
                 return Err(Problem::Missing(field));
             }
             if raw.len() > MAX_NUMBER_CHARS {
                 return Err(Problem::Number(field));
             }
-            values[i] = raw.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(Problem::Number(field))?;
+            *value = raw.parse::<f64>().ok().filter(|v| v.is_finite()).ok_or(Problem::Number(field))?;
         }
-        let length = |i: usize| Length { value: values[i], unit: self.length_units[i] };
-        let modulus = |i: usize| Modulus { value: values[i + 4], unit: self.modulus_units[i] };
+        let [h, l, t, c, es, ec, ns, nc] = values;
+        let [hu, lu, tu, cu] = self.length_units;
+        let [esu, ecu] = self.modulus_units;
         Ok(Input {
-            deflection: length(0),
-            span: length(1),
-            substrate_thickness: length(2),
-            coating_thickness: length(3),
-            substrate_modulus: modulus(0),
-            coating_modulus: modulus(1),
-            substrate_poisson: values[6],
-            coating_poisson: values[7],
+            deflection: Length { value: h, unit: hu },
+            span: Length { value: l, unit: lu },
+            substrate_thickness: Length { value: t, unit: tu },
+            coating_thickness: Length { value: c, unit: cu },
+            substrate_modulus: Modulus { value: es, unit: esu },
+            coating_modulus: Modulus { value: ec, unit: ecu },
+            substrate_poisson: ns,
+            coating_poisson: nc,
         })
     }
     fn unit(&self, i: usize) -> &'static str {
-        if i < 4 {
-            self.length_units[i].label()
-        } else if i < 6 {
-            self.modulus_units[i - 4].label()
+        if let Some(unit) = self.length_units.get(i) {
+            unit.label()
+        } else if let Some(unit) = i.checked_sub(4).and_then(|j| self.modulus_units.get(j)) {
+            unit.label()
         } else {
             tr("dimensionless")
         }
@@ -161,8 +162,8 @@ impl Report {
             PAPER_DOI,
             tr("Source values and entered units")
         );
-        for (i, field) in Field::ALL.into_iter().enumerate() {
-            out.push_str(&format!("{}: {} {}\n", field_label(field), self.draft.values[i].trim(), self.draft.unit(i)));
+        for (i, (field, raw)) in Field::ALL.into_iter().zip(&self.draft.values).enumerate() {
+            out.push_str(&format!("{}: {} {}\n", field_label(field), raw.trim(), self.draft.unit(i)));
         }
         out.push_str(&format!(
             "{}: {}\n",
@@ -261,12 +262,12 @@ impl SpecimenBendingPanel {
         let mut changed = false;
         // Each input has its own explicit length/modulus unit, avoiding
         // accidental mixing of coating thickness with span units.
-        for (i, field) in Field::ALL.into_iter().enumerate() {
+        for (i, (field, raw)) in Field::ALL.into_iter().zip(&mut self.draft.values).enumerate() {
             ui.push_id(("specimen field", i), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(field_label(field));
                     let response = ui.add(
-                        TextEdit::singleline(&mut self.draft.values[i])
+                        TextEdit::singleline(raw)
                             .hint_text(tr("Required"))
                             .desired_width(112.)
                             .char_limit(MAX_NUMBER_CHARS),
@@ -276,15 +277,14 @@ impl SpecimenBendingPanel {
                         self.fields[i] = Some(response.rect);
                     }
                     changed |= response.changed();
-                    if i < 4 {
-                        let u = &mut self.draft.length_units[i];
+                    if let Some(u) = self.draft.length_units.get_mut(i) {
                         let prior = *u;
                         #[cfg(test)]
                         {
                             self.unit_choices[i] = [None; 4];
                         }
                         let _menu = ComboBox::from_id_salt("length unit").selected_text(u.label()).show_ui(ui, |ui| {
-                            for (_choice, value) in LengthUnit::ALL.into_iter().enumerate() {
+                            for (_choice, value) in (0..).zip(LengthUnit::ALL) {
                                 let _response = ui.selectable_value(u, value, value.label());
                                 #[cfg(test)]
                                 {
@@ -297,15 +297,14 @@ impl SpecimenBendingPanel {
                             self.unit_buttons[i] = Some(_menu.response.rect);
                         }
                         changed |= *u != prior;
-                    } else if i < 6 {
-                        let u = &mut self.draft.modulus_units[i - 4];
+                    } else if let Some(u) = i.checked_sub(4).and_then(|j| self.draft.modulus_units.get_mut(j)) {
                         let prior = *u;
                         #[cfg(test)]
                         {
                             self.unit_choices[i] = [None; 4];
                         }
                         let _menu = ComboBox::from_id_salt("modulus unit").selected_text(u.label()).show_ui(ui, |ui| {
-                            for (_choice, value) in ModulusUnit::ALL.into_iter().enumerate() {
+                            for (_choice, value) in (0..).zip(ModulusUnit::ALL) {
                                 let _response = ui.selectable_value(u, value, value.label());
                                 #[cfg(test)]
                                 {

@@ -68,6 +68,12 @@ Brushes are known by where they came from, so the update changes nothing about t
 
 The ordinary editor retains its raster, layer, history and text owners. These controls add more specific choices without changing native file or plugin formats.
 
+### Fill an area or change the background in Menrva Mini on Android
+
+Tap **More** to expand the tools. Tap the colour circle to choose a paint colour, then drag the circle from the tools onto the area you want to fill. Lift to apply **ColorDrop**. For finer control, pause over the area until the threshold appears and slide left or right before lifting. Lift outside the artwork to cancel.
+
+To change the canvas background, open **Layers** and tap the swatch or the **Background color** label. Choose a colour and tap **Done** to return to Layers. The checkbox controls visibility separately. Your brush keeps its colour.
+
 <a name="selection-and-typography--close-small-gaps-in-automatic-selection"></a>
 
 ### Close small gaps in automatic selection
@@ -440,22 +446,34 @@ Apple: [Changing the bundle identifier](https://developer.apple.com/documentatio
 
 If Menrva exits before the gallery appears, open **Menrva Graphics Recovery**
 (or **Menrva Mini Graphics Recovery**) from the Android launcher. It is a separate,
-software-rendered settings screen and does not load a painting model.
+software-rendered settings screen and does not load a painting model. When the
+normal app is working, Graphics Recovery is also available in Advanced settings.
 
 1. Choose **OpenGL ES only** to avoid Vulkan entirely, or choose another backend
    for diagnosis.
 2. Turn on **Defer GPU warm-up** if the app fails before an artwork is opened.
-3. Save recovery settings. Save and close any open artwork first if the normal
+3. If the driver still crashes, try the opt-in **GPU compatibility profile
+   (conservative rendering)**. It disables the storage-buffer compute paths used
+   by some brushes and canvas operations, using existing simpler GPU rendering
+   paths where supported. Graphics capabilities are reduced and GPU-compute
+   plugins are unavailable. Presentation falls back to standard sRGB and FIFO
+   display pacing; drawing or display may be slower. This is not a CPU-only
+   renderer, nor a guarantee that every graphics driver will work. The recovery
+   screen may suggest trying the profile after repeated recorded driver crashes on the
+   current system; only you can enable it.
+4. Save recovery settings. Save and close any open artwork first if the normal
    app is still running. From App info, force stop the app and reopen its usual
    launcher icon. **Do not clear storage.**
 
 The choices are applied once at process start. Deferment skips the gallery's
 eager GPU pipeline warm-up, not the GPU needed by an actual artwork or other
 graphics operation. Selecting one backend excludes the other from adapter
-enumeration and fallback. Each explicit choice has its own graphics history and
-pipeline cache directory, so automatic selection's recorded driver failures are
-not overwritten with differently numbered backends. Automatic selection and
-eager warm-up remain the defaults.
+enumeration and fallback. The compatibility profile does not change your
+selected backend or warm-up setting. Each backend and compatibility combination
+has its own graphics history and pipeline cache directory, so automatic
+selection's recorded driver failures are not overwritten with differently
+numbered backends or a different rendering profile. Automatic selection,
+eager warm-up and ordinary rendering remain the defaults.
 
 Recovery does not delete artwork, existing graphics records, app preferences,
 or application data. Selecting Automatic again reuses the existing automatic
@@ -487,7 +505,7 @@ The resolver runs before costly fan-out; see [release-name.sh](../packaging/rele
 
 - **Android:** Full and Mini APKs for ARM64, legacy ARMv7 and x86_64. Release distribution requires the configured release key. Native symbol and alignment checks examine the actual packages.
 - **Windows:** x64 and optional native ARM64 MSI and portable ZIP. Package definitions retain the documented legacy installer identifiers where required for upgrade compatibility.
-- **Linux:** x86_64 and optional aarch64 AppImage, DEB and portable archive. Matching zsync metadata is generated for qualifying public stable tags.
+- **Linux:** x86_64 and optional aarch64 AppImage, DEB and portable archive. Public tags on the latest release channel include matching zsync metadata. This includes beta and release candidate tags. Nightlies and manual builds omit it.
 - **macOS:** universal DMG on public repositories unless `RELEASE_MAC=false`. Developer ID signing and notarization use the configured Apple credentials when available; otherwise the package uses the workflow's ad-hoc route.
 - **iPad and iPhone Mini:** separate unsigned IPA artifacts on public repositories, enabled for tag builds by `RELEASE_IPAD=true` and `RELEASE_IPHONE_MINI=true`, respectively. The manual workflow exposes separate choices for the two targets. Optional tester signing is a manual-run route with the corresponding certificate and provisioning profile. Signed tester artifacts are separate from the unsigned public release artifacts.
 

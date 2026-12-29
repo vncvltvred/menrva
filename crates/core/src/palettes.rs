@@ -814,9 +814,14 @@ impl Palettes {
             path::{Kind, compose, receipt_controls, study_receipt},
         };
         let refs = compose(spec)?;
-        if refs.len() > palette::SLOTS || refs.iter().any(|s| !chips()[s.selected].in_gamut) {
+        if refs.len() > palette::SLOTS {
             return None;
         }
+        let atlas = chips();
+        let samples = refs
+            .iter()
+            .map(|s| atlas.get(s.selected).filter(|chip| chip.in_gamut).map(study_sample))
+            .collect::<Option<Vec<_>>>()?;
         let note = study_receipt(spec, &refs);
         if !palette::valid_note(&note) {
             return None;
@@ -830,14 +835,13 @@ impl Palettes {
         let (value, chroma) = receipt_controls(spec);
         let source = MunsellStudySource::Path {
             path,
-            anchor: study_sample(chips().get(spec.anchor)?),
+            anchor: study_sample(atlas.get(spec.anchor)?),
             steps: spec.steps,
             hue_travel: spec.hue_travel,
             value,
             chroma,
             displayable: spec.displayable,
         };
-        let samples = refs.iter().map(|s| study_sample(&chips()[s.selected])).collect();
         self.add_munsell_pages(source, samples, Some(note))
     }
 

@@ -1,6 +1,7 @@
 package hex.vncvltvred.menrva
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
@@ -175,6 +176,19 @@ private fun SettingsScreen(prefs: android.content.SharedPreferences, onDone: () 
             val context = androidx.compose.ui.platform.LocalContext.current
             val scope = androidx.compose.runtime.rememberCoroutineScope()
             Column(Modifier.padding(top = 24.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Group)) {
+                Row(
+                    Modifier.fillMaxWidth().clickable {
+                        context.startActivity(Intent(context, GraphicsRecoveryActivity::class.java))
+                    }.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(tr("Graphics Recovery"), color = Ink, fontSize = 17.sp)
+                        Text(tr("Backend, warm-up and compatibility profile; changes require a fresh process."), color = Dim, fontSize = 13.sp)
+                    }
+                    Text("›", color = Dim, fontSize = 20.sp)
+                }
+                Box(Modifier.padding(start = 16.dp).fillMaxWidth().height(1.dp).background(Line))
                 Row(Modifier.fillMaxWidth().clickable { licences = true }.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(tr("Licenses"), color = Ink, fontSize = 17.sp, modifier = Modifier.weight(1f))
                     Text("›", color = Dim, fontSize = 20.sp)

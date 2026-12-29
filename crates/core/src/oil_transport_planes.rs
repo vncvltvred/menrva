@@ -106,16 +106,18 @@ pub struct Custody {
     pub fixed: [u64; CHANNELS],
 }
 impl Custody {
-    fn add(&mut self, c: Cell) {
-        for ((a, b), (m, f)) in
-            self.mobile.iter_mut().zip(&mut self.fixed).zip(c.mobile().units().into_iter().zip(c.fixed().units()))
-        {
+    fn add(&mut self, mobile: [u32; CHANNELS], fixed: [u32; CHANNELS]) {
+        for ((a, b), (m, f)) in self.mobile.iter_mut().zip(&mut self.fixed).zip(mobile.into_iter().zip(fixed)) {
             *a += u64::from(m);
             *b += u64::from(f);
         }
     }
     pub fn with_brush(self, b: BrushLoad) -> [u64; CHANNELS] {
-        std::array::from_fn(|i| self.mobile[i] + self.fixed[i] + u64::from(b.stock().units()[i]))
+        let mut total = b.stock().units().map(u64::from);
+        for ((v, mobile), fixed) in total.iter_mut().zip(self.mobile).zip(self.fixed) {
+            *v += mobile + fixed;
+        }
+        total
     }
 }
 
@@ -126,24 +128,30 @@ fn decode_at(planes: &[Vec<u8>], at: usize) -> Result<Cell, Error> {
     // Concatenate the RGB channels in plane order; alpha has no material
     // meaning, but must be opaque to keep ordinary alpha bounds lossless.
     let mut bytes = [0u8; PLANES * 3];
-    for i in 0..PLANES {
-        let p = planes[i].get(at..at + 4).ok_or(Error::Length)?;
-        if p[3] != 255 {
+    if planes.len() != PLANES {
+        return Err(Error::Length);
+    }
+    for (rgb, plane) in bytes.as_chunks_mut::<3>().0.iter_mut().zip(planes) {
+        let &[r, g, b, alpha] = plane.get(at..).and_then(|p| p.first_chunk()).ok_or(Error::Length)?;
+        if alpha != 255 {
             return Err(Error::Cell);
         }
-        bytes[i * 3..i * 3 + 3].copy_from_slice(&p[..3]);
+        *rgb = [r, g, b];
     }
     if bytes[CELL_DATA_BYTES] != 0 {
         return Err(Error::Cell);
     }
-    let mut m = [0u32; CHANNELS];
-    let mut f = [0u32; CHANNELS];
-    for i in 0..CHANNELS {
-        let j = i * 4;
-        m[i] = u32::from(u16::from_le_bytes([bytes[j], bytes[j + 1]]));
-        f[i] = u32::from(u16::from_le_bytes([bytes[j + 2], bytes[j + 3]]));
-    }
+    let (m, f) = channel_units(&bytes);
     Cell::new(Stock::new(m).map_err(|_| Error::Cell)?, Stock::new(f).map_err(|_| Error::Cell)?).map_err(|_| Error::Cell)
+}
+fn channel_units(bytes: &[u8; PLANES * 3]) -> ([u32; CHANNELS], [u32; CHANNELS]) {
+    let mut mobile = [0; CHANNELS];
+    let mut fixed = [0; CHANNELS];
+    for ((m, f), &[a, b, c, d]) in mobile.iter_mut().zip(&mut fixed).zip(bytes.as_chunks::<4>().0) {
+        *m = u32::from(u16::from_le_bytes([a, b]));
+        *f = u32::from(u16::from_le_bytes([c, d]));
+    }
+    (mobile, fixed)
 }
 // The single canonical material byte pack, shared by ordinary encode and
 // streaming verification. Every valid Cell has exact u16 quantities.
@@ -152,32 +160,34 @@ fn cell_bytes(c: Cell) -> [u8; PLANES * 3] {
     let f = c.fixed().units();
     debug_assert!(c.height() <= CELL_CAP);
     let mut bytes = [0u8; PLANES * 3];
-    for i in 0..CHANNELS {
-        let j = i * 4;
-        bytes[j..j + 2].copy_from_slice(&(m[i] as u16).to_le_bytes());
-        bytes[j + 2..j + 4].copy_from_slice(&(f[i] as u16).to_le_bytes());
+    for ((mobile, fixed), word) in m.into_iter().zip(f).zip(bytes.as_chunks_mut::<4>().0) {
+        let [a, b] = (mobile as u16).to_le_bytes();
+        let [c, d] = (fixed as u16).to_le_bytes();
+        *word = [a, b, c, d];
     }
     bytes // reserved last byte remains zero
 }
-fn encode_at(planes: &mut RawPlanes, at: usize, c: Cell) {
+fn encode_at(planes: &mut RawPlanes, at: usize, c: Cell) -> Result<(), Error> {
     let bytes = cell_bytes(c);
-    for (i, plane) in planes.iter_mut().enumerate() {
-        plane[at..at + 4].copy_from_slice(&[bytes[i * 3], bytes[i * 3 + 1], bytes[i * 3 + 2], 255]);
+    for (plane, &[r, g, b]) in planes.iter_mut().zip(bytes.as_chunks::<3>().0) {
+        let pixel = plane.get_mut(at..).and_then(|p| p.first_chunk_mut()).ok_or(Error::Length)?;
+        *pixel = [r, g, b, 255];
     }
+    Ok(())
 }
 /// Compare an actual pixel in complete raw planes to one independently
 /// constructed canonical Cell. No quantity/alpha/reserved field skipped.
 /// Equality with the canonical encoding proves validity; otherwise decode
 /// the real pixel to distinguish malformed raw data from valid disagreement.
 pub(crate) fn matches_cell_at(raw: &[Vec<u8>], at: usize, c: Cell) -> Result<bool, Error> {
-    if raw.len() != PLANES || at % 4 != 0 {
+    if raw.len() != PLANES || !at.is_multiple_of(4) {
         return Err(Error::Length);
     }
     let end = at.checked_add(4).ok_or(Error::Length)?;
     let bytes = cell_bytes(c);
-    for (i, plane) in raw.iter().enumerate() {
+    for (plane, &[r, g, b]) in raw.iter().zip(bytes.as_chunks::<3>().0) {
         let p = plane.get(at..end).ok_or(Error::Length)?;
-        if p != [bytes[i * 3], bytes[i * 3 + 1], bytes[i * 3 + 2], 255] {
+        if p != [r, g, b, 255] {
             return Ok(decode_at(raw, at)? == c);
         }
     }
@@ -189,14 +199,14 @@ pub(crate) fn matches_cell_at(raw: &[Vec<u8>], at: usize, c: Cell) -> Result<boo
 /// back to the original strict decoder for ALL its pixels, even after a
 /// valid mismatch, preserving earlier tile validation/error ordering.
 pub(crate) fn matches_empty_span(raw: &[Vec<u8>], start: usize, pixels: usize) -> Result<bool, Error> {
-    if raw.len() != PLANES || start % 4 != 0 {
+    if raw.len() != PLANES || !start.is_multiple_of(4) {
         return Err(Error::Length);
     }
     let end = pixels.checked_mul(4).and_then(|n| start.checked_add(n)).ok_or(Error::Length)?;
     let mut empty = true;
     for plane in raw {
         let span = plane.get(start..end).ok_or(Error::Length)?;
-        empty &= span.chunks_exact(4).all(|p| p == [0, 0, 0, 255]);
+        empty &= span.as_chunks::<4>().0.iter().all(|&p| p == [0, 0, 0, 255]);
     }
     if empty {
         return Ok(true);
@@ -215,7 +225,8 @@ fn empty_planes(pixels: usize) -> RawPlanes {
 pub fn validate_full(extent: Extent, planes: &[Vec<u8>]) -> Result<Custody, Error> {
     let mut out = Custody::default();
     for cell in full_cells(extent, planes)? {
-        out.add(cell?);
+        let cell = cell?;
+        out.add(cell.mobile().units(), cell.fixed().units());
     }
     Ok(out)
 }
@@ -253,11 +264,11 @@ pub fn raw_bounds(extent: Extent, plane: &[u8]) -> Result<Option<DataBounds>, Er
         return Err(Error::Length);
     }
     let mut result = None::<DataBounds>;
-    for (i, pixel) in plane.chunks_exact(4).enumerate() {
-        if pixel[3] != 255 {
+    for (i, &[r, g, b, alpha]) in plane.as_chunks::<4>().0.iter().enumerate() {
+        if alpha != 255 {
             return Err(Error::Cell);
         }
-        if pixel[..3].iter().all(|&b| b == 0) {
+        if [r, g, b] == [0, 0, 0] {
             continue;
         }
         let x = (i % extent.width as usize) as u32;
@@ -308,7 +319,7 @@ impl Region {
         }
         let mut planes = empty_planes(rect.pixels());
         for (i, &cell) in film.cells().iter().enumerate() {
-            encode_at(&mut planes, i * 4, cell);
+            encode_at(&mut planes, i * 4, cell)?;
         }
         Ok(Self { rect, planes })
     }
@@ -316,10 +327,18 @@ impl Region {
         // Strict Region constructor and private data fields already admitted
         // these bytes (including exact cell cap).
         let mut out = Custody::default();
-        for at in (0..self.rect.plane_bytes()).step_by(4) {
-            out.add(decode_at(&self.planes, at).expect("admitted compact material cell"));
+        let mut planes = self.planes.each_ref().map(|p| p.as_chunks::<4>().0.iter());
+        // All seven immutable planes have exactly rect.pixels() opaque texels.
+        // Unpack the admitted quantities without revalidating each Cell.
+        loop {
+            let mut bytes = [0; PLANES * 3];
+            for (rgb, plane) in bytes.as_chunks_mut::<3>().0.iter_mut().zip(&mut planes) {
+                let Some(&[r, g, b, _]) = plane.next() else { return out };
+                *rgb = [r, g, b];
+            }
+            let (mobile, fixed) = channel_units(&bytes);
+            out.add(mobile, fixed);
         }
-        out
     }
 }
 /// A privately staged canonical sparse ROI builder. Only typed, nonempty
@@ -362,7 +381,7 @@ impl SparseRegionWriter {
             self.refused = Some(e);
             return Err(e);
         }
-        encode_at(&mut self.planes, index * 4, cell);
+        encode_at(&mut self.planes, index * 4, cell).inspect_err(|&e| self.refused = Some(e))?;
         self.next = index + 1;
         #[cfg(test)]
         {
@@ -400,7 +419,8 @@ pub fn extract(extent: Extent, rect: Rect, planes: &[Vec<u8>]) -> Result<Region,
     for (src, dst) in planes.iter().zip(&mut part) {
         for row in 0..rect.height {
             let (full, local, n) = full_and_compact_offsets(extent, rect, row);
-            dst[local..local + n].copy_from_slice(&src[full..full + n]);
+            let source = src.get(full..full + n).ok_or(Error::Length)?;
+            dst.get_mut(local..local + n).ok_or(Error::Length)?.copy_from_slice(source);
         }
     }
     Region::new(rect, part)
@@ -501,10 +521,17 @@ impl Prepared {
         let snap = extract(current.extent, self.before.rect, planes)?;
         self.revalidate(*current, &snap, *brush)?;
         if self.changed() {
+            // The extraction above has already checked every destination range.
+            // Prove the same offsets and lengths for all source rows before writing.
+            if self.after.rect != self.before.rect {
+                return Err(Error::Rect);
+            }
+            check_lengths(self.after.planes(), self.after.rect.plane_bytes())?;
             for (dst, src) in planes.iter_mut().zip(self.after.planes()) {
                 for row in 0..self.after.rect.height {
                     let (full, local, n) = full_and_compact_offsets(current.extent, self.after.rect, row);
-                    dst[full..full + n].copy_from_slice(&src[local..local + n]);
+                    let source = src.get(local..local + n).ok_or(Error::Length)?;
+                    dst.get_mut(full..full + n).ok_or(Error::Length)?.copy_from_slice(source);
                 }
             }
             *brush = self.brush_after;
@@ -552,8 +579,8 @@ pub fn encode_brush(owner: Owner, brush: BrushLoad) -> [u8; BRUSH_WIRE_SIZE] {
     out[28..32].copy_from_slice(&owner.extent.height.to_le_bytes());
     out[32..36].copy_from_slice(&owner.layout.to_le_bytes());
     out[36..40].copy_from_slice(&brush.capacity().to_le_bytes());
-    for (i, v) in brush.stock().units().into_iter().enumerate() {
-        out[40 + i * 4..44 + i * 4].copy_from_slice(&v.to_le_bytes());
+    for (word, v) in out[40..].as_chunks_mut::<4>().0.iter_mut().zip(brush.stock().units()) {
+        *word = v.to_le_bytes();
     }
     out
 }
@@ -561,14 +588,21 @@ pub fn decode_brush(expected: Owner, wire: &[u8]) -> Result<BrushLoad, Error> {
     if wire.len() != BRUSH_WIRE_SIZE || wire.get(..8) != Some(BRUSH_MAGIC.as_slice()) {
         return Err(Error::Wire);
     }
-    let read32 = |at: usize| u32::from_le_bytes(wire[at..at + 4].try_into().expect("checked length"));
-    let read64 = |at: usize| u64::from_le_bytes(wire[at..at + 8].try_into().expect("checked length"));
-    let owner = Owner::new(read64(8), read64(16), Extent::new(read32(24), read32(28))?, read32(32))?;
+    fn field<const N: usize>(wire: &[u8], at: usize) -> Result<[u8; N], Error> {
+        wire.get(at..).and_then(|rest| rest.first_chunk()).copied().ok_or(Error::Wire)
+    }
+    let read32 = |at| field(wire, at).map(u32::from_le_bytes);
+    let read64 = |at| field(wire, at).map(u64::from_le_bytes);
+    let owner = Owner::new(read64(8)?, read64(16)?, Extent::new(read32(24)?, read32(28)?)?, read32(32)?)?;
     if owner != expected {
         return Err(Error::Stale);
     }
-    let amount = Stock::new(std::array::from_fn(|i| read32(40 + i * 4)))?;
-    Ok(BrushLoad::new(read32(36), amount)?)
+    let mut units = [0; CHANNELS];
+    for (i, unit) in units.iter_mut().enumerate() {
+        *unit = read32(40 + i * 4)?;
+    }
+    let amount = Stock::new(units)?;
+    Ok(BrushLoad::new(read32(36)?, amount)?)
 }
 
 /// Contact geometry explicitly taken from one real Stamp: alpha already
@@ -719,7 +753,7 @@ impl<'a> Tip<'a> {
         if x < 0 || y < 0 || x >= self.side as i64 || y >= self.side as i64 {
             0.0
         } else {
-            f64::from(self.alpha[y as usize * self.side + x as usize]) / 255.0
+            self.alpha.get(y as usize * self.side + x as usize).map_or(0.0, |&a| f64::from(a) / 255.0)
         }
     }
     fn sample(self, x: f64, y: f64) -> f64 {
@@ -748,7 +782,7 @@ impl RasterContact {
     /// Single additional admitted contact gate, not a selection or transport
     /// boundary. The existing tip alpha/opacity is already in touch.
     pub(crate) fn modulate_touch(&mut self, r: Rect, mut gate: impl FnMut(u32, u32) -> u16) -> Result<(), Error> {
-        if self.touch.len() != r.pixels() {
+        if self.touch.len() != r.pixels() || self.pressure.as_ref().is_some_and(|p| p.len() != self.touch.len()) {
             return Err(Error::Contact);
         }
         let (x, y, w, _) = r.xywh();
@@ -759,7 +793,7 @@ impl RasterContact {
             }
             *v = ((u32::from(*v) * u32::from(q) + u32::from(ONE) / 2) / u32::from(ONE)) as u16;
             if let Some(pressure) = &mut self.pressure {
-                let p = &mut pressure[i];
+                let p = pressure.get_mut(i).ok_or(Error::Contact)?;
                 // The SAME original support gate, once. Do not use the
                 // already opacity-weighted touch as the pressure amplitude.
                 *p = if *v == 0 {
@@ -865,8 +899,8 @@ pub(crate) fn raster_contact_with_pressure(
     let radius = f64::from(dab.radius);
     let ratio = f64::from(dab.roundness);
     let mut touch = vec![0; rect.pixels()];
-    for (i, cell) in touch.iter_mut().enumerate() {
-        if !allowed[i] {
+    for (i, (cell, &writable)) in touch.iter_mut().zip(allowed).enumerate() {
+        if !writable {
             continue;
         }
         let x = f64::from(rect.x) + (i % rect.width as usize) as f64 + 0.5 - f64::from(dab.center[0]);
@@ -956,7 +990,7 @@ mod tests {
     }
     fn set_cell(full: &mut RawPlanes, extent: Extent, x: u32, y: u32, c: Cell) {
         let at = (y as usize * extent.width as usize + x as usize) * 4;
-        encode_at(full, at, c);
+        encode_at(full, at, c).unwrap();
     }
     fn dab(center: [f32; 2]) -> Dab {
         Dab { center, radius: 1.0, roundness: 1.0, angle: 0.0, alpha: 1.0, opacity: 1.0, flip: [false; 2] }

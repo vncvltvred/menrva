@@ -8,7 +8,7 @@ use crate::look::{Weight, argb, pc, text_in};
 use crate::panel::PANEL_TITLE;
 use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, vec2};
 use menrva_core::{
-    colour_education::{HarmonyPattern, HarmonyTarget, LayerComparison, compare_over, harmony_targets},
+    colour_education::{HarmonyPattern, HarmonyTarget, compare_over, harmony_targets},
     munsell::{chips, nearest, notation},
     tr,
 };
@@ -40,7 +40,7 @@ struct Anchor {
 #[cfg(test)]
 enum Report {
     Harmony { anchor: Option<usize>, targets: Option<Vec<HarmonyTarget>> },
-    Layer(LayerComparison),
+    Layer(menrva_core::colour_education::LayerComparison),
 }
 pub(crate) struct ReferenceLab {
     pub(crate) open: bool,
@@ -405,8 +405,7 @@ mod tests {
     fn native_harmony_pattern_reuses_exact_rgb_anchor_without_crossing_optical_context() {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
-        let mut lab = ReferenceLab::default();
-        lab.open = true;
+        let mut lab = ReferenceLab { open: true, ..ReferenceLab::default() };
         let rect = Rect::from_min_size(pos2(16., 16.), vec2(490., 654.));
         let mut step = 0;
         let mut run = |lab: &mut ReferenceLab, rgb, kind, canvas, secondary, events: Vec<Event>| {
@@ -509,9 +508,7 @@ mod tests {
         crate::look::install_fonts(&ctx);
         let (mut look, mut drop) = (crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
         let session = CanvasSession::new(64, 64);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Harmony;
-        colours.harmony = HarmonyKind::Triadic;
+        let mut colours = Colours { mode: Mode::Harmony, harmony: HarmonyKind::Triadic, ..Colours::default() };
         let rgb = 0x35547b;
         colours.set_rgb(&session, rgb);
         session.set_brush_opacity(0.37);
@@ -594,8 +591,7 @@ mod tests {
     fn colour_education_native_narrow_study_neutral_and_no_canvas_background() {
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
-        let mut lab = ReferenceLab::default();
-        lab.open = true;
+        let mut lab = ReferenceLab { open: true, ..ReferenceLab::default() };
         let rect = Rect::from_min_size(pos2(16., 16.), vec2(224., 246.));
         let mut n = 0;
         let mut run = |lab: &mut ReferenceLab, events: Vec<Event>| {
@@ -630,8 +626,7 @@ mod tests {
         crate::look::install_fonts(&ctx);
         let (mut look, mut drop) = (crate::look::Look::default(), crate::colour_drop::ColourDrop::default());
         let session = CanvasSession::new(64, 64);
-        let mut colours = Colours::default();
-        colours.mode = Mode::Harmony;
+        let mut colours = Colours { mode: Mode::Harmony, ..Colours::default() };
         let original = 0x35547b;
         colours.set_rgb(&session, original);
         session.set_brush_opacity(0.37);
@@ -750,8 +745,7 @@ mod tests {
         use menrva_core::optical_study::{self as optics, Fraction, Pattern, Scale};
         let ctx = Context::default();
         crate::look::install_fonts(&ctx);
-        let mut lab = ReferenceLab::default();
-        lab.open = true;
+        let mut lab = ReferenceLab { open: true, ..ReferenceLab::default() };
         // Same native ReferenceLab used by all picker placements. A
         // tall viewport gives all controls and plates a visible clip
         // without a test-only way to mutate local study state.
@@ -809,12 +803,14 @@ mod tests {
             let mut area = 0.;
             let mut count = 0;
             for c in &shapes {
-                if let egui::Shape::Rect(r) = &c.shape {
-                    if r.fill == target && plate.contains(r.rect.center()) && c.clip_rect.intersects(r.rect) {
-                        assert!(inner.expand(0.05).contains_rect(r.rect));
-                        area += r.rect.width() * r.rect.height();
-                        count += 1;
-                    }
+                if let egui::Shape::Rect(r) = &c.shape
+                    && r.fill == target
+                    && plate.contains(r.rect.center())
+                    && c.clip_rect.intersects(r.rect)
+                {
+                    assert!(inner.expand(0.05).contains_rect(r.rect));
+                    area += r.rect.width() * r.rect.height();
+                    count += 1;
                 }
             }
             assert_eq!(count, 4, "four exact equal-area target row runs in actual native painter");

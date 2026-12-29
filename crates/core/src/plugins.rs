@@ -589,7 +589,7 @@ impl PluginSlider {
         let wanted = steps + 1.0;
         if steps >= 1.0 && wanted <= self.names.len() as f32 {
             // f32 may round a very large length upwards; the former take() also stopped at len.
-            &self.names[..(wanted as usize).min(self.names.len())]
+            self.names.get(..wanted as usize).unwrap_or(&self.names)
         } else {
             &[]
         }
@@ -5595,7 +5595,7 @@ mod tests {
             let before = snap();
             assert_eq!(before.1.1, 1);
             assert!(before.0.layer(filter).unwrap().filter.is_some());
-            assert!(before.4.chunks_exact(4).all(|p| p == [0, 0, 255, 255]));
+            assert!(before.4.as_chunks::<4>().0.iter().all(|&p| p == [0, 0, 255, 255]));
             reject();
             assert_eq!(snap(), before);
 
@@ -5859,7 +5859,7 @@ mod tests {
                 assert_eq!(raw, &merged.4);
             }
             if case == 1 {
-                assert!(raw.chunks_exact(4).all(|p| p == [0, 255, 255, 255]));
+                assert!(raw.as_chunks::<4>().0.iter().all(|&p| p == [0, 255, 255, 255]));
             }
             assert!(s.undo().is_some());
             let restored = snap();
@@ -5935,7 +5935,7 @@ mod tests {
             };
             let before = snap();
             if case == 0 {
-                assert!(before.4.chunks_exact(4).all(|p| p == [0, 255, 255, 255]));
+                assert!(before.4.as_chunks::<4>().0.iter().all(|&p| p == [0, 255, 255, 255]));
             }
             if case == 3 {
                 assert!(!s.merge_picked());
@@ -6151,7 +6151,7 @@ mod tests {
                 let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
                 (st.doc.clone(), c.history_at().0, c.read_composite(g).unwrap())
             };
-            assert!(image.chunks_exact(4).all(|px| px == [0, 255, 255, 255]));
+            assert!(image.as_chunks::<4>().0.iter().all(|&px| px == [0, 255, 255, 255]));
             assert!(if picked { s.merge_picked() } else { s.merge_between(filter.0, receiver.0) });
             let merged = {
                 let mut st = s.shared.lock();
@@ -6225,7 +6225,7 @@ mod tests {
         let before = snap();
         assert_eq!(before.1.1, 1);
         assert!(before.3.is_some() && before.0.layer(filter).unwrap().filter.is_some());
-        assert!(before.6.chunks_exact(4).all(|p| p == [0, 255, 255, 255]));
+        assert!(before.6.as_chunks::<4>().0.iter().all(|&p| p == [0, 255, 255, 255]));
         for _ in 0..2 {
             assert!(s.shared.lock().colour_fill_preview().is_none());
             s.fill_selection();
@@ -6237,7 +6237,7 @@ mod tests {
         let hidden = snap();
         assert!(!hidden.0.layer(filter).unwrap().visible);
         assert_eq!(hidden.3, before.3);
-        assert!(hidden.6.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
+        assert!(hidden.6.as_chunks::<4>().0.iter().all(|&p| p == [255, 0, 0, 255]));
         assert!(s.undo().is_some());
         let restored = snap();
         assert_eq!(restored.0, before.0);
@@ -7700,7 +7700,7 @@ mod tests {
         // The actual Paper plugin turns a constant original picture into a flat
         // tile. No peak/trough difference exists for the new reach mechanism.
         let flat = vec![128u8; side * side * 4];
-        let flat = flat.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect::<Vec<_>>();
+        let flat = flat.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255]).collect::<Vec<_>>();
         let png = crate::project::png_of(side as u32, side as u32, &flat).unwrap();
         assert!(plugins.set_picture_file(format!("{PAPER}.picture"), "flat-support.png".into(), png));
         assert!(plugins.set_slider(format!("{PAPER}.tooth"), 1.0).is_some());

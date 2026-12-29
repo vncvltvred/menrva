@@ -620,13 +620,19 @@ impl Default for TipWorkshop {
 }
 
 impl TipWorkshop {
-    fn refresh(&mut self, ctx: &egui::Context) {
-        let recipe = TipRecipe::new(self.family, self.width, self.detail).expect("bounded workshop controls");
+    fn refresh(&mut self, ctx: &egui::Context) -> bool {
+        let Some(recipe) = TipRecipe::new(self.family, self.width, self.detail) else {
+            self.cached = None;
+            self.texture = None;
+            self.pixels.clear();
+            return false;
+        };
         if self.cached != Some(recipe) {
             self.cached = Some(recipe);
             self.pixels = recipe.raster();
             self.texture = picture(ctx, &self.pixels, true, false);
         }
+        true
     }
 
     fn show(&mut self, ctx: &egui::Context) -> TipDecision {
@@ -654,8 +660,7 @@ impl TipWorkshop {
                     ui.small(tr("Original grayscale mark geometry. Editing this draft does not alter the brush."));
                     ui.horizontal_wrapped(|ui|{
                         if ui.button(tr("Cancel workshop")).clicked() { answer=TipDecision::Cancel; }
-                        if ui.button(tr("Use tip in editor")).clicked() {
-                            self.refresh(ctx);
+                        if ui.button(tr("Use tip in editor")).clicked() && self.refresh(ctx) {
                             answer=TipDecision::Use(self.pixels.clone());
                         }
                     });

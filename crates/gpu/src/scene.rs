@@ -730,7 +730,7 @@ impl DrawRanges {
 
     fn part(&self, part: usize) -> &[std::ops::Range<u32>] {
         let Some(span) = self.spans.get(part) else { return &[] };
-        &self.runs[span.clone()]
+        self.runs.get(span.clone()).unwrap_or(&[])
     }
 }
 
@@ -1996,8 +1996,11 @@ impl MeshView {
         // A deliberately conservative finite bound for all nine basis terms,
         // so even a malformed/extreme SH record cannot overflow before the
         // shared irradiance evaluator's nonnegative clamp.
-        if (0..3).any(|c| {
-            let bound = sh.iter().map(|v| f64::from(v[c]).abs()).sum::<f64>() * 2.0;
+        let sums = sh.iter().fold([0.0f64; 3], |[r, g, b], &[cr, cg, cb]| {
+            [r + f64::from(cr).abs(), g + f64::from(cg).abs(), b + f64::from(cb).abs()]
+        });
+        if sums.into_iter().any(|sum| {
+            let bound = sum * 2.0;
             !bound.is_finite() || bound > f64::from(f32::MAX)
         }) {
             return None;
@@ -2348,7 +2351,8 @@ impl MeshView {
                 // A real hit is now the most recently used size. Alternate
                 // captures should not evict a viewport which just drew.
                 // Keep the same two-entry budget and the very same views.
-                self.attachments[at..].rotate_left(1);
+                let Some(recent) = self.attachments.get_mut(at..) else { return };
+                recent.rotate_left(1);
                 self.attachments.len() - 1
             } else {
                 at
@@ -2573,7 +2577,8 @@ fn subtract_contained_runs(
     painted: &[std::ops::Range<u32>],
 ) -> Option<Vec<std::ops::Range<u32>>> {
     let ordered = |runs: &[std::ops::Range<u32>]| {
-        runs.iter().all(|r| r.start < r.end) && runs.windows(2).all(|r| r[0].end <= r[1].start)
+        runs.iter().all(|r| r.start < r.end)
+            && runs.iter().zip(runs.iter().skip(1)).all(|(left, right)| left.end <= right.start)
     };
     if !ordered(shown) || !ordered(painted) {
         return None;
@@ -4118,7 +4123,7 @@ impl MeshView {
         if status != GeometryStatus::Proven {
             if status == GeometryStatus::Failed {
                 let (texture, view) = make_square("islands", ISLANDS);
-                projector.islands[part] = Some(ProjectIsland {
+                *projector.islands.get_mut(part)? = Some(ProjectIsland {
                     _texture: texture,
                     view,
                     unselected_dilate: std::sync::OnceLock::new(),
@@ -5680,10 +5685,10 @@ mod tests {
             read_texture(&gpu, &target, 160, 120).unwrap()
         };
         let first = model(&mut view);
-        assert!(first.chunks_exact(4).any(|p| p[3] == 255));
-        assert!(first.chunks_exact(4).any(|p| p[3] == 0));
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
         let first_studio = studio(&mut view);
-        assert!(first_studio.chunks_exact(4).any(|p| p != &first_studio[..4]));
+        assert!(first_studio.as_chunks::<4>().0.iter().any(|p| p != &first_studio[..4]));
 
         // Re-render using the independently computed old constructor fields
         // explicitly installed as the camera/floor/light inputs.
@@ -5769,7 +5774,7 @@ mod tests {
                     let retained = view.backdrop.clone();
                     let actual = view.picture_from(&gpu, orbit, w, h, clear, environment).unwrap();
                     assert_eq!(actual.len(), (w * h * 4) as usize);
-                    assert!(actual.chunks_exact(4).any(|p| p[3] == 255), "actual visible model");
+                    assert!(actual.as_chunks::<4>().0.iter().any(|p| p[3] == 255), "actual visible model");
                     assert_eq!(actual[3], if shown && environment { 255 } else { 0 });
                     // wgpu's actual RenderPipeline handle identity, not an
                     // equality of descriptors or assumptions about a driver cache.
@@ -5901,7 +5906,7 @@ mod tests {
                 view.pipeline = current_pipeline.clone();
                 let new = view.picture_from(&gpu, orbit, w, h, clear, false).unwrap();
                 assert_eq!(old, new, "same real view, full RGBA samples={samples} size={w}x{h}");
-                assert!(new.chunks_exact(4).any(|p| p[3] > 0), "real visible model");
+                assert!(new.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "real visible model");
                 new
             };
             let control_orbit = view.upright_orbit(0.0, 0.0, 6.0);
@@ -5999,7 +6004,7 @@ mod tests {
         let clear = [0.0; 4];
         let picture = |view: &mut MeshView| view.picture(&gpu, 121, 81, clear).unwrap();
         let plain = picture(&mut view);
-        assert!(plain.chunks_exact(4).any(|p| p[3] == 255));
+        assert!(plain.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
 
         let new_canvas = || {
             let mut doc = Document::new(SIDE, SIDE);
@@ -6171,7 +6176,7 @@ mod tests {
         view.show_environment(&gpu, false);
         let clear = [0.13, 0.19, 0.27, 0.0];
         let plain = view.picture(&gpu, 101, 83, clear).unwrap();
-        assert!(plain.chunks_exact(4).any(|p| p[3] == 255));
+        assert!(plain.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
 
         let document = Document::new(SIDE, SIDE);
         let mut canvas = crate::Canvas::new(&gpu, &document).unwrap();
@@ -6515,7 +6520,7 @@ mod tests {
         let large = Target::new(&gpu, format, 160, 144);
         let small = Target::new(&gpu, format, 72, 64);
         let all = paired(&gpu, &mut former, &mut reused, &large, None);
-        assert!(all.chunks_exact(4).any(|p| p != &all[..4]), "actual geometry is visible");
+        assert!(all.as_chunks::<4>().0.iter().any(|p| p != &all[..4]), "actual geometry is visible");
         assert_eq!(former.draw_range_work.former_inner_owners, PARTS);
         assert_eq!(former.draw_range_work.runs, PARTS);
         assert!(reused.draw_range_work.snapshot_rebuilt);
@@ -6610,7 +6615,7 @@ mod tests {
             }
         }
         let nothing = paired(&gpu, &mut former, &mut reused, &large, None);
-        assert!(nothing.chunks_exact(4).all(|p| p == &nothing[..4]), "all meshes truly hidden");
+        assert!(nothing.as_chunks::<4>().0.iter().all(|p| p == &nothing[..4]), "all meshes truly hidden");
         assert!(reused.draw_range_work.snapshot_rebuilt);
         assert_eq!(reused.draw_range_work.runs, 0);
         assert_eq!(former.draw_range_work.former_inner_owners, 0);
@@ -6639,7 +6644,7 @@ mod tests {
         let old_picture = former.submesh_picture(&gpu, 1, 64).unwrap();
         let new_picture = reused.submesh_picture(&gpu, 1, 64).unwrap();
         assert!(old_picture == new_picture);
-        assert!(new_picture.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(new_picture.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
         assert_eq!(former.draw_range_work.runs, 1);
         assert_eq!(reused.draw_range_work.runs, 1);
         assert!(reused.draw_range_work.snapshot_rebuilt);
@@ -6761,8 +6766,8 @@ mod tests {
                 assert_eq!(view.hidden, [true, false]);
                 assert_eq!(view.backdrop, backdrop);
                 assert_eq!(view.grid, grid);
-                assert!(actual.chunks_exact(4).any(|p| p[3] == 255));
-                assert!(actual.chunks_exact(4).any(|p| p[3] == 0));
+                assert!(actual.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+                assert!(actual.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
 
                 // Actual old row-picture operation with the separately copied
                 // corners; same render state and target, not a fake thumbnail.
@@ -6910,8 +6915,8 @@ mod tests {
             view.indices = former.clone();
             let expected = view.picture(&gpu, w, h, clear).unwrap();
             assert_eq!(actual, expected);
-            assert!(actual.chunks_exact(4).any(|p| p[3] == 255));
-            assert!(actual.chunks_exact(4).any(|p| p[3] == 0));
+            assert!(actual.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+            assert!(actual.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
             if (w, h) == (116, 84) {
                 if hidden {
                     assert_ne!(visible.as_ref().unwrap(), &actual, "same-size actual hide must change the picture");
@@ -6926,7 +6931,7 @@ mod tests {
                 view.indices = former.clone();
                 let expected = view.submesh_picture(&gpu, index, 72).unwrap();
                 assert_eq!(actual, expected);
-                assert!(actual.chunks_exact(4).any(|p| p[3] == 255));
+                assert!(actual.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
                 assert_eq!((view.orbit, view.hidden.clone()), owner);
             }
         }
@@ -7020,11 +7025,11 @@ mod tests {
                     former_ordinary.1 += former_work.1;
                     revised_ordinary.0 += view.studio_world_work.0;
                     revised_ordinary.1 += view.studio_world_work.1;
-                    assert!(revised.chunks_exact(4).any(|p| p[3] == 0));
-                    assert!(revised.chunks_exact(4).any(|p| p[3] == 255));
+                    assert!(revised.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+                    assert!(revised.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
                 } else {
                     assert_eq!(view.studio_world_work, former_work);
-                    assert!(revised.chunks_exact(4).any(|p| p != &revised[..4]));
+                    assert!(revised.as_chunks::<4>().0.iter().any(|p| p != &revised[..4]));
                     if count == 0 {
                         studio_without_lights = Some(revised);
                     } else if count == MOST_LIGHTS {
@@ -7078,7 +7083,7 @@ mod tests {
         const A: (u32, u32) = (128, 92);
         const B: (u32, u32) = (72, 72);
         const C: (u32, u32) = (96, 96);
-        const REQUESTS: [u8; 9] = [b'A', b'B', b'A', b'C', b'A', b'B', b'A', b'C', b'A'];
+        const REQUESTS: [u8; 9] = *b"ABACABACA";
         let expected_old = ["A", "AB", "AB", "BC", "CA", "AB", "AB", "BC", "CA"];
         let expected_new = ["A", "AB", "BA", "AC", "CA", "AB", "BA", "AC", "CA"];
         let old_counts = [1, 2, 2, 3, 4, 5, 5, 6, 7];
@@ -7108,8 +7113,8 @@ mod tests {
                             view.picture_from(&gpu, orbit, C.0, C.1, clear, false).unwrap()
                         }
                     };
-                    assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
-                    assert!(picture.chunks_exact(4).any(|p| p[3] == 0));
+                    assert!(picture.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+                    assert!(picture.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
                     if fifo {
                         former_pictures.push(picture);
                     } else {
@@ -7302,7 +7307,7 @@ mod tests {
             let mut m = MeshView::with_samples(&gpu, &mesh, side, ALBEDO, 1);
             m.show_environment(&gpu, false);
             let mut pixels = vec![0u8; (side * side * 4) as usize];
-            for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+            for (i, p) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 // Nontrivial encoded premult bytes; no sRGB conversion in this fix.
                 let k = (i % 31) as u8;
                 p.copy_from_slice(&[0, 0, k, 255]);
@@ -7374,7 +7379,7 @@ mod tests {
             assert_eq!(binds(&m), initial_binds);
             assert_eq!(source_keys(&m), initial_keys);
             let incremental_picture = m.picture(&gpu, 81, 65, [0.0; 4]).unwrap();
-            assert!(incremental_picture.chunks_exact(4).any(|p| p[3] == 255));
+            assert!(incremental_picture.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
             // Last mip is one texel: both edge channels must survive.
             let last = incremental.last().unwrap();
             assert_eq!(last.len(), 4);
@@ -7857,9 +7862,9 @@ mod tests {
             paint.end_stroke_within(footprint.to_vec());
             paint.render(&gpu, &mut doc, None);
             let laid = paint.read_layer(&gpu, id).unwrap();
-            assert!(laid.chunks_exact(4).any(|p| p[3] > 0));
-            assert!(laid.chunks_exact(4).any(|p| p[3] == 0));
-            for (k, p) in laid.chunks_exact(4).enumerate() {
+            assert!(laid.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+            assert!(laid.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+            for (k, p) in laid.as_chunks::<4>().0.iter().enumerate() {
                 if p[3] != 0 {
                     let (x, y) = ((k as u32 % SIDE) as i32, (k as u32 / SIDE) as i32);
                     assert!(x < SIDE as i32 * 3 / 5, "right locked island must no longer receive this stroke");
@@ -7877,7 +7882,7 @@ mod tests {
             view.set_albedo_view(&gpu, 0, paint.composite_view());
             view.show_environment(&gpu, false);
             let picture = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
-            assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
+            assert!(picture.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
             ((phases, laid, picture), view.corner_clip_work, view.projection_range_work)
         };
         let (former, a, _) = run(true, false);
@@ -8008,7 +8013,7 @@ mod tests {
         // A real temporary row picture changes the cache to isolation, but
         // the restored live visibility must be used on the next projection.
         let row = view.submesh_picture(&gpu, 0, 64).unwrap();
-        assert!(row.chunks_exact(4).any(|p| p[3] == 255));
+        assert!(row.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
         assert_ne!(view.draw_ranges.visibility.as_deref(), Some(view.hidden.as_slice()));
         assert_eq!(paired(&mut view), revealed);
         assert_eq!(view.projection_range_work.snapshot_refills, 3);
@@ -8155,7 +8160,7 @@ mod tests {
                                 assert!(Arc::ptr_eq(&all, prior.as_ref().unwrap()));
                                 assert!(!projection.drew && projection.parts.is_empty());
                             }
-                            _ => unreachable!(),
+                            _ => assert!((0..=4).contains(&phase), "unexpected cumulative receipt phase {phase}"),
                         }
                     }
                 }
@@ -8190,7 +8195,7 @@ mod tests {
                 c.end_stroke_within(footprint.clone());
                 c.render(&gpu, doc, None);
                 let after = c.read_layer(&gpu, doc.current()).unwrap();
-                assert!(after.chunks_exact(4).any(|p| p[3] > 0));
+                assert!(after.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
                 c.undo();
                 c.render(&gpu, doc, None);
                 assert!(c.read_layer(&gpu, doc.current()).unwrap().iter().all(|&v| v == 0));
@@ -8483,7 +8488,7 @@ mod tests {
                 canvas.end_stroke_within(footprint.clone());
                 canvas.render(&gpu, doc, None);
                 let bytes = canvas.read_layer(&gpu, doc.current()).unwrap();
-                assert!(bytes.chunks_exact(4).any(|p| p[3] > 0));
+                assert!(bytes.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
                 canvas.undo();
                 canvas.render(&gpu, doc, None);
                 assert!(canvas.read_layer(&gpu, doc.current()).unwrap().iter().all(|&v| v == 0));
@@ -8838,7 +8843,7 @@ mod tests {
         assert_eq!(opacity(&cold[0], 58), 0);
         assert!(depth_owner(&view).is_none());
         let original = project(&mut view, W, H, false);
-        assert!(original.chunks_exact(4).any(|p| p[0] > 0));
+        assert!(original.as_chunks::<4>().0.iter().any(|p| p[0] > 0));
         assert_eq!(view.distance_measurements, 1);
         let initial_owner = depth_owner(&view).unwrap();
         assert_eq!(paired(&mut view, W, H, &[0], true), cold);
@@ -9108,14 +9113,14 @@ mod tests {
                 let cp = finish(&mut color, &mut color_doc);
                 let rp = finish(&mut rough, &mut rough_doc);
                 let mp = finish(&mut metal, &mut metal_doc);
-                assert!(cp.chunks_exact(4).any(|p| p[3] > 0));
+                assert!(cp.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
                 for pixels in [&rp, &mp] {
-                    assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+                    assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
                 }
                 if source_ids[0] == Some(0) {
-                    assert!(rp.chunks_exact(4).all(|p| p[..3] == [0; 3]));
+                    assert!(rp.as_chunks::<4>().0.iter().all(|p| p[..3] == [0; 3]));
                 } else {
-                    assert!(rp.chunks_exact(4).any(|p| p[0] > 0));
+                    assert!(rp.as_chunks::<4>().0.iter().any(|p| p[0] > 0));
                 }
                 if phase == 2 {
                     assert_ne!(rp, mp, "the two plain slots really use different live amounts");
@@ -9133,7 +9138,7 @@ mod tests {
                 view.set_channel_view(&gpu, part, 1, Some(rough.composite_view()));
                 view.set_channel_view(&gpu, part, 2, Some(metal.composite_view()));
                 let pixels = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
-                assert!(pixels.chunks_exact(4).any(|p| p[3] == 255));
+                assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
                 // Public rejection paths: invalid part and invalid uniform slot
                 // must not create a look binding or record a paint draw.
                 let before = count(view.projector.as_ref().unwrap());
@@ -9392,7 +9397,7 @@ mod tests {
                     }
                 }
             }
-            for (k, color) in current.pixels[0].chunks_exact(4).enumerate() {
+            for (k, color) in current.pixels[0].as_chunks::<4>().0.iter().enumerate() {
                 for slot in [1, 2] {
                     let p = &current.pixels[slot][k * 4..k * 4 + 4];
                     assert_eq!(p[3], color[3], "every linked destination has the exact Color alpha");
@@ -9611,15 +9616,15 @@ mod tests {
                     assert!(rough_px.iter().all(|&p| p == 0));
                     assert!(metal_px.iter().all(|&p| p == 0));
                 } else {
-                    assert!(color_px.chunks_exact(4).any(|p| p[3] > 0));
-                    assert!(rough_px.chunks_exact(4).any(|p| p[3] > 0));
-                    assert!(metal_px.chunks_exact(4).any(|p| p[3] > 0));
+                    assert!(color_px.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+                    assert!(rough_px.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+                    assert!(metal_px.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
                 }
                 view.set_albedo_view(&gpu, part, colour.composite_view());
                 view.set_channel_view(&gpu, part, 1, Some(rough.composite_view()));
                 view.set_channel_view(&gpu, part, 2, Some(metal.composite_view()));
                 let picture = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
-                assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
+                assert!(picture.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
                 results.push((reach, color_px, rough_px, metal_px, grain_px, picture));
             }
             if !former {
@@ -9729,8 +9734,8 @@ mod tests {
         let mut view = setup(false);
         let mut fresh = setup(false);
         let revealed = run(&mut fresh, 1, false, false).unwrap();
-        assert!(revealed.chunks_exact(4).any(|px| px[3] > 0));
-        assert!(revealed.chunks_exact(4).any(|px| px[3] == 0));
+        assert!(revealed.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+        assert!(revealed.as_chunks::<4>().0.iter().any(|px| px[3] == 0));
         for v in [&mut former, &mut view] {
             v.set_hidden(0, true);
         }
@@ -9787,7 +9792,7 @@ mod tests {
             finish(doc, paint)
         };
         let expected_material = material(&mut fresh);
-        assert!(expected_material.chunks_exact(4).any(|px| px[3] > 0));
+        assert!(expected_material.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
         assert_eq!(material(&mut view), expected_material);
         let near = run(&mut fresh, 0, false, false).unwrap();
         assert_eq!(run(&mut view, 0, true, false).unwrap(), near);
@@ -9954,7 +9959,13 @@ mod tests {
             if refuse {
                 gpu.refuse_work(false);
             }
-            read_texture(&gpu, &target, SIDE, SIDE).unwrap().chunks_exact(4).map(|px| px[0]).collect::<Vec<_>>()
+            read_texture(&gpu, &target, SIDE, SIDE)
+                .unwrap()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| px[0])
+                .collect::<Vec<_>>()
         };
         let mut reference = setup();
         reference.former_unproved_projection_geometry = true;
@@ -10124,8 +10135,8 @@ mod tests {
             let expected = rgba(read_texture(&gpu, &target, W, H).unwrap());
             assert_eq!(crate::work_sent_here() - before, 2);
             assert_eq!(expected.len(), (W * H * 4) as usize);
-            assert!(expected.chunks_exact(4).all(|p| p[3] == 255));
-            assert!(expected.chunks_exact(4).any(|p| p != &expected[..4]));
+            assert!(expected.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            assert!(expected.as_chunks::<4>().0.iter().any(|p| p != &expected[..4]));
             assert_eq!(view.picture(&gpu, W, H, clear).unwrap(), expected);
             assert_eq!(view.convert, convert);
 
@@ -10656,9 +10667,9 @@ mod tests {
                 paint.end_stroke_within(footprint.clone());
                 paint.render(&gpu, &mut doc, None);
                 let laid = paint.read_layer(&gpu, id).unwrap();
-                assert!(laid.chunks_exact(4).any(|p| p[3] > 0));
-                assert!(laid.chunks_exact(4).any(|p| p[3] == 0));
-                for (k, p) in laid.chunks_exact(4).enumerate() {
+                assert!(laid.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+                assert!(laid.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+                for (k, p) in laid.as_chunks::<4>().0.iter().enumerate() {
                     if p[3] != 0 {
                         let (x, y) = ((k as u32 % SIDE) as i32, (k as u32 / SIDE) as i32);
                         assert!(x < SIDE as i32 * 3 / 5, "unpainted right island may not retain the earlier carry");
@@ -10676,7 +10687,7 @@ mod tests {
                 view.set_albedo_view(&gpu, 0, paint.composite_view());
                 view.show_environment(&gpu, false);
                 let picture = view.picture(&gpu, SCREEN, SCREEN, [0.0; 4]).unwrap();
-                assert!(picture.chunks_exact(4).any(|p| p[3] == 255));
+                assert!(picture.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
                 (phases, footprint, laid, picture)
             };
             assert_eq!(run(true), run(false), "actual former vectors and retained frontiers, same GPU backend");
@@ -10810,7 +10821,7 @@ mod tests {
                         );
                         assert_eq!((view.orbit, view.light_turn, view.hidden.clone(), view.backdrop.clone()), owner);
                         if !backdrop && w == 81 && h == 65 && route == 0 {
-                            assert!(current.chunks_exact(4).any(|p| p[3] == 255), "actual geometry rendered");
+                            assert!(current.as_chunks::<4>().0.iter().any(|p| p[3] == 255), "actual geometry rendered");
                             if selected {
                                 assert_ne!(&current, plain.as_ref().unwrap(), "actual selection contributes");
                             } else {
@@ -10901,17 +10912,22 @@ mod tests {
                 parts.to_vec()
             }
         };
-        let separate = DrawnParts::choose(&parts, &[0..75_000], false);
+        let separate = DrawnParts::choose(&parts, &[std::ops::Range { start: 0, end: 75_000 }], false);
         assert!(matches!(separate, DrawnParts::Borrowed(_)));
         assert_eq!(separate.as_ptr(), parts.as_ptr());
         assert_eq!(&*separate, parts.as_slice());
-        let collapsed = DrawnParts::choose(&parts, &[0..75_003], false);
+        let collapsed = DrawnParts::choose(&parts, &[std::ops::Range { start: 0, end: 75_003 }], false);
         assert!(matches!(collapsed, DrawnParts::Union(_)));
         assert_eq!(collapsed.len(), 1);
-        assert_eq!(&*collapsed, old(&parts, &[0..75_003]).as_slice());
+        assert_eq!(&*collapsed, old(&parts, &[std::ops::Range { start: 0, end: 75_003 }]).as_slice());
         let full = IRect::from_size(40, 21);
         for n in 0..=parts.len() {
-            for runs in [vec![], vec![0..75_000], vec![0..75_003], vec![2..500, 600..200_000]] {
+            for runs in [
+                vec![],
+                vec![std::ops::Range { start: 0, end: 75_000 }],
+                vec![std::ops::Range { start: 0, end: 75_003 }],
+                vec![2..500, 600..200_000],
+            ] {
                 let selected = DrawnParts::choose(&parts[..n], &runs, false);
                 let expected = old(&parts[..n], &runs);
                 assert_eq!(&*selected, expected.as_slice());
@@ -10932,8 +10948,14 @@ mod tests {
                 );
             }
         }
-        assert!(matches!(DrawnParts::choose(&[], &[0..75_003], false), DrawnParts::Borrowed(_)));
-        assert!(matches!(DrawnParts::choose(&parts[..1], &[0..1_200_003], false), DrawnParts::Borrowed(_)));
+        assert!(matches!(
+            DrawnParts::choose(&[], &[std::ops::Range { start: 0, end: 75_003 }], false),
+            DrawnParts::Borrowed(_)
+        ));
+        assert!(matches!(
+            DrawnParts::choose(&parts[..1], &[std::ops::Range { start: 0, end: 1_200_003 }], false),
+            DrawnParts::Borrowed(_)
+        ));
     }
 
     #[test]
@@ -10976,17 +10998,17 @@ mod tests {
         }
         assert_eq!(cases, 19_683);
         let exceptional = [
-            (vec![6..12, 0..6], vec![0..3]),
-            (vec![0..12], vec![6..9, 0..3]),
-            (vec![0..9, 6..12], vec![0..3]),
-            (vec![0..12], vec![0..9, 6..12]),
-            (vec![0..6, 6..12], vec![3..9]),
-            (vec![0..3, 6..9], vec![3..6]),
-            (vec![0..0, 3..9], vec![3..6]),
-            (vec![0..12], vec![6..6]),
-            (vec![0..12], vec![9..3]),
-            (vec![0..3], vec![6..9]),
-            (vec![], vec![6..9]),
+            (vec![6..12, 0..6], vec![std::ops::Range { start: 0, end: 3 }]),
+            (vec![std::ops::Range { start: 0, end: 12 }], vec![6..9, 0..3]),
+            (vec![0..9, 6..12], vec![std::ops::Range { start: 0, end: 3 }]),
+            (vec![std::ops::Range { start: 0, end: 12 }], vec![0..9, 6..12]),
+            (vec![0..6, 6..12], vec![std::ops::Range { start: 3, end: 9 }]),
+            (vec![0..3, 6..9], vec![std::ops::Range { start: 3, end: 6 }]),
+            (vec![0..0, 3..9], vec![std::ops::Range { start: 3, end: 6 }]),
+            (vec![std::ops::Range { start: 0, end: 12 }], vec![std::ops::Range { start: 6, end: 6 }]),
+            (vec![std::ops::Range { start: 0, end: 12 }], vec![std::ops::Range { start: 9, end: 3 }]),
+            (vec![std::ops::Range { start: 0, end: 3 }], vec![std::ops::Range { start: 6, end: 9 }]),
+            (vec![], vec![std::ops::Range { start: 6, end: 9 }]),
         ];
         for (shown, painted) in exceptional {
             assert!(subtract_contained_runs(&shown, &painted).is_none());
@@ -10994,7 +11016,10 @@ mod tests {
         }
         let high = u32::MAX;
         assert_eq!(
-            subtract_contained_runs(&[high - 12..high], &[high - 9..high - 3]),
+            subtract_contained_runs(
+                &[std::ops::Range { start: high - 12, end: high }],
+                &[std::ops::Range { start: high - 9, end: high - 3 }]
+            ),
             Some(vec![high - 12..high - 9, high - 3..high])
         );
         // 8,388,608 overlap predicates in the former actual nested

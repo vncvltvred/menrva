@@ -2103,7 +2103,9 @@ mod tests {
     /// no more than three times as long or 8 ms more, and a tile no more than 1 ms more, with every
     /// other test on the GPU at once (alone on the PC's GPU, 2026-11-25: a layer 0.33 ms copied and
     /// 0.35 ms drawn on Vulkan, 0.15 and 0.22 ms on OpenGL; a tile 0.004 and 0.028 ms on Vulkan,
-    /// 0.0025 and 0.017 ms on OpenGL).
+    /// 0.0025 and 0.017 ms on OpenGL). A CPU software adapter measures CPU rasterization versus
+    /// host memory copies, not that hardware GPU budget: measure both paths and prove their exact
+    /// output there, but report the hardware timing gate as unqualified.
     #[test]
     fn a_drawn_copy_costs_about_what_a_copy_does() {
         let Ok(gpu) = Gpu::headless() else { return eprintln!("skipped: no GPU") };
@@ -2121,6 +2123,20 @@ mod tests {
         let (from, into) = (gpu.texture(&desc(2048)), gpu.texture(&desc(2048)));
         let tiles: Vec<wgpu::Texture> = (0..256).map(|_| gpu.texture(&desc(64))).collect();
         let tile = wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 };
+        let info = gpu.adapter.get_info();
+        let software = info.device_type == wgpu::DeviceType::Cpu;
+        // An actual nonuniform source for full-layer and tile correctness on the software runner.
+        // Prepare it outside the timed region. The hardware benchmark retains its previous input.
+        let pattern = software.then(|| texels(wgpu::TextureFormat::Rgba8Unorm, 2048 * 2048 * 4, 51));
+        if let Some(bytes) = &pattern {
+            gpu.write_texture(
+                from.as_image_copy(),
+                bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2048 * 4), rows_per_image: None },
+                from.size(),
+            );
+            gpu.wait().unwrap();
+        }
         // (the quickest of a few rounds, each way in turn: other work on the GPU slows some)
         let mut layer = [f64::MAX; 2];
         let mut per_tile = [f64::MAX; 2];
@@ -2159,8 +2175,52 @@ mod tests {
             per_tile[1],
             gpu.adapter.get_info().backend
         );
-        assert!(layer[1] <= (3.0 * layer[0]).max(layer[0] + 8.0), "a layer: {layer:?} ms");
-        assert!(per_tile[1] <= per_tile[0] + 1.0, "a tile: {per_tile:?} ms");
+        if pattern.is_some() {
+            // Both routes must copy distinct actual content after timing. Using different
+            // source bytes for each route prevents a no-op draw from inheriting the earlier
+            // native copy's pixels. CPU timing alone cannot qualify real-GPU performance.
+            let both = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+            assert!(
+                gpu.adapter.get_texture_format_features(wgpu::TextureFormat::Rgba8Unorm).allowed_usages.contains(both),
+                "software test requires draw-capable RGBA8"
+            );
+            for (drawn, salt) in [(false, 52), (true, 53)] {
+                let bytes = texels(wgpu::TextureFormat::Rgba8Unorm, 2048 * 2048 * 4, salt);
+                gpu.write_texture(
+                    from.as_image_copy(),
+                    &bytes,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(2048 * 4), rows_per_image: None },
+                    from.size(),
+                );
+                gpu.draw_copies(drawn);
+                let before = gpu.copies_drawn_count();
+                let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                gpu.copy_texture_to_texture(&mut encoder, from.as_image_copy(), into.as_image_copy(), from.size());
+                for (k, t) in tiles.iter().enumerate() {
+                    let at = wgpu::Origin3d { x: (k as u32 % 32) * 64, y: (k as u32 / 32) * 64, z: 0 };
+                    let part = wgpu::TexelCopyTextureInfo { origin: at, ..from.as_image_copy() };
+                    gpu.copy_texture_to_texture(&mut encoder, part, t.as_image_copy(), tile);
+                }
+                gpu.queue.submit([encoder.finish()]);
+                gpu.wait().unwrap();
+                assert_eq!(gpu.copies_drawn_count() - before, if drawn { 1 + tiles.len() as u64 } else { 0 });
+                assert_eq!(read_layers(&gpu, &into, 2048, 4), bytes, "full layer drawn={drawn}");
+                for (k, t) in tiles.iter().enumerate() {
+                    let x = (k % 32) * 64;
+                    let y = (k / 32) * 64;
+                    let expected: Vec<u8> = (y..y + 64)
+                        .flat_map(|row| &bytes[(row * 2048 + x) * 4..(row * 2048 + x + 64) * 4])
+                        .copied()
+                        .collect();
+                    assert_eq!(read_layers(&gpu, t, 64, 4), expected, "tile {k}, drawn={drawn}");
+                }
+            }
+            gpu.draw_copies(false);
+            eprintln!("hardware copy-speed contract not qualified on CPU adapter: {}", info.name);
+        } else {
+            assert!(layer[1] <= (3.0 * layer[0]).max(layer[0] + 8.0), "a layer: {layer:?} ms");
+            assert!(per_tile[1] <= per_tile[0] + 1.0, "a tile: {per_tile:?} ms");
+        }
         assert_eq!(gpu.errors(), 0);
     }
 

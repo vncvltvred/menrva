@@ -159,9 +159,11 @@ impl Grid {
     pub fn inventory(&self) -> Inventory {
         let mut s = Inventory::default();
         for c in &self.cells {
-            for k in 0..CHANNELS {
-                s.mobile[k] += u64::from(c.mobile[k]);
-                s.fixed[k] += u64::from(c.fixed[k]);
+            for (total, value) in s.mobile.iter_mut().zip(c.mobile) {
+                *total += u64::from(value);
+            }
+            for (total, value) in s.fixed.iter_mut().zip(c.fixed) {
+                *total += u64::from(value);
             }
         }
         s
@@ -176,15 +178,15 @@ impl Grid {
         ]
         .into_iter()
         .flatten()
-        .filter(move |&j| self.writable[j])
+        .filter(move |&j| self.writable.get(j).copied() == Some(true))
     }
     fn edges(&self) -> Vec<Edge> {
         // Each allowed cardinal face once, E then S in row-major order.
         // A closed irregular domain excludes masked cells and incident
         // faces from energy as well as transport. Masked stock is retained.
         let mut edges = Vec::with_capacity(self.cells.len() * 2);
-        for i in 0..self.cells.len() {
-            if self.writable[i] {
+        for (i, &allowed) in self.writable.iter().enumerate() {
+            if allowed {
                 edges.extend(self.neighbors(i).filter(|&j| j > i).map(|j| (i, j)));
             }
         }
@@ -193,18 +195,17 @@ impl Grid {
     fn energy_on(&self, p: Parameters, edges: &[Edge]) -> Result<u64, Error> {
         // Bounds: <=8064 edges, 4096 cells, height <=65535, weights <=1024.
         // Checked public conversion; all products and sums use wide integers.
-        let surface = edges
-            .iter()
-            .map(|&(i, j)| {
-                let d = i128::from(self.cells[i].height()) - i128::from(self.cells[j].height());
-                d * d
-            })
-            .sum::<i128>();
+        let surface = edges.iter().try_fold(0i128, |sum, &(i, j)| {
+            let d = i128::from(self.cells.get(i).ok_or(Error::Custody)?.height())
+                - i128::from(self.cells.get(j).ok_or(Error::Custody)?.height());
+            Ok(sum + d * d)
+        })?;
         let regularization = self
             .cells
             .iter()
             .zip(&self.writable)
-            .filter_map(|(c, &allowed)| allowed.then(|| i128::from(c.mobile_height()).pow(2)))
+            .filter(|(_, allowed)| **allowed)
+            .map(|(c, _)| i128::from(c.mobile_height()).pow(2))
             .sum::<i128>();
         u64::try_from(i128::from(p.surface) * surface + i128::from(p.regularization) * regularization)
             .map_err(|_| Error::Custody)
@@ -213,23 +214,27 @@ impl Grid {
         p.validate()?;
         self.energy_on(p, &self.edges())
     }
-    fn laplacian_gradient(&self, i: usize) -> (i128, i128) {
-        let h = i128::from(self.cells[i].height());
-        self.neighbors(i).fold((0, 0), |(degree, sum), j| (degree + 1, sum + h - i128::from(self.cells[j].height())))
+    fn laplacian_gradient(&self, i: usize) -> Result<(i128, i128), Error> {
+        let h = i128::from(self.cells.get(i).ok_or(Error::Custody)?.height());
+        self.neighbors(i).try_fold((0, 0), |(degree, sum), j| {
+            Ok((degree + 1, sum + h - i128::from(self.cells.get(j).ok_or(Error::Custody)?.height())))
+        })
     }
     fn face(&mut self, p: Parameters, i: usize, j: usize) -> Result<(u32, i128), Error> {
         // A signed transfer x from i to j changes only their mobile heights.
         // E = γ sum_edges(H_i-H_j)^2 + η sum_i(m_i)^2.
         // ΔE = A*x² + 2*g*x. Include the direct edge twice in degrees
         // and its extra +2 because its height difference changes by 2*x.
-        let (di, li) = self.laplacian_gradient(i);
-        let (dj, lj) = self.laplacian_gradient(j);
+        let (di, li) = self.laplacian_gradient(i)?;
+        let (dj, lj) = self.laplacian_gradient(j)?;
         let a = i128::from(p.surface) * (di + dj + 2) + 2 * i128::from(p.regularization);
-        let mi = self.cells[i].mobile_height();
-        let mj = self.cells[j].mobile_height();
+        let ci = self.cells.get(i).ok_or(Error::Custody)?;
+        let cj = self.cells.get(j).ok_or(Error::Custody)?;
+        let mi = ci.mobile_height();
+        let mj = cj.mobile_height();
         let g = i128::from(p.surface) * (lj - li) + i128::from(p.regularization) * (i128::from(mj) - i128::from(mi));
-        let positive = mi.min(CELL_CAP - self.cells[j].height()).min(u32::from(p.max_face));
-        let negative = mj.min(CELL_CAP - self.cells[i].height()).min(u32::from(p.max_face));
+        let positive = mi.min(CELL_CAP - cj.height()).min(u32::from(p.max_face));
+        let negative = mj.min(CELL_CAP - ci.height()).min(u32::from(p.max_face));
         let x = choose_transfer(a, g, p, positive, negative);
         if x == 0 {
             return Ok((0, 0));
@@ -247,8 +252,8 @@ impl Grid {
         Ok((q, delta))
     }
     fn move_stock(&mut self, from: usize, to: usize, q: u32) -> Result<(), Error> {
-        let mut a = self.cells[from];
-        let mut b = self.cells[to];
+        let mut a = *self.cells.get(from).ok_or(Error::Custody)?;
+        let mut b = *self.cells.get(to).ok_or(Error::Custody)?;
         let volume = a.mobile_height();
         if q == 0 || q > volume || q > CELL_CAP - b.height() {
             return Err(Error::Custody);
@@ -258,19 +263,20 @@ impl Grid {
         // its original amount. Fixed categories are never written.
         let mut prefix = 0u64;
         let mut previous = 0u64;
-        for k in 0..CHANNELS {
-            prefix += u64::from(a.mobile[k]);
+        for (source, destination) in a.mobile.iter_mut().zip(&mut b.mobile) {
+            prefix += u64::from(*source);
             let current = u64::from(q) * prefix / u64::from(volume);
             let part = u16::try_from(current - previous).map_err(|_| Error::Custody)?;
-            a.mobile[k] = a.mobile[k].checked_sub(part).ok_or(Error::Custody)?;
-            b.mobile[k] = b.mobile[k].checked_add(part).ok_or(Error::Custody)?;
+            *source = source.checked_sub(part).ok_or(Error::Custody)?;
+            *destination = destination.checked_add(part).ok_or(Error::Custody)?;
             previous = current;
         }
         if previous != u64::from(q) || a.height() > CELL_CAP || b.height() > CELL_CAP {
             return Err(Error::Custody);
         }
-        self.cells[from] = a;
-        self.cells[to] = b;
+        let [source, destination] = self.cells.get_disjoint_mut([from, to]).map_err(|_| Error::Custody)?;
+        *source = a;
+        *destination = b;
         Ok(())
     }
 
@@ -295,7 +301,8 @@ impl Grid {
             let mut moved = 0u64;
             let mut faces = 0u32;
             for n in 0..edges.len() {
-                let (i, j) = edges[if pass % 2 == 0 { n } else { edges.len() - 1 - n }];
+                let &(i, j) =
+                    edges.get(if pass.is_multiple_of(2) { n } else { edges.len() - 1 - n }).ok_or(Error::Custody)?;
                 let (q, delta) = after.face(p, i, j)?;
                 expected_energy += delta;
                 moved += u64::from(q);
@@ -530,7 +537,7 @@ mod tests {
         let m: Vec<_> = m
             .into_iter()
             .enumerate()
-            .map(|(i, x)| if (i / MAX_SIDE + i % MAX_SIDE) % 2 == 0 { x } else { 0 })
+            .map(|(i, x)| if (i / MAX_SIDE + i % MAX_SIDE).is_multiple_of(2) { x } else { 0 })
             .collect();
         let seed = grid(&m, &vec![0; MAX_CELLS], MAX_SIDE, MAX_SIDE, &vec![true; MAX_CELLS]);
         let p = Parameters {

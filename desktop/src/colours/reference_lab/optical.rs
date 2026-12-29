@@ -185,7 +185,7 @@ fn field_rgb(c: Cell, target: u32, a: u32, b: u32) -> u32 {
 /// interpolated, alpha-blended or replaced by an average texture.
 fn paint_cells(ui: &Ui, r: Rect, cells: &[Cell; optics::CELLS], target: u32, a: u32, b: u32) {
     let step = r.size() / optics::SIDE as f32;
-    for (y, row) in cells.chunks_exact(optics::SIDE).enumerate() {
+    for (y, row) in cells.as_chunks::<{ optics::SIDE }>().0.iter().enumerate() {
         let mut x = 0;
         while let Some(&cell) = row.get(x) {
             let rgb = field_rgb(cell, target, a, b);
@@ -204,7 +204,7 @@ fn paint_cells(ui: &Ui, r: Rect, cells: &[Cell; optics::CELLS], target: u32, a: 
     }
 }
 fn two_plates(ui: &mut Ui) -> [Rect; 2] {
-    let total = ui.available_width().max(1.).min(420.);
+    let total = ui.available_width().clamp(1., 420.);
     let gap = 4.0_f32.min(total * 0.1);
     let side = (total - gap) * 0.5;
     let (r, _) = ui.allocate_exact_size(vec2(total, side), Sense::hover());
@@ -216,7 +216,7 @@ fn two_plates(ui: &mut Ui) -> [Rect; 2] {
 fn color_pair(ui: &mut Ui, a: u32, b: u32, first: &str, second: &str) {
     // Separate column allocations avoid a narrow popup's default
     // horizontal widget spacing clipping the second swatch.
-    let full = ui.available_width().min(420.).max(1.);
+    let full = ui.available_width().clamp(1., 420.);
     let gap = 4.0_f32.min(full * 0.1);
     let w = (full - gap) / 2.;
     let (r, _) = ui.allocate_exact_size(vec2(full, 32.), Sense::hover());
@@ -275,10 +275,10 @@ impl OpticalState {
             label(ui, tr("Selected source is unavailable. Choose an explicit study color."));
             return;
         };
-        if matches!(self.a, Source::Canvas) || matches!(self.b, Source::Canvas) {
-            if canvas.is_some_and(|(_, visible)| !visible) {
-                label(ui, tr("Stored canvas background is hidden; study only."));
-            }
+        if (matches!(self.a, Source::Canvas) || matches!(self.b, Source::Canvas))
+            && canvas.is_some_and(|(_, visible)| !visible)
+        {
+            label(ui, tr("Stored canvas background is hidden; study only."));
         }
         color_pair(ui, a, b, "A", "B");
         match self.study {
@@ -446,7 +446,7 @@ impl OpticalState {
         };
         let cells = optics::spatial_cells(self.pattern, self.scale, self.fraction);
         let n = optics::counts(&cells);
-        let w = ui.available_width().min(180.).max(1.);
+        let w = ui.available_width().clamp(1., 180.);
         let (r, _) = ui.allocate_exact_size(vec2(w, w), Sense::hover());
         paint_cells(ui, r, &cells, target, a, b);
         #[cfg(test)]

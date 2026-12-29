@@ -85,7 +85,7 @@ fn verify_kind(a: &Actual, bound: bool) {
         assert!(a.store.material.as_ref().unwrap().cohorts().is_some());
     }
     assert!(a.visible.iter().any(|&x| x > 0));
-    assert!(a.raw.iter().any(|plane| plane.chunks_exact(4).any(|px| px[..3] != [0, 0, 0])));
+    assert!(a.raw.iter().any(|plane| plane.as_chunks::<4>().0.iter().any(|px| px[..3] != [0, 0, 0])));
 }
 fn close_assert(s: &CanvasSession) {
     assert!(s.wet_material_settings().is_none());
@@ -418,7 +418,7 @@ fn actual_aged_group_duplicate_collapsed_merge_redo_reopens_with_exact_material_
     assert_eq!(merged.chosen, [raster]);
     assert!(merged.active.is_empty() && actual(&s, raster).is_none());
     assert_eq!(merged.raster(spare), original.raster(spare));
-    assert!(merged.raster(raster).chunks_exact(4).all(|p| p[3] == 255));
+    assert!(merged.raster(raster).as_chunks::<4>().0.iter().all(|p| p[3] == 255));
     assert_ne!(merged.raster(raster), original.raster(lower), "actual aged projection contributes to the raster");
     assert!(s.has_private_oil_material_for_export(), "the collapsed inverse still holds the original material");
     let merged_history = history(&s);

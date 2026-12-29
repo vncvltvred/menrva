@@ -175,10 +175,11 @@ fn fiber_vectors<'a>(slot: &'a mut Option<FiberDirections>, map: &Map) -> Option
     }
     let source = map.fingerprint();
     if slot.as_ref().is_none_or(|owner| owner.source != source) {
-        let units = std::array::from_fn(|i| {
+        let mut units = [egui::Vec2::ZERO; FIBER_COUNT];
+        for (i, unit) in units.iter_mut().enumerate() {
             let (x, y) = fiber_xy(i);
-            fiber_unit(map.pixels()[y * tooth::SIDE + x])
-        });
+            *unit = fiber_unit(*map.pixels().get(y * tooth::SIDE + x)?);
+        }
         *slot = Some(FiberDirections { source, units });
     }
     slot.as_ref().map(|owner| &owner.units)
@@ -1178,10 +1179,10 @@ mod tests {
         assert_eq!(click(&mut panels, at), ([0, 0], color_only_gray));
         assert_eq!(panels[1].ready.as_ref().unwrap().key.ground, 0xf4ecd8);
         assert_eq!(response_pointers(panels[1].ready.as_ref().unwrap()), owners);
-        for i in 0..2 {
+        for (i, old_image) in old_images.iter().enumerate() {
             assert!(std::sync::Arc::ptr_eq(
                 retained.borrow().latest[1][i].as_ref().unwrap(),
-                old_images[i].as_ref().unwrap()
+                old_image.as_ref().unwrap()
             ));
         }
         pair(&mut panels, vec![Event::PointerGone]);

@@ -48,7 +48,7 @@ pub(super) fn device_plates<const N: usize>(
         return None;
     }
     let mut bounds = [[[0i32; 2]; 2]; 2];
-    for (i, slot) in slots.into_iter().enumerate() {
+    for (bound, slot) in bounds.iter_mut().zip(slots) {
         if !slot.is_positive() || !slot.is_finite() {
             return None;
         }
@@ -59,17 +59,17 @@ pub(super) fn device_plates<const N: usize>(
         if !edges.into_iter().all(|v| v.is_finite() && v.abs() <= 8_388_608.) {
             return None;
         }
-        bounds[i] =
-            [[edges[0].ceil() as i32, edges[1].ceil() as i32], [edges[2].floor() as i32, edges[3].floor() as i32]];
+        *bound = [[edges[0].ceil() as i32, edges[1].ceil() as i32], [edges[2].floor() as i32, edges[3].floor() as i32]];
     }
-    let pitch = bounds.iter().flat_map(|b| (0..2).map(move |i| b[1][i] - b[0][i])).min()? / N as i32;
+    let count = i32::try_from(N).ok()?;
+    let pitch = bounds.iter().flat_map(|&[[x0, y0], [x1, y1]]| [x1 - x0, y1 - y0]).min()?.checked_div(count)?;
     if pitch < 1 {
         return None;
     }
-    let side = pitch * N as i32;
+    let side = pitch * count;
     let to_local = to_window.inverse();
-    let grids = bounds.map(|b| DevicePlate {
-        origin: std::array::from_fn(|i| (b[0][i] + b[1][i] - side).div_euclid(2)),
+    let grids = bounds.map(|[[x0, y0], [x1, y1]]| DevicePlate {
+        origin: [(x0 + x1 - side).div_euclid(2), (y0 + y1 - side).div_euclid(2)],
         pitch,
         ppp,
         to_local,
@@ -121,7 +121,7 @@ pub(super) fn paired<const N: usize>(ui: &mut Ui, width: f32) -> Option<[DeviceP
 pub(super) fn actual_fills(shape: &egui::Shape, fills: &mut Vec<(Rect, egui::Color32)>) {
     match shape {
         egui::Shape::Mesh(mesh) => {
-            for v in mesh.vertices.chunks_exact(4) {
+            for v in mesh.vertices.as_chunks::<4>().0 {
                 if v.iter().all(|p| p.color == v[0].color && p.uv == egui::epaint::WHITE_UV)
                     && v[1].pos.y == v[0].pos.y
                     && v[2].pos.x == v[0].pos.x

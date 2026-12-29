@@ -513,8 +513,7 @@ mod tests {
         assert!(hover.as_ref().unwrap().refused);
         assert!(hover_step(&mut hover, Some(spring.clone()), now + SPRING * 2).is_none());
         assert_eq!(std::fs::read(aside.join("artwork.json")).unwrap(), bytes.as_slice());
-        let Spring::Artwork { dir, modified_ms, .. } = spring else { unreachable!() };
-        let refreshed = Spring::Artwork { dir, modified_ms, refresh: 2 };
+        let refreshed = Spring::Artwork { dir: dir.to_string_lossy().into_owned(), modified_ms, refresh: 2 };
         assert!(hover_step(&mut hover, Some(refreshed.clone()), now + SPRING * 3).is_none());
         assert_eq!(hover_step(&mut hover, Some(refreshed.clone()), now + SPRING * 4), Some(refreshed));
         std::fs::remove_dir_all(root).unwrap();

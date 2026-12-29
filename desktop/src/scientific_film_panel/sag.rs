@@ -61,7 +61,27 @@ impl Draft {
     }
 }
 
-pub(super) struct SagPanel {
+/// The built-in example is admitted by the same checked core constructor as user drafts.
+pub(super) struct SagPanel(Result<LoadedSagPanel, sag::Error>);
+
+impl Default for SagPanel {
+    fn default() -> Self {
+        Self(LoadedSagPanel::try_new())
+    }
+}
+
+impl SagPanel {
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        match &mut self.0 {
+            Ok(panel) => panel.show(ui),
+            Err(error) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+            }
+        }
+    }
+}
+
+struct LoadedSagPanel {
     draft: Draft,
     loaded: Draft,
     initial: Strip,
@@ -76,11 +96,11 @@ pub(super) struct SagPanel {
     #[cfg(test)]
     reset_rect: Option<Rect>,
 }
-impl Default for SagPanel {
-    fn default() -> Self {
+impl LoadedSagPanel {
+    fn try_new() -> Result<Self, sag::Error> {
         let draft = Draft::default();
-        let initial = draft.load().expect("bounded built-in sag example");
-        Self {
+        let initial = draft.load()?;
+        Ok(Self {
             draft,
             loaded: draft,
             current: initial.clone(),
@@ -94,10 +114,10 @@ impl Default for SagPanel {
             load_rect: None,
             #[cfg(test)]
             reset_rect: None,
-        }
+        })
     }
 }
-impl SagPanel {
+impl LoadedSagPanel {
     fn load(&mut self) {
         match self.draft.load() {
             Ok(initial) => {
@@ -124,7 +144,7 @@ impl SagPanel {
         self.last = None;
         self.status = None;
     }
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Inclined film sag"));
         ui.small(tr("One homogeneous virtual mixture on a closed, flat-supported strip. Gravity can move yielded mobile volume; fixed material never moves. No real hours, pigment, chemical aging, surface-tension or viscosity calibration. Nothing is applied to the artwork."));
         ui.separator();
@@ -266,7 +286,8 @@ const MOBILE: Color32 = Color32::from_rgb(218, 158, 88);
 fn graph(ui: &mut Ui, label: &str, strip: &Strip) {
     ui.vertical(|ui| {
         ui.strong(label);
-        let width = ui.available_width().min(176.).max(1.);
+        let available = ui.available_width();
+        let width = if available.is_nan() { 176. } else { available.clamp(1., 176.) };
         let row = 12.;
         let (r, response) = ui.allocate_exact_size(vec2(width, row * strip.cells().len() as f32), Sense::hover());
         let painter = ui.painter();
@@ -312,11 +333,11 @@ mod tests {
     use super::*;
     #[test]
     fn actual_sag_panel_native_click_advances_only_the_virtual_strip_and_refuses_overfill() {
-        let mut panel = SagPanel::default();
+        let mut panel = LoadedSagPanel::try_new().unwrap();
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820., 1100.));
         let mut time = 0.;
-        let mut run = |panel: &mut SagPanel, events: Vec<egui::Event>| {
+        let mut run = |panel: &mut LoadedSagPanel, events: Vec<egui::Event>| {
             time += 1. / 60.;
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
@@ -329,9 +350,9 @@ mod tests {
         run(&mut panel, vec![]);
         let original = panel.initial.clone();
         assert_eq!(panel.current, original);
-        let click = |panel: &mut SagPanel,
-                     which: fn(&SagPanel) -> Option<Rect>,
-                     run: &mut dyn FnMut(&mut SagPanel, Vec<egui::Event>)| {
+        let click = |panel: &mut LoadedSagPanel,
+                     which: fn(&LoadedSagPanel) -> Option<Rect>,
+                     run: &mut dyn FnMut(&mut LoadedSagPanel, Vec<egui::Event>)| {
             let at = which(panel).unwrap().center();
             let pointer = |pressed| egui::Event::PointerButton {
                 pos: at,

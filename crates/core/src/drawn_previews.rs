@@ -287,7 +287,7 @@ static DISK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 fn advance_disk_generation(counter: &std::sync::atomic::AtomicU64) -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     // Zero means an unqualified read: still readable, never enough authority to unlink.
-    counter.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).map_or(0, |n| n + 1)
+    counter.try_update(Relaxed, Relaxed, |n| n.checked_add(1)).map_or(0, |n| n + 1)
 }
 
 impl ListedFile {

@@ -630,15 +630,14 @@ impl CanvasSession {
             return false;
         }
         let mut st = self.shared.lock();
-        let extra = index.checked_sub(1).map(|i| i as usize);
-        if extra.is_some_and(|i| i >= st.more_references.len()) {
+        let extra = index.checked_sub(1).and_then(|i| st.more_references.get_mut(i as usize));
+        if index != 0 && extra.is_none() {
             return false;
         }
         let Some(png) = prepared.png.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return false;
         };
-        if let Some(i) = extra {
-            let pane = &mut st.more_references[i];
+        if let Some(pane) = extra {
             pane.picture = Some(Arc::new(png));
             pane.picture_unavailable = None;
             pane.window.image_view = [1.0, 0.0, 0.0];

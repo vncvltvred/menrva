@@ -19,18 +19,19 @@ struct Hits {
 pub(super) struct FlocculationPanel {
     draft: [u32; 5],
     quotas: Quotas,
-    study: Study,
+    study: Option<Study>,
     notice: Option<Error>,
     #[cfg(test)]
     hits: Hits,
 }
 impl Default for FlocculationPanel {
     fn default() -> Self {
+        let study = Study::new(EXAMPLE);
         Self {
             draft: EXAMPLE,
             quotas: Quotas { merge: lab::ONE, split: 0 },
-            study: Study::new(EXAMPLE).expect("bounded virtual pigment population"), // i18n: literal — invariant.
-            notice: None,
+            notice: study.as_ref().err().copied(),
+            study: study.ok(),
             #[cfg(test)]
             hits: Hits::default(),
         }
@@ -39,50 +40,57 @@ impl Default for FlocculationPanel {
 impl FlocculationPanel {
     #[cfg(test)]
     pub(super) fn evidence(&self) -> &Study {
-        &self.study
+        self.study.as_ref().expect("admitted test population") // i18n: literal — test diagnostic.
     }
     fn load(&mut self) {
         match Study::new(self.draft) {
             Ok(study) => {
-                self.study = study;
+                self.study = Some(study);
                 self.notice = None;
             }
             Err(error) => self.notice = Some(error),
         }
     }
     fn pulse(&mut self) {
-        self.notice = self.study.advance(self.quotas).err();
+        if let Some(study) = self.study.as_mut() {
+            self.notice = study.advance(self.quotas).err();
+        }
     }
-    fn receipt(&self) -> String {
+    fn receipt(&self) -> Option<String> {
+        let study = self.study.as_ref()?;
         // Stable, exact ASCII schema, deliberately independent of localized
         // UI labels and the unadmitted draft or next pulse request.
         let mut out = String::new();
-        writeln!(&mut out, "menrva_virtual_pigment_population_v1").unwrap();
+        writeln!(&mut out, "menrva_virtual_pigment_population_v1").ok()?;
         writeln!(&mut out, "class_primary_particles\tinitial_objects\tcurrent_objects\tinitial_stock\tcurrent_stock")
-            .unwrap();
-        let seed = self.study.initial();
-        let current = self.study.current();
-        for (i, size) in CLASSES.into_iter().enumerate() {
-            writeln!(
-                &mut out,
-                "{size}\t{}\t{}\t{}\t{}",
-                seed.counts()[i],
-                current.counts()[i],
-                seed.stock_by_class()[i],
-                current.stock_by_class()[i]
-            )
-            .unwrap();
+            .ok()?;
+        let seed = study.initial();
+        let current = study.current();
+        for ((((size, initial_count), count), initial_stock), stock) in CLASSES
+            .into_iter()
+            .zip(seed.counts())
+            .zip(current.counts())
+            .zip(seed.stock_by_class())
+            .zip(current.stock_by_class())
+        {
+            writeln!(&mut out, "{size}\t{}\t{}\t{}\t{}", initial_count, count, initial_stock, stock).ok()?;
         }
-        writeln!(&mut out, "primary_stock\t{}\t{}", seed.stock(), current.stock()).unwrap();
-        writeln!(&mut out, "object_count\t{}\t{}", seed.objects(), current.objects()).unwrap();
-        writeln!(&mut out, "pulse_count\t{}", self.study.receipts().len()).unwrap();
+        writeln!(&mut out, "primary_stock\t{}\t{}", seed.stock(), current.stock()).ok()?;
+        writeln!(&mut out, "object_count\t{}\t{}", seed.objects(), current.objects()).ok()?;
+        writeln!(&mut out, "pulse_count\t{}", study.receipts().len()).ok()?;
         writeln!(
             &mut out,
             "pulse\tmerge_q1024\tsplit_q1024\tdonor_class\tbefore_count\tmerged_pairs\tsplit_objects\tafter_count"
         )
-        .unwrap();
-        for (step, receipt) in self.study.receipts().iter().enumerate() {
-            for (i, size) in CLASSES.into_iter().enumerate() {
+        .ok()?;
+        for (step, receipt) in study.receipts().iter().enumerate() {
+            for ((((size, before), merged), split), after) in CLASSES
+                .into_iter()
+                .zip(receipt.before.counts())
+                .zip(receipt.merged_pairs)
+                .zip(receipt.split_objects)
+                .zip(receipt.after.counts())
+            {
                 writeln!(
                     &mut out,
                     "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -90,15 +98,15 @@ impl FlocculationPanel {
                     receipt.quotas.merge,
                     receipt.quotas.split,
                     size,
-                    receipt.before.counts()[i],
-                    receipt.merged_pairs[i],
-                    receipt.split_objects[i],
-                    receipt.after.counts()[i]
+                    before,
+                    merged,
+                    split,
+                    after
                 )
-                .unwrap();
+                .ok()?;
             }
         }
-        out
+        Some(out)
     }
     pub(super) fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Pigment clusters · reversible population"));
@@ -107,12 +115,12 @@ impl FlocculationPanel {
         ui.strong(tr("Virtual initial cluster counts (draft)"));
         ui.small(tr("Each class contains the indicated number of equal primary-particle units per object. Enter object counts, not a particle diameter or volume concentration. Total admitted stock: 1–4096 units."));
         ui.horizontal_wrapped(|ui| {
-            for (i, size) in CLASSES.into_iter().enumerate() {
+            for ((size, count), _i) in CLASSES.into_iter().zip(&mut self.draft).zip([0, 1, 2, 3, 4]) {
                 ui.label(format!("{} {size}", tr("Class")));
-                let _count = ui.add(egui::DragValue::new(&mut self.draft[i]).range(0..=lab::STOCK_LIMIT));
+                let _count = ui.add(egui::DragValue::new(count).range(0..=lab::STOCK_LIMIT));
                 #[cfg(test)]
                 {
-                    self.hits.counts[i] = Some(_count.id);
+                    self.hits.counts[_i] = Some(_count.id);
                 }
             }
         });
@@ -135,7 +143,7 @@ impl FlocculationPanel {
                 self.load();
             }
         });
-        if self.draft != self.study.initial().counts() {
+        if self.study.as_ref().is_some_and(|study| self.draft != study.initial().counts()) {
             ui.small(tr(
                 "Initial draft changed; the loaded population and pulse history remain unchanged until Load succeeds.",
             ));
@@ -155,7 +163,7 @@ impl FlocculationPanel {
         ui.small(tr("The two quotas must total at most 1024. Each event takes whole original objects; too-small offers round down. Largest class cannot merge, and singles cannot split. Newly formed objects may participate only from the next pulse."));
         ui.horizontal_wrapped(|ui| {
             let pulse = ui.add_enabled(
-                self.study.receipts().len() < lab::PULSE_LIMIT,
+                self.study.as_ref().is_some_and(|study| study.receipts().len() < lab::PULSE_LIMIT),
                 egui::Button::new(tr("Apply one prescribed pulse")),
             );
             #[cfg(test)]
@@ -165,14 +173,18 @@ impl FlocculationPanel {
             if pulse.clicked() {
                 self.pulse();
             }
-            let undo =
-                ui.add_enabled(!self.study.receipts().is_empty(), egui::Button::new(tr("Return one ledger pulse")));
+            let undo = ui.add_enabled(
+                self.study.as_ref().is_some_and(|study| !study.receipts().is_empty()),
+                egui::Button::new(tr("Return one ledger pulse")),
+            );
             #[cfg(test)]
             {
                 self.hits.buttons[2] = Some(undo.rect);
             }
-            if undo.clicked() {
-                self.study.undo();
+            if undo.clicked()
+                && let Some(study) = self.study.as_mut()
+            {
+                study.undo();
                 self.notice = None;
             }
             let reset = ui.button(tr("Reset loaded population"));
@@ -180,8 +192,10 @@ impl FlocculationPanel {
             {
                 self.hits.buttons[3] = Some(reset.rect);
             }
-            if reset.clicked() {
-                self.study.reset();
+            if reset.clicked()
+                && let Some(study) = self.study.as_mut()
+            {
+                study.reset();
                 self.notice = None;
             }
         });
@@ -196,11 +210,12 @@ impl FlocculationPanel {
                 format!("{}: {reason}", tr("Loaded population and history unchanged")),
             );
         }
+        let Some(study) = self.study.as_ref() else { return };
         ui.separator();
         ui.strong(tr("Loaded population · admitted ledger"));
-        ui.monospace(format!("{} {}/{}", tr("Applied pulses"), self.study.receipts().len(), lab::PULSE_LIMIT));
-        let seed = self.study.initial();
-        let current = self.study.current();
+        ui.monospace(format!("{} {}/{}", tr("Applied pulses"), study.receipts().len(), lab::PULSE_LIMIT));
+        let seed = study.initial();
+        let current = study.current();
         totals(ui, tr("Loaded initial"), seed);
         totals(ui, tr("Current"), current);
         ui.small(tr("Object count changes; primary-particle stock does not. The exact stock/object ratio is the mean primary-particle count per object, not a diameter."));
@@ -213,19 +228,18 @@ impl FlocculationPanel {
         for (i, size) in CLASSES.into_iter().enumerate() {
             ui.label(format!("{} {size}", tr("Class")));
             for (label, population) in [(tr("Initial"), seed), (tr("Current"), current)] {
-                let stock = population.stock_by_class()[i];
+                let (Some(stock), Some(count)) =
+                    (population.stock_by_class().get(i).copied(), population.counts().get(i).copied())
+                else {
+                    continue;
+                };
                 ui.horizontal_wrapped(|ui| {
-                    ui.monospace(format!(
-                        "{label} · {} {} · {stock}/{}",
-                        tr("Objects"),
-                        population.counts()[i],
-                        seed.stock()
-                    ));
+                    ui.monospace(format!("{label} · {} {} · {stock}/{}", tr("Objects"), count, seed.stock()));
                     ui.add(egui::ProgressBar::new(stock as f32 / seed.stock() as f32).desired_width(120.));
                 });
             }
         }
-        if let Some(last) = self.study.receipts().last() {
+        if let Some(last) = study.receipts().last() {
             ui.strong(tr("Last admitted pulse"));
             ui.monospace(format!(
                 "{} {}/1024 · {} {}/1024",
@@ -234,15 +248,15 @@ impl FlocculationPanel {
                 tr("Split quota"),
                 last.quotas.split
             ));
-            for (i, size) in CLASSES.into_iter().enumerate() {
+            for ((size, merged), split) in CLASSES.into_iter().zip(last.merged_pairs).zip(last.split_objects) {
                 ui.horizontal_wrapped(|ui| {
                     ui.monospace(format!(
                         "{} {size} · {} {} · {} {}",
                         tr("Donor class"),
                         tr("Merged pairs"),
-                        last.merged_pairs[i],
+                        merged,
                         tr("Split objects"),
-                        last.split_objects[i]
+                        split
                     ));
                 });
             }
@@ -252,8 +266,10 @@ impl FlocculationPanel {
         {
             self.hits.buttons[4] = Some(copy.rect);
         }
-        if copy.clicked() {
-            ui.ctx().copy_text(self.receipt());
+        if copy.clicked()
+            && let Some(receipt) = self.receipt()
+        {
+            ui.ctx().copy_text(receipt);
         }
         ui.small(tr("No real seconds, shear stress, collision efficiency, particle diameters, optical properties, sedimentation, viscosity or drying are inferred. Some real pigment flocs do not recover completely. The class cap and integer event quantization are deliberate study limits, not physical equilibrium."));
     }
@@ -345,17 +361,17 @@ mod tests {
             set(&mut p, id, n, &mut frame);
         }
         assert_eq!(p.draft, [9, 5, 3, 2, 1]);
-        assert_eq!(p.study.initial().counts(), EXAMPLE);
+        assert_eq!(p.evidence().initial().counts(), EXAMPLE);
         click(&mut p, 0, &mut frame);
-        assert_eq!(p.study.initial().counts(), [9, 5, 3, 2, 1]);
+        assert_eq!(p.evidence().initial().counts(), [9, 5, 3, 2, 1]);
         for i in 0..2 {
             let id = p.hits.quotas[i].unwrap();
             set(&mut p, id, 512, &mut frame);
         }
         click(&mut p, 1, &mut frame);
-        assert_eq!(p.study.current().counts(), [9, 5, 5, 1, 1]);
-        assert_eq!(p.study.current().mean_ratio(), (63, 21));
-        let old = p.study.clone();
+        assert_eq!(p.evidence().current().counts(), [9, 5, 5, 1, 1]);
+        assert_eq!(p.evidence().current().mean_ratio(), (63, 21));
+        let old = p.evidence().clone();
         let exact = copy(&mut p, &mut frame);
         assert!(exact.contains("primary_stock\t63\t63\nobject_count\t20\t21\npulse_count\t1\n"));
         // Original donors, exact independent event ledger, current count.
@@ -372,25 +388,25 @@ mod tests {
         set(&mut p, id, 513, &mut frame);
         click(&mut p, 1, &mut frame);
         assert_eq!(p.notice, Some(Error::Quotas));
-        assert_eq!(p.study, old);
+        assert_eq!(p.evidence(), &old);
         assert_eq!(copy(&mut p, &mut frame), exact);
         let id = p.hits.counts[4].unwrap();
         set(&mut p, id, 257, &mut frame);
         click(&mut p, 0, &mut frame);
         assert_eq!(p.notice, Some(Error::Stock));
-        assert_eq!(p.study, old);
+        assert_eq!(p.evidence(), &old);
         assert_eq!(copy(&mut p, &mut frame), exact);
         click(&mut p, 2, &mut frame);
-        assert_eq!(p.study.current(), old.initial());
-        assert!(p.study.receipts().is_empty());
+        assert_eq!(p.evidence().current(), old.initial());
+        assert!(p.evidence().receipts().is_empty());
         assert!(copy(&mut p, &mut frame).contains("object_count\t20\t20\npulse_count\t0\n"));
         let id = p.hits.quotas[0].unwrap();
         set(&mut p, id, 512, &mut frame);
         click(&mut p, 1, &mut frame);
-        assert_eq!(p.study, old, "replaying admitted requests reproduces the exact previous ledger");
+        assert_eq!(p.evidence(), &old, "replaying admitted requests reproduces the exact previous ledger");
         click(&mut p, 3, &mut frame);
-        assert_eq!(p.study.current(), old.initial());
-        assert!(p.study.receipts().is_empty());
+        assert_eq!(p.evidence().current(), old.initial());
+        assert!(p.evidence().receipts().is_empty());
         assert_eq!(p.draft[4], 257, "reset does not admit the changed initial draft");
     }
 }

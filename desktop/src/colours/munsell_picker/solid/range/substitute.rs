@@ -537,15 +537,13 @@ mod tests {
         let key = |key, pressed| {
             vec![Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }]
         };
-        let click =
-            |p: &mut MunsellPicker,
-             at: Pos2,
-             run: &mut dyn FnMut(&mut MunsellPicker, Vec<Event>) -> (Option<u32>, FullOutput)| {
-                assert_eq!(run(p, ptr(at, true)).0, None);
-                assert_eq!(run(p, ptr(at, false)).0, None);
-                assert_eq!(run(p, vec![]).0, None);
-                assert_eq!(p.current, Some(rgb));
-            };
+        type FrameRunner<'a> = dyn FnMut(&mut MunsellPicker, Vec<Event>) -> (Option<u32>, FullOutput) + 'a;
+        let click = |p: &mut MunsellPicker, at: Pos2, run: &mut FrameRunner<'_>| {
+            assert_eq!(run(p, ptr(at, true)).0, None);
+            assert_eq!(run(p, ptr(at, false)).0, None);
+            assert_eq!(run(p, vec![]).0, None);
+            assert_eq!(p.current, Some(rgb));
+        };
         let top = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 6., rect.top() + 12.5);
         let lower = |i: usize| pos2(rect.left() + (i as f32 + 0.5) * rect.width() / 6., rect.top() + 39.5);
         for _ in 0..3 {

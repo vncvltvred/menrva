@@ -358,7 +358,7 @@ fn png_tags(bytes: &[u8]) -> Result<Tags> {
             }
             b"gAMA" if !idat && !tags.gamma && be32(data)? == 45455 => tags.gamma = true,
             b"cHRM" if !idat && !tags.chrm && n == 32 => {
-                let actual = data.chunks_exact(4).map(be32).collect::<Result<Vec<_>>>()?;
+                let actual = data.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes).collect::<Vec<_>>();
                 if actual != [31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000] {
                     return Err(unsupported());
                 }
@@ -372,7 +372,7 @@ fn png_tags(bytes: &[u8]) -> Result<Tags> {
                     && n == 6
                     && bytes.get(24) == Some(&8)
                     && matches!(bytes.get(25), Some(2 | 6))
-                    && data.chunks_exact(2).all(|v| v.first() == Some(&0)) =>
+                    && data.as_chunks::<2>().0.iter().all(|[high, _]| *high == 0) =>
             {
                 tags.background = true
             }

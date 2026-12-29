@@ -1,6 +1,8 @@
 //! Virtual nonreactive film drying experiment. This owner cannot read
 //! or modify painting, brush, curing history or measurement files.
-use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+#[cfg(test)]
+use egui::Rect;
+use egui::{Color32, Sense, Stroke, Ui, pos2, vec2};
 use menrva_core::{
     paint_film_lab::drying_skin::{self as lab, Feedback, Profile, Rates, Study},
     tr,
@@ -97,12 +99,15 @@ impl Draft {
         Profile::from_loading(&weights, &loading)
     }
 }
-pub(super) struct DryingSkinPanel {
+struct Loaded {
     draft: Draft,
-    loaded: Draft,
     seed: Profile,
     evolving: Study,
     frozen: Study,
+}
+pub(super) struct DryingSkinPanel {
+    draft: Draft,
+    loaded: Option<Loaded>,
     requested: u16,
     low_threshold: u16,
     notice: Option<lab::Error>,
@@ -112,20 +117,17 @@ pub(super) struct DryingSkinPanel {
 impl Default for DryingSkinPanel {
     fn default() -> Self {
         let draft = Draft::default();
-        let seed = draft.seed().expect("bounded drying seed"); // i18n: literal
-        let (evolving, frozen) = Self::pair(&seed, draft.rates, 0).expect("bounded drying replay"); // i18n: literal
-        Self {
+        let mut panel = Self {
             draft,
-            loaded: draft,
-            seed,
-            evolving,
-            frozen,
+            loaded: None,
             requested: 0,
             low_threshold: 512,
             notice: None,
             #[cfg(test)]
             buttons: [None; 5],
-        }
+        };
+        panel.load();
+        panel
     }
 }
 impl DryingSkinPanel {
@@ -140,20 +142,18 @@ impl DryingSkinPanel {
         })();
         match result {
             Ok((seed, evolving, frozen)) => {
-                self.loaded = self.draft;
-                self.seed = seed;
-                self.evolving = evolving;
-                self.frozen = frozen;
+                self.loaded = Some(Loaded { draft: self.draft, seed, evolving, frozen });
                 self.notice = None;
             }
             Err(e) => self.notice = Some(e),
         }
     }
     fn replay_loaded(&mut self, n: u16) {
-        match Self::pair(&self.seed, self.loaded.rates, n) {
+        let Some(loaded) = self.loaded.as_mut() else { return };
+        match Self::pair(&loaded.seed, loaded.draft.rates, n) {
             Ok((evolving, frozen)) => {
-                self.evolving = evolving;
-                self.frozen = frozen;
+                loaded.evolving = evolving;
+                loaded.frozen = frozen;
                 self.requested = n;
                 self.notice = None;
             }
@@ -162,7 +162,8 @@ impl DryingSkinPanel {
     }
     #[cfg(test)]
     pub(super) fn evidence(&self) -> (Profile, Rates, Study, Study) {
-        (self.seed.clone(), self.loaded.rates, self.evolving.clone(), self.frozen.clone())
+        let loaded = self.loaded.as_ref().expect("admitted initial sample"); // i18n: literal
+        (loaded.seed.clone(), loaded.draft.rates, loaded.evolving.clone(), loaded.frozen.clone())
     }
     #[cfg(test)]
     pub(super) fn button_rect(&self, i: usize) -> Option<Rect> {
@@ -221,11 +222,19 @@ impl DryingSkinPanel {
                 self.load();
             }
         });
-        if self.draft != self.loaded {
+        if self.loaded.as_ref().is_some_and(|loaded| self.draft != loaded.draft) {
             ui.small(tr("Draft changed; load explicitly. Both profiles still use the loaded seed and rates."));
         }
         ui.separator();
-        let n = self.evolving.receipts.len() as u16;
+        let Some(n) = self.loaded.as_ref().map(|loaded| loaded.evolving.receipts.len() as u16) else {
+            if let Some(e) = self.notice {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("{}: {}", tr("No virtual drying sample changed"), error_label(e)),
+                );
+            }
+            return;
+        };
         ui.horizontal_wrapped(|ui| {
             let previous = ui.add_enabled(n > 0, egui::Button::new(tr("Return one pulse")));
             #[cfg(test)]
@@ -266,24 +275,25 @@ impl DryingSkinPanel {
                 format!("{}: {}", tr("No virtual drying sample changed"), error_label(e)),
             );
         }
+        let Some(loaded) = self.loaded.as_ref() else { return };
         ui.monospace(format!(
             "{} {}/{} · {} · {} {}",
             tr("Loaded pulses"),
-            self.evolving.receipts.len(),
+            loaded.evolving.receipts.len(),
             lab::MAX_PULSES,
-            self.loaded.layout.name(),
+            loaded.draft.layout.name(),
             tr("Dry-reference depth"),
-            self.seed.depth()
+            loaded.seed.depth()
         ));
         ui.monospace(format!(
             "{} {} / {} · {} {} · {} {}",
             tr("Wet / dry mobility"),
-            self.loaded.rates.wet,
-            self.loaded.rates.dry,
+            loaded.draft.rates.wet,
+            loaded.draft.rates.dry,
             tr("Exponent"),
-            self.loaded.rates.exponent,
+            loaded.draft.rates.exponent,
             tr("Surface sink"),
-            self.loaded.rates.surface
+            loaded.draft.rates.surface
         ));
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(SEED, tr("Loaded seed"));
@@ -292,15 +302,15 @@ impl DryingSkinPanel {
         });
         ui.small(tr("Compare identical initial states and surface sink. Only the evolving sample recalculates local mobility from the current solvent fraction. The frozen sample holds each cell's own seed index even if the seed differs with depth."));
         ui.label(tr("Solvent mass fraction · absolute virtual scale 0–1"));
-        profile_chart(ui, self, false);
+        profile_chart(ui, loaded, self.low_threshold, false);
         ui.label(tr("Possible next-pulse mobility · fixed absolute index scale 0–256"));
-        profile_chart(ui, self, true);
+        profile_chart(ui, loaded, self.low_threshold, true);
         ui.horizontal_wrapped(|ui| {
             ui.label(tr("Surface solvent threshold (display only)"));
             ui.add(egui::DragValue::new(&mut self.low_threshold).range(0..=lab::ONE));
             if let (Ok((a, b)), Ok((c, d))) = (
-                self.evolving.after.low_solvent_surface(self.low_threshold),
-                self.frozen.after.low_solvent_surface(self.low_threshold),
+                loaded.evolving.after.low_solvent_surface(self.low_threshold),
+                loaded.frozen.after.low_solvent_surface(self.low_threshold),
             ) {
                 ui.monospace(format!(
                     "{} {} / {} · {} {} / {}",
@@ -314,8 +324,8 @@ impl DryingSkinPanel {
             }
         });
         ui.small(tr("Threshold is q/1024 mass fraction. Counts start at the surface and stop at the first exceeding cell. Evolving / frozen; not a calibrated physical skin thickness, glass transition or dry-to-touch boundary."));
-        let a = self.evolving.after.inventory();
-        let b = self.frozen.after.inventory();
+        let a = loaded.evolving.after.inventory();
+        let b = loaded.frozen.after.inventory();
         ui.monospace(format!(
             "{} {} / {} · {} {}",
             tr("Nonvolatile stock"),
@@ -334,7 +344,7 @@ impl DryingSkinPanel {
             b.emitted_solvent
         ));
         ui.small(tr("Exact inventory: initial solvent = retained + emitted for each profile. The nonvolatile stock remains unchanged."));
-        if let (Some(a), Some(b)) = (self.evolving.receipts.last(), self.frozen.receipts.last()) {
+        if let (Some(a), Some(b)) = (loaded.evolving.receipts.last(), loaded.frozen.receipts.last()) {
             ui.separator();
             ui.strong(tr("Last pulse · evolving / frozen"));
             ui.monospace(format!("{} {} / {}", tr("Surface loss"), a.emitted, b.emitted));
@@ -377,7 +387,7 @@ fn error_label(e: lab::Error) -> &'static str {
         lab::Error::Custody => tr("Virtual solvent or nonvolatile stock conservation failed"),
     }
 }
-fn profile_chart(ui: &mut Ui, p: &DryingSkinPanel, mobility: bool) {
+fn profile_chart(ui: &mut Ui, p: &Loaded, low_threshold: u16, mobility: bool) {
     let width = ui.available_width().clamp(1., 640.);
     if width < 60. {
         ui.small(tr("Widen the study to show depth profiles."));
@@ -400,7 +410,12 @@ fn profile_chart(ui: &mut Ui, p: &DryingSkinPanel, mobility: bool) {
         let mut z = 0;
         let mut previous = None;
         for (i, c) in field.cells().iter().enumerate() {
-            let v = if mobility { f64::from(indices[i]) / f64::from(lab::MAX_MOBILITY) } else { c.solvent_fraction() };
+            let v = if mobility {
+                let Some(index) = indices.get(i) else { break };
+                f64::from(*index) / f64::from(lab::MAX_MOBILITY)
+            } else {
+                c.solvent_fraction()
+            };
             let start = pos2(x(z), y(v));
             if let Some(prev) = previous {
                 painter.line_segment([prev, start], Stroke::new(1.5, color));
@@ -412,22 +427,22 @@ fn profile_chart(ui: &mut Ui, p: &DryingSkinPanel, mobility: bool) {
         }
     }
     if !mobility {
-        let y = y(f64::from(p.low_threshold) / f64::from(lab::ONE));
+        let y = y(f64::from(low_threshold) / f64::from(lab::ONE));
         painter
             .line_segment([pos2(r.left(), y), pos2(r.right(), y)], Stroke::new(0.75, ui.visuals().weak_text_color()));
     }
     if let Some(at) = response.hover_pos().filter(|a| r.contains(*a)) {
         let z = ((at.x - r.left()) / r.width()).clamp(0., 1.) * total;
         let mut left = 0u32;
-        let mut i = p.seed.cells().len() - 1;
+        let mut i = p.seed.cells().len().saturating_sub(1);
         for (j, c) in p.seed.cells().iter().enumerate() {
             i = j;
-            if z < (left + u32::from(c.weight)) as f32 || i == p.seed.cells().len() - 1 {
+            if z < (left + u32::from(c.weight)) as f32 || i == p.seed.cells().len().saturating_sub(1) {
                 break;
             }
             left += u32::from(c.weight);
         }
-        let c = p.seed.cells()[i];
+        let Some(c) = p.seed.cells().get(i) else { return };
         let mut tip = format!(
             "{} {} · {} {}–{}\n{} {}",
             tr("Cell from surface"),
@@ -443,7 +458,7 @@ fn profile_chart(ui: &mut Ui, p: &DryingSkinPanel, mobility: bool) {
             (tr("Evolving mobility"), &p.evolving.after, &p.evolving.next_mobility),
             (tr("Frozen seed mobility"), &p.frozen.after, &p.frozen.next_mobility),
         ] {
-            let cell = field.cells()[i];
+            let (Some(cell), Some(mobility_index)) = (field.cells().get(i), index.get(i)) else { return };
             tip.push_str(&format!(
                 "\n{label}: {} {} · {} {:.6} · {} {}",
                 tr("Solvent stock"),
@@ -451,7 +466,7 @@ fn profile_chart(ui: &mut Ui, p: &DryingSkinPanel, mobility: bool) {
                 tr("Fraction"),
                 cell.solvent_fraction(),
                 tr("Mobility index"),
-                index[i]
+                mobility_index
             )); // i18n: literal
         }
         if let Some(face) = p.evolving.last_faces.get(i) {
@@ -545,18 +560,20 @@ mod tests {
         };
         p.requested = 1;
         click(&mut p, 0, &mut frame);
-        let a = p.evolving.after.inventory();
+        let evaluated = p.evidence();
+        let a = evaluated.2.after.inventory();
         assert_eq!(a.retained_solvent, a.initial_solvent);
         assert_eq!(a.emitted_solvent, 0);
-        assert_eq!(p.evolving.after.cells()[0].solvent, 192);
-        assert_eq!(p.evolving, p.frozen);
+        assert_eq!(evaluated.2.after.cells()[0].solvent, 192);
+        assert_eq!(evaluated.2, evaluated.3);
         let loaded = p.evidence();
         p.low_threshold = 0;
         p.draft.rates.surface = lab::MAX_SURFACE;
         frame(&mut p, vec![]);
         assert_eq!(p.evidence(), loaded);
         click(&mut p, 3, &mut frame);
-        assert_eq!(p.evolving, p.seed.replay(p.loaded.rates, 9, Feedback::Evolving).unwrap());
-        assert_eq!(p.evolving, p.frozen);
+        let (seed, rates, evolving, frozen) = p.evidence();
+        assert_eq!(evolving, seed.replay(rates, 9, Feedback::Evolving).unwrap());
+        assert_eq!(evolving, frozen);
     }
 }

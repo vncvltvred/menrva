@@ -1650,7 +1650,7 @@ impl State {
         let raw = match brushes.iter().find(|(kept, _)| **kept == *item.brush) {
             Some((_, brush)) => brush.clone(),
             None => {
-                let brush = self.brush_from_snapshot(&item.brush).unwrap_or_else(|| self.fallback.clone());
+                let brush = self.brush_from_snapshot(&item.brush).unwrap_or_else(|| self.fallback.as_ref().clone());
                 brushes.push((Arc::clone(&item.brush), brush.clone()));
                 brush
             }

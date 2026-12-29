@@ -482,7 +482,12 @@ impl MatrixTrcPcsRgb8 {
         if !linear.iter().all(|v| v.is_finite()) {
             return None;
         }
-        Some(std::array::from_fn(|i| self.thresholds[i].partition_point(|v| *v <= linear[i].clamp(0.0, 1.0)) as u8))
+        let mut rgb = [0; 3];
+        for ((byte, thresholds), value) in rgb.iter_mut().zip(&self.thresholds).zip(linear) {
+            let value = value.clamp(0.0, 1.0);
+            *byte = thresholds.partition_point(|v| *v <= value) as u8;
+        }
+        Some(rgb)
     }
 }
 
@@ -525,26 +530,26 @@ impl IccProfile {
             let mut states = [IccTagState::Absent; 3];
             let mut found = None;
             let mut path = IccPath::Unavailable;
-            for (i, n) in names.into_iter().enumerate() {
+            for (state, n) in states.iter_mut().zip(names) {
                 let Some((o, _)) = tag(n) else {
                     if declared.contains(n) {
-                        states[i] = IccTagState::Unavailable;
+                        *state = IccTagState::Unavailable;
                     }
                     continue;
                 };
                 if found.is_some() {
-                    states[i] = IccTagState::PresentNotEvaluated;
+                    *state = IccTagState::PresentNotEvaluated;
                     continue;
                 }
-                if let Some(pipe) = read_table(&b, o, inputs, outputs, to_pcs, pcs) {
-                    states[i] = IccTagState::Selected;
-                    path = IccPath::Table {
-                        tag: std::str::from_utf8(n).expect("fixed ASCII signature"),
-                        kind: b.sig(o).expect("selected table has signature"),
-                    };
+                if let Ok(tag) = std::str::from_utf8(n)
+                    && let Some(kind) = b.sig(o)
+                    && let Some(pipe) = read_table(&b, o, inputs, outputs, to_pcs, pcs)
+                {
+                    *state = IccTagState::Selected;
+                    path = IccPath::Table { tag, kind };
                     found = Some(pipe);
                 } else {
-                    states[i] = IccTagState::Unavailable;
+                    *state = IccTagState::Unavailable;
                 }
             }
             (found, states, path)
@@ -663,7 +668,12 @@ impl IccProfile {
             let offset = b.u32(at + 4)? as usize;
             let size = b.u32(at + 8)? as usize;
             let stop = offset.checked_add(size)?;
-            if offset < end || offset % 4 != 0 || size < 8 || stop > bytes.len() || directory.contains_key(&sig) {
+            if offset < end
+                || !offset.is_multiple_of(4)
+                || size < 8
+                || stop > bytes.len()
+                || directory.contains_key(&sig)
+            {
                 return None;
             }
             let range = offset..stop;
@@ -673,11 +683,11 @@ impl IccProfile {
                 return None;
             }
             ranges.push(range.clone());
-            directory.insert(sig, &bytes[range]);
+            directory.insert(sig, bytes.get(range)?);
         }
         for sig in [b"rXYZ", b"gXYZ", b"bXYZ", b"wtpt"] {
             let v = *directory.get(sig)?;
-            if v.len() != 20 || &v[..8] != b"XYZ \0\0\0\0" {
+            if v.len() != 20 || !v.starts_with(b"XYZ \0\0\0\0") {
                 return None;
             }
         }
@@ -710,14 +720,14 @@ impl IccProfile {
                 }
                 _ => return None,
             };
-            if used > v.len() || v.len() > used.next_multiple_of(4) || v[used..].iter().any(|&x| x != 0) {
+            if v.len() > used.next_multiple_of(4) || v.get(used..)?.iter().any(|&x| x != 0) {
                 return None;
             }
             let curve = read_curve(&c, 0)?;
             match &curve {
                 Curve::Identity => {}
                 Curve::Gamma(g) if *g > 0.0 => {}
-                Curve::Table(t) if t.windows(2).all(|a| a[0] <= a[1]) => {}
+                Curve::Table(t) if t.is_sorted() => {}
                 Curve::Parametric(kind, p) => {
                     let [g, a, b, c, d, e, f] = *p;
                     if g <= 0.0 || (*kind != 0 && a <= 0.0) {
@@ -829,9 +839,7 @@ impl IccProfile {
             for (i, v) in table.iter_mut().enumerate() {
                 *v = curve.eval((i as f64 + 0.5) / 255.0);
             }
-            if table.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
-                || table.windows(2).any(|p| p[0] >= p[1])
-            {
+            if table.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) || !table.is_sorted_by(|a, b| a < b) {
                 return None;
             }
         }

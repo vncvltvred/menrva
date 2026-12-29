@@ -17,6 +17,9 @@
 //!   what an update or a downgrade does to them. Both leave what they made for the next run.
 //! - `PROCRAFT_GOLDENS_OUT=<folder>` writes the digests made and the text they are made of there,
 //!   to compare one version's with another's.
+//! - `MENRVA_MIGRATION_WITNESS_DIR=<folder>` writes the three bundled-only CPU comparisons'
+//!   full text and digests to separate folders, including the interpreter subprocess. This lets
+//!   CI investigate a mismatched historic golden without changing it or capturing other tests.
 //! - `PROCRAFT_THIRD_PARTY_PLUGINS=<folder>`: each plugin file in it (made outside this repository,
 //!   never committed) imports and runs, or is refused with words to show; nothing panics.
 
@@ -420,6 +423,21 @@ fn goldens_out() -> Option<PathBuf> {
     Some(dir)
 }
 
+/// The dedicated CI witness directory for just the CPU built-in plugin fixtures.
+fn migration_witness_dir(by_hand: bool) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("MENRVA_MIGRATION_WITNESS_DIR")?);
+    let scope = if by_hand {
+        "imported-by-hand"
+    } else if std::env::var("CRAFT_PLUGIN_ENGINE").as_deref() == Ok("interpreter") {
+        "bundled-interpreter"
+    } else {
+        "bundled-default"
+    };
+    let dir = root.join(scope);
+    std::fs::create_dir_all(&dir).expect("create bundled migration witness directory");
+    Some(dir)
+}
+
 /// The configurations each digest is made in: the name, and what is turned on (folder names; each
 /// with every switch on, or as it comes).
 fn configurations() -> Vec<(String, Vec<&'static str>, bool)> {
@@ -455,7 +473,7 @@ pub(crate) fn turned_on(dir: &str, on: &[&str], switches: bool) -> Arc<Plugins> 
 #[test]
 fn each_plugin_the_app_comes_with_answers_as_it_did_before_version_2() {
     let kept = goldens("plugin_migrate_goldens.txt");
-    let out = goldens_out();
+    let out = migration_witness_dir(false).or_else(goldens_out);
     let mut made = String::new();
     let mut differ = Vec::new();
     for (name, on, switches) in configurations() {
@@ -523,6 +541,8 @@ fn each_plugin_the_app_comes_with_answers_the_same_on_the_interpreter() {
 #[test]
 fn each_plugin_the_app_comes_with_answers_the_same_imported_by_hand_as_any_file() {
     let kept = goldens("plugin_migrate_goldens.txt");
+    let witness = migration_witness_dir(true);
+    let mut made = String::new();
     let mut differ = Vec::new();
     for (name, on, switches) in configurations() {
         let dir = store(&format!("imported-{}", name.replace('/', "-")));
@@ -541,6 +561,10 @@ fn each_plugin_the_app_comes_with_answers_the_same_imported_by_hand_as_any_file(
             }
         }
         let (sum, text) = digest(&plugins);
+        if let Some(out) = &witness {
+            let _ = writeln!(made, "{name} {sum}");
+            std::fs::write(out.join(format!("{}.txt", name.replace('/', "-"))), &text).unwrap();
+        }
         if kept.get(&name) != Some(&sum) {
             if let Some(out) = goldens_out() {
                 std::fs::write(out.join(format!("{}-by-hand.txt", name.replace('/', "-"))), &text).unwrap();
@@ -549,6 +573,9 @@ fn each_plugin_the_app_comes_with_answers_the_same_imported_by_hand_as_any_file(
         }
         drop(plugins);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    if let Some(out) = &witness {
+        std::fs::write(out.join("goldens.txt"), &made).unwrap();
     }
     assert!(differ.is_empty(), "imported by hand, these answer otherwise: {differ:?}");
 }

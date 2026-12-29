@@ -18,10 +18,12 @@ pub fn curve(map: &Map) -> Result<Curve, Error> {
     height_source(map)?;
     let mut upper = [0u32; MAX_CUT as usize + 1];
     for &h in map.pixels() {
-        upper[usize::from(h)] += 1;
+        *upper.get_mut(usize::from(h)).ok_or(Error::Dimensions)? += 1;
     }
-    for h in (0..MAX_CUT as usize).rev() {
-        upper[h] += upper[h + 1];
+    let mut suffix = 0;
+    for count in upper.iter_mut().rev() {
+        suffix += *count;
+        *count = suffix;
     }
     Ok(Curve { source: map.fingerprint(), upper })
 }
@@ -67,23 +69,26 @@ pub fn compare(map: &Map, cut: u16) -> Result<Comparison, Error> {
     if cut > MAX_CUT {
         return Err(Error::Controls);
     }
-    let actual = partition(map.pixels().iter().map(|&h| if u16::from(h) >= cut { 255 } else { 0 }).collect());
+    let actual = partition(map.pixels().iter().map(|&h| if u16::from(h) >= cut { 255 } else { 0 }).collect())?;
     let lower = actual.lower.cells as usize;
-    let rank_bands = partition((0..CELLS).map(|i| if i < lower { 0 } else { 255 }).collect());
+    let rank_bands = partition((0..CELLS).map(|i| if i < lower { 0 } else { 255 }).collect())?;
     Ok(Comparison { actual, rank_bands })
 }
 
-fn partition(mask: Vec<u8>) -> Partition {
+fn partition(mask: Vec<u8>) -> Result<Partition, Error> {
+    if mask.len() != CELLS {
+        return Err(Error::Dimensions);
+    }
     let mut upper = Region::default();
     let mut lower = Region::default();
     let mut unlike = [0; 2];
-    for i in 0..CELLS {
+    for (i, &value) in mask.iter().enumerate() {
         let x = i % SIDE;
         let y = i / SIDE;
-        if x + 1 < SIDE && mask[i] != mask[i + 1] {
+        if x + 1 < SIDE && value != *mask.get(i + 1).ok_or(Error::Dimensions)? {
             unlike[0] += 1;
         }
-        if y + 1 < SIDE && mask[i] != mask[i + SIDE] {
+        if y + 1 < SIDE && value != *mask.get(i + SIDE).ok_or(Error::Dimensions)? {
             unlike[1] += 1;
         }
     }
@@ -92,34 +97,37 @@ fn partition(mask: Vec<u8>) -> Partition {
     // Mark on entry, not removal: each cell enters the bounded stack once.
     let mut stack = Vec::with_capacity(CELLS);
     for seed in 0..CELLS {
-        if visited[seed] {
+        let seen = visited.get_mut(seed).ok_or(Error::Dimensions)?;
+        if *seen {
             continue;
         }
-        let value = mask[seed];
-        visited[seed] = true;
+        let value = *mask.get(seed).ok_or(Error::Dimensions)?;
+        *seen = true;
         stack.push(seed);
         let mut cells = 0;
         while let Some(i) = stack.pop() {
             cells += 1;
             let x = i % SIDE;
             let y = i / SIDE;
-            let mut enter = |j: usize| {
-                if !visited[j] && mask[j] == value {
-                    visited[j] = true;
+            let mut enter = |j: usize| -> Result<(), Error> {
+                let seen = visited.get_mut(j).ok_or(Error::Dimensions)?;
+                if !*seen && *mask.get(j).ok_or(Error::Dimensions)? == value {
+                    *seen = true;
                     stack.push(j);
                 }
+                Ok(())
             };
             if x > 0 {
-                enter(i - 1);
+                enter(i - 1)?;
             }
             if x + 1 < SIDE {
-                enter(i + 1);
+                enter(i + 1)?;
             }
             if y > 0 {
-                enter(i - SIDE);
+                enter(i - SIDE)?;
             }
             if y + 1 < SIDE {
-                enter(i + SIDE);
+                enter(i + SIDE)?;
             }
         }
         let region = if value == 255 { &mut upper } else { &mut lower };
@@ -127,7 +135,7 @@ fn partition(mask: Vec<u8>) -> Partition {
         region.components += 1;
         region.largest = region.largest.max(cells);
     }
-    Partition { mask, upper, lower, unlike }
+    Ok(Partition { mask, upper, lower, unlike })
 }
 
 #[cfg(test)]
@@ -141,7 +149,7 @@ mod tests {
 
     #[test]
     fn paper_partition_equal_histogram_different_islands_and_direction() {
-        let checks = map((0..CELLS).map(|i| if (i / SIDE + i % SIDE) % 2 == 0 { 192 } else { 32 }).collect());
+        let checks = map((0..CELLS).map(|i| if (i / SIDE + i % SIDE).is_multiple_of(2) { 192 } else { 32 }).collect());
         let rows = map((0..CELLS).map(|i| if i / SIDE < SIDE / 2 { 32 } else { 192 }).collect());
         let columns = map((0..CELLS).map(|i| if i % SIDE < SIDE / 2 { 32 } else { 192 }).collect());
         let count = (CELLS / 2) as u32;

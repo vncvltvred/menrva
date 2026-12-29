@@ -423,7 +423,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(edit.visible.len(), edit.raw.rect().plane_bytes());
-        assert!(edit.visible.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(edit.visible.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a > 0));
         assert!(edit.work.output_pixels > 0);
         assert!(edit.flow.is_none(), "contact-only Stage3 route has no flow receipt");
         assert_eq!(edit.raw, edit.prepared.after().projection(edit.raw.rect()).unwrap());

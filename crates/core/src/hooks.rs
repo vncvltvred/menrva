@@ -4216,11 +4216,8 @@ pub(crate) mod tests {
 
         if let Some(s) = session() {
             s.use_plugins(Arc::clone(&plugins));
-            let samples: Vec<PenSample> = points
-                .iter()
-                .enumerate()
-                .map(|(i, &(x, y))| sample(x, y, i as f64 * 8.0))
-                .collect();
+            let samples: Vec<PenSample> =
+                points.iter().enumerate().map(|(i, &(x, y))| sample(x, y, i as f64 * 8.0)).collect();
             s.stroke_begin(PointerKind::Finger, samples[..1].to_vec());
             s.stroke_add(samples[1..].to_vec());
             let snapped = s.quickshape_hold().expect("arc snaps");

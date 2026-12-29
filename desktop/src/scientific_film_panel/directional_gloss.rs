@@ -190,15 +190,9 @@ impl DirectionalGlossPanel {
         let rotated_angle = f64::from(self.input.surface.rotated_90().orientation) / 10.;
         ui.strong(tr("Same light, viewer and widths · two stroke axes"));
         if ui.available_width() >= 530. {
-            ui.columns(2, |cols| {
-                sample_card(&mut cols[0], tr("Current stroke axis"), current_angle, comparison.current, CURRENT);
-                sample_card(
-                    &mut cols[1],
-                    tr("Quarter-turned stroke axis"),
-                    rotated_angle,
-                    comparison.quarter_turn,
-                    QUARTER,
-                );
+            ui.columns_const(|[current, quarter]| {
+                sample_card(current, tr("Current stroke axis"), current_angle, comparison.current, CURRENT);
+                sample_card(quarter, tr("Quarter-turned stroke axis"), rotated_angle, comparison.quarter_turn, QUARTER);
             });
         } else {
             sample_card(ui, tr("Current stroke axis"), current_angle, comparison.current, CURRENT);
@@ -308,10 +302,11 @@ fn sweep_chart(ui: &mut Ui, profile: &Profile, comparison: &Comparison, azimuth:
             p.text(pos2(px, plot.bottom() + 4.), Align2::CENTER_TOP, format!("{}°", j * 90), font.clone(), weak);
         }
     }
-    for (index, key) in [(0, CURRENT), (1, QUARTER)] {
-        for j in 1..lab::SWEEP_POINTS {
-            let a = pos2(x((j - 1) as f32 / lab::SWEEP_STEPS as f32), y(profile.sweep[j - 1][index]));
-            let b = pos2(x(j as f32 / lab::SWEEP_STEPS as f32), y(profile.sweep[j][index]));
+    for (quarter, key) in [(false, CURRENT), (true, QUARTER)] {
+        for (j, [left, right]) in profile.sweep.array_windows().enumerate() {
+            let sample = |[current, rotated]: &[f64; 2]| if quarter { *rotated } else { *current };
+            let a = pos2(x(j as f32 / lab::SWEEP_STEPS as f32), y(sample(left)));
+            let b = pos2(x((j + 1) as f32 / lab::SWEEP_STEPS as f32), y(sample(right)));
             p.line_segment([a, b], Stroke::new(1.8, key));
         }
     }
@@ -326,7 +321,7 @@ fn sweep_chart(ui: &mut Ui, profile: &Profile, comparison: &Comparison, azimuth:
     p.circle_stroke(pos2(marker_x, y(comparison.quarter_turn.lobe.highlight)), 3., Stroke::new(1.5, QUARTER));
     if let Some(at) = response.hover_pos().filter(|at| plot.contains(*at)) {
         let j = (((at.x - plot.left()) / plot.width()).clamp(0., 1.) * lab::SWEEP_STEPS as f32).round() as usize;
-        let [a, b] = profile.sweep[j.min(lab::SWEEP_STEPS)];
+        let Some([a, b]) = profile.sweep.get(j.min(lab::SWEEP_STEPS)) else { return };
         response.on_hover_text(format!(
             "{} {}°\n{} {:.9e}\n{} {:.9e}", // i18n: literal
             tr("Nearest actual sweep sample"),
@@ -358,8 +353,8 @@ fn slope_chart(ui: &mut Ui, profile: &Profile, half: [f64; 2]) {
     p.text(at([1., 0.]), Align2::RIGHT_BOTTOM, "+x", FontId::proportional(10.), weak); // i18n: literal
     p.text(at([0., 1.]), Align2::LEFT_TOP, "+y", FontId::proportional(10.), weak); // i18n: literal
     for (contour, key) in profile.contours.iter().zip([CURRENT, QUARTER]) {
-        for points in contour.windows(2) {
-            p.line_segment([at(points[0]), at(points[1])], Stroke::new(1.8, key));
+        for &[a, b] in contour.array_windows() {
+            p.line_segment([at(a), at(b)], Stroke::new(1.8, key));
         }
     }
     if half.into_iter().all(|v| v.abs() <= 1.) {
@@ -373,15 +368,19 @@ fn energy_readout(ui: &mut Ui, e: EnergyEstimate) {
     ui.strong(tr("Bounded virtual energy"));
     ui.label(format!("{} {:.9}", tr("Analytical reflected-fraction ceiling"), e.analytical_ceiling));
     ui.label(format!("{} {:.9}", tr("Diffuse contribution"), e.diffuse_fraction));
-    for (i, key, name) in [(0, CURRENT, tr("Current stroke axis")), (1, QUARTER, tr("Quarter-turned stroke axis"))] {
+    for ((key, name), (directional, total)) in
+        [(CURRENT, tr("Current stroke axis")), (QUARTER, tr("Quarter-turned stroke axis"))]
+            .into_iter()
+            .zip(e.directional_estimates.into_iter().zip(e.total_estimates))
+    {
         ui.colored_label(
             key,
             format!(
                 "{name} · {} {:.9e} · {} {:.9e}",
                 tr("Estimated directional fraction"),
-                e.directional_estimates[i],
+                directional,
                 tr("Estimated total fraction"),
-                e.total_estimates[i]
+                total
             ),
         );
     }
@@ -407,10 +406,13 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.5, 1800.));
         let mut time = 0.;
         let draw = |ctx: &Context, p: &mut DirectionalGlossPanel, time, events| {
-            ctx.clone()
+            let mut output = ctx
+                .clone()
                 .run_ui(RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ui| {
                     p.show(ui)
-                })
+                });
+            output.textures_delta.clear();
+            output
         };
         let mut pair = |former: &mut DirectionalGlossPanel, current: &mut DirectionalGlossPanel, input: Input| {
             time += 1. / 60.;

@@ -126,50 +126,53 @@ fn inventory(cells: [Cell; 4]) -> Cell {
         .into_iter()
         .fold(Cell::default(), |total, c| Cell { solvent: total.solvent + c.solvent, tracer: total.tracer + c.tracer })
 }
-fn oriented(face: usize, signed: i32) -> (usize, usize, u32) {
-    let (low, high) = FACES[face];
+fn oriented((low, high): (usize, usize), signed: i32) -> (usize, usize, u32) {
     if signed < 0 { (high, low, signed.unsigned_abs()) } else { (low, high, signed.unsigned_abs()) }
 }
 
 fn pulse(initial: [Cell; 4], evaporation: [u32; 4], faces: [i32; 4], branch: Branch) -> Result<Pulse, Error> {
     let mut outgoing = [0u32; 4];
     let mut incoming = [0u32; 4];
-    for (i, q) in faces.into_iter().enumerate() {
-        let (donor, receptor, amount) = oriented(i, q);
-        outgoing[donor] += amount;
-        incoming[receptor] += amount;
+    for (face, q) in FACES.into_iter().zip(faces) {
+        let (donor, receptor, amount) = oriented(face, q);
+        *outgoing.get_mut(donor).ok_or(Error::Custody)? += amount;
+        *incoming.get_mut(receptor).ok_or(Error::Custody)? += amount;
     }
     // Reject the WHOLE pulse rather than clip a single edge and destroy
     // the circulation's zero-divergence constraint. Reserve evaporation
     // and all outgoing stock from the original cells. No new receiving
     // room from an outgoing face, or re-donation of an incoming face.
-    for i in 0..4 {
-        if evaporation[i] + outgoing[i] > initial[i].solvent {
+    let mut after = [Cell::default(); 4];
+    for (i, (&cell, result)) in initial.iter().zip(&mut after).enumerate() {
+        let loss = *evaporation.get(i).ok_or(Error::Custody)?;
+        let out = *outgoing.get(i).ok_or(Error::Custody)?;
+        let inc = *incoming.get(i).ok_or(Error::Custody)?;
+        let area = *AREAS.get(i).ok_or(Error::Custody)?;
+        if loss + out > cell.solvent {
             return Err(Error::Donor { branch, cell: i });
         }
-        if incoming[i] > AREAS[i] * ONE - initial[i].solvent {
+        if inc > area * ONE - cell.solvent {
             return Err(Error::Receiver { branch, cell: i });
         }
-        if initial[i].solvent - evaporation[i] - outgoing[i] + incoming[i] == 0 {
+        let solvent = cell.solvent - loss - out + inc;
+        if solvent == 0 {
             return Err(Error::Dry { branch, cell: i });
         }
+        *result = Cell { solvent, tracer: cell.tracer };
     }
-    let mut after: [Cell; 4] = std::array::from_fn(|i| Cell {
-        solvent: initial[i].solvent - evaporation[i] - outgoing[i] + incoming[i],
-        tracer: initial[i].tracer,
-    });
     let mut tracer_faces = [0i32; 4];
     // At most 8192 admitted original solvent/tracer units total; every
     // face product fits u32. Advection samples *old* donor stock ratios
     // and one net flow on each face, never opposing gross offers. Since
     // all outgoing liquid <= original solvent, all floored tracer debits
     // <= original tracer. Fresh arrivals cannot augment a debit.
-    for (i, q) in faces.into_iter().enumerate() {
-        let (donor, receptor, amount) = oriented(i, q);
-        let tracer = initial[donor].tracer * amount / initial[donor].solvent;
-        after[donor].tracer -= tracer;
-        after[receptor].tracer += tracer;
-        tracer_faces[i] = if q < 0 { -(tracer as i32) } else { tracer as i32 };
+    for ((face, q), tracer_face) in FACES.into_iter().zip(faces).zip(&mut tracer_faces) {
+        let (donor, receptor, amount) = oriented(face, q);
+        let old_donor = initial.get(donor).ok_or(Error::Custody)?;
+        let tracer = old_donor.tracer * amount / old_donor.solvent;
+        after.get_mut(donor).ok_or(Error::Custody)?.tracer -= tracer;
+        after.get_mut(receptor).ok_or(Error::Custody)?.tracer += tracer;
+        *tracer_face = if q < 0 { -(tracer as i32) } else { tracer as i32 };
     }
     let old = inventory(initial);
     let new = inventory(after);
@@ -187,10 +190,11 @@ fn pulse(initial: [Cell; 4], evaporation: [u32; 4], faces: [i32; 4], branch: Bra
 /// not a capillary/surface-tension constitutive prediction.
 pub fn compare(input: Input) -> Result<Comparison, Error> {
     input.validate()?;
-    let initial: [Cell; 4] = std::array::from_fn(|i| {
-        let solvent = AREAS[i] * input.height;
-        Cell { solvent, tracer: solvent * input.tracer_ratio[i / 2] / ONE }
-    });
+    let [upper_ratio, lower_ratio] = input.tracer_ratio;
+    let mut initial = AREAS.map(|area| Cell { solvent: area * input.height, tracer: 0 });
+    for (cell, ratio) in initial.iter_mut().zip([upper_ratio, upper_ratio, lower_ratio, lower_ratio]) {
+        cell.tracer = cell.solvent * ratio / ONE;
+    }
     let evaporation = [input.evaporation_base, 3 * (input.evaporation_base + input.evaporation_rim_extra), 0, 0];
     let replenishment = evaporation.into_iter().sum::<u32>() / 4 - evaporation[0];
     let upper = (replenishment * input.upper_share / ONE) as i32;

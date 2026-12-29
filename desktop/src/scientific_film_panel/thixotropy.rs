@@ -31,7 +31,32 @@ impl Metric {
     }
 }
 
-pub(super) struct RheologyPanel {
+/// The built-in example is admitted by the same checked core constructor as user drafts.
+pub(super) struct RheologyPanel(Result<LoadedRheologyPanel, rheo::Error>);
+
+impl Default for RheologyPanel {
+    fn default() -> Self {
+        Self(LoadedRheologyPanel::try_new())
+    }
+}
+
+impl RheologyPanel {
+    pub(super) fn show(&mut self, ui: &mut Ui) {
+        match &mut self.0 {
+            Ok(panel) => panel.show(ui),
+            Err(error) => {
+                ui.colored_label(ui.visuals().warn_fg_color, error.to_string());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn evidence(&self) -> (Sample, Option<LoopReport>) {
+        self.0.as_ref().unwrap().evidence()
+    }
+}
+
+struct LoadedRheologyPanel {
     draft: Material,
     manual: Sample,
     last: Option<HoldReceipt>,
@@ -53,12 +78,12 @@ pub(super) struct RheologyPanel {
     #[cfg(test)]
     reset_rect: Option<Rect>,
 }
-impl Default for RheologyPanel {
-    fn default() -> Self {
+impl LoadedRheologyPanel {
+    fn try_new() -> Result<Self, rheo::Error> {
         let draft = Material::default();
-        Self {
+        Ok(Self {
             draft,
-            manual: Sample::new(draft).expect("bounded rheology example"),
+            manual: Sample::new(draft)?,
             last: None,
             shear: rheo::ONE,
             duration: rheo::ONE,
@@ -77,12 +102,12 @@ impl Default for RheologyPanel {
             run_rect: None,
             #[cfg(test)]
             reset_rect: None,
-        }
+        })
     }
 }
-impl RheologyPanel {
+impl LoadedRheologyPanel {
     #[cfg(test)]
-    pub(super) fn evidence(&self) -> (Sample, Option<LoopReport>) {
+    fn evidence(&self) -> (Sample, Option<LoopReport>) {
         (self.manual, self.loop_result.clone())
     }
     fn load(&mut self) {
@@ -120,7 +145,7 @@ impl RheologyPanel {
             Err(e) => self.status = Some(format!("{}: {e}", tr("Previous hysteresis study unchanged"))),
         }
     }
-    pub(super) fn show(&mut self, ui: &mut Ui) {
+    fn show(&mut self, ui: &mut Ui) {
         ui.strong(tr("Reversible structure · thixotropy"));
         ui.small(tr("An independent virtual homogeneous element. Structural breakdown under shear competes with rebuilding. This is reversible rheology, not chemical curing, drying, actual brush viscosity or material transfer."));
         ui.separator();
@@ -307,8 +332,7 @@ impl RheologyPanel {
                 ui.add(egui::Slider::new(&mut self.match_index, 0..=loaded.levels as usize));
             });
             let i = self.match_index.min(loaded.levels as usize);
-            let a = result.up[i];
-            let b = result.down[i];
+            let (Some(&a), Some(&b)) = (result.up.get(i), result.down.get(i)) else { return };
             ui.monospace(format!("{} {:.4}", tr("Exact matched shear"), q(a.shear)));
             matched(ui, tr("Ascending"), a);
             matched(ui, tr("Descending"), b);
@@ -319,13 +343,13 @@ impl RheologyPanel {
                 tr("Structure gap"),
                 a.structure - b.structure
             ));
-            if let Some(r) = result.recovered {
+            if let (Some(r), Some(first)) = (result.recovered, result.down.first()) {
                 ui.label(format!(
                     "{} λ {:.8} → {:.8} · η {:.6} → {:.6}",
                     tr("After final rest (outside loop)"),
-                    result.down[0].structure,
+                    first.structure,
                     r.structure,
-                    result.down[0].viscosity,
+                    first.viscosity,
                     r.viscosity
                 ));
             }
@@ -390,8 +414,8 @@ fn chart(ui: &mut Ui, r: &LoopReport, metric: Metric) {
             for (position, &point) in positions.iter_mut().zip(points) {
                 *position = plot(point);
             }
-            for pair in positions.windows(2) {
-                painter.line_segment([pair[0], pair[1]], Stroke::new(1.5, color));
+            for &[a, b] in positions.array_windows::<2>() {
+                painter.line_segment([a, b], Stroke::new(1.5, color));
             }
             for &position in positions.iter() {
                 painter.circle_filled(position, 2., color);
@@ -400,8 +424,8 @@ fn chart(ui: &mut Ui, r: &LoopReport, metric: Metric) {
             // Defensive full-quality path for an externally assembled
             // report outside the actual bounded protocol. Never truncate
             // samples or allocate an unbounded coordinate buffer.
-            for pair in points.windows(2) {
-                painter.line_segment([plot(pair[0]), plot(pair[1])], Stroke::new(1.5, color));
+            for &[a, b] in points.array_windows::<2>() {
+                painter.line_segment([plot(a), plot(b)], Stroke::new(1.5, color));
             }
             for &p in points {
                 painter.circle_filled(plot(p), 2., color);
@@ -597,9 +621,9 @@ mod tests {
         // results; loading a new material retires the chart.
         let ctx = Context::default();
         crate::look::install_fonts_now(&ctx);
-        let mut panel = RheologyPanel::default();
+        let mut panel = LoadedRheologyPanel::try_new().unwrap();
         let mut time = 0.;
-        let mut frame = |panel: &mut RheologyPanel| {
+        let mut frame = |panel: &mut LoadedRheologyPanel| {
             time += 1. / 60.;
             let mut passes = 0;
             RHEOLOGY_PLOT_POINTS.with(|work| work.set(0));
@@ -644,11 +668,11 @@ mod tests {
 
     #[test]
     fn actual_rheology_panel_native_click_hold_rest_loop_refusal_and_frozen_inputs() {
-        let mut panel = RheologyPanel::default();
+        let mut panel = LoadedRheologyPanel::try_new().unwrap();
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(820., 1600.));
         let mut time = 0.;
-        let mut run = |panel: &mut RheologyPanel, events: Vec<egui::Event>| {
+        let mut run = |panel: &mut LoadedRheologyPanel, events: Vec<egui::Event>| {
             time += 1. / 60.;
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() },
@@ -658,9 +682,9 @@ mod tests {
             output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
         };
-        let click = |panel: &mut RheologyPanel,
-                     which: fn(&RheologyPanel) -> Option<Rect>,
-                     run: &mut dyn FnMut(&mut RheologyPanel, Vec<egui::Event>)| {
+        let click = |panel: &mut LoadedRheologyPanel,
+                     which: fn(&LoadedRheologyPanel) -> Option<Rect>,
+                     run: &mut dyn FnMut(&mut LoadedRheologyPanel, Vec<egui::Event>)| {
             let at = which(panel).unwrap().center();
             let pointer = |pressed| egui::Event::PointerButton {
                 pos: at,

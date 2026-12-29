@@ -223,8 +223,8 @@ mod tests {
         close(cap.modes[0].amplitude, 0.019689928740108168);
         close(cap.modes[1].amplitude, 0.0004578909722183545);
         close(combined.modes[0].amplitude, 0.019384664689526882);
-        close(combined.modes[1].amplitude, 0.00035660584772498138);
-        close(cap.rms_remaining, 0.013926646364666849);
+        close(combined.modes[1].amplitude, 0.0003566058477249814);
+        close(cap.rms_remaining, 0.01392664636466685);
         close(combined.rms_remaining, 0.013709347046012475);
         close(cap.energy_initial, 0.0026);
         close(cap.energy_remaining, 0.00009776198001739069);

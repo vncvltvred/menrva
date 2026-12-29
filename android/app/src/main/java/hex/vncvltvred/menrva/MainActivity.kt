@@ -151,6 +151,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        if (!InterfaceSwitch.askedNow(intent, restored = false)) return
         importOpened(intent)
         openHandedOver(intent)
     }
@@ -240,6 +241,7 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (handedOn) return
         // the library's sample strokes too: the rows showing draw theirs again from the core's copy
         if (AppStart.trim(this, level, vm.session)) vm.letGoOfPreviews()
     }
@@ -285,25 +287,36 @@ class MainActivity : ComponentActivity() {
      */
     private fun assistedTouch(e: android.view.MotionEvent): Boolean {
         // (a mouse or a touchpad moving the pointer is no finger, though a touchpad's says it is)
-        if (!vm.tapAssistance || pointerKindOf(e, 0) != hex.vncvltvred.menrva.core.PointerKind.FINGER) return super.dispatchTouchEvent(e)
+        if (!vm.tapAssistance || e.pointerCount != 1 || e.flags and android.view.MotionEvent.FLAG_CANCELED != 0 ||
+            pointerKindOf(e, 0) != hex.vncvltvred.menrva.core.PointerKind.FINGER
+        ) {
+            heldAt = null
+            return super.dispatchTouchEvent(e)
+        }
         when (e.actionMasked) {
             android.view.MotionEvent.ACTION_DOWN -> {
                 heldAt = android.graphics.PointF(e.x, e.y)
                 heldSince = e.eventTime
             }
-            android.view.MotionEvent.ACTION_POINTER_DOWN, android.view.MotionEvent.ACTION_CANCEL -> heldAt = null
-            android.view.MotionEvent.ACTION_MOVE -> {
-                val at = heldAt
+            android.view.MotionEvent.ACTION_CANCEL -> heldAt = null
+            android.view.MotionEvent.ACTION_MOVE, android.view.MotionEvent.ACTION_UP -> {
+                val at = heldAt ?: return super.dispatchTouchEvent(e)
                 val drift = TAP_DRIFT_DP * resources.displayMetrics.density
-                if (at != null && e.eventTime - heldSince <= TAP_HOLD_MS && kotlin.math.hypot(e.x - at.x, e.y - at.y) <= drift) return true
+                val withinTap = e.eventTime - heldSince in 0L..TAP_HOLD_MS &&
+                    kotlin.math.hypot(e.x - at.x, e.y - at.y) <= drift &&
+                    (0 until e.historySize).all { i ->
+                        kotlin.math.hypot(e.getHistoricalX(i) - at.x, e.getHistoricalY(i) - at.y) <= drift
+                    }
+                if (withinTap && e.actionMasked == android.view.MotionEvent.ACTION_MOVE) return true
                 heldAt = null
-            }
-            android.view.MotionEvent.ACTION_UP -> {
-                val at = heldAt
-                heldAt = null
-                if (at != null) {
-                    val held = android.view.MotionEvent.obtain(e).apply { setLocation(at.x, at.y) }
-                    return super.dispatchTouchEvent(held).also { held.recycle() }
+                if (withinTap) {
+                    val held = android.view.MotionEvent.obtain(e)
+                    try {
+                        held.setLocation(at.x, at.y)
+                        return super.dispatchTouchEvent(held)
+                    } finally {
+                        held.recycle()
+                    }
                 }
             }
         }

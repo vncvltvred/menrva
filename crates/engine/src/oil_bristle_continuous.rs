@@ -120,8 +120,7 @@ fn ribbon_strain(previous: [f64; 2], velocity: [f64; 2], pressure: f64, dt: f64)
 }
 /// Preserve the pair centroid and each pre-envelope ellipse while contracting
 /// only the two active sibling centers. It has no stock or fluid state.
-fn cohere_pair(pair: &mut [Lobe], strength: u16) {
-    let [a, b] = pair else { return };
+fn cohere_pair([a, b]: &mut [Lobe; 2], strength: u16) {
     if strength == 0 || a.engagement <= 0. || b.engagement <= 0. {
         return;
     }
@@ -325,10 +324,10 @@ impl ContinuousBrush {
         {
             return Err(Error::Contact);
         }
-        if let Some((old, foot)) = &self.last {
-            if *old == base {
-                return Ok(foot.clone());
-            }
+        if let Some((old, foot)) = &self.last
+            && *old == base
+        {
+            return Ok(foot.clone());
         }
         let dt = if matches!(base.continuity, Continuity::Continued) {
             let old = self.last.as_ref().ok_or(Error::Time)?.0;
@@ -391,7 +390,7 @@ impl ContinuousBrush {
             *lobe = if self.bundle_cohesion == 0 { bound_lobe(raw) } else { raw };
         }
         if self.bundle_cohesion > 0 {
-            for pair in lobes.chunks_exact_mut(2) {
+            for pair in lobes.as_chunks_mut::<2>().0 {
                 cohere_pair(pair, self.bundle_cohesion);
                 for lobe in pair {
                     *lobe = bound_lobe(*lobe);
@@ -523,14 +522,20 @@ mod tests {
         let (mut a, mut b) = make();
         let f = advance(&mut a, &mut b, pose(0., 0., 0.84));
         let r = f.raster([0.25, 0.75], 10., roi()).unwrap();
-        for (y, row) in r.coverage.chunks_exact(48).enumerate() {
+        let (rows, remainder) = r.coverage.as_chunks::<48>();
+        assert!(remainder.is_empty());
+        assert_eq!(rows.len(), 48);
+        for (y, row) in rows.iter().enumerate() {
             for (x, &v) in row.iter().enumerate() {
                 let p = [(x as f64 - 24. + 0.5 - 0.25) / 10., (y as f64 - 24. + 0.5 - 0.75) / 10.];
                 assert!((f64::from(v) - f.coverage_at(p)).abs() < 1e-6);
             }
         }
         let crop = f.raster([0.25, 0.75], 10., Rect { origin: [-8, -6], size: [16, 12] }).unwrap();
-        for (y, row) in crop.coverage.chunks_exact(16).enumerate() {
+        let (rows, remainder) = crop.coverage.as_chunks::<16>();
+        assert!(remainder.is_empty());
+        assert_eq!(rows.len(), 12);
+        for (y, row) in rows.iter().enumerate() {
             for (&a, &b) in row.iter().zip(&r.coverage[(y + 18) * 48 + 16..(y + 18) * 48 + 32]) {
                 assert!((a - b).abs() < 1e-6);
             }

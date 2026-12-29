@@ -60,7 +60,7 @@ class MiniMeasured35Test {
         assertTrue(value.contains("InnerBack(typing != null) { typing = null }"))
         // the brush library: a swiped brush row (Back closed the sheet), the library's name being typed
         val library = body("MiniBrushes.kt", "private fun LibraryPage(")
-        assertTrue(library.contains("InnerBack(renaming || swiped != null, vm) { if (renaming) renaming = false else swiped = null }"))
+        assertTrue(library.contains("InnerBack(renaming != null || swiped != null, vm) { if (renaming != null) renaming = null else swiped = null }"))
         // the Shape/Grain editor over the studio: its library, then Cancel (Back closed the studio, keeping it)
         val sourceEditor = body("MiniSource.kt", "fun SourceEditor(session: CanvasSession, kind: SourceKind, close: (Boolean) -> Unit) {")
         assertTrue(sourceEditor.contains("InnerBack(true) { if (library) library = false else close(false) }"))

@@ -169,13 +169,12 @@ impl Snapshot {
         // Existing parsers are intentionally lenient for legacy input. New
         // store requires canonical emitted snapshots and valid tab members.
         for row in self.panels.split(';') {
-            if let Some(tabs) = row.strip_prefix("tabs ") {
-                if tabs
+            if let Some(tabs) = row.strip_prefix("tabs ")
+                && tabs
                     .split_whitespace()
                     .any(|w| !matches!(w.trim_start_matches('*'), "layers" | "brushes" | "actions" | "adjustments"))
-                {
-                    return false;
-                }
+            {
+                return false;
             }
         }
         let b = BarLayout::new();
@@ -233,7 +232,10 @@ fn unhex(s: &str) -> Option<String> {
     if s == "-" {
         return Some(String::new());
     }
-    if s.len() > 16384 || s.len() % 2 != 0 || !s.bytes().all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase()) {
+    if s.len() > 16384
+        || !s.len().is_multiple_of(2)
+        || !s.bytes().all(|v| v.is_ascii_hexdigit() && !v.is_ascii_uppercase())
+    {
         return None;
     }
     let bytes =
@@ -424,6 +426,7 @@ pub(crate) struct Apply {
     pub selected: Selection,
     pub snapshot: Option<Snapshot>,
 }
+#[derive(Default)]
 pub(crate) struct Workspaces {
     path: Option<PathBuf>,
     book: Book,
@@ -434,21 +437,6 @@ pub(crate) struct Workspaces {
     confirm: Option<Command>,
     #[cfg(test)]
     pub(crate) preset_rects: Vec<(Selection, egui::Rect)>,
-}
-impl Default for Workspaces {
-    fn default() -> Self {
-        Self {
-            path: None,
-            book: Book::default(),
-            blocked: false,
-            open: false,
-            error: None,
-            name: String::new(),
-            confirm: None,
-            #[cfg(test)]
-            preset_rects: Vec::new(),
-        }
-    }
 }
 impl Workspaces {
     pub(crate) fn load(path: PathBuf) -> Self {

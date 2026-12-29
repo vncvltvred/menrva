@@ -203,9 +203,9 @@ mod tests {
         close(b.samples_ppm[POINTS - 1], 0.7912702262164584);
         close(a.center_height, 0.47918833581220154);
         close(b.center_height, 0.1469758959611608);
-        close(a.fractions[0], 0.13909075244867469);
+        close(a.fractions[0], 0.1390907524486747);
         close(a.fractions[BANDS - 1], 0.11176255938390712);
-        close(b.fractions[0], 0.57057343216382324);
+        close(b.fractions[0], 0.5705734321638233);
         close(b.fractions[BANDS - 1], 0.0015533158071704344);
         close(b.fractions[..4].iter().sum::<f64>(), 0.9669140216112959);
         for r in [a, b] {

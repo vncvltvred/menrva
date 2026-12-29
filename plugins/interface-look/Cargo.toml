@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2024"
 publish = false
 license = "MIT OR Apache-2.0"
-description = "A plugin for Menrva: the interface's size, colour and notices, its sliders, the canvas's surround, floating panels and coloured brush previews"
+description = "A plugin for ProCraft: the interface's size, colour and notices, its sliders, the canvas's surround, floating panels and coloured brush previews"
 
 [lib]
 crate-type = ["cdylib"]

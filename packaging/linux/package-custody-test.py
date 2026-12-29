@@ -958,6 +958,11 @@ def main():
             r=subprocess.run(["bash",str(P/"package.sh"),"--skip-build","--formats",formats], env=env, capture_output=True)
             assert r.returncode==2,(formats,r.returncode,r.stderr)
             assert not (t/"dist").exists() and not (t/"target").exists()
+        for args in (["--formats"], ["--formats", "rpm", "--formats", "tar"],
+                     ["--formats", "deb", "--formats", "tar"]):
+            r = subprocess.run(["bash", str(P/"package.sh"), "--skip-build", *args], env=env, capture_output=True)
+            assert r.returncode == 2 and b"--formats" in r.stderr, (args, r.returncode, r.stderr)
+            assert not (t/"dist").exists() and not (t/"target").exists()
         script=t/"update.sh"
         shutil.copyfile(P.parent/"nix/update.sh",script)
         receipt=t/"release.json"
@@ -988,6 +993,6 @@ def main():
         target=t/"foreign"; target.write_bytes(b"foreign bytes")
         receipt.unlink();receipt.symlink_to(target)
         assert run().returncode and receipt.is_symlink() and target.read_bytes()==b"foreign bytes"
-    print("Passed DEB/MSI product-link checks, four path cases, three unsafe paths, seven invalid selections, and ten isolated Nix custody cases.")
+    print("Passed DEB/MSI product-link checks, four path cases, three unsafe paths, ten invalid selections, and ten isolated Nix custody cases.")
 
 if __name__=="__main__": main()

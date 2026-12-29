@@ -181,12 +181,13 @@ class TextHandleTouchTest {
     fun secondFingerAfterSideManipulationFinishesSideWithoutRetargeting() {
         show()
         did.clear()
+        val sideHandle = left
         compose.onNodeWithTag("text").performTouchInput {
-            down(0, left)
-            moveTo(0, left - Offset(40f, 0f))
-            down(1, left + Offset(80f, 0f))
-            updatePointerTo(0, left - Offset(80f, 0f))
-            updatePointerTo(1, left + Offset(120f, 0f))
+            down(0, sideHandle)
+            moveTo(0, sideHandle - Offset(40f, 0f))
+            down(1, sideHandle + Offset(80f, 0f))
+            updatePointerTo(0, sideHandle - Offset(80f, 0f))
+            updatePointerTo(1, sideHandle + Offset(120f, 0f))
             move()
             up(1)
             up(0)

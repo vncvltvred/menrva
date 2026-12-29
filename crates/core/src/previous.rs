@@ -254,9 +254,11 @@ fn same_reference_bytes(a: &mut fs::File, b: &mut fs::File) -> io::Result<bool> 
     let mut right = vec![0; window];
     while remaining != 0 {
         let n = remaining.min(window as u64) as usize;
-        a.read_exact(&mut left[..n])?;
-        b.read_exact(&mut right[..n])?;
-        if left[..n] != right[..n] {
+        let a_bytes = left.get_mut(..n).ok_or(io::ErrorKind::InvalidData)?;
+        let b_bytes = right.get_mut(..n).ok_or(io::ErrorKind::InvalidData)?;
+        a.read_exact(a_bytes)?;
+        b.read_exact(b_bytes)?;
+        if a_bytes != b_bytes {
             return Ok(false);
         }
         remaining -= n as u64;

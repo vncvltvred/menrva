@@ -172,15 +172,15 @@ mod tests {
         close(c.equilibrium_stress, 0.02);
         let [a, b] = c.histories;
         // High precision hereditary-integral / independent dissipation reference.
-        close(a.ramp_end.stress, 0.076401486759394205);
+        close(a.ramp_end.stress, 0.0764014867593942);
         close(a.hold_end.stress, 0.027633111185548676);
-        close(b.ramp_end.stress, 0.034725265416668985);
+        close(b.ramp_end.stress, 0.03472526541666898);
         close(b.hold_end.stress, 0.021992847965899197);
         close(a.work, 0.00019394052962423174);
         close(a.loss_ramp, 0.000011393541762976735);
         close(a.loss_hold, 0.0001301193050957988);
         close(b.work, 0.00010659341822916377);
-        close(b.loss_ramp, 0.000047558691496190946);
+        close(b.loss_ramp, 0.00004755869149619094);
         close(b.loss_hold, 0.000008869249940673294);
         for row in [a, b] {
             assert_eq!(row.samples[0], Sample::default());

@@ -119,7 +119,7 @@ impl PreparedFinderRaster {
                 if cancelled() {
                     return Err(FinderPrepareError::Cancelled);
                 }
-                for (to, from) in to.chunks_exact_mut(4).zip(from.chunks_exact(4)) {
+                for (to, from) in to.as_chunks_mut::<4>().0.iter_mut().zip(from.as_chunks::<4>().0) {
                     if to[3] == 255 || from[3] == 0 {
                         continue;
                     }
@@ -140,7 +140,7 @@ impl PreparedFinderRaster {
                 if cancelled() {
                     return Err(FinderPrepareError::Cancelled);
                 }
-                for pixel in part.chunks_exact_mut(4) {
+                for pixel in part.as_chunks_mut::<4>().0 {
                     let alpha = pixel[3];
                     if alpha == 255 {
                         continue;
@@ -148,7 +148,7 @@ impl PreparedFinderRaster {
                     if !binary {
                         return Err(FinderPrepareError::Unsupported);
                     }
-                    for (channel, background) in pixel[..3].iter_mut().zip(doc.background) {
+                    for (channel, background) in pixel.iter_mut().take(3).zip(doc.background) {
                         if background == 1.0 {
                             // Premultiplied input guarantees this is <= 255.
                             *channel = channel.checked_add(255 - alpha).ok_or(FinderPrepareError::InvalidPixels)?;
@@ -191,6 +191,31 @@ pub struct FinderRasterPreparation<'a> {
     turns: u8,
 }
 
+/// The native first-save writer always emits a recovery-only Reference
+/// inventory, including the exact all-empty inventory when no pictures
+/// were present. ArtworkFile deliberately ignores that receipt when
+/// opening a committed document. Finder is stricter: read it only from
+/// the pinned manifest, and admit only the writer's typed empty inventory.
+/// Deserialize the actual field (not merely the JSON Value) so duplicate
+/// receipt fields cannot be hidden by Value's map representation.
+fn empty_first_save_references(
+    raw: &serde_json::Value,
+    manifest: &[u8],
+) -> Result<Option<super::FirstSaveReferences>, FinderPrepareError> {
+    if raw.get("first_save_references").is_none() {
+        return Ok(None);
+    }
+    #[derive(serde::Deserialize)]
+    struct Receipt {
+        first_save_references: super::FirstSaveReferences,
+    }
+    let receipt: Receipt = serde_json::from_slice(manifest).map_err(|_| FinderPrepareError::InvalidManifest)?;
+    if receipt.first_save_references.iter().any(Option::is_some) {
+        return Err(FinderPrepareError::InvalidManifest);
+    }
+    Ok(Some(receipt.first_save_references))
+}
+
 impl FinderIndex {
     /// Admit only the strict, currently supported saved raster subset, then
     /// pin every named pixel dependency. Do this off the UI thread.
@@ -212,7 +237,7 @@ impl FinderIndex {
         // repairs, unknown metadata and silently dropped dependency settings.
         let raw: serde_json::Value =
             serde_json::from_slice(lease.manifest()).map_err(|_| FinderPrepareError::InvalidManifest)?;
-        let file: ArtworkFile =
+        let mut file: ArtworkFile =
             serde_json::from_slice(lease.manifest()).map_err(|_| FinderPrepareError::InvalidManifest)?;
         if file.format != FORMAT
             || file.version != VERSION
@@ -234,6 +259,12 @@ impl FinderIndex {
         {
             return Err(FinderPrepareError::Unsupported);
         }
+        // Reconstitute only the admitted empty recovery receipt in the
+        // canonical writer representation. Nothing is removed from raw:
+        // all other metadata still has to round-trip exactly. The pinned
+        // raster source's inventory independently refuses Reference files
+        // and every unsupported current resource.
+        file.first_save_references = empty_first_save_references(&raw, lease.manifest())?;
         // Use the same JSON writer representation as the native save; direct
         // to_value on f32 can widen to f64 and falsely differ.
         let encoded = serde_json::to_vec(&file).map_err(|_| FinderPrepareError::InvalidManifest)?;
@@ -297,7 +328,7 @@ impl FinderRasterPreparation<'_> {
             // boundaries, complete decode and native dimensions.
             let rgba = native_backup::strict_layer_png(&bytes, document.width(), document.height())
                 .map_err(|_| FinderPrepareError::InvalidPixels)?;
-            if rgba.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) {
+            if rgba.as_chunks::<4>().0.iter().any(|[r, g, b, a]| r > a || g > a || b > a) {
                 return Err(FinderPrepareError::InvalidPixels);
             }
             layers.push(PreparedFinderLayer { id: LayerId(id), rgba });
@@ -363,7 +394,7 @@ mod public_preview_tests {
             let actual = ready.public_preview(&|| false).unwrap();
             assert_eq!((actual.width, actual.height), (2, 3));
             assert_eq!(actual, FinderPublicPreview { width, height, rgba });
-            assert!(!actual.rgba.chunks_exact(4).any(|p| p == [255, 0, 255, 255]));
+            assert!(!actual.rgba.as_chunks::<4>().0.contains(&[255, 0, 255, 255]));
         }
         println!("FINDER_PUBLIC_PREVIEW_NATIVE_EXACT_EXECUTED");
     }
@@ -396,6 +427,79 @@ mod public_preview_tests {
         ready.document.add_mask(ready.layers[0].id).unwrap();
         assert_eq!(ready.public_preview(&|| false).err(), Some(FinderPrepareError::Unsupported));
         assert_eq!(prepared(false).public_preview(&|| true).err(), Some(FinderPrepareError::Cancelled));
+    }
+
+    #[test]
+    fn finder_public_preview_first_save_only_admits_exact_empty_reference_inventory() {
+        let root = std::env::temp_dir().join(format!("menrva-preview-first-save-{}", crate::gallery::fresh_name()));
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = Scratch(root);
+        std::fs::create_dir(&root.0).unwrap();
+        let artwork = root.0.join("art");
+        let session = crate::CanvasSession::from_image(
+            crate::ThumbnailImage { width: 1, height: 1, rgba: vec![7, 15, 28, 255] },
+            "First save receipt".into(), // i18n: literal — native fixture
+        );
+        session.save(artwork.to_str().unwrap().into()).unwrap();
+        drop(session);
+        let path = artwork.join("artwork.json");
+        let original = std::fs::read(&path).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let empty = serde_json::json!(vec![serde_json::Value::Null; crate::reference_window::MOST_REFERENCE_WINDOWS]);
+        assert_eq!(manifest.get("first_save_references"), Some(&empty));
+        let preview = || {
+            let index = FinderIndex::capture(root.0.clone(), || false).unwrap();
+            let selection = index.select(0).unwrap();
+            index.begin_raster_preparation(&selection)?.finish_public_preview(|| false)
+        };
+        let expected = FinderPublicPreview { width: 1, height: 1, rgba: vec![7, 15, 28, 255] };
+        assert_eq!(preview().unwrap(), expected);
+
+        // Old committed saves without a receipt remain admissible.
+        let mut legacy = manifest.clone();
+        legacy.as_object_mut().unwrap().remove("first_save_references");
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(preview().unwrap(), expected);
+
+        // A present receipt must have the exact number of empty slots,
+        // not arbitrary JSON, missing slots or a real Reference claim.
+        let mut occupied = empty.clone();
+        occupied.as_array_mut().unwrap()[0] = serde_json::json!({"ordinal": 1, "size": 1, "sha256": vec![0u8; 32]});
+        for bad in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!(vec![serde_json::Value::Null; crate::reference_window::MOST_REFERENCE_WINDOWS + 1]),
+            occupied,
+        ] {
+            let mut changed = manifest.clone();
+            changed["first_save_references"] = bad;
+            std::fs::write(&path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            assert_eq!(preview().err(), Some(FinderPrepareError::InvalidManifest));
+        }
+        // Duplicate fields are rejected even when both spellings are empty.
+        let mut duplicate = serde_json::to_string(&manifest).unwrap();
+        assert_eq!(duplicate.pop(), Some('}'));
+        duplicate.push_str(&format!(r#","first_save_references":{empty}}}"#));
+        std::fs::write(&path, duplicate).unwrap();
+        assert_eq!(preview().err(), Some(FinderPrepareError::InvalidManifest));
+
+        // The exception is precisely the recovery receipt, not permission
+        // to drop future fields or ignore a foreign Reference dependency.
+        let mut unknown = manifest.clone();
+        unknown["future_resource"] = serde_json::json!(true);
+        std::fs::write(&path, serde_json::to_vec(&unknown).unwrap()).unwrap();
+        assert_eq!(preview().err(), Some(FinderPrepareError::InvalidManifest));
+        std::fs::write(&path, &original).unwrap();
+        let reference = artwork.join(crate::reference_window::REFERENCE_PICTURE);
+        std::fs::write(&reference, b"independent reference evidence").unwrap(); // i18n: literal — native fixture
+        assert_eq!(preview().err(), Some(FinderPrepareError::Unsupported));
+        assert_eq!(std::fs::read(&reference).unwrap(), b"independent reference evidence");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[test]

@@ -272,11 +272,17 @@ impl Lighting {
         panorama: &Equirect,
         upload: impl FnOnce(&Gpu, Equirect) -> wgpu::Texture,
     ) -> Lighting {
-        Self::with_panorama_producer(gpu, panorama, upload, false, |gpu, encoder| {
-            gpu.queue.submit([encoder.finish()]);
-        })
-        .expect("ordinary panorama production does not require checked staging")
-        .0
+        // Ordinary uploads have no checked staging step and cannot return a staging error.
+        let Ok((lighting, ())) = Self::with_panorama_producer(
+            gpu,
+            panorama,
+            |gpu, _, panorama| Ok::<_, std::convert::Infallible>(upload(gpu, panorama)),
+            |_, _| Ok(None),
+            |gpu, encoder| {
+                gpu.queue.submit([encoder.finish()]);
+            },
+        );
+        lighting
     }
 
     /// An explicitly chosen new environment is a candidate until its own
@@ -291,18 +297,23 @@ impl Lighting {
     /// Used under the checked scope that also creates the candidate's
     /// eventual mesh bind group.
     pub(crate) fn candidate_produced(gpu: &Gpu, panorama: &Equirect) -> Result<Lighting, crate::GpuError> {
-        let (candidate, proof) =
-            Self::with_panorama_producer(gpu, panorama, upload_panorama, true, Gpu::submit_proved)?;
+        let (candidate, proof) = Self::with_panorama_producer(
+            gpu,
+            panorama,
+            encode_panorama,
+            |gpu, encoder| encode_brdf(gpu, encoder).map(Some),
+            Gpu::submit_proved,
+        )?;
         proof.map(|()| candidate)
     }
 
-    fn with_panorama_producer<T>(
+    fn with_panorama_producer<T, E>(
         gpu: &Gpu,
         panorama: &Equirect,
-        upload: impl FnOnce(&Gpu, Equirect) -> wgpu::Texture,
-        prove_inputs: bool,
+        upload: impl FnOnce(&Gpu, &mut wgpu::CommandEncoder, Equirect) -> Result<wgpu::Texture, E>,
+        stage_table: impl FnOnce(&Gpu, &mut wgpu::CommandEncoder) -> Result<Option<wgpu::Texture>, E>,
         publish: impl FnOnce(&Gpu, wgpu::CommandEncoder) -> T,
-    ) -> Result<(Lighting, T), crate::GpuError> {
+    ) -> Result<(Lighting, T), E> {
         let device = &gpu.device;
         let panorama = panorama.at_most(PANORAMA_WIDTH);
         let sh = panorama.irradiance_sh().map(|c| [c[0], c[1], c[2], 0.0]);
@@ -311,7 +322,7 @@ impl Lighting {
         // the panorama with its own smaller levels, for the prefilter to read coarser where a
         // sample stands for more of the sphere
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("prefilter") });
-        let source = if prove_inputs { encode_panorama(gpu, &mut encoder, panorama)? } else { upload(gpu, panorama) };
+        let source = upload(gpu, &mut encoder, panorama)?;
         let source_view = source.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("environment panorama"),
@@ -452,7 +463,7 @@ impl Lighting {
                 pass.draw(0..3, 0..1);
             }
         }
-        let encoded_table = if prove_inputs { Some(encode_brdf(gpu, &mut encoder)?) } else { None };
+        let encoded_table = stage_table(gpu, &mut encoder)?;
         let production = publish(gpu, encoder);
         let cube_view = cube.create_view(&wgpu::TextureViewDescriptor {
             label: Some("environment radiance"),
@@ -593,7 +604,7 @@ mod tests {
                 for bytes_per_texel in [4, 8] {
                     let (row, stride, total) = encoded_rows(width, height, bytes_per_texel).unwrap();
                     assert_eq!(row, width * bytes_per_texel);
-                    assert_eq!(stride, ((row as u64 + 255) / 256 * 256) as u32);
+                    assert_eq!(stride, ((row as u64).div_ceil(256) * 256) as u32);
                     assert_eq!(total, u64::from(stride) * u64::from(height));
                 }
             }
@@ -762,7 +773,7 @@ mod tests {
                         view.set_lighting(&gpu, copy(&streamed));
                         let b = view.picture(&gpu, w, h, clear).unwrap();
                         assert_eq!(a, b, "full RGBA {roughness}/{metallic}/{yaw}/{backdrop}");
-                        assert!(b.chunks_exact(4).any(|p| p[3] == 255));
+                        assert!(b.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a == 255));
                     }
                 }
             }
@@ -863,7 +874,7 @@ mod tests {
                     view.set_lighting(&gpu, with_table(&actual._table, &actual.table_view));
                     let cached = view.picture(&gpu, w, h, clear).unwrap();
                     assert_eq!(former, cached, "full actual RGBA {roughness}/{metallic}/{yaw}");
-                    assert!(cached.chunks_exact(4).any(|p| p[3] == 255), "real shaded geometry");
+                    assert!(cached.as_chunks::<4>().0.iter().any(|&[_, _, _, a]| a == 255), "real shaded geometry");
                 }
             }
         }

@@ -3,6 +3,44 @@ import XCTest
 @testable import MenrvaMini
 
 final class CanvasBackgroundSaveEntryTests: XCTestCase {
+    @MainActor
+    func testAnotherOpenWaitsForTheExistingLeaveDecision() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let brushes = folder.appendingPathComponent("brushes")
+        let artwork = folder.appendingPathComponent("artwork")
+        try fm.createDirectory(at: brushes, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+        try fm.createDirectory(at: artwork, withIntermediateDirectories: false)
+        let session = CanvasSession(width: 16, height: 12)
+        _ = session.openBrushes(dir: brushes.path)
+        let model = CanvasModel(session: session, dir: artwork.path)
+        defer {
+            model.stopWatching()
+            model.noteTime()
+            session.stopAutosave()
+        }
+        let controller = CanvasViewController(model: model)
+        withExtendedLifetime(controller) {
+            model.leaveUnsaved = ("Save failed", "Stay or leave")
+            var opened = 0
+            model.afterLeaving = { opened += 1 }
+            // A later URL calls the same onClose after appending to the queue.
+            model.onClose()
+            XCTAssertFalse(model.canvasInfoLeaving)
+            XCTAssertNotNil(model.afterLeaving)
+            XCTAssertNotNil(model.leaveUnsaved)
+            XCTAssertEqual(opened, 0)
+
+            // Stay clears the decision and drops queued imports.
+            model.leaveUnsaved = nil
+            model.afterLeaving = nil
+            model.leaveWithoutSaving()
+            XCTAssertFalse(model.canvasInfoLeaving)
+            XCTAssertEqual(opened, 0)
+        }
+    }
+
     func testDelayedBackgroundFailureRetryDoesNotPauseForegroundTrackingOrSoundAgain() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

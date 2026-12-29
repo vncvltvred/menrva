@@ -1753,10 +1753,12 @@ fn chosen_copy_trial(d: &Document) -> Option<(Document, Vec<(LayerId, LayerId)>)
     d.has_room(pairs.len()).then_some((trial, pairs))
 }
 
+type RowCopyTrial = (Document, LayerId, Vec<(LayerId, LayerId)>);
+
 /// Direct-row copy admission, including its existing pixel-layer budget.
 /// A stale row or mask is not duplicable. The disposable document also
 /// verifies the engine's actual contiguous unit before settling input.
-fn row_copy_trial(d: &Document, id: LayerId) -> Option<(Document, LayerId, Vec<(LayerId, LayerId)>)> {
+fn row_copy_trial(d: &Document, id: LayerId) -> Option<RowCopyTrial> {
     if d.layer(id)?.kind == LayerKind::Mask {
         return None;
     }

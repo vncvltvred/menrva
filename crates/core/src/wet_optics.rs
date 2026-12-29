@@ -317,12 +317,12 @@ fn trace_opaque(layers: &[Port], rho: f64, terminal_loss: f64) -> Result<Flux, E
     let mut returned = [0.; 3];
     let mut nonreturned = [0.; 3];
     let mut reach = [0.; 2];
-    returned[n] = rho;
-    nonreturned[n] = terminal_loss;
+    *returned.get_mut(n).ok_or(Error::Balance)? = rho;
+    *nonreturned.get_mut(n).ok_or(Error::Balance)? = terminal_loss;
     for i in (0..n).rev() {
-        let p = layers[i];
-        let b = returned[i + 1];
-        let below = nonreturned[i + 1];
+        let p = *layers.get(i).ok_or(Error::Balance)?;
+        let b = *returned.get(i + 1).ok_or(Error::Balance)?;
+        let below = *nonreturned.get(i + 1).ok_or(Error::Balance)?;
         let denom = (1. - p.back) + p.back * below;
         let x = if denom == 0. {
             if p.t != 0. {
@@ -332,7 +332,7 @@ fn trace_opaque(layers: &[Port], rho: f64, terminal_loss: f64) -> Result<Flux, E
         } else {
             unit(p.t / denom)?
         };
-        reach[i] = x;
+        *reach.get_mut(i).ok_or(Error::Balance)? = x;
         let direct_return = unit(p.front + p.t * x * b)?;
         // For unit incidence on this slab: front loss, plus the
         // downward flux times back-side loss of its returned portion
@@ -343,16 +343,16 @@ fn trace_opaque(layers: &[Port], rho: f64, terminal_loss: f64) -> Result<Flux, E
         if (direct_return + direct_nonreturn - 1.).abs() > EPS {
             return Err(Error::Balance);
         }
-        nonreturned[i] = direct_nonreturn;
-        returned[i] = mix::near_unit_return(direct_return, direct_nonreturn);
+        *nonreturned.get_mut(i).ok_or(Error::Balance)? = direct_nonreturn;
+        *returned.get_mut(i).ok_or(Error::Balance)? = mix::near_unit_return(direct_return, direct_nonreturn);
     }
     let mut d = 1.;
     let mut loss = [0.; 2];
     for i in 0..n {
-        let p = layers[i];
-        let down = d * reach[i];
-        let up = returned[i + 1] * down;
-        loss[i] = unit(p.front_loss * d + p.back_loss * up)?;
+        let p = *layers.get(i).ok_or(Error::Balance)?;
+        let down = d * reach.get(i).ok_or(Error::Balance)?;
+        let up = returned.get(i + 1).ok_or(Error::Balance)? * down;
+        *loss.get_mut(i).ok_or(Error::Balance)? = unit(p.front_loss * d + p.back_loss * up)?;
         d = down;
     }
     let ground = unit(terminal_loss * d)?;
@@ -471,17 +471,17 @@ fn stack(
     let (mut r, mut ca, mut aa, mut ba) = ([0.; mix::N], [0.; mix::N], [0.; mix::N], [0.; mix::N]);
     let mut max_balance_error = 0.0_f64;
     for i in 0..mix::N {
-        let actual = Port::from_band(a.bands[i])?;
-        let added = Port::from_band(b.bands[i])?;
+        let actual = Port::from_band(*a.bands.get(i).ok_or(Error::Balance)?)?;
+        let added = Port::from_band(*b.bands.get(i).ok_or(Error::Balance)?)?;
         let (f, ci, ai) = match order {
             Order::ActualOnly => (trace(&[actual], rho)?, 0, 1),
             Order::AddedAbove => (trace(&[added, actual], rho)?, 1, 0),
             Order::AddedBelow => (trace(&[actual, added], rho)?, 0, 1),
         };
-        r[i] = f.reflected;
-        ca[i] = f.loss[ci];
-        aa[i] = f.loss[ai];
-        ba[i] = f.ground;
+        *r.get_mut(i).ok_or(Error::Balance)? = f.reflected;
+        *ca.get_mut(i).ok_or(Error::Balance)? = *f.loss.get(ci).ok_or(Error::Balance)?;
+        *aa.get_mut(i).ok_or(Error::Balance)? = *f.loss.get(ai).ok_or(Error::Balance)?;
+        *ba.get_mut(i).ok_or(Error::Balance)? = f.ground;
         max_balance_error = max_balance_error.max(f.residual);
     }
     // These are the palette's actual authenticated original reference files,
@@ -540,18 +540,18 @@ fn transmission_stack(
     let (mut r, mut t, mut ca, mut aa, mut ba) = ([0.; mix::N], [0.; mix::N], [0.; mix::N], [0.; mix::N], [0.; mix::N]);
     let mut max_balance_error = 0.0_f64;
     for i in 0..mix::N {
-        let actual = Port::from_band(a.bands[i])?;
-        let added = Port::from_band(b.bands[i])?;
+        let actual = Port::from_band(*a.bands.get(i).ok_or(Error::Balance)?)?;
+        let added = Port::from_band(*b.bands.get(i).ok_or(Error::Balance)?)?;
         let (f, ci, ai) = match order {
             Order::ActualOnly => (trace_transmission(&[actual], backing)?, 0, 1),
             Order::AddedAbove => (trace_transmission(&[added, actual], backing)?, 1, 0),
             Order::AddedBelow => (trace_transmission(&[actual, added], backing)?, 0, 1),
         };
-        r[i] = f.reflected;
-        t[i] = f.rear_exit;
-        ca[i] = f.loss[ci];
-        aa[i] = f.loss[ai];
-        ba[i] = f.backing_loss;
+        *r.get_mut(i).ok_or(Error::Balance)? = f.reflected;
+        *t.get_mut(i).ok_or(Error::Balance)? = f.rear_exit;
+        *ca.get_mut(i).ok_or(Error::Balance)? = *f.loss.get(ci).ok_or(Error::Balance)?;
+        *aa.get_mut(i).ok_or(Error::Balance)? = *f.loss.get(ai).ok_or(Error::Balance)?;
+        *ba.get_mut(i).ok_or(Error::Balance)? = f.backing_loss;
         max_balance_error = max_balance_error.max(f.residual);
     }
     let response = |s: &mix::Spectrum| {

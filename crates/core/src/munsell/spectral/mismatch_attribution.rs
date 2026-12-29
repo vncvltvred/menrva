@@ -171,11 +171,17 @@ fn direct_reweight(r: &Illuminant, a: &Illuminant, o: &Observer, delta: &[f64; N
     if proportionally_weighted(r, a, o) {
         return ([[0.; 3]; N], 0.);
     }
-    let observed = |i: usize| o.values()[i].iter().any(|&c| c > 0.);
+    let observed = o.values().map(|row| row.iter().any(|&c| c > 0.));
     let scale = |l: &Illuminant| {
-        let peak = l.values().iter().enumerate().filter(|(i, _)| observed(*i)).map(|(_, &s)| s).fold(0.0_f64, f64::max);
+        let mut samples = *l.values();
+        for (value, &visible) in samples.iter_mut().zip(&observed) {
+            if !visible {
+                *value = 0.;
+            }
+        }
+        let peak = samples.iter().copied().fold(0.0_f64, f64::max);
         let scale = binary_scale(peak);
-        std::array::from_fn::<_, N, _>(|i| if observed(i) { l.values()[i] / scale } else { 0. })
+        samples.map(|s| s / scale)
     };
     let r = scale(r);
     let a = scale(a);
@@ -192,12 +198,20 @@ fn direct_reweight(r: &Illuminant, a: &Illuminant, o: &Observer, delta: &[f64; N
     // Admission of both existing pair results guarantees positive
     // overlap before this independently power-of-two scaled computation.
     let factor = 100. / (ysum(&r) * ysum(&a));
-    let mut row = [CompensatedSum::default(); N];
+    // Each wavelength owns its accumulator. Split off one row at a time
+    // so each pair still updates both rows in the original summation order.
+    let mut rows = [([0.; 4], CompensatedSum::default()); N];
+    for ((((row, ai), ri), ci), &di) in rows.iter_mut().zip(a).zip(r).zip(&c).zip(delta) {
+        row.0 = [ai, ri, ci[1], di];
+    }
     let mut middle = CompensatedSum::default();
-    for i in 0..N {
-        for j in i + 1..N {
-            let a_peak = a[i].max(a[j]);
-            let r_peak = r[i].max(r[j]);
+    let mut remaining = rows.as_mut_slice();
+    while let Some((first, later)) = remaining.split_first_mut() {
+        let [ai, ri, yi, di] = first.0;
+        for other in later.iter_mut() {
+            let [aj, rj, yj, dj] = other.0;
+            let a_peak = ai.max(aj);
+            let r_peak = ri.max(rj);
             if a_peak == 0. || r_peak == 0. {
                 continue;
             }
@@ -206,27 +220,29 @@ fn direct_reweight(r: &Illuminant, a: &Illuminant, o: &Observer, delta: &[f64; N
             // before its legitimate diffuser normalization amplifies it.
             let a_scale = binary_scale(a_peak);
             let r_scale = binary_scale(r_peak);
-            let cross = product_difference(a[i] / a_scale, r[j] / r_scale, r[i] / r_scale, a[j] / a_scale);
+            let cross = product_difference(ai / a_scale, rj / r_scale, ri / r_scale, aj / a_scale);
             if cross == 0. {
                 continue;
             }
             let high = factor * a_scale.max(r_scale);
             let low = a_scale.min(r_scale);
-            let forward = (cross * (high * c[j][1])) * low;
-            row[i].push(forward);
-            row[j].push(-(cross * (high * c[i][1])) * low);
+            let forward = (cross * (high * yj)) * low;
+            first.1.push(forward);
+            other.1.push(-(cross * (high * yi)) * low);
             // Middle channel has exactly the same total weight 100 in
             // both conditions. Algebraically summing (d_i-d_j) terms
             // retains that invariant even when each rounded band row
             // has its own residual. Nothing is forced into an arbitrary
             // displayed band. The literal row sum is checked separately.
-            middle.push((delta[i] - delta[j]) * (forward * c[i][1]));
+            middle.push((di - dj) * (forward * yi));
         }
+        remaining = later;
     }
-    let dw = std::array::from_fn(|i| {
-        let s = row[i].total();
-        c[i].map(|x| s * x)
-    });
+    let mut dw = [[0.; 3]; N];
+    for ((target, (_, sum)), row) in dw.iter_mut().zip(rows).zip(c) {
+        let s = sum.total();
+        *target = row.map(|x| s * x);
+    }
     (dw, middle.total())
 }
 
@@ -251,7 +267,10 @@ pub fn analyze(
     let mut alt_acc = [Account::default(); 3];
     let mut shift_acc = [Account::default(); 3];
     let mut weights_l1 = [CompensatedSum::default(); 3];
-    let delta = std::array::from_fn(|i| b.values()[i] - a.values()[i]);
+    let mut delta = *b.values();
+    for (d, &start) in delta.iter_mut().zip(a.values()) {
+        *d -= start;
+    }
     let (weight_change, normalized_middle) = direct_reweight(reference, alternate, observer, &delta);
     for ((((nm, d), r), s), dw) in wavelengths().into_iter().zip(delta).zip(&wr.raw).zip(&wa.raw).zip(weight_change) {
         let reference_weight = wr.normalized_row(r);

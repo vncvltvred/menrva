@@ -496,7 +496,11 @@ fn choice(ui: &egui::Ui, at: Rect, name: &str, options: &[&str], chosen: usize, 
 const LANGUAGE_OPTIONS: usize = menrva_core::LANGUAGE_CHOICE_COUNT + 1;
 
 fn language_options(system: &str) -> [&str; LANGUAGE_OPTIONS] {
-    std::array::from_fn(|i| if i == 0 { system } else { menrva_core::LANGUAGE_CHOICE_TABLE[i - 1].1 })
+    let mut options = [system; LANGUAGE_OPTIONS];
+    for (slot, &(_, name)) in options.iter_mut().skip(1).zip(menrva_core::LANGUAGE_CHOICE_TABLE) {
+        *slot = name;
+    }
+    options
 }
 
 /// Which of [`language_options`] the language `picked` (none: System) is.

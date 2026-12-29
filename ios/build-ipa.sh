@@ -39,7 +39,7 @@ ditto "$APP" "$WORK/ipa/Payload/$PRODUCT.app"
 staging="$(mktemp -d "$DIST/.menrva-ipa.XXXXXX")"
 trap 'rm -rf "$staging"' EXIT
 (cd "$WORK/ipa" && zip -qry "$staging/package.ipa" Payload)
-python3 "$ROOT/ios/package-identity.py" ipa "$staging/package.ipa" "$EDITION" "$VERSION" "$BUILD"
+python3 "$ROOT/ios/package-identity.py" unsigned-ipa "$staging/package.ipa" "$EDITION" "$VERSION" "$BUILD"
 publish_ipa "$staging/package.ipa" "$IPA"
 echo "wrote $IPA"
 ls -l "$DIST"

@@ -284,8 +284,11 @@ impl crate::CanvasSession {
         use crate::brush_library::{LibrarySet, Slot, next_number, shipped_icon};
         // Stage the bounded catalogue before taking the real library lock.
         let mut groups = Vec::with_capacity(FAMILIES.len());
-        for (i, family) in FAMILIES.iter().enumerate() {
-            let rows = &PRESETS[i * PRESETS_PER_FAMILY..(i + 1) * PRESETS_PER_FAMILY];
+        let (families, tail) = PRESETS.as_chunks::<PRESETS_PER_FAMILY>();
+        if !tail.is_empty() || families.len() != FAMILIES.len() {
+            return None;
+        }
+        for (i, (family, rows)) in FAMILIES.iter().zip(families).enumerate() {
             if rows.iter().any(|p| p.family != i) {
                 return None;
             }
@@ -565,10 +568,11 @@ mod tests {
         assert_eq!(ids.len(), 100);
         {
             let st = first.shared.lock();
-            for i in 0..100 {
-                let copy = &st.library[start + i / 10].brushes[i % 10];
-                compare_restored(&PRESETS[i].brush(), copy);
-                assert!(st.library[start + i / 10].slots[i % 10].origin.is_none());
+            for (i, preset) in PRESETS.iter().enumerate() {
+                let set = &st.library[start + i / PRESETS_PER_FAMILY];
+                let slot = i % PRESETS_PER_FAMILY;
+                compare_restored(&preset.brush(), &set.brushes[slot]);
+                assert!(set.slots[slot].origin.is_none());
             }
         }
         // Real user-visible brush selection and actual editable Studio owner.
