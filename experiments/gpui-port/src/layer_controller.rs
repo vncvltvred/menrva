@@ -1894,6 +1894,268 @@ mod worker_tests {
         close(worker, token);
     }
 
+    fn assert_visibility_readback(snap: &flat::Snapshot, layer: u64, own_on: bool, group_hidden: bool) {
+        let row = snap.rows().find(|row| row.data.id == layer).unwrap();
+        // The core's checkbox represents own visibility, except solo;
+        // group-hidden presentation is a separate truthful annotation.
+        assert_eq!(row.data.visible, own_on);
+        assert!(!row.data.soloed_out);
+        assert_eq!(row.checked, own_on);
+        let plan = crate::layer_inspector_view::artwork_view(surface().namespace, surface().geometry, snap);
+        let id = format!("{}-artwork-layer-inspector-{}", surface().namespace, row.key.element_id());
+        let block = plan.blocks.first().unwrap().children.iter().find(|b| b.id == id).unwrap();
+        assert_eq!(block.badges.contains(&"Visibility on"), own_on);
+        assert_eq!(block.badges.contains(&"Visibility off"), !own_on);
+        assert_eq!(block.badges.contains(&"Hidden by group"), group_hidden);
+        let spoken = if own_on { "visibility set on" } else { "visibility set off" };
+        assert!(block.accessible.contains(spoken));
+        assert_eq!(block.accessible.contains("hidden by group"), group_hidden);
+        let toggle = block.controls.iter().find(|c| c.id == format!("{id}-visibility")).unwrap();
+        assert_eq!(toggle.toggled, Some(own_on));
+        assert!(toggle.accessible.contains(spoken));
+        assert_eq!(toggle.accessible.contains("hidden by group"), group_hidden);
+        assert!(toggle.disabled.is_none());
+    }
+
+    struct VisibilityWitness {
+        original: Vec<flat::LayerRow>,
+        group_hidden: Vec<flat::LayerRow>,
+        both_hidden: Vec<flat::LayerRow>,
+        group_restored: Vec<flat::LayerRow>,
+        child: u64,
+        stamp: Stamp,
+    }
+
+    fn group_and_child_visibility<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        controller: &mut LayerController,
+        token: SessionToken,
+    ) -> VisibilityWitness {
+        use crate::focus_accessibility::Role as FocusRole;
+        refresh(worker, controller);
+        // Existing genuine layer commands create an expanded group, not
+        // a fabricated hierarchy or renderer-only fixture.
+        for action in [flat::PanelAction::AddPaint, flat::PanelAction::PickAll, flat::PanelAction::GroupPicked] {
+            let snapshot = view(controller).snapshot.clone();
+            let panel = mount(controller);
+            let request = Ticket::Artwork(snapshot.panel_request(action).unwrap());
+            do_layer_ticket(worker, controller, token, &panel, request);
+        }
+        let snap = view(controller).snapshot.clone();
+        let original = layer_data(&snap);
+        let group = snap.rows().find(|row| row.data.kind == flat::Kind::Group).unwrap().key;
+        let child = snap.rows().find(|row| row.data.current).unwrap().key;
+        let other =
+            snap.rows().find(|row| row.data.kind == flat::Kind::Paint && !row.data.current).unwrap().key.layer();
+        assert_eq!(original.len(), 3);
+        assert!(original.iter().all(|row| row.visible && !row.soloed_out));
+        assert!(
+            original.iter().filter(|row| row.kind == flat::Kind::Paint).all(|row| row.parent == Some(group.layer()))
+        );
+        assert_visibility_readback(&snap, child.layer(), true, false);
+        assert_visibility_readback(&snap, other, true, false);
+        let initial_stamp = view(controller).stamp;
+        let Mounted::Publish { mount: old, contribution: Some(c) } = controller.mount(surface(), true).unwrap() else {
+            panic!("missing expanded group contribution")
+        };
+        let group_eye = mounted_row_id(&old, group, "visibility").unwrap();
+        let child_eye = mounted_row_id(&old, child, "visibility").unwrap();
+        for id in [group_eye, child_eye] {
+            assert!(
+                c.controls().any(|control| control.id == id && control.enabled && control.role == FocusRole::Toggle)
+            );
+        }
+        let (hide_group, delayed_child) = take_pair(c, group_eye, child_eye);
+        let stale_ui = Ticket::Artwork(snap.row_request(child, flat::RowAction::TapVisibility).unwrap());
+        let stale_worker = snap.row_request(child, flat::RowAction::TapVisibility).unwrap();
+
+        // The genuine parent Toggle changes the raw parent flag only.
+        // The old child action belongs to the old visibility context.
+        let hidden_stamp = do_layer_ticket(worker, controller, token, &old, hide_group.activate().unwrap());
+        assert_ne!(hidden_stamp, initial_stamp);
+        assert!(!old.publication_live());
+        assert!(matches!(delayed_child.activate(), Err(focus::Error::Stale)));
+        let hidden = view(controller).snapshot.clone();
+        let group_hidden = layer_data(&hidden);
+        let mut expected = original.clone();
+        expected.iter_mut().find(|row| row.id == group.layer()).unwrap().visible = false;
+        assert_eq!(group_hidden, expected);
+        assert_eq!(layer_data(&snap), original);
+        assert_visibility_readback(&hidden, child.layer(), true, true);
+        assert_visibility_readback(&hidden, other, true, true);
+
+        // A current hidden-group read is not permission to spend an old
+        // panel. Change the owner at the same document Stamp, and also
+        // test the worker's independent sealed-Inspector validation.
+        let new_owner = OwnerEpoch(NonZeroU64::new(old.stamp().owner.0.get() + 1).unwrap());
+        controller.show(new_owner).unwrap();
+        assert!(matches!(controller.show(old.stamp().owner), Err(Block::Stale)));
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, hidden_stamp);
+        assert_eq!(layer_data(&view(controller).snapshot), group_hidden);
+        let Mounted::Publish { mount: current, contribution: Some(_) } = controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing group-hidden fresh owner")
+        };
+        assert_eq!(current.stamp().owner, new_owner);
+        assert!(matches!(controller.edit(old.stamp(), stale_ui, flat::Context::Ready), Err(Block::Stale)));
+        assert!(controller.has_view());
+        // Even rewrapping the old unhidden child request in the fresh
+        // group-hidden document Stamp must refuse, not hide that child.
+        let Event::LayerAction { stamp, outcome } =
+            raw(worker, token, Command::LayerAction(hidden_stamp, stale_worker, flat::Context::Ready))
+        else {
+            panic!("missing stale visibility owner refusal")
+        };
+        assert_eq!(stamp, hidden_stamp);
+        assert_eq!(outcome, flat::Outcome::Refused(flat::Disabled::Stale));
+        controller.invalidate();
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, hidden_stamp);
+        assert_eq!(layer_data(&view(controller).snapshot), group_hidden);
+
+        // Only a new worker snapshot on the current owner can supply the
+        // child Toggle in the truthful group-hidden context.
+        let current = view(controller).snapshot.clone();
+        let child_key = current.rows().find(|row| row.data.id == child.layer()).unwrap().key;
+        let Mounted::Publish { mount: panel, contribution: Some(c) } = controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing current group-hidden child contribution")
+        };
+        let child_toggle = mounted_row_id(&panel, child_key, "visibility").unwrap();
+        assert_ne!(child_toggle, child_eye);
+        assert!(c.controls().any(|control| control.id == child_toggle
+            && control.enabled
+            && control.role == FocusRole::Toggle
+            && control.label.contains("visibility set on")
+            && control.label.contains("hidden by group")));
+        let child_stamp = do_layer_ticket(
+            worker,
+            controller,
+            token,
+            &panel,
+            take_contributed_action(c, child_toggle).activate().unwrap(),
+        );
+        assert_ne!(child_stamp, hidden_stamp);
+        let both = view(controller).snapshot.clone();
+        let both_hidden = layer_data(&both);
+        let mut expected = group_hidden.clone();
+        expected.iter_mut().find(|row| row.id == child.layer()).unwrap().visible = false;
+        assert_eq!(both_hidden, expected);
+        assert_eq!(layer_data(&current), group_hidden);
+        assert_visibility_readback(&both, child.layer(), false, true);
+        assert_visibility_readback(&both, other, true, true);
+
+        // Fresh actual group Toggle restores the parent's visibility,
+        // without implicitly turning the deliberately hidden child on.
+        let group_key = both.rows().find(|row| row.data.id == group.layer()).unwrap().key;
+        let Mounted::Publish { mount: panel, contribution: Some(c) } = controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing current parent Show contribution")
+        };
+        let group_toggle = mounted_row_id(&panel, group_key, "visibility").unwrap();
+        assert!(c.controls().any(|control| control.id == group_toggle
+            && control.enabled
+            && control.role == FocusRole::Toggle
+            && control.label.contains("visibility set off")));
+        let stamp = do_layer_ticket(
+            worker,
+            controller,
+            token,
+            &panel,
+            take_contributed_action(c, group_toggle).activate().unwrap(),
+        );
+        assert_ne!(stamp, child_stamp);
+        let restored = view(controller).snapshot.clone();
+        let group_restored = layer_data(&restored);
+        let mut expected = both_hidden.clone();
+        expected.iter_mut().find(|row| row.id == group.layer()).unwrap().visible = true;
+        assert_eq!(group_restored, expected);
+        assert_eq!(layer_data(&both), both_hidden);
+        assert_visibility_readback(&restored, child.layer(), false, false);
+        assert_visibility_readback(&restored, other, true, false);
+        let Event::Snapshot(after) = raw(worker, token, Command::Snapshot) else { panic!("no visibility receipt") };
+        assert_eq!(after.stamp, stamp);
+        assert_eq!(after.current_layer.unwrap().0, child.layer());
+        VisibilityWitness { original, group_hidden, both_hidden, group_restored, child: child.layer(), stamp }
+    }
+
+    #[test]
+    fn actual_worker_group_hidden_child_toggle_preserves_own_visibility_and_exact_owner() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(80)).unwrap();
+        let witness = group_and_child_visibility(&mut worker, &mut controller, token);
+        assert_eq!(view(&controller).stamp, witness.stamp);
+        assert_eq!(witness.original.len(), 3);
+        assert!(witness.group_hidden.iter().find(|row| row.id == witness.child).unwrap().visible);
+        assert!(!witness.both_hidden.iter().find(|row| row.id == witness.child).unwrap().visible);
+        assert!(!witness.group_restored.iter().find(|row| row.id == witness.child).unwrap().visible);
+        let Event::Snapshot(state) = raw(&mut worker, token, Command::Snapshot) else {
+            panic!("no core visibility readback")
+        };
+        assert!(!state.canvas_made);
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    #[ignore = "requires an editable GPU and the serial native qualification slot"]
+    fn actual_native_worker_group_visibility_changes_each_own_one_history_step() {
+        use crate::document_session::History;
+        let mut fixture = native_fixture();
+        let worker = &mut fixture.worker;
+        let token = fixture.token;
+        let mut controller = LayerController::new(token);
+        controller.show(owner(82)).unwrap();
+        let VisibilityWitness { original, group_hidden, both_hidden, group_restored, child, mut stamp } =
+            group_and_child_visibility(worker, &mut controller, token);
+        let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else {
+            panic!("no editable visibility state")
+        };
+        assert_eq!(state.stamp, stamp);
+        assert!(state.canvas_made && state.can_undo && !state.can_redo);
+
+        // Exactly three actual visibility operations. Undo and Redo must
+        // visit every previously received document state in order; the
+        // child hidden by its parent must not become a second hidden step.
+        for (direction, expected, redo) in [
+            (History::Undo, &both_hidden, true),
+            (History::Undo, &group_hidden, true),
+            (History::Undo, &original, true),
+            (History::Redo, &group_hidden, true),
+            (History::Redo, &both_hidden, true),
+            (History::Redo, &group_restored, false),
+        ] {
+            controller.invalidate();
+            let Event::History(history) = raw(worker, token, Command::History(stamp, direction)) else {
+                panic!("missing genuine visibility history receipt")
+            };
+            assert_eq!(history.before, stamp);
+            assert_eq!(history.action, direction);
+            assert_ne!(history.after, stamp);
+            stamp = history.after;
+            refresh(worker, &mut controller);
+            let snapshot = &view(&controller).snapshot;
+            assert_eq!(view(&controller).stamp, stamp);
+            assert_eq!(&layer_data(snapshot), expected);
+            let row = expected.iter().find(|row| row.id == child).unwrap();
+            let group = expected.iter().find(|candidate| Some(candidate.id) == row.parent).unwrap();
+            assert_visibility_readback(snapshot, child, row.visible, !group.visible);
+            let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else {
+                panic!("no actual history readback")
+            };
+            assert_eq!(state.stamp, stamp);
+            assert_eq!(state.current_layer.unwrap().0, child);
+            assert!(state.can_undo);
+            assert_eq!(state.can_redo, redo);
+        }
+        controller.retire();
+        fixture.viewport.attach(None).unwrap();
+        close(worker, token);
+    }
+
     #[test]
     fn actual_typed_rename_launcher_and_corrected_commit_use_same_permit_only_one_worker_action() {
         use crate::{layer_focus_bridge::LayerIntent, layout::Panel, panel_focus_contribution::Activated};
