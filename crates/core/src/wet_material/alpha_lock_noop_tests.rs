@@ -4041,7 +4041,7 @@ fn actual_ordinary_same_color_selection_fill_preserves_redo_but_real_fill_change
     let blue = actual(&s);
     assert_eq!(blue.history.0, before.history.0 + 1);
     assert_eq!(blue.history.1, 0);
-    let at = |x, y| (y * 32 + x) * 4;
+    let at = |x: usize, y: usize| (y * 32 + x) * 4;
     let inside: usize = at(16, 16);
     let outside: usize = at(0, 0);
     assert_eq!(&blue.layers[0].2[inside..inside + 4], &[0, 0, 255, 255]);
