@@ -543,9 +543,11 @@ pub enum Reading {
         pixels: [u32; 2],
         part: PalettePart,
         roi: Region,
+        ground: Ground,
         alpha: AlphaPolicy,
         encoding: Encoding,
         entries: Box<[RegionSwatch]>,
+        luminance: Arc<Luminance>,
     },
     Cell(Box<Material>),
 }
@@ -721,15 +723,20 @@ impl Host {
                     {
                         return Err("The prepared palette has no complete display receipt.".into());
                     }
+                    // Only the sealed, admitted palette snapshot reaches this path. No
+                    // second capture and no approximation from the top eight colours.
+                    let luminance = Luminance::read([p.width, p.height], &p.rgba, snapshot.encoding, &options)?;
                     return Ok(Reading::Palette {
                         stamp: snapshot.stamp,
                         source_dimensions: snapshot.source_dimensions,
                         pixels: [p.width, p.height],
                         part,
                         roi: options.roi,
+                        ground,
                         alpha: prepared.alpha_policy(),
                         encoding: prepared.source_encoding(),
                         entries: entries.into(),
+                        luminance: Arc::new(luminance),
                     });
                 }
                 let sample = Regional::read([p.width, p.height], &p.rgba, snapshot.encoding, areas, ground)
@@ -1122,6 +1129,152 @@ mod palette_tests {
     }
 }
 
+/// Bounded evidence for the exact region used by the prepared palette.
+/// Keep the core's weights and ranks. Pixel maps and pyramid levels stay
+/// on the worker and are dropped before this receipt crosses the channel.
+#[derive(Clone, Debug)]
+pub struct Luminance {
+    included: u32,
+    weight: u64,
+    histogram: [u64; 256],
+    quantiles: [f32; 5],
+    bands: Vec<menrva_core::scientific_analysis::Band>,
+}
+
+impl Luminance {
+    fn read(
+        [width, height]: [u32; 2],
+        rgba: &[u8],
+        encoding: Encoding,
+        options: &menrva_core::scientific_analysis::AnalysisOptions,
+    ) -> Result<Self, String> {
+        let report = menrva_core::scientific_analysis::analyze(width, height, rgba, encoding, options)
+            .map_err(|e| e.to_string())?;
+        let weight = report.contrasts.weight;
+        if report.roi != options.roi
+            || weight == 0
+            || report.histogram_weight.iter().sum::<u64>() != weight
+            || report.bands.iter().map(|b| b.weight).sum::<u64>() != weight
+        {
+            return Err("The luminance report does not cover the prepared region.".into());
+        }
+        Ok(Self {
+            included: report.included,
+            weight,
+            histogram: report.histogram_weight,
+            quantiles: report.quantiles,
+            bands: report.bands,
+        })
+    }
+
+    /// Combine adjacent bins for the narrow panel only. Never infer a
+    /// quantile or band assignment from bin centres or rounded Y values.
+    fn columns(&self) -> [u64; 16] {
+        let mut columns = [0; 16];
+        for (column, bins) in columns.iter_mut().zip(self.histogram.as_chunks::<16>().0) {
+            *column = bins.iter().sum();
+        }
+        columns
+    }
+
+    fn share(&self, weight: u64) -> String {
+        let percent = 100. * weight as f64 / self.weight as f64;
+        if weight > 0 && percent < 0.01 {
+            "<0.01%".into()
+        } else if weight < self.weight && percent > 99.99 {
+            ">99.99%".into()
+        } else {
+            format!("{percent:.2}%")
+        }
+    }
+
+    fn ranks(&self, alpha: AlphaPolicy) -> String {
+        let [min, q1, median, q3, max] = self.quantiles;
+        let basis = match alpha {
+            AlphaPolicy::ExcludeTransparent => "source alpha-byte sum",
+            AlphaPolicy::CompositeOnNeutral(_) => "effective weight after backing",
+        };
+        format!(
+            "Relative Y · linear sRGB\n{} samples · {basis} {}\nWeighted nearest ranks\nMin {min:.4}   P25 {q1:.4}   P50 {median:.4}\nP75 {q3:.4}   Max {max:.4}",
+            self.included, self.weight
+        )
+    }
+
+    fn band_shares(&self) -> String {
+        use std::fmt::Write;
+        let mut text = "Linear Y bands · coverage share".to_owned();
+        for b in &self.bands {
+            let end = if b.upper == 1. { ']' } else { ')' };
+            let _ = write!(text, "\n[{}, {}{end}   {} · weight {}", b.lower, b.upper, self.share(b.weight), b.weight);
+        }
+        text
+    }
+}
+
+#[cfg(test)]
+mod luminance_tests {
+    use super::{Areas, Encoding, Ground, Luminance, PalettePart};
+
+    #[test]
+    fn right_region_keeps_coverage_ranks_and_last_endpoint() -> Result<(), String> {
+        let bytes = [127, 127, 127, 255, 127, 127, 127, 255, 0, 0, 0, 255, 255, 255, 255, 128, 33, 33, 33, 0];
+        let read = |ground| {
+            let o = PalettePart::B.options(Areas::LeftRight, ground, [5, 1]).map_err(|e| e.to_string())?;
+            Luminance::read([5, 1], &bytes, Encoding::SrgbStraightRgba8, &o)
+        };
+        let r = read(Ground::Coverage)?;
+        assert_eq!((r.included, r.weight), (2, 383));
+        assert_eq!(r.quantiles, [0., 0., 0., 1., 1.]);
+        assert_eq!((r.histogram.first(), r.histogram.last()), (Some(&255), Some(&128)));
+        assert_eq!(r.columns(), [255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128]);
+        assert!(r.band_shares().contains("[0.8, 1]   33.42% · weight 128"));
+        let backed = read(Ground::White)?;
+        assert_eq!((backed.included, backed.weight), (3, 765));
+        assert_eq!(backed.quantiles, [0., 0., 1., 1., 1.]);
+        assert_eq!(backed.histogram.last(), Some(&510));
+        Ok(())
+    }
+
+    #[test]
+    fn bands_follow_unrounded_luminance_and_refuse_bad_inputs() -> Result<(), String> {
+        let mut o = PalettePart::A.options(Areas::Full, Ground::Coverage, [2, 1]).map_err(|e| e.to_string())?;
+        let cut = 0.2158605_f32;
+        o.bands = vec![cut];
+        let r = Luminance::read([2, 1], &[128, 128, 128, 255, 129, 129, 129, 128], Encoding::SrgbStraightRgba8, &o)?;
+        assert_eq!(r.quantiles.first(), Some(&cut));
+        assert_eq!(r.bands.iter().map(|b| b.weight).collect::<Vec<_>>(), [255, 128]);
+        assert!(Luminance::read([2, 1], &[0; 8], Encoding::SrgbStraightRgba8, &o).is_err());
+        assert!(Luminance::read([2, 1], &[255; 8], Encoding::DisplayP3Rgba8, &o).is_err());
+        assert!(
+            Luminance::read([2, 1], &[0, 0, 0, 255, 200, 0, 0, 128], Encoding::SrgbPremultipliedRgba8, &o).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn premultiplied_half_coverage_and_rare_values_stay_visible() -> Result<(), String> {
+        let o = PalettePart::A.options(Areas::Full, Ground::Coverage, [4, 1]).map_err(|e| e.to_string())?;
+        let r = Luminance::read(
+            [4, 1],
+            &[0, 0, 0, 128, 128, 128, 128, 128, 0, 0, 0, 0, 0, 0, 0, 0],
+            Encoding::SrgbPremultipliedRgba8,
+            &o,
+        )?;
+        assert_eq!(r.quantiles, [0., 0., 0., 1., 1.]);
+        assert_eq!(r.share(128), "50.00%");
+        assert!(r.ranks(o.alpha).contains("source alpha-byte sum 256"));
+        let o = PalettePart::A.options(Areas::Full, Ground::Coverage, [64, 1]).map_err(|e| e.to_string())?;
+        let mut many = [255; 256];
+        if let Some(pixel) = many.first_chunk_mut::<4>() {
+            *pixel = [0, 0, 0, 1];
+        }
+        let r = Luminance::read([64, 1], &many, Encoding::SrgbStraightRgba8, &o)?;
+        assert_eq!(r.share(1), "<0.01%");
+        assert_eq!(r.share(63 * 255), ">99.99%");
+        Ok(())
+    }
+}
+
 fn source_name(source: ScientificSource) -> String {
     match source {
         ScientificSource::Canvas => "Canvas".into(),
@@ -1421,6 +1574,40 @@ impl ScienceStudio {
         pane
     }
 
+    fn luminance(&self, sample: &Luminance, alpha: AlphaPolicy) -> Div {
+        use std::fmt::Write;
+        let label = |id: &'static str, text: String| self.note(text.clone()).id(id).role(Role::Label).aria_label(text);
+        let columns = sample.columns();
+        let Some(&peak) = columns.iter().max().filter(|&&weight| weight > 0) else {
+            return self.note("Luminance distribution unavailable.");
+        };
+        let caption = format!("Y 0 → 1 · 256 bins grouped by 16\nTallest column · {} of weight", sample.share(peak));
+        let mut description = caption.clone();
+        let mut bars = div().flex().w_full().gap_1().h(gpui::px(48.)).flex_shrink_0().bg(rgb(self.colors.recessed));
+        for (i, weight) in columns.into_iter().enumerate() {
+            let lower = i as f32 / 16.;
+            let upper = (i + 1) as f32 / 16.;
+            let end = if i == 15 { ']' } else { ')' };
+            let _ = write!(description, "\nY [{lower}, {upper}{end} · weight {weight} · {}", sample.share(weight));
+            let height = 48. * weight as f32 / peak as f32;
+            bars = bars.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(div().flex_1())
+                    .child(div().w_full().h(gpui::px(height)).flex_shrink_0().bg(rgb(self.colors.text))),
+            );
+        }
+        column()
+            .child(label("study-y-ranks", sample.ranks(alpha)))
+            .child(bars.id("study-y-histogram").role(Role::Label).aria_label(description))
+            .child(self.note(caption))
+            .child(label("study-y-bands", sample.band_shares()))
+    }
+
     fn regions(&self, v: &Available, cx: &Buttons<'_, '_, Self>) -> Div {
         let mut areas = row();
         for a in [Areas::Full, Areas::LeftRight, Areas::TopBottom, Areas::Centre] {
@@ -1457,7 +1644,7 @@ impl ScienceStudio {
                             let label = format!("Prepare {name} palette · {part:?}");
                             picks = picks.child(self.button(label.clone(), label, Action::Read(request), false, cx));
                         }
-                        block = block.child(picks);
+                        block = block.child(picks).child(self.note("Includes the region’s linear Y distribution."));
                     } else {
                         block = block.child(self.note("Region palette unavailable · source freshness unverified."));
                     }
@@ -1472,38 +1659,47 @@ impl ScienceStudio {
             pixels: [w, h],
             part,
             roi,
+            ground,
             alpha,
             encoding,
             entries,
+            luminance,
         })) = self.port.published.result()
         {
             let interpretation = match alpha {
-                AlphaPolicy::ExcludeTransparent => "Alpha weighted · transparent pixels excluded".into(),
-                AlphaPolicy::CompositeOnNeutral(y) => format!("Linear-light composite · sRGB neutral {y}"),
+                AlphaPolicy::ExcludeTransparent => format!("{} · transparent pixels excluded", ground.label()),
+                AlphaPolicy::CompositeOnNeutral(y) => {
+                    format!("{} · linear-light composite · neutral sRGB {y}", ground.label())
+                }
             };
             let encoding = match encoding {
                 Encoding::SrgbStraightRgba8 => "straight sRGB8",
                 Encoding::SrgbPremultipliedRgba8 => "premultiplied sRGB8",
                 _ => return pane.child(self.note("Unknown palette encoding.")),
             };
-            pane = pane
-                .child("Last prepared region · read-only")
-                .child(self.note(format!(
-                    "{} · {}\n{sw} × {sh} → {w} × {h} · {encoding}\n{part:?} · x {} y {} · {} × {} px",
-                    source_name(stamp.source),
-                    regional_route(stamp.route),
-                    roi.x,
-                    roi.y,
-                    roi.width,
-                    roi.height
-                )))
-                .child(self.note(interpretation));
+            let extent = match stamp.source {
+                ScientificSource::Reference(_) => "Stored proxy",
+                ScientificSource::ModelAlbedo => "Base colour",
+                ScientificSource::Canvas => return pane.child(self.note("Canvas distribution unavailable.")),
+            };
+            let mut receipt = format!(
+                "{} · {}\n{extent} {sw} × {sh} → sample {w} × {h} · {encoding}\n{part:?} · x {} y {} · {} × {} px\n{interpretation}",
+                source_name(stamp.source),
+                regional_route(stamp.route),
+                roi.x,
+                roi.y,
+                roi.width,
+                roi.height
+            );
             if let Some(set) = stamp.model_texture_set() {
-                pane = pane.child(
-                    self.note(format!("Texture set {set} · edits {} · composite {}", stamp.edits, stamp.composite)),
-                );
+                use std::fmt::Write;
+                let _ = write!(receipt, "\nTexture set {set} · edits {} · composite {}", stamp.edits, stamp.composite);
             }
             pane = pane
+                .child("Last prepared region · read-only")
+                .child(self.note(receipt.clone()).id("study-y-region").role(Role::Label).aria_label(receipt));
+            pane = pane
+                .child(self.luminance(luminance, *alpha))
                 .child(self.note("Coverage-ranked sRGB8. Weight sums alpha bytes. Each composited pixel weighs 255."))
                 .child(
                     self.note(
@@ -2025,13 +2221,19 @@ mod session_tests {
         };
         port.request(palette)?;
         let prepared = host.poll(input, true).map_err(|e| format!("{e:?}"))?.ok_or("no palette result")?;
-        let Some(Ok(Reading::Palette { roi, alpha, encoding, entries, .. })) = prepared.result() else {
+        let Some(Ok(Reading::Palette { roi, ground, alpha, encoding, entries, luminance, .. })) = prepared.result()
+        else {
             return Err("expected a stored reference palette".into());
         };
         assert_eq!(*roi, Region { x: 1, y: 0, width: 2, height: 1 });
         assert_eq!((*alpha, *encoding), (AlphaPolicy::ExcludeTransparent, Encoding::SrgbStraightRgba8));
         let row = entries.first().ok_or("empty palette")?;
         assert_eq!((entries.len(), row.rgb, row.count, row.weight), (1, 0xc8c8c8, 2, 510));
+        assert_eq!(*ground, Ground::Coverage);
+        assert_eq!((luminance.included, luminance.weight), (2, 510));
+        assert_eq!(luminance.histogram.get(147), Some(&510));
+        assert!(luminance.quantiles.iter().all(|y| (*y - 0.57758).abs() < 0.00001));
+        assert_eq!(luminance.bands.get(2).map(|b| b.weight), Some(510));
         assert_eq!(palette_chip(row).map(menrva_core::munsell::notation).as_deref(), Some("N 8/"));
         assert!(port.acknowledge(prepared));
         assert_eq!(before, (session.color(), session.edits(), session.reference_picture()));
