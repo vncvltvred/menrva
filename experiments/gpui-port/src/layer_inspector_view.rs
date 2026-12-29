@@ -16,6 +16,7 @@ pub enum Disabled {
     Material(model::Refusal),
     Narrow,
     Boundary,
+    ClippingBase,
     EditorHost,
 }
 
@@ -26,6 +27,7 @@ impl Disabled {
         match self {
             Self::Narrow => "Widen the panel to activate controls",
             Self::Boundary => "Already at the limit",
+            Self::ClippingBase => "Requires a paint layer below in the same group",
             Self::EditorHost => "Requires the native text editor",
             Self::Artwork(A::Busy) | Self::Material(M::Busy) => "Finish the current edit first",
             Self::Artwork(A::ModelRequiresScope) | Self::Material(M::WrongScope | M::ForeignOwner) => {
@@ -394,6 +396,28 @@ fn flat_row(geometry: Geometry, namespace: &str, snap: &flat::Snapshot, row: fla
                 "Add mask to current paint layer",
                 flat::RowAction::AddMask,
             ));
+            // Preserve the actual core's adjacency/menu decision. Unlike
+            // an attached mask, clipping changes a paint row's existing
+            // compositing flag; no raster, group or material is invented.
+            // The core intentionally permits this on locked paint rows.
+            let clipping =
+                snap.row_request(row.key, flat::RowAction::ClippingMask).map(Ticket::Artwork).map_err(|reason| {
+                    if reason == flat::Disabled::WrongKind && !data.can_clip {
+                        Disabled::ClippingBase
+                    } else {
+                        Disabled::Artwork(reason)
+                    }
+                });
+            let mut clip = control(
+                geometry,
+                &id,
+                "clipping-mask",
+                "Clipping mask",
+                format!("Toggle clipping to paint below: {}", data.name),
+                clipping,
+            );
+            clip.toggled = Some(data.clipped);
+            block.controls.push(clip);
             // Keep controls on the current layer, not every row. Each
             // proposed move owns the original snapshot's adjacent sibling
             // ticket, with no separately generated row-index mutation.
@@ -1180,6 +1204,196 @@ mod tests {
 
     fn move_controls(block: &Block) -> impl Iterator<Item = &Control> {
         block.controls.iter().filter(|control| control.id.ends_with("-move-up") || control.id.ends_with("-move-down"))
+    }
+
+    #[test]
+    fn clipping_switch_uses_exact_current_paint_row_and_actual_core_admission() {
+        use crate::{
+            focus_accessibility::{OwnerEpoch, Role as FocusRole, Scope},
+            layer_focus_bridge::{Domain, LayerFocusIds, Surface},
+            panel_focus_contribution::PanelStamp,
+        };
+        use std::num::NonZeroU64;
+        let source = ArtworkSpy::new();
+        let mut current = layer(1, "Upper", flat::Kind::Paint, 0, None);
+        current.locked = true; // Shipping core permits clipping on a locked paint row.
+        let mut below = layer(4, "Lower", flat::Kind::Paint, 0, None);
+        below.can_clip = false;
+        source.state.borrow_mut().rows = vec![current, below];
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut plan = artwork_view("dock", Geometry::new(300.0), snap);
+        let row = &mut plan.blocks[0].children[0];
+        let clip = control_by(row, "-clipping-mask");
+        let clip_key = clip.id.clone();
+        assert_eq!(clip.toggled, Some(false));
+        assert_eq!(clip.disabled, None);
+        assert!(clip.accessible.contains("Upper"));
+        let Some(Ticket::Artwork(original)) = clip.take() else { panic!("missing original clip ticket") };
+        assert!(clip.take().is_none());
+        assert!(!plan.blocks[0].children[1].controls.iter().any(|c| c.id.ends_with("-clipping-mask")));
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let surface = Surface {
+            namespace: "dock",
+            geometry: Geometry::new(300.0),
+            scope: Scope::Workspace,
+            tab_base: 20,
+            visible: true,
+            blend_expanded: false,
+        };
+        let mounted = ids.artwork(PanelStamp { owner, publication: NonZeroU64::MIN }, surface, snap, None).unwrap();
+        let clip_id = mounted.mount.id(&clip_key).unwrap();
+        assert!(
+            mounted
+                .contribution
+                .unwrap()
+                .controls()
+                .any(|c| c.id == clip_id && c.enabled && c.role == FocusRole::Toggle)
+        );
+        assert_eq!(inspector.execute(original, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(*source.requests.borrow(), [flat::CoreCall::Clip(1, true)]);
+
+        // Project a later owner readback, not an optimistic mutation of the
+        // original visual or its ticket bank. The actual core test below
+        // verifies the real readback flags.
+        source.state.borrow_mut().rows[0].clipped = true;
+        let next = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut plan = artwork_view("dock", Geometry::new(300.0), next);
+        let clip = control_by(&mut plan.blocks[0].children[0], "-clipping-mask");
+        assert_eq!(clip.toggled, Some(true));
+        assert_eq!(clip.id, clip_key);
+        let mut copy = plan.mounted_visual();
+        let copy_clip = control_by(&mut copy.blocks[0].children[0], "-clipping-mask");
+        assert_eq!(copy_clip.toggled, Some(true));
+        assert!(copy_clip.take().is_none());
+        let Some(Ticket::Artwork(original)) = control_by(&mut plan.blocks[0].children[0], "-clipping-mask").take()
+        else {
+            panic!("missing original unclip ticket")
+        };
+        assert_eq!(inspector.execute(original, flat::Context::Ready), flat::Outcome::Applied);
+        assert_eq!(*source.requests.borrow(), [flat::CoreCall::Clip(1, true), flat::CoreCall::Clip(1, false)]);
+    }
+
+    #[test]
+    fn clipping_boundary_and_stale_target_do_not_create_live_actions() {
+        use crate::{
+            focus_accessibility::{OwnerEpoch, Role as FocusRole, Scope},
+            layer_focus_bridge::{Domain, LayerFocusIds, Surface},
+            panel_focus_contribution::PanelStamp,
+        };
+        use std::num::NonZeroU64;
+        let source = ArtworkSpy::new();
+        let mut base = layer(1, "Bottom", flat::Kind::Paint, 0, None);
+        base.can_clip = false;
+        source.state.borrow_mut().rows = vec![base];
+        let mut inspector = flat::Inspector::new(&source).unwrap();
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        let clip = control_by(&mut view.blocks[0].children[0], "-clipping-mask");
+        let clip_key = clip.id.clone();
+        assert_eq!(clip.disabled, Some(Disabled::ClippingBase));
+        assert_eq!(clip.toggled, Some(false));
+        assert!(clip.take().is_none());
+        let owner = OwnerEpoch(NonZeroU64::MIN);
+        let mut ids = LayerFocusIds::new(owner, Domain::Artwork);
+        let prep = ids
+            .artwork(
+                PanelStamp { owner, publication: NonZeroU64::MIN },
+                Surface {
+                    namespace: "dock",
+                    geometry: Geometry::new(300.0),
+                    scope: Scope::Workspace,
+                    tab_base: 20,
+                    visible: true,
+                    blend_expanded: false,
+                },
+                snap,
+                None,
+            )
+            .unwrap();
+        let id = prep.mount.id(&clip_key).unwrap();
+        assert!(prep.contribution.unwrap().controls().any(|c| c.id == id && !c.enabled && c.role == FocusRole::Toggle));
+
+        let mut layers = sibling_rows();
+        layers[1].can_clip = true;
+        source.state.borrow_mut().rows = layers;
+        let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        let Some(Ticket::Artwork(old)) = control_by(&mut view.blocks[0].children[1], "-clipping-mask").take() else {
+            panic!("missing original ticket")
+        };
+        source.state.borrow_mut().rows[1].can_clip = false;
+        assert_eq!(inspector.execute(old, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
+        let busy = inspector.refresh(flat::Context::Busy).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), busy);
+        assert_eq!(
+            control_by(&mut view.blocks[0].children[1], "-clipping-mask").disabled,
+            Some(Disabled::Artwork(flat::Disabled::Busy))
+        );
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut narrow = artwork_view("dock", Geometry::new(100.0), snap);
+        let clip = control_by(&mut narrow.blocks[0].children[1], "-clipping-mask");
+        assert_eq!(clip.disabled, Some(Disabled::Narrow));
+        assert!(clip.take().is_none());
+
+        // A group or attached mask cannot become the paint-row clipping switch.
+        let group = layer(1, "Group", flat::Kind::Group, 0, None);
+        let paint = layer(4, "Paint", flat::Kind::Paint, 1, Some(1));
+        source.state.borrow_mut().rows = vec![group, paint];
+        let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        assert!(
+            view.blocks[0].children.iter().all(|row| !row.controls.iter().any(|c| c.id.ends_with("-clipping-mask")))
+        );
+        let mut mask = layer(5, "Mask", flat::Kind::Mask, 0, Some(4));
+        mask.current = true;
+        source.state.borrow_mut().rows = vec![mask, layer(4, "Paint", flat::Kind::Paint, 0, None)];
+        let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
+        assert!(
+            view.blocks[0].children.iter().all(|row| !row.controls.iter().any(|c| c.id.ends_with("-clipping-mask")))
+        );
+        let source_model = ModelSpy::new();
+        let mut model = model::Inspector::new(&source_model).unwrap();
+        let view = model_view("dock", Geometry::new(300.0), model.refresh(flat::Context::Ready).unwrap());
+        let mut all = HashSet::new();
+        for block in &view.blocks {
+            visit_ids(block, &mut all);
+        }
+        assert!(!all.iter().any(|id| id.ends_with("-clipping-mask")));
+        assert_eq!(source.calls.get(), 0);
+    }
+
+    #[cfg(feature = "core-adapter")]
+    #[test]
+    fn actual_clipping_switch_reads_back_only_the_real_core_flag() {
+        use menrva_core::{CanvasSession, LayerOption};
+        let session = CanvasSession::new(32, 32);
+        let bottom = session.layers().into_iter().find(|row| row.current).unwrap().id;
+        let top = session.add_layer();
+        let mut inspector = flat::Inspector::new(&session).unwrap();
+        let real = |id| session.layers().into_iter().find(|row| row.id == id).unwrap();
+        assert!(real(top).can_clip);
+        assert!(!real(bottom).can_clip);
+        assert!(session.set_layer_locked(top, true));
+        assert!(session.layer_options(top).iter().any(|row| row.option == LayerOption::ClippingMask && row.enabled));
+        for on in [true, false] {
+            let snap = inspector.refresh(flat::Context::Ready).unwrap();
+            let before = snap.revision();
+            let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+            let clip = control_by(&mut view.blocks[0].children[0], "-clipping-mask");
+            assert_eq!(clip.toggled, Some(!on));
+            let Some(Ticket::Artwork(ticket)) = clip.take() else { panic!("qualified core ticket missing") };
+            assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
+            assert_eq!(session.info().revision, before + 1);
+            assert_eq!(real(top).clipped, on);
+            assert!(real(top).locked && real(top).current);
+            assert!(!real(bottom).clipped && !real(bottom).current);
+        }
+        assert!(session.select_layer(bottom));
+        let snap = inspector.refresh(flat::Context::Ready).unwrap();
+        let mut view = artwork_view("dock", Geometry::new(300.0), snap);
+        let disabled = control_by(&mut view.blocks[0].children[1], "-clipping-mask");
+        assert_eq!(disabled.disabled, Some(Disabled::ClippingBase));
+        assert!(disabled.take().is_none());
     }
 
     #[test]
