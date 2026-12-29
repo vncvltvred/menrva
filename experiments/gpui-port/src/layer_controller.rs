@@ -2156,6 +2156,211 @@ mod worker_tests {
         close(worker, token);
     }
 
+    struct MaskWitness {
+        initial: Vec<flat::LayerRow>,
+        added: Vec<flat::LayerRow>,
+        paint_selected: Vec<flat::LayerRow>,
+        stamp: Stamp,
+    }
+
+    fn add_mask_and_select_paint<J: Send + 'static, D: Send + 'static>(
+        worker: &mut DocumentWorker<J, D>,
+        controller: &mut LayerController,
+        token: SessionToken,
+    ) -> MaskWitness {
+        use crate::focus_accessibility::Role as FocusRole;
+        refresh(worker, controller);
+        let initial_stamp = view(controller).stamp;
+        let initial_snap = view(controller).snapshot.clone();
+        let initial = layer_data(&initial_snap);
+        let [paint] = initial.as_slice() else { panic!("expected the sole real paint owner") };
+        assert!(paint.current && paint.kind == flat::Kind::Paint && !paint.picked && paint.parent.is_none());
+        let key = initial_snap.current_visible_row().unwrap().0;
+        let Mounted::Publish { mount: old, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing initial mask owner bank")
+        };
+        let id = mounted_row_id(&old, key, "mask").unwrap();
+        assert!(contribution.controls().any(|c| c.id == id && c.enabled && c.role == FocusRole::Button));
+        let delayed = take_contributed_action(contribution, id);
+        let stale_ui = Ticket::Artwork(initial_snap.row_request(key, flat::RowAction::AddMask).unwrap());
+        let stale_worker = initial_snap.row_request(key, flat::RowAction::AddMask).unwrap();
+
+        let successor = OwnerEpoch(NonZeroU64::new(old.stamp().owner.0.get() + 1).unwrap());
+        controller.show(successor).unwrap();
+        assert!(!old.publication_live());
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, initial_stamp);
+        assert_eq!(layer_data(&view(controller).snapshot), initial);
+        assert!(matches!(delayed.activate(), Err(focus::Error::Stale)));
+        assert!(matches!(controller.edit(old.stamp(), stale_ui, flat::Context::Ready), Err(Block::Stale)));
+        assert!(controller.has_view() && !controller.pending());
+
+        let key = view(controller).snapshot.current_visible_row().unwrap().0;
+        assert_eq!(key.layer(), paint.id);
+        let Mounted::Publish { mount: panel, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing fresh Add Mask bank")
+        };
+        let fresh = mounted_row_id(&panel, key, "mask").unwrap();
+        assert_ne!(fresh, id);
+        let added_stamp = do_layer_ticket(
+            worker,
+            controller,
+            token,
+            &panel,
+            take_contributed_action(contribution, fresh).activate().unwrap(),
+        );
+        let added_snap = view(controller).snapshot.clone();
+        let added = layer_data(&added_snap);
+        let [mask, actual_paint] = added.as_slice() else { panic!("expected one attached mask above original paint") };
+        assert_ne!(mask.id, paint.id);
+        assert!(mask.kind == flat::Kind::Mask && mask.current && mask.visible && !mask.picked);
+        assert_eq!(mask.parent, Some(paint.id));
+        assert_eq!(mask.depth, paint.depth);
+        let mut expected_paint = paint.clone();
+        expected_paint.current = false;
+        assert_eq!(actual_paint, &expected_paint);
+        let owner_row = added_snap.rows().find(|r| r.data.id == paint.id).unwrap();
+        let mask_row = added_snap.rows().find(|r| r.data.id == mask.id).unwrap();
+        assert_eq!(mask_row.parent, flat::Parent::MaskOwner(owner_row.key));
+        assert_eq!(added_snap.current_visible_row().unwrap().0, mask_row.key);
+        assert!(matches!(
+            added_snap.row_request(mask_row.key, flat::RowAction::AddMask),
+            Err(flat::Disabled::WrongKind)
+        ));
+        assert!(matches!(
+            added_snap.row_request(owner_row.key, flat::RowAction::AddMask),
+            Err(flat::Disabled::MaskExists)
+        ));
+        let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else { panic!("no actual mask readback") };
+        assert_eq!(state.stamp, added_stamp);
+        assert_eq!(state.current_layer.unwrap().0, mask.id);
+
+        // The old sealed paint request remains stale even when wrapped in
+        // the current actual document Stamp; it cannot add another mask.
+        let Event::LayerAction { stamp, outcome } =
+            raw(worker, token, Command::LayerAction(added_stamp, stale_worker, flat::Context::Ready))
+        else {
+            panic!("missing actual stale-mask refusal")
+        };
+        assert_eq!(stamp, added_stamp);
+        assert_eq!(outcome, flat::Outcome::Refused(flat::Disabled::Stale));
+        controller.invalidate();
+        refresh(worker, controller);
+        assert_eq!(view(controller).stamp, added_stamp);
+        assert_eq!(layer_data(&view(controller).snapshot), added);
+
+        let snapshot = view(controller).snapshot.clone();
+        let owner = snapshot.rows().find(|r| r.data.id == paint.id).unwrap().key;
+        let current = snapshot.current_visible_row().unwrap().0;
+        let Mounted::Publish { mount: panel, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing actual mask-selected bank")
+        };
+        assert_eq!(current.layer(), mask.id);
+        assert!(mounted_row_id(&panel, current, "mask").is_none());
+        assert!(mounted_row_id(&panel, owner, "mask").is_none());
+        let select = mounted_row_id(&panel, owner, "select").unwrap();
+        let stamp = do_layer_ticket(
+            worker,
+            controller,
+            token,
+            &panel,
+            take_contributed_action(contribution, select).activate().unwrap(),
+        );
+        let paint_snap = view(controller).snapshot.clone();
+        let paint_selected = layer_data(&paint_snap);
+        let mut expected = added.clone();
+        expected[0].current = false;
+        expected[1].current = true;
+        assert_eq!(paint_selected, expected);
+        assert_eq!(layer_data(&added_snap), added);
+        assert_eq!(layer_data(&initial_snap), initial);
+        let owner = paint_snap.current_visible_row().unwrap().0;
+        assert_eq!(owner.layer(), paint.id);
+        assert!(matches!(paint_snap.row_request(owner, flat::RowAction::AddMask), Err(flat::Disabled::MaskExists)));
+        let Mounted::Publish { mount: panel, contribution: Some(contribution) } =
+            controller.mount(surface(), true).unwrap()
+        else {
+            panic!("missing original paint bank with attached mask")
+        };
+        let disabled = mounted_row_id(&panel, owner, "mask").unwrap();
+        assert!(contribution.controls().any(|c| c.id == disabled && !c.enabled && c.role == FocusRole::Button));
+        let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else { panic!("no actual paint selection") };
+        assert_eq!(state.stamp, stamp);
+        assert_eq!(state.current_layer.unwrap().0, paint.id);
+        MaskWitness { initial, added, paint_selected, stamp }
+    }
+
+    #[test]
+    fn actual_worker_add_mask_preserves_original_paint_and_refuses_duplicate_or_stale_owner() {
+        let (_scratch, mut worker, token) = fixture();
+        let mut controller = LayerController::new(token);
+        controller.show(owner(94)).unwrap();
+        let MaskWitness { initial, added, paint_selected, stamp } =
+            add_mask_and_select_paint(&mut worker, &mut controller, token);
+        assert_eq!(view(&controller).stamp, stamp);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(added.len(), 2);
+        assert_eq!(layer_data(&view(&controller).snapshot), paint_selected);
+        let Event::Snapshot(state) = raw(&mut worker, token, Command::Snapshot) else { panic!("no core mask state") };
+        assert!(!state.canvas_made);
+        controller.retire();
+        close(&mut worker, token);
+    }
+
+    #[cfg(feature = "native-viewport")]
+    #[test]
+    #[ignore = "requires an editable GPU and the serial native qualification slot"]
+    fn actual_native_worker_add_mask_and_reselect_paint_own_two_exact_history_steps() {
+        use crate::document_session::History;
+        let mut fixture = native_fixture();
+        let worker = &mut fixture.worker;
+        let token = fixture.token;
+        let mut controller = LayerController::new(token);
+        controller.show(owner(96)).unwrap();
+        let MaskWitness { initial, added, paint_selected, mut stamp } =
+            add_mask_and_select_paint(worker, &mut controller, token);
+        let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else { panic!("no editable mask state") };
+        assert_eq!(state.stamp, stamp);
+        assert!(state.canvas_made && state.can_undo && !state.can_redo);
+        // The first Undo restores the same actual mask selection. The second
+        // removes it by the existing history route (not a new Delete control).
+        // Redo restores the exact mask ID, parent and original paint metadata.
+        for (direction, expected, can_undo, can_redo) in [
+            (History::Undo, &added, true, true),
+            (History::Undo, &initial, false, true),
+            (History::Redo, &added, true, true),
+            (History::Redo, &paint_selected, true, false),
+        ] {
+            controller.invalidate();
+            let Event::History(history) = raw(worker, token, Command::History(stamp, direction)) else {
+                panic!("missing actual mask history receipt")
+            };
+            assert_eq!(history.before, stamp);
+            assert_eq!(history.action, direction);
+            assert_ne!(history.after, stamp);
+            stamp = history.after;
+            refresh(worker, &mut controller);
+            assert_eq!(view(&controller).stamp, stamp);
+            assert_eq!(&layer_data(&view(&controller).snapshot), expected);
+            let Event::Snapshot(state) = raw(worker, token, Command::Snapshot) else {
+                panic!("no mask history readback")
+            };
+            assert_eq!(state.stamp, stamp);
+            assert_eq!(state.current_layer.unwrap().0, expected.iter().find(|r| r.current).unwrap().id);
+            assert_eq!(state.can_undo, can_undo);
+            assert_eq!(state.can_redo, can_redo);
+        }
+        controller.retire();
+        fixture.viewport.attach(None).unwrap();
+        close(worker, token);
+    }
+
     #[test]
     fn actual_typed_rename_launcher_and_corrected_commit_use_same_permit_only_one_worker_action() {
         use crate::{layer_focus_bridge::LayerIntent, layout::Panel, panel_focus_contribution::Activated};
