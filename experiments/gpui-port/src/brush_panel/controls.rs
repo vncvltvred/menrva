@@ -7,6 +7,7 @@ use std::sync::Arc;
 pub struct BrushReadout {
     panel: BrushPanel,
     sets: Arc<[BrushSetInfo]>,
+    studio_name: Option<String>,
     shape: Vec<String>,
     grain: Vec<String>,
 }
@@ -18,8 +19,19 @@ impl BrushReadout {
         } else {
             (Vec::new(), Vec::new())
         };
-        Self { panel: panel.clone(), sets, shape, grain }
+        // Resolve once from the detached edition. Studio may still own A after the tool switches to C.
+        let studio_name = panel.studio.as_ref().and_then(|s| studio_brush_name(&sets, s.brush_id)).map(str::to_owned);
+        Self { panel: panel.clone(), sets, studio_name, shape, grain }
     }
+}
+
+fn studio_brush_name(sets: &[BrushSetInfo], id: u64) -> Option<&str> {
+    if id == 0 {
+        return None;
+    }
+    let mut matches = sets.iter().flat_map(|set| &set.brushes).filter(|brush| brush.id == id);
+    let name = matches.next()?.name.as_str();
+    (matches.next().is_none() && !name.trim().is_empty()).then_some(name)
 }
 
 impl Inspector {
@@ -48,15 +60,19 @@ impl Inspector {
     pub(super) fn brush(&self, v: &BrushReadout, cx: &Buttons<'_, '_, Self>) -> (Div, Div) {
         let p = &v.panel;
         let mut body = stack()
-            .child(p.current.name.clone())
-            .child(self.note(format!("Current tool · {:?} · {:.1} canvas px", p.tool, p.diameter)));
+            .child(format!("Selected tool brush · {}", p.current.name))
+            .child(self.note(format!("{:?} · nominal diameter {:.1} canvas px", p.tool, p.diameter)))
+            .child(self.note("Size uses a nonlinear scale. Actual stroke width can vary."));
+        if p.oil.is_some() || p.wet.is_some() {
+            body = body.child(self.note("Ordinary brush dynamics are inactive in this material mode."));
+        }
         let mut footer = stack();
         if let Some(studio) = &p.studio {
-            body = body.child(self.note(if studio.second {
-                "Studio · secondary brush"
-            } else {
-                "Studio · primary brush"
-            }));
+            let name = v.studio_name.as_deref().unwrap_or("Name unavailable");
+            let part = if studio.second { "Secondary" } else { "Primary" };
+            body = body
+                .child(format!("Studio brush · {name} · ID {}", studio.brush_id))
+                .child(self.note(format!("{part} · working masks · white paints")));
             for (role, group, texture, choices) in [
                 (TextureRole::Shape, Group::Shape, &studio.shape, &v.shape),
                 (TextureRole::Grain, Group::Grain, &studio.grain, &v.grain),
@@ -81,8 +97,8 @@ impl Inspector {
         }
 
         body = body
-            .child(self.slider("Size", p.size, BrushIntent::Size, cx))
-            .child(self.slider("Opacity", p.opacity, BrushIntent::Opacity, cx))
+            .child(self.slider("Size control", p.size, BrushIntent::Size, cx))
+            .child(self.slider("Opacity control", p.opacity, BrushIntent::Opacity, cx))
             .child(self.fold(Group::Library, cx));
         if self.group == Some(Group::Library) {
             body = body.child(self.library(v, cx));
@@ -90,8 +106,8 @@ impl Inspector {
         body = body.child(self.fold(Group::Dynamics, cx));
         if self.group == Some(Group::Dynamics) {
             body = body
-                .child(self.note("Only used when finger pressure is enabled. Pen input stays independent."))
-                .child(self.slider("Finger pressure", p.pressure, BrushIntent::FingerPressure, cx));
+                .child(self.note("Finger setting only. Live finger pressure is unavailable here."))
+                .child(self.slider("Stored finger pressure", p.pressure, BrushIntent::FingerPressure, cx));
         }
         if p.current.id != 0 {
             body = body.child(self.button("open-studio", "Edit shape and grain", BrushIntent::BeginStudio, cx));
@@ -290,5 +306,44 @@ impl Inspector {
         } else {
             "No native paper contact available."
         }))
+    }
+}
+
+#[cfg(test)]
+mod brush_identity_tests {
+    use super::{BrushSetInfo, studio_brush_name};
+    use menrva_core::BrushInfo;
+
+    fn library(id: u64, name: &str) -> BrushSetInfo {
+        BrushSetInfo {
+            name: "Set".into(),
+            brushes: vec![BrushInfo { set: 0, index: 0, id, name: name.into() }],
+            icon: 0,
+            chosen: Some(0),
+            id: 8,
+        }
+    }
+
+    #[test]
+    fn studio_follows_its_own_id_across_selection_rename_and_reorder() {
+        let mut brushes = library(17, "A");
+        assert_eq!(studio_brush_name(&[brushes.clone()], 17), Some("A"));
+        brushes.brushes.insert(0, BrushInfo { set: 0, index: 0, id: 27, name: "C".into() });
+        if let Some(a) = brushes.brushes.get_mut(1) {
+            a.name = "Renamed A".into();
+            a.index = 1;
+        }
+        let sets = [brushes];
+        assert_eq!(studio_brush_name(&sets, 17), Some("Renamed A"));
+        assert_eq!(studio_brush_name(&sets, 27), Some("C"));
+    }
+
+    #[test]
+    fn missing_inactive_blank_or_ambiguous_studio_names_stay_unavailable() {
+        assert_eq!(studio_brush_name(&[], 17), None);
+        assert_eq!(studio_brush_name(&[library(0, "Unused")], 0), None);
+        assert_eq!(studio_brush_name(&[library(27, "C")], 17), None);
+        assert_eq!(studio_brush_name(&[library(17, "  ")], 17), None);
+        assert_eq!(studio_brush_name(&[library(17, "A"), library(17, "B")], 17), None);
     }
 }
