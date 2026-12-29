@@ -762,6 +762,12 @@ mod reference {
         }
     }
 
+    pub(super) fn neutral(mode: ViewStudy, index: usize) -> Option<(String, u32)> {
+        let (value, byte) = mode.reference(index)?;
+        let label = if value.fract() == 0. { format!("N{value:.0}") } else { format!("N{value:.1}") };
+        Some((label, u32::from_be_bytes([0, byte, byte, byte])))
+    }
+
     pub(super) fn comparison(pair: ReferencePair) -> [String; 2] {
         [
             format!("Before · Display ΔE00 {}", pair.before_delta_e00),
@@ -772,6 +778,39 @@ mod reference {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn neutral_legend_uses_the_selected_scale_and_its_nominal_codes() {
+            for mode in ViewStudy::ALL {
+                let expected: &[(&str, u8)] = match mode {
+                    ViewStudy::Value3 => &[("N0", 0), ("N5", 121), ("N10", 255)],
+                    ViewStudy::Value5 => &[("N0", 0), ("N2.5", 60), ("N5", 121), ("N7.5", 187), ("N10", 255)],
+                    ViewStudy::Value11 => &[
+                        ("N0", 0),
+                        ("N1", 28),
+                        ("N2", 49),
+                        ("N3", 72),
+                        ("N4", 96),
+                        ("N5", 121),
+                        ("N6", 147),
+                        ("N7", 173),
+                        ("N8", 200),
+                        ("N9", 227),
+                        ("N10", 255),
+                    ],
+                    _ => {
+                        assert_eq!(mode.bands(), None);
+                        assert_eq!(neutral(mode, 0), None);
+                        continue;
+                    }
+                };
+                assert_eq!(mode.bands(), Some(expected.len()));
+                for (index, &(label, byte)) in expected.iter().enumerate() {
+                    assert_eq!(neutral(mode, index), Some((label.to_owned(), u32::from(byte) * 0x010101)));
+                }
+                assert_eq!(neutral(mode, expected.len()), None);
+            }
+        }
+
         #[test]
         fn mode_changes_always_start_from_the_original_desktop_codes() -> Result<(), ReferencePairError> {
             let mut study = ReferenceStudy::new(ViewStudy::Off);
@@ -1025,7 +1064,35 @@ impl ScienceStudio {
         if matches!(pair.mode, ViewStudy::Tritan50 | ViewStudy::Tritan100) {
             pane = pane.child(self.note("Tritan anomaly is approximate at both severities."));
         }
-        pane.child(self.note(REFERENCE_PAIR_BASIS))
+        pane = pane.child(self.note(REFERENCE_PAIR_BASIS));
+        if let Some(bands) = pair.mode.bands() {
+            let mut scale = row();
+            for i in 0..bands {
+                let Some((label, code)) = reference::neutral(pair.mode, i) else {
+                    return pane.child(self.note("Neutral scale unavailable for this pair."));
+                };
+                scale = scale.child(
+                    column()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(gpui::px(32.))
+                                .h(gpui::px(16.))
+                                .border_1()
+                                .border_color(rgb(self.colors.divider))
+                                .bg(rgb(code)),
+                        )
+                        .child(self.note(label)),
+                );
+            }
+            let limits =
+                "Boundaries lie halfway between Munsell values. RGB steps are uneven. No surface value was measured.";
+            pane = pane
+                .child(self.note("Pair only · approximate Munsell neutral model · nominal sRGB"))
+                .child(scale)
+                .child(self.note(limits));
+        }
+        pane
     }
 
     fn regions(&self, v: &Available, cx: &Buttons<'_, '_, Self>) -> Div {
