@@ -68,6 +68,10 @@ import hex.vncvltvred.menrva.ui.CameraCaptureRequest
 import hex.vncvltvred.menrva.ui.CameraPurpose
 import hex.vncvltvred.menrva.ui.PalettePickCoordinator
 import hex.vncvltvred.menrva.ui.PalettePickKind
+import hex.vncvltvred.menrva.ui.GalleryPickCoordinator
+import hex.vncvltvred.menrva.ui.GalleryPickDestination
+import hex.vncvltvred.menrva.ui.GalleryPickKind
+import hex.vncvltvred.menrva.ui.GalleryPickRequest
 import hex.vncvltvred.menrva.ui.CanvasAboutWrites
 import hex.vncvltvred.menrva.ui.CanvasInfoOwner
 import java.io.File
@@ -97,6 +101,7 @@ enum class Panel { Brushes, Studio, Layers, Colours, Adjustments, Selection, Tra
 class PocketViewModel(app: Application) : AndroidViewModel(app) {
     internal val cameraCaptures = CameraCaptureCoordinator()
     internal val palettePicks = PalettePickCoordinator()
+    internal val galleryPicks = GalleryPickCoordinator<GalleryCreationDestination> { it.destroy() }
 
     // (a stack emptied stays, "0 artworks", as the phone keeps it)
     private val store = ArtworkStore.openKeepingEmptyStacks(File(app.filesDir, "artworks").path)
@@ -505,19 +510,22 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun startNew(then: () -> Unit = {}, failed: () -> Unit = { tell(tr("This artwork couldn't be saved.")) }, make: () -> CanvasSession) {
-        if (busy || session != null || earlierCopyBusy) return
-        val destination = creationDestination()
+    private fun startNew(
+        then: () -> Unit = {}, failed: () -> Unit = { tell(tr("This artwork couldn't be saved.")) },
+        picked: GalleryPickDestination<GalleryCreationDestination>? = null, make: () -> CanvasSession,
+    ) {
+        if (busy || session != null || earlierCopyBusy) {
+            picked?.close()
+            if (picked != null) failed()
+            return
+        }
+        val destination = if (picked != null) picked.take() else creationDestination()
         if (destination == null) {
             tell(tr("the folder can't be read"))
             return
         }
-        start(then, failed) {
-            try {
-                reserveNewSession(destination, make)
-            } finally {
-                destination.destroy()
-            }
+        start(then, failed, settled = { destination.destroy() }) {
+            reserveNewSession(destination, make)
         }
     }
 
@@ -2444,11 +2452,44 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Photo: a picture from the phone's photos made a new artwork, and opened. */
-    fun importPhoto(uri: android.net.Uri) = startNew(failed = { tell(tr("This picture can't be opened.")) }) {
-        val image = readPicture(getApplication<Application>(), uri) ?: error(tr("the picture can't be read"))
-        CanvasSession.fromImageUntitled(image)
+    internal fun requestGalleryPick(kind: GalleryPickKind) {
+        if (screen != PocketScreen.Gallery || session != null || busy || earlierCopyBusy) return
+        galleryPicks.begin(kind) { runCatching { creationDestination() }.getOrNull() }
     }
+
+    internal fun galleryPicked(request: GalleryPickRequest<GalleryCreationDestination>, uris: List<android.net.Uri>) {
+        val picked = request.takeDestination() ?: return
+        when (request.kind) {
+            GalleryPickKind.Files -> importFilesAt(uris, "Pocket's Import (picker)", picked) { n -> // i18n: literal (where it came from, for the log)
+                val words = if (n == 1) tr("A file couldn't be imported.") else tr("{0} files couldn't be imported.", n)
+                android.widget.Toast.makeText(getApplication<Application>(), words, android.widget.Toast.LENGTH_SHORT).show()
+            }
+            GalleryPickKind.Photo -> {
+                val uri = uris.singleOrNull()
+                if (uri == null) {
+                    picked.close()
+                    return
+                }
+                importPhotoAt(uri, picked)
+            }
+        }
+    }
+
+    internal fun galleryPickFailed(kind: GalleryPickKind) {
+        tell(when (kind) {
+            GalleryPickKind.Files -> tr("A file couldn't be imported.")
+            GalleryPickKind.Photo -> tr("This picture can't be opened.")
+        })
+    }
+
+    /** Photo: a picture from the phone's photos made a new artwork, and opened. */
+    fun importPhoto(uri: android.net.Uri) = importPhotoAt(uri, null)
+
+    private fun importPhotoAt(uri: android.net.Uri, picked: GalleryPickDestination<GalleryCreationDestination>?) =
+        startNew(failed = { tell(tr("This picture can't be opened.")) }, picked = picked) {
+            val image = readPicture(getApplication<Application>(), uri) ?: error(tr("the picture can't be read"))
+            CanvasSession.fromImageUntitled(image)
+        }
 
     /**
      * Import, and files opened with the app: each brought in as what it is. Artworks (our packages,
@@ -2457,10 +2498,16 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
      * join the library as a canvas opens, at once if one is open; a plugin is asked about (Prefs ›
      * Plugins' question), [from] where it came from. [said] hears how many couldn't be.
      */
-    fun importFiles(uris: List<android.net.Uri>, from: String = "Pocket's Import (picker)", said: (Int) -> Unit) { // i18n: literal (where it came from, for the log)
+    fun importFiles(uris: List<android.net.Uri>, from: String = "Pocket's Import (picker)", said: (Int) -> Unit) = // i18n: literal (where it came from, for the log)
+        importFilesAt(uris, from, null, said)
+
+    private fun importFilesAt(
+        uris: List<android.net.Uri>, from: String,
+        picked: GalleryPickDestination<GalleryCreationDestination>?, said: (Int) -> Unit,
+    ) {
         val context: Application = getApplication()
-        val destination = creationDestination()
-        viewModelScope.launch {
+        val destination = if (picked != null) picked.take() else creationDestination()
+        viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
             try {
                 importFilesCaptured(context, uris, from, said, destination)
             } finally {
@@ -2929,35 +2976,42 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
     private fun start(
         then: () -> Unit = {}, failed: () -> Unit = {},
         accepts: () -> Boolean = { true }, verifyOpened: () -> Boolean = { true },
-        make: () -> Pair<CanvasSession, String>?,
+        settled: () -> Unit = {}, make: () -> Pair<CanvasSession, String>?,
     ) {
-        if (busy || session != null || earlierCopyBusy || !accepts()) return
+        if (busy || session != null || earlierCopyBusy || !accepts()) {
+            settled()
+            return
+        }
         busy = true
         newCanvasOpen = false
-        viewModelScope.launch {
-            val made = withContext(Dispatchers.IO) {
-                runCatching {
-                    make()?.let {
-                        try {
-                            // its canvas made from here on a thread of its own, its layers read while the
-                            // brushes are and the canvas's screen comes up (not a plugin's own artwork,
-                            // which its plugin may change)
-                            if (it.first.pluginKind() == null) it.first.beginCanvas()
-                            keepBrushes.reading { it.first.openBrushes(brushesDir) }
-                            // its time-lapse's frames counted here too, not on the app's thread (thousands of files)
-                            val lapse = runCatching { hex.vncvltvred.menrva.core.TimeLapse(it.second) }.getOrNull()
-                            if (!verifyOpened()) {
-                                lapse?.destroy()
-                                error(tr("This artwork can't be opened."))
+        viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            val made = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        make()?.let {
+                            try {
+                                // its canvas made from here on a thread of its own, its layers read while the
+                                // brushes are and the canvas's screen comes up (not a plugin's own artwork,
+                                // which its plugin may change)
+                                if (it.first.pluginKind() == null) it.first.beginCanvas()
+                                keepBrushes.reading { it.first.openBrushes(brushesDir) }
+                                // its time-lapse's frames counted here too, not on the app's thread (thousands of files)
+                                val lapse = runCatching { hex.vncvltvred.menrva.core.TimeLapse(it.second) }.getOrNull()
+                                if (!verifyOpened()) {
+                                    lapse?.destroy()
+                                    error(tr("This artwork can't be opened."))
+                                }
+                                Triple(it.first, it.second, lapse)
+                            } catch (failure: Exception) {
+                                it.first.releaseCanvas()
+                                it.first.close()
+                                throw failure
                             }
-                            Triple(it.first, it.second, lapse)
-                        } catch (failure: Exception) {
-                            it.first.releaseCanvas()
-                            it.first.close()
-                            throw failure
                         }
-                    }
-                }.onFailure { Log.e(TAG, "opening an artwork", it) }.getOrNull()
+                    }.onFailure { Log.e(TAG, "opening an artwork", it) }.getOrNull()
+                }
+            } finally {
+                settled()
             }
             if (made == null || !accepts()) {
                 if (made != null) withContext(Dispatchers.IO) {
@@ -3285,6 +3339,7 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         retireFilterLayerSettingsRequest()
         closeGallerySwipePopup(gallerySwipeOwner.shown)
         palettePicks.abandon()
+        galleryPicks.abandon()
         cameraCaptures.abandon()
         retireGuideSliders()
         strokeSound.follow(null, false)

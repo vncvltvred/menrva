@@ -83,7 +83,7 @@ class FullImportOwnerTest {
         val alert = File("$base/ui/AlertUi.kt").readText()
         val launch = vm.substringAfter("private fun launchImport(").substringBefore("private fun finishImport")
         assertTrue(launch.indexOf("importOwner.claim()") < launch.indexOf("viewModelScope.launch"))
-        for (entry in listOf("fun importFile(", "fun importFiles(", "fun importBrushes(")) {
+        for (entry in listOf("fun importFile(", "private fun importFilesAt(", "fun importBrushes(")) {
             val body = vm.substringAfter(entry).substringBefore("\n    }")
             assertTrue(body.indexOf("launchImport") >= 0)
             assertTrue(body.indexOf("launchImport") < body.indexOf("withContext(Dispatchers.IO)"))

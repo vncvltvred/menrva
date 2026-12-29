@@ -4,9 +4,7 @@ import hex.vncvltvred.menrva.APP_BRAND
 import hex.vncvltvred.menrva.brandFormatLabel
 import hex.vncvltvred.menrva.tr
 import android.graphics.BitmapFactory
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
+import hex.vncvltvred.menrva.ui.GalleryPickKind
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -255,10 +253,6 @@ fun PocketGallery(vm: PocketViewModel) {
             }
         }
     }
-    val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { u -> u?.let { vm.importPhoto(it) } }
-    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { us ->
-        if (us.isNotEmpty()) vm.importFiles(us) { n -> tell(if (n == 1) tr("A file couldn't be imported.") else tr("{0} files couldn't be imported.", n)) }
-    }
     // Back closes what is open over the gallery, the innermost first; only with nothing open does the app go
     val backCloses = galleryBack(
         GalleryOpen(
@@ -490,8 +484,8 @@ fun PocketGallery(vm: PocketViewModel) {
             val tools: List<Pair<ImageVector, () -> Unit>> = if (!selecting) {
                 listOf(
                     PcIcons.MenuCheckCircle to { selecting = true },
-                    PcIcons.Folder to { runCatching { files.launch(arrayOf("*/*")) }; Unit },
-                    PcIcons.MenuPhoto to { runCatching { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }; Unit },
+                    PcIcons.Folder to { vm.requestGalleryPick(GalleryPickKind.Files) },
+                    PcIcons.MenuPhoto to { vm.requestGalleryPick(GalleryPickKind.Photo) },
                 )
             } else {
                 listOfNotNull(

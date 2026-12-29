@@ -259,13 +259,6 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
         }
         if (changed) vm.gallerySelectionChanged()
     }
-    // several at once, as a model's material file and images come with it
-    val importFile = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        if (uris.isNotEmpty()) vm.importFiles(uris)
-    }
-    val photo = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()) { uri ->
-        uri?.let(vm::newFromPicture)
-    }
     if (vm.openStack != null && !selecting) BackHandler { vm.showStack(null) }
     // the band kept clear of the status bar and camera in the gallery's own colour
     ClearBandShows(Pc.GalleryBackground)
@@ -376,8 +369,8 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                     onAbout = { about = true },
                     onSelect = ::startSelecting,
                     onNew = { newCanvas = !newCanvas },
-                    onImport = { importFile.launch(arrayOf("*/*")) },
-                    onPhoto = { photo.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    onImport = { vm.requestGalleryPick(GalleryPickKind.Files) },
+                    onPhoto = { vm.requestGalleryPick(GalleryPickKind.Photo) },
                 )
             }
             // into a stack the gallery goes at once and the stack's artworks fly out of its cell to
@@ -758,8 +751,8 @@ private fun GalleryScreenContent(vm: CanvasViewModel) {
                 MoreRow(label, enabled) {
                     when (action) {
                         GalleryAction.SELECT -> startSelecting()
-                        GalleryAction.IMPORT -> importFile.launch(arrayOf("*/*"))
-                        GalleryAction.PHOTO -> photo.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        GalleryAction.IMPORT -> vm.requestGalleryPick(GalleryPickKind.Files)
+                        GalleryAction.PHOTO -> vm.requestGalleryPick(GalleryPickKind.Photo)
                         GalleryAction.STACK -> stackSelected(reviewed)
                         GalleryAction.PREVIEW -> previewSelected(reviewed)
                         GalleryAction.SHARE -> shareSelected(reviewed)

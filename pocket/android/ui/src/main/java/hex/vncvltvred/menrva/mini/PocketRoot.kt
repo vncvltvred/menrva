@@ -19,6 +19,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import hex.vncvltvred.menrva.ui.CameraCaptureHost
+import hex.vncvltvred.menrva.ui.GalleryPickHost
 import hex.vncvltvred.menrva.ui.PalettePickHost
 
 /**
@@ -28,6 +29,7 @@ import hex.vncvltvred.menrva.ui.PalettePickHost
 @Composable
 fun PocketRoot(vm: PocketViewModel = viewModel(), shareLog: (() -> Unit)? = null, switchInterface: ((String?) -> Unit)? = null) {
     CameraCaptureHost(vm.cameraCaptures, ".minishare", vm::cameraResult, vm::cameraFailed)
+    GalleryPickHost(vm.galleryPicks, vm::galleryPicked, vm::galleryPickFailed)
     PalettePickHost(
         vm.palettePicks,
         file = { vm.palettes.importFile(it) },
