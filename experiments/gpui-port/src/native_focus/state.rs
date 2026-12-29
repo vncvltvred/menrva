@@ -58,6 +58,63 @@ impl<H> Binding<H> {
     }
 }
 
+/// A reveal request belongs to the direct child roster of one actual render,
+/// not a numeric row index captured by a prior input handler. This state
+/// carries no native handles and performs no focus or action admission.
+#[derive(Debug, Default)]
+pub(super) struct DirectRevealState {
+    children: Option<Vec<Option<FocusId>>>,
+    focused: Option<FocusId>,
+    layout_geometry: [u64; 2],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DirectRevealPlan {
+    pub(super) replace_handle: bool,
+    pub(super) item: Option<usize>,
+}
+
+impl DirectRevealState {
+    pub(super) fn mounted(&self) -> bool {
+        self.children.is_some()
+    }
+
+    pub(super) fn update(
+        &mut self,
+        children: &[Option<FocusId>],
+        focused: Option<FocusId>,
+        layout_geometry: [u64; 2],
+    ) -> DirectRevealPlan {
+        let roster_changed = self.children.as_deref() != Some(children);
+        // All actual direct children participate in indexing, even disabled or
+        // non-focusable ones. An aliased semantic ID is never a reveal target.
+        let mut identities = BTreeSet::new();
+        let unique = children.iter().flatten().all(|id| identities.insert(*id));
+        let item = focused.filter(|_| unique).and_then(|id| children.iter().position(|child| *child == Some(id)));
+        let next = item.and(focused);
+        let target_changed = self.focused != next;
+        let changed = roster_changed || target_changed || self.layout_geometry != layout_geometry;
+        // GPUI retains an invalid requested active-item index until a later
+        // prepaint. Replacing its handle discards such a queue on roster
+        // changes, or if a formerly focused list has no new reveal target.
+        let replace_handle = self.mounted() && (roster_changed || (self.focused.is_some() && next.is_none()));
+        if roster_changed {
+            self.children = Some(children.to_vec());
+        }
+        self.focused = next;
+        self.layout_geometry = layout_geometry;
+        DirectRevealPlan { replace_handle, item: if changed { item } else { None } }
+    }
+
+    pub(super) fn unmount(&mut self) -> bool {
+        if !self.mounted() {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PressRoute {
     Local,
@@ -717,6 +774,57 @@ mod tests {
         assert_eq!(registry.focused(), Some(FIRST));
         assert_eq!(registry.redeem(ticket), None);
         Ok(())
+    }
+
+    #[test]
+    fn direct_reveal_follows_semantic_roster_not_old_index_or_repaint() {
+        let mut reveal = DirectRevealState::default();
+        let other = FocusId { owner: WORK, control: 17 };
+        let wide = [None, Some(FIRST), Some(CANVAS), Some(other)];
+        let narrow = [None, Some(other)];
+        assert_eq!(
+            reveal.update(&wide, Some(other), [1, 1]),
+            DirectRevealPlan { replace_handle: false, item: Some(3) },
+        );
+        assert_eq!(reveal.update(&wide, Some(other), [1, 1]), DirectRevealPlan { replace_handle: false, item: None },);
+        // An ordinary layout change must reveal again even if the identity,
+        // direct child index and ordering are otherwise unchanged.
+        assert_eq!(
+            reveal.update(&wide, Some(other), [1, 2]),
+            DirectRevealPlan { replace_handle: false, item: Some(3) },
+        );
+        assert_eq!(
+            reveal.update(&narrow, Some(other), [2, 2]),
+            DirectRevealPlan { replace_handle: true, item: Some(1) },
+        );
+        assert_eq!(reveal.update(&wide, Some(other), [3, 2]), DirectRevealPlan { replace_handle: true, item: Some(3) },);
+        assert_eq!(reveal.update(&wide, Some(SEARCH), [3, 2]), DirectRevealPlan { replace_handle: true, item: None },);
+        assert_eq!(reveal.update(&wide, Some(SEARCH), [3, 2]), DirectRevealPlan { replace_handle: false, item: None },);
+    }
+
+    #[test]
+    fn direct_reveal_can_never_address_alias_or_previous_unmounted_list() {
+        let mut reveal = DirectRevealState::default();
+        assert!(!reveal.unmount());
+        assert_eq!(
+            reveal.update(&[Some(FIRST), Some(FIRST)], Some(FIRST), [1, 1]),
+            DirectRevealPlan { replace_handle: false, item: None },
+        );
+        assert_eq!(
+            reveal.update(&[Some(FIRST)], Some(FIRST), [1, 1]),
+            DirectRevealPlan { replace_handle: true, item: Some(0) },
+        );
+        assert!(reveal.unmount());
+        assert!(!reveal.unmount());
+        assert_eq!(
+            reveal.update(&[Some(FIRST)], Some(FIRST), [1, 1]),
+            DirectRevealPlan { replace_handle: false, item: Some(0) },
+        );
+        // No focused child, no deferred old-index reveal against later rows.
+        assert_eq!(
+            reveal.update(&[None, Some(CANVAS)], Some(FIRST), [1, 2]),
+            DirectRevealPlan { replace_handle: true, item: None },
+        );
     }
 
     #[test]

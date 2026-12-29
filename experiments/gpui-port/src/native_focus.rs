@@ -19,7 +19,7 @@ use gpui::{
     AccessibleAction, App, ClickEvent, Context, Div, FocusHandle, KeyDownEvent, KeyUpEvent, Role as NativeRole,
     ScrollHandle, Stateful, Subscription, Window, div, prelude::*, rgb,
 };
-use state::Registry;
+use state::{DirectRevealState, Registry};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -483,6 +483,62 @@ pub fn control<T: 'static>(
             });
     }
     element
+}
+
+/// Retained by a concrete scrollable list, not by an input handler. Build
+/// each list's exact direct children first in semantic order, then call
+/// mounted during that same current render and attach the returned handle.
+/// This works for both horizontal and vertical GPUI scroll containers.
+/// Descendants inside a grouped child need their own measured reveal route.
+#[derive(Debug, Default)]
+pub struct DirectListReveal {
+    state: DirectRevealState,
+    scroll: ScrollHandle,
+}
+
+impl DirectListReveal {
+    /// Include disabled children and decorative children (None) so the
+    /// calculated index equals GPUI's real direct child index. The two
+    /// generation values are the host's actual layout/geometry revisions,
+    /// advanced on measured or content-size changes, not every repaint.
+    pub fn mounted(
+        &mut self,
+        focus: &NativeFocus,
+        children: &[Option<FocusId>],
+        layout_geometry: [u64; 2],
+    ) -> ScrollHandle {
+        let focused = focus.focused().filter(|&id| {
+            focus.registry.current(focus.stamp()) && focus.binding(id).is_some_and(|b| b.handle.is_some())
+        });
+        let plan = self.state.update(children, focused, layout_geometry);
+        if plan.replace_handle {
+            // ScrollHandle has no public clear-active-item API. Isolate the
+            // obsolete queue and ongoing scroll state in the old handle.
+            // Preserve a valid position for the same mounted list; GPUI
+            // clamps this offset against the new bounds during prepaint.
+            let offset = self.scroll.offset();
+            self.scroll = ScrollHandle::new();
+            if [offset.x, offset.y].into_iter().all(|p| {
+                let value = f32::from(p);
+                value.is_finite() && value <= 0.0
+            }) {
+                self.scroll.set_offset(offset);
+            }
+        }
+        if let Some(index) = plan.item {
+            self.scroll.scroll_to_item(index);
+        }
+        self.scroll.clone()
+    }
+
+    /// Call when the list is absent, covered or replaced by another owner.
+    /// Old native callbacks can retain only the old, detached ScrollHandle;
+    /// neither queued index nor offset enters the next mount.
+    pub fn unmount(&mut self) {
+        if self.state.unmount() {
+            self.scroll = ScrollHandle::new();
+        }
+    }
 }
 
 /// Active modal root: host renders only the modal's actual content in the
