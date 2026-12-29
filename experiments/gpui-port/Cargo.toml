@@ -2,7 +2,7 @@
 name = "menrva-gpui-experiment"
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 publish = false
 license = "MIT OR Apache-2.0"
 description = "Isolated native GPUI shell experiment for Menrva"

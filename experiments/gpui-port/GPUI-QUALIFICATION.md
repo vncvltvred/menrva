@@ -8,8 +8,10 @@ Both [gpui](https://docs.rs/gpui/0.3.0/gpui/) and [gpui_platform](https://docs.r
 
 * Retain GPUI defaults. The platform dependency disables its own defaults and enables font-kit, wayland and x11. On Linux it selects gpui_platform_linux with both display implementations. Apple uses Metal. Windows defaults to Direct3D 11.
 * The Linux presentation dependency uses wgpu 31. The artwork renderer uses wgpu 30. They have distinct types and resource ownership. Never cast a texture, queue, encoder or fence across them. Use the [staging contract](STAGING.md) until a separately verified interoperability path exists.
-* Use the experiment’s Cargo.lock in review and native runs. Preserve the root lockfile byte for byte. For an intentional dependency change, update only the relevant packages with this manifest, review registry checksums, licenses, yanked versions, feature and compiler drift, then repeat both graphs. Avoid regenerating on each machine. Never insert a root workspace member, GPUI patch override, local cache path or upstream branch override.
-* Use the same Rust toolchain with rustfmt and Clippy for a qualification batch. Record `rustc -Vv` and `cargo -V`. Rust 1.99.0 is the reference toolchain for the proposed lock. The manifest declares 1.95. Wasmtime 51 requires 1.97 on JIT-enabled adapter targets, including Linux x86-64. Check host and target dependencies separately. No minimum compiler claim follows from a successful resolution.
+* Use the experiment’s Cargo.lock in review and native runs. Preserve the root lockfile byte for byte. For an intentional dependency change, update only the relevant packages with this manifest, review registry checksums, licenses, yanked versions, feature and compiler drift, then repeat the host matrix. Avoid regenerating on each machine. Never insert a root workspace member, GPUI patch override, local cache path or upstream branch override.
+* This package requires Rust 1.100 or later. Use the [upstream 1.100.0 toolchain](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/rust-toolchain.toml) with rustfmt and Clippy for reproducible checks. GPUI 0.3.0 uses [str::trim_prefix](https://doc.rust-lang.org/stable/std/primitive.str.html#method.trim_prefix) in its debug inspector macros and Linux display backend. That API became stable in Rust 1.100.0. Record `rustc -Vv` and `cargo -V` for each batch.
+
+The graph check distinguishes direct dependencies from transitive ones. The default shell includes the Unicode segmenter for text editing. The core adapter adds the shared image package and, on Unix, PNG and rustix for Gallery. The native viewport activates the adapter and adds direct access to the existing engine and GPU. GPUI input and the Linux tablet protocol can be enabled independently. These feature checks establish dependency reachability only.
 
 ## Platform preparation
 
@@ -25,7 +27,7 @@ For Debian-based private staging use signed distribution metadata matching the h
 
 ## Serial qualification
 
-Start at the repository root on a full disposable source copy. Python 3.11+ is needed for the optional checks below. Both script modes use frozen Cargo operations. The manifest check is intentionally smaller than a dependency resolution. Keep the host triple, profile, features and build environment in the receipt. Scope formatting to the experiment because Cargo’s all-packages formatting can walk path dependencies.
+Start at the repository root on a full disposable source copy. Rustup selects a toolchain from the working directory, even with an explicit manifest path. For these root-level commands, set `RUSTUP_TOOLCHAIN=1.100.0` in a dedicated shell with that toolchain already installed, or put its bin directory first on PATH for this session. Running Cargo from this experiment’s directory selects the local rust-toolchain.toml with Rustup. Python 3.11+ is needed for the optional checks below. Both script modes use frozen Cargo operations. The manifest check is intentionally smaller than a dependency resolution. Keep the host triple, profile, features and build environment in the receipt. Scope formatting to the experiment because Cargo’s all-packages formatting can walk path dependencies.
 
 ```sh
 python3 experiments/gpui-port/qualify.py preflight
@@ -40,11 +42,11 @@ host=$(rustc -Vv | sed -n 's/^host: //p')
 test -n "$host"
 cargo fetch --manifest-path "$manifest" --locked --target "$host"
 python3 experiments/gpui-port/qualify.py graph
-for mode in default core-adapter
+for mode in default core-adapter native-viewport gpui-input wayland-tablet native-viewport,gpui-input,wayland-tablet
 do
     flags=()
-    if [[ "$mode" == core-adapter ]]; then
-        flags=(--features core-adapter)
+    if [[ "$mode" != default ]]; then
+        flags=(--features "$mode")
     fi
     cargo check --manifest-path "$manifest" --frozen --jobs 1 --all-targets "${flags[@]}"
     cargo clippy --manifest-path "$manifest" --frozen --jobs 1 --all-targets "${flags[@]}" -- -D warnings
@@ -55,11 +57,12 @@ done
 
 Verify the library and binary test summaries separately. Record passed, failed, filtered and ignored counts, plus test names. The adapter run must include the canvas adapter and action tests. Investigate any missing suite. Record the first failure and preserve the command, output, exit status and lock hash. A missing dependency, compile error, link error, failed test and missing display are distinct outcomes.
 
-Use the [documented launch](README.md) on a graphical host. Close the first window before starting the second. Record the executable path and SHA-256 for each mode before rebuilding the other mode. Capture diagnostics and verify clean exit after the last window closes.
+Use the [documented launch](README.md) on a graphical host. Close each window before starting the next run. Record the executable path and SHA-256 for each mode before rebuilding. Capture diagnostics and verify clean exit after the last window closes.
 
 ```sh
 cargo run --manifest-path experiments/gpui-port/Cargo.toml --frozen --jobs 1
 cargo run --manifest-path experiments/gpui-port/Cargo.toml --frozen --jobs 1 --features core-adapter
+cargo run --manifest-path experiments/gpui-port/Cargo.toml --frozen --jobs 1 --features native-viewport,gpui-input,wayland-tablet
 ```
 
 ## Acceptance record
