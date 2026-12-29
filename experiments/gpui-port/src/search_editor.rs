@@ -1,5 +1,6 @@
-//! Single-line query editing and native GPUI text input. The shell owns focus,
-//! the modal epoch, and application of the committed query to its search model.
+//! Single-line query and layer-name editing with native GPUI text input.
+//! The shell owns focus and the editor's exact owner/permit. Layer-name edits
+//! are local drafts; only the layer controller may admit an explicit rename.
 
 use crate::focus_accessibility::FocusId;
 use std::{cell::Cell, collections::VecDeque, ops::Range, rc::Rc};
@@ -8,6 +9,9 @@ use unicode_segmentation::UnicodeSegmentation;
 /// The existing command palette accepts at most 100 Unicode scalar values.
 /// Never exceed that ceiling or truncate a grapheme to meet it.
 pub const MAX_QUERY_SCALARS: usize = 100;
+/// The existing layer-property checked_name contract permits 256 scalars.
+/// A layer-name editor preserves the original bytes or refuses to open.
+pub const MAX_LAYER_NAME_SCALARS: usize = 256;
 const HISTORY: usize = 32;
 
 /// A one-way admission token shared with the owning shell. Retire it before
@@ -31,6 +35,12 @@ impl EditorPermit {
         self.live.get()
     }
 
+    /// Exact instance identity, not merely equality of semantic FocusId.
+    /// The caller must separately check that this instance is live.
+    pub fn same_instance(&self, other: &Self) -> bool {
+        self.id == other.id && Rc::ptr_eq(&self.live, &other.live)
+    }
+
     pub fn revoke(&self) {
         self.live.set(false);
     }
@@ -41,6 +51,60 @@ pub struct QueryEdit {
     pub owner: FocusId,
     pub revision: u64,
     pub query: String,
+}
+
+/// A committed change to the LOCAL layer-name draft. This is never a
+/// worker request, and it carries no document or rename authorization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayerNameEdit {
+    pub owner: FocusId,
+    pub revision: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EditorInitError {
+    Revoked,
+    TooLong,
+    UnsupportedText,
+}
+
+impl std::fmt::Display for EditorInitError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Revoked => "The editor is no longer available.",
+            Self::TooLong => "The layer name exceeds 256 characters.",
+            Self::UnsupportedText => "The original name cannot be represented by a single-line editor.",
+        })
+    }
+}
+
+impl std::error::Error for EditorInitError {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Purpose {
+    Query,
+    LayerName,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LocalDraftEdit {
+    Query(QueryEdit),
+    LayerName(LayerNameEdit),
+}
+
+/// Validate before entering GPUI's infallible Entity constructor. This
+/// single-owner prepared buffer has the exact original name and no native
+/// focus handle or layer mutation authority.
+#[derive(Debug)]
+pub struct LayerNameDraft {
+    buffer: QueryBuffer,
+}
+
+impl LayerNameDraft {
+    pub fn prepare(permit: EditorPermit, initial: &str) -> Result<Self, EditorInitError> {
+        Ok(Self { buffer: QueryBuffer::new_layer_name(permit, initial)? })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -97,6 +161,7 @@ struct Composition {
 #[derive(Debug)]
 pub struct QueryBuffer {
     permit: EditorPermit,
+    purpose: Purpose,
     committed: Snapshot,
     composition: Option<Composition>,
     revision: u64,
@@ -223,6 +288,40 @@ fn replacement(text: &str, range: Range<usize>, input: &str) -> Option<(String, 
     Some((result, marked))
 }
 
+/// Reject any text that the query normalizer would change, and stop at
+/// the role-specific scalar ceiling without copying an unbounded input.
+fn exact_layer_name_len(text: &str) -> Result<usize, EditorInitError> {
+    let mut count = 0;
+    for ch in text.chars() {
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            return Err(EditorInitError::UnsupportedText);
+        }
+        count += 1;
+        if count > MAX_LAYER_NAME_SCALARS {
+            return Err(EditorInitError::TooLong);
+        }
+    }
+    Ok(count)
+}
+
+fn layer_name_replacement(text: &str, range: Range<usize>, input: &str) -> Option<(String, Range<usize>)> {
+    let start = text.get(..range.start)?;
+    let end = text.get(range.end..)?;
+    let remaining = MAX_LAYER_NAME_SCALARS.checked_sub(start.chars().count() + end.chars().count())?;
+    // Never silently normalize or accept a prefix of a layer name offered
+    // by the platform/clipboard. Refuse the entire edit, keeping selection,
+    // current preedit and the original draft intact.
+    if exact_layer_name_len(input).ok()? > remaining {
+        return None;
+    }
+    let marked = start.len()..start.len() + input.len();
+    let mut result = String::with_capacity(start.len() + input.len() + end.len());
+    result.push_str(start);
+    result.push_str(input);
+    result.push_str(end);
+    Some((result, marked))
+}
+
 fn push_history(history: &mut VecDeque<Snapshot>, snapshot: Snapshot) {
     if history.len() == HISTORY {
         history.pop_front();
@@ -232,10 +331,24 @@ fn push_history(history: &mut VecDeque<Snapshot>, snapshot: Snapshot) {
 
 impl QueryBuffer {
     pub fn new(permit: EditorPermit, initial: &str) -> Self {
-        let text = single_line(initial);
+        Self::from_text(permit, Purpose::Query, single_line(initial))
+    }
+
+    // Only the dedicated native constructor can create this role. Keep the
+    // public QueryBuffer::new and change() query-only compatibility path.
+    fn new_layer_name(permit: EditorPermit, initial: &str) -> Result<Self, EditorInitError> {
+        if !permit.is_live() {
+            return Err(EditorInitError::Revoked);
+        }
+        exact_layer_name_len(initial)?;
+        Ok(Self::from_text(permit, Purpose::LayerName, initial.to_owned()))
+    }
+
+    fn from_text(permit: EditorPermit, purpose: Purpose, text: String) -> Self {
         let selection = Selection::caret(text.len());
         Self {
             permit,
+            purpose,
             committed: Snapshot { text, selection },
             composition: None,
             revision: 0,
@@ -298,6 +411,35 @@ impl QueryBuffer {
         QueryEdit { owner: self.permit.id(), revision: self.revision, query: self.committed.text.clone() }
     }
 
+    fn local_edit(&self, effect: Effect) -> Option<LocalDraftEdit> {
+        if effect != Effect::Committed || !self.permit.is_live() {
+            return None;
+        }
+        match self.purpose {
+            Purpose::Query => Some(LocalDraftEdit::Query(self.change())),
+            Purpose::LayerName => {
+                let name = self.committed_name()?;
+                Some(LocalDraftEdit::LayerName(LayerNameEdit {
+                    owner: self.permit.id(),
+                    revision: self.revision,
+                    name: name.to_owned(),
+                }))
+            }
+        }
+    }
+
+    fn committed_name(&self) -> Option<&str> {
+        (self.purpose == Purpose::LayerName && self.permit.is_live() && !self.composing())
+            .then(|| self.committed_text())
+    }
+
+    fn replace_current(&self, range: Range<usize>, input: &str) -> Option<(String, Range<usize>)> {
+        match self.purpose {
+            Purpose::Query => replacement(self.visible_text(), range, input),
+            Purpose::LayerName => layer_name_replacement(self.visible_text(), range, input),
+        }
+    }
+
     pub fn cancel_preedit(&mut self) -> Effect {
         if self.composition.take().is_some() { Effect::Preview } else { Effect::Unchanged }
     }
@@ -312,7 +454,9 @@ impl QueryBuffer {
     /// Host readback/authority reconciliation is never a user edit event.
     /// Replacing externally changed committed text discards local draft/history.
     pub fn reconcile(&mut self, value: &str) -> Effect {
-        if !self.permit.is_live() {
+        // A rename lease is tied to its original snapshot; unrelated query
+        // synchronization must not replace the draft under that lease.
+        if self.purpose != Purpose::Query || !self.permit.is_live() {
             return Effect::Rejected;
         }
         let text = single_line(value);
@@ -364,7 +508,7 @@ impl QueryBuffer {
             return self.cancel_preedit();
         }
         let Some(range) = self.current_replacement(units) else { return Effect::Rejected };
-        let Some((draft, marked)) = replacement(self.visible_text(), range, text) else { return Effect::Rejected };
+        let Some((draft, marked)) = self.replace_current(range, text) else { return Effect::Rejected };
         let relative = relative_selection.and_then(|r| draft.get(marked.clone()).and_then(|s| scalar_range(s, r)));
         let selected = relative.map_or(marked.end..marked.end, |r| marked.start + r.start..marked.start + r.end);
         // The IME owns its draft's scalar-aligned selection, even within an
@@ -384,7 +528,7 @@ impl QueryBuffer {
             return self.cancel_preedit();
         }
         let Some(range) = self.current_replacement(units) else { return Effect::Rejected };
-        let Some((text, inserted)) = replacement(self.visible_text(), range, text) else { return Effect::Rejected };
+        let Some((text, inserted)) = self.replace_current(range, text) else { return Effect::Rejected };
         let selection = Selection::caret(ceil(&text, inserted.end));
         self.commit(Snapshot { text, selection })
     }
@@ -754,6 +898,151 @@ mod tests {
     }
 
     #[test]
+    fn layer_name_preserves_exact_original_256_scalars_beyond_query_limit() -> Result<(), EditorInitError> {
+        let original = format!("  {}👩‍🚀e\u{301} ", "界".repeat(248));
+        assert_eq!(original.chars().count(), MAX_LAYER_NAME_SCALARS);
+        let permit = EditorPermit::new(OWNER);
+        let draft = LayerNameDraft::prepare(permit.clone(), &original)?;
+        let model = draft.buffer;
+        assert!(model.permit().same_instance(&permit));
+        assert_eq!(model.committed_name().map(str::as_bytes), Some(original.as_bytes()));
+        assert_eq!(model.visible_text().as_bytes(), original.as_bytes());
+        assert_eq!(model.revision(), 0);
+        assert_eq!(model.selection(), Selection::caret(original.len()));
+        assert_eq!(model.local_edit(Effect::Unchanged), None);
+        // The original query constructor still behaves exactly as before.
+        let query = buffer(&original);
+        assert_eq!(query.committed_name(), None);
+        assert_eq!(query.committed_text().chars().count(), MAX_QUERY_SCALARS);
+        assert!(query.committed_text().starts_with("  "));
+        Ok(())
+    }
+
+    #[test]
+    fn layer_name_constructor_refuses_initial_text_it_cannot_preserve() {
+        let permit = EditorPermit::new(OWNER);
+        for input in ["a\rb", "a\nb", "a\tb", "a\0b", "a\u{85}b", "a\u{2028}b", "a\u{2029}b"] {
+            assert_eq!(LayerNameDraft::prepare(permit.clone(), input).err(), Some(EditorInitError::UnsupportedText),);
+        }
+        assert_eq!(LayerNameDraft::prepare(permit.clone(), &"界".repeat(257)).err(), Some(EditorInitError::TooLong),);
+        assert_eq!(
+            LayerNameDraft::prepare(permit.clone(), &format!("a{}", "\u{301}".repeat(10_000))).err(),
+            Some(EditorInitError::TooLong),
+        );
+        // Constructor validation must not revoke the controller's lease.
+        assert!(permit.is_live());
+        permit.revoke();
+        assert_eq!(LayerNameDraft::prepare(permit, "name").err(), Some(EditorInitError::Revoked));
+    }
+
+    #[test]
+    fn layer_name_overflow_and_unsupported_input_refuse_whole_paste_or_ime_edit() -> Result<(), EditorInitError> {
+        let original = format!("{}Z", "界".repeat(255));
+        let mut model = LayerNameDraft::prepare(EditorPermit::new(OWNER), &original)?.buffer;
+        assert_eq!(model.select_utf16(255..256), Effect::Preview);
+        let selection = model.selection();
+        for input in ["AB", "👩‍🚀", "a\u{301}", "a\nb", "a\u{2028}", "\0"] {
+            let effect = model.replace(None, input);
+            assert_eq!(effect, Effect::Rejected);
+            assert_eq!(model.local_edit(effect), None);
+            assert_eq!(model.committed_name(), Some(original.as_str()));
+            assert_eq!(model.selection(), selection);
+            assert_eq!(model.revision(), 0);
+        }
+        assert_eq!(model.preedit(None, "仮", None), Effect::Preview);
+        assert_eq!(model.committed_name(), None);
+        let visible = model.visible_text().to_owned();
+        let effect = model.preedit(None, "長い", None);
+        assert_eq!(effect, Effect::Rejected);
+        assert_eq!(model.local_edit(effect), None);
+        assert!(model.composing());
+        assert_eq!(model.visible_text(), visible);
+        assert_eq!(model.committed_text(), original);
+        // Confirm exactly the representable replacement, not the rejected one.
+        let effect = model.replace(None, "新");
+        assert_eq!(effect, Effect::Committed);
+        let expected = format!("{}新", "界".repeat(255));
+        assert_eq!(model.committed_name(), Some(expected.as_str()));
+        assert_eq!(
+            model.local_edit(effect),
+            Some(LocalDraftEdit::LayerName(LayerNameEdit { owner: OWNER, revision: 1, name: expected })),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn layer_name_ime_selection_undo_and_query_events_remain_role_scoped() -> Result<(), EditorInitError> {
+        let mut name = LayerNameDraft::prepare(EditorPermit::new(OWNER), "Layer 👩‍🚀")?.buffer;
+        assert_eq!(name.move_caret(Motion::Left, true), Effect::Preview);
+        assert_eq!(name.selected_text().as_deref(), Some("👩‍🚀"));
+        let effect = name.preedit(None, "日本", Some(1..2));
+        assert_eq!(effect, Effect::Preview);
+        assert_eq!(name.local_edit(effect), None);
+        assert_eq!(name.committed_name(), None);
+        assert_eq!(name.undo(false), Effect::Rejected);
+        let effect = name.cancel_preedit();
+        assert_eq!(name.local_edit(effect), None);
+        assert_eq!(name.committed_name(), Some("Layer 👩‍🚀"));
+        let effect = name.replace(None, "日本");
+        assert_eq!(effect, Effect::Committed);
+        assert_eq!(
+            name.local_edit(effect),
+            Some(LocalDraftEdit::LayerName(LayerNameEdit { owner: OWNER, revision: 1, name: "Layer 日本".into() })),
+        );
+        let effect = name.undo(false);
+        assert_eq!(name.committed_name(), Some("Layer 👩‍🚀"));
+        assert!(matches!(name.local_edit(effect), Some(LocalDraftEdit::LayerName(_))));
+        let effect = name.undo(true);
+        assert_eq!(name.committed_name(), Some("Layer 日本"));
+        assert!(matches!(name.local_edit(effect), Some(LocalDraftEdit::LayerName(_))));
+        assert_eq!(name.reconcile("foreign query"), Effect::Rejected);
+        assert_eq!(name.committed_name(), Some("Layer 日本"));
+        let mut query = buffer("command");
+        let effect = query.replace(None, "\nfoo");
+        assert_eq!(
+            query.local_edit(effect),
+            Some(LocalDraftEdit::Query(QueryEdit { owner: OWNER, revision: 1, query: "command foo".into() })),
+        );
+        assert_eq!(query.committed_name(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn layer_name_same_semantic_id_different_permit_cannot_inherit_a_retired_draft() -> Result<(), EditorInitError> {
+        let permit = EditorPermit::new(OWNER);
+        let retained = permit.clone();
+        let replacement = EditorPermit::new(OWNER);
+        assert!(permit.same_instance(&retained));
+        assert!(!permit.same_instance(&replacement));
+        let mut stale = LayerNameDraft::prepare(retained, "original")?.buffer;
+        assert_eq!(stale.preedit(None, "仮", None), Effect::Preview);
+        permit.revoke(); // controller cancellation, including before native blur
+        assert!(!stale.permit().is_live());
+        assert_eq!(stale.committed_name(), None);
+        assert_eq!(stale.replace(None, "late"), Effect::Rejected);
+        assert_eq!(stale.local_edit(Effect::Committed), None);
+        assert_eq!(stale.cancel_preedit(), Effect::Preview);
+        assert_eq!(stale.committed_text(), "original");
+        let mut fresh = LayerNameDraft::prepare(replacement, "new")?.buffer;
+        let effect = fresh.replace(None, "!");
+        assert_eq!(
+            fresh.local_edit(effect),
+            Some(LocalDraftEdit::LayerName(LayerNameEdit { owner: OWNER, revision: 1, name: "new!".into() })),
+        );
+        assert!(fresh.permit().is_live());
+        assert!(!fresh.permit().same_instance(&permit));
+        // The two-phase entity constructor must also fail closed if the
+        // owner is retired after validation but before native mounting.
+        let late = EditorPermit::new(NEXT_OWNER);
+        let mut prepared = LayerNameDraft::prepare(late.clone(), "unchanged")?.buffer;
+        late.revoke();
+        assert_eq!(prepared.committed_name(), None);
+        assert_eq!(prepared.replace(None, "lost"), Effect::Rejected);
+        assert_eq!(prepared.committed_text(), "unchanged");
+        Ok(())
+    }
+
+    #[test]
     fn every_selected_utf16_offset_is_valid_and_committed_selection_grapheme_aligned() {
         for text in ["", "Áe\u{301}", "👩‍👩‍👧‍👦🇯🇵", "中文", "العربية", "क्ष"] {
             let mut model = buffer(text);
@@ -838,8 +1127,9 @@ pub mod native {
     }
 
     /// This entity uses the shell-provided semantic ID, one-way permit and
-    /// exact native focus handle. The shell subscribes to QueryEdit; IME draft
-    /// changes, caret movement and host readback emit no query edit.
+    /// exact native focus handle. The shell subscribes to QueryEdit for a
+    /// query, or LayerNameEdit for a layer-name draft. IME preedit, caret
+    /// movement and host readback emit neither event.
     pub struct SearchEditor {
         model: QueryBuffer,
         focus: FocusHandle,
@@ -851,18 +1141,67 @@ pub mod native {
     }
 
     impl EventEmitter<QueryEdit> for SearchEditor {}
+    impl EventEmitter<LayerNameEdit> for SearchEditor {}
+
+    // For a layer-name lease, direct platform text callbacks must not edit a
+    // covered/stale field even when GPUI has not delivered its blur yet.
+    fn native_window_accepts(purpose: Purpose, window: &Window) -> bool {
+        window.is_window_active() && (purpose == Purpose::Query || (window.is_visible() && !window.has_active_prompt()))
+    }
 
     impl SearchEditor {
         pub fn new(
             permit: EditorPermit,
             focus: FocusHandle,
             initial: &str,
+            appearance: Appearance,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            Self::from_model(QueryBuffer::new(permit, initial), focus, appearance, window, cx)
+        }
+
+        /// The layer controller supplies an exact original name and a fresh
+        /// editor permit. If the single-line 256-scalar field cannot preserve
+        /// those bytes, do not mount a silently shortened/normalized draft.
+        pub fn new_layer_name(
+            permit: EditorPermit,
+            focus: FocusHandle,
+            initial: &str,
+            appearance: Appearance,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Result<Self, EditorInitError> {
+            let draft = LayerNameDraft::prepare(permit, initial)?;
+            Ok(Self::from_layer_name(draft, focus, appearance, window, cx))
+        }
+
+        /// Use the validated draft directly inside cx.new. The same
+        /// one-way permit is rechecked by native input and the owning lease;
+        /// a permit revoked between preparation and mounting is not revived.
+        pub fn from_layer_name(
+            draft: LayerNameDraft,
+            focus: FocusHandle,
+            appearance: Appearance,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> Self {
+            Self::from_model(draft.buffer, focus, appearance, window, cx)
+        }
+
+        fn from_model(
+            model: QueryBuffer,
+            focus: FocusHandle,
             mut appearance: Appearance,
             window: &mut Window,
             cx: &mut Context<Self>,
         ) -> Self {
             if appearance.label.trim().is_empty() {
-                appearance.label = "Find a command".to_owned();
+                appearance.label = match model.purpose {
+                    Purpose::Query => "Find a command",
+                    Purpose::LayerName => "Layer name",
+                }
+                .to_owned();
             }
             let blur = cx.on_blur(&focus, window, |editor, window, cx| editor.end_draft(window, cx));
             let window_activation = cx.observe_window_activation(window, |editor, window, cx| {
@@ -871,7 +1210,7 @@ pub mod native {
                 }
             });
             Self {
-                model: QueryBuffer::new(permit, initial),
+                model,
                 focus,
                 appearance,
                 geometry: Rc::new(RefCell::new(None)),
@@ -889,8 +1228,21 @@ pub mod native {
             self.model.permit()
         }
 
+        /// Query-only compatibility readback. A layer name must never be
+        /// interpreted as a command palette, plugin or gallery query.
         pub fn committed_query(&self) -> &str {
-            self.model.committed_text()
+            if self.model.purpose == Purpose::Query { self.model.committed_text() } else { "" }
+        }
+
+        pub fn is_layer_name(&self) -> bool {
+            self.model.purpose == Purpose::LayerName
+        }
+
+        /// The controller's explicit commit validates this exact readback,
+        /// revision, editor identity and permit, after central activation.
+        /// An in-progress native IME draft is not a commit candidate.
+        pub fn committed_name(&self) -> Option<&str> {
+            self.model.committed_name()
         }
 
         pub fn revision(&self) -> u64 {
@@ -915,7 +1267,7 @@ pub mod native {
         }
 
         fn live(&self, window: &Window) -> bool {
-            self.model.permit().is_live() && window.is_window_active()
+            self.model.permit().is_live() && native_window_accepts(self.model.purpose, window)
         }
 
         fn accepts(&self, window: &Window) -> bool {
@@ -938,8 +1290,10 @@ pub mod native {
                 window.notify_text_input_changed(&self.focus);
                 window.notify_text_selection_changed(&self.focus);
             }
-            if effect == Effect::Committed && self.model.permit().is_live() {
-                cx.emit(self.model.change());
+            match self.model.local_edit(effect) {
+                Some(LocalDraftEdit::Query(edit)) => cx.emit(edit),
+                Some(LocalDraftEdit::LayerName(edit)) => cx.emit(edit),
+                None => {}
             }
             cx.notify();
         }
@@ -1061,12 +1415,16 @@ pub mod native {
             let saved = Rc::clone(&self.geometry);
             let view = cx.entity();
             let active = permit.is_live();
+            let purpose = self.model.purpose;
             let paint_permit = permit;
             let appearance_for_shape = appearance.clone();
             let mut root = div()
                 .id(identity.clone())
                 .accessibility_id(identity)
-                .role(Role::SearchInput)
+                .role(match purpose {
+                    Purpose::Query => Role::SearchInput,
+                    Purpose::LayerName => Role::TextInput,
+                })
                 .aria_label(appearance.label.clone())
                 .aria_value(display.clone())
                 .aria_placeholder(appearance.placeholder.clone())
@@ -1145,11 +1503,12 @@ pub mod native {
                         Geometry { display, line, inner, origin, scroll, line_height }
                     },
                     move |bounds, geometry, window, app| {
-                        if paint_permit.is_live() && focus.is_focused(window) && window.is_window_active() {
+                        let is_focused = paint_permit.is_live()
+                            && focus.is_focused(window)
+                            && native_window_accepts(purpose, window);
+                        if is_focused {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, view), app);
                         }
-                        let is_focused =
-                            paint_permit.is_live() && focus.is_focused(window) && window.is_window_active();
                         let painted =
                             window.with_content_mask(Some(ContentMask { bounds: geometry.inner }), |window| {
                                 let painted = if geometry.display.is_empty() {
