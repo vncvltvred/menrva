@@ -166,7 +166,7 @@ struct Deposited {
 @fragment
 fn fs_deposit(@builtin(position) pos: vec4<f32>) -> Deposited {
     let p = fragment_pixel(pos);
-    let d = deposit(own_dab(), p, found_at(p));
+    let d = deposit(own_dab(), p, found_for_deposit(p));
     var o: Deposited;
     o.pixel = select(work_at(p), grained_at(p), d.into_grained);
     o.amount = bitcast<u32>(amount_at(p));
@@ -184,10 +184,10 @@ fn fs_deposit(@builtin(position) pos: vec4<f32>) -> Deposited {
     return o;
 }
 
-// k/255 for a byte k, the nearest float to it, as a texture of 8 bits a channel reads byte k:
-// worked out on its bits, so that no compiler's division rounds it otherwise. k/255 is k's 8 bits
-// repeated past the point: its first 24 bits from the leading one, rounded by the next (never a
-// tie, as k's bits go on).
+// The nearest float to k/255 for a byte k: worked out on its bits, so that no compiler's
+// division rounds it otherwise. A normalized texture load need not return those same bits.
+// k/255 is k's 8 bits repeated past the point: its first 24 bits from the leading one, rounded
+// by the next (never a tie, as k's bits go on).
 fn byte_value(k: u32) -> f32 {
     if (k == 0u) {
         return 0.0;
@@ -202,10 +202,27 @@ fn byte_value(k: u32) -> f32 {
     return ldexp(f32(m), -24 - i32(lead));
 }
 
-// `c` as a texture of 8 bits a channel holds it once drawn with to_eight(c), read back
+// Canonical float representation of the bytes held after to_eight(c).
 fn kept_eight(c: vec4<f32>) -> vec4<f32> {
     let k = vec4<u32>(floor(0.5 + 255.0 * clamp(c, vec4<f32>(0.0), vec4<f32>(1.0))));
     return vec4<f32>(byte_value(k.x), byte_value(k.y), byte_value(k.z), byte_value(k.w));
+}
+
+// A single deposit reads the byte left in a normalized texture by the previous deposit; a run
+// keeps it as kept_eight. Some Vulkan CPU drivers normalize by a reciprocal multiplication,
+// which can differ by one float ULP and put a dithered channel across a byte rounding boundary.
+// Give both paths the same exact representation of the prior byte, just for the paint a
+// wet or dry in-place deposit actually reads. Other smudge and plot reads are unchanged.
+fn found_for_deposit(p: vec2<i32>) -> Found {
+    var found = found_at(p);
+    if (st.mode == 1u) {
+        if (st.laid_apart == 2u) {
+            found.grained = kept_eight(found.grained);
+        } else {
+            found.work = kept_eight(found.work);
+        }
+    }
+    return found;
 }
 
 // A run of a pass's stamps (`st.run`, as `wet_pass` lists them) laid at once within all their
@@ -214,7 +231,7 @@ fn kept_eight(c: vec4<f32>) -> vec4<f32> {
 @fragment
 fn fs_deposit_run(@builtin(position) pos: vec4<f32>) -> Deposited {
     let p = fragment_pixel(pos);
-    var found = found_at(p);
+    var found = found_for_deposit(p);
     var o: Deposited;
     o.pixel = select(found.work, found.grained, st.laid_apart == 2u);
     o.amount = bitcast<u32>(amount_at(p));
