@@ -264,6 +264,29 @@ impl GalleryView {
     }
 }
 
+/// A one-shot scroll request. No child ordinal or Open permission crosses renders.
+#[cfg(any(feature = "core-adapter", test))]
+struct SelectionReveal {
+    page: Arc<AtomicBool>,
+    id: ArtworkId,
+}
+
+#[cfg(any(feature = "core-adapter", test))]
+impl SelectionReveal {
+    fn capture(view: &GalleryView) -> Option<Self> {
+        let row = view.rows().find(|row| row.selected)?;
+        Some(Self { page: row.token.page, id: row.artwork.id().clone() })
+    }
+
+    fn resolve(self, view: &GalleryView) -> Option<usize> {
+        if !Arc::ptr_eq(&self.page, &view.page) {
+            return None;
+        }
+        // A refused review can leave gaps in the underlying page slots.
+        view.rows().position(|row| row.selected && row.artwork.id() == &self.id)
+    }
+}
+
 #[cfg(any(feature = "core-adapter", test))]
 impl GalleryView {
     fn page_label(&self) -> Option<String> {
@@ -485,6 +508,7 @@ pub mod native {
         theme: Theme,
         view: GalleryView,
         list_scroll: ScrollHandle,
+        reveal: Option<SelectionReveal>,
         images: HashMap<ArtworkId, Arc<RenderImage>>,
         open: Option<OpenHandoff>,
         reading: bool,
@@ -510,6 +534,7 @@ pub mod native {
                 theme: Theme::NeutralDark,
                 view: GalleryView::new(root),
                 list_scroll: ScrollHandle::new(),
+                reveal: None,
                 images: HashMap::new(),
                 open,
                 reading: false,
@@ -538,6 +563,8 @@ pub mod native {
                 return;
             }
             self.reading = true;
+            self.reveal = None;
+            self.list_scroll = ScrollHandle::new();
             self.release_images(cx);
             let scan = self.view.refresh();
             let task = cx.background_spawn(async move { scan.read() });
@@ -558,6 +585,12 @@ pub mod native {
         /// Connect to the shell's committed-text event, never IME preedit.
         pub fn filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
             if self.view.set_filter(filter) {
+                // Retire a queued item from the old ordering, keeping the user's
+                // offset when the selected row is already in view.
+                let offset = self.list_scroll.offset();
+                self.list_scroll = ScrollHandle::new();
+                self.list_scroll.set_offset(offset);
+                self.reveal = SelectionReveal::capture(&self.view);
                 self.release_images(cx);
                 self.schedule(cx);
                 cx.notify();
@@ -566,6 +599,7 @@ pub mod native {
 
         fn page(&mut self, number: usize, cx: &mut Context<Self>) {
             if self.view.show_page(number) {
+                self.reveal = None;
                 // A short viewport may be scrolled to the last rows. Start the
                 // new page at the top, independent of the old frame's scroll.
                 self.list_scroll = ScrollHandle::new();
@@ -682,13 +716,26 @@ pub mod native {
                     cx,
                 ));
             }
-            let mut list =
-                div().id("gallery-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.list_scroll);
+            let mut list = div().id("gallery-list").flex().flex_col().flex_1().min_h_0();
             let status = self.view.status_message(self.reading);
             if !status.is_empty() {
-                list = list.child(div().id("gallery-status").role(Role::Status).py_2().child(status));
+                let notice =
+                    div().id("gallery-status").role(Role::Status).min_h_0().overflow_y_scroll().py_2().child(status);
+                // Keep long messages scrollable without displacing all artwork.
+                list = list.child(if self.view.rows().next().is_some() {
+                    notice.max_h(gpui::relative(0.5))
+                } else {
+                    notice
+                });
             }
-            let mut options = div().id("gallery-rows").role(Role::ListBox).aria_label("Saved artwork");
+            let mut options = div()
+                .id("gallery-rows")
+                .role(Role::ListBox)
+                .aria_label("Saved artwork")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.list_scroll);
             let mut selected = None;
             for row in self.view.rows() {
                 let (width, height) = row.artwork.dimensions();
@@ -761,6 +808,9 @@ pub mod native {
                                 ),
                         ),
                 );
+            }
+            if let Some(index) = self.reveal.take().and_then(|request| request.resolve(&self.view)) {
+                self.list_scroll.scroll_to_item(index);
             }
             let page = self.view.first() / PAGE_ROWS;
             let count = self.view.count();
@@ -875,6 +925,45 @@ mod tests {
             writer.write_image_data(&[r, 45, 67, 255])?;
         }
         fs::write(path.join("thumbnail.png"), bytes)
+    }
+
+    #[test]
+    fn selected_reveal_follows_identity_after_sort_and_expires_with_the_page() -> io::Result<()> {
+        let root = Root::new()?;
+        for i in 0..=PAGE_ROWS {
+            root.art(
+                &i.to_string(),
+                if i == 0 {
+                    "Yarrow"
+                } else if i == PAGE_ROWS {
+                    "Zebra"
+                } else {
+                    "Ink"
+                },
+            )?;
+        }
+        fs::write(root.0.join("order.txt"), "0\n1\n2\n3\n4\n5\n6\n7\n8\n")?;
+        let mut view = root.view();
+        refresh(&mut view);
+        assert!(SelectionReveal::capture(&view).is_none());
+        assert!(view.select(&token(&view, 0)?));
+        let target = view.selected().cloned();
+        let capture = |v: &GalleryView| SelectionReveal::capture(v).ok_or_else(|| io::Error::other("selection"));
+        let prior = capture(&view)?;
+        assert!(view.set_filter(Filter { sort: Sort::Title, ..Filter::default() }));
+        assert_eq!(prior.resolve(&view), None);
+        assert_eq!(capture(&view)?.resolve(&view), Some(PAGE_ROWS - 1));
+        assert_eq!(view.selected(), target.as_ref());
+        let old = capture(&view)?;
+        assert!(view.select(&token(&view, 1)?));
+        assert_eq!(old.resolve(&view), None);
+        let same_id = capture(&view)?;
+        assert!(view.show_page(1));
+        assert!(SelectionReveal::capture(&view).is_none());
+        assert!(view.show_page(0));
+        assert!(view.rows().any(|row| row.selected));
+        assert_eq!(same_id.resolve(&view), None);
+        Ok(())
     }
 
     #[test]
@@ -1221,6 +1310,30 @@ mod reviewed_tests {
         refresh(&mut bad);
         assert_eq!(bad.state(), State::Failed(Failure::RootUnavailable));
         assert!(bad.next_thumbnail().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reveal_counts_only_currently_admitted_options() -> io::Result<()> {
+        let root = Library::new()?;
+        let member = root.add("a")?;
+        root.add("b")?;
+        fs::write(root.0.join("order.txt"), "a\nb\n")?;
+        let mut view = root.view();
+        let first = admit(&mut view)?;
+        let second = admit(&mut view)?;
+        assert!(view.select(&second));
+        let reveal = SelectionReveal::capture(&view).ok_or_else(|| io::Error::other("selection"))?;
+        assert_eq!(second.index, 1);
+        // The first row loses its review before the next render.
+        replace_marker(&member)?;
+        assert!(!view.select(&first));
+        assert_eq!(view.rows().count(), 1);
+        assert_eq!(reveal.resolve(&view), Some(0));
+        let pending = SelectionReveal::capture(&view).ok_or_else(|| io::Error::other("selection"))?;
+        let _request = view.take_open(&second).map_err(|_| io::Error::other("handoff"))?;
+        assert_eq!(pending.resolve(&view), None);
+        assert!(SelectionReveal::capture(&view).is_none());
         Ok(())
     }
 
