@@ -1213,6 +1213,8 @@ pub(crate) struct Scene {
     material_paint: Option<[MaterialPaint; 2]>,
     #[cfg(test)]
     refuse_material_begin: Option<usize>,
+    #[cfg(test)]
+    refuse_material_fill: Option<usize>,
     /// A proved Color checkpoint whose linked previews still need to
     /// take turns in the one shared material target.
     material_preview: Option<MaterialPreview>,
@@ -2076,6 +2078,8 @@ impl Scene {
             material_paint: None,
             #[cfg(test)]
             refuse_material_begin: None,
+            #[cfg(test)]
+            refuse_material_fill: None,
             material_preview: None,
             #[cfg(test)]
             former_unproved_material_preview: false,
@@ -6502,15 +6506,42 @@ fn prepare_material_strokes(
             if scene.refuse_material_begin == Some(k) {
                 gpu.refuse_canvases(true);
             }
-            let made = set_canvas(gpu, &mut set, &shared);
+            // This is a new local default candidate, not the ordinary
+            // persisted-layer loader. Prove its actual base before it
+            // can become an admitted role.
+            let made = Canvas::for_drawn_strokes(gpu, &set.doc, &shared);
             #[cfg(test)]
             if scene.refuse_material_begin == Some(k) {
                 gpu.refuse_canvases(false);
             }
-            if let Err(e) = made {
-                log::warn!("opening linked material role {k}: {e}");
-                return false;
+            let mut c = match made {
+                Ok(c) => Box::new(c),
+                Err(e) => {
+                    log::warn!("opening linked material role {k}: {e}");
+                    return false;
+                }
+            };
+            if let Some((id, [r, g, b, a])) = set.fill {
+                if r != g || r != b || a != 255 {
+                    return false;
+                }
+                #[cfg(test)]
+                if scene.refuse_material_fill == Some(k) {
+                    gpu.refuse_work(true);
+                }
+                let filled = c.initialize_material_base_proved(gpu, &set.doc, id, r);
+                #[cfg(test)]
+                if scene.refuse_material_fill == Some(k) {
+                    gpu.refuse_work(false);
+                }
+                if let Err(e) = filled {
+                    log::warn!("initializing linked material role {k}: {e}");
+                    return false;
+                }
+                set.fill = None;
             }
+            c.take_changed();
+            set.canvas = Some(c);
             let Some(c) = set.canvas.as_ref() else { return false };
             if !c.admits_drawn_stroke_begin(layer, Some(&shared)) {
                 return false;
@@ -11714,6 +11745,38 @@ mod tests {
                 assert_eq!(joints.len(), 1);
                 assert!(joints[0].steps.iter().all(Option::is_some));
             }
+            assert!(s.undo().is_some());
+            let undone = capture(&s).0;
+            assert_eq!(undone[0], before.0[0]);
+            assert_eq!(undone[1], Some(vec![255; 64 * 64 * 4]));
+            assert_eq!(undone[2], Some([0, 0, 0, 255].repeat(64 * 64)));
+            assert!(s.redo().is_some());
+            assert_eq!(capture(&s).0, expected.0);
+        }
+
+        // A required role's actual initial default fill can also be
+        // refused after allocation. Even the already proved first
+        // local candidate must not be published when the second fails.
+        for role in 0..2 {
+            let s = setup(0.2, 0.8);
+            let before = capture(&s);
+            s.shared.lock().scene.as_mut().unwrap().refuse_material_fill = Some(role);
+            begin(&s, None);
+            {
+                let mut st = s.shared.lock();
+                let sc = st.scene.as_mut().unwrap();
+                sc.refuse_material_fill = None;
+                assert!(!sc.stroking && sc.material_paint.is_none());
+                assert!(sc.channels[sc.current].iter().all(Option::is_none));
+                assert!(sc.strokes[1].is_none());
+                assert!(st.stroke.is_none() && !st.canvas.as_ref().unwrap().has_stroke());
+            }
+            finish(&s);
+            assert_eq!(capture(&s), before, "refused actual default fill of role {role} admits no paint or history");
+            assert!(s.take_failure().is_some());
+            begin(&s, None);
+            finish(&s);
+            assert_eq!(capture(&s).0, expected.0);
             assert!(s.undo().is_some());
             let undone = capture(&s).0;
             assert_eq!(undone[0], before.0[0]);

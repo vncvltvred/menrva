@@ -19462,6 +19462,66 @@ impl Canvas {
         true
     }
 
+    /// Initialize the opaque grayscale default of a not-yet-published
+    /// new model material canvas. A single RGBA8 render clear replaces
+    /// the former whole solid CPU Vec and upload buffer. The actual
+    /// clear is proved by its own command's marker before this candidate
+    /// can be admitted. This is not an edit or a general layer fill.
+    pub fn initialize_material_base_proved(
+        &mut self,
+        gpu: &Gpu,
+        doc: &Document,
+        id: LayerId,
+        gray: u8,
+    ) -> Result<(), GpuError> {
+        if self.steps_made != 0
+            || !self.undo.is_empty()
+            || !self.redo.is_empty()
+            || self.active.is_some()
+            || !self.ops.is_empty()
+            || self.picture_stroke.is_some()
+            || (doc.width(), doc.height()) != (self.width, self.height)
+            || doc.layer(id).is_none_or(|l| l.kind != LayerKind::Paint)
+            || self.oil_material_reserved_plane(id)
+            || self.stores.contains_key(&id)
+            || !self.layer_is_blank(id)
+        {
+            return Err(GpuError::Readback("material base is not a new blank layer".into())); // i18n: literal
+        }
+        let made = gpu.checked(|| -> Result<_, GpuError> {
+            let candidate = if self.layers.contains_key(&id) {
+                None
+            } else {
+                let texture = texture(gpu, "layer", self.width, self.height, LAYER_FORMAT);
+                let view = texture.create_view(&Default::default());
+                Some(LayerGpu { texture, view })
+            };
+            let target = candidate
+                .as_ref()
+                .or_else(|| self.layers.get(&id))
+                .ok_or_else(|| GpuError::Readback("missing new material base target".into()))?; // i18n: literal
+            let value = f64::from(gray) / 255.0;
+            let clear = wgpu::Color { r: value, g: value, b: value, a: 1.0 };
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("new material base"), // i18n: literal
+            });
+            drop(render_pass(&mut encoder, "new material base", &target.view, wgpu::LoadOp::Clear(clear))); // i18n: literal
+            gpu.submit_proved(encoder)?;
+            Ok(candidate)
+        })??;
+        if let Some(layer) = made {
+            self.layers.insert(id, layer);
+        }
+        // Exactly the metadata of the old untracked solid upload,
+        // only after its actual producer succeeds.
+        self.touched(id);
+        self.let_go_caches(false);
+        self.parked.remove(&id);
+        self.pictures.remove(&id);
+        self.invalidate();
+        Ok(())
+    }
+
     /// Replaces a layer's pixels (premultiplied RGBA8, the canvas's size, rows top to bottom), for
     /// opening a saved artwork. Not an undo step.
     pub fn upload_layer(&mut self, gpu: &Gpu, id: LayerId, rgba: &[u8]) -> Result<(), GpuError> {
@@ -25659,6 +25719,50 @@ mod tests {
         canvas.lacking_again = LACKING_AGAIN;
         canvas.render_finished(&gpu, &mut doc);
         assert_eq!(canvas.read_composite(&gpu).unwrap()[..4], painted, "left out of the picture");
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn native_new_material_base_clear_is_proved_and_exact_rgba8() {
+        use menrva_engine::document::Document;
+        let Ok(gpu) = Gpu::headless() else {
+            return eprintln!("SKIPPED NATIVE PROVED MATERIAL BASE");
+        };
+        const SIDE: u32 = 65;
+        let doc = Document::new(SIDE, SIDE);
+        let id = doc.current();
+        let shared = SharedStroke::new(&gpu, SIDE, SIDE);
+        for gray in [0, 1, 51, 127, 128, 204, 254, 255] {
+            let expected = [gray, gray, gray, 255].repeat((SIDE * SIDE) as usize);
+            let mut old = Canvas::for_drawn_strokes(&gpu, &doc, &shared).unwrap();
+            old.upload_layer(&gpu, id, &expected).unwrap();
+            assert_eq!(old.read_layer(&gpu, id).unwrap(), expected);
+            let mut current = Canvas::for_drawn_strokes(&gpu, &doc, &shared).unwrap();
+            let before = current.read_layer(&gpu, id).unwrap();
+            let version = current.layer_version(id);
+            let steps = current.steps_made();
+            current.take_changed();
+            assert!(current.layer_is_blank(id));
+            gpu.refuse_work(true);
+            let failed = current.initialize_material_base_proved(&gpu, &doc, id, gray);
+            gpu.refuse_work(false);
+            assert!(failed.is_err());
+            assert_eq!(current.read_layer(&gpu, id).unwrap(), before);
+            assert_eq!(current.layer_version(id), version);
+            assert!(current.take_changed().is_empty());
+            assert_eq!(current.steps_made(), steps);
+            assert!(current.layer_is_blank(id));
+            current.initialize_material_base_proved(&gpu, &doc, id, gray).unwrap();
+            assert_eq!(current.read_layer(&gpu, id).unwrap(), expected);
+            assert_eq!(current.read_layer(&gpu, id).unwrap(), old.read_layer(&gpu, id).unwrap());
+            assert!(current.layer_version(id) > version);
+            assert_eq!(current.steps_made(), steps);
+            assert!(!current.can_undo() && !current.layer_is_blank(id));
+            // It is only a new-candidate initializer, never an untracked
+            // replacement of already admitted material pixels.
+            assert!(current.initialize_material_base_proved(&gpu, &doc, id, 255 - gray).is_err());
+            assert_eq!(current.read_layer(&gpu, id).unwrap(), expected);
+        }
         assert_eq!(gpu.errors(), 0);
     }
 
