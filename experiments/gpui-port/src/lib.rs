@@ -15,3 +15,7 @@ pub mod canvas_adapter;
 pub mod app_actions;
 
 pub mod command_palette_model;
+
+pub mod layout;
+
+pub mod workspace_prefs;
