@@ -1267,7 +1267,14 @@ mod queue {
         }
     }
 
+    // A test can stop exactly one delivery before the normal claim, then
+    // wait until its real reply is queued without consuming or copying it.
+    #[cfg(test)]
+    type Step = (Receiver<()>, SyncSender<()>);
+
     struct Message<G, C> {
+        #[cfg(test)]
+        step: Option<Step>,
         ticket: Ticket<G>,
         mode: Mode,
         unclaimed: Arc<AtomicBool>,
@@ -1275,6 +1282,8 @@ mod queue {
     }
 
     pub(super) struct Link<G, C, R> {
+        #[cfg(test)]
+        step: Option<Step>,
         tx: SyncSender<Message<G, C>>,
         rx: Receiver<Reply<G, C, R>>,
         thread: Option<JoinHandle<()>>,
@@ -1299,7 +1308,24 @@ mod queue {
             let thread = thread::Builder::new().name("menrva-document".into()).spawn(move || {
                 let mut execute = factory();
                 let mut current = initial;
-                for Message { ticket, mode, unclaimed, command } in work {
+                for Message {
+                    ticket,
+                    mode,
+                    unclaimed,
+                    command,
+                    #[cfg(test)]
+                    step,
+                } in work
+                {
+                    #[cfg(test)]
+                    let sent = if let Some((gate, sent)) = step {
+                        if gate.recv_timeout(std::time::Duration::from_secs(15)).is_err() {
+                            break;
+                        }
+                        Some(sent)
+                    } else {
+                        None
+                    };
                     // Just one winner, before any side effect. A successful cancellation
                     // still occupies its credit until the UI receives the command back.
                     let outcome = if !unclaimed.swap(false, Ordering::AcqRel) {
@@ -1315,10 +1341,36 @@ mod queue {
                     if replies.send(Reply { ticket, current, outcome }).is_err() || stop {
                         break;
                     }
+                    #[cfg(test)]
+                    if let Some(sent) = sent {
+                        let _ = sent.send(());
+                    }
                 }
             })?;
             let next = Ticket { thread: thread.thread().id(), serial: 0, generation: initial };
-            Ok(Self { tx, rx, thread: Some(thread), pending: VecDeque::new(), limit, next, terminal: None })
+            Ok(Self {
+                tx,
+                rx,
+                thread: Some(thread),
+                pending: VecDeque::new(),
+                limit,
+                next,
+                terminal: None,
+                #[cfg(test)]
+                step: None,
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn hold_next(&mut self) -> impl FnOnce() -> Result<(), String> + use<G, C, R> {
+            assert!(self.pending.is_empty() && self.step.is_none());
+            let (release, gate) = mpsc::sync_channel(1);
+            let (sent, unread) = mpsc::sync_channel(1);
+            self.step = Some((gate, sent));
+            move || {
+                release.send(()).map_err(|e| e.to_string())?;
+                unread.recv_timeout(std::time::Duration::from_secs(15)).map_err(|e| e.to_string())
+            }
         }
 
         pub fn ticket(&self) -> Ticket<G> {
@@ -1357,7 +1409,14 @@ mod queue {
                 Err(reason) => return Err((reason, command)),
             };
             let unclaimed = Arc::new(AtomicBool::new(true));
-            let msg = Message { ticket, mode, unclaimed: Arc::clone(&unclaimed), command };
+            let msg = Message {
+                ticket,
+                mode,
+                unclaimed: Arc::clone(&unclaimed),
+                command,
+                #[cfg(test)]
+                step: self.step.take(),
+            };
             match self.tx.try_send(msg) {
                 Ok(()) => {
                     self.next.serial = serial;
@@ -1522,6 +1581,50 @@ mod queue {
             assert!(matches!(take(&mut q)?.outcome, Outcome::Ran(1)));
             assert!(matches!(take(&mut q)?.outcome, Outcome::Returned(Refusal::Cancelled, 22)));
             assert_eq!(q.pending(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn exclusive_cancellation_and_failure_stay_sealed_through_the_unread_reply() -> Result {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&calls);
+            let mut q = Link::launch(7, 1, move || {
+                move |generation, row: Arc<()>| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    (generation, Err::<(), _>(row))
+                }
+            })
+            .map_err(|e| e.to_string())?;
+            for cancel in [true, false] {
+                let issued = q.ticket();
+                let row = Arc::new(());
+                let deliver = q.hold_next();
+                assert_eq!(q.submit(issued, Mode::Exclusive, Arc::clone(&row)), Ok(()));
+                if cancel {
+                    assert!(q.cancel(issued));
+                }
+                assert!(matches!(q.poll(), Ok(None)));
+                deliver()?;
+                assert!(!q.cancel(issued));
+                assert_eq!(q.pending(), 1);
+                assert_eq!(q.ticket().generation(), 7);
+                for mode in [Mode::Exclusive, Mode::Barrier, Mode::Ordinary] {
+                    assert!(matches!(q.submit(q.ticket(), mode, Arc::new(())), Err((Refusal::Busy, _))));
+                }
+                let reply = q.poll().map_err(|e| format!("{e:?}"))?.ok_or("missing terminal reply")?;
+                assert_eq!((reply.ticket, reply.current), (issued, 7));
+                let original = match (cancel, reply.outcome) {
+                    (true, Outcome::Returned(Refusal::Cancelled, original)) | (false, Outcome::Ran(Err(original))) => {
+                        original
+                    }
+                    _ => return Err("wrong exclusive outcome".into()),
+                };
+                assert!(Arc::ptr_eq(&row, &original));
+                assert!(matches!(q.submit(issued, Mode::Exclusive, original), Err((Refusal::Stale, _))));
+                assert_eq!(q.pending(), 0);
+                assert!(matches!(q.poll(), Ok(None)));
+                assert_eq!(calls.load(Ordering::SeqCst), usize::from(!cancel));
+            }
             Ok(())
         }
 
@@ -1730,6 +1833,10 @@ mod document_tests {
     ) -> Result<(), String> {
         let command = Command::Commit(stamp, Leave::DiscardReviewedChanges, Next::Close, HostWork::Settled);
         assert!(matches!(call(worker, command)?, Ok(Event::Committed { stamp: got, next: None }) if got == stamp));
+        stop(worker)
+    }
+
+    fn stop<J: Send + 'static, D: Send + 'static>(worker: &mut DocumentWorker<J, D>) -> Result<(), String> {
         assert!(matches!(call(worker, Command::Stop)?, Ok(Event::Stopped)));
         let end = Instant::now() + Duration::from_secs(5);
         while !worker.try_join().map_err(|e| format!("{e:?}"))? {
@@ -2274,6 +2381,54 @@ mod document_tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn gallery_turn(
+        worker: &mut Worker,
+        review: &Snapshot,
+        row: crate::gallery_model::OpenRequest,
+        cancel: bool,
+    ) -> Result<Option<Response<Infallible, Infallible>>, String> {
+        let ticket = worker.ticket();
+        let deliver = worker.link.hold_next();
+        worker.admit_gallery_open(ticket, review, row, HostWork::Settled).map_err(|e| format!("{e:?}"))?;
+        let pinned = Arc::downgrade(worker.opening.as_ref().ok_or("unretained selection")?);
+        if cancel {
+            assert!(worker.cancel(ticket));
+        }
+        assert!(matches!(worker.poll(), Ok(None)));
+        deliver()?;
+        // The result is already queued. Even a successful replacement cannot
+        // authorize the next generation before its matching poll.
+        assert!(!worker.cancel(ticket));
+        assert_eq!(worker.pending(), 1);
+        assert_eq!(worker.ticket().generation(), Some(review.stamp.token()));
+        assert!(matches!(worker.submit(worker.ticket(), Command::Snapshot), Err((Refusal::Busy, _))));
+        assert!(matches!(worker.submit(worker.ticket(), Command::Resume(review.stamp)), Err((Refusal::Busy, _))));
+        assert!(matches!(worker.submit(worker.ticket(), Command::BeginRetirement), Err((Refusal::Busy, _))));
+        assert!(pinned.upgrade().is_some());
+        let reply = worker.poll().map_err(|e| format!("{e:?}"))?.ok_or("missing reviewed reply")?;
+        assert_eq!(reply.ticket, ticket);
+        assert_eq!(reply.current, worker.ticket().generation());
+        assert!(worker.opening.is_none());
+        assert_eq!(worker.pending(), 0);
+        assert!(matches!(worker.poll(), Ok(None)));
+        let result = match (cancel, reply.outcome) {
+            (true, Outcome::Returned(Refusal::Cancelled, Command::OpenReviewed(open))) => {
+                assert!(pinned.ptr_eq(&Arc::downgrade(&open)));
+                assert_eq!(reply.current, ticket.generation());
+                assert!(matches!(
+                    worker.submit(worker.ticket(), Command::OpenReviewed(open)),
+                    Err((Refusal::Stale, _))
+                ));
+                None
+            }
+            (false, Outcome::Ran(result)) => Some(result),
+            _ => return Err("unexpected reviewed outcome".into()),
+        };
+        assert!(pinned.upgrade().is_none());
+        Ok(result)
+    }
+
     // The normal Gallery view issues one reviewed row. No construction of
     // document markers, synthetic history or renderer-side document access.
     #[cfg(unix)]
@@ -2296,19 +2451,20 @@ mod document_tests {
                 _ => Err("expected a native save".into()),
             }
         };
-        let choose = || -> Result<crate::gallery_model::OpenRequest, String> {
+        let choose_for = |size| -> Result<crate::gallery_model::OpenRequest, String> {
             let mut view = GalleryView::new(store.root());
             let listing = view.refresh().read();
             assert!(view.publish(listing));
             while let Some(job) = view.next_thumbnail() {
                 assert!(view.publish_thumbnail(job.read()));
             }
-            let token = view.rows().find(|row| row.artwork.dimensions() == (24, 18)).ok_or("missing row")?.token;
+            let token = view.rows().find(|row| row.artwork.dimensions() == size).ok_or("missing row")?.token;
             assert!(view.select(&token));
             let row = view.take_open(&token).map_err(|_| "missing review")?;
             assert!(view.take_open(&token).is_err());
             Ok(row)
         };
+        let choose = || choose_for((24, 18));
         let first = open(&mut worker)?;
         let initial = snapshot(&mut worker)?.stamp;
         let file = save(&mut worker, initial)?;
@@ -2341,28 +2497,85 @@ mod document_tests {
         assert_eq!(worker.admit_gallery_open(ticket, &current, choose()?, HostWork::Outstanding), Err(Refusal::Busy));
         assert_eq!(worker.ticket(), ticket);
 
+        assert_eq!(worker.ticket().generation(), Some(second));
+        // Capture only the original weak identity, never an upgraded session.
+        let Ok(Event::Resumed { source, .. }) = call(&mut worker, Command::Resume(current.stamp))? else {
+            return Err("missing original owner".into());
+        };
+        for cancel in [true, false] {
+            let stamp = review(&mut worker)?;
+            let before = snapshot(&mut worker)?;
+            assert_eq!(stamp, before.stamp);
+            if cancel {
+                assert!(gallery_turn(&mut worker, &before, choose()?, true)?.is_none());
+            } else {
+                // Claim a fresh review of the already leased current member.
+                // The actual strict opener must refuse it during preparation.
+                let held = choose_for((16, 12))?;
+                assert_eq!(held.reviewed_path(), Some(saved.as_str()));
+                assert!(matches!(gallery_turn(&mut worker, &before, held, false)?, Some(Err(Error::InUse))));
+            }
+            let after = snapshot(&mut worker)?;
+            assert_eq!(after.stamp, stamp);
+            assert_eq!(after.directory, before.directory);
+            assert_eq!(after.phase, crate::document_session::Phase::Reviewing);
+            assert_eq!(
+                (after.revision, after.can_undo, after.can_redo),
+                (before.revision, before.can_undo, before.can_redo)
+            );
+            assert!(!after.dirty);
+            let Ok(Event::Resumed { source: same, next }) = call(&mut worker, Command::Resume(stamp))? else {
+                return Err("failed to resume original owner".into());
+            };
+            assert!(same.ptr_eq(&source));
+            assert_ne!(next, stamp.token());
+            assert!(matches!(
+                worker.submit(worker.ticket(), Command::History(stamp, History::Redo)),
+                Err((Refusal::Stale, _))
+            ));
+        }
+
+        // A prior clean review cannot discard an artwork whose binding
+        // changed since publication. Re-save explicitly to a new member.
+        let stamp = review(&mut worker)?;
+        let before = snapshot(&mut worker)?;
+        let target = choose()?;
+        let edited = PathBuf::from(&saved).join("artwork.json");
+        let held = edited.with_extension("held");
+        fs::rename(&edited, &held).map_err(|e| e.to_string())?;
+        fs::copy(&held, &edited).map_err(|e| e.to_string())?;
+        assert_eq!(target.reviewed_path(), Some(file.as_str()));
+        assert!(matches!(gallery_turn(&mut worker, &before, target, false)?, Some(Err(Error::Dirty))));
+        let dirty = snapshot(&mut worker)?;
+        assert!(dirty.dirty && dirty.stamp == stamp && dirty.directory == before.directory);
+        let saved = save(&mut worker, dirty.stamp)?;
+        let current = snapshot(&mut worker)?;
+        let token = current.stamp.token();
+
         // Replace the marker with identical bytes under a new identity.
         let stale_row = choose()?;
         let marker = PathBuf::from(&file).join("artwork.json");
         let old = marker.with_extension("held");
         fs::rename(&marker, &old).map_err(|e| e.to_string())?;
         fs::copy(&old, &marker).map_err(|e| e.to_string())?;
-        worker.admit_gallery_open(ticket, &current, stale_row, HostWork::Settled).map_err(|e| format!("{e:?}"))?;
-        assert!(matches!(receive(&mut worker, ticket)?, Err(Error::LocationChanged)));
+        assert!(matches!(gallery_turn(&mut worker, &current, stale_row, false)?, Some(Err(Error::LocationChanged))));
         let retained = snapshot(&mut worker)?;
         assert_eq!(retained.stamp, current.stamp);
         assert_eq!(retained.directory.as_deref(), Some(saved.as_str()));
-        assert_eq!(worker.ticket().generation(), Some(second));
+        assert_eq!(worker.ticket().generation(), Some(token));
+        assert!(source.strong_count() > 0);
 
         let ticket = worker.ticket();
-        worker.admit_gallery_open(ticket, &retained, choose()?, HostWork::Settled).map_err(|e| format!("{e:?}"))?;
-        assert!(matches!(worker.submit(worker.ticket(), Command::Snapshot), Err((Refusal::Busy, _))));
-        let Ok(Event::Committed { stamp: accepted, next: Some(third) }) = receive(&mut worker, ticket)? else {
+        let Some(Ok(Event::Committed { stamp: accepted, next: Some(third) })) =
+            gallery_turn(&mut worker, &retained, choose()?, false)?
+        else {
             return Err("missing replacement receipt".into());
         };
         assert_eq!(accepted, retained.stamp);
         assert_ne!(third, first);
         assert_ne!(third, second);
+        assert_ne!(third, token);
+        assert_eq!(source.strong_count(), 0);
         assert_eq!(worker.ticket().generation(), Some(third));
         assert!(matches!(worker.submit(ticket, Command::Snapshot), Err((Refusal::Stale, _))));
         assert!(matches!(
@@ -2375,7 +2588,9 @@ mod document_tests {
         assert_eq!(now.phase, crate::document_session::Phase::Active);
         assert!(!now.dirty);
         let stamp = review(&mut worker)?;
-        close(&mut worker, stamp)
+        let close = Command::Commit(stamp, Leave::OnlyIfClean, Next::Close, HostWork::Settled);
+        assert!(matches!(call(&mut worker, close)?, Ok(Event::Committed { stamp: got, next: None }) if got == stamp));
+        stop(&mut worker)
     }
 
     #[test]
