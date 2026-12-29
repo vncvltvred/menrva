@@ -339,16 +339,23 @@ static PREVIEWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The physical adapter's description identifies compatible packed previews between runs, not
 /// a live device's textures. Compare the exact device request here even on one adapter: raw
-/// wgpu IDs may compare equal across independent instances. A lost device never admits a new
-/// read or publication.
+/// wgpu IDs may compare equal across independent instances.
+fn preview_device_matches(st: &crate::State, gpu: &menrva_gpu::Gpu) -> bool {
+    st.gpu.as_ref().is_some_and(|current| current.same_device(gpu))
+}
+
+/// A lost device never admits new rendering, disk admission or publication.
+/// Only already committed immutable CPU pixels may be read back from memory
+/// for an unchanged device owner (separately checked by the cache route).
 fn preview_device_is_current(st: &crate::State, gpu: &menrva_gpu::Gpu) -> bool {
-    !gpu.is_lost() && st.gpu.as_ref().is_some_and(|current| current.same_device(gpu))
+    !gpu.is_lost() && preview_device_matches(st, gpu)
 }
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreviewOwnerPoint {
     Waiting,
+    PackedDecoded,
     DiskDecoded,
     Drawn,
     Committing,
@@ -1555,9 +1562,6 @@ impl CanvasSession {
                 .filter(|h| scripted.is_none() && brush.engine.as_ref().is_some_and(|e| h.engine(&e.engine).is_some()));
             (hooks, st.brushes_dir.clone(), st.gpu.clone()?)
         };
-        if gpu.is_lost() {
-            return None;
-        }
         let look = look_key(&brush);
         // Keep plugin previews for the current plugin state. That state only identifies this run.
         let key = hooks.as_ref().map_or(look, |hooks| {
@@ -1578,14 +1582,19 @@ impl CanvasSession {
             let key = renderer_key?;
             let png = {
                 let mut st = self.shared.lock();
-                if !preview_device_is_current(&st, &gpu) {
+                // The PNG was already accepted and committed with an exact
+                // renderer key. Displaying these CPU bytes requires no live GPU.
+                if !preview_device_matches(&st, &gpu) {
                     return None;
                 }
                 st.drawn_previews.find(key)?
             };
             let rgba = unpacked(cw, ch, &png)?;
             let shown = ThumbnailImage { width: w, height: h, rgba: fit_sample_pixels(rgba, w, h)? };
-            preview_device_is_current(&self.shared.lock(), &gpu).then_some(shown)
+            #[cfg(test)]
+            preview_owner_point(PreviewOwnerPoint::PackedDecoded);
+            let st = self.shared.lock();
+            (!retired() && preview_device_matches(&st, &gpu)).then_some(shown)
         };
         if let Some(kept) = kept_stroke() {
             return Some(kept);
@@ -2752,6 +2761,57 @@ mod tests {
         crate::drawn_previews::written();
         crate::drawn_previews::forget_listing(dir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_lost_device_replays_only_committed_packed_preview_for_same_owner() {
+        use crate::drawn_previews::{disk_key, keep_on_disk, look_key, written};
+        use std::time::Duration;
+        let (s, a, b, dir) = preview_owner_session("lost-packed");
+        let brush = Brush { hardness: 0.53, ..Brush::round_pen() };
+        let uncached = Brush { hardness: 0.67, ..Brush::round_pen() };
+        let disk_only = Brush { hardness: 0.81, ..Brush::round_pen() };
+        let key = disk_key(look_key(&brush), &a);
+        let disk = disk_key(look_key(&disk_only), &a);
+        assert_ne!(key, disk);
+        assert_ne!(disk_key(look_key(&uncached), &a), key);
+        let before = draw_owner_row(&s, brush.clone()).expect("actual admitted GPU preview");
+        assert!(before.iter().skip(3).step_by(4).any(|&a| a != 0));
+        written();
+        owner_assert_disk(&dir, key, &before);
+        let (marker, _) = owner_marker();
+        keep_on_disk(&dir, disk, &marker);
+        let misses = s.shared.lock().drawn_previews.missed;
+        assert_eq!(s.shared.lock().drawn_previews.held().0, 1);
+        a.device.destroy();
+        let _ = a.device.poll(menrva_gpu::wgpu::PollType::wait_indefinitely());
+        assert!(a.is_lost());
+        assert_eq!(draw_owner_row(&s, brush.clone()).unwrap(), before);
+        assert!(draw_owner_row(&s, uncached).is_none());
+        assert!(draw_owner_row(&s, disk_only).is_none(), "loss does not admit a new disk read");
+        {
+            let st = s.shared.lock();
+            assert_eq!(st.drawn_previews.missed, misses);
+            assert_eq!(st.drawn_previews.from_disk, 0);
+            assert_eq!(st.drawn_previews.held().0, 1);
+        }
+        // Even immutable bytes decoded for the original lost device cannot
+        // be returned as the result of that old request after recovery.
+        let (job, ready, resume) = hold_owner_preview(&s, brush.clone(), super::PreviewOwnerPoint::PackedDecoded);
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
+        s.shared.reopen_after_loss(b.clone()).unwrap();
+        resume.send(()).unwrap();
+        assert!(job.join().unwrap().is_none());
+        assert_eq!(s.shared.lock().drawn_previews.missed, misses);
+        if disk_key(look_key(&brush), &b) == key {
+            assert_eq!(
+                draw_owner_row(&s, brush).unwrap(),
+                before,
+                "fresh compatible request reuses committed CPU bytes"
+            );
+            assert_eq!(s.shared.lock().drawn_previews.missed, misses);
+        }
+        owner_cleanup(&s, &dir);
     }
 
     #[test]
