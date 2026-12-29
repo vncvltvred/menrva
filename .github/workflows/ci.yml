@@ -96,6 +96,9 @@ jobs:
       - run: cargo clippy --workspace --exclude menrva-web-view --all-targets -- -D warnings
       - name: Report headless graphics adapter
         run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
+      # Exercise the default backend order without the explicit Vulkan override.
+      - name: Verify default graphics backend order
+        run: env -u WGPU_BACKEND cargo test --locked -p menrva-gpu --lib tests::opengl_is_the_last_backend_tried -- --exact
       - run: cargo test --workspace --exclude menrva-web-view
         env:
           MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
