@@ -615,6 +615,12 @@ pub mod browse {
     }
 
     impl BrowseRoster {
+        /// Continuity is sufficient only to reuse list handles. All commands
+        /// still need the entire live roster and the exact entity.
+        pub fn same_live_page(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.page, &other.page) && !self.page.load(Ordering::Acquire)
+        }
+
         /// A single outer scroll owns the viewport in short/narrow panes.
         /// Do not use direct-row reveal on the outer controls/list/footer.
         pub fn single_flow(&self) -> bool {
@@ -680,6 +686,101 @@ pub mod browse {
                 }
             }
         }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum Group {
+        Tools,
+        Rows,
+        Pager,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct Target {
+        pub group: Group,
+        pub index: usize,
+        pub children: usize,
+    }
+
+    /// One bounded sequence shared by decoration and measured Flow reveal.
+    /// Decorations consume it in order, including through review gaps.
+    pub(super) struct Plan {
+        keys: std::vec::IntoIter<BrowseKey>,
+        pub target: Option<Target>,
+    }
+
+    impl Plan {
+        pub fn prepare(
+            expected: &BrowseRoster,
+            current: &BrowseRoster,
+            flow: bool,
+            reveal: Option<&BrowseKey>,
+        ) -> Option<Self> {
+            if !expected.same_live_page(current)
+                || expected != current
+                || flow != current.flow
+                || (!flow && reveal.is_some())
+            {
+                return None;
+            }
+            let mut keys = Vec::new();
+            let mut target = None;
+            let mut push = |key, group, index, children| {
+                if keys.contains(&key) {
+                    return None;
+                }
+                if reveal == Some(&key) {
+                    target = Some(Target { group, index, children });
+                }
+                keys.push(key);
+                Some(())
+            };
+            for (i, button) in current.tools.iter().enumerate() {
+                push(BrowseKey::Control(button.id), Group::Tools, i + 1, current.tools.len() + 1)?;
+            }
+            for (i, row) in current.rows.iter().enumerate() {
+                push(BrowseKey::Artwork(row.id.clone()), Group::Rows, i, current.rows.len())?;
+            }
+            let count = usize::from(current.count.is_some());
+            for (i, button) in current.pager.iter().enumerate() {
+                push(BrowseKey::Control(button.id), Group::Pager, i + count, current.pager.len() + count)?;
+            }
+            if reveal.is_some() && target.is_none() {
+                return None;
+            }
+            Some(Self { keys: keys.into_iter(), target })
+        }
+
+        pub fn decorate<T, U>(
+            &mut self,
+            key: BrowseKey,
+            base: T,
+            decorate: &dyn Fn(T, &BrowseKey) -> Option<U>,
+        ) -> Option<U> {
+            if self.keys.next()? != key {
+                return None;
+            }
+            decorate(base, &key)
+        }
+
+        pub fn finished(self) -> bool {
+            self.keys.len() == 0
+        }
+    }
+
+    /// GPUI measures these nested children with the outer offset applied.
+    pub(super) fn flow_y(top: f32, bottom: f32, start: f32, end: f32, offset: f32, max: f32) -> Option<f32> {
+        if ![top, bottom, start, end, offset, max].into_iter().all(f32::is_finite)
+            || top >= bottom
+            || start >= end
+            || max <= 0.
+            || offset > 0.
+            || offset < -max
+        {
+            return None;
+        }
+        let next = (offset + reveal_delta(top, bottom, start, end)).clamp(-max, 0.);
+        (next != offset).then_some(next)
     }
 
     pub(super) fn details(artwork: &Entry) -> String {
@@ -750,10 +851,11 @@ pub mod browse {
 #[cfg(feature = "core-adapter")]
 pub mod native {
     use super::browse::{Action, BrowseButton, BrowseKey, BrowseRoster, Request};
+    use super::browse::{Group, Plan, Target};
     use super::*;
     use crate::studio_theme::{ChromeMetrics, ChromeTokens, EdgeRole, SurfaceRole, TextRole, Theme, native::colour};
     use gpui::{App, ObjectFit, RenderImage, Role, ScrollHandle, Window, div, img, prelude::*, px};
-    use std::collections::HashMap;
+    use std::{collections::HashMap, rc::Rc};
 
     /// The host supplies its ordinary reviewed opener, including busy/confirmation
     /// policy. Without it this entity deliberately has no clickable Open control.
@@ -984,33 +1086,18 @@ pub mod native {
             action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
             cx: &mut Context<Self>,
         ) -> gpui::Stateful<gpui::Div> {
-            let target = px(ChromeMetrics::STANDARD.target_min as f32);
-            div()
+            button_body(t, label)
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
-                .min_w(target)
-                .min_h(target)
-                .flex()
-                .items_center()
-                .justify_center()
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(colour(t.edge(EdgeRole::Control)))
-                .bg(colour(t.surface(SurfaceRole::Recessed)))
-                .hover(move |style| style.bg(colour(t.hover_surface(false))))
-                .cursor_pointer()
                 .on_click(cx.listener(move |pane, _, window, cx| action(pane, window, cx)))
-                .child(label)
         }
     }
 
     // The pane already excludes the host's title, footer and insets. In a
     // short or narrow destination use one viewport, even for wrapped actions.
-    fn controls(id: &'static str, flow: bool) -> gpui::Stateful<gpui::Div> {
-        let strip = div().id(id).flex().flex_wrap().items_center().gap_2().flex_shrink_0();
+    fn controls(base: gpui::Div, id: &'static str, flow: bool) -> gpui::Stateful<gpui::Div> {
+        let strip = base.id(id).flex().flex_wrap().items_center().gap_2().flex_shrink_0();
         if flow { strip } else { strip.min_h_0().max_h(gpui::relative(0.25)).overflow_y_scroll() }
     }
 
@@ -1039,15 +1126,69 @@ pub mod native {
         })
     }
 
-    impl Render for GalleryPane {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let t = self.theme.tokens();
-            let title = if self.open.is_some() { "Gallery" } else { "Gallery · read only" };
+    fn button_body(t: ChromeTokens, label: &'static str) -> gpui::Div {
+        let target = px(ChromeMetrics::STANDARD.target_min as f32);
+        div()
+            .min_w(target)
+            .min_h(target)
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(colour(t.edge(EdgeRole::Control)))
+            .bg(colour(t.surface(SurfaceRole::Recessed)))
+            .hover(move |style| style.bg(colour(t.hover_surface(false))))
+            .cursor_pointer()
+            .child(label)
+    }
+    impl GalleryPane {
+        fn artwork_body(&self, t: ChromeTokens, row: &Row<'_>, details: String) -> gpui::Div {
+            let preview = div().w(px(84.)).h(px(64.)).flex_shrink_0().flex().items_center().justify_center();
+            let preview = if matches!(row.preview, Preview::Ready(_))
+                && let Some(image) = self.images.get(row.artwork.id())
+            {
+                preview
+                    .bg(gpui::rgb(THUMBNAIL_BACKING))
+                    .child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
+            } else {
+                preview
+                    .bg(colour(t.surface(SurfaceRole::Recessed)))
+                    .text_color(colour(t.text(TextRole::Secondary)))
+                    .text_xs()
+                    .child(match row.preview {
+                        Preview::Pending => "Loading…",
+                        Preview::Changed => "Refresh",
+                        Preview::HandedOff => "Requested",
+                        Preview::Missing | Preview::Unreadable | Preview::Unavailable | Preview::Ready(_) => {
+                            "No preview"
+                        }
+                    })
+            };
+            let is_selected = row.selected;
+            let bg = if is_selected { SurfaceRole::Selected } else { SurfaceRole::Panel };
+            let edge = if is_selected { EdgeRole::Selected } else { EdgeRole::Control };
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .p_2()
+                .border_l_2()
+                .border_color(colour(t.edge(edge)))
+                .bg(colour(t.surface(bg)))
+                .hover(move |style| style.bg(colour(t.hover_surface(is_selected))))
+                .cursor_pointer()
+                .child(preview)
+                .child(
+                    div().flex_1().min_w_0().child(div().truncate().child(row.artwork.title().to_owned())).child(
+                        div().truncate().text_xs().text_color(colour(t.text(TextRole::Secondary))).child(details),
+                    ),
+                )
+        }
+        fn list_body(&self) -> gpui::Stateful<gpui::Div> {
             let flow = self.flow;
-            let mut bar = controls("gallery-controls", flow).child(div().text_xl().child(title));
-            for button in browse::tools(&self.view, self.reading) {
-                bar = bar.child(Self::browse_button(t, button, cx));
-            }
             let group = div().id("gallery-list").flex().flex_col();
             let mut list = if flow { group.flex_shrink_0() } else { group.flex_1().min_h_0() };
             let status = self.view.status_message(self.reading);
@@ -1062,9 +1203,241 @@ pub mod native {
                 };
                 list = list.child(notice);
             }
+            list
+        }
+    }
+    fn header(base: gpui::Div, flow: bool, title: &'static str) -> gpui::Stateful<gpui::Div> {
+        controls(base, "gallery-controls", flow).child(div().text_xl().child(title))
+    }
+
+    fn row_group(base: gpui::Div) -> gpui::Stateful<gpui::Div> {
+        base.id("gallery-rows").role(Role::ListBox).aria_label("Saved artwork")
+    }
+
+    fn pagination(base: gpui::Div, flow: bool, count: Option<String>) -> gpui::Stateful<gpui::Div> {
+        let mut footer = controls(base, "gallery-pagination", flow);
+        if let Some(label) = count {
+            footer = footer.child(div().id("gallery-count").role(Role::Status).aria_label(label.clone()).child(label));
+        }
+
+        footer
+    }
+
+    fn container(
+        t: ChromeTokens,
+        title: &'static str,
+        bar: gpui::Stateful<gpui::Div>,
+        list: gpui::Stateful<gpui::Div>,
+        footer: gpui::Stateful<gpui::Div>,
+        track: Option<&ScrollHandle>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let pane = div()
+            .id("gallery-pane")
+            .role(Role::Group)
+            .aria_label(title)
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .bg(colour(t.surface(SurfaceRole::Chrome)))
+            .text_color(colour(t.text(TextRole::Primary)))
+            .text_sm()
+            .child(bar)
+            .child(list)
+            .child(footer);
+        if let Some(handle) = track { pane.px_2().overflow_y_scroll().track_scroll(handle) } else { pane.p_3() }
+    }
+    /// Split handles belong to three distinct direct lists. In Flow the
+    /// outer pane alone scrolls. Only supply a key for a new reveal request.
+    #[derive(Clone, Copy)]
+    pub enum BrowseScroll<'a> {
+        Split { tools: &'a ScrollHandle, rows: &'a ScrollHandle, pager: &'a ScrollHandle },
+        Flow { pane: &'a ScrollHandle, reveal: Option<&'a BrowseKey> },
+    }
+
+    pub type BrowseDecorator<'a> = dyn Fn(gpui::Div, &BrowseKey) -> Option<gpui::Stateful<gpui::Div>> + 'a;
+    pub type BrowseCurrent = dyn Fn(&Window, &App) -> bool;
+
+    /// The root owns all identity, focus, description, pointer and assistive
+    /// routing. Its weak guard covers publication, scope, geometry and mount.
+    pub struct BrowseHost<'a> {
+        pub expected: &'a BrowseRoster,
+        pub decorate: &'a BrowseDecorator<'a>,
+        pub scroll: BrowseScroll<'a>,
+        pub current: Rc<BrowseCurrent>,
+    }
+
+    #[derive(Clone)]
+    struct HostedFrame {
+        pane: gpui::WeakEntity<GalleryPane>,
+        roster: Rc<BrowseRoster>,
+        current: Rc<BrowseCurrent>,
+    }
+
+    impl HostedFrame {
+        fn matches(&self, pane: &GalleryPane) -> bool {
+            pane.browse_roster().is_some_and(|now| self.roster.same_live_page(&now) && *self.roster == now)
+        }
+
+        // Called after Studio's synchronous render borrow has ended.
+        fn admitted(&self, window: &Window, app: &App) -> bool {
+            (self.current)(window, app) && self.pane.upgrade().is_some_and(|pane| self.matches(pane.read(app)))
+        }
+
+        fn group(&self, scroll: BrowseScroll<'_>, target: Option<Target>, group: Group) -> gpui::Div {
+            let BrowseScroll::Flow { pane, .. } = scroll else { return div() };
+            let Some(target) = target.filter(|t| t.group == group) else { return div() };
+            let frame = self.clone();
+            let handle = pane.clone();
+            // This inner group must be untracked or GPUI won't populate its
+            // children vector. Never turn the child index into a pane index.
+            div().on_children_prepainted(move |children, window, app| {
+                if !frame.admitted(window, app) || children.len() != target.children {
+                    return;
+                }
+                let Some(item) = children.get(target.index) else { return };
+                let bounds = handle.bounds();
+                let offset = handle.offset();
+                let max = handle.max_offset();
+                let rem = window.rem_size();
+                let size = window.viewport_size();
+                if !single_flow(bounds.size.width.into(), bounds.size.height.into(), rem.into()) {
+                    return;
+                }
+                let Some(y) = browse::flow_y(
+                    bounds.top().into(),
+                    bounds.bottom().into(),
+                    item.top().into(),
+                    item.bottom().into(),
+                    offset.y.into(),
+                    max.y.into(),
+                ) else {
+                    return;
+                };
+                let frame = frame.clone();
+                let handle = handle.clone();
+                window.on_next_frame(move |window, app| {
+                    if frame.admitted(window, app)
+                        && (window.viewport_size(), window.rem_size()) == (size, rem)
+                        && (handle.bounds(), handle.offset(), handle.max_offset()) == (bounds, offset, max)
+                    {
+                        let mut next = offset;
+                        next.y = px(y);
+                        handle.set_offset(next);
+                        window.refresh();
+                    }
+                });
+            })
+        }
+
+        fn wrap(self, body: gpui::Stateful<gpui::Div>) -> gpui::AnyElement {
+            div()
+                .size_full()
+                .min_h_0()
+                .min_w_0()
+                .on_children_prepainted(move |children, window, app| {
+                    let [bounds] = children.as_slice() else { return };
+                    let size = window.viewport_size();
+                    let rem = window.rem_size();
+                    let next = single_flow(bounds.size.width.into(), bounds.size.height.into(), rem.into());
+                    if next == self.roster.single_flow() || !self.admitted(window, app) {
+                        return;
+                    }
+                    let frame = self.clone();
+                    window.on_next_frame(move |window, app| {
+                        if !(frame.current)(window, app) || (window.viewport_size(), window.rem_size()) != (size, rem) {
+                            return;
+                        }
+                        let _ = frame.pane.update(app, |pane, cx| {
+                            if frame.matches(pane) {
+                                pane.flow = next;
+                                cx.notify();
+                            }
+                        });
+                    });
+                })
+                .child(body)
+                .into_any_element()
+        }
+    }
+
+    /// Project the original entity. None retires this entire presentation.
+    /// Do not substitute the standalone pane or keep a partial binding set.
+    pub fn render_browse(
+        pane: &gpui::Entity<GalleryPane>,
+        host: BrowseHost<'_>,
+        app: &App,
+    ) -> Option<gpui::AnyElement> {
+        let gallery = pane.read(app);
+        let roster = gallery.browse_roster()?;
+        let (flow, reveal) = match host.scroll {
+            BrowseScroll::Split { tools, rows, pager } => {
+                if std::ptr::eq(tools, rows) || std::ptr::eq(tools, pager) || std::ptr::eq(rows, pager) {
+                    return None;
+                }
+                (false, None)
+            }
+            BrowseScroll::Flow { reveal, .. } => (true, reveal),
+        };
+        let mut plan = Plan::prepare(host.expected, &roster, flow, reveal)?;
+        let frame = HostedFrame { pane: pane.downgrade(), roster: Rc::new(roster), current: host.current };
+        let t = gallery.theme.tokens();
+        let title = "Gallery · read only";
+        let group = |which| frame.group(host.scroll, plan.target, which);
+        let mut bar = header(group(Group::Tools), flow, title);
+        let mut options = row_group(group(Group::Rows));
+        let mut footer = pagination(group(Group::Pager), flow, gallery.view.page_label());
+        for button in browse::tools(&gallery.view, gallery.reading) {
+            bar =
+                bar.child(plan.decorate(BrowseKey::Control(button.id), button_body(t, button.label), host.decorate)?);
+        }
+        for row in gallery.view.rows() {
+            let key = BrowseKey::Artwork(row.artwork.id().clone());
+            options = options.child(plan.decorate(
+                key,
+                gallery.artwork_body(t, &row, browse::details(row.artwork)),
+                host.decorate,
+            )?);
+        }
+        for button in browse::pager(&gallery.view) {
+            footer = footer.child(plan.decorate(
+                BrowseKey::Control(button.id),
+                button_body(t, button.label),
+                host.decorate,
+            )?);
+        }
+        if !plan.finished() {
+            return None;
+        }
+        let track = match host.scroll {
+            BrowseScroll::Split { tools, rows, pager } => {
+                bar = bar.track_scroll(tools);
+                options = options.flex_1().min_h_0().overflow_y_scroll().track_scroll(rows);
+                footer = footer.track_scroll(pager);
+                None
+            }
+            BrowseScroll::Flow { pane, .. } => {
+                options = options.flex_shrink_0();
+                Some(pane)
+            }
+        };
+        let body = container(t, title, bar, gallery.list_body().child(options), footer, track);
+        Some(frame.wrap(body))
+    }
+
+    impl Render for GalleryPane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = self.theme.tokens();
+            let title = if self.open.is_some() { "Gallery" } else { "Gallery · read only" };
+            let flow = self.flow;
+            let mut bar = header(div(), flow, title);
+            for button in browse::tools(&self.view, self.reading) {
+                bar = bar.child(Self::browse_button(t, button, cx));
+            }
+            let list = self.list_body();
             let target = SelectionReveal::poll(&mut self.reveal, &self.view);
             let rows = if flow { flow_options(&self.list_scroll, target) } else { div() };
-            let options = rows.id("gallery-rows").role(Role::ListBox).aria_label("Saved artwork");
+            let options = row_group(rows);
             let mut options = if flow {
                 options.flex_shrink_0()
             } else {
@@ -1076,74 +1449,23 @@ pub mod native {
             let mut selected = None;
             for row in self.view.rows() {
                 let details = browse::details(row.artwork);
-                let preview = div().w(px(84.)).h(px(64.)).flex_shrink_0().flex().items_center().justify_center();
-                let preview = if matches!(row.preview, Preview::Ready(_))
-                    && let Some(image) = self.images.get(row.artwork.id())
-                {
-                    preview
-                        .bg(gpui::rgb(THUMBNAIL_BACKING))
-                        .child(img(image.clone()).size_full().object_fit(ObjectFit::Contain))
-                } else {
-                    preview
-                        .bg(colour(t.surface(SurfaceRole::Recessed)))
-                        .text_color(colour(t.text(TextRole::Secondary)))
-                        .text_xs()
-                        .child(match row.preview {
-                            Preview::Pending => "Loading…",
-                            Preview::Changed => "Refresh",
-                            Preview::HandedOff => "Requested",
-                            Preview::Missing | Preview::Unreadable | Preview::Unavailable | Preview::Ready(_) => {
-                                "No preview"
-                            }
-                        })
-                };
                 if row.can_open {
                     selected = Some(row.token.clone());
                 }
+                let body = self.artwork_body(t, &row, details.clone());
                 let token = row.token;
-                let is_selected = row.selected;
-                let bg = if is_selected { SurfaceRole::Selected } else { SurfaceRole::Panel };
-                let edge = if is_selected { EdgeRole::Selected } else { EdgeRole::Control };
                 options = options.child(
-                    div()
-                        .id(row.artwork.id().widget_key())
+                    body.id(row.artwork.id().widget_key())
                         .role(Role::ListBoxOption)
                         .aria_selected(row.selected)
                         .aria_label(row.artwork.title().to_owned())
-                        .aria_description(details.clone())
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .p_2()
-                        .border_l_2()
-                        .border_color(colour(t.edge(edge)))
-                        .bg(colour(t.surface(bg)))
-                        .hover(move |style| style.bg(colour(t.hover_surface(is_selected))))
-                        .cursor_pointer()
+                        .aria_description(details)
                         .on_click(cx.listener(move |pane, _, _, cx| {
                             pane.select(&token, cx);
-                        }))
-                        .child(preview)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().truncate().child(row.artwork.title().to_owned()))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(colour(t.text(TextRole::Secondary)))
-                                        .child(details),
-                                ),
-                        ),
+                        })),
                 );
             }
-            let mut footer = controls("gallery-pagination", flow);
-            if let Some(label) = self.view.page_label() {
-                footer =
-                    footer.child(div().id("gallery-count").role(Role::Status).aria_label(label.clone()).child(label));
-            }
+            let mut footer = pagination(div(), flow, self.view.page_label());
             for button in browse::pager(&self.view) {
                 footer = footer.child(Self::browse_button(t, button, cx));
             }
@@ -1172,21 +1494,7 @@ pub mod native {
                     cx,
                 ));
             }
-            let pane = div()
-                .id("gallery-pane")
-                .role(Role::Group)
-                .aria_label(title)
-                .size_full()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .bg(colour(t.surface(SurfaceRole::Chrome)))
-                .text_color(colour(t.text(TextRole::Primary)))
-                .text_sm()
-                .child(bar)
-                .child(list.child(options))
-                .child(footer);
-            let pane = if flow { pane.px_2().overflow_y_scroll().track_scroll(&self.list_scroll) } else { pane.p_3() };
+            let pane = container(t, title, bar, list.child(options), footer, flow.then_some(&self.list_scroll));
             // Measure the allocated frame, never the scroll content. Keep
             // the safe flow until the host has actually laid out this pane.
             let entity = cx.weak_entity();
@@ -1478,6 +1786,99 @@ mod tests {
         assert!(!view.publish(cancelled.read()));
         assert!(SelectionReveal::capture(&view).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn hosted_browse_requires_the_complete_current_page_and_one_decoration_per_key() -> io::Result<()> {
+        use super::browse::{BrowseKey, BrowseRoster, Group, Plan, Target};
+        use std::cell::RefCell;
+        let root = Root::new()?;
+        for i in 0..=2 * PAGE_ROWS {
+            root.art(&i.to_string(), "Same title")?;
+        }
+        let mut view = root.view();
+        refresh(&mut view);
+        assert!(view.show_page(1));
+        let snapshot =
+            |v: &GalleryView| BrowseRoster::capture(v, false, false, true).ok_or_else(|| io::Error::other("roster"));
+        let page = snapshot(&view)?;
+        let plan = |reveal: Option<&BrowseKey>| {
+            Plan::prepare(&page, &page, true, reveal).ok_or_else(|| io::Error::other("plan"))
+        };
+        assert!(Plan::prepare(&page, &page, false, None).is_none());
+        assert!(plan(Some(&BrowseKey::Control("gallery-open"))).is_err());
+        let button = |b: &browse::BrowseButton| BrowseKey::Control(b.id);
+        let keys: Vec<_> = page
+            .tools()
+            .iter()
+            .map(button)
+            .chain(page.rows().iter().map(|r| BrowseKey::Artwork(r.id.clone())))
+            .chain(page.pager().iter().map(button))
+            .collect();
+        let expected = (1..=3)
+            .map(|index| Target { group: Group::Tools, index, children: 4 })
+            .chain((0..PAGE_ROWS).map(|index| Target { group: Group::Rows, index, children: PAGE_ROWS }))
+            .chain((1..=2).map(|index| Target { group: Group::Pager, index, children: 3 }));
+        let called = RefCell::new(Vec::new());
+        let mut render = plan(None)?;
+        assert!(render.target.is_none());
+        assert_eq!(keys.len(), PAGE_ROWS + 5);
+        for (i, (key, target)) in keys.iter().zip(expected).enumerate() {
+            assert_eq!(plan(Some(key))?.target, Some(target));
+            assert_eq!(
+                render.decorate(key.clone(), i, &|j, k| {
+                    called.borrow_mut().push(k.clone());
+                    Some(j)
+                }),
+                Some(i)
+            );
+        }
+        assert!(render.finished());
+        assert_eq!(called.into_inner(), keys);
+
+        let mut rejected = plan(None)?;
+        let reload = BrowseKey::Control("gallery-refresh");
+        assert!(rejected.decorate(reload.clone(), (), &|_, _| None::<()>).is_none());
+        assert!(!rejected.finished());
+        let mut duplicate = plan(None)?;
+        assert_eq!(duplicate.decorate(reload.clone(), (), &|_, _| Some(())), Some(()));
+        assert!(duplicate.decorate(reload, (), &|_, _| Some(())).is_none());
+        assert!(!duplicate.finished());
+        assert!(view.select(&token(&view, 0)?));
+        let selected = snapshot(&view)?;
+        assert!(page.same_live_page(&selected));
+        assert!(Plan::prepare(&page, &selected, true, None).is_none());
+        let mut foreign = root.view();
+        refresh(&mut foreign);
+        assert!(foreign.show_page(1));
+        assert!(foreign.select(&token(&foreign, 0)?));
+        let other = snapshot(&foreign)?;
+        assert!(!selected.same_live_page(&other));
+        assert!(Plan::prepare(&selected, &other, true, None).is_none());
+        let scan = view.refresh();
+        assert!(!page.same_live_page(&page));
+        assert!(plan(None).is_err());
+        view.cancel_refresh();
+        assert!(!view.publish(scan.read()));
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_flow_respects_manual_scroll_clipping_and_bounded_geometry() {
+        use super::browse::flow_y;
+        // The visible area is 60..162, already including the pane offset.
+        let measure = |a, b| flow_y(60., 162., a, b, -80., 200.);
+        assert_eq!(measure(60., 162.), None);
+        assert_eq!(measure(30., 110.), Some(-50.));
+        assert_eq!(measure(97., 177.), Some(-95.));
+        assert_eq!(measure(-200., -120.), Some(0.));
+        assert_eq!(measure(400., 480.), Some(-200.));
+        assert_eq!(measure(66., 198.), Some(-86.));
+        assert_eq!(measure(60., 192.), None);
+        assert_eq!(measure(62., 62.), None);
+        assert_eq!(measure(f32::NAN, 120.), None);
+        assert_eq!(flow_y(60., 60., 1., 2., -80., 200.), None);
+        assert_eq!(flow_y(60., 162., 1., 2., -220., 200.), None);
     }
 
     #[test]
@@ -1927,6 +2328,10 @@ mod reviewed_tests {
         replace_marker(&a)?;
         assert!(!view.select(&first));
         let current = snapshot(&view)?;
+        let flow = BrowseRoster::capture(&view, false, false, true).ok_or_else(|| io::Error::other("flow"))?;
+        let plan = browse::Plan::prepare(&flow, &flow, true, Some(&key)).ok_or_else(|| io::Error::other("target"))?;
+        assert_eq!(plan.target, Some(browse::Target { group: browse::Group::Rows, index: 0, children: 1 }));
+        assert!(browse::Plan::prepare(&full, &current, false, None).is_none());
         assert_eq!(current.count_label(), Some("Page 1 of 1 · 1 shown"));
         assert!(full.resolve(&current, &key).is_none());
         let Some(Request::Select(token)) = current.resolve(&current, &key) else { return Err(io::Error::other("row")) };
