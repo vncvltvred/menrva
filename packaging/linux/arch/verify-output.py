@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 
 NAMES = ("menrva-bin", "menrva-webview-bin")
@@ -136,6 +137,22 @@ def verify_packages(directory, expected, receipts=False):
     return tuple((packages[name], admitted[name]) if receipts else packages[name] for name in NAMES)
 
 
+def copy_exclusively(directory, paths):
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError("Arch copy destination is not a real directory")
+    for source in paths:
+        # The private native qualification directory is create-only. Do
+        # not silently accept another writer's identical bytes at a name.
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("Arch copy source is not a regular file")
+            with (directory / source.name).open("xb") as target:
+                shutil.copyfileobj(stream, target, 1024 * 1024)
+                target.flush()
+                os.fsync(target.fileno())
+
+
 def artifact_receipt(directory, version, source):
     """Check the exact qualified artifact set without installing packages."""
     if not stat.S_ISDIR(directory.lstat().st_mode):
@@ -201,9 +218,14 @@ def main():
     artifacts.add_argument("--version", required=True)
     artifacts.add_argument("--source", type=Path, required=True)
     artifacts.add_argument("--native-log", type=Path)
+    copy = commands.add_parser("copy")
+    copy.add_argument("--directory", type=Path, required=True)
+    copy.add_argument("paths", nargs="+", type=Path)
     args = parser.parse_args()
     if args.command == "expected":
         print(expected_version(args.version, args.source, args.recipe, args.archive, args.checksums))
+    elif args.command == "copy":
+        copy_exclusively(args.directory, args.paths)
     elif args.command == "artifacts":
         observed = artifact_receipt(args.directory, args.version, args.source)
         if args.native_log is None:

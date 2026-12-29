@@ -79,7 +79,7 @@ review_pair
 for name in "$(basename -- "$main")" "$(basename -- "$web")" SHA256SUMS.txt qualification.txt; do
   [[ ! -e "$out/$name" && ! -L "$out/$name" ]] || { echo "occupied Arch output: $name" >&2; exit 1; }
 done
-cp --no-clobber -- "$main" "$web" "$out/"
+python3 -B "$HERE/verify-output.py" copy --directory "$out" "$main" "$web"
 review_pair
 # Publish only if copied regular-file bytes equal the exact pre-install pair.
 main_copy="$out/$(basename -- "$main")"

@@ -330,7 +330,7 @@ publication = script[script.index("\nreview_pair\nfor name in"):].strip()
 with tempfile.TemporaryDirectory(prefix="menrva-arch-receipt-") as td:
     base=Path(td)
     for mode in ("exact","changed-main","changed-web","replaced-same-bytes","symlink-source",
-                 "missing-source","changed-copy","symlink-copy","occupied-output"):
+                 "missing-source","changed-copy","symlink-copy","occupied-output","late-identical-output","late-foreign-output"):
         case=base/mode;case.mkdir()
         out=case/"out";out.mkdir()
         main=case/"main.pkg.tar.zst";web=case/"web.pkg.tar.zst"
@@ -347,13 +347,21 @@ with tempfile.TemporaryDirectory(prefix="menrva-arch-receipt-") as td:
         elif mode=="missing-source": web.unlink()
         elif mode=="occupied-output": (out/main.name).write_bytes(b"foreign")
         mock=case/"bin";mock.mkdir()
-        executable(mock/"cp", '''#!/bin/sh
+        executable(mock/"python3", '''#!/bin/sh
 set -eu
-/bin/cp "$@"
-case "$MODE" in
-  changed-copy) printf 'changed copied package' >"$MOCK_OUT/main.pkg.tar.zst" ;;
-  symlink-copy) rm -- "$MOCK_OUT/web.pkg.tar.zst"; ln -s -- "$MOCK_WEB" "$MOCK_OUT/web.pkg.tar.zst" ;;
-esac
+if [ "$#" -ge 3 ] && [ "$3" = copy ]; then
+  case "$MODE" in
+    late-identical-output) /bin/cp -- "$MOCK_MAIN" "$MOCK_OUT/main.pkg.tar.zst" ;;
+    late-foreign-output) printf 'foreign late' > "$MOCK_OUT/main.pkg.tar.zst" ;;
+  esac
+  /usr/bin/python3 "$@"
+  case "$MODE" in
+    changed-copy) printf 'changed copied package' >"$MOCK_OUT/main.pkg.tar.zst" ;;
+    symlink-copy) rm -- "$MOCK_OUT/web.pkg.tar.zst"; ln -s -- "$MOCK_WEB" "$MOCK_OUT/web.pkg.tar.zst" ;;
+  esac
+else
+  exec /usr/bin/python3 "$@"
+fi
 ''')
         env=dict(os.environ,PATH=str(mock)+os.pathsep+os.defpath,MOCK_MAIN=str(main),MOCK_WEB=str(web),MOCK_OUT=str(out),MODE=mode,MOCK_HERE=str(p.parent),MAIN_OWNER=receipt[0],WEB_OWNER=receipt[1])
         runner='''set -euo pipefail
@@ -374,7 +382,9 @@ review_pair() {
             assert (out/main.name).read_bytes()==main.read_bytes()
             assert (out/web.name).read_bytes()==web.read_bytes()
         if mode=="occupied-output": assert (out/main.name).read_bytes()==b"foreign"
-print("Arch pre-install package receipt and post-removal publication: nine actual gate controls passed.")
+        if mode=="late-identical-output": assert (out/main.name).read_bytes()==main.read_bytes()
+        if mode=="late-foreign-output": assert (out/main.name).read_bytes()==b"foreign late"
+print("Arch pre-install package receipt and post-removal publication: eleven actual gate controls passed, including two late collisions.")
 
 # Recheck the complete native artifact receipt in the host before upload.
 # Real regular files and digest checks, not a hosted workflow or install.
