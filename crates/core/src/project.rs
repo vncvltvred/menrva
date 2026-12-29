@@ -2557,11 +2557,20 @@ fn write_artwork(saved: &mut Saved, dir: &Path, snapshot: SaveSnapshot) -> Resul
     saved.layers.retain(|id, _| file.document.layer(*id).is_some());
     saved.layer_data.retain(|id, _| file.document.layer(*id).is_some());
     if let Ok(entries) = fs::read_dir(dir.join("layers")) {
-        // (a plugin's layer's data file stays while the layer is there, even one never read, under
-        // its earlier name until there is one under its own)
-        let plugins = file.document.layers().iter().filter(|l| l.plugin.is_some()).map(|l| {
-            let path = layer_data_path(dir, l.id);
-            if path.exists() { path } else { old_layer_data_path(dir, l.id) }
+        // A plugin's original data remains even when its read refused.
+        // A metadata refusal is not proof its current spelling is absent;
+        // in that case keep both candidate names. Only an admitted layer
+        // and a successful presence check authorize obsolete-name pruning.
+        let admitted: std::collections::HashSet<_> = layer_data.iter().map(|(id, _)| *id).collect();
+        let plugins = file.document.layers().iter().filter(|l| l.plugin.is_some()).flat_map(|l| {
+            let current = layer_data_path(dir, l.id);
+            let legacy = old_layer_data_path(dir, l.id);
+            let keep = match current_layer_data_present(&current) {
+                Ok(true) if admitted.contains(&l.id) => [Some(current), None],
+                Ok(false) if admitted.contains(&l.id) => [Some(legacy), None],
+                _ => [Some(current), Some(legacy)],
+            };
+            keep.into_iter().flatten()
         });
         // (and a layer's store while it has one)
         let stores = stored.iter().map(|id| crate::layer_store::store_path(dir, *id));
@@ -2813,8 +2822,19 @@ impl CanvasSession {
         let mut data_unread = Vec::new();
         let plugin_layers: Vec<LayerId> = doc.layers().iter().filter(|l| l.plugin.is_some()).map(|l| l.id).collect();
         for id in plugin_layers {
-            let path = layer_data_path(&dir, id);
-            let path = if path.exists() { path } else { old_layer_data_path(&dir, id) };
+            let current = layer_data_path(&dir, id);
+            let path = match current_layer_data_present(&current) {
+                Ok(true) => current,
+                Ok(false) => old_layer_data_path(&dir, id),
+                Err(e) => {
+                    // A stale legacy item list is not the current layer
+                    // merely because its real metadata could not be read.
+                    // Keep the existing visible pixels and block edits.
+                    log::error!("layer {id:?}'s current plugin data is unavailable: {e}");
+                    data_unread.push(id);
+                    continue;
+                }
+            };
             match fs::read(&path).or_else(|_| fs::read(&path)) {
                 Ok(bytes) => {
                     data_hashes.push((id, pixels_hash(&bytes)));
@@ -4584,6 +4604,29 @@ fn read_saved_layer_store(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// Where a plugin's layer's data is kept, beside its pixels.
 pub(crate) fn layer_data_path(dir: &Path, id: LayerId) -> PathBuf {
     dir.join("layers").join(format!("{}.layerdata", id.0))
+}
+
+/// Prefer the actual current plugin data name, but only fall back to the
+/// historical name when its absence was genuinely observed. Unavailable
+/// metadata or a non-regular current member does not establish absence.
+fn current_layer_data_present(path: &Path) -> std::io::Result<bool> {
+    #[cfg(test)]
+    recovery_read_hook::reading(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt as _;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return Err(std::io::Error::other("current plugin layer data identity unavailable")); // i18n: literal — internal custody diagnostic
+                }
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(_) => Err(std::io::Error::other("current plugin layer data is not a regular file")), // i18n: literal — internal custody diagnostic
+    }
 }
 
 /// Where earlier versions kept it: read when the file above isn't there, and left until a save

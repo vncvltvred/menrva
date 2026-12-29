@@ -27741,6 +27741,89 @@ fn with_its_plugin_removed_a_vector_layer_shows_its_saved_pixels_and_imported_ag
 }
 
 #[test]
+fn vector_current_and_legacy_data_survive_metadata_refusal_without_stale_editable_fallback() {
+    use crate::project::recovery_read_hook::with_error;
+    use std::{fs, io::ErrorKind};
+    let (s, plugins, dir) = vector_session(120, "data-metadata-refused").expect("actual bundled vector plugin and GPU"); // i18n: literal — native fixture
+    let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
+    let folder = std::path::Path::new(&dir).join("artwork");
+    let path = folder.to_string_lossy().into_owned();
+    s.set_color(0.2, 0.6, 0.9);
+    stroke_across(&s, 30.0, 10.0, 110.0);
+    assert_eq!(vector_items(&s, vector).len(), 1);
+    s.save(path.clone()).unwrap();
+    let data = folder.join("layers").join(format!("{vector}.layerdata"));
+    let legacy = folder.join("layers").join(format!("{vector}.vector"));
+    let stale = fs::read(&data).unwrap();
+    assert!(stale.starts_with(b"PCVL"));
+
+    s.set_color(0.8, 0.3, 0.2);
+    stroke_across(&s, 85.0, 10.0, 110.0);
+    let expected_items = vector_items(&s, vector);
+    let exact_pixels = layer_rgba(&s, vector);
+    assert_eq!(expected_items.len(), 2);
+    s.save(path.clone()).unwrap();
+    let current = fs::read(&data).unwrap();
+    assert!(current.starts_with(b"PCVL") && current != stale);
+    fs::write(&legacy, &stale).unwrap();
+
+    // With the original editable data already admitted, inject the
+    // actual cleanup metadata refusal during an unrelated title save.
+    assert!(s.set_name("Title while metadata is unavailable".to_owned())); // i18n: literal — native fixture title
+    with_error(&data, 0, ErrorKind::PermissionDenied, || s.save(path.clone())).unwrap();
+    assert_eq!(fs::read(&data).unwrap(), current);
+    assert_eq!(fs::read(&legacy).unwrap(), stale);
+
+    let gpu = s.shared.lock().gpu.clone().unwrap();
+    let shown = |opened: &CanvasSession| {
+        opened.use_plugins(std::sync::Arc::clone(&plugins));
+        let mut st = opened.shared.lock();
+        st.window_size = (120, 120);
+        st.view = Some(View::fit((120, 120), (120, 120)));
+        st.gpu = Some(gpu.clone());
+        st.ensure_canvas();
+    };
+    drop(s);
+
+    // Cold open under the same current metadata refusal cannot choose
+    // the stale one-item historical list and make it editable. Its saved
+    // visible picture remains exact, and saving unrelated metadata while
+    // its data remains unadmitted does not remove either candidate.
+    let blocked = with_error(&data, 0, ErrorKind::PermissionDenied, || CanvasSession::open(path.clone())).unwrap();
+    shown(&blocked);
+    assert!(blocked.layers().iter().any(|l| l.id == vector && l.locked));
+    assert_eq!(layer_rgba(&blocked, vector), exact_pixels);
+    blocked.select_layer(vector);
+    stroke_across(&blocked, 60.0, 10.0, 110.0);
+    assert_eq!(layer_rgba(&blocked, vector), exact_pixels);
+    assert!(blocked.set_name("Title while plugin data is unread".to_owned())); // i18n: literal — native fixture title
+    blocked.save(path.clone()).unwrap();
+    assert_eq!(fs::read(&data).unwrap(), current);
+    assert_eq!(fs::read(&legacy).unwrap(), stale);
+    drop(blocked);
+
+    // Fresh observation reads the actual current two-item data, not the
+    // stale legacy list. Normal obsolete-name cleanup is now safe again.
+    let reopened = CanvasSession::open(path.clone()).unwrap();
+    shown(&reopened);
+    assert!(!reopened.layers().iter().any(|l| l.id == vector && l.locked));
+    assert_eq!(vector_items(&reopened, vector), expected_items);
+    assert_eq!(layer_rgba(&reopened, vector), exact_pixels);
+    assert!(reopened.set_name("Title after metadata retry".to_owned())); // i18n: literal — native fixture title
+    reopened.save(path.clone()).unwrap();
+    assert_eq!(fs::read(&data).unwrap(), current);
+    assert!(!legacy.exists());
+    drop(reopened);
+    let final_open = CanvasSession::open(path).unwrap();
+    shown(&final_open);
+    assert_eq!(vector_items(&final_open, vector), expected_items);
+    drop(final_open);
+    drop(plugins);
+    assert_eq!(gpu.errors(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_vector_layer_s_data_saved_under_its_earlier_name_still_opens() {
     let Some((s, plugins, dir)) = vector_session(120, "earlier") else { return };
     let vector = s.add_plugin_layer(VECTOR_KIND.to_owned());
