@@ -95,6 +95,16 @@ jobs:
       - name: Report headless graphics adapter
         run: cargo test -p menrva-gpu --test gpu_choice report_headless_adapter -- --ignored --exact --nocapture
       - run: cargo test --workspace --exclude menrva-web-view
+        env:
+          MENRVA_MIGRATION_WITNESS_DIR: ${{ runner.temp }}/menrva-migration-witness
+      - name: Built-in plugin migration comparison witnesses
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: menrva-built-in-migration-witness
+          path: ${{ runner.temp }}/menrva-migration-witness
+          retention-days: 3
+          if-no-files-found: ignore
 
   web-view:
     name: Linux WebKit view
