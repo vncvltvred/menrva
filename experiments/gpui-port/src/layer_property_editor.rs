@@ -1054,7 +1054,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
     use crate::layer_inspector_view::{Geometry, artwork_view};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     fn layer(id: u64, kind: flat::Kind, current: bool) -> flat::LayerRow {
         flat::LayerRow {
@@ -1092,13 +1092,13 @@ mod tests {
     }
 
     struct Artwork {
-        state: RefCell<flat::ReadState>,
-        calls: RefCell<Vec<flat::CoreCall>>,
+        state: Mutex<flat::ReadState>,
+        calls: Mutex<Vec<flat::CoreCall>>,
     }
     impl Artwork {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: RefCell::new(flat::ReadState {
+                state: Mutex::new(flat::ReadState {
                     revision: 3,
                     model: false,
                     rows: vec![layer(2, flat::Kind::Paint, false), layer(1, flat::Kind::Paint, true)],
@@ -1109,27 +1109,27 @@ mod tests {
                     can_undo: true,
                     can_redo: false,
                 }),
-                calls: RefCell::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
             })
         }
     }
     impl flat::LayerSource for Artwork {
         fn read_layers(&self) -> Result<flat::ReadState, flat::Disabled> {
-            Ok(self.state.borrow().clone())
+            Ok(self.state.lock().unwrap().clone())
         }
         fn apply(&self, call: flat::CoreCall) -> Result<(), flat::Disabled> {
-            self.calls.borrow_mut().push(call);
+            self.calls.lock().unwrap().push(call);
             Ok(())
         }
     }
     struct Model {
-        state: RefCell<model::ReadModel>,
-        calls: RefCell<Vec<model::ModelCall>>,
+        state: Mutex<model::ReadModel>,
+        calls: Mutex<Vec<model::ModelCall>>,
     }
     impl Model {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: RefCell::new(model::ReadModel {
+                state: Mutex::new(model::ReadModel {
                     revision: 3,
                     scope: model::Scope { part: 0, channel: model::Channel::Color },
                     parts: vec![
@@ -1151,16 +1151,16 @@ mod tests {
                     can_undo: true,
                     can_redo: false,
                 }),
-                calls: RefCell::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
             })
         }
     }
     impl model::ModelSource for Model {
         fn read_model(&self) -> Result<model::ReadModel, model::Refusal> {
-            Ok(self.state.borrow().clone())
+            Ok(self.state.lock().unwrap().clone())
         }
         fn apply_model(&self, call: model::ModelCall) -> Result<(), model::Refusal> {
-            self.calls.borrow_mut().push(call);
+            self.calls.lock().unwrap().push(call);
             Ok(())
         }
     }
@@ -1172,7 +1172,7 @@ mod tests {
     fn collapsed_current_omits_properties_without_retargeting_or_hiding_rows() {
         let source = Artwork::new();
         {
-            let mut state = source.state.borrow_mut();
+            let mut state = source.state.lock().unwrap();
             let mut group = layer(3, flat::Kind::Group, false);
             group.collapsed = true;
             let mut current = layer(1, flat::Kind::Paint, true);
@@ -1188,10 +1188,10 @@ mod tests {
         assert!(artwork_visible_detached("dock", snapshot).unwrap().is_none());
         let group = snapshot.rows().find(|row| row.key.layer() == 3).unwrap().key;
         assert!(snapshot.row_request(group, flat::RowAction::Fold(false)).is_ok());
-        assert!(source.calls.borrow().is_empty());
+        assert!(source.calls.lock().unwrap().is_empty());
 
         // The newly visible current row receives its own original property bank.
-        source.state.borrow_mut().rows[1].collapsed = false;
+        source.state.lock().unwrap().rows[1].collapsed = false;
         let snapshot = owner.refresh(flat::Context::Ready).unwrap();
         let plan = artwork_visible_detached("dock", snapshot).unwrap().unwrap();
         let Target::Artwork { key, generation } = plan.target() else { panic!("wrong owner") };
@@ -1222,7 +1222,7 @@ mod tests {
                 let Ticket::Artwork(ticket) = worker.recv_timeout(timeout).unwrap() else { panic!("wrong route") };
                 outcomes.push(owner.execute(ticket, flat::Context::Ready));
             }
-            let calls = source.calls.borrow().clone();
+            let calls = source.calls.lock().unwrap().clone();
             (outcomes, calls)
         });
         let (one, two) = ui.recv_timeout(timeout).unwrap();
@@ -1254,10 +1254,10 @@ mod tests {
             published.send((old, discard)).unwrap();
             // Actual owner read changes role with the same numerical row
             // ID/revision; transport must not reconstruct a new stamp.
-            source.state.borrow_mut().scope.channel = model::Channel::Roughness;
+            source.state.lock().unwrap().scope.channel = model::Channel::Roughness;
             let Ticket::Material(ticket) = worker.recv_timeout(timeout).unwrap() else { panic!("wrong route") };
             let outcome = owner.execute(ticket, flat::Context::Ready);
-            let calls = source.calls.borrow().clone();
+            let calls = source.calls.lock().unwrap().clone();
             (outcome, calls)
         });
         let (old, discard) = ui.recv_timeout(timeout).unwrap();
@@ -1283,7 +1283,7 @@ mod tests {
         alias.cancel();
         assert_eq!(plan.handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::Cancelled));
         assert_eq!(alias.choose_blend(91).err(), Some(Refusal::Cancelled));
-        assert!(source.calls.borrow().is_empty());
+        assert!(source.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1313,11 +1313,11 @@ mod tests {
         let handle = plan.handle.clone();
         assert_eq!(handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::NoGesture));
         handle.begin_opacity(bounds(), 110.0, 42.0).unwrap();
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
         assert_eq!(plan.opacity, 0.5);
         let Ticket::Artwork(ticket) = handle.release_opacity(bounds(), 160.0, 42.0).unwrap() else { panic!() };
         assert_eq!(owner.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
-        assert_eq!(src.calls.borrow().as_slice(), &[flat::CoreCall::Opacity(1, 0.75)]);
+        assert_eq!(src.calls.lock().unwrap().as_slice(), &[flat::CoreCall::Opacity(1, 0.75)]);
         assert_eq!(handle.step(1).err(), Some(Refusal::AlreadySubmitted));
         assert_eq!(handle.choose_blend(91).err(), Some(Refusal::AlreadySubmitted));
         assert_eq!(handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::AlreadySubmitted));
@@ -1343,7 +1343,7 @@ mod tests {
         handle.cancel();
         assert_eq!(handle.release_opacity(bounds(), 160.0, 42.0).err(), Some(Refusal::Cancelled));
         assert_eq!(handle.choose_blend(91).err(), Some(Refusal::Cancelled));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1357,7 +1357,7 @@ mod tests {
         assert_eq!(plan.handle.choose_blend(8).err(), Some(Refusal::InvalidValue));
         let Ticket::Artwork(ticket) = plan.handle.choose_blend(91).unwrap() else { panic!() };
         assert_eq!(owner.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
-        assert_eq!(src.calls.borrow().as_slice(), &[flat::CoreCall::Blend(1, 91)]);
+        assert_eq!(src.calls.lock().unwrap().as_slice(), &[flat::CoreCall::Blend(1, 91)]);
         assert_eq!(plan.handle.step(-1).err(), Some(Refusal::AlreadySubmitted));
     }
 
@@ -1367,28 +1367,28 @@ mod tests {
         let mut owner = flat::Inspector::new(&src).unwrap();
         let plan = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
         {
-            let mut state = src.state.borrow_mut();
+            let mut state = src.state.lock().unwrap();
             state.rows[0].current = true;
             state.rows[1].current = false;
         }
         let Ticket::Artwork(stale) = plan.handle.step(1).unwrap() else { panic!() };
         assert_eq!(owner.execute(stale, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
         let src = Model::new();
         let mut owner = model::Inspector::new(&src).unwrap();
         let plan = material("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
-        src.state.borrow_mut().scope.channel = model::Channel::Roughness;
+        src.state.lock().unwrap().scope.channel = model::Channel::Roughness;
         let Ticket::Material(stale) = plan.handle.step(1).unwrap() else { panic!() };
         assert_eq!(owner.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
         let plan = material("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
         {
-            let mut state = src.state.borrow_mut();
+            let mut state = src.state.lock().unwrap();
             state.scope.part = 1;
             state.active_meshes = vec![1];
         }
         let Ticket::Material(stale) = plan.handle.choose_blend(91).unwrap() else { panic!() };
         assert_eq!(owner.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1406,7 +1406,7 @@ mod tests {
         let snap = owner.refresh(flat::Context::Ready).unwrap();
         let plan = material("dock", snap).unwrap();
         assert!(plan.follow_material(snap));
-        source.state.borrow_mut().scope.channel = model::Channel::Roughness;
+        source.state.lock().unwrap().scope.channel = model::Channel::Roughness;
         assert!(!plan.follow_material(owner.refresh(flat::Context::Ready).unwrap()));
         assert_eq!(plan.handle.choose_blend(91).err(), Some(Refusal::Cancelled));
     }
@@ -1426,7 +1426,7 @@ mod tests {
         assert_eq!(draft.initial(), "Layer");
         let Ticket::Artwork(ticket) = draft.commit(snap, "New title").unwrap() else { panic!() };
         assert_eq!(owner.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
-        assert_eq!(src.calls.borrow().as_slice(), &[flat::CoreCall::Rename(1, "New title".into())]);
+        assert_eq!(src.calls.lock().unwrap().as_slice(), &[flat::CoreCall::Rename(1, "New title".into())]);
         let src = Model::new();
         let mut owner = model::Inspector::new(&src).unwrap();
         let snap = owner.refresh(flat::Context::Ready).unwrap();
@@ -1434,9 +1434,9 @@ mod tests {
         let key = snap.rows(part).unwrap().find(|r| r.layer.current).unwrap().key;
         let lease = MaterialRename::begin(snap, key).unwrap();
         let Ticket::Material(stale) = lease.commit("Wrong role").unwrap() else { panic!() };
-        src.state.borrow_mut().scope.channel = model::Channel::Metallic;
+        src.state.lock().unwrap().scope.channel = model::Channel::Metallic;
         assert_eq!(owner.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1468,7 +1468,7 @@ mod tests {
         let Ticket::Artwork(other) = plan.handle.choose_blend(33).unwrap() else { panic!("wrong domain") };
         assert_eq!(owner.execute(next, flat::Context::Ready), flat::Outcome::Applied);
         assert_eq!(owner.execute(other, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
-        assert_eq!(source.calls.borrow().as_slice(), &[flat::CoreCall::Blend(1, 91)]);
+        assert_eq!(source.calls.lock().unwrap().as_slice(), &[flat::CoreCall::Blend(1, 91)]);
     }
 
     #[test]
@@ -1485,13 +1485,13 @@ mod tests {
         let busy = artwork("dock", owner.refresh(flat::Context::Busy).unwrap()).unwrap();
         assert_eq!(busy.handle.step(1).err(), Some(Refusal::Admission(Disabled::Artwork(flat::Disabled::Busy))));
         {
-            let mut state = src.state.borrow_mut();
+            let mut state = src.state.lock().unwrap();
             state.rows[1].locked = true;
         }
         let locked = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
         assert_eq!(locked.rename_disabled, Some(Refusal::Admission(Disabled::Artwork(flat::Disabled::Locked))));
         {
-            let mut state = src.state.borrow_mut();
+            let mut state = src.state.lock().unwrap();
             state.rows = vec![layer(3, flat::Kind::Mask, true), layer(1, flat::Kind::Paint, false)];
         }
         let mask = artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).unwrap();
@@ -1501,7 +1501,7 @@ mod tests {
             Some(Refusal::Admission(Disabled::Artwork(flat::Disabled::WrongKind)))
         );
         {
-            let mut state = src.state.borrow_mut();
+            let mut state = src.state.lock().unwrap();
             let mut group = layer(2, flat::Kind::Group, false);
             group.collapsed = true;
             let mut child = layer(1, flat::Kind::Paint, true);
@@ -1510,6 +1510,6 @@ mod tests {
             state.rows = vec![group, child];
         }
         assert_eq!(artwork("dock", owner.refresh(flat::Context::Ready).unwrap()).err(), Some(Refusal::NoCurrentRow));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 }

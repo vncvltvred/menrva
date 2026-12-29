@@ -950,7 +950,7 @@ mod actual {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::sync::Mutex;
 
     fn layer(id: u64, kind: Kind, parent: Option<u64>, depth: u32) -> LayerRow {
         LayerRow {
@@ -1012,37 +1012,37 @@ mod tests {
     }
 
     struct Spy {
-        model: RefCell<ReadModel>,
-        calls: RefCell<Vec<ModelCall>>,
-        unchanged: Cell<bool>,
-        refuse: Cell<bool>,
+        model: Mutex<ReadModel>,
+        calls: Mutex<Vec<ModelCall>>,
+        unchanged: Mutex<bool>,
+        refuse: Mutex<bool>,
     }
 
     impl Spy {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                model: RefCell::new(model()),
-                calls: RefCell::new(Vec::new()),
-                unchanged: Cell::new(false),
-                refuse: Cell::new(false),
+                model: Mutex::new(model()),
+                calls: Mutex::new(Vec::new()),
+                unchanged: Mutex::new(false),
+                refuse: Mutex::new(false),
             })
         }
     }
 
     impl ModelSource for Spy {
         fn read_model(&self) -> Result<ReadModel, Refusal> {
-            Ok(self.model.borrow().clone())
+            Ok(self.model.lock().unwrap().clone())
         }
 
         fn apply_model(&self, call: ModelCall) -> Result<(), Refusal> {
-            self.calls.borrow_mut().push(call.clone());
-            if self.refuse.get() {
+            self.calls.lock().unwrap().push(call.clone());
+            if *self.refuse.lock().unwrap() {
                 return Err(Refusal::Core(LayerError::CoreRefused));
             }
-            if self.unchanged.get() {
+            if *self.unchanged.lock().unwrap() {
                 return Ok(());
             }
-            let mut s = self.model.borrow_mut();
+            let mut s = self.model.lock().unwrap();
             match call {
                 ModelCall::PickMesh(index) => s.active_meshes = vec![index],
                 ModelCall::PickMore(index) => {
@@ -1097,7 +1097,7 @@ mod tests {
         assert_eq!(snap.rows(different).err(), Some(Refusal::WrongScope));
         assert_eq!(rows[1].level, 3);
         let stable = rows[2].key;
-        src.model.borrow_mut().layers[0].collapsed = true;
+        src.model.lock().unwrap().layers[0].collapsed = true;
         let snap = panel.refresh(Context::Ready).unwrap();
         assert_eq!(snap.rows(shared).unwrap().count(), 2);
         assert_eq!(snap.row_request(stable, RowAction::Select).err(), Some(Refusal::Collapsed));
@@ -1119,7 +1119,7 @@ mod tests {
         let before = first.snapshot().unwrap();
         let stale = before.row_request(r, RowAction::Rename("old part".into())).unwrap();
         {
-            let mut state = src.model.borrow_mut();
+            let mut state = src.model.lock().unwrap();
             state.scope.part = 1;
             state.active_meshes = vec![1];
         }
@@ -1127,7 +1127,7 @@ mod tests {
         let now = first.refresh(Context::Ready).unwrap();
         assert_ne!(row(now, 1), r);
         assert_eq!(now.row_request(r, RowAction::Select).err(), Some(Refusal::WrongScope));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1137,16 +1137,16 @@ mod tests {
         let snap = panel.refresh(Context::Ready).unwrap();
         let color = row(snap, 1);
         let stale = snap.row_request(color, RowAction::Opacity(0.4)).unwrap();
-        src.model.borrow_mut().scope.channel = Channel::Roughness;
+        src.model.lock().unwrap().scope.channel = Channel::Roughness;
         assert_eq!(panel.execute(stale, Context::Ready), Outcome::Refused(Refusal::Stale));
         let snap = panel.refresh(Context::Ready).unwrap();
         let rough = row(snap, 1);
         assert_ne!(color.element_id(), rough.element_id());
         assert_eq!(snap.row_request(color, RowAction::Select).err(), Some(Refusal::WrongScope));
         let stale = snap.row_request(rough, RowAction::TapVisibility).unwrap();
-        src.model.borrow_mut().flat = true;
+        src.model.lock().unwrap().flat = true;
         assert_eq!(panel.execute(stale, Context::Ready), Outcome::Refused(Refusal::Stale));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1175,7 +1175,7 @@ mod tests {
         let request = snap.row_request(active, RowAction::LeaveTile).unwrap();
         assert_eq!(panel.execute(request, Context::Ready), Outcome::Applied);
         assert_eq!(
-            src.calls.borrow().as_slice(),
+            src.calls.lock().unwrap().as_slice(),
             &[ModelCall::ChooseCurrentTile(Channel::Color), ModelCall::LeaveCurrentTile]
         );
     }
@@ -1207,9 +1207,9 @@ mod tests {
         let snap = panel.refresh(Context::Ready).unwrap();
         assert!(snap.meshes(part).unwrap().all(|m| m.effectively_hidden));
         let refused = snap.mesh_request(chosen, MeshAction::SetHidden(true)).unwrap();
-        src.unchanged.set(true);
+        *src.unchanged.lock().unwrap() = true;
         assert_eq!(panel.execute(refused, Context::Ready), Outcome::Uncertain);
-        assert_eq!(src.calls.borrow().len(), 4);
+        assert_eq!(src.calls.lock().unwrap().len(), 4);
         assert!(panel.snapshot().is_none());
     }
 
@@ -1242,9 +1242,9 @@ mod tests {
         assert_eq!(panel.execute(request, Context::Busy), Outcome::Refused(Refusal::Busy));
         let snap = panel.refresh(Context::Ready).unwrap();
         let old = snap.row_request(key, RowAction::Rename("stale row".into())).unwrap();
-        src.model.borrow_mut().layers[3].id = 8;
+        src.model.lock().unwrap().layers[3].id = 8;
         assert_eq!(panel.execute(old, Context::Ready), Outcome::Refused(Refusal::Stale));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1259,10 +1259,10 @@ mod tests {
         assert_eq!(panel.execute(two, Context::Ready), Outcome::Refused(Refusal::Stale));
         let snap = panel.refresh(Context::Ready).unwrap();
         let opacity = snap.row_request(id, RowAction::Opacity(0.42)).unwrap();
-        src.refuse.set(true);
+        *src.refuse.lock().unwrap() = true;
         assert_eq!(panel.execute(opacity, Context::Ready), Outcome::Refused(Refusal::Core(LayerError::CoreRefused)));
         assert_eq!(
-            src.calls.borrow().as_slice(),
+            src.calls.lock().unwrap().as_slice(),
             &[ModelCall::Layer(CoreCall::Rename(1, "specific".into())), ModelCall::Layer(CoreCall::Opacity(1, 0.42))]
         );
         let snap = panel.refresh(Context::Ready).unwrap();
@@ -1275,14 +1275,14 @@ mod tests {
         let src = Spy::new();
         let mut panel = Inspector::new(&src).unwrap();
         panel.refresh(Context::Ready).unwrap();
-        src.model.borrow_mut().active_meshes = vec![1];
+        src.model.lock().unwrap().active_meshes = vec![1];
         assert_eq!(panel.refresh(Context::Ready).err(), Some(Refusal::Inconsistent));
         assert!(panel.snapshot().is_none());
-        src.model.borrow_mut().active_meshes = vec![0];
-        src.model.borrow_mut().placing = true;
+        src.model.lock().unwrap().active_meshes = vec![0];
+        src.model.lock().unwrap().placing = true;
         let snap = panel.refresh(Context::Ready).unwrap();
         assert_eq!(snap.panel_request(PanelAction::AddPaint).err(), Some(Refusal::Busy));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 }
 

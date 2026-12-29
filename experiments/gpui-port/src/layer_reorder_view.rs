@@ -868,7 +868,7 @@ pub mod native {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
-    use std::{cell::RefCell, sync::Arc};
+    use std::sync::{Arc, Mutex};
 
     fn item(id: u64, kind: flat::Kind, parent: Option<u64>, depth: u32) -> flat::LayerRow {
         flat::LayerRow {
@@ -911,13 +911,13 @@ mod tests {
         ]
     }
     struct Source {
-        state: RefCell<flat::ReadState>,
-        calls: RefCell<Vec<flat::CoreCall>>,
+        state: Mutex<flat::ReadState>,
+        calls: Mutex<Vec<flat::CoreCall>>,
     }
     impl Source {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: RefCell::new(flat::ReadState {
+                state: Mutex::new(flat::ReadState {
                     revision: 1,
                     model: false,
                     rows: rows(),
@@ -928,27 +928,27 @@ mod tests {
                     can_undo: true,
                     can_redo: false,
                 }),
-                calls: RefCell::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
             })
         }
     }
     impl flat::LayerSource for Source {
         fn read_layers(&self) -> Result<flat::ReadState, flat::Disabled> {
-            Ok(self.state.borrow().clone())
+            Ok(self.state.lock().unwrap().clone())
         }
         fn apply(&self, call: flat::CoreCall) -> Result<(), flat::Disabled> {
-            self.calls.borrow_mut().push(call);
+            self.calls.lock().unwrap().push(call);
             Ok(())
         }
     }
     struct ModelSource {
-        state: RefCell<model::ReadModel>,
-        calls: RefCell<Vec<model::ModelCall>>,
+        state: Mutex<model::ReadModel>,
+        calls: Mutex<Vec<model::ModelCall>>,
     }
     impl ModelSource {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: RefCell::new(model::ReadModel {
+                state: Mutex::new(model::ReadModel {
                     revision: 1,
                     scope: model::Scope { part: 0, channel: model::Channel::Color },
                     parts: vec![
@@ -970,16 +970,16 @@ mod tests {
                     can_undo: true,
                     can_redo: false,
                 }),
-                calls: RefCell::new(Vec::new()),
+                calls: Mutex::new(Vec::new()),
             })
         }
     }
     impl model::ModelSource for ModelSource {
         fn read_model(&self) -> Result<model::ReadModel, model::Refusal> {
-            Ok(self.state.borrow().clone())
+            Ok(self.state.lock().unwrap().clone())
         }
         fn apply_model(&self, call: model::ModelCall) -> Result<(), model::Refusal> {
-            self.calls.borrow_mut().push(call);
+            self.calls.lock().unwrap().push(call);
             Ok(())
         }
     }
@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(tree.placement(source, Position::Below(root)).err(), Some(Refusal::NoChange));
         assert_eq!(tree.placement(source, Position::OntoGroup(root)).err(), Some(Refusal::WrongKind));
         assert_eq!(tree.placement(source, Position::OntoPaint(mask)).err(), Some(Refusal::MaskOnto));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1062,20 +1062,20 @@ mod tests {
             assert_eq!(tree.placement(key(&tree, 1), Position::Bottom).err(), Some(Refusal::NoChange));
             assert_eq!(tree.placement(key(&tree, 8), Position::Stays).err(), Some(Refusal::NoChange));
         }
-        src.state.borrow_mut().rows[3].locked = true;
+        src.state.lock().unwrap().rows[3].locked = true;
         {
             let tree = Tree::new(Snapshot::Artwork(owner.refresh(flat::Context::Ready).unwrap())).unwrap();
             assert_eq!(tree.source(key(&tree, 9)).err(), Some(Refusal::Locked));
             assert_eq!(tree.placement(key(&tree, 2), Position::Above(key(&tree, 5))).err(), Some(Refusal::Locked));
         }
-        src.state.borrow_mut().rows[3].locked = false;
-        src.state.borrow_mut().rows[0].private = true;
+        src.state.lock().unwrap().rows[3].locked = false;
+        src.state.lock().unwrap().rows[0].private = true;
         {
             let tree = Tree::new(Snapshot::Artwork(owner.refresh(flat::Context::Ready).unwrap())).unwrap();
             assert_eq!(tree.placement(key(&tree, 2), Position::OntoGroup(key(&tree, 8))).err(), Some(Refusal::Privacy));
         }
-        src.state.borrow_mut().rows[0].private = false;
-        src.state.borrow_mut().rows[1].collapsed = true;
+        src.state.lock().unwrap().rows[0].private = false;
+        src.state.lock().unwrap().rows[1].collapsed = true;
         {
             let tree = Tree::new(Snapshot::Artwork(owner.refresh(flat::Context::Ready).unwrap())).unwrap();
             assert_eq!(tree.source(key(&tree, 9)).err(), Some(Refusal::IncompleteSubtree));
@@ -1085,11 +1085,11 @@ mod tests {
             );
             assert_eq!(tree.source(key(&tree, 1)).err(), Some(Refusal::MultipleOrHiddenSelection));
         }
-        src.state.borrow_mut().rows[1].collapsed = false;
-        src.state.borrow_mut().rows[6].picked = true;
+        src.state.lock().unwrap().rows[1].collapsed = false;
+        src.state.lock().unwrap().rows[6].picked = true;
         let tree = Tree::new(Snapshot::Artwork(owner.refresh(flat::Context::Ready).unwrap())).unwrap();
         assert_eq!(tree.source(key(&tree, 2)).err(), Some(Refusal::MultipleOrHiddenSelection));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1119,7 +1119,7 @@ mod tests {
         assert!(handoff.still_original(snap));
         assert_eq!(drag.pointer_release(123, snap, &lay, up, wanted).err(), Some(Refusal::Released));
         assert!(drag.current_indicator().is_none());
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1156,7 +1156,7 @@ mod tests {
             drag.pointer_release(44, snap, &lay, up, Position::OntoGroup(target)).err(),
             Some(Refusal::PlacementChanged)
         );
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1178,7 +1178,7 @@ mod tests {
         let handoff = drag.keyboard_release(33, snap, &lay).unwrap();
         assert_eq!(handoff.destination(), Position::OntoGroup(group));
         assert_eq!(handoff.parent(), Some(group));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1210,14 +1210,14 @@ mod tests {
         let mut drag = CapturedDrag::begin_keyboard(tree, source, 2).unwrap();
         drag.keyboard_target(2, original, &lay, Position::Above(target)).unwrap();
         {
-            let mut s = src.state.borrow_mut();
+            let mut s = src.state.lock().unwrap();
             s.scope.part = 1;
             s.scope.channel = model::Channel::Metallic;
             s.active_meshes = vec![1];
         }
         let changed = Snapshot::Material(second.refresh(flat::Context::Ready).unwrap());
         assert_eq!(drag.keyboard_release(2, changed, &lay).err(), Some(Refusal::Stale));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1260,6 +1260,6 @@ mod tests {
         let handoff = drag.keyboard_release(42, snap, &lay).unwrap();
         assert_eq!(handoff.route(), Route::Material(model::HostRoute::DragOrMerge));
         assert!(handoff.still_original(snap));
-        assert!(src.calls.borrow().is_empty());
+        assert!(src.calls.lock().unwrap().is_empty());
     }
 }

@@ -1010,7 +1010,10 @@ pub mod native {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
     use super::*;
-    use std::{cell::Cell, collections::HashSet, sync::Arc};
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+    };
 
     fn layer(id: u64, name: &str, kind: flat::Kind, depth: u32, parent: Option<u64>) -> flat::LayerRow {
         flat::LayerRow {
@@ -1056,15 +1059,15 @@ mod tests {
     }
 
     struct ArtworkSpy {
-        state: RefCell<flat::ReadState>,
-        calls: Cell<u32>,
-        requests: RefCell<Vec<flat::CoreCall>>,
+        state: Mutex<flat::ReadState>,
+        calls: Mutex<u32>,
+        requests: Mutex<Vec<flat::CoreCall>>,
     }
 
     impl ArtworkSpy {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: RefCell::new(flat::ReadState {
+                state: Mutex::new(flat::ReadState {
                     revision: 1,
                     model: false,
                     rows: rows(),
@@ -1075,32 +1078,32 @@ mod tests {
                     can_undo: false,
                     can_redo: false,
                 }),
-                calls: Cell::new(0),
-                requests: RefCell::new(Vec::new()),
+                calls: Mutex::new(0),
+                requests: Mutex::new(Vec::new()),
             })
         }
     }
 
     impl flat::LayerSource for ArtworkSpy {
         fn read_layers(&self) -> Result<flat::ReadState, flat::Disabled> {
-            Ok(self.state.borrow().clone())
+            Ok(self.state.lock().unwrap().clone())
         }
         fn apply(&self, call: flat::CoreCall) -> Result<(), flat::Disabled> {
-            self.requests.borrow_mut().push(call);
-            self.calls.set(self.calls.get() + 1);
+            self.requests.lock().unwrap().push(call);
+            *self.calls.lock().unwrap() += 1;
             Ok(())
         }
     }
 
     struct ModelSpy {
-        state: RefCell<model::ReadModel>,
-        calls: Cell<u32>,
+        state: Mutex<model::ReadModel>,
+        calls: Mutex<u32>,
     }
 
     impl ModelSpy {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                state: RefCell::new(model::ReadModel {
+                state: Mutex::new(model::ReadModel {
                     revision: 1,
                     scope: model::Scope { part: 0, channel: model::Channel::Color },
                     parts: vec![
@@ -1123,17 +1126,17 @@ mod tests {
                     can_undo: true,
                     can_redo: false,
                 }),
-                calls: Cell::new(0),
+                calls: Mutex::new(0),
             })
         }
     }
 
     impl model::ModelSource for ModelSpy {
         fn read_model(&self) -> Result<model::ReadModel, model::Refusal> {
-            Ok(self.state.borrow().clone())
+            Ok(self.state.lock().unwrap().clone())
         }
         fn apply_model(&self, _: model::ModelCall) -> Result<(), model::Refusal> {
-            self.calls.set(self.calls.get() + 1);
+            *self.calls.lock().unwrap() += 1;
             Ok(())
         }
     }
@@ -1224,7 +1227,7 @@ mod tests {
         };
         use std::num::NonZeroU64;
         let source = ArtworkSpy::new();
-        source.state.borrow_mut().rows = sibling_rows();
+        source.state.lock().unwrap().rows = sibling_rows();
         let mut inspector = flat::Inspector::new(&source).unwrap();
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let mut view = artwork_view("dock", Geometry::new(300.0), snap);
@@ -1259,11 +1262,11 @@ mod tests {
         let Some(Ticket::Artwork(duplicate)) = alpha.take() else { panic!("missing render ticket") };
         assert_eq!(inspector.execute(original, flat::Context::Ready), flat::Outcome::Applied);
         assert_eq!(inspector.execute(duplicate, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
-        assert_eq!(*source.requests.borrow(), [flat::CoreCall::AlphaLock(1, true)]);
+        assert_eq!(*source.requests.lock().unwrap(), [flat::CoreCall::AlphaLock(1, true)]);
 
         // Owner readback changes the displayed toggle; rendering the new
         // state doesn't itself mutate the document.
-        source.state.borrow_mut().rows[1].alpha_lock = true;
+        source.state.lock().unwrap().rows[1].alpha_lock = true;
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let mut view = artwork_view("dock", Geometry::new(300.0), snap);
         let alpha = control_by(&mut view.blocks[0].children[1], "-alpha-lock");
@@ -1271,7 +1274,7 @@ mod tests {
         let Some(Ticket::Artwork(off)) = alpha.take() else { panic!("missing unalpha-lock ticket") };
         assert_eq!(inspector.execute(off, flat::Context::Ready), flat::Outcome::Applied);
         assert_eq!(
-            *source.requests.borrow(),
+            *source.requests.lock().unwrap(),
             [flat::CoreCall::AlphaLock(1, true), flat::CoreCall::AlphaLock(1, false)]
         );
     }
@@ -1285,13 +1288,13 @@ mod tests {
         };
         use std::num::NonZeroU64;
         let source = ArtworkSpy::new();
-        source.state.borrow_mut().rows = sibling_rows();
+        source.state.lock().unwrap().rows = sibling_rows();
         let mut inspector = flat::Inspector::new(&source).unwrap();
         let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
         let Some(Ticket::Artwork(old)) = control_by(&mut view.blocks[0].children[1], "-alpha-lock").take() else {
             panic!("missing original ticket")
         };
-        source.state.borrow_mut().rows[1].locked = true;
+        source.state.lock().unwrap().rows[1].locked = true;
         assert_eq!(inspector.execute(old, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let mut view = artwork_view("dock", Geometry::new(300.0), snap);
@@ -1338,17 +1341,17 @@ mod tests {
         for change in other_kinds {
             let mut rows = sibling_rows();
             change(&mut rows[1]);
-            source.state.borrow_mut().rows = rows;
+            source.state.lock().unwrap().rows = rows;
             let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
             assert!(!view.blocks[0].children[1].controls.iter().any(|c| c.id.ends_with("-alpha-lock")));
         }
         let group = layer(1, "Group", flat::Kind::Group, 0, None);
-        source.state.borrow_mut().rows = vec![group, layer(4, "Paint", flat::Kind::Paint, 1, Some(1))];
+        source.state.lock().unwrap().rows = vec![group, layer(4, "Paint", flat::Kind::Paint, 1, Some(1))];
         let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
         assert!(view.blocks[0].children.iter().all(|row| !row.controls.iter().any(|c| c.id.ends_with("-alpha-lock"))));
         let mut mask = layer(5, "Mask", flat::Kind::Mask, 0, Some(4));
         mask.current = true;
-        source.state.borrow_mut().rows = vec![mask, layer(4, "Paint", flat::Kind::Paint, 0, None)];
+        source.state.lock().unwrap().rows = vec![mask, layer(4, "Paint", flat::Kind::Paint, 0, None)];
         let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
         assert!(view.blocks[0].children.iter().all(|row| !row.controls.iter().any(|c| c.id.ends_with("-alpha-lock"))));
         let model_source = ModelSpy::new();
@@ -1359,7 +1362,7 @@ mod tests {
             visit_ids(block, &mut all);
         }
         assert!(!all.iter().any(|id| id.ends_with("-alpha-lock")));
-        assert_eq!(source.calls.get(), 0);
+        assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 
     #[cfg(feature = "core-adapter")]
@@ -1406,7 +1409,7 @@ mod tests {
         current.locked = true; // Shipping core permits clipping on a locked paint row.
         let mut below = layer(4, "Lower", flat::Kind::Paint, 0, None);
         below.can_clip = false;
-        source.state.borrow_mut().rows = vec![current, below];
+        source.state.lock().unwrap().rows = vec![current, below];
         let mut inspector = flat::Inspector::new(&source).unwrap();
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let mut plan = artwork_view("dock", Geometry::new(300.0), snap);
@@ -1439,12 +1442,12 @@ mod tests {
                 .any(|c| c.id == clip_id && c.enabled && c.role == FocusRole::Toggle)
         );
         assert_eq!(inspector.execute(original, flat::Context::Ready), flat::Outcome::Applied);
-        assert_eq!(*source.requests.borrow(), [flat::CoreCall::Clip(1, true)]);
+        assert_eq!(*source.requests.lock().unwrap(), [flat::CoreCall::Clip(1, true)]);
 
         // Project a later owner readback, not an optimistic mutation of the
         // original visual or its ticket bank. The actual core test below
         // verifies the real readback flags.
-        source.state.borrow_mut().rows[0].clipped = true;
+        source.state.lock().unwrap().rows[0].clipped = true;
         let next = inspector.refresh(flat::Context::Ready).unwrap();
         let mut plan = artwork_view("dock", Geometry::new(300.0), next);
         let clip = control_by(&mut plan.blocks[0].children[0], "-clipping-mask");
@@ -1459,7 +1462,7 @@ mod tests {
             panic!("missing original unclip ticket")
         };
         assert_eq!(inspector.execute(original, flat::Context::Ready), flat::Outcome::Applied);
-        assert_eq!(*source.requests.borrow(), [flat::CoreCall::Clip(1, true), flat::CoreCall::Clip(1, false)]);
+        assert_eq!(*source.requests.lock().unwrap(), [flat::CoreCall::Clip(1, true), flat::CoreCall::Clip(1, false)]);
     }
 
     #[test]
@@ -1473,7 +1476,7 @@ mod tests {
         let source = ArtworkSpy::new();
         let mut base = layer(1, "Bottom", flat::Kind::Paint, 0, None);
         base.can_clip = false;
-        source.state.borrow_mut().rows = vec![base];
+        source.state.lock().unwrap().rows = vec![base];
         let mut inspector = flat::Inspector::new(&source).unwrap();
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let mut view = artwork_view("dock", Geometry::new(300.0), snap);
@@ -1504,12 +1507,12 @@ mod tests {
 
         let mut layers = sibling_rows();
         layers[1].can_clip = true;
-        source.state.borrow_mut().rows = layers;
+        source.state.lock().unwrap().rows = layers;
         let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
         let Some(Ticket::Artwork(old)) = control_by(&mut view.blocks[0].children[1], "-clipping-mask").take() else {
             panic!("missing original ticket")
         };
-        source.state.borrow_mut().rows[1].can_clip = false;
+        source.state.lock().unwrap().rows[1].can_clip = false;
         assert_eq!(inspector.execute(old, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
         let busy = inspector.refresh(flat::Context::Busy).unwrap();
         let mut view = artwork_view("dock", Geometry::new(300.0), busy);
@@ -1526,14 +1529,14 @@ mod tests {
         // A group or attached mask cannot become the paint-row clipping switch.
         let group = layer(1, "Group", flat::Kind::Group, 0, None);
         let paint = layer(4, "Paint", flat::Kind::Paint, 1, Some(1));
-        source.state.borrow_mut().rows = vec![group, paint];
+        source.state.lock().unwrap().rows = vec![group, paint];
         let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
         assert!(
             view.blocks[0].children.iter().all(|row| !row.controls.iter().any(|c| c.id.ends_with("-clipping-mask")))
         );
         let mut mask = layer(5, "Mask", flat::Kind::Mask, 0, Some(4));
         mask.current = true;
-        source.state.borrow_mut().rows = vec![mask, layer(4, "Paint", flat::Kind::Paint, 0, None)];
+        source.state.lock().unwrap().rows = vec![mask, layer(4, "Paint", flat::Kind::Paint, 0, None)];
         let view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
         assert!(
             view.blocks[0].children.iter().all(|row| !row.controls.iter().any(|c| c.id.ends_with("-clipping-mask")))
@@ -1546,7 +1549,7 @@ mod tests {
             visit_ids(block, &mut all);
         }
         assert!(!all.iter().any(|id| id.ends_with("-clipping-mask")));
-        assert_eq!(source.calls.get(), 0);
+        assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 
     #[cfg(feature = "core-adapter")]
@@ -1586,7 +1589,7 @@ mod tests {
     #[test]
     fn adjacent_controls_are_current_row_only_and_redeem_original_direction_once() {
         let source = ArtworkSpy::new();
-        source.state.borrow_mut().rows = sibling_rows();
+        source.state.lock().unwrap().rows = sibling_rows();
         let mut inspector = flat::Inspector::new(&source).unwrap();
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let mut wide = artwork_view("dock", Geometry::new(300.0), snap);
@@ -1610,7 +1613,7 @@ mod tests {
         assert_eq!(ids, [up_id, down_id]);
         assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Applied);
         assert_eq!(inspector.execute(other, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
-        assert_eq!(*source.requests.borrow(), [flat::CoreCall::MoveSibling(1, 2, flat::SiblingDirection::Up)]);
+        assert_eq!(*source.requests.lock().unwrap(), [flat::CoreCall::MoveSibling(1, 2, flat::SiblingDirection::Up)]);
     }
 
     #[test]
@@ -1624,7 +1627,7 @@ mod tests {
         let source = ArtworkSpy::new();
         let mut eligible = sibling_rows();
         eligible.pop(); // current is bottom; move down is unavailable
-        source.state.borrow_mut().rows = eligible;
+        source.state.lock().unwrap().rows = eligible;
         let mut inspector = flat::Inspector::new(&source).unwrap();
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let mut view = artwork_view("dock", Geometry::new(300.0), snap);
@@ -1659,7 +1662,7 @@ mod tests {
         assert!(contribution.controls().any(|c| c.id == down_id && !c.enabled && c.role == FocusRole::Button));
         // Another worker read can rename a layer without changing its
         // underlying row identity or its registered directional controls.
-        source.state.borrow_mut().rows[1].name = "Renamed".into();
+        source.state.lock().unwrap().rows[1].name = "Renamed".into();
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let next = ids
             .artwork(PanelStamp { owner, publication: NonZeroU64::new(2).unwrap() }, surface(175.0), snap, None)
@@ -1677,7 +1680,7 @@ mod tests {
                 .iter()
                 .all(|row| move_controls(row).next().is_none())
         );
-        source.state.borrow_mut().rows[0].picked = true;
+        source.state.lock().unwrap().rows[0].picked = true;
         let picked = inspector.refresh(flat::Context::Ready).unwrap();
         assert!(
             artwork_view("dock", Geometry::new(300.0), picked).blocks[0]
@@ -1693,21 +1696,21 @@ mod tests {
             visit_ids(block, &mut all);
         }
         assert!(!all.iter().any(|id| id.ends_with("-move-up") || id.ends_with("-move-down")));
-        assert_eq!(source.calls.get(), 0);
+        assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 
     #[test]
     fn adjacent_control_refuses_if_target_changes_after_presentation() {
         let source = ArtworkSpy::new();
-        source.state.borrow_mut().rows = sibling_rows();
+        source.state.lock().unwrap().rows = sibling_rows();
         let mut inspector = flat::Inspector::new(&source).unwrap();
         let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
         let Some(Ticket::Artwork(ticket)) = control_by(&mut view.blocks[0].children[1], "-move-up").take() else {
             panic!("original up ticket missing")
         };
-        source.state.borrow_mut().rows[0].locked = true;
+        source.state.lock().unwrap().rows[0].locked = true;
         assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
-        assert_eq!(source.calls.get(), 0);
+        assert_eq!(*source.calls.lock().unwrap(), 0);
         let mut view = artwork_view("dock", Geometry::new(300.0), inspector.refresh(flat::Context::Ready).unwrap());
         let row = &mut view.blocks[0].children[1];
         let up = control_by(row, "-move-up");
@@ -1727,9 +1730,9 @@ mod tests {
         assert!(select.take().is_none());
         let Some(Ticket::Artwork(ticket)) = take_activation(&slot) else { panic!("missing sealed ticket") };
         assert!(take_activation(&same_slot).is_none());
-        source.state.borrow_mut().rows[1].name = "Changed elsewhere".into();
+        source.state.lock().unwrap().rows[1].name = "Changed elsewhere".into();
         assert_eq!(inspector.execute(ticket, flat::Context::Ready), flat::Outcome::Refused(flat::Disabled::Stale));
-        assert_eq!(source.calls.get(), 0);
+        assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 
     #[test]
@@ -1746,7 +1749,7 @@ mod tests {
         let control = control_by(&mut plan.blocks[0], "-add");
         assert_eq!(control.disabled, Some(Disabled::Artwork(flat::Disabled::Busy)));
         assert!(control.take().is_none());
-        assert_eq!(source.calls.get(), 0);
+        assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 
     #[test]
@@ -1780,7 +1783,7 @@ mod tests {
             Some(Disabled::Material(model::Refusal::HostRequired(model::HostRoute::TextureSetSwitch)))
         );
         assert!(cross_part.take().is_none());
-        assert_eq!(source.calls.get(), 0);
+        assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 
     #[test]
@@ -1799,7 +1802,7 @@ mod tests {
         let header = control_by(&mut first.blocks[0], "-add").id.clone();
         let mesh_row = first.blocks[1].children[0].id.clone();
         let mesh_control = control_by(&mut first.blocks[1].children[0], "-lock").id.clone();
-        model.state.borrow_mut().scope.channel = model::Channel::Metallic;
+        model.state.lock().unwrap().scope.channel = model::Channel::Metallic;
         let mut next = model_view("dock", geometry, inspector.refresh(flat::Context::Ready).unwrap());
         assert_ne!(control_by(&mut next.blocks[0], "-add").id, header);
         assert_eq!(next.blocks[1].children[0].id, mesh_row);
@@ -1817,7 +1820,7 @@ mod tests {
         let Some(Ticket::Material(stale)) = control_by(row, "-visibility").take() else {
             panic!("missing model ticket")
         };
-        source.state.borrow_mut().scope.channel = model::Channel::Roughness;
+        source.state.lock().unwrap().scope.channel = model::Channel::Roughness;
         assert_eq!(inspector.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
         let snap = inspector.refresh(flat::Context::Ready).unwrap();
         let mut view = model_view("dock", Geometry::new(300.0), snap);
@@ -1827,11 +1830,11 @@ mod tests {
             panic!("missing model ticket")
         };
         {
-            let mut state = source.state.borrow_mut();
+            let mut state = source.state.lock().unwrap();
             state.scope.part = 1;
             state.active_meshes = vec![2];
         }
         assert_eq!(inspector.execute(stale, flat::Context::Ready), model::Outcome::Refused(model::Refusal::Stale));
-        assert_eq!(source.calls.get(), 0);
+        assert_eq!(*source.calls.lock().unwrap(), 0);
     }
 }
