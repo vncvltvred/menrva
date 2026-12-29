@@ -70,6 +70,7 @@ class ReportTests(TestCase):
             rule = qualify.suite_plan(mode, unix=True, linux=True)[target]
             plan = {target: rule}
             rows = [name + " ... ok" for name in rule.required_passes if name not in workers]
+            rows.extend(n + " ... ignored" for n in rule.required_ignored if n not in devices)
             rows.append("another_module::device ... ignored, needs device")
             if core:
                 rows.extend(name + " ... ok" for name in workers)
@@ -84,6 +85,31 @@ class ReportTests(TestCase):
                         changed = rest + ([name + " ... " + result] if result else [])
                         with self.subTest(mode=mode, case=name, result=result), self.assertRaises(ValueError):
                             self.check(plan, suite(target, *changed))
+
+    def test_document_receipts_follow_adapter_viewport_and_unix_gates(self):
+        target = "src/lib.rs"
+        prefixes = ("document_session::", "document_worker::")
+        for mode, unix, ordinary, pending in [
+            ("default", True, 0, 0), ("core-adapter", False, 34, 0), ("core-adapter", True, 35, 0),
+            ("native-viewport", False, 35, 5), ("native-viewport", True, 36, 6),
+        ]:
+            rule = qualify.suite_plan(mode, unix)[target]
+            plan = {target: rule}
+            passed, ignored, closed = (
+                {n for n in names if n.startswith(prefixes)}
+                for names in (rule.required_passes, rule.required_ignored, rule.closed_cases)
+            )
+            self.assertEqual((len(passed), len(ignored), len(passed | ignored | closed)), (ordinary, pending, 42))
+            rows = [n + " ... ok" for n in rule.required_passes]
+            rows.extend(n + " ... ignored" for n in rule.required_ignored)
+            self.check(plan, suite(target, *rows))
+            for name in passed | ignored:
+                changed = [row.replace(name + " ...", "unrelated ...") for row in rows]
+                with self.subTest(mode=mode, unix=unix, missing=name), self.assertRaises(ValueError):
+                    self.check(plan, suite(target, *changed))
+            for name in closed:
+                with self.subTest(mode=mode, unix=unix, leaked=name), self.assertRaises(ValueError):
+                    self.check(plan, suite(target, *rows, name + " ... ok"))
 
     def test_sibling_history_requires_an_ordinary_native_viewport_pass(self):
         name = "layers_panel::actual_sibling_move_has_one_native_history_step"

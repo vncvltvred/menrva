@@ -288,6 +288,53 @@ LAYER_DEVICE_CASES = (
 )
 # This panel test requires an editable GPU canvas during the ordinary native run.
 SIBLING_HISTORY = "layers_panel::actual_sibling_move_has_one_native_history_step"
+# Document contracts are library tests. The two reviewed Gallery cases also require Unix.
+DOCUMENT_CASES = (
+    "document_worker::paint_requires_a_live_stage_and_both_settled_hosts",
+    "document_worker::an_open_selection_is_insufficient_to_enable_automatic_options",
+    "document_worker::queue::tests::stalled_consumer_keeps_credit_and_barrier_is_reserved",
+    "document_worker::queue::tests::cancellation_claims_only_unstarted_work_and_returns_exact_payload",
+    "document_worker::queue::tests::exclusive_cancellation_and_failure_stay_sealed_through_the_unread_reply",
+    "document_worker::queue::tests::review_rotates_generation_and_rejects_forged_or_duplicate_reply",
+    "document_worker::queue::tests::stop_seals_until_acknowledged_and_epoch_is_not_recycled",
+    "document_worker::queue::tests::input_cannot_overtake_an_unread_receipt_and_frames_stay_single_flight",
+    "document_worker::queue::tests::cancelled_stop_does_not_terminate_the_owner",
+    "document_worker::queue::tests::drop_cancels_unclaimed_requests_without_joining_the_waiting_worker",
+    "document_worker::queue::tests::limits_are_checked_before_allocation_and_sequence_cannot_wrap",
+    "document_worker::document_tests::resumed_owner_rejects_obsolete_history_before_spending_a_fresh_ticket",
+    "document_worker::document_tests::history_refuses_a_lost_action_host_before_querying_or_moving_history",
+    "document_worker::document_tests::layers_are_issued_on_the_owner_and_one_request_spends_the_view",
+    "document_worker::document_tests::queued_input_revokes_layer_tickets_even_when_no_pixel_changed",
+    "document_worker::document_tests::stop_cannot_discard_and_cancelled_review_keeps_the_exact_session",
+    "document_worker::document_tests::refusal_preserves_input_and_bad_replacement_preserves_review",
+    "document_session::tests::desktop_lease_is_exclusive_and_non_truncating",
+    "document_session::tests::cancellation_drains_before_review_and_rejects_old_timers",
+    "document_session::tests::replacement_requires_fresh_consent_and_preserves_old_session_on_failure",
+    "document_session::tests::real_gallery_save_as_reopen_and_checked_close",
+    "document_session::tests::stale_gallery_request_and_failed_reservation_never_rebind",
+    "document_session::tests::lost_host_at_history_claim_preserves_guide_and_stamp_in_both_directions",
+    "document_session::tests::guide_history_is_owned_by_the_current_core_editor",
+    "document_session::tests::brush_studio_owns_the_session_until_explicit_end",
+    "document_session::tests::view_study_keeps_request_suspension_and_colour_eligibility_distinct",
+    "document_session::tests::view_study_foreign_or_unmounted_refusals_preserve_legacy_grey",
+    "document_session::tests::settled_studio_work_does_not_attest_deselect_lifecycle",
+    "document_session::tests::deselect_rejects_foreign_sources_and_an_unbound_canvas",
+    "document_session::tests::handoff_refuses_each_independent_busy_reason",
+    "document_session::tests::package_admission_preserves_native_paths_and_exact_choice",
+    "document_session::tests::cancelled_package_and_failed_import_retain_the_active_document",
+    "document_session::tests::material_claim_requires_the_original_target_and_exact_change",
+    "document_session::direct_clear_needs_explicit_closure_and_no_installed_tool",
+)
+DOCUMENT_DEVICE_CASES = (
+    "document_worker::document_tests::active_material_flags_use_one_bound_review_and_real_history",
+    "document_worker::document_tests::mounted_paint_studies_expire_on_input_and_detach",
+    "document_session::tests::view_study_normal_clears_legacy_grey_and_lost_readback_spends_review",
+    "document_session::tests::deselect_spends_the_review_once_and_keeps_uncertain_writes_terminal",
+    "document_session::tests::material_preclaim_loses_actual_studio_owner_with_live_renderer",
+)
+DOCUMENT_GALLERY_OPEN = "document_worker::document_tests::reviewed_gallery_open_replaces_only_the_clean_retired_owner"
+DOCUMENT_STUDY_SCENE = "document_worker::scene::study_scene_requires_the_exact_paint_and_acknowledgement"
+DOCUMENT_GALLERY_DEVICE = "document_worker::document_tests::reviewed_gallery_replacement_waits_for_staging_and_worker_credit"
 # All other integration targets, the library and the binary are always required.
 CORE_ONLY = {
     "colour_pipeline_contract", "core_adapter_contract", "document_io_contract",
@@ -316,14 +363,23 @@ def suite_plan(mode, unix, linux=False):
     targets = {p.relative_to(PORT).as_posix() for p in integration_sources()}
     require(targets, "no integration test sources")
     plan = dict.fromkeys(targets | {"src/lib.rs", "src/main.rs"}, REQUIRED)
+    doc_passes, doc_ignored, doc_closed = [], [], []
+    for enabled, expected, names in (
+        (core, doc_passes, DOCUMENT_CASES),
+        (core and unix, doc_passes, (DOCUMENT_GALLERY_OPEN,)),
+        (native, doc_passes, (DOCUMENT_STUDY_SCENE,)),
+        (native, doc_ignored, DOCUMENT_DEVICE_CASES),
+        (native and unix, doc_ignored, (DOCUMENT_GALLERY_DEVICE,)),
+    ):
+        (expected if enabled else doc_closed).extend(names)
     plan["src/lib.rs"] = Suite(
         True,
         required_passes=FOCUS_MODEL_CASES + STUDIO_SHELL_CASES
         + (STUDIO_SHELL_UNIX_CASES if unix else ()) + (LAYER_WORKER_CASES if core else ())
-        + ((SIBLING_HISTORY,) if native else ()),
-        required_ignored=LAYER_DEVICE_CASES if native else (),
+        + ((SIBLING_HISTORY,) if native else ()) + tuple(doc_passes),
+        required_ignored=(LAYER_DEVICE_CASES if native else ()) + tuple(doc_ignored),
         closed_cases=(() if core else LAYER_WORKER_CASES)
-        + (() if native else (*LAYER_DEVICE_CASES, SIBLING_HISTORY)),
+        + (() if native else (*LAYER_DEVICE_CASES, SIBLING_HISTORY)) + tuple(doc_closed),
     )
     plan["src/main.rs"] = Suite(True, required_passes=(
         "launch_options_tests::dedicated_settings_and_new_fixture_keep_distinct_launch_ownership",
