@@ -2443,8 +2443,6 @@ pub mod native {
             Document(Config, Launch),
         }
 
-        // The bridge owns the only worker for its entire lifetime. Preserve
-        // the private source through any lazy reads, review, Stop and join.
         // Only the existing consumer reports elapsed time. A slow receipt
         // has no effect on custody, cancellation or close permission.
         #[derive(Default)]
@@ -2464,6 +2462,8 @@ pub mod native {
             }
         }
 
+        // The bridge owns the only worker for its entire lifetime. Preserve
+        // the private source through any lazy reads, review, Stop and join.
         struct Owner {
             bridge: HostBridge<Request<Job>, Receipt<Delivery>>,
             source: Option<Arc<PackageSource>>,
@@ -2867,13 +2867,17 @@ pub mod native {
 
             // A bounded poll runs only with one outstanding worker receipt.
             // It also progresses behind a hidden or closing window.
-            async fn issue(&mut self, origin: Option<SessionToken>, command: Command) -> ResultOf<Reply> {
+            async fn transfer(
+                &mut self,
+                origin: Option<SessionToken>,
+                command: Command,
+            ) -> ResultOf<Outcome<Command, Result<Reply, Error>>> {
                 let ticket = self.worker.ticket();
                 if ticket.generation() != origin {
                     return Err(Protocol("Stale worker token"));
                 }
                 if let Err((reason, command)) = self.worker.submit(ticket, command) {
-                    return Self::unstarted(command, Refused::Queue(reason));
+                    return Ok(Outcome::Returned(reason, command));
                 }
                 let mut wait = Wait::default();
                 loop {
@@ -2884,16 +2888,20 @@ pub mod native {
                         Some(reply) if reply.ticket != ticket || reply.current != self.worker.ticket().generation() => {
                             return Err(Protocol("Wrong worker receipt"));
                         }
-                        Some(reply) => {
-                            return match reply.outcome {
-                                Outcome::Returned(reason, command) => Self::unstarted(command, Refused::Queue(reason)),
-                                Outcome::Ran(Ok(Event::FrameRefused { reason, job })) => {
-                                    Ok(Event::Frame(job.refuse(Refused::Owner(reason))))
-                                }
-                                Outcome::Ran(result) => result.map_err(Fault::Owner),
-                            };
-                        }
+                        Some(reply) => return Ok(reply.outcome),
                     }
+                }
+            }
+
+            // Ordinary commands keep their frame-refusal mapping. Typed
+            // controllers can instead redeem the original terminal outcome.
+            async fn issue(&mut self, origin: Option<SessionToken>, command: Command) -> ResultOf<Reply> {
+                match self.transfer(origin, command).await? {
+                    Outcome::Returned(reason, command) => Self::unstarted(command, Refused::Queue(reason)),
+                    Outcome::Ran(Ok(Event::FrameRefused { reason, job })) => {
+                        Ok(Event::Frame(job.refuse(Refused::Owner(reason))))
+                    }
+                    Outcome::Ran(result) => result.map_err(Fault::Owner),
                 }
             }
 
