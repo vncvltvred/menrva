@@ -1,6 +1,8 @@
 //! Window-scoped GPUI services for the experiment. See platform_services/README.md.
 pub mod admission;
 pub mod paths;
+pub mod png;
+pub mod transfer;
 
 use crate::dispatch::SessionToken;
 use admission::{Gate, Held, Revision};
