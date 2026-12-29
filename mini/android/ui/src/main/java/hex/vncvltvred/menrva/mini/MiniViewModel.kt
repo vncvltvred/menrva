@@ -2396,6 +2396,8 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
 
     fun undo() {
         if (pouring) return
+        // A plugin can request Undo with Layers still open. A late Done must not replay the preview.
+        backgroundPick?.let(::endBackgroundPick)
         val s = session ?: return
         if (text.editing) {
             // a change to the box's width goes back a step at a time; otherwise the edit is kept and
@@ -2418,6 +2420,7 @@ class MiniViewModel(app: Application) : AndroidViewModel(app) {
 
     fun redo() {
         if (pouring) return
+        backgroundPick?.let(::endBackgroundPick)
         if (text.editing) {
             if (!text.stepBox(undo = false)) text.end(true)
             return

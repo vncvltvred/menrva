@@ -32,11 +32,13 @@ import androidx.compose.foundation.layout.paddingFromBaseline
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +51,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -58,7 +62,12 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -68,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import hex.vncvltvred.menrva.core.CanvasSession
 import hex.vncvltvred.menrva.core.CanvasSessionInterface
 import hex.vncvltvred.menrva.core.ColourModel
+import hex.vncvltvred.menrva.core.HueControl
 import hex.vncvltvred.menrva.core.colourModelDiscPick
 import hex.vncvltvred.menrva.core.colourModelDiscPicture
 import hex.vncvltvred.menrva.core.colourModelDiscPoint
@@ -77,6 +87,8 @@ import hex.vncvltvred.menrva.core.colourModelRingHue
 import hex.vncvltvred.menrva.core.colourModelRingTurn
 import hex.vncvltvred.menrva.core.colourModelSquarePicture
 import hex.vncvltvred.menrva.core.colourModelSquareSide
+import hex.vncvltvred.menrva.core.hueAt
+import hex.vncvltvred.menrva.core.huePosition
 import hex.vncvltvred.menrva.ui.PcIcons
 import hex.vncvltvred.menrva.ui.hsvToRgb
 import hex.vncvltvred.menrva.ui.rgbToHsv
@@ -281,6 +293,11 @@ internal class BackgroundPick(private val owner: CanvasSessionInterface, initial
 internal fun BackgroundSheet(vm: MiniViewModel, pick: BackgroundPick) {
     val c = LocalMiniColors.current
     val tab = pick.tab
+    val done = remember(pick) { FocusRequester() }
+    val input = LocalInputModeManager.current
+    LaunchedEffect(pick) {
+        if (input.inputMode == InputMode.Keyboard && vm.palettes.renaming == null) done.requestFocus()
+    }
     fun close() = vm.endBackgroundPick(pick)
     InnerBack(true, vm) { close() }
     // Keep the canvas at its real brightness. The first tap outside returns to Layers.
@@ -291,9 +308,14 @@ internal fun BackgroundSheet(vm: MiniViewModel, pick: BackgroundPick) {
         detent, {}, ::close, fill = c.coloursSheet, detents = listOf(detent),
         height = if (renaming) null else tab.sheetHeight, cardWidth = MiniSize.ColourCardWidth,
     ) {
-        SheetHeader(tr("Background color")) {
-            Box(Modifier.size(24.dp).clip(CircleShape).background(rgbColour(pick.rgb)))
-            RoundButton(PcIcons.Tick, tr("Done"), fill = c.accent, tint = c.onAccent, onClick = ::close)
+        val title = tr("Background color")
+        Box(Modifier.fillMaxWidth().semantics { paneTitle = title }) {
+            SheetHeader(title) {
+                Box(Modifier.size(24.dp).clip(CircleShape).background(rgbColour(pick.rgb)))
+                Box(Modifier.focusRequester(done)) {
+                    RoundButton(PcIcons.Tick, tr("Done"), fill = c.accent, tint = c.onAccent, onClick = ::close)
+                }
+            }
         }
         OwnColourPickers(vm, pick.rgb, tab, Modifier.weight(1f).fillMaxWidth().padding(horizontal = pickerSideInset(tab))) {
             if (vm.backgroundPick === pick) pick.move(vm.session, it)
@@ -395,7 +417,8 @@ private fun ColourTabs(tab: ColourTab, onTab: (ColourTab) -> Unit) {
             ColourTab.entries.forEachIndexed { i, t ->
                 Box(
                     Modifier.size(MiniSize.ColourTabLandscapeWidth, MiniSize.ColourTabLandscapeHeight).clip(SmoothCornerShape(12.dp))
-                        .background(if (t == tab) c.tabSelected else Color.Transparent).clickable { onTab(t) },
+                        .background(if (t == tab) c.tabSelected else Color.Transparent)
+                        .selectable(t == tab, role = Role.Tab) { onTab(t) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(icons[i], t.label, Modifier.size(30.dp), tint = if (t == tab) c.accent else c.glyph)
@@ -410,12 +433,12 @@ private fun ColourTabs(tab: ColourTab, onTab: (ColourTab) -> Unit) {
     val fillTop = colourTabFillTop()
     Row(Modifier.padding(start = MiniSize.ColourTabsX - MiniSize.SheetInset, bottom = MiniSize.ColourTabsFoot), horizontalArrangement = Arrangement.spacedBy(pitch - MiniSize.ColourTab)) {
         ColourTab.entries.forEachIndexed { i, t ->
-            Box(Modifier.size(MiniSize.ColourTab).clickable { onTab(t) }) {
+            Box(Modifier.size(MiniSize.ColourTab).selectable(t == tab, role = Role.Tab) { onTab(t) }) {
                 Box(
                     Modifier.align(Alignment.Center).size(MiniSize.ColourTabFillWidth, MiniSize.ColourTabFillHeight).clip(SmoothCornerShape(14.dp))
                         .background(if (t == tab) c.tabSelected else Color.Transparent),
                 )
-                Icon(icons[i], t.label, Modifier.align(Alignment.TopCenter).offset(y = fillTop + MiniSize.ColourTabGlyphCentre - 16.dp).size(32.dp), tint = if (t == tab) c.accent else c.glyph)
+                Icon(icons[i], null, Modifier.align(Alignment.TopCenter).offset(y = fillTop + MiniSize.ColourTabGlyphCentre - 16.dp).size(32.dp), tint = if (t == tab) c.accent else c.glyph)
                 Text(
                     t.label, Modifier.align(Alignment.TopCenter).paddingFromBaseline(top = fillTop + MiniSize.ColourTabLabelBaseline),
                     color = c.rowText, fontSize = MiniSize.ColourTabLabelSize.sp, maxLines = 1,
@@ -692,17 +715,21 @@ private val HarmonyAround = 106.dp
  */
 fun pickerSide(wanted: Dp, width: Dp, height: Dp): Dp = minOf(wanted, width, height).coerceAtLeast(0.dp)
 
+// The HSB gradient samples the core's nonlinear hue scale, also used by the Value row.
+private fun sliderHue(position: Float) = hueAt(HueControl.SLIDER, position)
+
 @Composable
 private fun HueTrack(h: Float, onHue: (Float) -> Unit) {
     val hue by rememberUpdatedState(onHue)
+    val position = huePosition(HueControl.SLIDER, h)
     val colours = remember { colourModelRing(ColourModel.HSB, 61u).map { rgbColour(it.toInt()) } }
     Canvas(
         Modifier.fillMaxWidth().height(12.dp).clip(CircleShape).pointerInput(Unit) {
-            detectDragGestures { ch, _ -> hue((ch.position.x / size.width).coerceIn(0f, 1f)) }
-        }.pointerInput(Unit) { detectTapGestures { p -> hue((p.x / size.width).coerceIn(0f, 1f)) } },
+            detectDragGestures { ch, _ -> hue(sliderHue(ch.position.x / size.width)) }
+        }.pointerInput(Unit) { detectTapGestures { p -> hue(sliderHue(p.x / size.width)) } },
     ) {
         drawRect(Brush.horizontalGradient(colours))
-        drawCircle(Color.White, size.height / 2f, Offset(h * size.width, size.height / 2f), style = Stroke(3f))
+        drawCircle(Color.White, size.height / 2f, Offset(position * size.width, size.height / 2f), style = Stroke(3f))
     }
 }
 
@@ -846,7 +873,8 @@ private fun ValuePicker(rgb: Int, h: Float, s: Float, v: Float, steps: Boolean, 
         Column(Modifier.verticalScroll(rememberScrollState())) {
             ValueCard {
                 // rounded, so a step a plugin has a tap take always shows
-                ValueLineRow(0, "H", h, "${(h * 360).roundToInt()}°", hues, HUE_STEP, steps) { pick(it, s, v) }
+                ValueLineRow(0, "H", h, "${(h * 360).roundToInt()}°", hues,
+                    HUE_STEP, steps, huePosition(HueControl.SLIDER, h), ::sliderHue) { pick(it, s, v) }
                 ValueLineRow(1, "S", s, "${(s * 100).roundToInt()}%", valueTrack(ValueLine.Saturation, rgb, full, bright), PERCENT_STEP, steps) { pick(h, it, v) }
                 ValueLineRow(2, "B", v, "${(v * 100).roundToInt()}%", valueTrack(ValueLine.Brightness, rgb, full, bright), PERCENT_STEP, steps) { pick(h, s, it) }
             }
@@ -926,40 +954,48 @@ val ValueStepEnd = 18.dp
 /**
  * What a tap at [x] along a Value track [width] wide sets its value (now [value]) to: where it lands;
  * while a plugin has the lines step ([steps]), a tap within [end] of either end steps it one [unit]
- * that way instead, from the unit it is nearest, kept within 0..1.
+ * that way instead, from the unit it is nearest, kept within 0..1. [fromPosition] converts
+ * only absolute positions. The current value and the step already use the channel's units.
  */
-fun valueTap(x: Float, width: Float, value: Float, steps: Boolean, end: Float, unit: Float): Float {
+fun valueTap(
+    x: Float, width: Float, value: Float, steps: Boolean, end: Float, unit: Float,
+    fromPosition: (Float) -> Float = { it },
+): Float {
     val at = if (width > 0f) (x / width).coerceIn(0f, 1f) else 0f
-    if (!steps || unit <= 0f) return at
+    if (!steps || unit <= 0f) return fromPosition(at)
     val side = when {
         x < end -> -1
         x > width - end -> 1
-        else -> return at
+        else -> return fromPosition(at)
     }
     return ((Math.round(value / unit) + side) * unit).coerceIn(0f, 1f)
 }
 
 /**
  * The [index]th line of a Value card: its [name] at the left, a track running through [stops] with
- * a capsule thumb at [value] (filled with the track's colour there), and [text] at the right. A tap
+ * a capsule thumb at [position] (filled with the track's colour there), and [text] at the right. A tap
  * or a slide along the track sets the value; while a plugin has it step ([steps]), a tap at either
  * end steps it one [unit] ([valueTap]).
  */
 @Composable
-private fun ValueLineRow(index: Int, name: String, value: Float, text: String, stops: List<Int>, unit: Float, steps: Boolean, onChange: (Float) -> Unit) {
+private fun ValueLineRow(
+    index: Int, name: String, value: Float, text: String, stops: List<Int>, unit: Float, steps: Boolean,
+    position: Float = value, fromPosition: (Float) -> Float = { it }, onChange: (Float) -> Unit,
+) {
     val c = LocalMiniColors.current
     val change by rememberUpdatedState(onChange)
     val now by rememberUpdatedState(value)
     val stepping by rememberUpdatedState(steps)
+    val read by rememberUpdatedState(fromPosition)
     val s = ValueSize
     Box(Modifier.offset(y = s.FirstLine + s.LinePitch * index - s.LineTouch / 2).fillMaxWidth().height(s.LineTouch)) {
         Text(name, Modifier.align(Alignment.CenterStart).padding(start = s.NameX), color = c.rowText, fontSize = 14.sp, maxLines = 1)
         Text(text, Modifier.align(Alignment.CenterEnd).padding(end = s.ValueEnd), color = c.rowText, fontSize = 14.sp, maxLines = 1)
         Canvas(
             Modifier.padding(start = s.TrackX, end = s.TrackEnd).fillMaxWidth().height(s.LineTouch).pointerInput(Unit) {
-                detectTapGestures { p -> change(valueTap(p.x, size.width.toFloat(), now, stepping, ValueStepEnd.toPx(), unit)) }
+                detectTapGestures { p -> change(valueTap(p.x, size.width.toFloat(), now, stepping, ValueStepEnd.toPx(), unit, read)) }
             }.pointerInput(Unit) {
-                detectDragGestures { ch, _ -> change((ch.position.x / size.width).coerceIn(0f, 1f)) }
+                detectDragGestures { ch, _ -> change(read((ch.position.x / size.width).coerceIn(0f, 1f))) }
             },
         ) {
             val y = size.height / 2f
@@ -969,8 +1005,8 @@ private fun ValueLineRow(index: Int, name: String, value: Float, text: String, s
             )
             val tw = s.ThumbWidth.toPx()
             val th = s.ThumbHeight.toPx()
-            val x = (size.width - tw) * value.coerceIn(0f, 1f)
-            drawRoundRect(rgbColour(trackColourAt(stops, value)), Offset(x, y - th / 2f), Size(tw, th), CornerRadius(th / 2f))
+            val x = (size.width - tw) * position.coerceIn(0f, 1f)
+            drawRoundRect(rgbColour(trackColourAt(stops, position)), Offset(x, y - th / 2f), Size(tw, th), CornerRadius(th / 2f))
         }
     }
 }

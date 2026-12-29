@@ -52,7 +52,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -369,6 +371,7 @@ fun LayersSheet(vm: MiniViewModel, session: CanvasSession) {
     // Back: the blend modes give the list back, a swiped row closes, then the sheet goes
     InnerBack(blend != null || swiped != null, vm) { if (blend != null) blend = null else swiped = null }
     val scroll = rememberScrollState()
+    var returnToBackground by remember(session) { mutableStateOf(false) }
     vm.backgroundPick?.let { pick ->
         BackgroundSheet(vm, pick)
         return
@@ -534,7 +537,16 @@ fun LayersSheet(vm: MiniViewModel, session: CanvasSession) {
                         },
                     )
                 }
-                BackgroundRow(session, rev, { vm.pickBackground(session) }) { changed() }
+                val focus = remember { FocusRequester() }
+                val input = LocalInputModeManager.current
+                LaunchedEffect(Unit) {
+                    if (returnToBackground && input.inputMode == InputMode.Keyboard) focus.requestFocus()
+                    returnToBackground = false
+                }
+                BackgroundRow(session, rev, focus, {
+                    returnToBackground = input.inputMode == InputMode.Keyboard
+                    vm.pickBackground(session)
+                }) { changed() }
             }
         }
     }
@@ -784,7 +796,7 @@ private fun CheckBox(on: Boolean, ink: Color, onTap: () -> Unit, modifier: Modif
 }
 
 @Composable
-private fun BackgroundRow(session: CanvasSession, rev: Int, pick: () -> Unit, changed: () -> Unit) {
+private fun BackgroundRow(session: CanvasSession, rev: Int, focus: FocusRequester, pick: () -> Unit, changed: () -> Unit) {
     val c = LocalMiniColors.current
     val bg = remember(rev) { session.background() }
     Row(
@@ -792,7 +804,7 @@ private fun BackgroundRow(session: CanvasSession, rev: Int, pick: () -> Unit, ch
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val label = tr("Background color")
-        Row(Modifier.weight(1f).fillMaxHeight().clickable(role = Role.Button, onClick = pick),
+        Row(Modifier.weight(1f).fillMaxHeight().focusRequester(focus).clickable(role = Role.Button, onClick = pick),
             verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.padding(start = 8.dp).size(MiniSize.LayerThumbWidth - 8.dp, 34.dp).clip(SmoothCornerShape(8.dp)).background(Color(bg.r, bg.g, bg.b)))
             Spacer(Modifier.width(12.dp))

@@ -990,6 +990,17 @@ class MiniPluginsTest {
     }
 
     @Test
+    fun absoluteHueTapsMapTheTrackButAnEndStepUsesDegrees() {
+        // A nonlinear mapping stands in for the core in local JVM tests.
+        fun mapped(x: Float, steps: Boolean) =
+            valueTap(x, 200f, 180f / 360f, steps, 18f, HUE_STEP) { it * it }
+        assertEquals(0.25f, mapped(100f, true), 1e-6f)
+        assertEquals(0.0025f, mapped(10f, false), 1e-6f)
+        assertEquals(179f, mapped(10f, true) * 360f, 1e-4f)
+        assertEquals(181f, mapped(190f, true) * 360f, 1e-4f)
+    }
+
+    @Test
     fun valuesLinesStepByTheirUnitsWhileAPluginSaysSo() {
         val colours = File("src/main/java/hex/vncvltvred/menrva/mini/MiniColours.kt").readText()
         assertTrue(colours.contains("ColourTab.Value -> ValuePicker(rgb, hue, hsv[1], hsv[2], steps, pick)"))
@@ -997,11 +1008,17 @@ class MiniPluginsTest {
         assertTrue(colours.contains("ColourTab.Value -> ValuePicker(rgb, h, s, v, remember(vm.plugins.list) { colourSteps(vm.plugins.plugins) }, pick)"))
         assertTrue(colours.contains("val steps = remember(vm.plugins.list) { colourSteps(vm.plugins.plugins) }"))
         val picker = colours.substringAfter("private fun ValuePicker(").substringBefore("\n}\n")
-        assertEquals(1, Regex("HUE_STEP, steps\\)").findAll(picker).count())
+        assertTrue(picker.contains("HUE_STEP, steps, huePosition(HueControl.SLIDER, h), ::sliderHue)"))
+        val classic = colours.substringAfter("private fun HueTrack(").substringBefore("\n}\n")
+        assertTrue(classic.contains("huePosition(HueControl.SLIDER, h)"))
+        assertTrue(classic.contains("hue(sliderHue(ch.position.x / size.width))"))
+        assertTrue(classic.contains("hue(sliderHue(p.x / size.width))"))
         assertEquals(2, Regex("PERCENT_STEP, steps\\)").findAll(picker).count())
         assertEquals(3, Regex("LEVEL_STEP, steps\\)").findAll(picker).count())
         val line = colours.substringAfter("private fun ValueLineRow(").substringBefore("\n}\n")
-        assertTrue(line.contains("detectTapGestures { p -> change(valueTap(p.x, size.width.toFloat(), now, stepping, ValueStepEnd.toPx(), unit)) }"))
+        assertTrue(line.contains("detectTapGestures { p -> change(valueTap(p.x, size.width.toFloat(), now, stepping, ValueStepEnd.toPx(), unit, read)) }"))
+        assertTrue(line.contains("change(read((ch.position.x / size.width).coerceIn(0f, 1f)))"))
+        assertTrue(line.contains("trackColourAt(stops, position)"))
     }
 
     @Test

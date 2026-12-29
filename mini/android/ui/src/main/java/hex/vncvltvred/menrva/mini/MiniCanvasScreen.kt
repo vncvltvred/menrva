@@ -61,6 +61,9 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -246,8 +249,12 @@ private fun ToolCluster(vm: MiniViewModel, session: CanvasSession, drop: MiniCol
             },
     ) {
         for (slot in clusterSlots(expanded)) {
-            val source = if (slot.button == ClusterButton.Colour) Modifier.dropColour(vm, session, drop) else Modifier
-            Box(Modifier.offset(slot.x, slot.y).size(slot.size).then(source).clickable { tap(vm, slot.button) }, contentAlignment = Alignment.Center) {
+            val source = when (slot.button) {
+                ClusterButton.Colour -> Modifier.dropColour(vm, session, drop)
+                ClusterButton.More -> Modifier.semantics { contentDescription = tr("More") }
+                else -> Modifier
+            }
+            Box(Modifier.offset(slot.x, slot.y).size(slot.size).then(source).clickable(role = Role.Button) { tap(vm, slot.button) }, contentAlignment = Alignment.Center) {
                 ClusterGlyph(vm, slot.button, tool, rev, c)
             }
         }
@@ -346,7 +353,8 @@ private fun ClusterGlyph(vm: MiniViewModel, b: ClusterButton, tool: ToolKind, re
             }
             val nudge = if (b == ClusterButton.Gallery) MiniSize.ChevronNudge else 0.dp
             Icon(
-                clusterGlyph(b, shown, cloning), b.name, Modifier.offset(x = nudge).requiredSize(clusterGlyphBox(shown, on)),
+                clusterGlyph(b, shown, cloning), if (b == ClusterButton.Layers) tr("Layers") else b.name,
+                Modifier.offset(x = nudge).requiredSize(clusterGlyphBox(shown, on)),
                 tint = if (on) c.onAccent else if (firstRow) c.glyph else c.glyphDim,
             )
         }
