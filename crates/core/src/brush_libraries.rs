@@ -671,23 +671,34 @@ impl CanvasSession {
         let _writing = library_writes();
         let (dir, id) = {
             let mut st = self.shared.lock();
+            let dir = st.libraries.dir.clone();
             let Some(e) = st.libraries.list.iter_mut().find(|e| app_number(&e.id) == library) else { return false };
-            if e.display_name() == name {
-                return true;
-            }
-            e.name = name.clone();
-            e.stock_name = Some(false);
-            let id = e.id.clone();
-            (st.libraries.dir.clone(), id)
-        };
-        dir.is_none_or(|dir| {
-            self.update_index(&dir, |list, _| {
-                if let Some(e) = list.iter_mut().find(|e| e.id == id) {
+            // A temporary, folderless library only has its live state.
+            let Some(dir) = dir else {
+                if e.display_name() != name {
                     e.name = name;
                     e.stock_name = Some(false);
                 }
-            })
-        })
+                return true;
+            };
+            // A persistent name is not published until update_index confirms
+            // its write. A failed rename must remain retryable, including the
+            // identical text entered again after storage becomes available.
+            (dir, e.id.clone())
+        };
+        let mut found = false;
+        let written = self.update_index(&dir, |list, _| {
+            if let Some(e) = list.iter_mut().find(|e| e.id == id) {
+                found = true;
+                // The same durable display name is a no-op, preserving
+                // localized stock names rather than freezing their translation.
+                if e.display_name() != name {
+                    e.name = name;
+                    e.stock_name = Some(false);
+                }
+            }
+        });
+        written && found
     }
 
     /// A new, empty library after the others; its place among them, or none if it couldn't be
@@ -1361,6 +1372,98 @@ mod failed_active_library_deletion_tests {
         assert!(b_choices.exists());
         assert_eq!(s.brush_libraries().iter().find(|l| l.current).unwrap().id, b);
         simulated::fresh();
+    }
+}
+
+#[cfg(test)]
+mod library_rename_custody_tests {
+    use super::*;
+    use crate::storage::simulated::{self, FullDisk};
+
+    #[test]
+    fn failed_rename_is_never_published_and_identical_retry_really_persists() {
+        let _one = simulated::ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+        simulated::fresh();
+        let dir = std::env::temp_dir().join(format!("menrva-library-rename-{}", crate::gallery::fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let s = CanvasSession::new(32, 32);
+        s.open_brushes(path.clone());
+        let original = s.brush_libraries()[0].id;
+        let at = s.duplicate_brush_library_by_id(original).unwrap();
+        let library = s.brush_libraries()[at as usize].id;
+        assert!(s.rename_brush_library_by_id(library, "A".into()));
+        let id = s.shared.lock().libraries.numbered(library).unwrap();
+        let (sets, choices) = files(&dir, &id);
+        let index = dir.join(INDEX_FILE);
+        let paths = [index.clone(), sets, choices];
+        let before = paths.iter().map(std::fs::read).collect::<Result<Vec<_>, _>>().unwrap();
+        let shown = || s.brush_libraries().into_iter().find(|l| l.id == library).unwrap().name;
+        assert_eq!(shown(), "A");
+        let disk = FullDisk::at(&dir, 0);
+        assert!(!s.rename_brush_library_by_id(library, "B".into()));
+        assert_eq!(shown(), "A");
+        assert_eq!(paths.iter().map(std::fs::read).collect::<Result<Vec<_>, _>>().unwrap(), before);
+        let refused = disk.refused();
+        assert!(refused > 0);
+        assert!(!s.rename_brush_library_by_id(library, "B".into()));
+        assert!(disk.refused() > refused);
+        assert_eq!(shown(), "A");
+        drop(disk);
+        assert!(s.rename_brush_library_by_id(library, "B".into()));
+        assert_eq!(shown(), "B");
+        assert_ne!(std::fs::read(&index).unwrap(), before[0]);
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), before[1]);
+        assert_eq!(std::fs::read(&paths[2]).unwrap(), before[2]);
+        let reopened = CanvasSession::new(32, 32);
+        reopened.open_brushes(path);
+        assert_eq!(reopened.brush_libraries().into_iter().find(|l| l.id == library).unwrap().name, "B");
+        let disk = FullDisk::at(&dir, 0);
+        let durable = std::fs::read(&index).unwrap();
+        assert!(s.rename_brush_library_by_id(library, "B".into()));
+        assert_eq!(disk.refused(), 0);
+        assert_eq!(std::fs::read(&index).unwrap(), durable);
+        drop(disk);
+        simulated::fresh();
+    }
+
+    #[test]
+    fn folderless_rename_and_missing_persistent_target_keep_distinct_contracts() {
+        let s = CanvasSession::new(32, 32);
+        let original = s.brush_libraries()[0].id;
+        assert!(s.rename_brush_library_by_id(original, "  Temporary  ".into()));
+        assert_eq!(s.brush_libraries()[0].name, "Temporary");
+        assert!(!s.rename_brush_library_by_id(original, " ".into()));
+        assert!(!s.rename_brush_library_by_id(0, "Not a member".into()));
+
+        let dir = std::env::temp_dir().join(format!("menrva-library-rename-retired-{}", crate::gallery::fresh_name()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+        let path = dir.to_string_lossy().into_owned();
+        let s = CanvasSession::new(32, 32);
+        s.open_brushes(path.clone());
+        let original = s.brush_libraries()[0].id;
+        let at = s.duplicate_brush_library_by_id(original).unwrap();
+        let old = s.brush_libraries()[at as usize].id;
+        let other = CanvasSession::new(32, 32);
+        other.open_brushes(path);
+        assert!(other.delete_brush_library_by_id(old));
+        let index = dir.join(INDEX_FILE);
+        let before = std::fs::read(&index).unwrap();
+        assert!(!s.rename_brush_library_by_id(old, "Not a current member".into()));
+        assert_eq!(std::fs::read(&index).unwrap(), before);
+        assert!(!s.brush_libraries().iter().any(|l| l.id == old));
     }
 }
 

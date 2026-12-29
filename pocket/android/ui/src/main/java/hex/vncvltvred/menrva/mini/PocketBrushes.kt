@@ -539,9 +539,9 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
     var shown by remember(rev) { mutableIntStateOf(libraryShownSet(madeSet, current.set.toInt(), sets.size)) }
     var query by remember { mutableStateOf("") }
     var swiped by remember { mutableStateOf<ULong?>(null) }
-    var renaming by remember { mutableStateOf(false) }
+    var renaming by remember(session) { mutableStateOf<LibraryRenameDraft?>(null) }
     // Back: the name being typed is let go, a swiped row closes, then the sheet goes
-    InnerBack(renaming || swiped != null, vm) { if (renaming) renaming = false else swiped = null }
+    InnerBack(renaming != null || swiped != null, vm) { if (renaming != null) renaming = null else swiped = null }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -550,12 +550,14 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
     val addAt = remember { AnchorBox() }
     val inUse = libraries.indexOfFirst { it.current }
     val libraryName = libraries.getOrNull(inUse)?.name ?: tr("Brushes")
-    if (renaming) {
-        LibraryNameField(libraryName) { name ->
-            renaming = false
-            if (name != null && name.isNotBlank() && name.trim() != libraryName && inUse >= 0) {
-                session.renameBrushLibraryById(libraries[inUse].id, name.trim())
-                vm.libraryChanged()
+    val draft = renaming
+    if (draft != null) {
+        key(draft) {
+            LibraryNameField(draft.name) { name ->
+                if (renaming === draft) {
+                    renaming = null
+                    if (name != null) vm.renameLibrary(session, draft.id, draft.name, name)
+                }
             }
         }
     } else {
@@ -566,7 +568,7 @@ private fun LibraryPage(vm: PocketViewModel, session: CanvasSession, rev: Int, i
                     vm.menu = glassMenu(
                         libraryMenu(
                             showAll = showAll,
-                            rename = { renaming = true },
+                            rename = { renaming = libraries.getOrNull(inUse)?.let { LibraryRenameDraft(it.id, it.name) } },
                             share = { vm.exports.shareLibrary(session, libraryName) },
                         ),
                         at, screenHeight,
@@ -746,6 +748,9 @@ private fun BrushRow(
         }
     }
 }
+
+/** The name and identity actually presented to the person, not the later active slot. */
+private class LibraryRenameDraft(val id: ULong, val name: String)
 
 /** The library's name being typed in its title's place: Done keeps it ([onDone] with it), null if let go. */
 @Composable

@@ -129,12 +129,19 @@ class PocketKeptTest {
     @Test
     fun whatChangesTheLibraryKeepsIt() {
         val dir = File("../../pocket/android/ui/src/main/java/hex/vncvltvred/menrva/mini")
-        val changes = Regex("""session\.(newBrushLibrary|openBrushLibraryById|renameBrushLibraryById|duplicateBrushById|deleteBrushById)\(""")
+        val changes = Regex("""session\.(newBrushLibrary|openBrushLibraryById|duplicateBrushById|deleteBrushById)\(""")
         val lines = File(dir, "PocketBrushes.kt").readLines()
         val at = lines.indices.filter { changes.containsMatchIn(lines[it]) }
-        assertEquals(5, at.size)
+        assertEquals(4, at.size)
         for (i in at) assertTrue(lines[i], "vm.libraryChanged()" in lines[i] + lines[i + 1])
+        // The library's name is different: its native index transaction is
+        // already durable, and a refusal must not run a second keep.
+        assertTrue(lines.any { "vm.renameLibrary(session, draft.id, draft.name, name)" in it })
         val model = File(dir, "PocketViewModel.kt").readText()
+        val rename = model.substringAfter("internal fun renameLibrary(").substringBefore("/** The plugins:")
+        assertTrue("LibraryRenameResult.Refused" in rename)
+        assertFalse("keepBrushes" in rename)
+        assertFalse("libraryChanged()" in rename)
         assertTrue("if (!front) keepBrushes.changed(s)" in model.substringAfter("fun appInFront("))
         // and an artwork opening reads it in its turn
         val reads = model.lines().filter { ".openBrushes(" in it }

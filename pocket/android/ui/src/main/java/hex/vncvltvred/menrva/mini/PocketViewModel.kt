@@ -119,6 +119,20 @@ class PocketViewModel(app: Application) : AndroidViewModel(app) {
         changed()
     }
 
+    /** A native library rename is itself durable on success. Refresh its
+     * title from the actual index, and never make a failed rename a keep. */
+    internal fun renameLibrary(s: CanvasSession, id: ULong, expected: String, typed: String) {
+        if (session !== s) return
+        when (renameReviewedLibrary(s, id, expected, typed)) {
+            LibraryRenameResult.Unchanged -> Unit
+            LibraryRenameResult.Renamed -> revision++
+            LibraryRenameResult.Refused -> {
+                revision++
+                tell(tr("The library couldn't be renamed."))
+            }
+        }
+    }
+
     /** The plugins: the one store both interfaces use, so a switch keeps them, whether each is on and their settings. */
     val plugins = PocketPlugins(
         hex.vncvltvred.menrva.canvas.PluginStore.plugins(app),
