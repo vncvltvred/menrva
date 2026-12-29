@@ -39,6 +39,166 @@ fn look(s: &CanvasSession) -> Value {
     serde_json::json!({ "size": [st.doc.width(), st.doc.height()], "layers": layers, "selection": selection })
 }
 
+/// Current native history and runtime list after a save, without
+/// relying on a displayed or localized history label for provenance.
+fn session_selection_save_snapshot(
+    s: &CanvasSession,
+) -> ((usize, usize, u64), Vec<(u64, u64)>, Vec<Vec<u8>>, Option<Vec<u8>>, Vec<u8>) {
+    let mut st = s.shared.lock();
+    st.flush();
+    let (c, g) = (st.canvas.as_ref().unwrap(), st.gpu.as_ref().unwrap());
+    (
+        c.history_at(),
+        st.session_only_saved_selection_steps(),
+        st.saved_selections.iter().map(|m| m.mask.data.clone()).collect(),
+        c.selection().map(|p| p.to_vec()),
+        c.read_layer(g, st.doc.current()).unwrap(),
+    )
+}
+
+#[test]
+fn actual_session_saved_selection_delete_history_boundary_keeps_nearer_undo_and_redo_after_reopen() {
+    use crate::SelectionJoin;
+    let gpu = gpu().expect("native session selection saved-history boundary requires GPU"); // i18n: literal
+    for redo in [false, true] {
+        let dir = folder(if redo { "session-selection-redo" } else { "session-selection-undo" });
+        let s = new_canvas(&gpu, 32, 32);
+        let owner = s.shared.lock().doc.current();
+        let fill = |rgb: [f32; 3]| {
+            s.set_color(rgb[0], rgb[1], rgb[2]);
+            assert!(s.fill_layer(owner.0));
+        };
+        fill([1., 0., 0.]);
+        s.select_shape(false, 4., 4., 12., 12., SelectionJoin::Add);
+        assert_eq!(s.save_selection(), 1);
+        s.select_none();
+        fill([0., 1., 0.]);
+        s.delete_saved_selection(0);
+        fill([0., 0., 1.]);
+        if redo {
+            assert!(s.undo().is_some()); // blue
+            assert!(s.undo().is_some()); // exact session deletion, restore saved selection
+            assert!(s.undo().is_some()); // green
+            assert_eq!(s.saved_selection_count(), 1);
+        } else {
+            assert_eq!(s.saved_selection_count(), 0);
+        }
+        let before = session_selection_save_snapshot(&s);
+        assert_eq!(before.1.len(), 1);
+        assert!(s.save_if_idle(text(&dir)).unwrap());
+        assert_eq!(session_selection_save_snapshot(&s), before);
+        drop(s);
+        let opened = opened(&dir, &gpu);
+        assert_eq!(opened.saved_selection_count(), 0);
+        let image = || session_selection_save_snapshot(&opened).4;
+        if redo {
+            assert_eq!(image(), [255, 0, 0, 255].repeat(32 * 32));
+            assert!(opened.redo().is_some());
+            assert_eq!(image(), [0, 255, 0, 255].repeat(32 * 32));
+            // Only the nearer genuine green edit is persistable on this
+            // side: neither its later deletion nor blue beyond it.
+            assert!(opened.redo().is_none());
+            assert!(opened.undo().is_some());
+            assert_eq!(image(), [255, 0, 0, 255].repeat(32 * 32));
+            // The other side's older genuine selection/paint history
+            // was not blanket-cleared by a redo-only boundary.
+            assert!(opened.info().can_undo);
+        } else {
+            assert_eq!(image(), [0, 0, 255, 255].repeat(32 * 32));
+            assert!(opened.undo().is_some());
+            assert_eq!(image(), [0, 255, 0, 255].repeat(32 * 32));
+            assert!(opened.undo().is_none());
+            assert!(opened.redo().is_some());
+            assert_eq!(image(), [0, 0, 255, 255].repeat(32 * 32));
+            assert!(opened.redo().is_none());
+        }
+        assert_eq!(gpu.errors(), 0);
+        drop(opened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn actual_session_saved_selection_history_boundary_respects_crop_owner_and_reopen_reachability() {
+    use crate::SelectionJoin;
+    let gpu = gpu().expect("native cropped session selection saved-history boundary GPU"); // i18n: literal
+    for active_boundary in [false, true] {
+        let dir =
+            folder(if active_boundary { "session-selection-active-crop" } else { "session-selection-retained-crop" });
+        let s = new_canvas(&gpu, 32, 32);
+        let owner = s.shared.lock().doc.current();
+        let fill = |rgb: [f32; 3]| {
+            s.set_color(rgb[0], rgb[1], rgb[2]);
+            assert!(s.fill_layer(owner.0));
+        };
+        let remove_saved = || {
+            s.select_shape(false, 4., 4., 12., 12., SelectionJoin::Add);
+            assert_eq!(s.save_selection(), 1);
+            s.select_none();
+            s.delete_saved_selection(0);
+            assert_eq!(s.saved_selection_count(), 0);
+        };
+        fill([1., 0., 0.]);
+        if !active_boundary {
+            remove_saved();
+            fill([0., 1., 0.]);
+        }
+        assert!(s.crop_canvas(0., 0., 24., 24., 0., false, 0, 0));
+        if active_boundary {
+            remove_saved();
+        }
+        fill([0., 0., 1.]);
+        let before = session_selection_save_snapshot(&s);
+        assert_eq!(before.1.len(), 1);
+        let across_before = {
+            let st = s.shared.lock();
+            let (c, doc) = st.crop_undo.as_ref().unwrap();
+            (c.id(), c.history_at(), doc.clone())
+        };
+        assert!(s.save_if_idle(text(&dir)).unwrap());
+        assert_eq!(session_selection_save_snapshot(&s), before);
+        {
+            let st = s.shared.lock();
+            let (c, doc) = st.crop_undo.as_ref().unwrap();
+            assert_eq!((c.id(), c.history_at(), doc.clone()), across_before);
+        }
+        drop(s);
+        let opened = opened(&dir, &gpu);
+        let image = || session_selection_save_snapshot(&opened).4;
+        assert_eq!((opened.info().width, opened.info().height), (24, 24));
+        assert_eq!(image(), [0, 0, 255, 255].repeat(24 * 24));
+        assert!(opened.undo().is_some());
+        if active_boundary {
+            assert_eq!(image(), [255, 0, 0, 255].repeat(24 * 24));
+            // Crop lies past the omitted current native deletion, so
+            // reopening must not jump across that missing step.
+            assert!(opened.undo().is_none());
+            assert_eq!((opened.info().width, opened.info().height), (24, 24));
+        } else {
+            assert_eq!(image(), [0, 255, 0, 255].repeat(24 * 24));
+            // Retained crop side independently keeps its genuine
+            // nearer green edit, stopping before its own deletion.
+            assert!(opened.undo().is_some());
+            assert_eq!((opened.info().width, opened.info().height), (32, 32));
+            assert_eq!(image(), [0, 255, 0, 255].repeat(32 * 32));
+            assert!(opened.undo().is_some());
+            assert_eq!(image(), [255, 0, 0, 255].repeat(32 * 32));
+            assert!(opened.undo().is_none());
+            assert!(opened.redo().is_some());
+            assert_eq!(image(), [0, 255, 0, 255].repeat(32 * 32));
+            assert!(opened.redo().is_some());
+            assert_eq!((opened.info().width, opened.info().height), (24, 24));
+        }
+        assert!(opened.redo().is_some());
+        assert_eq!(image(), [0, 0, 255, 255].repeat(24 * 24));
+        assert_eq!(opened.saved_selection_count(), 0);
+        assert!(opened.redo().is_none());
+        assert_eq!(gpu.errors(), 0);
+        drop(opened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// The artwork as it is, then after each step undone, and then after each redone.
 fn trail(s: &CanvasSession) -> Vec<Value> {
     let mut out = vec![look(s)];

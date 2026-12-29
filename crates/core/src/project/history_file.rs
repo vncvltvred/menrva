@@ -1163,6 +1163,21 @@ struct Steps {
 #[cfg(test)]
 const EVERY: Steps = Steps { undo: usize::MAX, redo: usize::MAX };
 
+/// Saved-selection list entries and deletion payloads are session-only.
+/// Cap only the persisted contiguous history, in either direction,
+/// just before the nearest exact runtime-owned deletion step. A
+/// farther step depends on that missing payload. No live history
+/// mutation, name-based legacy inference or extra file format.
+fn session_selection_history_prefix(owner: u64, numbers: &[Vec<u64>; 2], receipts: &[(u64, u64)]) -> Steps {
+    let nearest =
+        |stack: &[u64]| stack.iter().rev().position(|&step| receipts.contains(&(owner, step))).unwrap_or(stack.len());
+    Steps { undo: nearest(&numbers[0]), redo: nearest(&numbers[1]) }
+}
+
+fn cap_session_selection_history(whole: Steps, prefix: Steps) -> Steps {
+    Steps { undo: whole.undo.min(prefix.undo), redo: whole.redo.min(prefix.redo) }
+}
+
 /// Whether a test has what holds back the steps written before they named what they give back
 /// turned off.
 fn rule_off() -> bool {
@@ -1599,6 +1614,9 @@ impl State {
         if self.scene.is_some() {
             return None;
         }
+        // Capture the exact session receipt identities before borrowing
+        // the active/cropped native canvases for their history pieces.
+        let receipts = self.session_only_saved_selection_steps();
         // the changes to plugins' layers' data a canvas's steps make
         let layer_steps = &self.layer_steps;
         let changed_on = |canvas: &Canvas| {
@@ -1623,13 +1641,17 @@ impl State {
         let steps_made = canvas.steps_made();
         let now = canvas.history_now(&self.doc, false);
         let (changed, waiting) = (changed_on(canvas), waiting_on(canvas));
-        let (gives, whole) =
-            gives::of(&self.doc, &now, canvas.step_documents(), canvas.step_numbers(), &changed, &waiting);
+        let numbers = canvas.step_numbers();
+        let prefix = session_selection_history_prefix(canvas.id(), &numbers, &receipts);
+        let (gives, whole) = gives::of(&self.doc, &now, canvas.step_documents(), numbers, &changed, &waiting);
+        let whole = cap_session_selection_history(whole, prefix);
         let made = |canvas: &mut Canvas, doc: &Document, redo_after: Option<u64>| {
             let now = canvas.history_now(doc, true);
             let (changed, waiting) = (changed_on(canvas), waiting_on(canvas));
-            let (gives, whole) =
-                gives::of(doc, &now, canvas.step_documents(), canvas.step_numbers(), &changed, &waiting);
+            let numbers = canvas.step_numbers();
+            let prefix = session_selection_history_prefix(canvas.id(), &numbers, &receipts);
+            let (gives, whole) = gives::of(doc, &now, canvas.step_documents(), numbers, &changed, &waiting);
+            let whole = cap_session_selection_history(whole, prefix);
             CropNow { document: Box::new(doc.clone()), canvas: now, redo_after, whole: Some(whole), gives }
         };
         let crop = if let Some((canvas, doc)) = &mut self.crop_undo {

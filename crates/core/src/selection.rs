@@ -140,6 +140,14 @@ impl State {
         }
     }
 
+    /// Exact runtime-only payload receipts. A project save cannot
+    /// serialize these session list entries; it may keep only native
+    /// history steps nearer than each receipt's boundary. Do not
+    /// interpret a historic step's display name as provenance.
+    pub(crate) fn session_only_saved_selection_steps(&self) -> Vec<(u64, u64)> {
+        self.saved_selection_steps.iter().map(|s| (s.canvas, s.step)).collect()
+    }
+
     /// Undo or redo moved the canvas from `before` (the steps undo and redo would take then): a
     /// kept selection that step deleted comes back where it was, or goes again.
     pub(crate) fn follow_saved_selection_step(&mut self, before: (Option<u64>, Option<u64>)) {
