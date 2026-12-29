@@ -1,0 +1,57 @@
+name: Semgrep CE
+
+# A full scan on main establishes the baseline required by GitHub's
+# "Require code scanning results" ruleset. PR runs analyse their merge ref.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: semgrep-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  semgrep:
+    name: Semgrep CE (code scanning)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Community Edition
+        run: |
+          python3 -m venv "$RUNNER_TEMP/semgrep-ce"
+          "$RUNNER_TEMP/semgrep-ce/bin/python" -m pip install --disable-pip-version-check --no-cache-dir semgrep==1.190.0
+          "$RUNNER_TEMP/semgrep-ce/bin/semgrep" --version
+
+      # Run the local OSS engine with Registry rules, not a hosted Semgrep scan.
+      # Findings are reported to GitHub; let its ruleset choose alert severity.
+      # Invalid rules, parse errors and failed analysis are not successful scans.
+      - name: Scan repository
+        run: |
+          "$RUNNER_TEMP/semgrep-ce/bin/semgrep" scan \
+            --config p/default --oss-only --metrics=off --disable-version-check \
+            --strict --sarif --output "$RUNNER_TEMP/semgrep.sarif" \
+            --json-output "$RUNNER_TEMP/semgrep.json" .
+
+      - name: Verify scan receipt
+        run: python3 -B tools/check_semgrep_receipt.py "$RUNNER_TEMP/semgrep.json" "$RUNNER_TEMP/semgrep.sarif"
+
+      - name: Upload Semgrep results to GitHub code scanning
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: ${{ runner.temp }}/semgrep.sarif
+          category: semgrep-ce
+          wait-for-processing: true
