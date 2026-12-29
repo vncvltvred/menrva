@@ -62,13 +62,7 @@ impl ReferencePair {
         {
             return Err(ReferencePairError::Unavailable);
         }
-        Ok(Self {
-            mode,
-            original_srgb,
-            model_srgb,
-            before_delta_e00,
-            after_delta_e00,
-        })
+        Ok(Self { mode, original_srgb, model_srgb, before_delta_e00, after_delta_e00 })
     }
 }
 
@@ -85,14 +79,8 @@ mod tests {
         assert!(pair.before_delta_e00 > 0.);
         assert_eq!(pair.after_delta_e00, pair.before_delta_e00);
         for value in ["", "fff", "0000000", "#ff0000", " 00000", "00000\n", "１２３", "00000G"] {
-            assert_eq!(
-                ReferencePair::parse(ViewStudy::Off, value, "000000"),
-                Err(ReferencePairError::FirstHex)
-            );
-            assert_eq!(
-                ReferencePair::parse(ViewStudy::Off, "000000", value),
-                Err(ReferencePairError::SecondHex)
-            );
+            assert_eq!(ReferencePair::parse(ViewStudy::Off, value, "000000"), Err(ReferencePairError::FirstHex));
+            assert_eq!(ReferencePair::parse(ViewStudy::Off, "000000", value), Err(ReferencePairError::SecondHex));
         }
         Ok(())
     }
